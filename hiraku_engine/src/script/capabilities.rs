@@ -6,7 +6,7 @@ use hiraku_script::native::{NativeError, NativeRegistry};
 use hiraku_script::vm::{
     BuiltinCall, BuiltinManifest, Bytecode, ScriptType, Value, compile_with_manifest,
 };
-use hiraku_script::{StatementValue, parse_program};
+use hiraku_script::{RenderOptions, SourceMap, StatementValue, parse_program, render_diagnostics};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -81,20 +81,22 @@ pub fn story_manifest() -> BuiltinManifest {
 }
 
 pub fn compile_story_bytecode(path: &str, source: &str) -> Result<Bytecode, String> {
+    let mut sources = SourceMap::new();
+    let source_id = sources.insert(path, source);
     let program = parse_program(source).map_err(|errors| {
-        errors
+        let diagnostics = errors
             .into_iter()
-            .map(|error| format!("{} at byte {}", error.message, error.span.start))
-            .collect::<Vec<_>>()
-            .join("; ")
+            .map(|error| error.diagnostic(source_id.clone()))
+            .collect::<Vec<_>>();
+        render_diagnostics(&diagnostics, &sources, RenderOptions::default())
     })?;
     compile_with_manifest(&program, source_hash(path, source), &story_manifest()).map_err(
         |errors| {
-            errors
+            let diagnostics = errors
                 .into_iter()
-                .map(|error| format!("{} at byte {}", error.message, error.span.start))
-                .collect::<Vec<_>>()
-                .join("; ")
+                .map(|error| error.diagnostic(source_id.clone()))
+                .collect::<Vec<_>>();
+            render_diagnostics(&diagnostics, &sources, RenderOptions::default())
         },
     )
 }
@@ -841,6 +843,19 @@ not_actor.at(.left)"#,
         )
         .expect_err("a string must not be accepted as an Actor receiver");
         assert!(error.contains("receiver expects Named"));
+    }
+
+    #[test]
+    fn story_compile_errors_include_rustc_style_source_context() {
+        let error = compile_story_bytecode(
+            "scripts/invalid.hks",
+            "let count = 1\nwhile count {\n    \"never\"\n}\n",
+        )
+        .expect_err("a numeric condition must be rejected");
+        assert!(error.contains("[HKS-COMPILE] Error: condition expects Bool, got Int"));
+        assert!(error.contains("scripts/invalid.hks:2:7"));
+        assert!(error.contains("while count {"));
+        assert!(error.contains("use a comparison such as `value < limit`"));
     }
 
     #[test]
