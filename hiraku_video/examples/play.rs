@@ -51,7 +51,7 @@ fn exit_when_finished(mut events: MessageReader<VideoEvent>, mut exit: MessageWr
     for event in events.read() {
         match event {
             VideoEvent::Started { .. } => {}
-            VideoEvent::Finished { .. } | VideoEvent::Skipped { .. } => {
+            VideoEvent::Finished { .. } | VideoEvent::Skipped { .. } | VideoEvent::Stopped { .. } => {
                 exit.write(AppExit::Success);
             }
             VideoEvent::Failed { error, .. } => {

@@ -681,6 +681,47 @@ mod output_format_tests {
         );
         assert_eq!(hiraku_pixel_format(0), None);
     }
+
+    #[test]
+    fn av1_format_description_preserves_signaled_colors_only() {
+        // Two real av1C records: full-range sRGB chapter animation and untagged opening.
+        let chapter = b"\x81\x08\x0c\x00\x0a\x0f\x02\x00\x00\x42\xb5\x53\xfe\xcf\x80\x5f\x02\x02\x1a\x03\x08";
+        let opening = b"\x81\x05\x0d\x00\x0a\x0c\x02\x00\x00\x2d\x6a\x67\xfd\x9e\x01\x7c\x01\x20";
+        let expected = unsafe {
+            [
+                (
+                    kCMFormatDescriptionExtension_ColorPrimaries,
+                    CVColorPrimariesGetStringForIntegerCodePoint(1),
+                ),
+                (
+                    kCMFormatDescriptionExtension_TransferFunction,
+                    kCVImageBufferTransferFunction_sRGB,
+                ),
+                (
+                    kCMFormatDescriptionExtension_YCbCrMatrix,
+                    CVYCbCrMatrixGetStringForIntegerCodePoint(1),
+                ),
+            ]
+        };
+        for (record, height, tagged) in [
+            (chapter.as_slice(), 1440, true),
+            (opening.as_slice(), 720, false),
+        ] {
+            let fmt = create_format_description(
+                1280, height, u32::from_be_bytes(*b"av01"), "av1C", record,
+            )
+            .unwrap();
+            for (key, value) in expected {
+                let actual = unsafe { CMFormatDescriptionGetExtension(fmt, key) };
+                if tagged {
+                    assert!(!actual.is_null() && unsafe { CFEqual(actual, value) } != 0);
+                } else {
+                    assert!(actual.is_null());
+                }
+            }
+            unsafe { cf_release(fmt.cast_const()) };
+        }
+    }
 }
 
 fn copy_performance_ordered_pixel_formats(
@@ -799,6 +840,64 @@ fn create_hardware_decoder_session(
     Ok(session)
 }
 
+/// The av1C record may contain a sequence header as its first config OBU.
+/// A four-byte record without one is legal; leave the driver's defaults alone.
+fn av1_color(description: &[u8]) -> Option<scuffle_av1::seq::ColorConfig> {
+    use scuffle_av1::{ObuHeader, ObuType, seq::SequenceHeaderObu};
+
+    let [0x81, _, _, _, obu @ ..] = description else {
+        return None;
+    };
+    let mut obu = obu;
+    let header = ObuHeader::parse(&mut obu).ok()?;
+    if header.obu_type != ObuType::SequenceHeader {
+        return None;
+    }
+    let mut payload = obu.get(..usize::try_from(header.size?).ok()?)?;
+    Some(SequenceHeaderObu::parse(header, &mut payload).ok()?.color_config)
+}
+
+fn format_extensions(
+    atom: &str,
+    description: &[u8],
+    atoms: CFDictionaryRef,
+) -> Result<CFDictionaryRef, String> {
+    let atoms_entry = (
+        unsafe { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms },
+        atoms,
+    );
+    let color = match atom {
+        "av1C" => av1_color(description),
+        _ => None,
+    };
+    let Some(color) = color else {
+        return cf_dictionary(&[atoms_entry]);
+    };
+    // With just the av1C atom, VideoToolbox can return unchanged sRGB samples
+    // labeled BT.709. Supply the CICP fields as CoreMedia input extensions;
+    // range still comes from the actual negotiated output pixel format.
+    let primaries = color.color_primaries.into();
+    let transfer = color.transfer_characteristics.into();
+    let matrix = color.matrix_coefficients.into();
+    unsafe {
+        cf_dictionary(&[
+            atoms_entry,
+            (
+                kCMFormatDescriptionExtension_ColorPrimaries,
+                CVColorPrimariesGetStringForIntegerCodePoint(primaries),
+            ),
+            (
+                kCMFormatDescriptionExtension_TransferFunction,
+                CVTransferFunctionGetStringForIntegerCodePoint(transfer),
+            ),
+            (
+                kCMFormatDescriptionExtension_YCbCrMatrix,
+                CVYCbCrMatrixGetStringForIntegerCodePoint(matrix),
+            ),
+        ])
+    }
+}
+
 fn create_format_description(
     width: u32,
     height: u32,
@@ -838,10 +937,7 @@ fn create_format_description(
             return Err(error);
         }
     };
-    let extensions = match cf_dictionary(&[(
-        unsafe { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms },
-        atoms,
-    )]) {
+    let extensions = match format_extensions(atom, description, atoms) {
         Ok(value) => value,
         Err(error) => {
             unsafe {
@@ -957,15 +1053,25 @@ fn cf_string(value: &str) -> Result<CFStringRef, String> {
         .ok_or_else(|| format!("CFStringCreateWithCString failed for {value:?}"))
 }
 
-fn cf_dictionary(entries: &[(CFTypeRef, CFTypeRef)]) -> Result<CFDictionaryRef, String> {
-    let keys = entries.iter().map(|(key, _)| *key).collect::<Vec<_>>();
-    let values = entries.iter().map(|(_, value)| *value).collect::<Vec<_>>();
+/// CoreVideo returns null for unspecified or unsupported CICP code points.
+/// Omit those optional entries rather than replacing them with guesses.
+fn cf_dictionary<const N: usize>(entries: &[(CFTypeRef, CFTypeRef); N]) -> Result<CFDictionaryRef, String> {
+    let mut keys = [ptr::null(); N];
+    let mut values = [ptr::null(); N];
+    let mut count = 0;
+    for &(key, value) in entries {
+        if !value.is_null() {
+            keys[count] = key;
+            values[count] = value;
+            count += 1;
+        }
+    }
     let dictionary = unsafe {
         CFDictionaryCreate(
             kCFAllocatorDefault,
             keys.as_ptr(),
             values.as_ptr(),
-            isize::try_from(entries.len()).map_err(|_| "CFDictionary is too large".to_string())?,
+            count as CFIndex,
             &kCFTypeDictionaryKeyCallBacks,
             &kCFTypeDictionaryValueCallBacks,
         )
@@ -1178,6 +1284,11 @@ unsafe extern "C" {
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
     static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CFStringRef;
+    static kCMFormatDescriptionExtension_ColorPrimaries: CFStringRef;
+    static kCMFormatDescriptionExtension_TransferFunction: CFStringRef;
+    static kCMFormatDescriptionExtension_YCbCrMatrix: CFStringRef;
+    #[cfg(test)]
+    fn CMFormatDescriptionGetExtension(description: CMVideoFormatDescriptionRef, key: CFStringRef) -> CFTypeRef;
 
     fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
         allocator: CFAllocatorRef,
@@ -1237,6 +1348,9 @@ unsafe extern "C" {
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
     static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+    fn CVColorPrimariesGetStringForIntegerCodePoint(code: i32) -> CFStringRef;
+    fn CVTransferFunctionGetStringForIntegerCodePoint(code: i32) -> CFStringRef;
+    fn CVYCbCrMatrixGetStringForIntegerCodePoint(code: i32) -> CFStringRef;
 
     static kCVImageBufferYCbCrMatrixKey: CFStringRef;
     static kCVImageBufferColorPrimariesKey: CFStringRef;

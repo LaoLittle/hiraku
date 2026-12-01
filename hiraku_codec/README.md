@@ -86,6 +86,12 @@ currently reject high-depth output before input submission, allowing AV1 softwar
 fallback. PQ/HLG and BT.2020 conversion are supported by the video renderer, which
 tone maps to its SDR output; HDR display/swapchain output is not implemented.
 
+For AV1 with a sequence header in `av1C`, the VideoToolbox adapter also hands
+its signaled color primaries, transfer and matrix to CoreMedia as format
+extensions. The atom alone can produce unchanged YUV samples labeled BT.709
+even when the source signals sRGB. Unspecified colors are left unspecified;
+range scaling is determined by the actual output pixel format.
+
 The default `hardware` feature enables native platform backends.
 Native default selection tries platform hardware, then the AV1 software adapter,
 then returns an error including both failures. PreferSoftware reverses that order.

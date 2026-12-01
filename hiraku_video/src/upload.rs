@@ -1,6 +1,6 @@
 use crate::VideoPlaybackId;
 use hiraku_codec::{VideoFrame, VideoPixels};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 use bevy::{
     prelude::*,
@@ -18,17 +18,48 @@ use bevy::{
 #[extract_app(RenderApp)]
 pub(crate) struct VideoUploads(pub BTreeMap<VideoPlaybackId, VideoUpload>);
 
+/// Shared with the owner of a named video surface. Only render-world texture
+/// preparation / plane upload may acknowledge the first presented frame.
+#[derive(Clone, Debug, Default)]
+pub struct VideoFirstFrame(Arc<AtomicBool>);
+
+impl VideoFirstFrame {
+    pub fn uploaded(&self) -> bool { self.0.load(Ordering::Acquire) }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct VideoUpload {
     generation: u64,
     // Extraction clones only handles and the Arc, never the decoded pixels.
     frame: Option<Arc<VideoFrame>>,
     images: [Handle<Image>; 3],
+    pub(crate) first_frame: Option<VideoFirstFrame>,
+    packed_planes: u8,
 }
 
 impl VideoUpload {
+    pub fn awaiting_first_frame(&self) -> bool {
+        self.first_frame.as_ref().is_some_and(|receipt| !receipt.uploaded())
+    }
+
+    /// Packed pixels travel as Bevy image assets rather than through write_plane.
+    /// These handles refer to fresh textures containing this playback's first frame.
+    pub fn track_packed(&mut self, images: [Handle<Image>; 3], count: u8) {
+        self.images = images;
+        self.packed_planes = count;
+    }
+
+    fn confirm_packed(&self, prepared: impl FnMut(&Handle<Image>) -> bool) {
+        if let Some(receipt) = &self.first_frame && !receipt.uploaded()
+            && self.images[..usize::from(self.packed_planes)].iter().all(prepared)
+        {
+            receipt.0.store(true, Ordering::Release);
+        }
+    }
+
     pub fn clear(&mut self) {
-        if self.frame.take().is_some() {
+        if self.frame.take().is_some() || self.packed_planes != 0 {
+            self.packed_planes = 0;
             self.generation = self.generation.wrapping_add(1).max(1);
             self.images = Default::default();
         }
@@ -39,6 +70,7 @@ impl VideoUpload {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.frame = Some(Arc::new(frame));
         self.images = images;
+        self.packed_planes = 0;
     }
 }
 
@@ -78,6 +110,10 @@ fn upload_frame(
     render_queue: &RenderQueue,
     uploaded_generation: &mut u64,
 ) {
+    if upload.packed_planes != 0 {
+        upload.confirm_packed(|image| gpu_images.get(image).is_some());
+        return;
+    }
     if upload.generation == *uploaded_generation {
         return;
     }
@@ -168,6 +204,9 @@ fn upload_frame(
         );
     }
     *uploaded_generation = upload.generation;
+    if let Some(receipt) = &upload.first_frame {
+        receipt.0.store(true, Ordering::Release);
+    }
 }
 
 fn float_plane(bytes: &[u8], bit_depth: u8, shift: u8) -> Vec<u8> {
@@ -208,6 +247,23 @@ fn write_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_first_frame_acknowledges_all_planes_and_only_its_playback() {
+        let mut images = Assets::<Image>::default();
+        let planes: [Handle<Image>; 3] = std::array::from_fn(|_| images.add(Image::default()));
+        let first = VideoFirstFrame::default();
+        let replacement = VideoFirstFrame::default();
+        let mut upload = VideoUpload { first_frame: Some(first.clone()), ..Default::default() };
+        upload.track_packed(planes.clone(), 3);
+        let extracted = upload.clone();
+        upload.first_frame = Some(replacement.clone());
+        extracted.confirm_packed(|image| image != &planes[1]);
+        assert!(!first.uploaded());
+        extracted.confirm_packed(|_| true);
+        assert!(first.uploaded());
+        assert!(!replacement.uploaded(), "a late render acknowledgement cannot release the next playback");
+    }
 
     #[test]
     fn high_depth_upload_preserves_endpoints_and_alignment() {

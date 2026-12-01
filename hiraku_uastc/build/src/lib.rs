@@ -152,7 +152,11 @@ pub fn pack_directory_with_progress(
     let mut writer = StreamPackageBuilder::new(options)?;
     writer.add_reader(
         dependency_name,
-        hson::to_vec(&dependencies)?.as_slice(),
+        hiraku_script::bhson::to_vec_with_limits(&dependencies, hiraku_script::bhson::Limits {
+            max_bytes: hiraku_hdp::dependencies::DEPENDENCY_MAX_BYTES,
+            max_values: hiraku_hdp::dependencies::DEPENDENCY_MAX_VALUES,
+            max_depth: hiraku_hdp::dependencies::DEPENDENCY_MAX_DEPTH,
+        })?.as_slice(),
         FileOptions {
             bootstrap: true,
             ..Default::default()

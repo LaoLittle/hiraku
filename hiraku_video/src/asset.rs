@@ -46,7 +46,7 @@ pub struct VideoMetadata {
 
 #[derive(Clone, Debug)]
 pub(crate) struct EncodedMedia {
-    pub bytes: std::sync::Arc<[u8]>,
+    pub bytes: crate::container::MediaBytes,
     pub extension: String,
 }
 
@@ -83,6 +83,9 @@ impl AssetLoader for VideoAssetLoader {
     ) -> Result<Self::Asset, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
+        bytes.shrink_to_fit();
+        // Adopted, not copied: the asset and every playback share this buffer.
+        let bytes = crate::container::MediaBytes::new(bytes);
         let extension = load_context
             .path()
             .path()
@@ -95,14 +98,14 @@ impl AssetLoader for VideoAssetLoader {
             "webma" => "webm",
             other => other,
         };
-        let metadata = crate::container::inspect_media(&bytes, container)?;
+        let metadata = crate::container::inspect_media(bytes.clone(), container)?;
         if let Some(layout) = alpha_layout {
             layout
                 .display_size(metadata.width, metadata.height)
                 .ok_or(VideoAssetLoaderError::InvalidAlphaDimensions)?;
         }
         let media = EncodedMedia {
-            bytes: bytes.into(),
+            bytes,
             extension: container.into(),
         };
         Ok(VideoAsset {

@@ -3,8 +3,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const DEPENDENCY_MANIFEST: &str = "dependencies.manifest.hson";
-pub const DEPENDENCY_VERSION: u32 = 3;
+pub const DEPENDENCY_MANIFEST: &str = "dependencies.manifest.bhson";
+pub const DEPENDENCY_VERSION: u32 = 4;
+
+// A package-wide generated graph is data, not a single HKS source document.
+// Producers and consumers share these finite binary-document ceilings.
+pub const DEPENDENCY_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const DEPENDENCY_MAX_VALUES: usize = 8_388_608;
+pub const DEPENDENCY_MAX_DEPTH: usize = 16;
 
 /// Source-indexed speculative control flow, never executable script code.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

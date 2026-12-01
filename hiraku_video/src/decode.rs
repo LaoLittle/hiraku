@@ -30,18 +30,31 @@ pub(crate) struct MediaDecoder {
     flushing: bool,
     failed: bool,
     first_timestamp: Option<i64>,
+    audio_enabled: bool,
 }
 
 impl MediaDecoder {
+    pub(crate) fn duration(&self) -> Option<std::time::Duration> {
+        self.demuxer.duration()
+    }
+
     pub fn new(media: &EncodedMedia, settings: DecodeSettings) -> Result<Self, CodecError> {
+        Self::new_inner(media, settings, true)
+    }
+
+    pub fn new_video_only(media: &EncodedMedia, settings: DecodeSettings) -> Result<Self, CodecError> {
+        Self::new_inner(media, settings, false)
+    }
+
+    fn new_inner(media: &EncodedMedia, settings: DecodeSettings, audio_enabled: bool) -> Result<Self, CodecError> {
         let mut demuxer = MediaDemuxer::new(media.bytes.clone(), &media.extension)
             .map_err(|e| CodecError::Operation(e.to_string()))?;
         demuxer.video_config.software = settings;
         let mut video_decoder = VideoDecoder::new()?;
         video_decoder.configure(demuxer.video_config.clone())?;
-        let audio_decoder = if let Some(config) = demuxer.audio_config.clone() {
+        let audio_decoder = if let Some(config) = demuxer.audio_config.as_ref().filter(|_| audio_enabled) {
             let mut decoder = AudioDecoder::new()?;
-            decoder.configure(config)?;
+            decoder.configure(config.clone())?;
             Some(decoder)
         } else {
             None
@@ -60,6 +73,7 @@ impl MediaDecoder {
             flushing: false,
             failed: false,
             first_timestamp: None,
+            audio_enabled,
         })
     }
 
@@ -157,6 +171,7 @@ impl MediaDecoder {
                         + self.video_decoder.decode_queue_size()
                         >= 3
                 }
+                DemuxedChunk::Audio(_) if !self.audio_enabled => false,
                 DemuxedChunk::Audio(_) => {
                     let decoder = self
                         .audio_decoder
@@ -172,11 +187,13 @@ impl MediaDecoder {
 
             match self.pending.take().expect("pending chunk was inspected") {
                 DemuxedChunk::Video(chunk) => self.video_decoder.decode(chunk)?,
-                DemuxedChunk::Audio(chunk) => self
-                    .audio_decoder
-                    .as_mut()
-                    .ok_or_else(|| CodecError::Operation("unexpected audio packet".into()))?
-                    .decode(chunk)?,
+                DemuxedChunk::Audio(chunk) => {
+                    if self.audio_enabled {
+                        self.audio_decoder.as_mut()
+                            .ok_or_else(|| CodecError::Operation("unexpected audio packet".into()))?
+                            .decode(chunk)?;
+                    }
+                }
             }
         }
 

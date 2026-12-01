@@ -202,7 +202,7 @@ fn manifests_share_one_encoded_texture_and_unreferenced_images_are_excluded() {
         .filter(|name| name.ends_with(".uastc.ktx2"))
         .collect::<Vec<_>>();
     assert_eq!(encoded.len(), 1);
-    let dependencies: hiraku_hdp::dependencies::DependencyManifest = hson::from_slice(
+    let dependencies: hiraku_hdp::dependencies::DependencyManifest = hiraku_script::bhson::from_slice(
         &archive
             .read_file(hiraku_hdp::dependencies::DEPENDENCY_MANIFEST)
             .expect("dependency manifest"),

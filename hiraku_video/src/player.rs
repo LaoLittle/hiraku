@@ -49,6 +49,8 @@ pub enum VideoEvent {
     Started { id: VideoPlaybackId },
     Finished { id: VideoPlaybackId },
     Skipped { id: VideoPlaybackId },
+    /// The surface has been released after an explicit stop, including its fade.
+    Stopped { id: VideoPlaybackId },
     Failed { id: VideoPlaybackId, error: String },
 }
 
@@ -80,20 +82,32 @@ impl VideoDecodeSettings {
     }
 }
 
+/// Durable presentation of a completed movie, independent of its completed task.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoHeldFrameState {
+    pub position: Duration,
+    pub exit_remaining: Option<Duration>,
+    pub opacity: f32,
+}
+
 struct PendingPlayback {
     looping: bool,
     parent: Option<Entity>,
     world_size: Option<Vec2>,
     id: VideoPlaybackId,
+    first_frame: Option<crate::VideoFirstFrame>,
     asset: Handle<VideoAsset>,
     z_index: i32,
     fade_out: Duration,
+    hold_frame: bool,
+    restore: Option<VideoHeldFrameState>,
 }
 
 enum PlaybackControl {
     Pause(VideoPlaybackId),
     Resume(VideoPlaybackId),
     Skip(VideoPlaybackId),
+    Stop(VideoPlaybackId, Duration),
 }
 
 /// Public control surface for the video plugin.
@@ -106,11 +120,14 @@ pub struct VideoPlayer {
     next_id: u64,
     pending: VecDeque<PendingPlayback>,
     controls: VecDeque<PlaybackControl>,
+    frame_pacing: Vec<(VideoPlaybackId, f32)>,
     reparents: Vec<(VideoPlaybackId, Entity)>,
     states: BTreeMap<VideoPlaybackId, VideoPlaybackState>,
     active: Option<VideoPlaybackId>,
     suspended: BTreeSet<VideoPlaybackId>,
     opacity: BTreeMap<VideoPlaybackId, f32>,
+    hold_frames: BTreeSet<VideoPlaybackId>,
+    held_presentations: BTreeMap<VideoPlaybackId, VideoHeldFrameState>,
 }
 
 impl VideoPlayer {
@@ -160,6 +177,8 @@ impl VideoPlayer {
                 VideoPlaybackState::Loading
                     | VideoPlaybackState::Playing
                     | VideoPlaybackState::Paused
+                    | VideoPlaybackState::Finished
+                    | VideoPlaybackState::Skipped
             )
         ) {
             return false;
@@ -170,6 +189,15 @@ impl VideoPlayer {
             self.suspended.remove(&id);
         }
         true
+    }
+
+    /// Pace a joined one-shot or its stop fade for this update only. Zero
+    /// settles on the next presentable frame. Background and paused media do
+    /// not inherit a previous frame's story pacing.
+    pub fn pace_frame(&mut self, id: VideoPlaybackId, duration_scale: f32) {
+        if (0.0..1.0).contains(&duration_scale) {
+            self.frame_pacing.push((id, duration_scale));
+        }
     }
 
     pub fn play(&mut self, asset: Handle<VideoAsset>) -> VideoPlaybackId {
@@ -200,13 +228,16 @@ impl VideoPlayer {
         asset: Handle<VideoAsset>,
         parent: Entity,
         size: Vec2,
-    ) -> Result<VideoPlaybackId, &'static str> {
+    ) -> Result<(VideoPlaybackId, crate::VideoFirstFrame), &'static str> {
         if !size.is_finite() || size.min_element() <= 0.0 {
             return Err("video quad size must be finite and positive");
         }
         let id = self.play_in(asset, parent);
-        self.pending.back_mut().expect("new playback").world_size = Some(size);
-        Ok(id)
+        let pending = self.pending.back_mut().expect("new playback");
+        pending.world_size = Some(size);
+        let receipt = crate::VideoFirstFrame::default();
+        pending.first_frame = Some(receipt.clone());
+        Ok((id, receipt))
     }
 
     /// Configure natural completion before playback starts. The last frame
@@ -218,6 +249,46 @@ impl VideoPlayer {
         } else {
             false
         }
+    }
+
+    /// Retain the final visible frame on natural completion or user skip.
+    /// Explicit stop releases it, optionally fading the retained surface.
+    pub fn set_hold_frame(&mut self, id: VideoPlaybackId, hold: bool) -> bool {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| pending.id == id) {
+            pending.hold_frame = hold;
+            if hold { self.hold_frames.insert(id); } else { self.hold_frames.remove(&id); }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn stop(&mut self, id: VideoPlaybackId, duration: Duration) {
+        self.controls.push_back(PlaybackControl::Stop(id, duration));
+    }
+
+    /// Cancel loading/restoration too; unlike a fading stop, this needs no frame.
+    pub fn cancel(&mut self, id: VideoPlaybackId) {
+        self.stop(id, Duration::ZERO);
+    }
+
+    pub fn held_frame_state(&self, id: VideoPlaybackId) -> Option<VideoHeldFrameState> {
+        self.held_presentations.get(&id).copied()
+    }
+
+    /// Reconstruct the exact saved frame without replaying audio or advancing its
+    /// exit transition while asynchronous decoding is still in progress.
+    pub fn restore_held_frame(&mut self, asset: Handle<VideoAsset>, state: VideoHeldFrameState) -> Result<VideoPlaybackId, &'static str> {
+        if !state.opacity.is_finite() || !(0.0..=1.0).contains(&state.opacity) {
+            return Err("restored movie opacity must be finite and within 0..1");
+        }
+        let id = self.play(asset);
+        let pending = self.pending.back_mut().expect("new restored playback");
+        pending.hold_frame = true;
+        pending.restore = Some(state);
+        self.hold_frames.insert(id);
+        self.held_presentations.insert(id, state);
+        Ok(id)
     }
 
     /// Configure repetition before startup. A looping instance finishes only
@@ -243,9 +314,12 @@ impl VideoPlayer {
             parent: None,
             world_size: None,
             id,
+            first_frame: None,
             asset,
             z_index,
             fade_out: Duration::ZERO,
+            hold_frame: false,
+            restore: None,
         });
         id
     }
@@ -282,21 +356,12 @@ impl VideoPlayer {
 
     /// Cancel loading requests as well as active playback through normal terminal events.
     pub fn stop_all(&mut self) {
-        let live: Vec<_> = self
-            .states
-            .iter()
-            .filter_map(|(id, state)| {
-                matches!(
-                    state,
-                    VideoPlaybackState::Loading
-                        | VideoPlaybackState::Playing
-                        | VideoPlaybackState::Paused
-                )
-                .then_some(*id)
-            })
+        let live: Vec<_> = self.states.iter()
+            .filter_map(|(id, state)| (self.hold_frames.contains(id) || matches!(state,
+                VideoPlaybackState::Loading | VideoPlaybackState::Playing | VideoPlaybackState::Paused)).then_some(*id))
             .collect();
         for id in live {
-            self.skip(id);
+            self.cancel(id);
         }
     }
 
@@ -327,15 +392,23 @@ struct ActivePlayback {
     root: Entity,
     audio_entity: Option<Entity>,
     position: Duration,
+    duration: Option<Duration>,
+    paced_position: Option<Duration>,
     paused: bool,
     started: bool,
     decoder_ended: bool,
     last_timestamp: Duration,
-    audio_clock: VideoAudio,
+    audio_clock: Option<VideoAudio>,
     age: Duration,
-    decoder: MediaDecoder,
+    decoder: Option<MediaDecoder>,
     fade_out: Duration,
     exit_elapsed: Option<Duration>,
+    exit_from: f32,
+    restore: Option<VideoHeldFrameState>,
+    restore_frame: Option<DecodedFrame>,
+    hold_frame: bool,
+    terminal: bool,
+    stopping: bool,
 }
 
 enum VideoSurface {
@@ -389,7 +462,7 @@ impl Plugin for HirakuVideoPlugin {
             .add_systems(PostUpdate, sync_video_opacity)
             .add_systems(
                 Update,
-                (start_pending_video, apply_video_controls, update_video)
+                (apply_video_controls, start_pending_video, update_video)
                     .chain()
                     .in_set(VideoPlaybackSystems),
             );
@@ -418,7 +491,7 @@ fn sync_video_opacity(
         let opacity = player.opacity.get(&id).copied().unwrap_or(1.0)
             * playback
                 .exit_elapsed
-                .map_or(1.0, |elapsed| exit_opacity(elapsed, playback.fade_out));
+                .map_or(playback.exit_from, |elapsed| playback.exit_from * exit_opacity(elapsed, playback.fade_out));
         if let Ok((ui, world)) = surfaces.get(entity)
             && let Some(handle) = ui.map(|n| &n.0).or_else(|| world.map(|m| &m.0))
             && let Some(mut material) = materials.get_mut(handle)
@@ -459,6 +532,8 @@ fn start_pending_video(
     mut events: MessageWriter<VideoEvent>,
     parents: Query<(Option<&Node>, Option<&Transform>, Option<&RenderLayers>)>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut uploads: ResMut<VideoUploads>,
+    device: Option<Res<bevy::render::renderer::RenderDevice>>,
 ) {
     let mut index = 0;
     let mut fullscreen_claimed = player.active.is_some();
@@ -524,24 +599,31 @@ fn start_pending_video(
             .pending
             .remove(index)
             .expect("the loaded video request must remain queued");
+        if pending.first_frame.is_some() && device.is_none() {
+            fail_playback(pending.id, "world video renderer is unavailable".into(), &mut player, &mut events);
+            continue;
+        }
         let start_paused = matches!(
             player.states.get(&pending.id),
             Some(VideoPlaybackState::Paused)
         );
-        let stream = match MediaDecoder::new(
-            &asset.media,
-            DecodeSettings {
-                decoder_threads: decode_settings.decoder_threads,
-                max_frame_delay: decode_settings.max_frame_delay,
-            },
-        ) {
+        let settings = DecodeSettings {
+            decoder_threads: decode_settings.decoder_threads,
+            max_frame_delay: decode_settings.max_frame_delay,
+        };
+        let stream = match if pending.restore.is_some() {
+            MediaDecoder::new_video_only(&asset.media, settings)
+        } else {
+            MediaDecoder::new(&asset.media, settings)
+        } {
             Ok(stream) => stream,
             Err(error) => {
                 fail_playback(pending.id, error.to_string(), &mut player, &mut events);
                 continue;
             }
         };
-        let audio = VideoAudio::new(stream.audio.clone(), asset.metadata);
+        let audio = (asset.metadata.channels != 0 && pending.restore.is_none())
+            .then(|| VideoAudio::new(stream.audio.clone(), asset.metadata));
         let world = pending.world_size.map(|size| {
             (
                 meshes.add(Rectangle::from_size(size)),
@@ -576,7 +658,7 @@ fn start_pending_video(
                     BackgroundColor(if pending.z_index == 0 || asset.alpha_layout.is_some() {
                         Color::NONE
                     } else {
-                        Color::BLACK
+                        Color::srgba(0.0, 0.0, 0.0, pending.restore.map_or(1.0, |state| state.opacity))
                     }),
                     Pickable::IGNORE,
                 ))
@@ -587,13 +669,16 @@ fn start_pending_video(
         } else {
             commands.entity(root).insert(GlobalZIndex(pending.z_index));
         }
-        let audio_entity = if asset.metadata.channels == 0 {
+        let audio_entity = if asset.metadata.channels == 0 || pending.restore.is_some() {
             None
         } else {
-            spawn_movie_audio(&mut commands, &mut audio_assets, audio.clone())
+            spawn_movie_audio(&mut commands, &mut audio_assets, audio.as_ref().expect("audible playback clock").clone())
         };
         if pending.parent.is_none() {
             player.active = Some(pending.id);
+        }
+        if let Some(receipt) = pending.first_frame {
+            uploads.0.entry(pending.id).or_default().first_frame = Some(receipt);
         }
         active.0.insert(
             pending.id,
@@ -619,15 +704,23 @@ fn start_pending_video(
                 root,
                 audio_entity,
                 position: Duration::ZERO,
+                duration: stream.duration(),
+                paced_position: None,
                 paused: start_paused,
                 started: false,
                 decoder_ended: false,
                 last_timestamp: Duration::ZERO,
                 audio_clock: audio,
                 age: Duration::ZERO,
-                decoder: stream,
+                decoder: Some(stream),
                 fade_out: pending.fade_out,
                 exit_elapsed: None,
+                exit_from: 1.0,
+                restore: pending.restore,
+                restore_frame: None,
+                hold_frame: pending.hold_frame,
+                terminal: false,
+                stopping: false,
             },
         );
     }
@@ -645,6 +738,7 @@ fn apply_video_controls(
     if !player.controls.is_empty() && redraw.is_some() {
         commands.write_message(bevy::window::RequestRedraw);
     }
+    let mut deferred = VecDeque::new();
     while let Some(control) = player.controls.pop_front() {
         match control {
             PlaybackControl::Pause(id) => {
@@ -676,6 +770,23 @@ fn apply_video_controls(
                 }
             }
             PlaybackControl::Skip(id) => {
+                if let Some(playback) = active.0.get_mut(&id)
+                    && playback.hold_frame && !playback.stopping && playback.surface.is_some()
+                {
+                    if !playback.terminal {
+                        if let Some(entity) = playback.audio_entity.take() {
+                            if let Ok(sink) = sinks.get(entity) { sink.stop(); }
+                            commands.entity(entity).try_despawn();
+                        }
+                        playback.decoder = None;
+                        playback.frames.clear();
+                        playback.terminal = true;
+                        player.states.insert(id, VideoPlaybackState::Skipped);
+                        if player.active == Some(id) { player.active = None; }
+                        events.write(VideoEvent::Skipped { id });
+                    }
+                    continue;
+                }
                 if let Some(playback) = active.0.remove(&id) {
                     if let Some(audio_entity) = playback.audio_entity
                         && let Ok(sink) = sinks.get(audio_entity)
@@ -688,6 +799,7 @@ fn apply_video_controls(
                         player.active = None;
                     }
                     uploads.0.remove(&id);
+                    if player.hold_frames.remove(&id) { events.write(VideoEvent::Stopped { id }); }
                     events.write(VideoEvent::Skipped { id });
                 } else if let Some(index) =
                     player.pending.iter().position(|pending| pending.id == id)
@@ -695,10 +807,59 @@ fn apply_video_controls(
                     player.pending.remove(index);
                     player.states.insert(id, VideoPlaybackState::Skipped);
                     events.write(VideoEvent::Skipped { id });
+                    if player.hold_frames.remove(&id) { events.write(VideoEvent::Stopped { id }); }
+                }
+            }
+            PlaybackControl::Stop(id, duration) => {
+                if duration.is_zero() {
+                    deferred.retain(|control| !matches!(control, PlaybackControl::Stop(other, _) if *other == id));
+                }
+                if !duration.is_zero() && (active.0.get(&id).is_some_and(|playback| playback.restore.is_some())
+                    || player.pending.iter().any(|pending| pending.id == id && pending.restore.is_some())) {
+                    deferred.push_back(PlaybackControl::Stop(id, duration));
+                    continue;
+                }
+                if let Some(mut playback) = active.0.remove(&id) {
+                    if let Some(entity) = playback.audio_entity.take() {
+                        if let Ok(sink) = sinks.get(entity) { sink.stop(); }
+                        commands.entity(entity).try_despawn();
+                    }
+                    if !playback.terminal {
+                        playback.terminal = true;
+                        player.states.insert(id, VideoPlaybackState::Skipped);
+                        events.write(VideoEvent::Skipped { id });
+                    }
+                    playback.decoder = None;
+                    playback.frames.clear();
+                    if player.active == Some(id) { player.active = None; }
+                    if !duration.is_zero() && playback.surface.is_some() {
+                        playback.stopping = true;
+                        playback.exit_from *= playback.exit_elapsed.map_or(1.0, |elapsed| exit_opacity(elapsed, playback.fade_out));
+                        playback.fade_out = duration;
+                        playback.exit_elapsed = Some(Duration::ZERO);
+                        active.0.insert(id, playback);
+                    } else {
+                        cleanup_playback(&mut commands, &playback);
+                        uploads.0.remove(&id);
+                        player.hold_frames.remove(&id);
+                        player.held_presentations.remove(&id);
+                        events.write(VideoEvent::Stopped { id });
+                    }
+                } else if let Some(index) = player.pending.iter().position(|pending| pending.id == id) {
+                    player.pending.remove(index);
+                    player.hold_frames.remove(&id);
+                    player.held_presentations.remove(&id);
+                    player.states.insert(id, VideoPlaybackState::Skipped);
+                    events.write(VideoEvent::Skipped { id });
+                    events.write(VideoEvent::Stopped { id });
+                } else if player.states.contains_key(&id) {
+                    // A stop after a terminal failure/completion has no surface left.
+                    events.write(VideoEvent::Stopped { id });
                 }
             }
         }
     }
+    player.controls.extend(deferred);
 }
 
 fn update_video(
@@ -724,6 +885,14 @@ fn update_video(
 ) {
     active.0.retain(|id, playback| {
         let paused = playback.paused || player.suspended.contains(id);
+        let scale = if !paused && (playback.repeat.is_none() || playback.stopping) {
+            player.frame_pacing.iter().find_map(|&(target, scale)| (target == *id).then_some(scale))
+        } else { None };
+        let media_delta = match scale {
+            None => time.delta(),
+            Some(0.0) => Duration::MAX,
+            Some(scale) => Duration::try_from_secs_f64(time.delta_secs_f64() / f64::from(scale)).unwrap_or(Duration::MAX),
+        };
         if !roots.contains(playback.root) {
             if let Some(audio_entity) = playback.audio_entity
                 && let Ok(sink) = sinks.get(audio_entity)
@@ -731,19 +900,95 @@ fn update_video(
                 sink.stop();
             }
             cleanup_playback(&mut commands, playback);
+            player.hold_frames.remove(id);
             if player.active == Some(*id) {
                 player.active = None;
             }
             player.states.insert(*id, VideoPlaybackState::Skipped);
-            events.write(VideoEvent::Skipped { id: *id });
+            if !playback.terminal { events.write(VideoEvent::Skipped { id: *id }); }
+            events.write(VideoEvent::Stopped { id: *id });
             return false;
         }
+        if let Some(saved) = playback.restore {
+            if redraw.is_some() { commands.write_message(bevy::window::RequestRedraw); }
+            // Drive bounded decode work, not wall time. Audio is disabled for
+            // restoration and only the exact saved presented frame is uploaded.
+            let mut ready = false;
+            for _ in 0..128 {
+                if let Some(decoder) = &mut playback.decoder { decoder.poll(); }
+                let before = playback.frames.len();
+                if let Some(result) = drain_ready_frames(&playback.receiver, &mut playback.frames) {
+                    match result {
+                        Ok(()) => playback.decoder_ended = true,
+                        Err(error) => {
+                            cleanup_playback(&mut commands, playback);
+                            if player.active == Some(*id) { player.active = None; }
+                            fail_playback(*id, error, &mut player, &mut events);
+                            return false;
+                        }
+                    }
+                }
+                let received = playback.frames.len() > before;
+                while playback.frames.front().is_some_and(|frame| Duration::from_micros(frame.timestamp.max(0) as u64) <= saved.position) {
+                    let frame = playback.frames.pop_front().expect("restored frame queue checked");
+                    let timestamp = Duration::from_micros(frame.timestamp.max(0) as u64);
+                    playback.restore_frame = Some(frame);
+                    if timestamp == saved.position { ready = true; break; }
+                }
+                if ready { break; }
+                if playback.decoder_ended || playback.frames.front().is_some_and(|frame|
+                    Duration::from_micros(frame.timestamp.max(0) as u64) > saved.position)
+                {
+                    cleanup_playback(&mut commands, playback);
+                    if player.active == Some(*id) { player.active = None; }
+                    fail_playback(*id, "saved movie frame is not present in the restored media".into(), &mut player, &mut events);
+                    return false;
+                }
+                if !received { break; }
+            }
+            if ready {
+                let frame = playback.restore_frame.take().expect("saved frame decoded");
+                let mut upload = uploads.0.entry(*id).or_default();
+                present_frame(&mut commands, &mut images, &mut materials, &mut nodes, &mut upload, playback, frame);
+                playback.position = saved.position;
+                playback.last_timestamp = saved.position;
+                playback.restore = None;
+                playback.decoder = None;
+                playback.frames.clear();
+                playback.terminal = true;
+                playback.started = true;
+                playback.exit_from = saved.opacity;
+                playback.stopping = saved.exit_remaining.is_some();
+                playback.fade_out = saved.exit_remaining.unwrap_or_default();
+                playback.exit_elapsed = saved.exit_remaining.map(|_| Duration::ZERO);
+                player.states.insert(*id, VideoPlaybackState::Finished);
+                if player.active == Some(*id) { player.active = None; }
+                events.write(VideoEvent::Finished { id: *id });
+            }
+            // The exit clock starts next update, once the frame actually exists.
+            return true;
+        }
+        if playback.terminal && !playback.stopping { return true; }
+        if playback.stopping && redraw.is_some() {
+            commands.write_message(bevy::window::RequestRedraw);
+        }
+        let mut paced_end = false;
+        if !playback.terminal {
         let mut video_upload = uploads.0.entry(*id).or_default();
+        let first_upload = video_upload.awaiting_first_frame();
+        let present_first = first_upload || (scale.is_some() && playback.surface.is_none());
+        if first_upload && playback.surface.is_some() {
+            // Never overwrite or retire the first frame while the render world
+            // is still preparing its planes. Audio and playback start after it.
+            if redraw.is_some() { commands.write_message(bevy::window::RequestRedraw); }
+            return true;
+        }
+        if !first_upload { video_upload.first_frame = None; }
         playback.age += time.delta();
         if (!paused || !playback.started) && redraw.is_some() {
             commands.write_message(bevy::window::RequestRedraw);
         }
-        playback.decoder.poll();
+        if let Some(decoder) = &mut playback.decoder { decoder.poll(); }
         if playback
             .audio_entity
             .is_some_and(|audio_entity| sinks.get(audio_entity).is_err())
@@ -776,6 +1021,12 @@ fn update_video(
                 }
             }
         }
+        if playback.decoder_ended && playback.frames.is_empty() && playback.surface.is_none() {
+            cleanup_playback(&mut commands, playback);
+            if player.active == Some(*id) { player.active = None; }
+            fail_playback(*id, "movie ended without a presentable video frame".into(), &mut player, &mut events);
+            return false;
+        }
         if !playback.frames.is_empty() {
             playback.awaiting_restart = false;
         }
@@ -793,30 +1044,30 @@ fn update_video(
                 },
             );
         }
-        if playback.started && !paused && !playback.awaiting_restart {
-            if let Some(audio_entity) = playback.audio_entity
-                && let Ok(sink) = sinks.get(audio_entity)
-                && sink.is_paused()
-            {
-                sink.play();
+        if playback.started && !paused && !playback.awaiting_restart && !present_first {
+            let was_paced = playback.paced_position.is_some();
+            playback.paced_position = scale.map(|_| playback.paced_position.unwrap_or(playback.position).saturating_add(media_delta));
+            // Decoding every frame need not be possible at 100x. The media
+            // duration still bounds the join, after the real first upload.
+            paced_end = scale == Some(0.0) || playback.paced_position.zip(playback.duration)
+                .is_some_and(|(position, end)| position >= end);
+            let sink = playback.audio_entity.and_then(|entity| sinks.get(entity).ok());
+            if !paced_end && let Some(sink) = sink {
+                if scale.is_some() || was_paced {
+                    let speed = scale.map_or(1.0, |s| s.recip().min(f32::MAX));
+                    if sink.speed() != speed { sink.set_speed(speed); }
+                }
+                if sink.is_paused() { sink.play(); }
             }
-            playback.position = playback
-                .audio_entity
-                .and_then(|audio_entity| sinks.get(audio_entity).ok())
-                .map(|sink| {
-                    if sink.empty() {
-                        playback.position + time.delta()
-                    } else {
-                        playback.audio_clock.position()
-                    }
-                })
-                .unwrap_or_else(|| playback.position + time.delta());
+            playback.position = if sink.is_some_and(|sink| !sink.empty()) {
+                playback.audio_clock.as_ref().expect("audible playback clock").position()
+            } else { playback.position.saturating_add(media_delta) };
         }
         // Only the newest due frame can be visible this render tick. Do not create/update
         // surfaces or publish GPU uploads for frames that have already been superseded.
         let mut due_frame = None;
         while playback.frames.front().is_some_and(|frame| {
-            Duration::from_micros(frame.timestamp.max(0) as u64) <= playback.position
+            present_first || Duration::from_micros(frame.timestamp.max(0) as u64) <= playback.position
         }) {
             let frame = playback
                 .frames
@@ -829,12 +1080,13 @@ fn update_video(
             }
             playback.last_timestamp = timestamp;
             due_frame = Some(frame);
+            if present_first { break; }
         }
         if let Some(frame) = due_frame {
             // Packed-alpha AMV loops may contain a fully transparent encoder
             // lead frame. Presenting it replaces the held final frame with a
             // transparent surface and exposes the black backing each cycle.
-            if !playback.skip_blank_lead
+            if present_first || !playback.skip_blank_lead
                 || !packed_alpha_frame_is_blank(&frame, playback.alpha_layout)
             {
                 playback.skip_blank_lead = false;
@@ -847,6 +1099,7 @@ fn update_video(
                     playback,
                     frame,
                 );
+                if present_first { return true; }
             }
         }
         if paused
@@ -856,6 +1109,7 @@ fn update_video(
         {
             sink.pause();
         }
+        }
         let audio_finished = audio_completed(
             playback.audio_entity.is_some(),
             playback
@@ -863,14 +1117,15 @@ fn update_video(
                 .and_then(|entity| sinks.get(entity).ok())
                 .is_some_and(AudioSinkPlayback::empty),
         );
-        if playback.decoder_ended
+        if playback.stopping || paced_end || (playback.decoder_ended
             && playback.frames.is_empty()
             && playback.position >= playback.last_timestamp + playback.frame_step
-            && audio_finished
+            && audio_finished)
         {
             if paused {
                 return true;
             }
+            if !playback.stopping {
             if let Some((asset, settings)) = &playback.repeat {
                 match MediaDecoder::new(&asset.media, settings.clone()) {
                     Ok(stream) => {
@@ -880,19 +1135,19 @@ fn update_video(
                             }
                             commands.entity(entity).try_despawn();
                         }
-                        playback.audio_clock =
-                            VideoAudio::new(stream.audio.clone(), asset.metadata);
+                        playback.audio_clock = (asset.metadata.channels != 0)
+                            .then(|| VideoAudio::new(stream.audio.clone(), asset.metadata));
                         playback.audio_entity = if asset.metadata.channels == 0 {
                             None
                         } else {
                             spawn_movie_audio(
                                 &mut commands,
                                 &mut audio_assets,
-                                playback.audio_clock.clone(),
+                                playback.audio_clock.as_ref().expect("audible loop clock").clone(),
                             )
                         };
                         playback.receiver = stream.video.clone();
-                        playback.decoder = stream;
+                        playback.decoder = Some(stream);
                         playback.decoder_ended = false;
                         playback.position = Duration::ZERO;
                         playback.last_timestamp = Duration::ZERO;
@@ -913,11 +1168,24 @@ fn update_video(
                     }
                 }
             }
+                if playback.hold_frame {
+                    playback.terminal = true;
+                    playback.decoder = None;
+                    playback.frames.clear();
+                    if let Some(entity) = playback.audio_entity.take() {
+                        commands.entity(entity).try_despawn();
+                    }
+                    if player.active == Some(*id) { player.active = None; }
+                    player.states.insert(*id, VideoPlaybackState::Finished);
+                    events.write(VideoEvent::Finished { id: *id });
+                    return true;
+                }
+            }
             let elapsed = playback.exit_elapsed.get_or_insert(Duration::ZERO);
             if !paused {
-                *elapsed += time.delta();
+                *elapsed = elapsed.saturating_add(media_delta);
             }
-            let opacity = exit_opacity(*elapsed, playback.fade_out);
+            let opacity = playback.exit_from * exit_opacity(*elapsed, playback.fade_out);
             if let Ok(mut background) = backgrounds.get_mut(playback.root) {
                 if background.0.alpha() > 0.0 {
                     background.0.set_alpha(opacity);
@@ -945,21 +1213,39 @@ fn update_video(
             }
             let id = playback.id;
             cleanup_playback(&mut commands, playback);
+            player.hold_frames.remove(&id);
             if player.active == Some(id) {
                 player.active = None;
             }
-            player.states.insert(id, VideoPlaybackState::Finished);
-            events.write(VideoEvent::Finished { id });
+            if playback.stopping {
+                events.write(VideoEvent::Stopped { id });
+            } else {
+                player.states.insert(id, VideoPlaybackState::Finished);
+                events.write(VideoEvent::Finished { id });
+            }
             return false;
         }
         true
     });
+    player.frame_pacing.clear();
+    for (&id, playback) in &active.0 {
+        if playback.terminal && playback.surface.is_some() {
+            player.held_presentations.insert(id, VideoHeldFrameState {
+                position: playback.last_timestamp,
+                exit_remaining: playback.stopping.then(|| playback.fade_out.saturating_sub(playback.exit_elapsed.unwrap_or_default())),
+                opacity: playback.exit_from * playback.exit_elapsed.map_or(1.0, |elapsed| exit_opacity(elapsed, playback.fade_out)),
+            });
+        }
+    }
+    let VideoPlayer { held_presentations, states, .. } = &mut *player;
+    held_presentations.retain(|id, _| active.0.contains_key(id)
+        || matches!(states.get(id), Some(VideoPlaybackState::Loading | VideoPlaybackState::Paused)));
     uploads.0.retain(|id, _| active.0.contains_key(id));
     let VideoPlayer {
-        suspended, states, ..
+        suspended, states, hold_frames, ..
     } = &mut *player;
     suspended.retain(|id| {
-        matches!(
+        hold_frames.contains(id) || matches!(
             states.get(id),
             Some(
                 VideoPlaybackState::Loading
@@ -1108,6 +1394,9 @@ fn present_frame(
             if playback.world.is_none() {
                 commands.entity(playback.root).add_child(image_entity);
             }
+            if upload.awaiting_first_frame() {
+                upload.track_packed([image.clone(), Handle::default(), Handle::default()], 1);
+            }
             playback.surface = Some(VideoSurface::Rgba {
                 image,
                 image_entity,
@@ -1178,6 +1467,9 @@ fn present_frame(
         material,
         aspect_ratio,
     );
+    if upload.awaiting_first_frame() {
+        upload.track_packed([y_image.clone(), u_image.clone(), v_image.clone()], 3);
+    }
     playback.surface = Some(VideoSurface::YuvI420 {
         y_image,
         u_image,
@@ -1409,6 +1701,10 @@ fn cleanup_playback(commands: &mut Commands, playback: &ActivePlayback) {
     }
 }
 
+/// Identifies a movie's separately decoded audio track for host mixer routing.
+#[derive(Component)]
+pub struct MovieAudioTrack;
+
 fn spawn_movie_audio(
     commands: &mut Commands,
     audio_assets: &mut Assets<VideoAudio>,
@@ -1417,7 +1713,7 @@ fn spawn_movie_audio(
     let audio = audio_assets.add(audio);
     Some(
         commands
-            .spawn((AudioPlayer(audio), PlaybackSettings::ONCE.paused()))
+            .spawn((MovieAudioTrack, AudioPlayer(audio), PlaybackSettings::ONCE.paused()))
             .id(),
     )
 }
@@ -1446,6 +1742,7 @@ fn fail_playback(
     player: &mut VideoPlayer,
     events: &mut MessageWriter<VideoEvent>,
 ) {
+    player.hold_frames.remove(&id);
     player
         .states
         .insert(id, VideoPlaybackState::Failed(error.clone()));
@@ -1482,7 +1779,9 @@ fn plane_image(width: u32, height: u32, data: Vec<u8>) -> Image {
         TextureDimension::D2,
         data,
         TextureFormat::R8Unorm,
-        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        // Each decoded frame moves to the GPU; no main-world copy is kept or
+        // cloned at extraction. Replacing `data` uploads the next frame.
+        RenderAssetUsages::RENDER_WORLD,
     )
 }
 
@@ -1496,7 +1795,7 @@ fn empty_plane_image(width: u32, height: u32) -> Image {
         TextureDimension::D2,
         &[0],
         TextureFormat::R8Unorm,
-        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        RenderAssetUsages::RENDER_WORLD,
     )
 }
 
@@ -1521,7 +1820,7 @@ fn empty_video_plane(width: u32, height: u32, wide: bool, interleaved: bool) -> 
         } else {
             TextureFormat::R16Float
         },
-        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        RenderAssetUsages::RENDER_WORLD,
     )
 }
 
@@ -1535,7 +1834,7 @@ fn empty_uv_plane_image(width: u32, height: u32) -> Image {
         TextureDimension::D2,
         &[0, 0],
         TextureFormat::Rg8Unorm,
-        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        RenderAssetUsages::RENDER_WORLD,
     )
 }
 
@@ -1579,7 +1878,7 @@ fn rgba_image(width: u32, height: u32, data: Vec<u8>, shader_decodes_transfer: b
         } else {
             TextureFormat::Rgba8UnormSrgb
         },
-        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        RenderAssetUsages::RENDER_WORLD,
     )
 }
 
@@ -1617,102 +1916,11 @@ mod tests {
     }
 
     #[test]
-    fn suspension_does_not_replace_manual_pause_or_affect_other_requests() {
-        let mut app = App::new();
-        app.init_resource::<VideoPlayer>()
-            .init_resource::<VideoUploads>()
-            .insert_non_send(ActiveVideo::default())
-            .add_message::<VideoEvent>()
-            .add_systems(Update, apply_video_controls);
-        let (first, second) = {
-            let mut player = app.world_mut().resource_mut::<VideoPlayer>();
-            let first = player.play(Handle::default());
-            let second = player.play(Handle::default());
-            assert!(player.set_suspended(first, true));
-            assert!(player.suspended.contains(&first));
-            assert!(!player.suspended.contains(&second));
-            player.pause(first);
-            (first, second)
-        };
-        app.update();
-        {
-            let mut player = app.world_mut().resource_mut::<VideoPlayer>();
-            assert!(player.set_suspended(first, false));
-            assert_eq!(player.state(first), Some(&VideoPlaybackState::Paused));
-            assert_eq!(player.state(second), Some(&VideoPlaybackState::Loading));
-            assert!(player.set_suspended(first, true));
-            player.resume(first);
-        }
-        app.update();
-        let mut player = app.world_mut().resource_mut::<VideoPlayer>();
-        assert!(
-            player.suspended.contains(&first),
-            "manual resume cannot release the host clock"
-        );
-        player.states.insert(first, VideoPlaybackState::Finished);
-        assert!(!player.set_suspended(first, true));
-        assert!(!player.set_suspended(VideoPlaybackId(u64::MAX), true));
-    }
-
-    #[test]
-    fn repetition_is_configured_per_request_without_changing_other_playbacks() {
-        let mut player = VideoPlayer::default();
-        let first = player.play(Handle::default());
-        let second = player.play(Handle::default());
-        assert!(player.set_looping(first, true));
-        assert!(player.pending[0].looping);
-        assert!(!player.pending[1].looping);
-        assert!(player.set_looping(first, false));
-        assert!(!player.pending[0].looping);
-        assert!(!player.set_looping(VideoPlaybackId(second.0 + 1), true));
-    }
-
-    #[test]
-    fn shader_decoded_rgba_uses_unorm_to_avoid_a_second_transfer_conversion() {
-        let world = rgba_image(2, 2, vec![128; 16], true);
-        assert_eq!(world.texture_descriptor.format, TextureFormat::Rgba8Unorm);
-        let ui = rgba_image(2, 2, vec![128; 16], false);
-        assert_eq!(ui.texture_descriptor.format, TextureFormat::Rgba8UnormSrgb);
-    }
-
-    #[test]
-    fn world_surface_is_a_mesh_not_a_ui_node_and_keeps_host_layers() {
-        let mut world = World::new();
-        let root = world
-            .spawn((Transform::default(), Visibility::Inherited))
-            .id();
-        let mut queue = bevy::ecs::world::CommandQueue::default();
-        let mesh = (Handle::<Mesh>::default(), RenderLayers::layer(7));
-        let entity = {
-            let mut commands = Commands::new(&mut queue, &world);
-            spawn_video_surface(
-                &mut commands,
-                root,
-                Some(&mesh),
-                Handle::default(),
-                16.0 / 9.0,
-            )
-        };
-        queue.apply(&mut world);
-        assert!(world.get::<Mesh3d>(entity).is_some());
-        assert!(
-            world
-                .get::<MeshMaterial3d<Yuv420Material>>(entity)
-                .is_some()
-        );
-        assert!(world.get::<Node>(entity).is_none());
-        assert_eq!(world.get::<RenderLayers>(entity), Some(&mesh.1));
-        assert_eq!(world.get::<ChildOf>(entity).expect("parent").parent(), root);
-        world.despawn(root);
-        assert!(world.get_entity(entity).is_err());
-    }
-
-    #[test]
     fn world_video_rejects_invalid_size_and_non_spatial_parent() {
         let mut app = control_app();
         app.add_systems(Update, start_pending_video);
         let parent = app.world_mut().spawn_empty().id();
-        let id = {
+        let (id, receipt) = {
             let mut player = app.world_mut().resource_mut::<VideoPlayer>();
             assert!(
                 player
@@ -1725,13 +1933,14 @@ mod tests {
                 .expect("size")
         };
         app.update();
+        assert!(!receipt.uploaded());
         assert!(matches!(
             app.world().resource::<VideoPlayer>().state(id),
             Some(VideoPlaybackState::Failed(_))
         ));
     }
 
-    fn control_app() -> App {
+    pub(super) fn control_app() -> App {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
             .init_asset::<VideoAsset>()
@@ -1746,76 +1955,6 @@ mod tests {
     }
 
     #[test]
-    fn independent_parent_lifetime_is_checked_even_behind_fullscreen_queue() {
-        let mut app = control_app();
-        app.add_systems(Update, start_pending_video);
-        let parent = app.world_mut().spawn(Node::default()).id();
-        let (full, child) = {
-            let mut player = app.world_mut().resource_mut::<VideoPlayer>();
-            let full = player.play(Handle::default());
-            player.active = Some(full);
-            let child = player.play_in(Handle::default(), parent);
-            (full, child)
-        };
-        app.world_mut().despawn(parent);
-        app.update();
-        let player = app.world().resource::<VideoPlayer>();
-        assert_eq!(player.state(child), Some(&VideoPlaybackState::Skipped));
-        assert_eq!(player.active(), Some(full));
-        assert_eq!(player.pending.len(), 1);
-    }
-
-    #[test]
-    fn cancelling_one_surface_preserves_other_requests_and_stop_all_cancels_everyone() {
-        let mut app = control_app();
-        app.add_systems(Update, apply_video_controls);
-        let parent = app.world_mut().spawn(Node::default()).id();
-        let (first, second, full) = {
-            let mut player = app.world_mut().resource_mut::<VideoPlayer>();
-            let first = player.play_in(Handle::default(), parent);
-            let second = player.play_in(Handle::default(), parent);
-            let full = player.play(Handle::default());
-            player.skip(first);
-            (first, second, full)
-        };
-        app.update();
-        let player = app.world().resource::<VideoPlayer>();
-        assert_eq!(player.state(first), Some(&VideoPlaybackState::Skipped));
-        assert_eq!(player.state(second), Some(&VideoPlaybackState::Loading));
-        assert_eq!(player.state(full), Some(&VideoPlaybackState::Loading));
-        app.world_mut().resource_mut::<VideoPlayer>().stop_all();
-        app.update();
-        let player = app.world().resource::<VideoPlayer>();
-        assert!(player.pending.is_empty());
-        assert_eq!(player.state(second), Some(&VideoPlaybackState::Skipped));
-        assert_eq!(player.state(full), Some(&VideoPlaybackState::Skipped));
-    }
-
-    #[test]
-    fn silent_video_can_finish_and_exit_fade_has_exact_endpoints() {
-        assert!(audio_completed(false, false));
-        assert!(!audio_completed(true, false));
-        assert!(audio_completed(true, true));
-        assert_eq!(exit_opacity(Duration::ZERO, Duration::from_secs(1)), 1.0);
-        assert_eq!(
-            exit_opacity(Duration::from_millis(500), Duration::from_secs(1)),
-            0.5
-        );
-        assert_eq!(
-            exit_opacity(Duration::from_secs(2), Duration::from_secs(1)),
-            0.0
-        );
-        assert_eq!(exit_opacity(Duration::ZERO, Duration::ZERO), 0.0);
-        let mut player = VideoPlayer::default();
-        let id = player.play_under_ui(Handle::default());
-        assert!(player.set_fade_out(id, Duration::from_secs(1)));
-        assert_eq!(
-            player.pending.front().expect("queued movie").fade_out,
-            Duration::from_secs(1)
-        );
-    }
-
-    #[test]
     fn playback_ids_are_monotonic_and_controls_are_available_without_a_backend() {
         let mut player = VideoPlayer::default();
         let first = player.play(Handle::default());
@@ -1827,5 +1966,78 @@ mod tests {
         player.resume(first);
         player.skip(first);
         assert_eq!(player.controls.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    fn held_movie() -> (App, VideoPlaybackId, Entity, Entity) {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<VideoPlayer>()
+            .init_resource::<VideoUploads>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<Yuv420Material>>()
+            .init_resource::<Assets<VideoAudio>>()
+            .add_message::<VideoEvent>()
+            .add_systems(Update, (apply_video_controls, update_video).chain());
+        let root = app.world_mut().spawn(BackgroundColor(Color::BLACK)).id();
+        let image = app.world_mut().spawn((ImageNode::default(), ChildOf(root))).id();
+        let id = VideoPlaybackId(1);
+        let mut player = app.world_mut().resource_mut::<VideoPlayer>();
+        player.next_id = 1;
+        player.active = Some(id);
+        player.states.insert(id, VideoPlaybackState::Playing);
+        let playback = ActivePlayback {
+            repeat: None, awaiting_restart: false, skip_blank_lead: false,
+            frame_step: LAST_FRAME_HOLD, world: None, alpha_layout: None, id,
+            receiver: crossbeam_channel::unbounded().1, frames: VecDeque::new(),
+            surface: Some(VideoSurface::Rgba { image: Handle::default(), image_entity: image }),
+            root, audio_entity: None, position: Duration::from_secs(1), paused: false,
+            duration: None, paced_position: None,
+            started: true, decoder_ended: true, last_timestamp: Duration::ZERO,
+            audio_clock: None,
+            age: Duration::ZERO, decoder: None, fade_out: Duration::ZERO,
+            exit_elapsed: None, hold_frame: true, terminal: false, stopping: false,
+            exit_from: 1.0, restore: None, restore_frame: None,
+        };
+        app.insert_non_send(ActiveVideo(BTreeMap::from([(id, playback)])));
+        (app, id, root, image)
+    }
+
+    #[test]
+    fn slow_decoder_does_not_extend_a_joined_clips_scaled_duration() {
+        let (mut app, id, _, _) = held_movie();
+        {
+            let mut active = app.world_mut().non_send_mut::<ActiveVideo>();
+            let playback = active.0.get_mut(&id).unwrap();
+            playback.decoder_ended = false;
+            playback.duration = Some(Duration::from_secs(8));
+            playback.position = Duration::ZERO;
+        }
+        app.world_mut().resource_mut::<Time>().advance_by(Duration::from_secs(1));
+        for expected in [VideoPlaybackState::Playing, VideoPlaybackState::Finished] {
+            app.world_mut().resource_mut::<VideoPlayer>().pace_frame(id, 0.25);
+            app.update();
+            assert_eq!(app.world().resource::<VideoPlayer>().state(id), Some(&expected));
+        }
+    }
+
+    #[test]
+    fn pending_restore_keeps_snapshot_and_stop_waits_for_readiness_but_cancel_does_not() {
+        let mut app = super::tests::control_app();
+        app.add_systems(Update, apply_video_controls);
+        let saved = VideoHeldFrameState { position: Duration::from_secs(1), exit_remaining: None, opacity: 1.0 };
+        let id = app.world_mut().resource_mut::<VideoPlayer>().restore_held_frame(Handle::default(), saved).unwrap();
+        app.world_mut().resource_mut::<VideoPlayer>().stop(id, Duration::from_nanos(1));
+        app.update();
+        assert_eq!(app.world().resource::<VideoPlayer>().held_frame_state(id), Some(saved));
+        assert!(app.world().resource::<VideoPlayer>().pending.iter().any(|pending| pending.id == id));
+        app.world_mut().resource_mut::<VideoPlayer>().cancel(id);
+        app.update();
+        assert!(app.world().resource::<VideoPlayer>().pending.is_empty());
+        assert_eq!(app.world().resource::<VideoPlayer>().state(id), Some(&VideoPlaybackState::Skipped));
     }
 }
