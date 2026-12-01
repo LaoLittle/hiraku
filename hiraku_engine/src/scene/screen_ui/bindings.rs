@@ -529,18 +529,37 @@ pub(crate) fn update_ui_reactive_bindings(
             binding.rendered_revision = revision;
             continue;
         }
-        match evaluator.evaluate(&binding.expression, &models) {
-            Ok(hiraku_script::Value::String(value)) => {
-                if let Some(mut rich) = rich {
-                    if rich.source != value {
-                        rich.source = value;
+        let rendered = match evaluator.evaluate(&binding.expression, &models) {
+            Ok(hiraku_script::Value::String(value)) => Some(value),
+            Ok(hiraku_script::Value::TextTemplate(template)) => {
+                match crate::script::text::render(&template, &models.localization) {
+                    Ok((_, value)) => Some(value),
+                    Err(error) => {
+                        crate::script::emit_script_diagnostic(
+                            "reactive UI text failed",
+                            &error.to_string(),
+                        );
+                        None
                     }
-                } else if text.0 != value {
-                    text.0 = value;
                 }
             }
-            Ok(value) => report_ui_value_error("Reactive UI text", "String", &value),
-            Err(error) => error.report_property("reactive UI text failed"),
+            Ok(value) => {
+                report_ui_value_error("Reactive UI text", "String or TextTemplate", &value);
+                None
+            }
+            Err(error) => {
+                error.report_property("reactive UI text failed");
+                None
+            }
+        };
+        if let Some(value) = rendered {
+            if let Some(mut rich) = rich {
+                if rich.source != value {
+                    rich.source = value;
+                }
+            } else if text.0 != value {
+                text.0 = value;
+            }
         }
         binding.rendered_revision = revision;
     }

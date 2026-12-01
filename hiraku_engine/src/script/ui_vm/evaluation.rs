@@ -1018,7 +1018,7 @@ pub(crate) fn reactive_binding<T>(
             }
             None
         },
-        ["profile", "storage", "preferences", "clock", "fonts"]
+        ["profile", "storage", "preferences", "clock", "fonts", "localization"]
             .into_iter()
             .map(|service| format!("\0service/{service}")),
     );

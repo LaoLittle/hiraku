@@ -561,8 +561,16 @@ fn materialize_node(
             let (text, reactive) = match binding {
                 HksBindable::Value(value) => (resolve_ui_text(value, context)?, None),
                 HksBindable::Binding(binding) => {
-                    let reactive = reactive_binding(&binding, program, context, registry);
+                    let mut reactive = reactive_binding(&binding, program, context, registry);
                     let value = evaluate_binding_value(&reactive, registry, context)?;
+                    if matches!(value, Value::TextTemplate(_)) {
+                        let key = "\0service/localization".to_owned();
+                        reactive.dependencies.insert(key.clone());
+                        reactive.globals.insert(
+                            key,
+                            Value::Int(context.values.service_revision("localization") as i64),
+                        );
+                    }
                     let value = TextTemplate::from_hks_value(&value)
                         .map_err(|error| UiVmError::Invalid(error.to_string()))?;
                     (resolve_ui_text(value, context)?, Some(reactive))

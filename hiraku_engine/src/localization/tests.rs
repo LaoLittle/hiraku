@@ -78,34 +78,69 @@ fn story_effects_stay_original_while_presentation_translates_frozen_values_and_f
 #[test]
 fn ui_reads_and_assigns_the_language_property_and_translates_ui_text() {
     use crate::{script::ui::{UiContext, evaluate_ui_component_named_with_args, evaluate_ui_callback_with_args}, ui::{ScreenNode, UiCallback, UiEffect, UiModels}};
-    let (_directory, vfs) = project(Some("id,original,zh-TW\nstart,开始,開始\n"));
+    let (_directory, vfs) = project(Some("id,original,zh-TW\nstart,开始,開始\nslot,存档 #env.number,存檔 #env.number\n"));
     let mut models = UiModels::default();
     models.set_localization(Localization::load(&vfs, Some("zh-TW"), None).unwrap());
     let mut context = UiContext::default();
     context.update_models(&models);
     let screen = evaluate_ui_component_named_with_args("memory://lang.ui.hks", r#"import ui.widgets.*
+        global var number = 19
+        fn slot(label: TextTemplate) -> UiNode { text(label) }
         canvas { column {
             text(@id("start") "开始")
             text(localization.lang)
+            slot(@id("slot") "存档 #env.number")
             button { text(item(localization.languages(), 1).name) }.onClick { localization.lang = "zh-CN" }
         } }"#,
         context, &Default::default(), &Default::default(), &[crate::state::StoredValue::Map(Default::default())]).unwrap();
     let mut texts = Vec::new();
+    let mut reactive_slot = None;
     let mut callback = None;
-    fn visit<'a>(nodes: &'a [ScreenNode], texts: &mut Vec<&'a str>, callback: &mut Option<&'a UiCallback>) {
+    fn visit<'a>(
+        nodes: &'a [ScreenNode],
+        texts: &mut Vec<&'a str>,
+        reactive_slot: &mut Option<&'a crate::ui::PropertyComputation>,
+        callback: &mut Option<&'a UiCallback>,
+    ) {
         for node in nodes {
             match node {
-                ScreenNode::Text(text) => texts.push(text.text.as_str()),
-                ScreenNode::Button(button) => { *callback = button.on_click.as_ref(); visit(&button.children, texts, callback) }
-                ScreenNode::Column(column) | ScreenNode::Row(column) => visit(&column.children, texts, callback),
+                ScreenNode::Text(text) => {
+                    texts.push(text.text.as_str());
+                    if texts.len() == 3 {
+                        *reactive_slot = text.reactive_text.as_ref();
+                    }
+                }
+                ScreenNode::Button(button) => { *callback = button.on_click.as_ref(); visit(&button.children, texts, reactive_slot, callback) }
+                ScreenNode::Column(column) | ScreenNode::Row(column) => visit(&column.children, texts, reactive_slot, callback),
                 _ => {}
             }
         }
     }
-    visit(&screen.children, &mut texts, &mut callback);
-    assert_eq!(texts, ["開始", "zh-TW", "繁體中文"]);
+    visit(&screen.children, &mut texts, &mut reactive_slot, &mut callback);
+    let plain = |markup: &str| hiraku_text::parse(markup).unwrap().text;
+    assert_eq!(texts[0], "開始");
+    assert_eq!(texts[1], "zh-TW");
+    assert_eq!(plain(texts[2]), "存檔 19");
+    assert_eq!(texts[3], "繁體中文");
     let (effects, _) = evaluate_ui_callback_with_args(callback.unwrap(), &Default::default(), &models, vec![]).unwrap();
     assert_eq!(effects, [UiEffect::SetPreference(crate::storage::PreferenceChange::Language("zh-CN".into()))]);
+
+    let mut app = App::new();
+    app.insert_resource(models);
+    app.add_systems(Update, crate::scene::screen_ui::update_ui_reactive_bindings);
+    let entity = app.world_mut().spawn((
+        Text::new(String::new()),
+        crate::ui::UiReactiveTextBinding {
+            expression: reactive_slot.expect("reactive template text").clone(),
+            rendered_revision: u64::MAX,
+        },
+    )).id();
+    app.update();
+    assert_eq!(plain(&app.world().get::<Text>(entity).unwrap().0), "存檔 19");
+    app.world_mut().resource_mut::<UiModels>()
+        .set_localization(Localization::load(&vfs, Some("zh-CN"), None).unwrap());
+    app.update();
+    assert_eq!(plain(&app.world().get::<Text>(entity).unwrap().0), "存档 19");
 }
 
 #[test]
