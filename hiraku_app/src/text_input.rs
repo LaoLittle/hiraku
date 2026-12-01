@@ -11,12 +11,15 @@ pub struct HirakuTextInputPlugin;
 
 impl Plugin for HirakuTextInputPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, bridge_text_input);
+        app.add_systems(PreUpdate, bridge_text_input
+            .in_set(hiraku_engine::input::HirakuHostInput)
+            .after(bevy::input::InputSystems));
     }
 }
 
 fn bridge_text_input(
     focus: Res<HirakuTextFocus>,
+    navigation: Option<Res<hiraku_engine::input::HirakuKeyboardFocus>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut keyboard: MessageReader<KeyboardInput>,
     mut ime: MessageReader<Ime>,
@@ -58,6 +61,7 @@ fn bridge_text_input(
             continue;
         }
         let command = match event.key_code {
+            KeyCode::Tab if navigation.is_some() => None,
             KeyCode::KeyA if shortcut => Some(HirakuTextInput::SelectAll),
             _ if shortcut => None,
             KeyCode::Backspace => Some(HirakuTextInput::Backspace),

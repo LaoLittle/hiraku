@@ -17,8 +17,13 @@ use hiraku_engine::{
 const PRESENTATION_LAYER: usize = 31;
 
 mod display;
+mod gamepad;
+mod mouse_shortcuts;
 mod platform;
+mod shortcuts;
 pub mod text_input;
+mod touch;
+mod touch_capability;
 
 #[derive(Component)]
 struct CanvasPresentation;
@@ -26,8 +31,8 @@ struct CanvasPresentation;
 #[derive(Component)]
 struct PresentationCamera;
 
-/// Presents Hiraku's fixed-resolution canvas in a window and forwards Bevy physical pointer
-/// picking into the engine's virtual pointer boundary.
+/// Presents the fixed-resolution canvas in the primary window and forwards picked
+/// mouse input and ordered touchscreen contacts to the engine's pointer boundary.
 pub struct HirakuPresentationPlugin;
 
 /// Wakes reactive window runners for asynchronous GPU pipeline work. Embeddings
@@ -45,23 +50,37 @@ impl Plugin for HirakuPresentationPlugin {
         if !app.is_plugin_added::<HirakuRenderWakePlugin>() {
             app.add_plugins(HirakuRenderWakePlugin);
         }
+        platform::exit::register(app);
         app.insert_resource(SpritePickingSettings {
             require_markers: true,
             picking_mode: SpritePickingMode::BoundingBox,
         })
         .add_plugins(text_input::HirakuTextInputPlugin)
-        .add_systems(Update, (present_hiraku_canvas, bridge_host_actions))
+        .init_resource::<shortcuts::CanvasMouse>()
+        .init_resource::<hiraku_engine::input::shortcut::ClickModifiers>()
+        .add_systems(First, shortcuts::flush.in_set(hiraku_engine::input::HirakuHostInput))
+        .add_systems(PreUpdate, shortcuts::collect.after(bevy::input::InputSystems)
+            .before(bridge_host_actions).before(bevy::picking::PickingSystems::Hover))
+        .add_systems(Last, shortcuts::wake)
+        .add_systems(Update, present_hiraku_canvas)
+        .add_systems(Last, display::pointer.run_if(resource_exists::<hiraku_engine::UserSettings>))
+        .add_systems(PreUpdate, touch_capability::update.run_if(resource_exists::<hiraku_engine::UserSettings>))
+        .add_systems(First, touch::forward.in_set(hiraku_engine::input::HirakuHostInput))
+        .add_systems(PreUpdate, (bridge_host_actions, bridge_device_presses)
+            .chain().in_set(hiraku_engine::input::HirakuHostInput)
+            .after(bevy::input::InputSystems))
         .add_systems(
             Update,
             display::apply_preferences.run_if(resource_exists::<hiraku_engine::UserSettings>),
         );
 
-        app.add_systems(Last, android_exit);
+        #[cfg(target_os = "android")]
+        app.add_systems(Last, android_exit.after(hiraku_engine::runtime_control::RuntimeExitSystems));
     }
 }
 
-pub fn run_app(config: RuntimeLaunchConfig) {
-    build_app(config).run();
+pub fn run_app(config: RuntimeLaunchConfig) -> AppExit {
+    build_app(config).run()
 }
 
 pub fn build_app(config: RuntimeLaunchConfig) -> App {
@@ -78,6 +97,8 @@ pub fn build_app(config: RuntimeLaunchConfig) -> App {
                 ..default()
             })
             .set(WindowPlugin {
+                close_when_requested: false,
+                exit_condition: bevy::window::ExitCondition::DontExit,
                 primary_window: Some(Window {
                     title: window_title,
                     present_mode: bevy::window::PresentMode::AutoVsync,
@@ -97,25 +118,64 @@ fn bridge_host_actions(
     keys: Res<ButtonInput<KeyCode>>,
     mut actions: MessageWriter<HirakuActionInput>,
     focus: Res<hiraku_engine::input::HirakuTextFocus>,
+    navigation: Option<Res<hiraku_engine::input::HirakuKeyboardFocus>>,
+    mut confirm: Local<gamepad::ConfirmOwners>,
+    mut controller: gamepad::ControllerInput,
     windows: Query<&Window>,
     mut was_fast_forward_held: Local<bool>,
 ) {
-    let held = focus.0.is_none()
-        && windows.iter().any(|window| window.focused)
-        && keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
-    if held != *was_fast_forward_held {
-        actions.write(HirakuActionInput(HirakuAction::FastForwardHeld(held)));
-        *was_fast_forward_held = held;
+    let ctrl = [KeyCode::ControlLeft, KeyCode::ControlRight];
+    let window_focused = windows.iter().any(|window| window.focused);
+    let may_hold = focus.0.is_none() && window_focused;
+    let (trigger_held, trigger_down) = controller.skip_trigger();
+    if *was_fast_forward_held && (!may_hold || !(keys.any_pressed(ctrl) || trigger_held)) {
+        actions.write(HirakuActionInput(HirakuAction::FastForwardHeld(false)));
+        *was_fast_forward_held = false;
+    }
+    if !*was_fast_forward_held && may_hold && (keys.any_just_pressed(ctrl) || trigger_down) && (keys.any_pressed(ctrl) || trigger_held) {
+        actions.write(HirakuActionInput(HirakuAction::FastForwardHeld(true)));
+        *was_fast_forward_held = true;
+    }
+    use hiraku_engine::input::FocusCommand;
+    let confirm_keys = [KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space];
+    if !may_hold || !keys.any_pressed(confirm_keys) { confirm.keyboard(false, &mut actions); }
+    controller.route(window_focused, focus.0.is_some(), hiraku_engine::input::shortcut::Modifiers::from_keys(&keys), &mut confirm, &mut actions);
+    let modified = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight,
+        KeyCode::AltLeft, KeyCode::AltRight, KeyCode::SuperLeft, KeyCode::SuperRight]);
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    if navigation.is_some() && window_focused && !modified && keys.just_pressed(KeyCode::Tab) {
+        actions.write(HirakuActionInput(HirakuAction::Focus(
+            if shift { FocusCommand::Previous } else { FocusCommand::Next })));
+        return;
     }
     if focus.0.is_some() {
+        if keys.get_just_pressed().next().is_some() {
+            actions.write(HirakuActionInput(HirakuAction::InterruptFastForward));
+        }
         return;
     }
     if keys.just_pressed(KeyCode::Escape) {
         actions.write(HirakuActionInput(HirakuAction::Back));
         return;
     }
-    if keys.any_just_pressed([KeyCode::Enter, KeyCode::Space]) {
+    if navigation.is_some() {
+        if !may_hold { return; }
+        let command = if !modified && !shift {
+            [(KeyCode::ArrowLeft, FocusCommand::Left), (KeyCode::ArrowRight, FocusCommand::Right),
+             (KeyCode::ArrowUp, FocusCommand::Up), (KeyCode::ArrowDown, FocusCommand::Down)]
+                .into_iter().find_map(|(key, direction)| keys.just_pressed(key).then_some(direction))
+                .or_else(|| keys.any_just_pressed(confirm_keys).then_some(FocusCommand::Confirm))
+        } else { None };
+        if let Some(command) = command {
+            if command == FocusCommand::Confirm { confirm.keyboard(true, &mut actions); }
+            else { actions.write(HirakuActionInput(HirakuAction::Focus(command))); }
+            return;
+        }
+    }
+    let mut mapped = false;
+    if navigation.is_none() && keys.any_just_pressed([KeyCode::Enter, KeyCode::Space]) {
         actions.write(HirakuActionInput(HirakuAction::NextDialogue));
+        mapped = true;
     }
     for (key, index) in [
         (KeyCode::Digit1, 0),
@@ -139,7 +199,48 @@ fn bridge_host_actions(
     ] {
         if keys.just_pressed(key) {
             actions.write(HirakuActionInput(HirakuAction::Choice(index)));
+            mapped = true;
         }
+    }
+    if !mapped && keys.get_just_pressed().any(|key| !ctrl.contains(key)) {
+        actions.write(HirakuActionInput(HirakuAction::InterruptFastForward));
+    }
+}
+
+fn bridge_device_presses(
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    shortcuts: hiraku_engine::input::shortcut::ShortcutRouter,
+    mut wheels: MessageReader<bevy::input::mouse::MouseWheel>,
+    touches: Res<Touches>,
+    gamepads: Query<&Gamepad>,
+    navigation: Option<Res<hiraku_engine::input::HirakuGamepadNavigation>>,
+    mut actions: MessageWriter<HirakuActionInput>,
+) {
+    use hiraku_engine::input::shortcut::{Modifiers, ShortcutKey};
+    // A bound secondary click decides on release whether to stop skip or hide
+    // the printer. Interrupting on press would perform BOTH actions.
+    let interrupted = buttons.get_just_pressed().any(|button| {
+        let key = match button {
+            MouseButton::Right => ShortcutKey::MouseRight,
+            MouseButton::Middle => ShortcutKey::MouseMiddle,
+            _ => return true,
+        };
+        let mods = keys.as_deref().map(Modifiers::from_keys).unwrap_or_default();
+        shortcuts.target(key, mods).is_none()
+    });
+    let scrolled = wheels.read().fold(false, |moved, wheel| moved || wheel.x != 0.0 || wheel.y != 0.0);
+    if scrolled || interrupted || touches.any_just_pressed()
+        || gamepads.iter().any(|pad| pad.get_just_pressed().any(|&button| {
+            // Preserve the legacy physical-press interruption policy unless
+            // this project explicitly assigned controller skip controls.
+            if !navigation.as_ref().is_some_and(|nav| nav.right_trigger_skips) { return true; }
+            if button == GamepadButton::RightTrigger2 { return false; }
+            let mods = keys.as_deref().map(Modifiers::from_keys).unwrap_or_default();
+            shortcuts.target(ShortcutKey::Gamepad(button), mods).is_none()
+        }))
+    {
+        actions.write(HirakuActionInput(HirakuAction::InterruptFastForward));
     }
 }
 
@@ -168,8 +269,10 @@ fn forward_pointer(
     phase: HirakuPointerPhase,
     targets: &Query<&GlobalTransform, With<CanvasPresentation>>,
     canvas: &Option<Res<HirakuCanvas>>,
-    output: &mut MessageWriter<HirakuPointerInput>,
+    output: &mut shortcuts::CanvasMouse,
 ) -> bool {
+    // Physical touches are forwarded from ordered window events, not hit-test observations.
+    if matches!(pointer_id, PointerId::Touch(_)) { return false; }
     let (Some(pointer), Some(canvas), Ok(transform)) = (
         host_pointer_id(pointer_id),
         canvas.as_ref(),
@@ -188,7 +291,7 @@ fn forward_canvas_move(
     mut event: On<PointerMove>,
     targets: Query<&GlobalTransform, With<CanvasPresentation>>,
     canvas: Option<Res<HirakuCanvas>>,
-    mut output: MessageWriter<HirakuPointerInput>,
+    mut output: ResMut<shortcuts::CanvasMouse>,
 ) {
     if forward_pointer(
         event.pointer.id,
@@ -207,7 +310,7 @@ fn forward_canvas_press(
     mut event: On<PointerPress>,
     targets: Query<&GlobalTransform, With<CanvasPresentation>>,
     canvas: Option<Res<HirakuCanvas>>,
-    mut output: MessageWriter<HirakuPointerInput>,
+    mut output: ResMut<shortcuts::CanvasMouse>,
 ) {
     if event.button == PointerButton::Primary
         && forward_pointer(
@@ -228,7 +331,7 @@ fn forward_canvas_release(
     mut event: On<PointerRelease>,
     targets: Query<&GlobalTransform, With<CanvasPresentation>>,
     canvas: Option<Res<HirakuCanvas>>,
-    mut output: MessageWriter<HirakuPointerInput>,
+    mut output: ResMut<shortcuts::CanvasMouse>,
 ) {
     if event.button == PointerButton::Primary
         && forward_pointer(
@@ -250,6 +353,8 @@ fn forward_canvas_scroll(
     targets: Query<&GlobalTransform, With<CanvasPresentation>>,
     canvas: Option<Res<HirakuCanvas>>,
     mut output: MessageWriter<HirakuScrollInput>,
+    mut shortcuts: mouse_shortcuts::WheelShortcuts,
+    mut commands: Commands,
 ) {
     let (Some(pointer), Some(canvas), Ok(transform)) = (
         host_pointer_id(event.pointer.id),
@@ -261,6 +366,10 @@ fn forward_canvas_scroll(
     let Some(uv) = canvas_uv(&event.hit, transform, canvas.size.as_vec2()) else {
         return;
     };
+    if event.pointer.id == PointerId::Mouse && shortcuts.handle(&event, &mut commands) {
+        event.propagate(false);
+        return;
+    }
     output.write(HirakuScrollInput {
         pointer,
         uv,
@@ -277,7 +386,7 @@ fn forward_canvas_cancel(
     mut event: On<PointerCancel>,
     targets: Query<&GlobalTransform, With<CanvasPresentation>>,
     canvas: Option<Res<HirakuCanvas>>,
-    mut output: MessageWriter<HirakuPointerInput>,
+    mut output: ResMut<shortcuts::CanvasMouse>,
 ) {
     if forward_pointer(
         event.pointer.id,
@@ -292,40 +401,26 @@ fn forward_canvas_cancel(
     }
 }
 
-fn forward_canvas_out(
-    mut event: On<PointerOut>,
-    targets: Query<&GlobalTransform, With<CanvasPresentation>>,
-    canvas: Option<Res<HirakuCanvas>>,
-    mut output: MessageWriter<HirakuPointerInput>,
-) {
-    if matches!(event.pointer.id, PointerId::Touch(_))
-        && forward_pointer(
-            event.pointer.id,
-            event.event_target(),
-            &event.hit,
-            HirakuPointerPhase::Cancel,
-            &targets,
-            &canvas,
-            &mut output,
-        )
-    {
-        event.propagate(false);
-    }
-}
 
 fn present_hiraku_canvas(
     mut commands: Commands,
     canvas: Option<Res<HirakuCanvas>>,
     presentation: Query<(), With<CanvasPresentation>>,
+    mut cameras: Query<&mut Projection, With<PresentationCamera>>,
 ) {
+    let Some(canvas) = canvas else { return };
     if !presentation.is_empty() {
+        if canvas.is_changed() && let Ok(mut lens) = cameras.single_mut()
+            && let Projection::Orthographic(ortho) = lens.as_mut() {
+            ortho.scaling_mode = ScalingMode::AutoMin { min_width: canvas.size.x as f32, min_height: canvas.size.y as f32 };
+        }
         return;
     }
-    let Some(canvas) = canvas else { return };
     let layer = RenderLayers::layer(PRESENTATION_LAYER);
     let surface = commands
         .spawn((
             CanvasPresentation,
+            mouse_shortcuts::Captures::default(),
             Sprite::from_image(canvas.image.clone()),
             Pickable::default(),
             layer.clone(),
@@ -333,11 +428,15 @@ fn present_hiraku_canvas(
         .id();
     commands
         .entity(surface)
+        .observe(mouse_shortcuts::press)
+        .observe(mouse_shortcuts::motion)
+        .observe(mouse_shortcuts::release)
+        .observe(mouse_shortcuts::leave)
+        .observe(mouse_shortcuts::cancel)
         .observe(forward_canvas_move)
         .observe(forward_canvas_press)
         .observe(forward_canvas_release)
         .observe(forward_canvas_cancel)
-        .observe(forward_canvas_out)
         .observe(forward_canvas_scroll);
     commands.spawn((
         PresentationCamera,
@@ -358,12 +457,13 @@ fn present_hiraku_canvas(
     ));
 }
 
-fn android_exit(exit_reader: MessageReader<AppExit>) {
-    if !exit_reader.is_empty() {
-        #[cfg(target_os = "android")]
-        {
-            std::process::exit(0);
-        }
+#[cfg(target_os = "android")]
+fn android_exit(mut exit_reader: MessageReader<AppExit>) {
+    if let Some(exit) = exit_reader.read().cloned()
+        .reduce(|previous, next| if previous.is_error() { previous } else { next })
+    {
+        let code = match exit { AppExit::Success => 0, AppExit::Error(code) => i32::from(code.get()) };
+        std::process::exit(code);
     }
 }
 
@@ -384,6 +484,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overlapping_switch_confirm_sources_emit_one_press_and_one_release() {
+        use bevy::input::{ButtonState, gamepad::GamepadButtonStateChangedEvent};
+        use hiraku_engine::input::{FocusCommand, HirakuGamepadNavigation, HirakuTextFocus};
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>().init_resource::<HirakuTextFocus>()
+            .insert_resource(HirakuGamepadNavigation { nintendo_confirm_east: true, left_trigger_confirms: true, ..default() })
+            .add_message::<GamepadButtonStateChangedEvent>().add_message::<HirakuActionInput>()
+            .add_systems(Update, bridge_host_actions);
+        app.world_mut().spawn(Window { focused: true, ..default() });
+        let pad = app.world_mut().spawn((Gamepad::default(), Name::new("Nintendo Switch Pro Controller"))).id();
+        let mut reader = bevy::ecs::message::MessageCursor::<HirakuActionInput>::default();
+        let mut send = |button, state| {
+            app.world_mut().write_message(GamepadButtonStateChangedEvent::new(pad, button, state));
+            app.update();
+            reader.read(app.world().resource::<Messages<HirakuActionInput>>()).map(|e| e.0).collect::<Vec<_>>()
+        };
+        use ButtonState::{Pressed, Released};
+        assert_eq!(send(GamepadButton::East, Pressed), [HirakuAction::Focus(FocusCommand::Confirm)]);
+        assert!(send(GamepadButton::LeftTrigger2, Pressed).is_empty());
+        assert!(send(GamepadButton::East, Released).is_empty());
+        assert_eq!(send(GamepadButton::LeftTrigger2, Released), [HirakuAction::Focus(FocusCommand::Release)]);
+        assert_eq!(send(GamepadButton::South, Pressed), [HirakuAction::Back]);
+    }
+
+    #[test]
     fn escape_forwards_only_back_and_leaves_text_cancel_to_the_editor() {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>()
@@ -402,22 +527,60 @@ mod tests {
         assert_eq!(actions, vec![HirakuAction::Back]);
         let field = app.world_mut().spawn_empty().id();
         app.world_mut().resource_mut::<hiraku_engine::input::HirakuTextFocus>().0 = Some(field);
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(KeyCode::Escape);
         app.update();
-        assert_eq!(reader.read(app.world().resource::<Messages<HirakuActionInput>>()).count(), 0);
+        assert_eq!(
+            reader.read(app.world().resource::<Messages<HirakuActionInput>>())
+                .map(|event| event.0).collect::<Vec<_>>(),
+            [HirakuAction::InterruptFastForward],
+        );
     }
+
+    #[test]
+    fn unmapped_press_interrupts_ctrl_without_rearming_on_focus_return() {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<hiraku_engine::input::HirakuTextFocus>()
+            .add_message::<HirakuActionInput>()
+            .add_systems(PreUpdate, bridge_host_actions);
+        let window = app.world_mut().spawn(Window { focused: true, ..default() }).id();
+        let mut reader = bevy::ecs::message::MessageCursor::<HirakuActionInput>::default();
+        let mut frame = |app: &mut App| {
+            app.update();
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+            reader.read(app.world().resource::<Messages<HirakuActionInput>>())
+                .map(|event| event.0).collect::<Vec<_>>()
+        };
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ControlLeft);
+        assert_eq!(frame(&mut app), [HirakuAction::FastForwardHeld(true)]);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyQ);
+        assert_eq!(frame(&mut app), [HirakuAction::InterruptFastForward]);
+        assert!(frame(&mut app).is_empty());
+        app.world_mut().resource_mut::<hiraku_engine::input::HirakuTextFocus>().0 = Some(window);
+        assert_eq!(frame(&mut app), [HirakuAction::FastForwardHeld(false)]);
+        app.world_mut().resource_mut::<hiraku_engine::input::HirakuTextFocus>().0 = None;
+        assert!(frame(&mut app).is_empty());
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::ControlLeft);
+        assert!(frame(&mut app).is_empty());
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ControlRight);
+        assert_eq!(frame(&mut app), [HirakuAction::FastForwardHeld(true)]);
+    }
+
     use bevy::{
         camera::NormalizedRenderTarget,
         picking::{backend::HitData, pointer::Location},
     };
 
     #[test]
-    fn canvas_touch_move_and_cancel_preserve_identity_and_uv() {
+    fn picking_does_not_duplicate_raw_window_touches() {
         let mut app = App::new();
         app.insert_resource(HirakuCanvas {
             image: Handle::default(),
             size: UVec2::new(800, 600),
         })
-        .add_message::<HirakuPointerInput>();
+        .init_resource::<shortcuts::CanvasMouse>();
         let surface = app
             .world_mut()
             .spawn((CanvasPresentation, GlobalTransform::IDENTITY))
@@ -451,19 +614,7 @@ mod tests {
                 hit: hit.clone(),
             });
         }
-        let events = app
-            .world_mut()
-            .resource_mut::<Messages<HirakuPointerInput>>()
-            .drain()
-            .collect::<Vec<_>>();
-        assert_eq!(events.len(), 4);
-        for (pair, id) in events.chunks_exact(2).zip([0, u64::MAX]) {
-            assert_eq!(pair[0].pointer, HirakuPointerId::Touch(id));
-            assert_eq!(pair[1].pointer, HirakuPointerId::Touch(id));
-            assert_eq!(pair[0].phase, HirakuPointerPhase::Move);
-            assert_eq!(pair[1].phase, HirakuPointerPhase::Cancel);
-            assert_eq!(pair[0].uv, Vec2::new(0.75, 0.25));
-        }
+        assert!(app.world().resource::<shortcuts::CanvasMouse>().is_empty());
     }
 
     #[test]

@@ -27,6 +27,19 @@ fn extract_wake(
     })));
 }
 
+fn install_storage_wake(
+    proxy: Option<Res<EventLoopProxyWrapper>>,
+    mut installed: Local<bool>,
+) {
+    if *installed { return; }
+    let Some(proxy) = proxy else { return };
+    let proxy = (**proxy).clone();
+    hiraku_storage::set_runtime_waker(Some(std::sync::Arc::new(move || {
+        let _ = proxy.send_event(WinitUserEvent::WakeUp);
+    })));
+    *installed = true;
+}
+
 #[derive(Default)]
 struct PipelineWakeState {
     was_pending: bool,
@@ -56,6 +69,8 @@ fn wake_pipeline_work(
 }
 
 pub(crate) fn register(app: &mut App) {
+    super::deadline::register(app);
+    app.add_systems(First, install_storage_wake);
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render
             .add_systems(ExtractSchedule, extract_wake)
