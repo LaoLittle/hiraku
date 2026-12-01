@@ -17,6 +17,13 @@ pub(crate) fn android_archive(path: &Path) -> Option<hiraku_hdp::Archive> {
     android::selected_archive(path)
 }
 
+pub(super) fn exists(root: &Path, path: &Path) -> bool {
+    #[cfg(target_os = "android")]
+    return android::read(root, path).is_ok();
+    #[cfg(not(target_os = "android"))]
+    root.join(path).is_file()
+}
+
 pub(super) fn read(root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
     #[cfg(target_os = "android")]
     return android::read(root, path);

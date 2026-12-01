@@ -2,96 +2,90 @@ use hiraku_script::{ObjectHeap, bhson};
 use serde::{Deserialize, Serialize};
 
 use super::StorageError;
-use crate::{script::StoryRuntimeSnapshot, state::ScriptCallFrameSnapshot};
+use crate::script::story::StoryRuntimeSnapshot;
 
 mod tables;
 
+type SeekPoints = Vec<std::sync::Arc<crate::state::SaveGameData>>;
+
+#[cfg(test)]
 #[derive(Serialize, Deserialize)]
 struct SharedSnapshots {
     heaps: Vec<ObjectHeap>,
     references: Vec<u32>,
     current: Option<StoryRuntimeSnapshot>,
-    callers: Vec<ScriptCallFrameSnapshot>,
     history: Vec<crate::state::HistoryRecord>,
+    points: SeekPoints,
     text_contexts: Vec<std::sync::Arc<hiraku_text::template::TextSnapshot>>,
     text_references: Vec<u32>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PreparedSnapshots {
+    tables: tables::Tables,
+}
+
+impl PreparedSnapshots {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>, StorageError> {
+        bhson::to_vec_with_limits(&self.tables, crate::storage::payload::BHSON_LIMITS).map_err(|error| {
+            StorageError::InvalidSave(format!("failed to encode execution snapshots: {error}"))
+        })
+    }
+}
+
+#[cfg(test)]
 fn visit_heaps(
     current: &mut Option<StoryRuntimeSnapshot>,
-    callers: &mut [ScriptCallFrameSnapshot],
     history: &mut [crate::state::HistoryRecord],
+    points: &mut [std::sync::Arc<crate::state::SaveGameData>],
     visitor: &mut impl FnMut(&mut ObjectHeap),
 ) {
     if let Some(current) = current {
         current.visit_heaps(visitor);
     }
-    for caller in callers {
-        caller.snapshot.visit_heaps(visitor);
-    }
-    for record in history {
-        if let Some(checkpoint) = &mut record.checkpoint {
-            let checkpoint = std::sync::Arc::make_mut(checkpoint);
-            visit_heaps(
-                &mut checkpoint.vm_snapshot,
-                &mut checkpoint.script_call_stack,
-                &mut [],
-                visitor,
-            );
+    for checkpoint in history.iter_mut().filter_map(|r| r.checkpoint.as_mut()).chain(points) {
+        if let Some(snapshot) = &mut std::sync::Arc::make_mut(checkpoint).vm_snapshot {
+            snapshot.visit_heaps(visitor);
         }
     }
 }
 
+fn admit_snapshots(
+    current: &Option<StoryRuntimeSnapshot>,
+    history: &[crate::state::HistoryRecord],
+    points: &[std::sync::Arc<crate::state::SaveGameData>],
+) -> Result<(), StorageError> {
+    let checkpoints = history.iter().filter_map(|r| r.checkpoint.as_ref()).chain(points);
+    for snapshot in current.iter().chain(checkpoints.filter_map(|c| c.vm_snapshot.as_ref())) {
+        snapshot.admit_resources().map_err(|error| {
+            StorageError::InvalidSave(format!("invalid execution snapshot resources: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) fn encode(
     current: &Option<StoryRuntimeSnapshot>,
-    callers: &[ScriptCallFrameSnapshot],
     history: &[crate::state::HistoryRecord],
+    points: &[std::sync::Arc<crate::state::SaveGameData>],
 ) -> Result<Vec<u8>, StorageError> {
-    let mut saved = SharedSnapshots {
-        heaps: Vec::new(),
-        references: Vec::new(),
-        current: current.clone(),
-        callers: callers.to_vec(),
-        history: history.to_vec(),
-        text_contexts: Vec::new(),
-        text_references: Vec::new(),
-    };
-    visit_heaps(
-        &mut saved.current,
-        &mut saved.callers,
-        &mut saved.history,
-        &mut |heap| {
-            let index = saved
-                .heaps
-                .iter()
-                .position(|previous| previous == heap)
-                .unwrap_or_else(|| {
-                    saved.heaps.push(heap.clone());
-                    saved.heaps.len() - 1
-                });
-            saved
-                .references
-                .push(u32::try_from(index).expect("snapshot heap table fits u32"));
-            *heap = ObjectHeap::default();
-        },
-    );
-    for record in &mut saved.history {
-        for text in &mut record.text {
-            let index = saved
-                .text_contexts
-                .iter()
-                .position(|context| context == &text.context)
-                .unwrap_or_else(|| {
-                    saved.text_contexts.push(text.context.clone());
-                    saved.text_contexts.len() - 1
-                });
-            saved
-                .text_references
-                .push(u32::try_from(index).expect("text context table fits u32"));
-            text.context = Default::default();
-        }
+    admit_snapshots(current, history, points)?;
+    PreparedSnapshots {
+        tables: tables::prepare_borrowed(current.as_ref(), history, points)?,
     }
-    tables::encode(saved)
+    .encode()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn prepare(
+    current: Option<StoryRuntimeSnapshot>,
+    history: Vec<crate::state::HistoryRecord>,
+    points: SeekPoints,
+) -> Result<PreparedSnapshots, StorageError> {
+    admit_snapshots(&current, &history, &points)?;
+    Ok(PreparedSnapshots {
+        tables: tables::prepare_borrowed(current.as_ref(), &history, &points)?,
+    })
 }
 
 pub(super) fn decode(
@@ -99,71 +93,14 @@ pub(super) fn decode(
 ) -> Result<
     (
         Option<StoryRuntimeSnapshot>,
-        Vec<ScriptCallFrameSnapshot>,
         Vec<crate::state::HistoryRecord>,
+        SeekPoints,
     ),
     StorageError,
 > {
-    let mut saved = tables::decode(bytes)?;
-    let mut references = saved.references.into_iter();
-    let mut invalid = false;
-    let mut ids = std::collections::BTreeSet::new();
-    if saved.history.iter().any(|record| {
-        record.id == 0
-            || !ids.insert(record.id)
-            || record.checkpoint.as_ref().is_some_and(|checkpoint| {
-                !checkpoint.history_records.is_empty() || !checkpoint.dialogue_history.is_empty()
-            })
-    }) {
-        return Err(StorageError::InvalidSave(
-            "invalid history checkpoint table".into(),
-        ));
-    }
-    visit_heaps(
-        &mut saved.current,
-        &mut saved.callers,
-        &mut saved.history,
-        &mut |heap| {
-            if *heap != ObjectHeap::default() {
-                invalid = true;
-            }
-            match references
-                .next()
-                .and_then(|id| saved.heaps.get(id as usize))
-            {
-                Some(shared) => *heap = shared.clone(),
-                None => invalid = true,
-            }
-        },
-    );
-    if invalid || references.next().is_some() {
-        return Err(StorageError::InvalidSave(
-            "invalid snapshot heap reference table".into(),
-        ));
-    }
-    let mut references = saved.text_references.into_iter();
-    for record in &mut saved.history {
-        for text in &mut record.text {
-            if !text.context.values.is_empty() {
-                return Err(StorageError::InvalidSave(
-                    "unexpected inline text context".into(),
-                ));
-            }
-            text.context = references
-                .next()
-                .and_then(|id| saved.text_contexts.get(id as usize))
-                .cloned()
-                .ok_or_else(|| {
-                    StorageError::InvalidSave("invalid history text context reference".into())
-                })?;
-        }
-    }
-    if references.next().is_some() {
-        return Err(StorageError::InvalidSave(
-            "excess history text context references".into(),
-        ));
-    }
-    Ok((saved.current, saved.callers, saved.history))
+    let (current, history, points) = tables::decode_restored(bytes)?;
+    admit_snapshots(&current, &history, &points)?;
+    Ok((current, history, points))
 }
 
 #[cfg(test)]
@@ -171,14 +108,14 @@ mod tests {
     use super::*;
 
     fn fixture() -> StoryRuntimeSnapshot {
-        let code = crate::script::compile_story_bytecode(
+        let code = crate::script::story::compile_story_bytecode(
             "alice.hks",
             "struct Player { score: Int }\nglobal var alice: Player = .{ score: 1 }\n\"Ready\"",
         )
         .expect("compile synthetic script");
-        let mut runtime = crate::script::StoryRuntime::new(code).expect("runtime");
+        let mut runtime = crate::script::story::StoryRuntime::new(code).expect("runtime");
         while let Some(event) = runtime.step().expect("step") {
-            if matches!(event, crate::script::StoryRuntimeEvent::Wait(_)) {
+            if matches!(event, crate::script::story::StoryRuntimeEvent::Wait(_)) {
                 break;
             }
         }
@@ -189,6 +126,7 @@ mod tests {
     fn invalid_snapshot_values_return_an_error_instead_of_panicking() {
         let records = vec![crate::state::HistoryRecord {
             id: 1,
+            speaker: None,
             checkpoint: None,
             text: vec![hiraku_text::template::LocalizableText {
                 key: None,
@@ -201,7 +139,7 @@ mod tests {
                 }),
             }],
         }];
-        let error = encode(&None, &[], &records).expect_err("non-finite values are invalid");
+        let error = encode(&None, &records, &[]).expect_err("non-finite values are invalid");
         assert!(
             error
                 .to_string()
@@ -211,20 +149,23 @@ mod tests {
             history_records: records,
             ..Default::default()
         };
-        assert!(super::super::proto::SaveGameData::try_from(&data).is_err());
+        assert!(crate::proto::SaveGameData::try_from(&data).is_err());
     }
 
     #[test]
     fn repeated_snapshot_heaps_are_written_once_and_restore_as_shared_generations() {
         let snapshot = fixture();
-        let callers = vec![
-            ScriptCallFrameSnapshot {
-                script: "alice.hks".into(),
-                snapshot: snapshot.clone(),
-            };
-            4
-        ];
-        let bytes = encode(&Some(snapshot.clone()), &callers, &[]).expect("encode snapshots");
+        let records = (1..=4).map(|id| crate::state::HistoryRecord {
+            id,
+            speaker: None,
+            checkpoint: Some(std::sync::Arc::new(crate::state::SaveGameData {
+                resume_script: "alice.hks".into(),
+                vm_snapshot: Some(snapshot.clone()),
+                ..Default::default()
+            })),
+            text: Vec::new(),
+        }).collect::<Vec<_>>();
+        let bytes = encode(&Some(snapshot.clone()), &records, &[]).expect("encode snapshots");
         let saved = tables::decode(&bytes).expect("shared snapshot encoding");
         assert_eq!(
             saved
@@ -235,14 +176,14 @@ mod tests {
             1
         );
         assert!(saved.references.len() > saved.heaps.len());
-        let (mut current, mut restored_callers, mut history) = decode(&bytes).expect("decode");
+        let (mut current, mut history, mut points) = decode(&bytes).expect("decode");
         assert_eq!(current, Some(snapshot));
-        assert_eq!(restored_callers, callers);
+        assert_eq!(history.len(), records.len());
         let mut generations = Vec::new();
         visit_heaps(
             &mut current,
-            &mut restored_callers,
             &mut history,
+            &mut points,
             &mut |heap| {
                 if heap.live_objects() > 0 {
                     generations.push(heap.clone());
@@ -255,7 +196,7 @@ mod tests {
                 .iter()
                 .all(|heap| heap.shares_snapshot_with(&generations[0]))
         );
-        generations[0].allocate(hiraku_script::Value::Int(42));
+        generations[0].allocate(hiraku_script::Value::Int(42)).expect("bounded snapshot mutation");
         assert!(!generations[0].shares_snapshot_with(&generations[1]));
         assert_eq!(
             generations[0].live_objects(),
@@ -270,6 +211,7 @@ mod tests {
         let records = (1..=2)
             .map(|id| crate::state::HistoryRecord {
                 id,
+                speaker: None,
                 checkpoint: Some(std::sync::Arc::new(crate::state::SaveGameData {
                     vm_snapshot: Some(snapshot.clone()),
                     resume_script: "alice.hks".into(),
@@ -282,10 +224,10 @@ mod tests {
                 }],
             })
             .collect::<Vec<_>>();
-        let bytes = encode(&Some(snapshot.clone()), &[], &records).expect("encode history");
+        let bytes = encode(&Some(snapshot.clone()), &records, &[]).expect("encode history");
         let saved = tables::decode(&bytes).expect("wire format");
         assert_eq!(saved.text_contexts.len(), 1);
-        let (current, _, restored) = decode(&bytes).expect("history roundtrip");
+        let (current, restored, _) = decode(&bytes).expect("history roundtrip");
         assert_eq!(current, Some(snapshot.clone()));
         assert_eq!(restored.len(), 2);
         for record in &restored {
@@ -313,7 +255,37 @@ mod tests {
                 }
                 _ => saved.references.push(0),
             }
-            assert!(decode(&tables::encode(saved).expect("corrupted fixture")).is_err());
+            let prepared = PreparedSnapshots { tables: tables::prepare(saved).expect("corrupted tables") };
+            assert!(decode(&prepared.encode().expect("corrupted fixture")).is_err());
         }
+    }
+
+    #[test]
+    fn shared_history_and_seek_checkpoints_encode_once_and_restore_shared() {
+        let snapshot = fixture();
+        let shared = std::sync::Arc::new(crate::state::SaveGameData {
+            resume_script: "alice.hks".into(),
+            vm_snapshot: Some(snapshot.clone()),
+            seek_cursor: crate::state::SeekCursor {
+                count: 1,
+                scene: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let records = vec![crate::state::HistoryRecord {
+            id: 1,
+            speaker: None,
+            checkpoint: Some(shared.clone()),
+            text: Vec::new(),
+        }];
+        let points = vec![shared.clone()];
+        let bytes = encode(&Some(snapshot), &records, &points).expect("encode shared");
+        assert_eq!(std::sync::Arc::strong_count(&shared), 3);
+        let (_, restored_history, restored_points) = decode(&bytes).expect("decode shared");
+        assert!(std::sync::Arc::ptr_eq(
+            restored_history[0].checkpoint.as_ref().expect("history checkpoint"),
+            &restored_points[0],
+        ));
     }
 }

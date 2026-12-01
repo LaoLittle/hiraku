@@ -52,78 +52,31 @@ fn prefetch_uses_cpu_assets_for_loose_parts_and_render_assets_for_atlases() {
 }
 
 #[test]
-fn window_moves_by_execution_and_releases_only_its_own_handles() {
+fn changing_the_ceiling_rebalances_current_and_historical_prefetch() {
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
         .init_asset::<Image>();
     let assets = app.world().resource::<AssetServer>();
     let mut state = ScriptDependencies {
+        preload_budget_bytes: 32,
         lookahead_steps: 0,
         retain_steps: 1,
-        preload_budget_bytes: 16,
         ..default()
     };
+    // Supply a known headroom independent of the machine running this test.
+    state.budget.limit(32, bevy::platform::time::Instant::now(), || Some(256));
     state.manifests.insert(String::new(), Some(manifest()));
-    state.move_window(BTreeSet::from([("scene.hks".into(), 0)]), assets);
-    let live = state.handles["alice.png"].clone().typed::<Image>();
-    for _ in 0..100 {
-        state.move_window(BTreeSet::from([("scene.hks".into(), 0)]), assets);
-    }
-    assert_eq!(state.revision, 1);
-    assert_eq!(state.handles.len(), 1);
-    state.move_window(BTreeSet::from([("scene.hks".into(), 1)]), assets);
-    assert!(
-        state.protects("alice.png"),
-        "backward window retains recent artwork"
-    );
-    assert!(
-        state.handles.contains_key("bob.png"),
-        "near future wins the upload budget"
-    );
-    assert!(!state.handles.contains_key("alice.png"));
-    assert!(live.is_strong(), "visible scene owner is never invalidated");
-    assert!(
-        !state.protects("ui.png"),
-        "unopened UI is not globally pinned"
-    );
-    state.move_window(BTreeSet::new(), assets);
-    assert!(!state.protects("alice.png"));
-    state.finish();
-    assert!(state.closed);
+    let frontier = |node| BTreeSet::from([("scene.hks".to_owned(), node)]);
+    state.move_window(frontier(0), assets);
+    state.move_window(frontier(1), assets);
+    assert!(state.protects("alice.png") && state.protects("bob.png"));
+    state.preload_budget_bytes = 0;
+    state.move_window(frontier(0), assets);
     assert_eq!(state.retained_images(), 0);
-    assert!(state.desired.is_empty());
-    assert!(
-        live.is_strong(),
-        "story completion does not invalidate visible artwork"
-    );
-}
-
-#[test]
-fn branch_loop_and_function_lookahead_are_bounded_and_include_both_sides() {
-    let mut manifest = manifest();
-    let graph = manifest.windows.get_mut("scene.hks").expect("graph");
-    graph.nodes[0].next = vec![1, 2];
-    graph.nodes.push(node(20, "other.png", &[0]));
-    graph.nodes[1].calls.insert("helper".into());
-    manifest
-        .exports
-        .insert("helper".into(), "helper.hks".into());
-    manifest.windows.insert(
-        "helper.hks".into(),
-        ResourceGraph {
-            entry: None,
-            functions: BTreeMap::from([("helper".into(), 0)]),
-            nodes: vec![node(0, "function.png", &[0])],
-        },
-    );
-    let query = |depth, limit| window::collect(&manifest, [("scene.hks".into(), 0)], depth, limit);
-    assert_eq!(query(0, 256), ["alice.png"]);
-    assert_eq!(query(1, 256), ["alice.png", "bob.png", "other.png"]);
-    assert_eq!(
-        query(1000, 256),
-        ["alice.png", "bob.png", "other.png", "function.png"]
-    );
-    assert_eq!(query(1000, 2).len(), 2);
+    state.preload_budget_bytes = 16;
+    state.move_window(frontier(1), assets);
+    assert_eq!(state.retained_images(), 1);
+    assert!(state.protects("bob.png"));
 }
 
 #[test]
@@ -150,10 +103,10 @@ fn navigation_does_not_wait_for_retained_background_prefetch() {
     state.manifests.insert(String::new(), Some(manifest));
     state.move_window(BTreeSet::from([("scene.hks".into(), 0)]), assets);
     assert!(!state.handles.is_empty());
-    let vfs = HdpVfs::new("unused-fixture-root");
+    let vfs = Arc::new(HdpVfs::new("unused-fixture-root"));
     assert!(
         state
-            .prepare(&vfs, assets, &["common.hks".into()])
+            .prepare(&vfs, assets, "common.hks")
             .expect("helper entry")
     );
     assert!(!state.loading);
@@ -164,44 +117,8 @@ fn navigation_does_not_wait_for_retained_background_prefetch() {
 }
 
 #[test]
-fn navigation_preloads_only_entry_and_loose_content_remains_lazy() {
-    let mut app = App::new();
-    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
-        .init_asset::<Image>();
-    let mut state = ScriptDependencies {
-        lookahead_steps: 0,
-        ..default()
-    };
-    state
-        .manifests
-        .insert("hdp://test.hdp/".into(), Some(manifest()));
-    state.manifests.insert(String::new(), None);
-    let vfs = HdpVfs::new("unused-fixture-root");
-    let assets = app.world().resource::<AssetServer>();
-    state
-        .prepare(&vfs, assets, &["hdp://test.hdp/scene.hks".into()])
-        .expect("entry window");
-    assert_eq!(state.handles.len(), 1);
-    assert!(state.protects("hdp://test.hdp/alice.png"));
-    assert!(!state.protects("hdp://test.hdp/bob.png"));
-    assert!(
-        state
-            .prepare(&vfs, assets, &["hdp://test.hdp/missing.hks".into()])
-            .expect_err("stale manifest")
-            .contains("rebuild")
-    );
-    let mut loose = ScriptDependencies::default();
-    loose.manifests.insert(String::new(), None);
-    assert!(
-        loose
-            .prepare(&vfs, assets, &["scene.hks".into()])
-            .expect("no packaging required")
-    );
-}
-
-#[test]
 fn real_vm_waits_and_restores_report_the_current_source_statement() {
-    use crate::script::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode};
+    use crate::script::{story::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode}};
     let source = "\"first\"\n\"second\"";
     let code = compile_story_bytecode("scene.hks", source).expect("compile fixture");
     let mut runtime = StoryRuntime::new(code.clone()).expect("runtime");

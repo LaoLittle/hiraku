@@ -11,22 +11,22 @@ use thiserror::Error;
 mod platform;
 
 #[derive(Asset, TypePath, Debug, Clone)]
-pub struct HdpArchive;
+pub(crate) struct HdpArchive;
 
 #[derive(TypePath)]
-pub struct HdpArchiveLoader {
+pub(crate) struct HdpArchiveLoader {
     store: HdpArchiveStore,
     root: std::path::PathBuf,
 }
 
 impl HdpArchiveLoader {
-    pub fn new(store: HdpArchiveStore, root: std::path::PathBuf) -> Self {
+    pub(crate) fn new(store: HdpArchiveStore, root: std::path::PathBuf) -> Self {
         Self { store, root }
     }
 }
 
 #[derive(Debug, Error)]
-pub enum HdpArchiveLoaderError {
+pub(crate) enum HdpArchiveLoaderError {
     #[error("failed to read HDP archive: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid HDP archive: {0}")]
@@ -72,9 +72,9 @@ impl AssetLoader for HdpArchiveLoader {
 }
 
 #[derive(Resource, Default)]
-pub struct HdpVolumeLoads(BTreeMap<u32, Handle<BytesAsset>>);
+pub(crate) struct HdpVolumeLoads(BTreeMap<u32, Handle<BytesAsset>>);
 
-pub fn stream_requested_hdp_volumes(
+pub(crate) fn stream_requested_hdp_volumes(
     asset_server: Res<AssetServer>,
     volume_assets: Res<Assets<BytesAsset>>,
     archive_store: Res<HdpArchiveStore>,
@@ -124,15 +124,15 @@ pub fn stream_requested_hdp_volumes(
 }
 
 #[derive(Asset, TypePath, Debug, Clone)]
-pub struct BytesAsset {
-    pub bytes: Arc<[u8]>,
+pub(crate) struct BytesAsset {
+    pub(crate) bytes: Arc<[u8]>,
 }
 
 #[derive(Default, TypePath)]
-pub struct BytesAssetLoader;
+pub(crate) struct BytesAssetLoader;
 
 #[derive(Debug, Error)]
-pub enum BytesAssetLoaderError {
+pub(crate) enum BytesAssetLoaderError {
     #[error("failed to read file bytes: {0}")]
     Io(#[from] std::io::Error),
 }

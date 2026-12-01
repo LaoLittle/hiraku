@@ -3,7 +3,7 @@
 use crate::vfs::HdpVfs;
 use bevy::{asset::LoadState, prelude::*, ui::FocusPolicy};
 use hiraku_hdp::dependencies::{DEPENDENCY_MANIFEST, DEPENDENCY_VERSION, DependencyManifest};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 
 /// Hosts can replace the loading presentation while keeping the same gate.
 /// The engine always installs an input-blocking full-canvas root underneath it.
@@ -15,18 +15,23 @@ pub struct LoadingScreen {
 
 #[derive(Resource)]
 pub struct ScriptDependencies {
-    /// Budget for speculative uploads; visible scene/UI owners are independent.
+    /// Optional lower ceiling for speculative decoded image bytes; zero disables
+    /// prefetch. Each window gets at most half the available host memory and
+    /// never more than 2 GiB (128 MiB if unknown). Visible assets are independent.
     pub preload_budget_bytes: u64,
+    budget: budget::PreloadBudget,
     pub lookahead_steps: usize,
     pub retain_steps: usize,
     manifests: BTreeMap<String, Option<DependencyManifest>>,
+    manifest_tasks: BTreeMap<String, crate::storage::StorageTask<Option<DependencyManifest>>>,
+    positions_pending: bool,
+    waiting_manifest: bool,
     handles: BTreeMap<String, UntypedHandle>,
     cpu_sources: BTreeSet<String>,
-    requested: Option<BTreeSet<String>>,
+    requested: Option<String>,
     frontier: BTreeSet<(String, usize)>,
     positions: Vec<(String, usize)>,
     history: std::collections::VecDeque<Vec<String>>,
-    desired: BTreeSet<String>,
     /// The current forward window, excluding retained historical windows.
     ahead: BTreeSet<String>,
     pub(crate) revision: u64,
@@ -38,17 +43,20 @@ pub struct ScriptDependencies {
 impl Default for ScriptDependencies {
     fn default() -> Self {
         Self {
-            preload_budget_bytes: 128 * 1024 * 1024,
+            preload_budget_bytes: budget::MAX_PRELOAD_BYTES,
+            budget: Default::default(),
             lookahead_steps: 32,
-            retain_steps: 4,
+            retain_steps: 2,
             manifests: BTreeMap::new(),
+            manifest_tasks: BTreeMap::new(),
+            positions_pending: false,
+            waiting_manifest: false,
             handles: BTreeMap::new(),
             cpu_sources: BTreeSet::new(),
             requested: None,
             frontier: BTreeSet::new(),
             positions: Vec::new(),
             history: Default::default(),
-            desired: BTreeSet::new(),
             ahead: BTreeSet::new(),
             revision: 0,
             closed: false,
@@ -58,11 +66,12 @@ impl Default for ScriptDependencies {
     }
 }
 
+mod budget;
 mod window;
 
 /// Only execution progress changes cache ownership, never wall-clock time.
 pub(crate) fn update_resource_window(
-    runtime: Res<crate::script::ScriptRuntimeState>,
+    runtime: Res<crate::script::story::ScriptRuntimeState>,
     vfs: Option<Res<crate::vfs::VfsResource>>,
     assets: Res<AssetServer>,
     mut state: ResMut<ScriptDependencies>,
@@ -74,35 +83,34 @@ pub(crate) fn update_resource_window(
         return;
     };
     if !runtime
-        .story
-        .as_ref()
+        .story()
         .is_some_and(|story| story.has_executions())
-        && runtime.call_stack.is_empty()
     {
         state.finish();
         return;
     }
     state.closed = false;
     let mut positions = Vec::new();
-    if let Some(story) = &runtime.story {
+    if let Some(story) = runtime.story() {
         positions.extend(story.resource_positions());
-    }
-    for frame in &runtime.call_stack {
-        positions.extend(frame.story.resource_positions());
     }
     if positions.is_empty() {
         return;
     }
     state.requested = None;
-    if state.positions == positions {
-        return;
-    }
-    state.positions = positions.clone();
+    let changed = state.positions != positions;
+    if !changed && !state.positions_pending { return; }
+    if changed { state.positions = positions.clone(); }
+    state.positions_pending = false;
     let mut frontier = BTreeSet::new();
     for (path, offset) in positions {
-        if let Err(error) = state.ensure_manifest(&vfs.0, &path) {
-            warn!("resource window remains lazy: {error}");
-            continue;
+        match state.ensure_manifest(&vfs.0, &path, changed) {
+            Ok(false) => { state.positions_pending = true; continue; }
+            Ok(true) => {}
+            Err(error) => {
+                warn!("resource window remains lazy: {error}");
+                continue;
+            }
         }
         let (root, relative) = package_path(&path);
         if let Some(Some(manifest)) = state.manifests.get(&root)
@@ -112,6 +120,7 @@ pub(crate) fn update_resource_window(
             frontier.insert((path, node));
         }
     }
+    if state.positions_pending { return; }
     state.move_window(frontier, &assets);
 }
 
@@ -125,17 +134,19 @@ impl ScriptDependencies {
         self.closed = true;
         self.handles.clear();
         self.history.clear();
-        self.desired.clear();
         self.ahead.clear();
         self.frontier.clear();
         self.positions.clear();
         self.requested = None;
+        self.manifest_tasks.clear();
+        self.positions_pending = false;
+        self.waiting_manifest = false;
     }
     pub fn retained_images(&self) -> usize {
         self.handles.len()
     }
     pub(crate) fn protects(&self, path: &str) -> bool {
-        self.desired.contains(path)
+        self.handles.contains_key(path)
     }
     pub fn progress(&self, assets: &AssetServer) -> f64 {
         if self.handles.is_empty() {
@@ -147,28 +158,38 @@ impl ScriptDependencies {
             .count() as f64
             / self.handles.len() as f64
     }
-    fn ensure_manifest(&mut self, vfs: &HdpVfs, script: &str) -> Result<(), String> {
+    fn ensure_manifest(&mut self, vfs: &Arc<HdpVfs>, script: &str, may_start: bool) -> Result<bool, String> {
         let (root, _) = package_path(script);
-        if self.manifests.contains_key(&root) {
-            return Ok(());
+        if self.manifests.contains_key(&root) { return Ok(true); }
+        if let Some(task) = self.manifest_tasks.get_mut(&root) {
+            let Some(result) = task.take() else { return Ok(false); };
+            self.manifest_tasks.remove(&root);
+            self.manifests.insert(root, result?);
+            return Ok(true);
         }
+        // Optional lookahead retries an error only when execution moves, as it
+        // did before becoming asynchronous. Mandatory navigation may retry an
+        // explicitly repaired package on its next request.
+        if !may_start { return Ok(true); }
         let path = format!("{root}{DEPENDENCY_MANIFEST}");
-        let manifest = if vfs.exists(&path) {
-            let source = vfs.read_text(&path).map_err(|e| e.to_string())?;
-            let manifest: DependencyManifest =
-                hiraku_script::hson::from_str(&source).map_err(|e| format!("{path}: {e}"))?;
+        let vfs = vfs.clone();
+        self.manifest_tasks.insert(root, crate::storage::StorageTask::spawn(async move {
+            if !vfs.exists(&path) { return Ok(None); }
+            let source = vfs.read_bytes(&path).map_err(|error| error.to_string())?;
+            let manifest: DependencyManifest = hiraku_script::bhson::from_slice_with_limits(
+                &source,
+                hiraku_script::bhson::Limits {
+                    max_bytes: hiraku_hdp::dependencies::DEPENDENCY_MAX_BYTES,
+                    max_values: hiraku_hdp::dependencies::DEPENDENCY_MAX_VALUES,
+                    max_depth: hiraku_hdp::dependencies::DEPENDENCY_MAX_DEPTH,
+                },
+            ).map_err(|error| format!("{path}: {error}"))?;
             if manifest.version != DEPENDENCY_VERSION {
-                return Err(format!(
-                    "unsupported dependency manifest version {}; rebuild the package",
-                    manifest.version
-                ));
+                return Err(format!("unsupported dependency manifest version {}; rebuild the package", manifest.version));
             }
-            Some(manifest)
-        } else {
-            None
-        };
-        self.manifests.insert(root, manifest);
-        Ok(())
+            Ok(Some(manifest))
+        }));
+        Ok(false)
     }
 
     fn move_window(&mut self, frontier: BTreeSet<(String, usize)>, assets: &AssetServer) {
@@ -202,64 +223,67 @@ impl ScriptDependencies {
         }
         // Near future wins the budget; recently traversed windows are lower priority.
         self.ahead = ahead.iter().cloned().collect();
-        self.history.push_front(ahead.clone());
+        self.history.push_front(ahead);
         self.history.truncate(self.retain_steps.saturating_add(1));
-        let candidates: Vec<_> = self.history.iter().flatten().cloned().collect();
-        self.desired = candidates.iter().cloned().collect();
         let mut admitted = BTreeSet::new();
-        let mut remaining = self.preload_budget_bytes;
-        for path in candidates {
-            if admitted.contains(&path) {
-                continue;
+        let mut remaining = self.budget.limit(
+            self.preload_budget_bytes,
+            bevy::platform::time::Instant::now(),
+            crate::memory::available_memory_bytes,
+        );
+        for path in self.history.iter().flatten().map(String::as_str) {
+            if remaining == 0 {
+                break;
             }
-            let Some(&cost) = costs.get(&path) else {
+            let Some(&cost) = costs.get(path) else {
                 continue;
             };
-            if cost > remaining {
-                continue;
+            if cost != 0 && cost <= remaining && admitted.insert(path) {
+                remaining -= cost;
             }
-            remaining -= cost;
-            admitted.insert(path);
         }
-        self.handles.retain(|path, _| admitted.contains(path));
+        self.handles.retain(|path, _| admitted.contains(path.as_str()));
         for path in admitted {
-            self.handles.entry(path.clone()).or_insert_with(|| {
-                if self.cpu_sources.contains(&path) {
+            if !self.handles.contains_key(path) {
+                let handle = if self.cpu_sources.contains(path) {
                     assets
-                        .load::<crate::scene::character_composite::source::AtlasSource>(path)
+                        .load::<crate::scene::character_composite::source::AtlasSource>(path.to_owned())
                         .untyped()
                 } else {
-                    crate::texture::load_static_image(assets, path).untyped()
-                }
-            });
+                    crate::texture::load_static_image(assets, path.to_owned()).untyped()
+                };
+                self.handles.insert(path.to_owned(), handle);
+            }
         }
     }
 
     /// Navigation waits for the target's entry window, not the whole script.
     pub(crate) fn prepare(
         &mut self,
-        vfs: &HdpVfs,
+        vfs: &Arc<HdpVfs>,
         assets: &AssetServer,
-        scripts: &[String],
+        script: &str,
     ) -> Result<bool, String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
-        let request: BTreeSet<_> = scripts.iter().cloned().collect();
-        if self.requested.as_ref() != Some(&request) {
+        self.waiting_manifest = false;
+        if self.requested.as_deref() != Some(script) {
+            if !self.ensure_manifest(vfs, script, true)? {
+                self.loading = true;
+                self.waiting_manifest = true;
+                return Ok(false);
+            }
             let mut frontier = BTreeSet::new();
-            if let Some(script) = scripts.first() {
-                self.ensure_manifest(vfs, script)?;
-                let (root, relative) = package_path(script);
-                if let Some(Some(manifest)) = self.manifests.get(&root) {
-                    let graph = manifest.windows.get(&relative).ok_or_else(|| format!("script `{script}` is missing from the dependency manifest; rebuild the package"))?;
-                    if let Some(entry) = graph.entry {
-                        frontier.insert((script.clone(), entry));
-                    }
+            let (root, relative) = package_path(script);
+            if let Some(Some(manifest)) = self.manifests.get(&root) {
+                let graph = manifest.windows.get(&relative).ok_or_else(|| format!("script `{script}` is missing from the dependency manifest; rebuild the package"))?;
+                if let Some(entry) = graph.entry {
+                    frontier.insert((script.to_owned(), entry));
                 }
             }
             self.move_window(frontier, assets);
-            self.requested = Some(request);
+            self.requested = Some(script.to_owned());
         }
         self.loading = false;
         for (path, handle) in &self.handles {
@@ -306,11 +330,14 @@ pub(crate) fn loading_screen(
     state: Res<ScriptDependencies>,
     config: Res<LoadingScreen>,
     roots: Query<Entity, With<LoadingScreenRoot>>,
+    script_commands: Option<Res<crate::scene::PendingScriptCommands>>,
 ) {
-    if state.loading && state.error.is_none() {
+    let source_loading = script_commands.as_ref().is_some_and(|commands| commands.is_preparing_navigation());
+    let loading = state.loading || source_loading;
+    if loading && state.error.is_none() && (!(source_loading || state.waiting_manifest) || !hiraku_storage::has_runtime_waker()) {
         redraw.request();
     }
-    if !state.loading {
+    if !loading {
         for root in &roots {
             commands.entity(root).try_despawn();
         }
@@ -337,3 +364,6 @@ pub(crate) fn loading_screen(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod manifest_tests;

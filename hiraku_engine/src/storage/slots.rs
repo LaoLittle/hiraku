@@ -1,19 +1,70 @@
 //! Slot indexes are independent of the versioned execution snapshot.
-use super::*;
-use hiraku_storage::GenerationRecord;
+#[cfg(test)]
+use crate::state::CURRENT_SAVE_VERSION;
+use crate::storage::{BTreeMap, Path, PathBuf, PlatformStorage, SAVE_NAMESPACE, SaveGameData, StorageError, decode_save_data, hson, sanitize_slot_name, save_root_path};
+#[cfg(test)]
+use crate::storage::{save_storage};
+use bevy::prelude::*;
+
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[path = "slot_mutation.rs"]
+mod mutation;
+pub(crate) use mutation::{PreparedSlotMutation, Publication, SlotTransfer, prepare_comment, prepare_delete, prepare_transfer};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use mutation::prepare_save;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use mutation::{EncodedSlotSave, prepare_encoded_save};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SaveSlotMetadata {
-    pub version: u32,
-    pub resume_script: String,
-    pub has_thumbnail: bool,
+pub(crate) struct SaveSlotMetadata {
+    pub(crate) version: u32,
+    pub(crate) resume_script: String,
+    pub(crate) has_thumbnail: bool,
+    #[serde(default)]
+    pub(crate) details: SlotDetails,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SlotDetails {
+    pub(crate) title: String,
+    pub(crate) speaker: String,
+    pub(crate) line: String,
+    pub(crate) voice: String,
+    pub(crate) comment: String,
+}
+
+impl SlotDetails {
+    pub(crate) fn capture(title: String, save: &SaveGameData) -> Self {
+        let last = save.dialogue_history.last();
+        let visible = save.scene.dialogue.as_ref().filter(|line| !line.text.is_empty());
+        let dialogue = last.or(visible).and_then(|line| line.summary.as_deref().map(|summary| (line, summary)))
+            .or_else(|| visible
+                .or(last).map(|line| (line, line.text.as_str())));
+        let mut details = Self { title, ..Default::default() };
+        if let Some((line, caption)) = dialogue {
+            details.speaker = line.speaker.clone();
+            details.line = caption.to_owned();
+            details.voice = line.voice.clone();
+        }
+        details
+    }
+}
+
+impl SaveSlotMetadata {
+    pub(crate) fn check_identity(&self, version: u32, resume_script: &str) -> Result<(), StorageError> {
+        if self.version != version || self.resume_script != resume_script {
+            return Err(StorageError::InvalidSave("slot metadata does not match snapshot".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SlotIndex {
+pub(crate) struct SlotIndex {
     format: u32,
     generation: String,
     metadata: SaveSlotMetadata,
@@ -23,27 +74,296 @@ fn store(root: &Path, extension: &str) -> PlatformStorage {
     PlatformStorage::new(root, SAVE_NAMESPACE, extension)
 }
 
+#[derive(Clone)]
+#[cfg_attr(target_arch = "wasm32", derive(Serialize, Deserialize))]
+pub(crate) enum CachedIndexError {
+    Hson(String),
+    Invalid(String),
+}
+
+impl From<CachedIndexError> for StorageError {
+    fn from(error: CachedIndexError) -> Self {
+        match error {
+            CachedIndexError::Hson(message) => Self::HsonData(message),
+            CachedIndexError::Invalid(message) => Self::InvalidSave(message),
+        }
+    }
+}
+
+enum CachedIndex {
+    Reading(std::sync::Arc<std::sync::Mutex<()>>),
+    Ready(Result<Option<std::sync::Arc<SlotIndex>>, CachedIndexError>),
+}
+
+impl CachedIndex {
+    fn ready(&self) -> Option<&Result<Option<std::sync::Arc<SlotIndex>>, CachedIndexError>> {
+        match self {
+            Self::Ready(index) => Some(index),
+            Self::Reading(_) => None,
+        }
+    }
+}
+
+struct SlotCache {
+    store: PlatformStorage,
+    stamp: hiraku_storage::CacheStamp,
+    indexes: BTreeMap<String, CachedIndex>,
+    errors: BTreeMap<String, Option<String>>,
+}
+
+static SLOT_CACHES: std::sync::LazyLock<std::sync::Mutex<BTreeMap<PathBuf, SlotCache>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn with_slot_cache<T>(
+    root: &Path,
+    apply: impl FnOnce(&mut SlotCache) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let mut caches = SLOT_CACHES.lock().unwrap_or_else(|error| error.into_inner());
+    if caches.len() >= 32 && !caches.contains_key(root) { caches.pop_first(); }
+    if !caches.contains_key(root) {
+        let store = store(root, "hson");
+        caches.insert(root.to_owned(), SlotCache {
+            stamp: store.cache_stamp(), store, indexes: BTreeMap::new(), errors: BTreeMap::new(),
+        });
+    }
+    let cache = caches.get_mut(root).expect("selected slot cache");
+    let stamp = cache.store.cache_stamp();
+    if cache.stamp != stamp {
+        cache.indexes.clear();
+        cache.stamp = stamp;
+        cache.errors.clear();
+    }
+    apply(cache)
+}
+
+pub(crate) fn revision() -> hiraku_storage::CacheStamp {
+    revision_at(&save_root_path())
+}
+
+pub(crate) fn revision_at(root: &Path) -> hiraku_storage::CacheStamp {
+    with_slot_cache(root, |cache| Ok(cache.stamp))
+        .expect("reading an in-memory storage revision cannot fail")
+}
+
 fn index_key(slot: &str) -> Result<String, StorageError> {
     sanitize_slot_name(slot)?;
     Ok(format!("slot-{}", blake3::hash(slot.as_bytes()).to_hex()))
 }
 
-fn read_index(root: &Path, slot: &str) -> Result<Option<SlotIndex>, StorageError> {
-    let Some(bytes) = store(root, "hson").read(&index_key(slot)?)? else {
-        return Ok(None);
-    };
-    let index: SlotIndex =
-        hson::from_slice(&bytes).map_err(|error| StorageError::HsonData(error.to_string()))?;
-    if index.format != 1
-        || uuid::Uuid::parse_str(&index.generation).is_err()
-        || index.generation.len() != 32
-    {
-        return Err(StorageError::InvalidSave(
-            "invalid or unsupported slot index".into(),
-        ));
+pub(crate) fn decode_index_record(bytes: &[u8]) -> Result<SlotIndex, CachedIndexError> {
+    let index: SlotIndex = hson::from_slice(bytes)
+        .map_err(|error| CachedIndexError::Hson(error.to_string()))?;
+    if index.format != 1 || uuid::Uuid::parse_str(&index.generation).is_err() || index.generation.len() != 32 {
+        return Err(CachedIndexError::Invalid("invalid or unsupported slot index".into()));
     }
-    Ok(Some(index))
+    Ok(index)
 }
+
+fn decode_index(bytes: &[u8]) -> Result<std::sync::Arc<SlotIndex>, CachedIndexError> {
+    decode_index_record(bytes).map(std::sync::Arc::new)
+}
+
+fn read_index(root: &Path, slot: &str) -> Result<Option<std::sync::Arc<SlotIndex>>, StorageError> {
+    sanitize_slot_name(slot)?;
+    enum Lookup {
+        Cached(Result<Option<std::sync::Arc<SlotIndex>>, CachedIndexError>),
+        Read(PlatformStorage, hiraku_storage::CacheStamp, std::sync::Arc<std::sync::Mutex<()>>),
+    }
+    let lookup = with_slot_cache(root, |cache| {
+        cache.store.check_available()?;
+        Ok(match cache.indexes.get(slot) {
+            Some(CachedIndex::Ready(index)) => Lookup::Cached(index.clone()),
+            Some(CachedIndex::Reading(gate)) => Lookup::Read(cache.store.clone(), cache.stamp, gate.clone()),
+            None => {
+                let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+                cache.indexes.insert(slot.to_owned(), CachedIndex::Reading(gate.clone()));
+                Lookup::Read(cache.store.clone(), cache.stamp, gate)
+            }
+        })
+    })?;
+    let (store, stamp, gate) = match lookup {
+        Lookup::Cached(index) => return index.map_err(Into::into),
+        Lookup::Read(store, stamp, gate) => (store, stamp, gate),
+    };
+    // Independent composition/property requests share a cold read, but a hot
+    // query never waits for this per-slot gate or takes it on the UI thread.
+    let _loading = gate.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(index) = with_slot_cache(root, |cache| Ok(
+        (cache.stamp == stamp).then(|| cache.indexes.get(slot).and_then(CachedIndex::ready).cloned()).flatten()
+    ))? { return index.map_err(Into::into); }
+    // Cold IO/decoding must not hold the shared lock needed by hot UI queries.
+    let index = if let Some(bytes) = store.read(&index_key(slot)?)? {
+        decode_index(&bytes).map(Some)
+    } else { Ok(None) };
+    with_slot_cache(root, |cache| {
+        if cache.stamp == stamp { cache.indexes.insert(slot.to_owned(), CachedIndex::Ready(index.clone())); }
+        Ok(())
+    })?;
+    index.map_err(Into::into)
+}
+fn cached<T>(
+    root: &Path,
+    apply: impl FnOnce(&SlotCache) -> Option<Result<T, StorageError>>,
+) -> Option<Result<T, StorageError>> {
+    let caches = match SLOT_CACHES.try_lock() {
+        Ok(caches) => caches,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let cache = caches.get(root)?;
+    if let Err(error) = cache.store.check_available() { return Some(Err(error.into())); }
+    if cache.stamp != cache.store.cache_stamp() { return None; }
+    apply(cache)
+}
+
+pub(super) fn cached_exists(root: &Path, slot: &str) -> Option<Result<bool, StorageError>> {
+    cached(root, |cache| cache.indexes.get(slot).and_then(CachedIndex::ready).map(|index| {
+        // Only malformed indexes are cached as errors; they still occupy a slot.
+        Ok(index.as_ref().map_or(true, Option::is_some))
+    }))
+}
+
+pub(super) fn cached_thumbnail(root: &Path, slot: &str) -> Option<Result<bool, StorageError>> {
+    cached(root, |cache| cache.indexes.get(slot).and_then(CachedIndex::ready).map(|index| {
+        index.as_ref().map(|index| index.as_ref().is_some_and(|index| index.metadata.has_thumbnail))
+            .map_err(|error| error.clone().into())
+    }))
+}
+
+fn details_from_index(index: Option<&SlotIndex>) -> SlotDetails {
+    index.map(|index| index.metadata.details.clone()).unwrap_or_default()
+}
+
+pub(super) fn details_at(root: &Path, slot: &str) -> Result<SlotDetails, StorageError> {
+    match read_index(root, slot) {
+        Ok(index) => Ok(details_from_index(index.as_deref())),
+        Err(StorageError::HsonData(_) | StorageError::InvalidSave(_)) => Ok(SlotDetails::default()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn cached_details(root: &Path, slot: &str) -> Option<Result<SlotDetails, StorageError>> {
+    cached(root, |cache| {
+        let index = cache.indexes.get(slot)?.ready()?;
+        Some(Ok(details_from_index(index.as_ref().ok().and_then(Option::as_deref))))
+    })
+}
+
+pub(super) fn cached_problem(root: &Path, slot: &str) -> Option<Result<Option<String>, StorageError>> {
+    cached(root, |cache| cache.errors.get(slot).cloned().map(Ok))
+}
+
+/// One revision-consistent presentation read. No cold read, index decoding, or
+/// snapshot validation occurs here. A missing validation never hides a preview.
+pub(super) fn slot_view(root: &Path, slot: &str) -> Result<
+    (super::ui_queries::SlotView, Option<(hiraku_storage::CacheStamp, super::ui_queries::SlotStage)>), StorageError,
+> {
+    use super::ui_queries::{SlotStage, SlotView};
+    with_slot_cache(root, |cache| {
+        cache.store.check_available()?;
+        let Some(index) = cache.indexes.get(slot).and_then(CachedIndex::ready) else {
+            return Ok((SlotView::default(), Some((cache.stamp, SlotStage::Index))));
+        };
+        let mut view = SlotView { indexed: true, ..Default::default() };
+        match index {
+            Ok(None) => Ok((view, None)),
+            Err(error) => {
+                view.occupied = true;
+                view.problem = Some(StorageError::from(error.clone()).to_string());
+                Ok((view, None))
+            }
+            Ok(Some(index)) => {
+                view.occupied = true;
+                view.thumbnail = index.metadata.has_thumbnail.then(|| format!("save-thumbnail://{slot}"));
+                let problem = cache.errors.get(slot);
+                view.problem = problem.cloned().flatten();
+                Ok((view, problem.is_none().then_some((cache.stamp, SlotStage::Validation))))
+            }
+        }
+    })
+}
+
+pub(super) async fn warm_index(root: &Path, slot: &str) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // A malformed index is already a published (occupied) query result.
+        slot_exists_at(root, slot).map(|_| ()).map_err(|error| error.to_string())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let key = index_key(slot).map_err(|error| error.to_string())?;
+        let (store, stamp) = with_slot_cache(root, |cache| Ok((cache.store.clone(), cache.stamp)))
+            .map_err(|error| error.to_string())?;
+        let index = if store.contains(&key).map_err(|error| error.to_string())? {
+            // Empty slots need no worker. Read/transfer an occupied slot only
+            // after admission, and parse its HSON outside the browser thread.
+            crate::storage_worker::ReadLane::Thumbnail.wait_for_capacity().await?;
+            if store.cache_stamp() != stamp || cached_exists(root, slot).is_some() { return Ok(()); }
+            match store.read(&key).map_err(|error| error.to_string())? {
+                Some(bytes) => crate::storage_worker::inspect_index(bytes).await?
+                    .map(|index| Some(std::sync::Arc::new(index))),
+                None => Ok(None),
+            }
+        } else { Ok(None) };
+        with_slot_cache(root, |cache| {
+            if cache.stamp == stamp { cache.indexes.insert(slot.to_owned(), CachedIndex::Ready(index)); }
+            Ok(())
+        }).map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn prepare_thumbnail_read(root: &Path, slot: &str) -> Result<(), String> {
+    // A caller may supply a thumbnail URI directly, without peeking the slot.
+    // Its head may also be replaced while a different PNG occupies the lane.
+    loop {
+        crate::storage_worker::ReadLane::Thumbnail.wait_for_capacity().await?;
+        if cached_exists(root, slot).is_some() { return Ok(()); }
+        warm_index(root, slot).await?;
+    }
+}
+
+pub(super) async fn warm_problem(root: PathBuf, slot: String) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Bound the number of live snapshot buffers to the compute pool's
+        // workers. Leave the IO pool free for small indexes and thumbnails.
+        bevy::tasks::AsyncComputeTaskPool::get().spawn(async move {
+            error_from_root(&root, &slot).map(|_| ()).map_err(|error| error.to_string())
+        }).await
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        sanitize_slot_name(&slot).map_err(|error| error.to_string())?;
+        while cached_exists(&root, &slot).is_none() {
+            warm_index(&root, &slot).await?;
+        }
+        let (stamp, cached) = with_slot_cache(&root, |cache| {
+            cache.store.check_available()?;
+            Ok((cache.stamp, cache.errors.contains_key(&slot)))
+        }).map_err(|error| error.to_string())?;
+        if cached { return Ok(()); }
+        let problem = match read_index(&root, &slot) {
+            Ok(None) => None,
+            Ok(Some(index)) => {
+                crate::storage_worker::ReadLane::Snapshot.wait_for_capacity().await?;
+                match read_generation(&root, &index, "snapshot", "sav") {
+                    Ok(bytes) => crate::storage_worker::inspect_snapshot(bytes, &index.metadata).await?,
+                    Err(error @ StorageError::InvalidSave(_)) => Some(error.to_string()),
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Err(error @ (StorageError::InvalidSave(_) | StorageError::HsonData(_))) =>
+                Some(error.to_string()),
+            Err(error) => return Err(error.to_string()),
+        };
+        with_slot_cache(&root, |cache| {
+            if cache.stamp == stamp { cache.errors.insert(slot, problem); }
+            Ok(())
+        }).map_err(|error| error.to_string())
+    }
+}
+
 
 fn read_generation(
     root: &Path,
@@ -57,69 +377,97 @@ fn read_generation(
         .ok_or_else(|| StorageError::InvalidSave(format!("missing generation record `{key}`")))
 }
 
-pub fn save_slot_exists(slot: &str) -> Result<bool, StorageError> {
+pub(crate) fn save_slot_exists(slot: &str) -> Result<bool, StorageError> {
     let root = save_root_path();
     slot_exists_at(&root, slot)
 }
 
-pub fn delete_save_slot(slot: &str) -> Result<(), StorageError> {
+#[cfg(test)]
+pub(crate) fn delete_save_slot(slot: &str) -> Result<hiraku_storage::WriteQueued, StorageError> {
     delete_slot_at(&save_root_path(), slot)
 }
 
-fn delete_slot_at(root: &Path, slot: &str) -> Result<(), StorageError> {
-    let key = index_key(slot)?;
-    let index = match read_index(root, slot) {
-        Ok(index) => index,
-        Err(StorageError::InvalidSave(_) | StorageError::HsonData(_)) => None,
-        Err(error) => return Err(error),
-    };
-    let mut records = vec![hiraku_storage::RemovalRecord {
-        key,
-        extension: "hson".into(),
-    }];
-    if let Some(index) = index {
-        for (kind, extension) in [("snapshot", "sav"), ("thumbnail", "png")] {
-            records.push(hiraku_storage::RemovalRecord {
-                key: format!("{kind}-{}", index.generation),
-                extension: extension.into(),
-            });
-        }
-    }
-    save_storage(root).enqueue_remove(records)?;
-    Ok(())
+#[cfg(test)]
+fn delete_slot_at(root: &Path, slot: &str) -> Result<hiraku_storage::WriteQueued, StorageError> {
+    mutation::publish_blocking(prepare_delete(root, slot)?)
 }
 
 fn slot_exists_at(root: &Path, slot: &str) -> Result<bool, StorageError> {
-    Ok(store(root, "hson").contains(&index_key(slot)?)?)
+    exists_from_index(read_index(root, slot))
 }
 
-fn require_index(root: &Path, slot: &str) -> Result<SlotIndex, StorageError> {
+fn exists_from_index(index: Result<Option<std::sync::Arc<SlotIndex>>, StorageError>) -> Result<bool, StorageError> {
+    match index {
+        Ok(index) => Ok(index.is_some()),
+        // A corrupt publication still occupies the slot and can be deleted.
+        Err(StorageError::InvalidSave(_) | StorageError::HsonData(_)) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn require_index(root: &Path, slot: &str) -> Result<std::sync::Arc<SlotIndex>, StorageError> {
     read_index(root, slot)?.ok_or_else(|| StorageError::MissingSlot(slot.to_owned()))
 }
 
-pub fn load_save_data(slot: &str) -> Result<SaveGameData, StorageError> {
+pub(crate) fn load_save_data(slot: &str) -> Result<SaveGameData, StorageError> {
     load_save_data_from_root(&save_root_path(), slot)
 }
 
-pub fn load_save_data_from_root(root: &Path, slot: &str) -> Result<SaveGameData, StorageError> {
+pub(crate) fn load_save_data_from_root(root: &Path, slot: &str) -> Result<SaveGameData, StorageError> {
     let index = require_index(root, slot)?;
     let payload = read_generation(root, &index, "snapshot", "sav")?;
-    decode_save_data(&payload)
+    let data = decode_save_data(&payload)?;
+    index.metadata.check_identity(data.version, &data.resume_script)?;
+    Ok(data)
 }
 
-pub fn load_save_metadata(slot: &str) -> Result<SaveSlotMetadata, StorageError> {
-    metadata_from_root(&save_root_path(), slot)
+pub(crate) fn has_save_thumbnail(slot: &str) -> Result<bool, StorageError> {
+    Ok(read_index(&save_root_path(), slot)?.is_some_and(|index| index.metadata.has_thumbnail))
 }
 
+
+/// Expensive snapshot validation is shared by every save-page query at the
+/// same actual backend revision. Loading a slot still reads its current bytes.
+pub(crate) fn save_slot_error(slot: &str) -> Result<Option<String>, StorageError> {
+    error_from_root(&save_root_path(), slot)
+}
+
+fn inspect_snapshot(bytes: &[u8], metadata: &SaveSlotMetadata) -> Option<String> {
+    decode_save_data(bytes)
+        .and_then(|data| metadata.check_identity(data.version, &data.resume_script))
+        .err().map(|error| error.to_string())
+}
+
+fn error_from_root(root: &Path, slot: &str) -> Result<Option<String>, StorageError> {
+    sanitize_slot_name(slot)?;
+    let (stamp, cached) = with_slot_cache(root, |cache| {
+        cache.store.check_available()?;
+        Ok((cache.stamp, cache.errors.get(slot).cloned()))
+    })?;
+    if let Some(error) = cached { return Ok(error); }
+    let error = match read_index(root, slot) {
+        Ok(None) => None,
+        Ok(Some(index)) => match read_generation(root, &index, "snapshot", "sav") {
+            Ok(bytes) => inspect_snapshot(&bytes, &index.metadata),
+            Err(error @ StorageError::InvalidSave(_)) => Some(error.to_string()),
+            Err(error) => return Err(error),
+        },
+        Err(error @ (StorageError::InvalidSave(_) | StorageError::HsonData(_))) => Some(error.to_string()),
+        Err(error) => return Err(error),
+    };
+    with_slot_cache(root, |cache| {
+        if cache.stamp == stamp { cache.errors.insert(slot.to_owned(), error.clone()); }
+        Ok(())
+    })?;
+    Ok(error)
+}
+
+#[cfg(test)]
 fn metadata_from_root(root: &Path, slot: &str) -> Result<SaveSlotMetadata, StorageError> {
-    Ok(require_index(root, slot)?.metadata)
+    Ok(require_index(root, slot)?.metadata.clone())
 }
 
-pub fn load_save_thumbnail(slot: &str) -> Result<Vec<u8>, StorageError> {
-    thumbnail_from_root(&save_root_path(), slot)
-}
-
-fn thumbnail_from_root(root: &Path, slot: &str) -> Result<Vec<u8>, StorageError> {
+pub(crate) fn thumbnail_from_root(root: &Path, slot: &str) -> Result<Vec<u8>, StorageError> {
     let index = require_index(root, slot)?;
     if index.metadata.has_thumbnail {
         read_generation(root, &index, "thumbnail", "png")
@@ -128,64 +476,20 @@ fn thumbnail_from_root(root: &Path, slot: &str) -> Result<Vec<u8>, StorageError>
     }
 }
 
-pub fn write_save_data_to_root(
+#[cfg(test)]
+pub(crate) fn write_save_data_to_root(
     root: &Path,
     slot: &str,
     data: &SaveGameData,
-) -> Result<(), StorageError> {
-    let key = index_key(slot)?;
-    let previous = match read_index(root, slot) {
-        Ok(index) => index,
-        Err(StorageError::InvalidSave(_) | StorageError::HsonData(_)) => None,
-        Err(error) => return Err(error),
-    };
-    let generation = uuid::Uuid::new_v4().simple().to_string();
-    let index = SlotIndex {
-        format: 1,
-        generation: generation.clone(),
-        metadata: SaveSlotMetadata {
-            version: data.version,
-            resume_script: data.resume_script.clone(),
-            has_thumbnail: !data.thumbnail_png.is_empty(),
-        },
-    };
-    let snapshot = proto::SaveGameData::try_from(data)?;
-    let mut records = vec![GenerationRecord {
-        key: format!("snapshot-{generation}"),
-        extension: "sav".into(),
-        payload: snapshot.encode_to_vec(),
-    }];
-    if index.metadata.has_thumbnail {
-        records.push(GenerationRecord {
-            key: format!("thumbnail-{generation}"),
-            extension: "png".into(),
-            payload: data.thumbnail_png.clone(),
-        });
-    }
-    records.push(GenerationRecord {
-        key,
-        extension: "hson".into(),
-        payload: hson::to_vec(&index).map_err(|error| StorageError::HsonData(error.to_string()))?,
-    });
-    save_storage(root).enqueue_generation(records)?;
-    if let Some(previous) = previous {
-        let retired = [("snapshot", "sav"), ("thumbnail", "png")]
-            .into_iter()
-            .map(|(kind, extension)| hiraku_storage::RemovalRecord {
-                key: format!("{kind}-{}", previous.generation),
-                extension: extension.into(),
-            })
-            .collect();
-        // The publication precedes reclamation in the storage queue. Never
-        // remove the old generation before a replacement has been published.
-        if let Err(error) = save_storage(root).enqueue_remove(retired) {
-            bevy::log::warn!(
-                "slot `{slot}` was saved, but its retired generation could not be reclaimed: {error}"
-            );
-        }
-    }
-    Ok(())
+) -> Result<hiraku_storage::WriteQueued, StorageError> {
+    mutation::publish_blocking(mutation::prepare_save_from(
+        root, slot, data, data.thumbnail_png.clone(), SlotDetails::capture(String::new(), data),
+    )?)
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "slot_cache_tests.rs"]
+mod cache_tests;
 
 #[cfg(test)]
 mod tests {
@@ -193,6 +497,11 @@ mod tests {
 
     fn temp_root() -> PathBuf {
         std::env::temp_dir().join(format!("hiraku-slots-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn durable(root: &Path) {
+        futures_lite::future::block_on(store(root, "hson").wait_for_durability())
+            .expect("synthetic slot writes complete");
     }
 
     #[test]
@@ -215,6 +524,7 @@ mod tests {
                 thumbnail_from_root(&root, "alice").expect("current preview"),
                 data.thumbnail_png
             );
+            durable(&root);
             assert!(
                 !root
                     .join(format!("snapshot-{}.sav", previous.generation))
@@ -242,6 +552,7 @@ mod tests {
                 .expect("empty preview")
                 .is_empty()
         );
+        durable(&root);
         assert!(
             !root
                 .join(format!("thumbnail-{}.png", previous.generation))
@@ -257,6 +568,7 @@ mod tests {
         let data = SaveGameData::default();
         write_save_data_to_root(&root, "alice", &data).expect("initial slot");
         let previous = require_index(&root, "alice").expect("initial index");
+        durable(&root);
         let old_snapshot = root.join(format!("snapshot-{}.sav", previous.generation));
         std::fs::remove_file(&old_snapshot).expect("remove synthetic payload");
         std::fs::create_dir(&old_snapshot)
@@ -266,6 +578,7 @@ mod tests {
         let current = require_index(&root, "alice").expect("replacement index");
         assert_ne!(current.generation, previous.generation);
         assert!(load_save_data_from_root(&root, "alice").is_ok());
+        durable(&root);
         std::fs::remove_dir_all(root).expect("remove synthetic generations");
     }
 
@@ -303,6 +616,7 @@ mod tests {
             .expect("corrupt synthetic index");
         delete_slot_at(&root, "alice").expect("delete malformed index");
         assert!(!slot_exists_at(&root, "alice").expect("malformed slot removed"));
+        durable(&root);
         std::fs::remove_dir_all(&root).expect("remove synthetic test directory");
     }
 
@@ -321,8 +635,10 @@ mod tests {
                 .is_empty()
         );
         let index = require_index(&root, "alice").expect("index");
-        let snapshot = root.join(format!("snapshot-{}.sav", index.generation));
-        std::fs::write(&snapshot, [0xff]).expect("corrupt synthetic snapshot");
+        durable(&root);
+        let snapshot_key = format!("snapshot-{}", index.generation);
+        let raw = hiraku_storage::PlatformStorage::new(&root, SAVE_NAMESPACE, "sav");
+        hiraku_storage::ByteStorage::write(&raw, &snapshot_key, &[0xff]).expect("corrupt synthetic snapshot");
         assert!(load_save_data_from_root(&root, "alice").is_err());
         assert!(
             metadata_from_root(&root, "alice")
@@ -333,7 +649,7 @@ mod tests {
             thumbnail_from_root(&root, "alice").expect("preview"),
             data.thumbnail_png
         );
-        std::fs::remove_file(snapshot).expect("remove synthetic snapshot");
+        hiraku_storage::ByteStorage::remove(&raw, &snapshot_key).expect("remove synthetic snapshot");
         assert!(load_save_data_from_root(&root, "alice").is_err());
         assert_eq!(
             thumbnail_from_root(&root, "alice").expect("preview"),
@@ -351,6 +667,7 @@ mod tests {
                 .expect("no preview")
                 .is_empty()
         );
+        durable(&root);
         std::fs::remove_dir_all(root).expect("remove test generation files");
     }
 
@@ -380,6 +697,7 @@ mod tests {
             data.version
         );
         assert!(write_save_data_to_root(&root, "../alice", &data).is_err());
+        durable(&root);
         std::fs::remove_dir_all(root).expect("remove test generation files");
     }
 }

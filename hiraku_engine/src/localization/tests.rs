@@ -1,0 +1,129 @@
+use super::*;
+
+pub(crate) struct Project(std::path::PathBuf);
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn project(catalog: Option<&str>) -> (Project, HdpVfs) {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let directory = std::env::temp_dir().join(format!("hiraku-localization-{}-{}", std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("settings.hson"), r#".{localization: .{original: "zh-CN", languages: [
+        .{id: "zh-CN", name: "简体中文"}, .{id: "zh-TW", name: "繁體中文"}, .{id: "zh-HK", name: "香港", fallback: "zh-TW"},
+    ]}}"#).unwrap();
+    if let Some(catalog) = catalog {
+        std::fs::write(directory.join("localization.csv"), catalog).unwrap();
+    }
+    let vfs = HdpVfs::new_with_config(&directory, "settings.hson", "startup.hks");
+    (Project(directory), vfs)
+}
+
+#[test]
+fn switching_resolves_fallbacks_and_failed_switches_keep_the_previous_language() {
+    let (_directory, vfs) = project(Some("\u{feff}id,original,zh-TW,zh-HK\nline.1,你好,你好,你好呀\nline.2,再见,再見,\n"));
+    let mut localization = Localization::load(&vfs, Some("zh-HK"), None).unwrap();
+    assert_eq!(localization.language(), "zh-HK");
+    assert_eq!(localization.translate(Some("line.1"), "你好"), "你好呀");
+    assert_eq!(localization.translate(Some("line.2"), "再见"), "再見", "zh-HK falls back to zh-TW");
+    assert_eq!(localization.translate(Some("unknown"), "源"), "源");
+    assert_eq!(localization.translate(None, "源"), "源");
+
+    let revision = localization.revision;
+    assert!(localization.switch(&vfs, "en").is_err());
+    assert_eq!((localization.language(), localization.revision), ("zh-HK", revision));
+    localization.switch(&vfs, "zh-CN").unwrap();
+    assert_eq!(localization.translate(Some("line.2"), "再见"), "再见", "the original language reads scripts");
+    assert_ne!(localization.revision, revision);
+}
+
+#[test]
+fn undeclared_preferences_select_the_original_and_translations_need_a_catalog() {
+    let (_directory, vfs) = project(None);
+    let localization = Localization::load(&vfs, Some("fr"), Some("fr")).unwrap();
+    assert_eq!(localization.language(), "zh-CN");
+    assert!(Localization::load(&vfs, Some("zh-TW"), None).is_err());
+}
+
+#[test]
+fn story_effects_stay_original_while_presentation_translates_frozen_values_and_follows_a_switch() {
+    use crate::script::{capabilities::StoryEffect, story::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode}};
+    let (_directory, vfs) = project(Some("id,original,zh-TW\nhi,你好，#env.name,妳好，#env.name！\nname.ema,艾玛,艾瑪\n"));
+    let mut localization = Localization::load(&vfs, Some("zh-TW"), None).unwrap();
+    let code = compile_story_bytecode("hi.hks", "var name = \"艾玛\"\nsay(@id(\"name.ema\") \"艾玛\", @id(\"hi\") \"你好，#env.name\")\nname = \"希罗\"\n").unwrap();
+    let mut runtime = StoryRuntime::new(code).unwrap();
+    let (speaker, original) = loop {
+        if let Some(StoryRuntimeEvent::Effect(StoryEffect::Say { speaker, text, .. })) = runtime.step().unwrap() { break (speaker, text) };
+    };
+    let plain = |markup: &str| hiraku_text::parse(markup).unwrap().text;
+    assert_eq!((speaker.as_str(), plain(&original).as_str()), ("艾玛", "你好，艾玛"), "replay journals and saves see one language");
+
+    let mut history = crate::scene::DialogueHistoryState::default();
+    history.localization = localization.clone();
+    history.pending_sources.extend(runtime.take_text_records());
+    let (shown_speaker, text) = (history.present(&speaker), history.present(&original));
+    assert_eq!((shown_speaker.as_str(), plain(&text).as_str()), ("艾瑪", "妳好，艾玛！"));
+    history.push_presented(crate::state::DialogueSnapshot { speaker: shown_speaker, text: text.clone(), ..Default::default() }, &original, &speaker);
+    localization.switch(&vfs, "zh-CN").unwrap();
+    let (previous, rerendered) = history.rerender(&localization).unwrap();
+    assert_eq!((previous, plain(&rerendered)), (text, "你好，艾玛".into()),
+        "the value captured when the line ran, not the later assignment");
+    assert_eq!((history.entries[0].text.as_str(), history.entries[0].speaker.as_str()), (rerendered.as_str(), "艾玛"));
+}
+
+#[test]
+fn ui_reads_and_assigns_the_language_property_and_translates_ui_text() {
+    use crate::{script::ui::{UiContext, evaluate_ui_component_named_with_args, evaluate_ui_callback_with_args}, ui::{ScreenNode, UiCallback, UiEffect, UiModels}};
+    let (_directory, vfs) = project(Some("id,original,zh-TW\nstart,开始,開始\n"));
+    let mut models = UiModels::default();
+    models.set_localization(Localization::load(&vfs, Some("zh-TW"), None).unwrap());
+    let mut context = UiContext::default();
+    context.update_models(&models);
+    let screen = evaluate_ui_component_named_with_args("memory://lang.ui.hks", r#"import ui.widgets.*
+        canvas { column {
+            text(@id("start") "开始")
+            text(localization.lang)
+            button { text(item(localization.languages(), 1).name) }.onClick { localization.lang = "zh-CN" }
+        } }"#,
+        context, &Default::default(), &Default::default(), &[crate::state::StoredValue::Map(Default::default())]).unwrap();
+    let mut texts = Vec::new();
+    let mut callback = None;
+    fn visit<'a>(nodes: &'a [ScreenNode], texts: &mut Vec<&'a str>, callback: &mut Option<&'a UiCallback>) {
+        for node in nodes {
+            match node {
+                ScreenNode::Text(text) => texts.push(text.text.as_str()),
+                ScreenNode::Button(button) => { *callback = button.on_click.as_ref(); visit(&button.children, texts, callback) }
+                ScreenNode::Column(column) | ScreenNode::Row(column) => visit(&column.children, texts, callback),
+                _ => {}
+            }
+        }
+    }
+    visit(&screen.children, &mut texts, &mut callback);
+    assert_eq!(texts, ["開始", "zh-TW", "繁體中文"]);
+    let (effects, _) = evaluate_ui_callback_with_args(callback.unwrap(), &Default::default(), &models, vec![]).unwrap();
+    assert_eq!(effects, [UiEffect::SetPreference(crate::storage::PreferenceChange::Language("zh-CN".into()))]);
+}
+
+#[test]
+fn secondary_language_renders_each_history_entry_from_its_frozen_records() {
+    use crate::script::{capabilities::StoryEffect, story::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode}};
+    let (_directory, vfs) = project(Some("id,original,zh-TW\na,一，#env.n,壹，#env.n\n"));
+    let mut localization = Localization::load(&vfs, None, Some("zh-TW")).unwrap();
+    let code = compile_story_bytecode("a.hks", "let n = 7\nsay(\"A\", @id(\"a\") \"一，#env.n\")\n").unwrap();
+    let mut runtime = StoryRuntime::new(code).unwrap();
+    let text = loop {
+        if let Some(StoryRuntimeEvent::Effect(StoryEffect::Say { text, .. })) = runtime.step().unwrap() { break text };
+    };
+    let mut history = crate::scene::DialogueHistoryState::default();
+    history.pending_sources.extend(runtime.take_text_records());
+    history.push(crate::state::DialogueSnapshot { speaker: "A".into(), text, ..Default::default() });
+    let plain = |markup: &str| hiraku_text::parse(markup).unwrap().text;
+    assert_eq!(plain(&history.entries[0].text), "一，7", "the active language stays the original");
+    assert_eq!(plain(&history.secondary_text(0, &localization)), "壹，7");
+    localization.switch_secondary(&vfs, None).unwrap();
+    assert_eq!(history.secondary_text(0, &localization), "");
+}
