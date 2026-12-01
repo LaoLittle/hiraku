@@ -7,14 +7,80 @@ use crate::{ByteStorage, StorageError, validate_key};
 pub struct PlatformStorage {
     root: PathBuf,
     extension: String,
+    cache: std::sync::Arc<NativeCache>,
+}
+
+#[derive(Debug)]
+struct NativeCache {
+    identity: u64,
+    revision: std::sync::atomic::AtomicU64,
+}
+
+fn cache_for(root: &Path) -> std::sync::Arc<NativeCache> {
+    use std::sync::{Arc, LazyLock, Mutex, Weak};
+    static CACHES: LazyLock<Mutex<std::collections::BTreeMap<PathBuf, Weak<NativeCache>>>> = LazyLock::new(Default::default);
+    let mut caches = CACHES.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(cache) = caches.get(root).and_then(Weak::upgrade) { return cache; }
+    // Resolve symlinks once per live backend, including not-yet-created roots.
+    let canonical = root.ancestors().find_map(|ancestor| {
+        let canonical = std::fs::canonicalize(ancestor).ok()?;
+        let mut normalized = canonical;
+        for component in root.strip_prefix(ancestor).ok()?.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => { normalized.pop(); }
+                component => normalized.push(component.as_os_str()),
+            }
+        }
+        Some(normalized)
+    }).unwrap_or_else(|| root.to_owned());
+    if let Some(cache) = caches.get(&canonical).and_then(Weak::upgrade) {
+        caches.insert(root.to_owned(), Arc::downgrade(&cache));
+        return cache;
+    }
+    caches.retain(|_, cache| cache.strong_count() != 0);
+    let cache = Arc::new(NativeCache {
+        identity: crate::next_cache_revision(),
+        revision: std::sync::atomic::AtomicU64::new(0),
+    });
+    caches.insert(root.to_owned(), Arc::downgrade(&cache));
+    caches.insert(canonical, Arc::downgrade(&cache));
+    cache
+}
+
+struct CacheInvalidation<'a>(&'a PlatformStorage);
+
+impl Drop for CacheInvalidation<'_> {
+    fn drop(&mut self) { self.0.invalidate_cache(); }
 }
 
 impl PlatformStorage {
+    pub(super) fn extension(&self) -> &str { &self.extension }
+
+    pub fn cache_stamp(&self) -> crate::CacheStamp {
+        crate::CacheStamp {
+            identity: self.cache.identity,
+            revision: self.cache.revision.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    /// Invalidate decoded consumers after acceptance, raw mutation, or uncertain
+    /// failure. Successful durability preserves the already-visible revision.
+    pub fn invalidate_cache(&self) {
+        self.cache.revision.store(crate::next_cache_revision(), std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
     pub(super) fn remove_records(
         &self,
         records: &[crate::RemovalRecord],
     ) -> Result<(), StorageError> {
         crate::validate_removal(records)?;
+        let _invalidate = CacheInvalidation(self);
+        self.remove_accepted_records(records)
+    }
+
+    pub(super) fn remove_accepted_records(&self, records: &[crate::RemovalRecord]) -> Result<(), StorageError> {
         for record in records {
             let path = native_path(&self.root, &record.key, &record.extension)?;
             match std::fs::remove_file(path) {
@@ -26,12 +92,40 @@ impl PlatformStorage {
         Ok(())
     }
 
+    pub(super) fn rename_accepted_record(
+        &self, source: &str, destination: &crate::GenerationRecord,
+    ) -> Result<(), StorageError> {
+        let from = native_path(&self.root, source, &destination.extension)?;
+        let to = native_path(&self.root, &destination.key, &destination.extension)?;
+        // The engine checked the source head while preparing the transfer. Do
+        // not silently move a different head if another writer changed it.
+        use std::io::Read;
+        let mut file = std::fs::File::open(&from)?;
+        let changed = || StorageError::Corrupt("source changed before rename".into());
+        if file.metadata()?.len() != destination.payload.len() as u64 { return Err(changed()); }
+        let mut buffer = [0; 8192];
+        for chunk in destination.payload.chunks(buffer.len()) {
+            let bytes = &mut buffer[..chunk.len()];
+            file.read_exact(bytes)?;
+            if bytes != chunk { return Err(changed()); }
+        }
+        drop(file);
+        std::fs::rename(from, to)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn publish_generation(
         &self,
         records: &[crate::GenerationRecord],
     ) -> Result<(), StorageError> {
-        use std::io::Write;
         crate::validate_generation(records)?;
+        let _invalidate = CacheInvalidation(self);
+        self.publish_accepted_generation(records)
+    }
+
+    pub(super) fn publish_accepted_generation(&self, records: &[crate::GenerationRecord]) -> Result<(), StorageError> {
+        use std::io::Write;
         std::fs::create_dir_all(&self.root)?;
         for record in &records[..records.len() - 1] {
             let path = native_path(&self.root, &record.key, &record.extension)?;
@@ -75,8 +169,13 @@ impl PlatformStorage {
         extension: impl Into<String>,
     ) -> Self {
         let _ = namespace.into();
+        let root = root.into();
+        let root = if root.is_absolute() { root } else {
+            std::env::current_dir().unwrap_or_default().join(root)
+        };
         Self {
-            root: root.into(),
+            cache: cache_for(&root),
+            root,
             extension: extension.into(),
         }
     }
@@ -95,16 +194,27 @@ impl ByteStorage for PlatformStorage {
         }
     }
 
-    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
-        match std::fs::read(self.file_path(key)?) {
-            Ok(payload) => Ok(Some(payload)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+    fn read_with_limit(&self, key: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, StorageError> {
+        use std::io::Read;
+        let file = match std::fs::File::open(self.file_path(key)?) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let length = file.metadata()?.len();
+        crate::check_read_length(length, max_bytes)?;
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(length as usize)
+            .map_err(|error| StorageError::Io(std::io::Error::other(error)))?;
+        // The extra byte detects growth after metadata without an unbounded read.
+        file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut payload)?;
+        crate::check_read_length(payload.len() as u64, max_bytes)?;
+        Ok(Some(payload))
     }
 
     fn write(&self, key: &str, payload: &[u8]) -> Result<(), StorageError> {
         let path = self.file_path(key)?;
+        let _invalidate = CacheInvalidation(self);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -112,7 +222,9 @@ impl ByteStorage for PlatformStorage {
     }
 
     fn remove(&self, key: &str) -> Result<(), StorageError> {
-        match std::fs::remove_file(self.file_path(key)?) {
+        let path = self.file_path(key)?;
+        let _invalidate = CacheInvalidation(self);
+        match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
@@ -240,3 +352,7 @@ mod tests {
         std::fs::remove_dir(root).expect("temporary directory is empty");
     }
 }
+
+#[cfg(test)]
+#[path = "read_budget_tests.rs"]
+mod read_budget_tests;
