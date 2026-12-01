@@ -2,10 +2,20 @@
 
 use crate::span::Span;
 
+mod budget;
+pub(crate) use budget::{admit_program, expression_work};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
+    pub module: Option<ModuleDeclaration>,
     pub statements: Vec<Stmt>,
     pub warnings: Vec<SyntaxWarning>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleDeclaration {
+    pub name: String,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +183,7 @@ pub struct TypeExpr {
 pub enum TypeExprKind {
     Unit,
     Tuple(Vec<TypeExpr>),
+    Union(Vec<TypeExpr>),
     Function {
         parameters: Vec<TypeExpr>,
         result: Box<TypeExpr>,
@@ -231,11 +242,19 @@ pub enum ExprKind {
     Symbol(String),
     Bool(bool),
     Integer(u64),
+    /// Exact nanoseconds; the positive 2^63 magnitude is only valid under unary minus.
+    Duration(i128),
     Number {
         value: f64,
         unit: NumberUnit,
     },
-    String(String),
+    /// A string literal. In a `TextTemplate` position a literal without `${`
+    /// is translatable rich text; `env` lists its `#env.path` reads.
+    String {
+        value: String,
+        id: Option<TextId>,
+        env: Vec<EnvReference>,
+    },
     /// An explicitly captured reactive expression, written `$name` or `${expr}`.
     Binding(Box<Expr>),
     UnaryMinus(Box<Expr>),
@@ -331,4 +350,20 @@ pub struct MapField {
     pub name: String,
     pub value: Expr,
     pub span: Span,
+}
+
+/// `@id("chapter.001")` written directly before a translatable string literal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextId {
+    pub value: String,
+    /// The whole `@id(...)` annotation.
+    pub span: Span,
+}
+
+/// A lexical `env.a.b` candidate in a string literal and the ordinary read it
+/// denotes (`a.b`). Module resolution rewrites `value`, never the text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnvReference {
+    pub path: String,
+    pub value: Expr,
 }

@@ -5,6 +5,9 @@
 mod cursor;
 pub mod unescape;
 
+#[cfg(test)]
+mod budget_tests;
+
 //#[cfg(test)]
 //mod tests;
 
@@ -215,6 +218,9 @@ pub enum Base {
 /// `rustc` allows files to have a shebang, e.g. "#!/usr/bin/rustrun",
 /// but shebang isn't a part of rust syntax.
 pub fn strip_shebang(input: &str) -> Option<usize> {
+    if input.len() > crate::limits::MAX_SOURCE_BYTES {
+        return None;
+    }
     // Shebang must start with `#!` literally, without any preceding whitespace.
     // For simplicity we consider any line starting with `#!` a shebang,
     // regardless of restrictions put on shebangs by specific platforms.
@@ -242,6 +248,9 @@ pub fn strip_shebang(input: &str) -> Option<usize> {
 
 #[inline]
 pub fn validate_raw_str(input: &str) -> Result<(), RawStrError> {
+    if input.len() > crate::limits::MAX_SOURCE_BYTES {
+        return Err(RawStrError::NoTerminator);
+    }
     let mut cursor = Cursor::new(input);
     if cursor.bump() != Some('"') || cursor.first() != '"' || cursor.second() != '"' {
         return Err(RawStrError::InvalidStarter {
@@ -320,12 +329,23 @@ pub fn is_id_continue(c: char) -> bool {
 
 /// The passed string is lexically an identifier.
 pub fn is_ident(string: &str) -> bool {
+    if string.len() > crate::limits::MAX_SOURCE_BYTES {
+        return false;
+    }
     let mut chars = string.chars();
     if let Some(start) = chars.next() {
         is_id_start(start) && chars.all(is_id_continue)
     } else {
         false
     }
+}
+
+// Fixed storage keeps nested template strings off the native call stack.
+#[derive(Clone, Copy)]
+enum StringFrame {
+    Quoted(char),
+    Raw,
+    Expression(usize),
 }
 
 impl Cursor<'_> {
@@ -338,6 +358,12 @@ impl Cursor<'_> {
         &mut self,
         template_expressions: bool,
     ) -> Token {
+        if self.is_eof() {
+            return Token::new(Eof, 0);
+        }
+        if self.source_over_budget {
+            return self.reject_remaining();
+        }
         let first_char = match self.bump() {
             Some(c) => c,
             None => return Token::new(Eof, 0),
@@ -474,6 +500,15 @@ impl Cursor<'_> {
             }
             _ => Unknown,
         };
+        if !matches!(
+            token_kind,
+            Whitespace | NewLine | LineComment { .. } | BlockComment { .. }
+        ) {
+            if self.tokens_remaining == 0 {
+                return self.reject_remaining();
+            }
+            self.tokens_remaining -= 1;
+        }
         let res = Token::new(token_kind, self.pos_within_token());
         self.reset_pos_within_token();
         res
@@ -514,6 +549,12 @@ impl Cursor<'_> {
                 '/' if self.first() == '*' => {
                     self.bump();
                     depth += 1;
+                    if depth > crate::limits::MAX_SYNTAX_DEPTH {
+                        return BlockComment {
+                            doc_style,
+                            terminated: false,
+                        };
+                    }
                 }
                 '*' if self.first() == '/' => {
                     self.bump();
@@ -657,8 +698,6 @@ impl Cursor<'_> {
         }
     }
 
-    /// Eats double-quoted string and returns true
-    /// if string is terminated.
     fn double_quoted_string(&mut self, template_expressions: bool) -> bool {
         if self.first() == '"' && self.second() == '"' {
             self.raw_double_quoted_string(template_expressions)
@@ -668,46 +707,73 @@ impl Cursor<'_> {
     }
 
     fn quoted_string(&mut self, delimiter: char, template_expressions: bool) -> bool {
-        debug_assert!(self.prev() == delimiter);
-        while let Some(c) = self.bump() {
-            match c {
-                c if c == delimiter => {
-                    return true;
-                }
-                '\\' => {
-                    // Bump again to skip escaped character.
-                    self.bump();
-                }
-                '$' if template_expressions && self.first() == '{' => {
-                    self.bump();
-                    if !self.template_expression() {
-                        return false;
-                    }
-                }
-                _ => (),
-            }
-        }
-        // End of file reached.
-        false
+        self.scan_string(StringFrame::Quoted(delimiter), template_expressions)
     }
 
-    /// Eats a `${ ... }` expression embedded in a string. Quotes inside the
-    /// expression belong to nested HKS string literals, not to the outer
-    /// template string.
-    fn template_expression(&mut self) -> bool {
-        let mut braces = 1usize;
-        while let Some(c) = self.bump() {
-            match c {
-                '"' if !self.double_quoted_string(true) => return false,
-                '\'' if !self.quoted_string('\'', true) => return false,
-                '{' => braces += 1,
-                '}' => {
-                    braces -= 1;
-                    if braces == 0 {
-                        return true;
+    /// Scans nested strings and interpolation braces without recursive calls.
+    fn scan_string(&mut self, initial: StringFrame, template_expressions: bool) -> bool {
+        let mut frames = [StringFrame::Raw; crate::limits::MAX_SYNTAX_DEPTH];
+        frames[0] = initial;
+        let mut len = 1;
+        while !self.is_eof() {
+            let mut push = None;
+            let mut close = false;
+            match frames[len - 1] {
+                StringFrame::Quoted(delimiter) => match self.bump().unwrap() {
+                    c if c == delimiter => close = true,
+                    '\\' => {
+                        self.bump();
+                    }
+                    '$' if template_expressions && self.first() == '{' => {
+                        self.bump();
+                        push = Some(StringFrame::Expression(1));
+                    }
+                    _ => {}
+                },
+                StringFrame::Raw => {
+                    if self.first() == '"' && self.second() == '"' && self.third() == '"' {
+                        self.bump();
+                        self.bump();
+                        self.bump();
+                        close = true;
+                    } else if self.bump() == Some('$')
+                        && template_expressions
+                        && self.first() == '{'
+                    {
+                        self.bump();
+                        push = Some(StringFrame::Expression(1));
                     }
                 }
-                _ => {}
+                StringFrame::Expression(braces) => match self.bump().unwrap() {
+                    '"' if self.first() == '"' && self.second() == '"' => {
+                        self.bump();
+                        self.bump();
+                        push = Some(StringFrame::Raw);
+                    }
+                    delimiter @ ('"' | '\'') => push = Some(StringFrame::Quoted(delimiter)),
+                    '{' => {
+                        if braces + len >= crate::limits::MAX_SYNTAX_DEPTH {
+                            return false;
+                        }
+                        frames[len - 1] = StringFrame::Expression(braces + 1);
+                    }
+                    '}' if braces == 1 => close = true,
+                    '}' => frames[len - 1] = StringFrame::Expression(braces - 1),
+                    _ => {}
+                },
+            }
+            if close {
+                len -= 1;
+                if len == 0 {
+                    return true;
+                }
+            }
+            if let Some(frame) = push {
+                if len == frames.len() {
+                    return false;
+                }
+                frames[len] = frame;
+                len += 1;
             }
         }
         false
@@ -717,21 +783,7 @@ impl Cursor<'_> {
         debug_assert!(self.prev() == '"' && self.first() == '"' && self.second() == '"');
         self.bump();
         self.bump();
-        while !self.is_eof() {
-            if self.first() == '"' && self.second() == '"' && self.third() == '"' {
-                self.bump();
-                self.bump();
-                self.bump();
-                return true;
-            }
-            if self.bump() == Some('$') && template_expressions && self.first() == '{' {
-                self.bump();
-                if !self.template_expression() {
-                    return false;
-                }
-            }
-        }
-        false
+        self.scan_string(StringFrame::Raw, template_expressions)
     }
 
     fn eat_decimal_digits(&mut self) -> bool {

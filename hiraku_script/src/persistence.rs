@@ -111,6 +111,7 @@ fn transform(
         | Value::Bool(_)
         | Value::Int(_)
         | Value::UInt(_)
+        | Value::Duration(_)
         | Value::String(_)
         | Value::Symbol(_) => value.clone(),
         Value::Number(n) | Value::Percent(n) if n.is_finite() => value.clone(),
@@ -145,6 +146,14 @@ fn transform(
                 value: Box::new(transform(value, path, depth + 1, resolve)?),
             }
         }
+        // A frozen template is data: its source, id and scalar `#env` captures
+        // let the receiving domain render it in its own active language.
+        Value::TextTemplate(text) => {
+            for (name, capture) in text.captures.iter() {
+                child(capture, format!("#env.{name}"))?;
+            }
+            value.clone()
+        }
         other => {
             return Err(format!(
                 "{path}: {} cannot be persisted; store data instead of executable/runtime resources",
@@ -153,7 +162,6 @@ fn transform(
                     Value::Function { .. } | Value::Closure { .. } => "a function or closure",
                     Value::Handle { .. } => "a native handle",
                     Value::Task(_) => "a task",
-                    Value::TextTemplate(_) => "an unevaluated text template",
                     Value::Uninitialized => "an uninitialized value",
                     Value::Ellipsis => "ellipsis",
                     _ => "a non-finite number or unsupported value",
@@ -167,6 +175,32 @@ fn transform(
 mod tests {
     use super::*;
     use crate::symbol::SymbolInterner;
+
+    #[test]
+    fn durations_keep_exact_tags_through_hson_bhson_and_nominal_remapping() {
+        let mut old = SymbolInterner::new();
+        let type_id = old.intern("Schedule");
+        let value = Value::Typed {
+            type_id,
+            value: Box::new(Value::Tuple(vec![
+                Value::Duration(crate::ScriptDuration::from_nanos(i64::MIN)),
+                Value::Duration(crate::ScriptDuration::from_nanos(i64::MAX)),
+                Value::Duration(crate::ScriptDuration::ZERO),
+                Value::Int(0),
+                Value::Number(0.0),
+                Value::Optional(Some(Box::new(Value::Duration(crate::ScriptDuration::from_nanos(1))))),
+            ])),
+        };
+        let hson = crate::hson::to_string(&value).expect("serialize HSON");
+        assert_eq!(crate::hson::from_str::<Value>(&hson).unwrap(), value);
+        let encoded = encode(&value, &old.manifest()).expect("encode BHSON");
+        let mut current = SymbolInterner::new();
+        current.intern("Other");
+        let current_id = current.intern("Schedule");
+        let mut expected = value;
+        if let Value::Typed { type_id, .. } = &mut expected { *type_id = current_id; }
+        assert_eq!(decode(&encoded, &current.manifest()).unwrap(), expected);
+    }
 
     #[test]
     fn nominal_objects_remap_types_and_preserve_nested_data() {

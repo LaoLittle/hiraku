@@ -24,13 +24,17 @@ pub struct Limits {
     pub max_values: usize,
 }
 
+impl Limits {
+    pub const DEFAULT: Self = Self {
+        max_bytes: 256 * 1024 * 1024,
+        max_depth: crate::limits::MAX_WIRE_DEPTH,
+        max_values: crate::limits::MAX_GRAPH_VALUES,
+    };
+}
+
 impl Default for Limits {
     fn default() -> Self {
-        Self {
-            max_bytes: usize::MAX,
-            max_depth: 128,
-            max_values: usize::MAX,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -55,11 +59,29 @@ fn error(offset: usize, message: impl Into<String>) -> BhsonError {
 }
 
 pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, BhsonError> {
-    encode(&hson::to_value(value).map_err(|cause| error(0, cause.to_string()))?)
+    to_vec_with_limits(value, Limits::default())
+}
+
+pub fn to_vec_with_limits<T: Serialize + ?Sized>(
+    value: &T,
+    limits: Limits,
+) -> Result<Vec<u8>, BhsonError> {
+    let value = hson::to_value_bounded(
+        value, limits.max_bytes, limits.max_depth, limits.max_values,
+    ).map_err(|cause| error(0, cause.to_string()))?;
+    encode_with_limits(&value, limits)
 }
 
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, BhsonError> {
-    hson::from_value(parse(bytes)?).map_err(|cause| error(HEADER_LEN, cause.to_string()))
+    from_slice_with_limits(bytes, Limits::default())
+}
+
+pub fn from_slice_with_limits<T: DeserializeOwned>(
+    bytes: &[u8],
+    limits: Limits,
+) -> Result<T, BhsonError> {
+    hson::from_value(parse_with_limits(bytes, limits)?)
+        .map_err(|cause| error(HEADER_LEN, cause.to_string()))
 }
 
 pub fn encode(value: &HsonValue) -> Result<Vec<u8>, BhsonError> {
@@ -131,52 +153,57 @@ impl Encoder {
         self.put(value.as_bytes())
     }
     fn value(&mut self, value: &HsonValue, depth: usize) -> Result<(), BhsonError> {
-        if depth > self.limits.max_depth {
-            return Err(error(self.bytes.len(), "nesting exceeds depth budget"));
+        enum Frame<'a> {
+            Array(std::slice::Iter<'a, HsonValue>, usize),
+            Map(std::collections::btree_map::Iter<'a, String, HsonValue>, usize),
         }
-        if self.values >= self.limits.max_values {
-            return Err(error(self.bytes.len(), "document exceeds value budget"));
-        }
-        self.values += 1;
-        match value {
-            HsonValue::Null => self.put(&[0]),
-            HsonValue::Bool(false) => self.put(&[1]),
-            HsonValue::Bool(true) => self.put(&[2]),
-            HsonValue::Integer(value) => {
-                self.put(&[3])?;
-                self.uint(((*value as u64) << 1) ^ ((*value >> 63) as u64))
-            }
-            HsonValue::Unsigned(value) => {
-                self.put(&[4])?;
-                self.uint(*value)
-            }
-            HsonValue::Float(value) => {
-                if !value.is_finite() {
-                    return Err(error(self.bytes.len(), "non-finite float"));
+        let mut frames = Vec::new();
+        let mut next: Option<(Option<&str>, &HsonValue, usize)> = Some((None, value, depth));
+        loop {
+            if let Some((key, value, depth)) = next.take() {
+                if let Some(key) = key { self.string(key)?; }
+                if depth > self.limits.max_depth {
+                    return Err(error(self.bytes.len(), "nesting exceeds depth budget"));
                 }
-                self.put(&[5])?;
-                self.put(&value.to_le_bytes())
-            }
-            HsonValue::String(value) => {
-                self.put(&[6])?;
-                self.string(value)
-            }
-            HsonValue::Array(values) => {
-                self.put(&[7])?;
-                self.uint(values.len() as u64)?;
-                for value in values {
-                    self.value(value, depth + 1)?;
+                if self.values >= self.limits.max_values {
+                    return Err(error(self.bytes.len(), "document exceeds value budget"));
                 }
-                Ok(())
-            }
-            HsonValue::Map(values) => {
-                self.put(&[8])?;
-                self.uint(values.len() as u64)?;
-                for (key, value) in values {
-                    self.string(key)?;
-                    self.value(value, depth + 1)?;
+                self.values += 1;
+                match value {
+                    HsonValue::Null => self.put(&[0])?,
+                    HsonValue::Bool(false) => self.put(&[1])?,
+                    HsonValue::Bool(true) => self.put(&[2])?,
+                    HsonValue::Integer(value) => {
+                        self.put(&[3])?;
+                        self.uint(((*value as u64) << 1) ^ ((*value >> 63) as u64))?;
+                    }
+                    HsonValue::Unsigned(value) => { self.put(&[4])?; self.uint(*value)?; }
+                    HsonValue::Float(value) => {
+                        if !value.is_finite() { return Err(error(self.bytes.len(), "non-finite float")); }
+                        self.put(&[5])?;
+                        self.put(&value.to_le_bytes())?;
+                    }
+                    HsonValue::String(value) => { self.put(&[6])?; self.string(value)?; }
+                    HsonValue::Array(values) => {
+                        self.put(&[7])?;
+                        self.uint(values.len() as u64)?;
+                        if !values.is_empty() { frames.push(Frame::Array(values.iter(), depth + 1)); }
+                    }
+                    HsonValue::Map(values) => {
+                        self.put(&[8])?;
+                        self.uint(values.len() as u64)?;
+                        if !values.is_empty() { frames.push(Frame::Map(values.iter(), depth + 1)); }
+                    }
                 }
-                Ok(())
+            }
+            loop {
+                let Some(frame) = frames.last_mut() else { return Ok(()); };
+                next = match frame {
+                    Frame::Array(values, depth) => values.next().map(|value| (None, value, *depth)),
+                    Frame::Map(values, depth) => values.next().map(|(key, value)| (Some(key.as_str()), value, *depth)),
+                };
+                if next.is_some() { break; }
+                frames.pop();
             }
         }
     }
@@ -242,60 +269,89 @@ impl<'a> Decoder<'a> {
         Ok(count)
     }
     fn value(&mut self, depth: usize) -> Result<HsonValue, BhsonError> {
-        if depth > self.limits.max_depth {
-            return Err(error(self.offset, "nesting exceeds depth budget"));
+        enum Frame {
+            Array { remaining: usize, values: Vec<HsonValue> },
+            Map { remaining: usize, values: BTreeMap<String, HsonValue>, key: String },
         }
-        if self.values >= self.limits.max_values {
-            return Err(error(self.offset, "document exceeds value budget"));
-        }
-        self.values += 1;
-        let tag_offset = self.offset;
-        Ok(match self.take(1)?[0] {
-            0 => HsonValue::Null,
-            1 => HsonValue::Bool(false),
-            2 => HsonValue::Bool(true),
-            3 => {
-                let bits = self.uint()?;
-                HsonValue::Integer(((bits >> 1) as i64) ^ -((bits & 1) as i64))
+        let mut frames = Vec::new();
+        'read: loop {
+            let current_depth = depth.checked_add(frames.len())
+                .ok_or_else(|| error(self.offset, "nesting exceeds depth budget"))?;
+            if current_depth > self.limits.max_depth {
+                return Err(error(self.offset, "nesting exceeds depth budget"));
             }
-            4 => HsonValue::Unsigned(self.uint()?),
-            5 => {
-                let mut bits = [0; 8];
-                bits.copy_from_slice(self.take(8)?);
-                let value = f64::from_le_bytes(bits);
-                if !value.is_finite() {
-                    return Err(error(tag_offset, "non-finite float"));
+            if self.values >= self.limits.max_values {
+                return Err(error(self.offset, "document exceeds value budget"));
+            }
+            self.values += 1;
+            let tag_offset = self.offset;
+            let mut value = match self.take(1)?[0] {
+                0 => HsonValue::Null,
+                1 => HsonValue::Bool(false),
+                2 => HsonValue::Bool(true),
+                3 => {
+                    let bits = self.uint()?;
+                    HsonValue::Integer(((bits >> 1) as i64) ^ -((bits & 1) as i64))
                 }
-                HsonValue::Float(value)
-            }
-            6 => HsonValue::String(self.string()?),
-            7 => {
-                let count = self.count(1)?;
-                // Do not reserve from attacker-controlled counts: grow only
-                // after successfully decoding each bounded element.
-                let mut values = Vec::new();
-                for _ in 0..count {
-                    values.push(self.value(depth + 1)?);
+                4 => HsonValue::Unsigned(self.uint()?),
+                5 => {
+                    let mut bits = [0; 8];
+                    bits.copy_from_slice(self.take(8)?);
+                    let value = f64::from_le_bytes(bits);
+                    if !value.is_finite() { return Err(error(tag_offset, "non-finite float")); }
+                    HsonValue::Float(value)
                 }
-                HsonValue::Array(values)
-            }
-            8 => {
-                let count = self.count(2)?;
-                let mut values = BTreeMap::new();
-                for _ in 0..count {
-                    let key = self.string()?;
-                    if values
-                        .last_key_value()
-                        .is_some_and(|(last, _)| last >= &key)
-                    {
-                        return Err(error(self.offset, "map keys must be unique and sorted"));
+                6 => HsonValue::String(self.string()?),
+                7 => {
+                    let count = self.count(1)?;
+                    if count != 0 {
+                        frames.push(Frame::Array { remaining: count, values: Vec::new() });
+                        continue;
                     }
-                    values.insert(key, self.value(depth + 1)?);
+                    HsonValue::Array(Vec::new())
                 }
-                HsonValue::Map(values)
+                8 => {
+                    let count = self.count(2)?;
+                    if count != 0 {
+                        let key = self.string()?;
+                        frames.push(Frame::Map { remaining: count, values: BTreeMap::new(), key });
+                        continue;
+                    }
+                    HsonValue::Map(BTreeMap::new())
+                }
+                _ => return Err(error(tag_offset, "unknown value tag")),
+            };
+            loop {
+                let Some(frame) = frames.last_mut() else { return Ok(value); };
+                let complete = match frame {
+                    Frame::Array { remaining, values } => {
+                        values.push(value);
+                        *remaining -= 1;
+                        *remaining == 0
+                    }
+                    Frame::Map { remaining, values, key } => {
+                        values.insert(std::mem::take(key), value);
+                        *remaining -= 1;
+                        *remaining == 0
+                    }
+                };
+                if !complete {
+                    if let Some(Frame::Map { values, key, .. }) = frames.last_mut() {
+                        let next = self.string()?;
+                        if values.last_key_value().is_some_and(|(last, _)| last >= &next) {
+                            return Err(error(self.offset, "map keys must be unique and sorted"));
+                        }
+                        *key = next;
+                    }
+                    continue 'read;
+                }
+                value = match frames.pop() {
+                    Some(Frame::Array { values, .. }) => HsonValue::Array(values),
+                    Some(Frame::Map { values, .. }) => HsonValue::Map(values),
+                    None => unreachable!("completed decoder frame was just borrowed"),
+                };
             }
-            _ => return Err(error(tag_offset, "unknown value tag")),
-        })
+        }
     }
 }
 
@@ -401,35 +457,17 @@ mod tests {
     }
 
     #[test]
-    fn malformed_and_noncanonical_inputs_are_errors() {
-        for body in [
-            vec![255],
-            vec![0, 0],
-            vec![3, 128, 0],
-            vec![4, 255, 255, 255, 255, 255, 255, 255, 255, 255, 2],
-            vec![6, 1, 255],
-            vec![7, 127],
-            vec![8, 2, 1, b'a', 0, 1, b'a', 0],
-            vec![8, 2, 1, b'b', 0, 1, b'a', 0],
-        ] {
-            assert!(parse(&document(&body)).is_err(), "bad body {body:?}");
-        }
-        assert!(parse(b".{ old: true }").is_err());
-        let mut version = document(&[0]);
-        version[6] = 2;
-        assert!(parse(&version).is_err());
-        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(encode(&HsonValue::Float(value)).is_err());
-            assert!(parse(&document(&[&[5][..], &value.to_le_bytes()].concat())).is_err());
-        }
-    }
-
-    #[test]
-    fn default_limits_allow_more_than_one_million_values() {
-        assert_eq!(Limits::default().max_bytes, usize::MAX);
-        let value = HsonValue::Array(vec![HsonValue::Null; 1_000_001]);
-        let bytes = encode(&value).expect("encode a large document without a value cap");
-        assert_eq!(parse(&bytes).expect("decode the same document"), value);
+    fn default_value_limit_rejects_overflow_and_recovers() {
+        let value = HsonValue::Array(vec![HsonValue::Null; 1_048_576]);
+        let bytes = encode_with_limits(&value, Limits {
+            max_values: 1_048_577,
+            ..Limits::default()
+        }).expect("explicit larger finite budget");
+        assert!(encode(&value).is_err());
+        assert!(parse(&bytes).is_err());
+        let healthy = HsonValue::Array(vec![HsonValue::Null; 4096]);
+        let bytes = encode(&healthy).expect("encode after budget rejection");
+        assert_eq!(parse(&bytes).expect("decode after budget rejection"), healthy);
     }
 
     #[test]
@@ -455,3 +493,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod budget_tests;

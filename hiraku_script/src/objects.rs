@@ -5,20 +5,49 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+#[cfg(test)]
+mod boundary_tests;
+#[cfg(test)]
+mod byte_tests;
+mod decode;
+pub(crate) mod graph;
+mod table;
+mod validation;
+use crate::limits::{MAX_GRAPH_VALUES, MAX_VALUE_BYTES, MAX_VALUE_DEPTH};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ObjectId(pub u32);
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ObjectHeap {
-    objects: Arc<BTreeMap<ObjectId, crate::nanbox::Slot>>,
+    objects: table::ObjectTable,
     storage: Arc<crate::value_heap::ValueHeap>,
+    validation: Arc<validation::ValidationCache>,
     // IDs are never reused, including after collection or snapshot restore.
     next_id: u32,
     last_collection: u32,
+    last_collection_work: usize,
+    last_live_work: usize,
+    last_collection_bytes: usize,
+    last_live_bytes: usize,
+    immediate_objects: usize,
+    immediate_bytes: usize,
     read_only: Arc<BTreeSet<ObjectId>>,
+    mutation_revision: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+impl std::fmt::Debug for ObjectHeap {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ObjectHeap")
+            .field("objects", &self.objects.len())
+            .field("next_id", &self.next_id)
+            .field("payload_bytes", &self.value_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Serialize)]
 struct HeapSnapshot {
     objects: Vec<(ObjectId, Value)>,
     next_id: u32,
@@ -53,7 +82,21 @@ impl Serialize for ObjectHeap {
 }
 impl<'de> Deserialize<'de> for ObjectHeap {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let saved = HeapSnapshot::deserialize(deserializer)?;
+        HeapSnapshot::deserialize(deserializer)?.into_heap()
+    }
+}
+
+impl HeapSnapshot {
+    // Validation/packing scratch must not remain on nested serde call stacks.
+    #[inline(never)]
+    fn into_heap<E: serde::de::Error>(self) -> Result<ObjectHeap, E> {
+        let saved = self;
+        if let Err(error) = graph::admit_roots(saved.objects.iter().map(|(_, value)| value)) {
+            for (_, value) in saved.objects {
+                graph::discard(value);
+            }
+            return Err(serde::de::Error::custom(error));
+        }
         // Validate logical values before packing them into the runtime heap.
         // Object references can form cycles, but may not refer outside this
         // heap (portable closures have a distinct, explicitly owned scope).
@@ -65,32 +108,41 @@ impl<'de> Deserialize<'de> for ObjectHeap {
         }
         let mut validator = GraphValidator::default();
         validator
-            .scope(&ids, saved.next_id, &saved.read_only)
+            .scope(IdScope::Snapshot(&ids), saved.next_id, &saved.read_only)
             .map_err(serde::de::Error::custom)?;
         for (_, value) in &saved.objects {
             validator
-                .value(value, &ids, 0)
+                .value(value, IdScope::Snapshot(&ids), 0)
                 .map_err(serde::de::Error::custom)?;
         }
-        let mut heap = Self {
+        let mut heap = ObjectHeap {
             next_id: saved.next_id,
             read_only: Arc::new(saved.read_only),
-            ..Self::default()
+            ..ObjectHeap::default()
         };
         for (id, value) in saved.objects {
-            let value = Arc::make_mut(&mut heap.storage).pack(value);
-            Arc::make_mut(&mut heap.objects).insert(id, value);
+            let value = Arc::make_mut(&mut heap.storage)
+                .pack(value)
+                .map_err(serde::de::Error::custom)?;
+            heap.immediate_objects += usize::from(!crate::value_heap::has_payload(value));
+            heap.immediate_bytes += heap.storage.immediate_bytes(value);
+            heap.objects.insert(id, value);
         }
         Ok(heap)
     }
 }
 
 impl ObjectHeap {
+    /// Conservative, constant-time invalidation for aliased graph mutations.
+    pub(crate) fn mutation_revision(&self) -> u64 {
+        self.mutation_revision
+    }
+
     /// Whether both snapshots retain the same immutable storage generation.
     /// This identity is process-local; save files use table indices instead.
     pub fn shares_snapshot_with(&self, other: &Self) -> bool {
         self.next_id == other.next_id
-            && Arc::ptr_eq(&self.objects, &other.objects)
+            && self.objects.shares_with(&other.objects)
             && Arc::ptr_eq(&self.storage, &other.storage)
             && Arc::ptr_eq(&self.read_only, &other.read_only)
     }
@@ -114,8 +166,16 @@ impl ObjectHeap {
     }
     /// Apply an owned host update without breaking aliases to an existing record.
     pub fn update(&mut self, old: &Value, new: Value) -> Result<Value, crate::VmError> {
+        if let Err(error) = graph::admit(&new) {
+            graph::discard(new);
+            return Err(error);
+        }
+        self.update_inner(old, new)
+    }
+
+    fn update_inner(&mut self, old: &Value, new: Value) -> Result<Value, crate::VmError> {
         let Value::Object(id) = old else {
-            return Ok(self.import(new));
+            return self.import(new);
         };
         if matches!(new, Value::Object(_)) {
             return Ok(new);
@@ -126,8 +186,8 @@ impl ObjectHeap {
                 new.into_iter()
                     .map(|(key, value)| {
                         let value = match old.get(&key) {
-                            Some(old) => heap.update(old, value)?,
-                            None => heap.import(value),
+                            Some(old) => heap.update_inner(old, value)?,
+                            None => heap.import(value)?,
                         };
                         Ok((key, value))
                     })
@@ -150,26 +210,53 @@ impl ObjectHeap {
                     value: Box::new(Value::Map(merge(self, old, new)?)),
                 },
                 (_, new) => {
-                    return Ok(self.import(Value::Typed {
+                    return self.import(Value::Typed {
                         type_id,
                         value: Box::new(new),
-                    }));
+                    });
                 }
             },
-            (_, new) => return Ok(self.import(new)),
+            (_, new) => return self.import(new),
         };
         self.replace(*id, replacement)?;
         Ok(Value::Object(*id))
     }
-    pub fn allocate(&mut self, value: Value) -> Value {
+    pub fn allocate(&mut self, value: Value) -> Result<Value, crate::VmError> {
+        let Some(next) = self.next_id.checked_add(1).filter(|next| *next < u32::MAX) else {
+            graph::discard(value);
+            return Err(crate::VmError::ResourceLimit(
+                "object identifier space exhausted",
+            ));
+        };
+        if self.objects.len() >= MAX_GRAPH_VALUES {
+            graph::discard(value);
+            return Err(graph::budget_error());
+        }
+        let admitted = graph::admit_work(&value).and_then(|work| {
+            if self.graph_work().saturating_add(work.values) > MAX_GRAPH_VALUES
+                || self.value_bytes().saturating_add(work.bytes) > MAX_VALUE_BYTES
+            {
+                Err(graph::budget_error())
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = admitted {
+            graph::discard(value);
+            return Err(error);
+        }
+        self.invalidate_validation()?;
+        let slot = if let Some(slot) = crate::nanbox::Slot::immediate(&value) {
+            slot
+        } else {
+            Arc::make_mut(&mut self.storage).pack(value)?
+        };
+        self.immediate_objects += usize::from(!crate::value_heap::has_payload(slot));
+        self.immediate_bytes += self.storage.immediate_bytes(slot);
         let id = ObjectId(self.next_id);
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .expect("object identifier space exhausted");
-        let value = Arc::make_mut(&mut self.storage).pack(value);
-        Arc::make_mut(&mut self.objects).insert(id, value);
-        Value::Object(id)
+        self.objects.insert(id, slot);
+        self.next_id = next;
+        Ok(Value::Object(id))
     }
 
     pub fn get(&self, id: ObjectId) -> Result<Value, crate::VmError> {
@@ -177,6 +264,25 @@ impl ObjectHeap {
             .get(&id)
             .map(|slot| self.storage.unpack(*slot))
             .ok_or(crate::VmError::InvalidObject(id))
+    }
+
+    pub(crate) fn object_bytes(&self, id: ObjectId) -> Result<usize, crate::VmError> {
+        self.objects
+            .get(&id)
+            .map(|slot| self.storage.value_bytes(*slot))
+            .ok_or(crate::VmError::InvalidObject(id))
+    }
+
+    pub(crate) fn optional_member_bytes(
+        &self,
+        id: ObjectId,
+        name: &str,
+    ) -> Result<Option<usize>, crate::VmError> {
+        let slot = *self
+            .objects
+            .get(&id)
+            .ok_or(crate::VmError::InvalidObject(id))?;
+        self.storage.optional_member_bytes(slot, name)
     }
 
     pub(crate) fn member(&self, id: ObjectId, name: &str) -> Result<Value, crate::VmError> {
@@ -187,161 +293,280 @@ impl ObjectHeap {
         self.storage.member(*slot, name)
     }
 
+    pub(crate) fn optional_member(
+        &self,
+        id: ObjectId,
+        name: &str,
+    ) -> Result<Option<Value>, crate::VmError> {
+        let slot = self
+            .objects
+            .get(&id)
+            .ok_or(crate::VmError::InvalidObject(id))?;
+        self.storage.optional_member(*slot, name)
+    }
+
     pub(crate) fn set_member(
         &mut self,
         id: ObjectId,
         name: &str,
         value: Value,
     ) -> Result<(), crate::VmError> {
+        let Some(revision) = self.mutation_revision.checked_add(1) else {
+            graph::discard(value);
+            return Err(crate::VmError::ResourceLimit(
+                "object mutation revision exhausted",
+            ));
+        };
         if self.read_only.contains(&id) {
+            graph::discard(value);
             return Err(crate::VmError::ReadOnlyValue);
         }
-        let slot = *self
-            .objects
-            .get(&id)
-            .ok_or(crate::VmError::InvalidObject(id))?;
-        Arc::make_mut(&mut self.storage).set_member(slot, name, value)
+        let Some(slot) = self.objects.get(&id).copied() else {
+            graph::discard(value);
+            return Err(crate::VmError::InvalidObject(id));
+        };
+        if let Err(error) = self.invalidate_validation() {
+            graph::discard(value);
+            return Err(error);
+        }
+        Arc::make_mut(&mut self.storage).set_member(
+            slot,
+            name,
+            value,
+            (
+                MAX_GRAPH_VALUES - self.immediate_objects,
+                MAX_VALUE_BYTES - self.immediate_bytes,
+            ),
+        )?;
+        self.mutation_revision = revision;
+        Ok(())
     }
 
     pub fn replace(&mut self, id: ObjectId, value: Value) -> Result<(), crate::VmError> {
+        let Some(revision) = self.mutation_revision.checked_add(1) else {
+            graph::discard(value);
+            return Err(crate::VmError::ResourceLimit(
+                "object mutation revision exhausted",
+            ));
+        };
         if self.read_only.contains(&id) {
+            graph::discard(value);
             return Err(crate::VmError::ReadOnlyValue);
         }
-        let slot = Arc::make_mut(&mut self.objects)
-            .get_mut(&id)
-            .ok_or(crate::VmError::InvalidObject(id))?;
+        let Some(previous) = self.objects.get(&id).copied() else {
+            graph::discard(value);
+            return Err(crate::VmError::InvalidObject(id));
+        };
+        let outside_values =
+            self.immediate_objects - usize::from(!crate::value_heap::has_payload(previous));
+        let outside_bytes = self.immediate_bytes - self.storage.immediate_bytes(previous);
+        if let Err(error) = self.invalidate_validation() {
+            graph::discard(value);
+            return Err(error);
+        }
         let storage = Arc::make_mut(&mut self.storage);
-        storage.release(*slot);
-        *slot = storage.pack(value);
+        let next = storage.replace(previous, value, outside_values, outside_bytes)?;
+        self.immediate_objects =
+            outside_values + usize::from(!crate::value_heap::has_payload(next));
+        self.immediate_bytes = outside_bytes + storage.immediate_bytes(next);
+        *self.objects.get_mut(&id).expect("validated object") = next;
+        self.mutation_revision = revision;
         Ok(())
+    }
+
+    /// Rewrite only program coordinates, including inside frozen records. The
+    /// candidate heap is private to navigation; the live heap is never mutated.
+    pub(crate) fn rebase_values(&mut self, mut rebase: impl FnMut(&mut Value) -> Result<bool, crate::VmError>) -> Result<(), crate::VmError> {
+        let table = self.objects.clone();
+        let frozen = std::mem::take(&mut self.read_only);
+        let result = table.keys().try_for_each(|&id| {
+            let mut value = self.get(id)?;
+            if rebase(&mut value)? {
+                self.replace(id, value)?;
+            }
+            Ok(())
+        });
+        self.read_only = frozen;
+        result
     }
 
     /// Freeze a reachable graph, including aliases, nested records and cycles.
     /// Portable closures retain this property when their heaps are relocated.
     pub fn freeze(&mut self, root: &Value) -> Result<(), crate::VmError> {
-        let mut pending = vec![root.clone()];
-        while let Some(value) = pending.pop() {
-            match value {
-                Value::Object(id) => {
-                    if !self.read_only.contains(&id)
-                        && Arc::make_mut(&mut self.read_only).insert(id)
-                    {
-                        pending.push(self.get(id)?);
-                    }
+        graph::admit(root)?;
+        let mut pending = Vec::new();
+        crate::value_heap::visit_value_objects(root, &mut |id| pending.push(id));
+        let mut marked = BTreeSet::new();
+        let mut slots = Vec::new();
+        while let Some(id) = pending.pop() {
+            if marked.insert(id) {
+                if marked.len() > MAX_GRAPH_VALUES {
+                    return Err(graph::budget_error());
                 }
-                Value::Map(fields) => pending.extend(fields.into_values()),
-                Value::TextTemplate(template) => {
-                    pending.extend(template.captures.values().cloned())
+                let slot = *self
+                    .objects
+                    .get(&id)
+                    .ok_or(crate::VmError::InvalidObject(id))?;
+                self.storage
+                    .visit_objects(slot, &mut slots, &mut |id| pending.push(id));
+                if pending.len() > MAX_GRAPH_VALUES {
+                    return Err(graph::budget_error());
                 }
-                Value::Typed { value, .. } | Value::Optional(Some(value)) => pending.push(*value),
-                Value::Tuple(values) | Value::List(values) => pending.extend(values),
-                Value::Closure {
-                    captures,
-                    objects: None,
-                    ..
-                } => pending.extend(captures),
-                _ => {}
             }
         }
+        self.invalidate_validation()?;
+        Arc::make_mut(&mut self.read_only).extend(marked);
         Ok(())
     }
 
     /// Bring owned host records into this execution. Existing object IDs are
     /// already part of the execution and must retain their identity.
-    pub fn import(&mut self, value: Value) -> Value {
-        match value {
-            Value::TextTemplate(mut template) => {
-                template.captures = template
-                    .captures
-                    .iter()
-                    .map(|(name, value)| (name.clone(), self.import(value.clone())))
-                    .collect::<BTreeMap<_, _>>()
-                    .into();
-                Value::TextTemplate(template)
-            }
-            Value::Map(fields) => {
-                let fields = fields
-                    .into_iter()
-                    .map(|(key, value)| (key, self.import(value)))
-                    .collect();
-                self.allocate(Value::Map(fields))
-            }
-            Value::Typed { type_id, value } => {
-                if let Value::Map(fields) = *value {
-                    let fields = fields
-                        .into_iter()
-                        .map(|(key, value)| (key, self.import(value)))
-                        .collect();
-                    self.allocate(Value::Typed {
+    pub fn import(&mut self, value: Value) -> Result<Value, crate::VmError> {
+        if let Err(error) = graph::admit(&value) {
+            graph::discard(value);
+            return Err(error);
+        }
+        // Every record is admitted before its ID is committed. Failed imports
+        // may leave unreachable records for the next safe-point collection.
+        let staged = self;
+        let result = graph::rewrite(
+            value,
+            |id, _| Ok(graph::ObjectAction::Keep(Value::Object(id))),
+            |value, _| match value {
+                Value::Map(_) => staged.allocate(value),
+                Value::Typed { type_id, value } => match *value {
+                    Value::Map(fields) => staged.allocate(Value::Typed {
                         type_id,
                         value: Box::new(Value::Map(fields)),
-                    })
-                } else {
-                    Value::Typed { type_id, value }
-                }
-            }
-            Value::Closure {
-                type_bindings,
-                module,
-                region,
-                captures,
-                objects,
-            } => {
-                let captures = if let Some(objects) = objects {
-                    let base = self.next_id;
-                    Arc::make_mut(&mut self.read_only).extend(objects.read_only.iter().map(|id| {
-                        ObjectId(
-                            id.0.checked_add(base)
-                                .expect("object identifier space exhausted"),
-                        )
-                    }));
-                    self.next_id = base
-                        .checked_add(objects.next_id)
-                        .expect("object identifier space exhausted");
-                    for (id, slot) in objects.objects.iter() {
-                        let value = relocate(objects.storage.unpack(*slot), base);
-                        let slot = Arc::make_mut(&mut self.storage).pack(value);
-                        Arc::make_mut(&mut self.objects).insert(
-                            ObjectId(
-                                id.0.checked_add(base)
-                                    .expect("object identifier space exhausted"),
-                            ),
-                            slot,
-                        );
-                    }
-                    captures
-                        .into_iter()
-                        .map(|value| relocate(value, base))
-                        .collect()
-                } else {
-                    captures
-                        .into_iter()
-                        .map(|value| self.import(value))
-                        .collect()
-                };
+                    }),
+                    value => Ok(Value::Typed {
+                        type_id,
+                        value: Box::new(value),
+                    }),
+                },
                 Value::Closure {
                     type_bindings,
                     module,
                     region,
                     captures,
-                    objects: None,
+                    objects: Some(objects),
+                } => {
+                    let base = staged.next_id;
+                    let next = base
+                        .checked_add(objects.next_id)
+                        .filter(|next| *next < u32::MAX)
+                        .ok_or(crate::VmError::ResourceLimit(
+                            "object identifier space exhausted",
+                        ))?;
+                    if staged.objects.len().saturating_add(objects.objects.len()) > MAX_GRAPH_VALUES
+                        || staged.graph_work().saturating_add(objects.graph_work())
+                            > MAX_GRAPH_VALUES
+                        || staged.value_bytes().saturating_add(objects.value_bytes())
+                            > MAX_VALUE_BYTES
+                    {
+                        return Err(graph::budget_error());
+                    }
+                    staged.invalidate_validation()?;
+                    for (id, slot) in objects.objects.iter() {
+                        let value = relocate(objects.storage.unpack(*slot), base)?;
+                        let slot = Arc::make_mut(&mut staged.storage).pack(value)?;
+                        staged.immediate_objects +=
+                            usize::from(!crate::value_heap::has_payload(slot));
+                        staged.immediate_bytes += staged.storage.immediate_bytes(slot);
+                        staged.objects.insert(ObjectId(id.0 + base), slot);
+                    }
+                    Arc::make_mut(&mut staged.read_only)
+                        .extend(objects.read_only.iter().map(|id| ObjectId(id.0 + base)));
+                    staged.next_id = next;
+                    let captures = captures
+                        .into_iter()
+                        .map(|value| relocate(value, base))
+                        .collect::<Result<_, _>>()?;
+                    Ok(Value::Closure {
+                        type_bindings,
+                        module,
+                        region,
+                        captures,
+                        objects: None,
+                    })
                 }
-            }
-            Value::List(values) => {
-                Value::List(values.into_iter().map(|value| self.import(value)).collect())
-            }
-            Value::Tuple(values) => {
-                Value::Tuple(values.into_iter().map(|value| self.import(value)).collect())
-            }
-            Value::Optional(Some(value)) => Value::Optional(Some(Box::new(self.import(*value)))),
-            value => value,
-        }
+                value => Ok(value),
+            },
+            true,
+            &mut graph::RewriteBudget::default(),
+            true,
+        )?;
+        Ok(result)
     }
 
     /// Read an owned view at a host boundary. Cyclic graphs remain supported in
     /// the VM/snapshot, but cannot be flattened to a host record tree.
     pub fn export(&self, value: &Value) -> Result<Value, crate::VmError> {
-        self.export_inner(value, &mut BTreeSet::new())
+        let admitted = graph::admit_work(value)?;
+        let mut budget = graph::RewriteBudget::default();
+        budget.charge_bytes(admitted.copy_bytes)?;
+        self.export_admitted(value.clone(), &mut budget)
+    }
+
+    /// Export one host operation in place with a cumulative copy/work budget.
+    /// On failure the caller must discard the bounded partial result.
+    pub fn export_values<'a>(
+        &self,
+        values: impl IntoIterator<Item = &'a mut Value>,
+    ) -> Result<(), crate::VmError> {
+        let mut budget = graph::RewriteBudget::default();
+        for value in values {
+            let admitted = graph::admit_work(value)?;
+            budget.charge_bytes(admitted.copy_bytes)?;
+            let owned = std::mem::replace(value, Value::Unit);
+            *value = self.export_admitted(owned, &mut budget)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn export_admitted(
+        &self,
+        value: Value,
+        budget: &mut graph::RewriteBudget,
+    ) -> Result<Value, crate::VmError> {
+        let result = graph::rewrite(
+            value,
+            |id, budget| {
+                let slot = *self
+                    .objects
+                    .get(&id)
+                    .ok_or(crate::VmError::InvalidObject(id))?;
+                budget.charge_bytes(self.storage.copy_bytes(slot))?;
+                self.get(id).map(graph::ObjectAction::Expand)
+            },
+            |value, budget| {
+                if let Value::Closure {
+                    type_bindings,
+                    module,
+                    region,
+                    captures,
+                    objects: None,
+                } = value
+                {
+                    let mut heap = Self::default();
+                    let captures = self.copy_reachable(captures, &mut heap, budget)?;
+                    Ok(Value::Closure {
+                        type_bindings,
+                        module,
+                        region,
+                        captures,
+                        objects: Some(Box::new(heap)),
+                    })
+                } else {
+                    Ok(value)
+                }
+            },
+            false,
+            budget,
+            false,
+        )?;
+        graph::admit(&result)?;
+        Ok(result)
     }
 
     /// Collect unreachable records at an embedding-controlled safe point.
@@ -350,54 +575,93 @@ impl ObjectHeap {
     /// Validation finishes before sweeping, so an invalid root never causes a
     /// partially applied collection. IDs remain stable and are never recycled.
     pub fn collect<'a>(
-        &'a mut self,
+        &mut self,
         roots: impl IntoIterator<Item = &'a Value>,
     ) -> Result<usize, crate::VmError> {
-        let mut marked = BTreeSet::new();
-        let mut pending = roots.into_iter().cloned().collect::<Vec<_>>();
-        while let Some(value) = pending.pop() {
-            match value {
-                Value::Object(id) => {
-                    if marked.insert(id) {
-                        let slot = *self
-                            .objects
-                            .get(&id)
-                            .ok_or(crate::VmError::InvalidObject(id))?;
-                        self.storage
-                            .visit_objects(slot, &mut |id| pending.push(Value::Object(id)));
-                    }
-                }
-                Value::Map(fields) => pending.extend(fields.into_values()),
-                Value::TextTemplate(template) => {
-                    pending.extend(template.captures.values().cloned())
-                }
-                Value::Typed { value, .. } | Value::Optional(Some(value)) => pending.push(*value),
-                Value::Tuple(values) | Value::List(values) => pending.extend(values),
-                Value::Closure {
-                    captures,
-                    objects: None,
-                    ..
-                } => pending.extend(captures),
-                _ => {}
+        self.collect_with_roots(|visit| {
+            for root in roots {
+                graph::admit(root)?;
+                crate::value_heap::visit_value_objects(root, visit);
             }
+            Ok(())
+        })
+    }
+
+    /// Enumerate execution-owned roots directly from compact frame storage.
+    pub fn collect_with_roots(
+        &mut self,
+        roots: impl FnOnce(&mut dyn FnMut(ObjectId)) -> Result<(), crate::VmError>,
+    ) -> Result<usize, crate::VmError> {
+        let mut marked = BTreeSet::new();
+        let mut pending = Vec::new();
+        roots(&mut |id| {
+            if marked.insert(id) {
+                pending.push(id);
+            }
+        })?;
+        let mut slots = Vec::new();
+        while let Some(id) = pending.pop() {
+            if marked.len() > MAX_GRAPH_VALUES {
+                return Err(graph::budget_error());
+            }
+            let slot = *self
+                .objects
+                .get(&id)
+                .ok_or(crate::VmError::InvalidObject(id))?;
+            self.storage.visit_objects(slot, &mut slots, &mut |id| {
+                if marked.insert(id) {
+                    pending.push(id);
+                }
+            });
         }
         let previous = self.objects.len();
         if marked.len() == previous {
             self.last_collection = self.next_id;
+            self.last_collection_work = self.storage.total_allocated_work();
+            self.last_live_work = self
+                .objects
+                .len()
+                .saturating_add(self.storage.allocated_work());
+            self.last_collection_bytes = self.storage.total_allocated_bytes();
+            self.last_live_bytes = self.value_bytes();
             return Ok(0);
         }
+        self.invalidate_validation()?;
         let storage = Arc::make_mut(&mut self.storage);
-        Arc::make_mut(&mut self.objects).retain(|id, slot| {
+        let mut removed_immediates = 0usize;
+        let mut removed_bytes = 0usize;
+        self.objects.retain(|id, slot| {
             if marked.contains(id) {
                 true
             } else {
+                removed_immediates += usize::from(!crate::value_heap::has_payload(*slot));
+                removed_bytes += storage.immediate_bytes(*slot);
                 storage.release(*slot);
                 false
             }
         });
+        self.immediate_objects -= removed_immediates;
+        self.immediate_bytes -= removed_bytes;
         Arc::make_mut(&mut self.read_only).retain(|id| marked.contains(id));
         self.last_collection = self.next_id;
+        self.last_collection_work = self.storage.total_allocated_work();
+        self.last_live_work = self
+            .objects
+            .len()
+            .saturating_add(self.storage.allocated_work());
+        self.last_collection_bytes = self.storage.total_allocated_bytes();
+        self.last_live_bytes = self.value_bytes();
         Ok(previous - self.objects.len())
+    }
+
+    pub(crate) fn graph_work(&self) -> usize {
+        self.immediate_objects
+            .saturating_add(self.storage.allocated_work())
+    }
+
+    pub fn value_bytes(&self) -> usize {
+        self.immediate_bytes
+            .saturating_add(self.storage.allocated_bytes())
     }
 
     pub fn live_objects(&self) -> usize {
@@ -405,162 +669,81 @@ impl ObjectHeap {
     }
 
     pub fn collection_due(&self) -> bool {
-        self.next_id.saturating_sub(self.last_collection) >= 1024
+        let allocated = (self.next_id.saturating_sub(self.last_collection) as usize)
+            .saturating_add(
+                self.storage
+                    .total_allocated_work()
+                    .saturating_sub(self.last_collection_work),
+            );
+        let bytes = self
+            .storage
+            .total_allocated_bytes()
+            .saturating_sub(self.last_collection_bytes);
+        allocated >= self.last_live_work.max(1024).min(MAX_GRAPH_VALUES / 4)
+            || bytes >= self.last_live_bytes.max(64 * 1024).min(MAX_VALUE_BYTES / 4)
+            || ((allocated > 0 || bytes > 0)
+                && (self.graph_work() >= MAX_GRAPH_VALUES * 3 / 4
+                    || self.value_bytes() >= MAX_VALUE_BYTES * 3 / 4))
     }
 
-    fn export_inner(
-        &self,
-        value: &Value,
-        visiting: &mut BTreeSet<ObjectId>,
-    ) -> Result<Value, crate::VmError> {
-        Ok(match value {
-            Value::TextTemplate(template) => Value::TextTemplate(crate::runtime::TemplateValue {
-                source: template.source.clone(),
-                captures: template
-                    .captures
-                    .iter()
-                    .map(|(name, value)| Ok((name.clone(), self.export_inner(value, visiting)?)))
-                    .collect::<Result<BTreeMap<_, _>, crate::VmError>>()?
-                    .into(),
-            }),
-            Value::Object(id) => {
-                if !visiting.insert(*id) {
-                    return Err(crate::VmError::CyclicHostValue);
-                }
-                let value = self.export_inner(&self.get(*id)?, visiting)?;
-                visiting.remove(id);
-                value
-            }
-            Value::Map(fields) => Value::Map(
-                fields
-                    .iter()
-                    .map(|(key, value)| Ok((key.clone(), self.export_inner(value, visiting)?)))
-                    .collect::<Result<BTreeMap<_, _>, crate::VmError>>()?,
-            ),
-            Value::Typed { type_id, value } => Value::Typed {
-                type_id: *type_id,
-                value: Box::new(self.export_inner(value, visiting)?),
-            },
-            Value::List(values) => Value::List(
-                values
-                    .iter()
-                    .map(|value| self.export_inner(value, visiting))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Value::Tuple(values) => Value::Tuple(
-                values
-                    .iter()
-                    .map(|value| self.export_inner(value, visiting))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Value::Optional(Some(value)) => {
-                Value::Optional(Some(Box::new(self.export_inner(value, visiting)?)))
-            }
-            Value::Closure {
-                type_bindings,
-                module,
-                region,
-                captures,
-                objects: None,
-            } => {
-                let mut heap = Self::default();
-                let mut ids = BTreeMap::new();
-                let captures = captures
-                    .iter()
-                    .map(|value| self.copy_reachable(value, &mut heap, &mut ids))
-                    .collect::<Result<_, _>>()?;
-                Value::Closure {
-                    type_bindings: type_bindings.clone(),
-                    module: *module,
-                    region: *region,
-                    captures,
-                    objects: Some(Box::new(heap)),
-                }
-            }
-            value => value.clone(),
-        })
-    }
-
-    /// Retained callbacks own only their reachable graph, not the entire story
-    /// heap. Reserve IDs before visiting fields to preserve aliases and cycles.
+    /// Reserve IDs while walking an explicit object worklist. Inline rewrites
+    /// never recurse through object edges, preserving long chains and cycles.
     fn copy_reachable(
         &self,
-        value: &Value,
+        captures: Vec<Value>,
         target: &mut Self,
-        ids: &mut BTreeMap<ObjectId, Value>,
-    ) -> Result<Value, crate::VmError> {
-        Ok(match value {
-            Value::TextTemplate(template) => Value::TextTemplate(crate::runtime::TemplateValue {
-                source: template.source.clone(),
-                captures: template
-                    .captures
-                    .iter()
-                    .map(|(name, value)| {
-                        Ok((name.clone(), self.copy_reachable(value, target, ids)?))
-                    })
-                    .collect::<Result<BTreeMap<_, _>, crate::VmError>>()?
-                    .into(),
-            }),
-            Value::Object(id) => {
-                if let Some(value) = ids.get(id) {
-                    return Ok(value.clone());
-                }
-                let source = self.get(*id)?;
-                let reference = target.allocate(Value::Unit);
-                ids.insert(*id, reference.clone());
-                let record = self.copy_reachable(&source, target, ids)?;
-                let Value::Object(target_id) = reference else {
-                    unreachable!("allocation returns an object reference")
-                };
-                target.replace(target_id, record)?;
-                if self.read_only.contains(id) {
-                    Arc::make_mut(&mut target.read_only).insert(target_id);
-                }
-                reference
+        budget: &mut graph::RewriteBudget,
+    ) -> Result<Vec<Value>, crate::VmError> {
+        let mut ids = BTreeMap::new();
+        let mut pending = Vec::new();
+        let copy = |value,
+                    target: &mut Self,
+                    ids: &mut BTreeMap<ObjectId, ObjectId>,
+                    pending: &mut Vec<ObjectId>,
+                    budget: &mut graph::RewriteBudget| {
+            graph::rewrite(
+                value,
+                |id, _| {
+                    let target_id = if let Some(id) = ids.get(&id) {
+                        *id
+                    } else {
+                        if ids.len() >= MAX_GRAPH_VALUES {
+                            return Err(graph::budget_error());
+                        }
+                        let Value::Object(target_id) = target.allocate(Value::Unit)? else {
+                            unreachable!("object allocation")
+                        };
+                        ids.insert(id, target_id);
+                        pending.push(id);
+                        target_id
+                    };
+                    Ok(graph::ObjectAction::Keep(Value::Object(target_id)))
+                },
+                |value, _| Ok(value),
+                true,
+                budget,
+                false,
+            )
+        };
+        let captures = captures
+            .into_iter()
+            .map(|value| copy(value, target, &mut ids, &mut pending, budget))
+            .collect::<Result<_, _>>()?;
+        while let Some(id) = pending.pop() {
+            let slot = *self
+                .objects
+                .get(&id)
+                .ok_or(crate::VmError::InvalidObject(id))?;
+            budget.charge_bytes(self.storage.copy_bytes(slot))?;
+            let value = copy(self.get(id)?, target, &mut ids, &mut pending, budget)?;
+            let target_id = ids[&id];
+            target.replace(target_id, value)?;
+            if self.read_only.contains(&id) {
+                target.invalidate_validation()?;
+                Arc::make_mut(&mut target.read_only).insert(target_id);
             }
-            Value::Map(fields) => Value::Map(
-                fields
-                    .iter()
-                    .map(|(key, value)| Ok((key.clone(), self.copy_reachable(value, target, ids)?)))
-                    .collect::<Result<_, crate::VmError>>()?,
-            ),
-            Value::Typed { type_id, value } => Value::Typed {
-                type_id: *type_id,
-                value: Box::new(self.copy_reachable(value, target, ids)?),
-            },
-            Value::List(values) => Value::List(
-                values
-                    .iter()
-                    .map(|value| self.copy_reachable(value, target, ids))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Value::Tuple(values) => Value::Tuple(
-                values
-                    .iter()
-                    .map(|value| self.copy_reachable(value, target, ids))
-                    .collect::<Result<_, _>>()?,
-            ),
-            Value::Optional(Some(value)) => {
-                Value::Optional(Some(Box::new(self.copy_reachable(value, target, ids)?)))
-            }
-            Value::Closure {
-                type_bindings,
-                module,
-                region,
-                captures,
-                objects: None,
-            } => Value::Closure {
-                type_bindings: type_bindings.clone(),
-                module: *module,
-                region: *region,
-                captures: captures
-                    .iter()
-                    .map(|value| self.copy_reachable(value, target, ids))
-                    .collect::<Result<_, _>>()?,
-                objects: None,
-            },
-            value => value.clone(),
-        })
+        }
+        Ok(captures)
     }
 }
 
@@ -568,17 +751,47 @@ impl ObjectHeap {
 // of ObjectIds. Consequently both cycles and arbitrarily long reference chains
 // cost linear work and do not consume the Rust call stack. Inline containers
 // and portable heap nesting are bounded separately.
-const MAX_GRAPH_VALUES: usize = 1_048_576;
-const MAX_VALUE_DEPTH: usize = 128;
+
+#[derive(Clone, Copy)]
+enum IdScope<'a> {
+    Snapshot(&'a BTreeSet<ObjectId>),
+    Heap(&'a table::ObjectTable),
+}
+impl IdScope<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Snapshot(ids) => ids.len(),
+            Self::Heap(table) => table.len(),
+        }
+    }
+    fn contains(self, id: &ObjectId) -> bool {
+        match self {
+            Self::Snapshot(ids) => ids.contains(id),
+            Self::Heap(table) => table.get(id).is_some(),
+        }
+    }
+    fn exceeds_boundary(self, next: u32) -> bool {
+        match self {
+            Self::Snapshot(ids) => ids.last().is_some_and(|id| id.0 >= next),
+            Self::Heap(table) => table.keys().any(|id| id.0 >= next),
+        }
+    }
+}
 
 struct GraphValidator {
     remaining: usize,
+    remaining_bytes: usize,
+    max_depth: usize,
+    copy_bytes: usize,
 }
 
 impl Default for GraphValidator {
     fn default() -> Self {
         Self {
             remaining: MAX_GRAPH_VALUES,
+            remaining_bytes: MAX_VALUE_BYTES,
+            max_depth: 0,
+            copy_bytes: 0,
         }
     }
 }
@@ -586,16 +799,21 @@ impl Default for GraphValidator {
 impl GraphValidator {
     fn scope(
         &self,
-        ids: &BTreeSet<ObjectId>,
+        ids: IdScope<'_>,
         next_id: u32,
         read_only: &BTreeSet<ObjectId>,
     ) -> Result<(), crate::VmError> {
+        if next_id == u32::MAX {
+            return Err(crate::VmError::ResourceLimit(
+                "object identifier space exhausted",
+            ));
+        }
         if ids.len() > self.remaining {
             return Err(crate::VmError::InvalidSnapshot(
                 "object graph exceeds the value budget".into(),
             ));
         }
-        if ids.iter().any(|id| id.0 >= next_id) {
+        if ids.exceeds_boundary(next_id) {
             return Err(crate::VmError::InvalidSnapshot(
                 "object ID exceeds the heap allocation boundary".into(),
             ));
@@ -612,13 +830,22 @@ impl GraphValidator {
         roots: impl IntoIterator<Item = &'a Value>,
         depth: usize,
     ) -> Result<(), crate::VmError> {
-        let ids = heap.objects.keys().copied().collect();
-        self.scope(&ids, heap.next_id, &heap.read_only)?;
-        for slot in heap.objects.values() {
-            self.value(&heap.storage.unpack(*slot), &ids, depth)?;
+        let proof = heap.internal_proof()?;
+        if proof.values > self.remaining
+            || proof.bytes > self.remaining_bytes
+            || (proof.values != 0 && depth.saturating_add(proof.depth) > MAX_VALUE_DEPTH)
+        {
+            return Err(graph::budget_error());
         }
+        self.remaining -= proof.values;
+        self.remaining_bytes -= proof.bytes;
+        self.copy_bytes = self.copy_bytes.saturating_add(proof.copy_bytes);
+        if proof.values != 0 {
+            self.max_depth = self.max_depth.max(depth + proof.depth);
+        }
+        let ids = IdScope::Heap(&heap.objects);
         for root in roots {
-            self.value(root, &ids, depth)?;
+            self.value(root, ids, depth)?;
         }
         Ok(())
     }
@@ -626,7 +853,7 @@ impl GraphValidator {
     fn value(
         &mut self,
         value: &Value,
-        ids: &BTreeSet<ObjectId>,
+        ids: IdScope<'_>,
         depth: usize,
     ) -> Result<(), crate::VmError> {
         if depth > MAX_VALUE_DEPTH || self.remaining == 0 {
@@ -635,6 +862,16 @@ impl GraphValidator {
             ));
         }
         self.remaining -= 1;
+        self.max_depth = self.max_depth.max(depth);
+        let bytes = graph::shallow_bytes(value)?;
+        self.copy_bytes = self
+            .copy_bytes
+            .saturating_add(bytes)
+            .saturating_add(graph::copy_metadata(value));
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(bytes)
+            .ok_or_else(graph::budget_error)?;
         match value {
             Value::Object(id) if !ids.contains(id) => {
                 return Err(crate::VmError::InvalidObject(*id));
@@ -677,61 +914,21 @@ impl GraphValidator {
     }
 }
 
-fn relocate(value: Value, base: u32) -> Value {
-    match value {
-        Value::TextTemplate(mut template) => {
-            template.captures = template
-                .captures
-                .iter()
-                .map(|(name, value)| (name.clone(), relocate(value.clone(), base)))
-                .collect::<BTreeMap<_, _>>()
-                .into();
-            Value::TextTemplate(template)
-        }
-        Value::Object(ObjectId(id)) => Value::Object(ObjectId(
-            id.checked_add(base).expect("object heap capacity exceeded"),
-        )),
-        Value::Map(fields) => Value::Map(
-            fields
-                .into_iter()
-                .map(|(key, value)| (key, relocate(value, base)))
-                .collect(),
-        ),
-        Value::Typed { type_id, value } => Value::Typed {
-            type_id,
-            value: Box::new(relocate(*value, base)),
+fn relocate(value: Value, base: u32) -> Result<Value, crate::VmError> {
+    graph::rewrite(
+        value,
+        |id, _| {
+            id.0.checked_add(base)
+                .map(|id| graph::ObjectAction::Keep(Value::Object(ObjectId(id))))
+                .ok_or(crate::VmError::ResourceLimit(
+                    "object identifier space exhausted",
+                ))
         },
-        Value::List(values) => Value::List(
-            values
-                .into_iter()
-                .map(|value| relocate(value, base))
-                .collect(),
-        ),
-        Value::Tuple(values) => Value::Tuple(
-            values
-                .into_iter()
-                .map(|value| relocate(value, base))
-                .collect(),
-        ),
-        Value::Optional(Some(value)) => Value::Optional(Some(Box::new(relocate(*value, base)))),
-        Value::Closure {
-            type_bindings,
-            module,
-            region,
-            captures,
-            objects: None,
-        } => Value::Closure {
-            type_bindings,
-            module,
-            region,
-            captures: captures
-                .into_iter()
-                .map(|value| relocate(value, base))
-                .collect(),
-            objects: None,
-        },
-        value => value,
-    }
+        |value, _| Ok(value),
+        true,
+        &mut graph::RewriteBudget::default(),
+        true,
+    )
 }
 
 #[cfg(test)]
@@ -741,10 +938,12 @@ mod tests {
     #[test]
     fn snapshots_share_storage_until_a_field_or_allocator_changes() {
         let mut heap = ObjectHeap::default();
-        let value = heap.import(Value::Map(BTreeMap::from([(
-            "score".into(),
-            Value::Int(1),
-        )])));
+        let value = heap
+            .import(Value::Map(BTreeMap::from([(
+                "score".into(),
+                Value::Int(1),
+            )])))
+            .expect("import admitted value");
         let Value::Object(id) = value else {
             panic!("record identity")
         };
@@ -761,7 +960,8 @@ mod tests {
         );
         assert_eq!(heap.member(id, "score").expect("live score"), Value::Int(2));
         let written = heap.clone();
-        heap.allocate(Value::Int(3));
+        heap.allocate(Value::Int(3))
+            .expect("allocate admitted value");
         assert!(!heap.shares_snapshot_with(&written));
         assert_eq!(written.live_objects(), 1);
         assert_eq!(heap.live_objects(), 2);
@@ -769,40 +969,6 @@ mod tests {
             crate::hson::from_str(&crate::hson::to_string(&snapshot).expect("serialize"))
                 .expect("restore saved heap");
         assert_eq!(restored, snapshot);
-    }
-
-    #[test]
-    fn collection_and_freezing_do_not_mutate_retained_generations() {
-        let mut heap = ObjectHeap::default();
-        let root = heap.import(Value::Map(BTreeMap::from([(
-            "name".into(),
-            Value::String("alice".into()),
-        )])));
-        let retained = heap.clone();
-        assert_eq!(heap.collect([&root]).expect("no dead objects"), 0);
-        assert!(retained.shares_snapshot_with(&heap));
-        heap.allocate(Value::String("bob".into()));
-        let before_collection = heap.clone();
-        assert_eq!(heap.collect([&root]).expect("collect"), 1);
-        assert_eq!(before_collection.live_objects(), 2);
-        assert_eq!(heap.live_objects(), 1);
-        let before_freeze = heap.clone();
-        heap.freeze(&root).expect("freeze live graph");
-        let Value::Object(id) = root else {
-            panic!("record identity")
-        };
-        assert!(
-            heap.set_member(id, "name", Value::String("bob".into()))
-                .is_err()
-        );
-        let mut mutable = before_freeze;
-        mutable
-            .set_member(id, "name", Value::String("bob".into()))
-            .expect("old graph is not frozen");
-        assert_eq!(
-            heap.member(id, "name").expect("frozen name"),
-            Value::String("alice".into())
-        );
     }
 
     fn closure(captures: Vec<Value>, objects: Option<ObjectHeap>) -> Value {
@@ -816,54 +982,20 @@ mod tests {
     }
 
     #[test]
-    fn graph_validation_checks_all_containers_and_unreachable_objects() {
-        let missing = Value::Object(ObjectId(42));
-        let invalid_values = [
-            missing.clone(),
-            Value::Map(BTreeMap::from([("alice".into(), missing.clone())])),
-            Value::List(vec![missing.clone()]),
-            Value::Tuple(vec![missing.clone()]),
-            Value::Optional(Some(Box::new(missing.clone()))),
-            Value::Typed {
-                type_id: crate::SymbolId(0),
-                value: Box::new(missing.clone()),
-            },
-            closure(vec![missing.clone()], None),
-            Value::TextTemplate(crate::runtime::TemplateValue {
-                source: "${alice}".into(),
-                captures: BTreeMap::from([("alice".into(), missing)]).into(),
-            }),
-        ];
-        for invalid in invalid_values {
-            let mut heap = ObjectHeap::default();
-            assert_eq!(
-                heap.validate_roots([&invalid]),
-                Err(crate::VmError::InvalidObject(ObjectId(42)))
-            );
-            heap.allocate(invalid);
-            assert_eq!(
-                heap.validate_roots([]),
-                Err(crate::VmError::InvalidObject(ObjectId(42)))
-            );
-            let saved = crate::hson::to_string(&heap).expect("encode malformed fixture");
-            assert!(
-                crate::hson::from_str::<ObjectHeap>(&saved).is_err(),
-                "dangling edge rejected before heap packing"
-            );
-        }
-    }
-
-    #[test]
     fn portable_closure_references_are_validated_in_their_own_heap() {
         let mut outer = ObjectHeap::default();
-        let outer_ref = outer.allocate(Value::String("Alice".into()));
+        let outer_ref = outer
+            .allocate(Value::String("Alice".into()))
+            .expect("allocate admitted value");
         let invalid = closure(vec![outer_ref.clone()], Some(ObjectHeap::default()));
         assert!(
             outer.validate_roots([&invalid]).is_err(),
             "matching outer ID must not authorize a portable capture"
         );
         let mut inner = ObjectHeap::default();
-        let inner_ref = inner.allocate(Value::String("Bob".into()));
+        let inner_ref = inner
+            .allocate(Value::String("Bob".into()))
+            .expect("allocate admitted value");
         let portable = closure(vec![inner_ref.clone(), inner_ref], Some(inner));
         ObjectHeap::default()
             .validate_roots([&portable])
@@ -871,49 +1003,6 @@ mod tests {
         outer
             .validate_roots([&portable, &outer_ref])
             .expect("same numeric IDs remain independent");
-    }
-
-    #[test]
-    fn valid_cycles_aliases_and_long_reference_chains_do_not_recurse() {
-        let mut heap = ObjectHeap::default();
-        let first = heap.allocate(Value::Unit);
-        let mut previous = first.clone();
-        for _ in 0..4096 {
-            previous = heap.allocate(Value::Map(BTreeMap::from([("next".into(), previous)])));
-        }
-        let Value::Object(first_id) = first else {
-            panic!("object")
-        };
-        heap.replace(first_id, previous.clone())
-            .expect("close cycle");
-        heap.freeze(&first).expect("freeze cycle");
-        heap.validate_roots([&first, &previous, &first])
-            .expect("cyclic graph with aliases");
-        let saved = crate::hson::to_string(&heap).expect("serialize graph");
-        let restored: ObjectHeap = crate::hson::from_str(&saved).expect("restore graph");
-        restored.validate_roots([&first]).expect("restored graph");
-        assert_eq!(restored, heap);
-    }
-
-    #[test]
-    fn graph_validation_bounds_inline_depth_and_total_work() {
-        let mut deep = Value::Unit;
-        for _ in 0..=MAX_VALUE_DEPTH {
-            deep = Value::Optional(Some(Box::new(deep)));
-        }
-        assert!(matches!(
-            ObjectHeap::default().validate_roots([&deep]),
-            Err(crate::VmError::InvalidSnapshot(_))
-        ));
-        let mut validator = GraphValidator { remaining: 2 };
-        assert!(matches!(
-            validator.value(
-                &Value::List(vec![Value::Unit, Value::Unit]),
-                &BTreeSet::new(),
-                0
-            ),
-            Err(crate::VmError::InvalidSnapshot(_))
-        ));
     }
 
     #[test]
@@ -941,33 +1030,15 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_restores_logical_values_not_pool_indices() {
-        let strings = crate::SharedStrings::with_budget(4096);
-        strings.intern("bob");
-        strings.intern("alice");
-        let mut heap = ObjectHeap::with_strings(strings);
-        let value = Value::Map(BTreeMap::from([
-            ("name".into(), Value::String("alice".into())),
-            ("score".into(), Value::UInt(u64::MAX)),
-        ]));
-        let reference = heap.import(value.clone());
-        let bytes = crate::hson::to_vec(&heap).expect("snapshot serializes");
-        let restored: ObjectHeap = crate::hson::from_slice(&bytes).expect("snapshot restores");
-        assert_eq!(restored.export(&reference).expect("object exports"), value);
-        assert_eq!(heap, restored);
-        heap.collect(std::iter::empty())
-            .expect("collect unreachable payloads");
-        assert_eq!(heap.storage.usage(), (0, 0));
-    }
-
-    #[test]
     fn collection_reclaims_cycles_and_never_reuses_stale_ids() {
         let mut heap = ObjectHeap::default();
-        let live = heap.import(Value::Map(BTreeMap::from([(
-            "name".into(),
-            Value::String("alice".into()),
-        )])));
-        let dead = heap.allocate(Value::Unit);
+        let live = heap
+            .import(Value::Map(BTreeMap::from([(
+                "name".into(),
+                Value::String("alice".into()),
+            )])))
+            .expect("import admitted value");
+        let dead = heap.allocate(Value::Unit).expect("allocate admitted value");
         let Value::Object(dead_id) = dead else {
             panic!("expected reference")
         };
@@ -988,7 +1059,10 @@ mod tests {
         ));
         let encoded = crate::hson::to_string(&heap).expect("sparse heap serializes");
         let mut heap: ObjectHeap = crate::hson::from_str(&encoded).expect("sparse heap restores");
-        assert_ne!(heap.allocate(Value::Unit), Value::Object(dead_id));
+        assert_ne!(
+            heap.allocate(Value::Unit).expect("allocate admitted value"),
+            Value::Object(dead_id)
+        );
         assert!(heap.export(&live).is_ok());
         let before = heap.live_objects();
         assert!(heap.collect([&Value::Object(dead_id)]).is_err());
@@ -1000,111 +1074,49 @@ mod tests {
     }
 
     #[test]
-    fn portable_closure_keeps_only_reachable_objects_and_preserves_cycles() {
+    fn stored_template_keeps_nested_captured_records_alive() {
         let mut heap = ObjectHeap::default();
-        heap.import(Value::Map(BTreeMap::from([(
-            "unused".into(),
-            Value::Number(42.0),
-        )])));
-        let object = heap.allocate(Value::Unit);
-        let Value::Object(id) = object else {
-            panic!("expected object reference")
-        };
-        heap.replace(
-            id,
-            Value::Map(BTreeMap::from([
-                ("self".into(), object.clone()),
-                ("name".into(), Value::String("alice".into())),
-            ])),
-        )
-        .expect("allocated record");
-        let closure = Value::Closure {
-            type_bindings: Vec::new(),
-            module: None,
-            region: 0,
-            captures: vec![object.clone(), object],
-            objects: None,
-        };
-        let portable = heap
-            .export(&closure)
-            .expect("cyclic captures export as a graph");
-        let Value::Closure {
-            objects: Some(objects),
-            ..
-        } = &portable
-        else {
-            panic!("expected portable closure")
-        };
-        assert_eq!(objects.objects.len(), 1);
-        let encoded = crate::hson::to_string(&portable).expect("graph serializes");
-        let portable = crate::hson::from_str(&encoded).expect("graph deserializes");
-        let mut target = ObjectHeap::default();
-        target.allocate(Value::Unit);
-        let Value::Closure { captures, .. } = target.import(portable) else {
-            panic!("expected closure")
-        };
-        assert_eq!(captures[0], captures[1]);
-        let Value::Object(id) = captures[0] else {
-            panic!("expected reference")
-        };
-        let Value::Map(fields) = target.get(id).expect("relocated record") else {
-            panic!("expected map")
-        };
-        assert_eq!(fields["self"], captures[0]);
-        assert_eq!(id, ObjectId(1));
-    }
-
-    #[test]
-    fn frozen_nested_graph_survives_portable_closure_and_collection() {
-        let mut heap = ObjectHeap::default();
-        let root = heap.import(Value::Map(BTreeMap::from([(
-            "child".into(),
-            Value::Map(BTreeMap::from([(
+        let captured = heap
+            .import(Value::Map(BTreeMap::from([(
                 "name".into(),
-                Value::String("alice".into()),
-            )])),
-        )])));
-        heap.freeze(&root).expect("freeze nested record");
-        let closure = Value::Closure {
-            type_bindings: Vec::new(),
-            module: None,
-            region: 0,
-            captures: vec![root],
-            objects: None,
+                Value::String("Alice".into()),
+            )])))
+            .expect("import admitted value");
+        let root = heap
+            .allocate(Value::TextTemplate(crate::runtime::TemplateValue {
+                source: "#env.captured".into(),
+                id: None,
+                captures: BTreeMap::from([(
+                    "captured".into(),
+                    Value::List(vec![Value::Optional(Some(Box::new(captured)))]),
+                )])
+                .into(),
+            }))
+            .expect("allocate admitted value");
+        heap.allocate(Value::Unit).expect("allocate admitted value");
+        assert_eq!(heap.collect([&root]).expect("collect"), 1);
+        let saved = crate::hson::to_vec(&heap).expect("serialize");
+        let mut restored: ObjectHeap = crate::hson::from_slice(&saved).expect("restore");
+        restored
+            .collect([&root])
+            .expect("restored captures remain rooted");
+        let Value::TextTemplate(template) = restored.export(&root).expect("export") else {
+            panic!("template")
         };
-        let portable = heap.export(&closure).expect("portable closure");
-        let encoded = crate::hson::to_string(&portable).expect("serialize");
-        let portable = crate::hson::from_str(&encoded).expect("deserialize");
-        let mut target = ObjectHeap::default();
-        target.allocate(Value::Unit);
-        let closure = target.import(portable);
-        target.collect([&closure]).expect("collect unused object");
-        let Value::Closure { captures, .. } = closure else {
-            panic!("closure");
+        let Value::List(items) = &template.captures["captured"] else {
+            panic!("list")
         };
-        let Value::Object(root) = captures[0] else {
-            panic!("object");
+        let Value::Optional(Some(record)) = &items[0] else {
+            panic!("optional")
         };
-        let Value::Map(fields) = target.get(root).expect("root") else {
-            panic!("record");
+        let Value::Map(fields) = record.as_ref() else {
+            panic!("record")
         };
-        let Value::Object(child) = fields["child"] else {
-            panic!("child");
-        };
-        assert_eq!(
-            target.replace(root, Value::Unit),
-            Err(crate::VmError::ReadOnlyValue)
-        );
-        assert_eq!(
-            target.replace(child, Value::Unit),
-            Err(crate::VmError::ReadOnlyValue)
-        );
-        let Value::Object(local) = target.allocate(Value::Unit) else {
-            panic!("object");
-        };
-        assert!(
-            target.replace(local, Value::Unit).is_ok(),
-            "new local allocations remain mutable"
-        );
+        assert_eq!(fields["name"], Value::String("Alice".into()));
+        restored
+            .collect(std::iter::empty())
+            .expect("release captures");
+        assert_eq!(restored.live_objects(), 0);
+        assert_eq!(restored.storage.usage(), (0, 0));
     }
 }

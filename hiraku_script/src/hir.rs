@@ -40,17 +40,81 @@ pub fn normalize_program_symbols(
         .transpose()
         .expect("base symbol manifests are already validated")
         .unwrap_or_default();
-    for statement in &program.statements {
-        intern_statement(statement, &mut symbols);
-    }
+    let work = program.statements.iter().rev().map(SymbolWork::Statement).collect();
+    intern_work(work, &mut symbols);
     symbols.manifest()
 }
 
 fn intern_statement(statement: &Stmt, symbols: &mut SymbolInterner) {
+    intern_work(vec![SymbolWork::Statement(statement)], symbols);
+}
+
+fn intern_work(mut work: Vec<SymbolWork<'_>>, symbols: &mut SymbolInterner) {
+    while let Some(action) = next_symbol_action(&mut work) {
+        match action {
+            SymbolWork::Name(name) => { symbols.intern(name); }
+            SymbolWork::Template(text, span) => {
+                // Parsed interpolation programs are temporary owners. Flatten
+                // their borrowed walks to owned leaf actions, not cloned ASTs.
+                let mut actions = Vec::new();
+                let mut remaining = text.as_ref();
+                while let Some(start) = remaining.find("${") {
+                    let source = &remaining[start + 2..];
+                    let Some(end) = crate::template::expression_end(source) else { break; };
+                    if let Ok(program) = crate::parse::parse_interpolation(&source[..end], span) {
+                        let mut inner = program.statements.iter().rev().filter_map(|statement| {
+                            if let Stmt::Expr(value) = statement { Some(SymbolWork::Expression(value)) } else { None }
+                        }).collect();
+                        while let Some(action) = next_symbol_action(&mut inner) {
+                            actions.push(match action {
+                                SymbolWork::Name(name) => SymbolWork::Name(std::borrow::Cow::Owned(name.into_owned())),
+                                SymbolWork::Template(text, span) => SymbolWork::Template(std::borrow::Cow::Owned(text.into_owned()), span),
+                                _ => unreachable!("walk yields only leaf actions"),
+                            });
+                        }
+                    }
+                    remaining = &source[end + 1..];
+                }
+                work.extend(actions.into_iter().rev());
+            }
+            _ => unreachable!("walk yields only leaf actions"),
+        }
+    }
+}
+
+enum SymbolWork<'a> {
+    Statement(&'a Stmt),
+    Expression(&'a Expr),
+    Type(&'a TypeExpr),
+    Block(&'a Block),
+    Name(std::borrow::Cow<'a, str>),
+    Template(std::borrow::Cow<'a, str>, crate::span::Span),
+}
+
+fn next_symbol_action<'a>(work: &mut Vec<SymbolWork<'a>>) -> Option<SymbolWork<'a>> {
+    while let Some(item) = work.pop() {
+        let start = work.len();
+        match item {
+            SymbolWork::Statement(value) => enqueue_statement(value, work),
+            SymbolWork::Expression(value) => intern_expression(value, work),
+            SymbolWork::Type(value) => intern_type(value, work),
+            SymbolWork::Block(value) => intern_block(value, work),
+            action => return Some(action),
+        }
+        // Helpers emit source-order actions; LIFO execution reverses that tail.
+        work[start..].reverse();
+    }
+    None
+}
+
+#[cfg(test)]
+mod symbol_budget_tests;
+
+fn enqueue_statement<'a>(statement: &'a Stmt, work: &mut Vec<SymbolWork<'a>>) {
     match statement {
         Stmt::Return { value, .. } => {
             if let Some(value) = value {
-                intern_expression(value, symbols);
+                work.push(SymbolWork::Expression(value));
             }
         }
         Stmt::Property {
@@ -60,12 +124,12 @@ fn intern_statement(statement: &Stmt, symbols: &mut SymbolInterner) {
             setter,
             ..
         } => {
-            symbols.intern(name);
-            intern_type(ty, symbols);
-            intern_block(getter, symbols);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
+            work.push(SymbolWork::Type(ty));
+            work.push(SymbolWork::Block(getter));
             if let Some((parameter, body)) = setter {
-                symbols.intern(parameter);
-                intern_block(body, symbols);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(parameter)));
+                work.push(SymbolWork::Block(body));
             }
         }
         Stmt::Extend {
@@ -74,12 +138,12 @@ fn intern_statement(statement: &Stmt, symbols: &mut SymbolInterner) {
             methods,
             ..
         } => {
-            intern_type(target, symbols);
+            work.push(SymbolWork::Type(target));
             if let Some(protocol) = protocol {
-                intern_type(protocol, symbols);
+                work.push(SymbolWork::Type(protocol));
             }
             for method in methods {
-                intern_statement(method, symbols);
+                work.push(SymbolWork::Statement(method));
             }
         }
         Stmt::Protocol {
@@ -89,17 +153,17 @@ fn intern_statement(statement: &Stmt, symbols: &mut SymbolInterner) {
             methods,
             ..
         } => {
-            symbols.intern(name);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
             for name in type_parameters.iter().chain(associated_types) {
-                symbols.intern(name);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
             }
             for method in methods {
-                intern_statement(method, symbols);
+                work.push(SymbolWork::Statement(method));
             }
         }
         Stmt::Import { path, .. } => {
             if !path.is_empty() {
-                symbols.intern(path.join("."));
+                work.push(SymbolWork::Name(std::borrow::Cow::Owned(path.join("."))));
             }
         }
         Stmt::Enum {
@@ -108,14 +172,14 @@ fn intern_statement(statement: &Stmt, symbols: &mut SymbolInterner) {
             variants,
             ..
         } => {
-            symbols.intern(name);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
             for parameter in type_parameters {
-                symbols.intern(parameter);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(parameter)));
             }
             for variant in variants {
-                symbols.intern(&variant.name);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&variant.name)));
                 for field in &variant.fields {
-                    intern_type(field, symbols);
+                    work.push(SymbolWork::Type(field));
                 }
             }
         }
@@ -131,11 +195,11 @@ fn intern_statement(statement: &Stmt, symbols: &mut SymbolInterner) {
             ty,
             ..
         } => {
-            symbols.intern(name);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
             for parameter in type_parameters {
-                symbols.intern(parameter);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(parameter)));
             }
-            intern_type(ty, symbols);
+            work.push(SymbolWork::Type(ty));
         }
         Stmt::Function {
             name,
@@ -147,32 +211,32 @@ fn intern_statement(statement: &Stmt, symbols: &mut SymbolInterner) {
             body,
             ..
         } => {
-            symbols.intern(name);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
             for parameter in type_parameters {
-                symbols.intern(parameter);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(parameter)));
             }
             for bound in bounds {
-                symbols.intern(&bound.parameter);
-                intern_type(&bound.protocol, symbols);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&bound.parameter)));
+                work.push(SymbolWork::Type(&bound.protocol));
             }
             for witness in witnesses {
-                symbols.intern(&witness.parameter);
-                symbols.intern(&witness.method);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&witness.parameter)));
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&witness.method)));
                 for parameter in &witness.parameters {
-                    intern_type(parameter, symbols);
+                    work.push(SymbolWork::Type(parameter));
                 }
-                intern_type(&witness.result, symbols);
+                work.push(SymbolWork::Type(&witness.result));
             }
             for parameter in parameters {
-                symbols.intern(&parameter.name);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&parameter.name)));
                 if let Some(ty) = &parameter.ty {
-                    intern_type(ty, symbols);
+                    work.push(SymbolWork::Type(ty));
                 }
             }
             if let Some(ty) = return_type {
-                intern_type(ty, symbols);
+                work.push(SymbolWork::Type(ty));
             }
-            intern_block(body, symbols);
+            work.push(SymbolWork::Block(body));
         }
         Stmt::Let {
             name,
@@ -180,11 +244,11 @@ fn intern_statement(statement: &Stmt, symbols: &mut SymbolInterner) {
             value,
             ..
         } => {
-            symbols.intern(name);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
             if let Some(ty) = type_annotation {
-                intern_type(ty, symbols);
+                work.push(SymbolWork::Type(ty));
             }
-            intern_expression(value, symbols);
+            work.push(SymbolWork::Expression(value));
         }
         Stmt::Global {
             name,
@@ -192,124 +256,124 @@ fn intern_statement(statement: &Stmt, symbols: &mut SymbolInterner) {
             value,
             ..
         } => {
-            symbols.intern(name);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
             if let Some(ty) = type_annotation {
-                intern_type(ty, symbols);
+                work.push(SymbolWork::Type(ty));
             }
             if let Some(value) = value {
-                intern_expression(value, symbols);
+                work.push(SymbolWork::Expression(value));
             }
         }
         Stmt::Assign { target, value, .. } => {
-            intern_expression(target, symbols);
-            intern_expression(value, symbols);
+            work.push(SymbolWork::Expression(target));
+            work.push(SymbolWork::Expression(value));
         }
-        Stmt::Expr(expression) => intern_expression(expression, symbols),
+        Stmt::Expr(expression) => work.push(SymbolWork::Expression(expression)),
         Stmt::If {
             condition,
             then_block,
             else_block,
             ..
         } => {
-            intern_expression(condition, symbols);
-            intern_block(then_block, symbols);
+            work.push(SymbolWork::Expression(condition));
+            work.push(SymbolWork::Block(then_block));
             if let Some(block) = else_block {
-                intern_block(block, symbols);
+                work.push(SymbolWork::Block(block));
             }
         }
         Stmt::While {
             condition, body, ..
         } => {
-            intern_expression(condition, symbols);
-            intern_block(body, symbols);
+            work.push(SymbolWork::Expression(condition));
+            work.push(SymbolWork::Block(body));
         }
     }
 }
 
-fn intern_block(block: &Block, symbols: &mut SymbolInterner) {
+fn intern_block<'a>(block: &'a Block, work: &mut Vec<SymbolWork<'a>>) {
     for statement in &block.statements {
-        intern_statement(statement, symbols);
+        work.push(SymbolWork::Statement(statement));
     }
 }
 
-fn intern_type(ty: &TypeExpr, symbols: &mut SymbolInterner) {
+fn intern_type<'a>(ty: &'a TypeExpr, work: &mut Vec<SymbolWork<'a>>) {
     match &ty.kind {
         TypeExprKind::Unit => {}
-        TypeExprKind::Tuple(values) => {
+        TypeExprKind::Tuple(values) | TypeExprKind::Union(values) => {
             for value in values {
-                intern_type(value, symbols);
+                work.push(SymbolWork::Type(value));
             }
         }
         TypeExprKind::Function { parameters, result } => {
             for parameter in parameters {
-                intern_type(parameter, symbols);
+                work.push(SymbolWork::Type(parameter));
             }
-            intern_type(result, symbols);
+            work.push(SymbolWork::Type(result));
         }
         TypeExprKind::Named(name) => {
-            symbols.intern(name);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
         }
         TypeExprKind::Member { object, name } => {
-            intern_type(object, symbols);
-            symbols.intern(name);
+            work.push(SymbolWork::Type(object));
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
         }
         TypeExprKind::Qualified { owner, protocol } => {
-            intern_type(owner, symbols);
-            intern_type(protocol, symbols);
+            work.push(SymbolWork::Type(owner));
+            work.push(SymbolWork::Type(protocol));
         }
         TypeExprKind::Applied { name, arguments } => {
-            symbols.intern(name);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
             for argument in arguments {
-                intern_type(argument, symbols);
+                work.push(SymbolWork::Type(argument));
             }
         }
         TypeExprKind::Nullable(inner)
         | TypeExprKind::List(inner)
-        | TypeExprKind::Binding(inner) => intern_type(inner, symbols),
+        | TypeExprKind::Binding(inner) => work.push(SymbolWork::Type(inner)),
         TypeExprKind::Record(fields) => {
             for field in fields {
-                symbols.intern(&field.name);
-                intern_type(&field.ty, symbols);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&field.name)));
+                work.push(SymbolWork::Type(&field.ty));
             }
         }
     }
 }
 
-fn intern_expression(expression: &Expr, symbols: &mut SymbolInterner) {
+fn intern_expression<'a>(expression: &'a Expr, work: &mut Vec<SymbolWork<'a>>) {
     match &expression.kind {
         ExprKind::When { value, arms } => {
-            intern_expression(value, symbols);
+            work.push(SymbolWork::Expression(value));
             for arm in arms {
-                symbols.intern(&arm.variant);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&arm.variant)));
                 for name in &arm.bindings {
-                    symbols.intern(name);
+                    work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
                 }
-                intern_block(&arm.body, symbols);
+                work.push(SymbolWork::Block(&arm.body));
             }
         }
         ExprKind::Ident(name) | ExprKind::Symbol(name) => {
-            symbols.intern(name);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
         }
         ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
-            intern_expression(object, symbols);
-            symbols.intern(name);
+            work.push(SymbolWork::Expression(object));
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
         }
         ExprKind::Not(value) => {
-            symbols.intern("protocol#Not#not");
-            intern_expression(value, symbols);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed("protocol#Not#not")));
+            work.push(SymbolWork::Expression(value));
         }
         ExprKind::UnaryMinus(value) => {
-            symbols.intern("protocol#Negate#negate");
-            intern_expression(value, symbols);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed("protocol#Negate#negate")));
+            work.push(SymbolWork::Expression(value));
         }
-        ExprKind::Binding(value) | ExprKind::NonNull(value) => intern_expression(value, symbols),
+        ExprKind::Binding(value) | ExprKind::NonNull(value) => work.push(SymbolWork::Expression(value)),
         ExprKind::Cast { value, ty, .. } => {
-            intern_expression(value, symbols);
-            intern_type(ty, symbols);
+            work.push(SymbolWork::Expression(value));
+            work.push(SymbolWork::Type(ty));
         }
         ExprKind::Elvis { value, fallback } => {
-            intern_expression(value, symbols);
-            intern_expression(fallback, symbols);
+            work.push(SymbolWork::Expression(value));
+            work.push(SymbolWork::Expression(fallback));
         }
         ExprKind::Call {
             callee,
@@ -317,80 +381,66 @@ fn intern_expression(expression: &Expr, symbols: &mut SymbolInterner) {
             arguments,
             trailing_block,
         } => {
-            intern_expression(callee, symbols);
+            work.push(SymbolWork::Expression(callee));
             for argument in type_arguments {
-                intern_type(argument, symbols);
+                work.push(SymbolWork::Type(argument));
             }
             for argument in arguments {
                 if let Some(label) = &argument.label {
-                    symbols.intern(label);
+                    work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(label)));
                 }
-                intern_expression(&argument.value, symbols);
+                work.push(SymbolWork::Expression(&argument.value));
             }
             if let Some(block) = trailing_block {
-                intern_block(block, symbols);
+                work.push(SymbolWork::Block(block));
             }
         }
         ExprKind::Tuple(values) | ExprKind::List(values) => {
             for value in values {
-                intern_expression(value, symbols);
+                work.push(SymbolWork::Expression(value));
             }
         }
         ExprKind::StructLiteral(fields) => {
             for field in fields {
-                symbols.intern(&field.name);
-                intern_expression(&field.value, symbols);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&field.name)));
+                work.push(SymbolWork::Expression(&field.value));
             }
         }
         ExprKind::TypedStructLiteral { type_name, fields } => {
-            symbols.intern(type_name);
+            work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(type_name)));
             for field in fields {
-                symbols.intern(&field.name);
-                intern_expression(&field.value, symbols);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&field.name)));
+                work.push(SymbolWork::Expression(&field.value));
             }
         }
         ExprKind::Lambda { parameters, body } => {
             for parameter in parameters {
-                symbols.intern(&parameter.name);
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&parameter.name)));
                 if let Some(ty) = &parameter.ty {
-                    intern_type(ty, symbols);
+                    work.push(SymbolWork::Type(ty));
                 }
             }
-            intern_block(body, symbols);
+            work.push(SymbolWork::Block(body));
         }
-        ExprKind::Block(block) => intern_block(block, symbols),
+        ExprKind::Block(block) => work.push(SymbolWork::Block(block)),
         ExprKind::Binary { left, op, right } => {
             if let Some((protocol, method)) = crate::intrinsics::binary_protocol(*op) {
-                symbols.intern(format!("protocol#{protocol}#{method}"));
+                work.push(SymbolWork::Name(std::borrow::Cow::Owned(format!("protocol#{protocol}#{method}"))));
             }
-            intern_expression(left, symbols);
-            intern_expression(right, symbols);
+            work.push(SymbolWork::Expression(left));
+            work.push(SymbolWork::Expression(right));
         }
-        ExprKind::String(text) => {
-            let mut remaining = text.as_str();
-            while let Some(start) = remaining.find("${") {
-                let source = &remaining[start + 2..];
-                let Some(end) = crate::template::expression_end(source) else {
-                    break;
-                };
-                if let Ok(program) =
-                    crate::parse::parse_interpolation(&source[..end], expression.span)
-                {
-                    for statement in &program.statements {
-                        if let Stmt::Expr(value) = statement {
-                            intern_expression(value, symbols);
-                        }
-                    }
-                }
-                remaining = &source[end + 1..];
-            }
+        ExprKind::String { value, env, .. } => {
+            work.push(SymbolWork::Template(std::borrow::Cow::Borrowed(value), expression.span));
+            work.extend(env.iter().map(|reference| SymbolWork::Expression(&reference.value)));
         }
         ExprKind::Unit
         | ExprKind::Null
         | ExprKind::Ellipsis
         | ExprKind::Bool(_)
         | ExprKind::Number { .. }
-        | ExprKind::Integer(_) => {}
+        | ExprKind::Integer(_)
+        | ExprKind::Duration(_) => {}
     }
 }
 
@@ -402,9 +452,9 @@ fn intern_expression(expression: &Expr, symbols: &mut SymbolInterner) {
 pub enum StatementValue {
     Commit,
     String(String),
-    /// Raw localizable text plus `${...}` expressions. Embeddings may translate
-    /// this source before asking the VM to evaluate it.
-    TextTemplate(String),
+    /// Translatable rich text with its id and captured `#env` values.
+    /// Embeddings may translate the source before rendering it.
+    TextTemplate(crate::runtime::TemplateValue),
     /// A non-string expression statement exposed to the embedding host.
     ///
     /// Story embeddings may treat this exactly like [`Commit`](Self::Commit),

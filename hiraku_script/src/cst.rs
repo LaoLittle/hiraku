@@ -69,9 +69,20 @@ impl SyntaxTree {
             errors: Vec::new(),
             ast: None,
         };
+        if source.len() > crate::limits::MAX_SOURCE_BYTES {
+            tree.errors.push(ParseError::budget(crate::parse::ParseErrorKind::SourceBudget, Span { start: 0, end: 0 }));
+            return tree;
+        }
         let mut stack = vec![0];
         let mut offset = 0;
         for raw in lex::tokenize(&source) {
+            if tree.tokens.len() >= crate::limits::MAX_SYNTAX_NODES
+                || stack.len() > crate::limits::MAX_SYNTAX_DEPTH
+            {
+                let kind = if stack.len() > crate::limits::MAX_SYNTAX_DEPTH { crate::parse::ParseErrorKind::SyntaxDepthBudget } else { crate::parse::ParseErrorKind::SyntaxWorkBudget };
+                tree.errors.push(ParseError::budget(kind, Span { start: offset as usize, end: offset as usize }));
+                return tree;
+            }
             let span = Span::new(offset, raw.len);
             offset = span.end;
             let token = tree.tokens.len();
@@ -120,9 +131,10 @@ impl SyntaxTree {
         match parse(&source) {
             Ok(ast) => {
                 let spans = ast
-                    .statements
+                    .module
                     .iter()
-                    .map(statement_span)
+                    .map(|module| module.span)
+                    .chain(ast.statements.iter().map(statement_span))
                     .collect::<Vec<_>>();
                 let children = std::mem::take(&mut tree.nodes[0].children);
                 let mut children = children.into_iter().peekable();

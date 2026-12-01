@@ -3,7 +3,7 @@ use std::{io::Write, path::Path, process::ExitCode};
 
 use hiraku_script::native::{NativeError, NativeRegistry};
 use hiraku_script::{
-    LinkedVm, LinkedVmEvent, RenderOptions, ScriptSource, SourceMap, compile_project,
+    LinkedVm, LinkedVmEvent, NativeEffect, RenderOptions, ScriptSource, SourceMap, compile_project,
     render_diagnostics,
 };
 
@@ -21,7 +21,7 @@ fn run() -> Result<(), String> {
     let source_path = path.to_string_lossy().into_owned();
     let mut natives = NativeRegistry::new();
     natives
-        .register_fn("print", print)
+        .register_fn("print", NativeEffect::Effect, print)
         .map_err(|error| error.to_string())?;
     let mut sources = SourceMap::new();
     let source_id = sources.insert(source_path.clone(), source.clone());
@@ -79,7 +79,7 @@ mod tests {
     #[test]
     fn invalid_print_arguments_fail_during_compilation() {
         let mut natives = NativeRegistry::new();
-        natives.register_fn("print", print).expect("register print");
+        natives.register_fn("print", NativeEffect::Effect, print).expect("register print");
         for source in ["print(1)", "print()", "let output = print; output(1)"] {
             let errors = compile_project(
                 vec![ScriptSource {
@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn registered_print_accepts_interpolated_strings() {
         let mut natives = NativeRegistry::new();
-        natives.register_fn("print", print).expect("register print");
+        natives.register_fn("print", NativeEffect::Effect, print).expect("register print");
         compile_project(
             vec![ScriptSource {
                 path: "main.hks".into(),

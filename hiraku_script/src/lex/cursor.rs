@@ -8,6 +8,8 @@ pub struct Cursor<'a> {
     len_remaining: usize,
     /// Iterator over chars. Slightly faster than a &str.
     chars: Chars<'a>,
+    pub(crate) tokens_remaining: usize,
+    pub(crate) source_over_budget: bool,
     #[cfg(debug_assertions)]
     prev: char,
 }
@@ -19,6 +21,8 @@ impl<'a> Cursor<'a> {
         Cursor {
             len_remaining: input.len(),
             chars: input.chars(),
+            tokens_remaining: crate::limits::MAX_SYNTAX_NODES,
+            source_over_budget: input.len() > crate::limits::MAX_SOURCE_BYTES,
             #[cfg(debug_assertions)]
             prev: EOF_CHAR,
         }
@@ -82,6 +86,13 @@ impl<'a> Cursor<'a> {
         }
 
         Some(c)
+    }
+
+    pub(crate) fn reject_remaining(&mut self) -> super::Token {
+        let len = self.chars.as_str().len().min(u32::MAX as usize) as u32;
+        self.chars = "".chars();
+        self.reset_pos_within_token();
+        super::Token::new(super::TokenKind::Unknown, len)
     }
 
     /// Eats symbols while predicate returns true or until the end of file is reached.

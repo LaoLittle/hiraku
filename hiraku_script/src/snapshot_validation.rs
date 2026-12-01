@@ -4,8 +4,7 @@
 use crate::Register;
 use crate::vm::{Bytecode, CodeLocation, Instruction, VmError, VmSnapshot, VmStatus};
 
-const MAX_FRAMES: usize = 1024;
-const MAX_SLOTS: usize = 1_048_576;
+use crate::limits::{MAX_CALL_FRAMES as MAX_FRAMES, MAX_GRAPH_VALUES as MAX_SLOTS};
 
 fn invalid(message: impl Into<String>) -> VmError {
     VmError::InvalidSnapshot(message.into())
@@ -75,11 +74,8 @@ fn validate_destination(
     }
     let previous = pc.checked_sub(1).and_then(|pc| instructions.get(pc));
     match previous {
-        Some(Instruction::Call { dst, .. } | Instruction::CallValue { dst, .. })
-            if *dst == destination =>
-        {
-            Ok(())
-        }
+        Some(Instruction::Call(call)) if call.dst == destination => Ok(()),
+        Some(Instruction::CallValue(call)) if call.dst == destination => Ok(()),
         _ => Err(invalid(
             "saved call destination does not match its suspended call instruction",
         )),
@@ -105,8 +101,19 @@ pub(crate) fn validate(code: &Bytecode, saved: &VmSnapshot) -> Result<(), VmErro
     if slots.is_none_or(|count| count > MAX_SLOTS) {
         return Err(invalid("saved frames exceed the slot budget"));
     }
-    if saved.globals.len() != code.globals.len() {
-        return Err(VmError::FrameShapeMismatch);
+    match saved.shared_globals {
+        Some(identity) => {
+            if !saved.globals.is_empty() || !saved.read_only_globals.is_empty()
+                || code.global_layout.as_ref().is_none_or(|layout| layout.identity() != identity) {
+                return Err(invalid("shared frame contains globals or mismatched layout"));
+            }
+        }
+        None => {
+            let count = code.global_layout.as_ref().map_or(code.globals.len(), |layout| layout.len());
+            if saved.globals.len() != count {
+                return Err(VmError::FrameShapeMismatch);
+            }
+        }
     }
     let instructions = validate_frame(
         code,
@@ -150,6 +157,59 @@ pub(crate) fn validate(code: &Bytecode, saved: &VmSnapshot) -> Result<(), VmErro
             frame.destination,
             frame.registers.len(),
         )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_linked_initialization(
+    program: &crate::LinkedProgram,
+    saved: &crate::LinkedVmSnapshot,
+) -> Result<(), crate::LinkedVmError> {
+    let root = saved.frames.first().ok_or_else(|| invalid("linked execution has no entry"))?;
+    crate::LinkedVm::validate_initialization_order(program, root.module)?;
+    let entry = &program.modules[root.module.0 as usize];
+    let order = entry.initialization_order();
+    if saved.initialization_index > order.len() {
+        return Err(invalid("initialization cursor exceeds dependency order").into());
+    }
+    let origin = |vm: &VmSnapshot| vm.call_stack.first().map_or(vm.location, |frame| frame.location);
+    if saved.initialization_only != (entry.name.is_some() && origin(&root.vm) == CodeLocation::Entry) {
+        return Err(invalid("library entry initialization mode mismatch").into());
+    }
+    for id in &order[..saved.initialization_index] {
+        let name = program.modules[id.0 as usize].name.as_ref()
+            .ok_or_else(|| invalid("script in initialization order"))?;
+        if !saved.globals.initialized_modules.contains(name) {
+            return Err(invalid(format!("initialization cursor skipped incomplete module `{name}`")).into());
+        }
+    }
+    let pending = saved.initializing || saved.initialization_index < order.len();
+    if pending || saved.initialization_only {
+        if root.vm.pc != 0 || root.vm.status != VmStatus::Ready
+            || root.vm.waiting_destination.is_some() || !root.vm.call_stack.is_empty() {
+            return Err(invalid("pending entry has already executed").into());
+        }
+    }
+    if saved.initializing {
+        let id = order.get(saved.initialization_index)
+            .ok_or_else(|| invalid("active initializer has no dependency"))?;
+        let active = saved.frames.get(1)
+            .ok_or_else(|| invalid("active initializer has no frame"))?;
+        let name = program.modules[id.0 as usize].name.as_ref()
+            .ok_or_else(|| invalid("initializer has no library name"))?;
+        if active.module != *id || origin(&active.vm) != CodeLocation::Entry
+            || active.vm.status == VmStatus::Completed
+            || saved.globals.initialized_modules.contains(name) {
+            return Err(invalid("active initializer disagrees with completed modules or continuation").into());
+        }
+    } else if (pending || saved.initialization_only) && saved.frames.len() != 1 {
+        return Err(invalid("pending entry retains unexpected call frames").into());
+    }
+    for (index, frame) in saved.frames.iter().enumerate().take(saved.frames.len() - 1) {
+        if index == 0 && saved.initializing { continue; }
+        if frame.vm.status != VmStatus::WaitingForHost {
+            return Err(invalid("linked caller is not suspended awaiting its callee").into());
+        }
     }
     Ok(())
 }
@@ -220,15 +280,15 @@ mod tests {
         let mut code = program();
         code.register_count = 2;
         code.instructions = vec![
-            Instruction::CallValue {
+            Instruction::CallValue(Box::new(crate::vm::CallValueInstruction {
                 dst: Register(0),
                 callee: Register(1),
-                labels: vec![],
+                labels: Box::new([]),
                 arguments: crate::vm::RegisterSlice {
                     start: Register(0),
                     count: 0,
                 },
-            },
+            })),
             Instruction::Halt,
         ];
         let mut saved = Vm::new(code.clone()).expect("VM").snapshot();
@@ -264,24 +324,34 @@ mod tests {
 
     #[test]
     fn shared_frame_restore_requires_the_explicit_correct_heap() {
-        let code = program();
-        let mut saved = suspended(&code);
+        let natives = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
+        let program = crate::link_register_modules(vec![program()], &natives).expect("link");
+        let code = program.modules[0].bytecode.clone();
+        let mut vm = Vm::new(code.clone()).expect("detached VM");
+        assert!(matches!(vm.step(), Err(VmError::FrameShapeMismatch)));
         let mut heap = crate::ObjectHeap::default();
-        saved.globals[0] = heap.import(crate::Value::Map(std::collections::BTreeMap::from([(
-            "name".into(),
-            crate::Value::String("Alice".into()),
-        )])));
-        assert!(matches!(
-            Vm::restore(code.clone(), saved.clone()),
-            Err(VmError::InvalidObject(_))
-        ));
-        Vm::restore_with_shared_heap(code.clone(), saved.clone(), &heap)
+        let mut globals = crate::GlobalFrame::new(program.globals);
+        globals.set_global("result", crate::Value::Map(std::collections::BTreeMap::from([
+            ("name".into(), crate::Value::String("Alice".into())),
+        ])), &mut heap).expect("host global");
+        let saved = vm.snapshot();
+        assert!(saved.globals.is_empty());
+        assert!(matches!(Vm::restore(code.clone(), saved.clone()), Err(VmError::InvalidSnapshot(_))));
+        Vm::restore_with_shared_state(code.clone(), saved.clone(), &heap, &globals)
             .expect("explicit shared ownership");
-        saved.objects = heap.clone();
-        Vm::restore(code.clone(), saved.clone()).expect("private ownership");
+        let mut invalid = saved.clone();
+        invalid.objects = heap.clone();
         assert!(matches!(
-            Vm::restore_with_shared_heap(code, saved, &heap),
+            Vm::restore_with_shared_state(code.clone(), invalid, &heap, &globals),
             Err(VmError::InvalidSnapshot(_))
         ));
+        let wrong = crate::GlobalFrame::new(Default::default());
+        assert!(Vm::restore_with_shared_state(code.clone(), saved, &heap, &wrong).is_err());
+        vm.initialize_linked_globals().expect("explicit standalone linked invocation");
+        vm.set_global_values(vec![crate::Value::Int(3)]).expect("private global");
+        let saved = vm.snapshot();
+        assert!(saved.shared_globals.is_none());
+        Vm::restore(code.clone(), saved.clone()).expect("standalone linked restore");
+        assert!(Vm::restore_with_shared_state(code, saved, &heap, &globals).is_err());
     }
 }

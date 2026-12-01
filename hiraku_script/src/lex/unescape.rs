@@ -10,6 +10,8 @@ use std::str::Chars;
 /// Errors and warnings that can occur during string unescaping.
 #[derive(Debug, PartialEq, Eq)]
 pub enum EscapeError {
+    /// Literal source exceeds the shared source admission ceiling.
+    SourceBudget,
     /// Expected 1 char, but 0 were found.
     ZeroChars,
     /// Expected 1 char, but more than 1 were found.
@@ -80,6 +82,10 @@ pub fn unescape_literal<F>(src: &str, mode: Mode, callback: &mut F)
 where
     F: FnMut(Range<usize>, Result<char, EscapeError>),
 {
+    if src.len() > crate::limits::MAX_SOURCE_BYTES {
+        callback(0..src.len(), Err(EscapeError::SourceBudget));
+        return;
+    }
     match mode {
         Mode::Char | Mode::Byte => {
             let mut chars = src.chars();
@@ -101,12 +107,18 @@ where
 /// Takes a contents of a char literal (without quotes), and returns an
 /// unescaped char or an error.
 pub fn unescape_char(src: &str) -> Result<char, EscapeError> {
+    if src.len() > crate::limits::MAX_SOURCE_BYTES {
+        return Err(EscapeError::SourceBudget);
+    }
     unescape_char_or_byte(&mut src.chars(), false)
 }
 
 /// Takes a contents of a byte literal (without quotes), and returns an
 /// unescaped byte or an error.
 pub fn unescape_byte(src: &str) -> Result<u8, EscapeError> {
+    if src.len() > crate::limits::MAX_SOURCE_BYTES {
+        return Err(EscapeError::SourceBudget);
+    }
     unescape_char_or_byte(&mut src.chars(), true).map(byte_from_char)
 }
 

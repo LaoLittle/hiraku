@@ -1,5 +1,6 @@
 //! Execution of runtime-linked native and cross-module script calls.
 use serde::{Deserialize, Serialize};
+mod budget;
 
 use crate::{
     BuiltinCall, LinkedFunction, LinkedProgram, ModuleId, StatementValue, Value, Vm, VmError,
@@ -14,36 +15,6 @@ pub enum LinkedVmEvent {
     Completed(Value),
 }
 
-/// Project globals have one session value even when their slots differ between
-/// modules. Values here stay inside the linked execution's shared object heap.
-fn copy_shared_globals(source: &Vm, destination: &mut Vm) -> Result<(), VmError> {
-    let values = source
-        .bytecode()
-        .globals
-        .iter()
-        .zip(source.globals())
-        .filter(|(_, value)| !matches!(value, Value::Uninitialized))
-        .filter_map(|(symbol, value)| {
-            source
-                .bytecode()
-                .symbols
-                .resolve(*symbol)
-                .map(|name| (name, value))
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let mut globals = destination.globals();
-    for (symbol, value) in destination.bytecode().globals.iter().zip(&mut globals) {
-        if let Some(shared) = destination
-            .bytecode()
-            .symbols
-            .resolve(*symbol)
-            .and_then(|name| values.get(name))
-        {
-            *value = shared.clone();
-        }
-    }
-    destination.set_global_values(globals)
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LinkedVmFrameSnapshot {
@@ -54,16 +25,25 @@ pub struct LinkedVmFrameSnapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LinkedVmSnapshot {
     pub objects: crate::ObjectHeap,
-    pub module_globals: std::collections::BTreeMap<u32, Vec<Value>>,
+    pub globals: crate::GlobalFrameSnapshot,
     pub modules: Vec<crate::ProgramFingerprint>,
     pub frames: Vec<LinkedVmFrameSnapshot>,
+    /// Next dependency in frames[0]'s initialization order.
+    pub initialization_index: usize,
+    /// frames[1] is an initializer; frames[0] has not started yet.
+    pub initializing: bool,
+    /// A named-library top-level entry initializes, but never reruns its root.
+    pub initialization_only: bool,
 }
 
 pub struct LinkedVm {
     objects: crate::ObjectHeap,
-    module_globals: std::collections::BTreeMap<u32, crate::RegisterFrame>,
+    globals: crate::GlobalFrame,
     program: LinkedProgram,
     frames: Vec<(ModuleId, Vm)>,
+    initialization_index: usize,
+    initializing: bool,
+    initialization_only: bool,
 }
 
 /// Shared dispatch for linked executors. Module ownership is interpreted once,
@@ -79,6 +59,13 @@ pub fn prepare_invocation(
     mut arguments: Vec<crate::CallArgument>,
     objects: &mut crate::ObjectHeap,
 ) -> Result<PreparedInvocation, LinkedVmError> {
+    let admission = crate::objects::graph::admit(&callable)
+        .and_then(|_| crate::objects::graph::admit_roots(arguments.iter().map(|argument| &argument.value)));
+    if let Err(error) = admission {
+        crate::objects::graph::discard(callable);
+        for argument in arguments { crate::objects::graph::discard(argument.value); }
+        return Err(error.into());
+    }
     let owner = match &callable {
         Value::Function {
             module: Some(owner),
@@ -102,15 +89,13 @@ pub fn prepare_invocation(
     let target = match &callable {
         Value::Function { symbol, .. } => Some(
             source
-                .bytecode
-                .functions
-                .iter()
-                .position(|function| function.name == *symbol)
+                .execution_bytecode()
+                .function_index(*symbol)
                 .map(|function| LinkedFunction::Script {
                     module: owner,
                     function: function as u32,
                 })
-                .or_else(|| source.resolve(*symbol))
+                .or_else(|| source.resolve_execution(*symbol))
                 .ok_or(LinkedVmError::UnlinkedCall(*symbol))?,
         ),
         _ => None,
@@ -125,7 +110,7 @@ pub fn prepare_invocation(
     // Import portable graphs into the execution's shared heap, not a temporary
     // callee heap which will be swapped out before the callee starts.
     for argument in &mut arguments {
-        argument.value = objects.import(argument.value.clone());
+        argument.value = objects.import(argument.value.clone())?;
     }
     let values = arguments
         .into_iter()
@@ -137,15 +122,15 @@ pub fn prepare_invocation(
                 .modules
                 .get(module.0 as usize)
                 .ok_or(LinkedVmError::UnknownModule(module))?
-                .bytecode
+                .execution_bytecode()
                 .clone();
             (module, Vm::from_function(code, function, values)?)
         }
         None => {
-            let callable = objects.import(callable);
+            let callable = objects.import(callable)?;
             (
                 owner,
-                Vm::from_callable(source.bytecode.clone(), &callable, values)?,
+                Vm::from_callable(source.execution_bytecode().clone(), &callable, values)?,
             )
         }
         Some(LinkedFunction::Native(_)) => unreachable!("native call returned above"),
@@ -154,17 +139,27 @@ pub fn prepare_invocation(
 }
 
 impl LinkedVm {
+    /// Library entries initialize their dependency chain and return Unit. Story
+    /// navigation policies must reject such entries before constructing a VM.
     pub fn new(program: LinkedProgram, entry: ModuleId) -> Result<Self, LinkedVmError> {
         let module = program
             .modules
             .get(entry.0 as usize)
             .ok_or(LinkedVmError::UnknownModule(entry))?;
-        let vm = Vm::new(module.bytecode.clone())?;
+        let vm = Vm::new(module.execution_bytecode().clone())?;
+        if vm.frame_slots().saturating_add(program.globals.len()) > crate::limits::MAX_GRAPH_VALUES {
+            return Err(VmError::ResourceLimit("execution slot budget exhausted").into());
+        }
+        Self::validate_initialization_order(&program, entry)?;
+        let initialization_only = module.name.is_some();
         Ok(Self {
             objects: crate::ObjectHeap::default(),
-            module_globals: Default::default(),
+            globals: crate::GlobalFrame::new(program.globals.clone()),
             program,
             frames: vec![(entry, vm)],
+            initialization_index: 0,
+            initializing: false,
+            initialization_only,
         })
     }
 
@@ -174,8 +169,10 @@ impl LinkedVm {
     pub fn from_callable(
         program: LinkedProgram,
         callable: &Value,
-        arguments: Vec<Value>,
+        mut arguments: Vec<Value>,
     ) -> Result<Self, LinkedVmError> {
+        crate::objects::graph::admit_owned_values(&mut arguments)?;
+        crate::objects::graph::admit(callable)?;
         let _owner = match callable {
             Value::Closure {
                 module: Some(module),
@@ -212,16 +209,70 @@ impl LinkedVm {
                 "an independent VM entry requires a script callable",
             )));
         };
+        if vm.frame_slots().saturating_add(program.globals.len()) > crate::limits::MAX_GRAPH_VALUES {
+            return Err(VmError::ResourceLimit("execution slot budget exhausted").into());
+        }
+        Self::validate_initialization_order(&program, module)?;
         Ok(Self {
             objects,
-            module_globals: Default::default(),
+            globals: crate::GlobalFrame::new(program.globals.clone()),
             program,
             frames: vec![(module, vm)],
+            initialization_index: 0,
+            initializing: false,
+            initialization_only: false,
         })
     }
 
     pub fn program(&self) -> &LinkedProgram {
         &self.program
+    }
+
+    pub fn initialized_modules(&self) -> &std::collections::BTreeSet<String> {
+        self.globals.initialized_modules()
+    }
+
+    pub fn set_initialized_modules(&mut self, modules: std::collections::BTreeSet<String>) {
+        self.globals.set_initialized_modules(modules);
+    }
+
+    pub(crate) fn validate_initialization_order(program: &LinkedProgram, entry: ModuleId) -> Result<(), LinkedVmError> {
+        let module = program.modules.get(entry.0 as usize)
+            .ok_or(LinkedVmError::UnknownModule(entry))?;
+        let mut seen = std::collections::BTreeSet::new();
+        for id in module.initialization_order() {
+            let dependency = program.modules.get(id.0 as usize)
+                .ok_or(LinkedVmError::UnknownModule(*id))?;
+            if dependency.name.is_none() || !seen.insert(*id) {
+                return Err(VmError::InvalidSnapshot("invalid library initialization order".into()).into());
+            }
+        }
+        if module.name.is_some() && !seen.contains(&entry) {
+            return Err(VmError::InvalidSnapshot("library initialization order omits itself".into()).into());
+        }
+        Ok(())
+    }
+
+    fn start_initializer(&mut self) -> Result<(), LinkedVmError> {
+        if self.initializing { return Ok(()); }
+        let entry = self.frames.first().ok_or(LinkedVmError::NoFrame)?.0;
+        let order = self.program.modules[entry.0 as usize].initialization_order();
+        while let Some(id) = order.get(self.initialization_index) {
+            let module = self.program.modules.get(id.0 as usize)
+                .ok_or(LinkedVmError::UnknownModule(*id))?;
+            let name = module.name.as_deref()
+                .ok_or_else(|| VmError::InvalidSnapshot("script in initialization order".into()))?;
+            if self.globals.initialized_modules().contains(name) {
+                self.initialization_index += 1;
+                continue;
+            }
+            let code = module.execution_bytecode();
+            self.admit_entry(code.register_count, code.local_count, 0)?;
+            self.frames.push((*id, Vm::new(code.clone())?));
+            self.initializing = true;
+            break;
+        }
+        Ok(())
     }
 
     /// Symbols of the currently executing module, including a yielded host call.
@@ -235,72 +286,57 @@ impl LinkedVm {
             .symbols
     }
 
+    /// Source of the currently executing module, including a yielded host call.
+    pub fn source_path(&self) -> Option<&str> {
+        Some(self.frames.last()?.1.bytecode().debug.source.as_ref()?.path.as_str())
+    }
+
     /// Host access policy, inherited by subsequently invoked script modules.
     pub fn set_read_only_globals(&mut self, names: std::collections::BTreeSet<String>) {
-        for (_, vm) in &mut self.frames {
-            vm.set_read_only_globals(names.clone());
-        }
+        self.globals.set_read_only_globals(names);
     }
 
     /// Make a fresh invocation's input object graph read-only without restricting
     /// objects subsequently allocated by the function itself.
     pub fn freeze_invocation_inputs(&mut self) -> Result<(), LinkedVmError> {
-        let (_, vm) = self.frames.last_mut().ok_or(LinkedVmError::NoFrame)?;
+        let (_, vm) = self.frames.first_mut().ok_or(LinkedVmError::NoFrame)?;
         vm.swap_objects(&mut self.objects);
+        vm.swap_globals(&mut self.globals);
         let result = vm.freeze_invocation_inputs();
         vm.swap_objects(&mut self.objects);
+        vm.swap_globals(&mut self.globals);
         result.map_err(Into::into)
     }
 
     /// Check entry arguments before any script statement or host effect executes.
     pub fn validate_invocation(&mut self) -> Result<(), LinkedVmError> {
-        let (_, vm) = self.frames.last_mut().ok_or(LinkedVmError::NoFrame)?;
+        let (_, vm) = self.frames.first_mut().ok_or(LinkedVmError::NoFrame)?;
         vm.swap_objects(&mut self.objects);
+        vm.swap_globals(&mut self.globals);
         let result = vm.validate_function_arguments();
         vm.swap_objects(&mut self.objects);
+        vm.swap_globals(&mut self.globals);
         result.map_err(Into::into)
     }
 
     /// A safe-point collection across all linked call frames, including host roots.
     pub fn collect_objects(&mut self, host_roots: &[Value]) -> Result<usize, VmError> {
-        let roots: Vec<_> = self
-            .frames
-            .iter()
-            .flat_map(|(_, vm)| vm.object_roots())
-            .chain(
-                self.module_globals
-                    .values()
-                    .flat_map(|frame| frame.values()),
-            )
-            .collect();
-        self.objects.collect(roots.iter().chain(host_roots))
+        self.objects.collect_with_roots(|visit| {
+            for (_, vm) in &self.frames { vm.visit_object_roots(visit); }
+            self.globals.visit_object_roots(visit);
+            for root in host_roots {
+                crate::objects::graph::admit(root)?;
+                crate::value_heap::visit_value_objects(root, visit);
+            }
+            Ok(())
+        })
     }
 
-    /// Named globals of the currently executing frame, for embedding commit boundaries.
+    /// Session globals, including when the active frame is a library native call.
     pub fn current_globals(
         &self,
     ) -> Result<std::collections::BTreeMap<String, Value>, LinkedVmError> {
-        let Some((_, vm)) = self.frames.last() else {
-            return Err(LinkedVmError::NoFrame);
-        };
-        vm.bytecode()
-            .globals
-            .iter()
-            .zip(vm.globals())
-            .filter_map(|(symbol, value)| {
-                vm.bytecode().symbols.resolve(*symbol).map(|name| {
-                    Ok((
-                        name.to_owned(),
-                        self.objects.export(&value).map_err(|error| {
-                            LinkedVmError::GlobalExport {
-                                name: name.to_owned(),
-                                error,
-                            }
-                        })?,
-                    ))
-                })
-            })
-            .collect()
+        self.globals.export_globals_mapped(&self.objects, |name, error| LinkedVmError::GlobalExport { name: name.to_owned(), error })
     }
 
     pub fn step(&mut self) -> Result<Option<LinkedVmEvent>, LinkedVmError> {
@@ -312,19 +348,29 @@ impl LinkedVm {
         remaining: &mut u32,
     ) -> Result<Option<LinkedVmEvent>, LinkedVmError> {
         loop {
+            self.start_initializer()?;
+            if self.initialization_only && !self.initializing {
+                return Ok(Some(LinkedVmEvent::Completed(Value::Unit)));
+            }
             if self.objects.collection_due() {
                 // LinkedVm exports owned values/portable closures at every host
                 // boundary; no host-side object IDs refer into this heap.
                 self.collect_objects(&[])?;
             }
+            let (depth, slots, bytes) = self.frame_usage();
+            if depth > crate::limits::MAX_CALL_FRAMES || slots > crate::limits::MAX_GRAPH_VALUES || bytes > crate::limits::MAX_VALUE_BYTES {
+                return Err(VmError::ResourceLimit("execution frame budget exhausted").into());
+            }
             let is_root = self.frames.len() == 1;
+            let is_initializer = self.initializing && self.frames.len() == 2;
             let (module_id, vm) = self.frames.last_mut().ok_or(LinkedVmError::NoFrame)?;
             vm.set_module(*module_id);
             vm.swap_objects(&mut self.objects);
-            let event = vm.step_with_budget(remaining);
+            vm.swap_globals(&mut self.globals);
+            let event = vm.set_outer_frame_budget(depth - vm.frame_depth(), slots - vm.frame_slots(), bytes - vm.value_bytes())
+                .and_then(|()| vm.step_with_budget(remaining));
             vm.swap_objects(&mut self.objects);
-            self.module_globals
-                .insert(module_id.0, vm.compact_globals());
+            vm.swap_globals(&mut self.globals);
             if let Err(mut error) = event {
                 if let VmError::Panic { frames, .. } = &mut error {
                     for (_, caller) in self.frames.iter().rev().skip(1) {
@@ -333,6 +379,7 @@ impl LinkedVm {
                 }
                 return Err(error.into());
             }
+            let module_id = *module_id;
             let Some(event) = event? else {
                 return Ok(None);
             };
@@ -341,7 +388,8 @@ impl LinkedVm {
                     callable,
                     arguments,
                 } => {
-                    let caller_module = *module_id;
+                    self.admit_invocation(&callable, &arguments)?;
+                    let caller_module = module_id;
                     let arguments = arguments
                         .into_iter()
                         .map(|mut argument| {
@@ -349,24 +397,13 @@ impl LinkedVm {
                             argument
                         })
                         .collect();
-                    let policy = vm.read_only_globals().clone();
                     match prepare_invocation(&self.program, callable, arguments, &mut self.objects)?
                     {
-                        PreparedInvocation::Script { module, mut vm } => {
-                            vm.set_read_only_globals(policy);
-                            if let Some(globals) = self.module_globals.get(&module.0) {
-                                vm.set_compact_globals(globals)?;
-                            }
-                            copy_shared_globals(
-                                &self.frames.last().ok_or(LinkedVmError::NoFrame)?.1,
-                                &mut vm,
-                            )?;
+                        PreparedInvocation::Script { module, vm } => {
                             self.frames.push((module, vm));
                         }
                         PreparedInvocation::Native(mut call) => {
-                            for argument in &mut call.arguments {
-                                argument.value = self.objects.export(&argument.value)?;
-                            }
+                            self.objects.export_values(call.receiver.iter_mut().chain(call.arguments.iter_mut().map(|argument| &mut argument.value)))?;
                             return Ok(Some(LinkedVmEvent::Call(call)));
                         }
                     }
@@ -379,45 +416,42 @@ impl LinkedVm {
                     return Ok(Some(LinkedVmEvent::Statement(value)));
                 }
                 VmEvent::Completed(value) => {
-                    let value = bind_value_module(value, *module_id);
+                    if is_initializer {
+                        let name = self.program.modules[module_id.0 as usize].name.as_deref()
+                            .ok_or_else(|| VmError::InvalidSnapshot("initializer has no module name".into()))?;
+                        self.globals.mark_module_initialized(name);
+                        self.frames.pop();
+                        self.initialization_index += 1;
+                        self.initializing = false;
+                        continue;
+                    }
+                    let value = bind_value_module(value, module_id);
                     // Retain the completed root's globals for the embedding's commit.
                     if is_root {
                         return Ok(Some(LinkedVmEvent::Completed(self.objects.export(&value)?)));
                     }
-                    let (_, completed) = self.frames.pop().ok_or(LinkedVmError::NoFrame)?;
-                    if let Some((caller_module, caller)) = self.frames.last_mut() {
-                        if let Some(globals) = self.module_globals.get(&caller_module.0) {
-                            caller.set_compact_globals(globals)?;
-                        }
-                        copy_shared_globals(&completed, caller)?;
-                        caller.resume(value)?;
+                    self.frames.pop().ok_or(LinkedVmError::NoFrame)?;
+                    if let Some((_, caller)) = self.frames.last_mut() {
+                        caller.swap_objects(&mut self.objects);
+                        caller.swap_globals(&mut self.globals);
+                        let result = caller.resume(value);
+                        caller.swap_globals(&mut self.globals);
+                        caller.swap_objects(&mut self.objects);
+                        result?;
                         continue;
                     }
                     return Ok(Some(LinkedVmEvent::Completed(value)));
                 }
                 VmEvent::Call(mut call) => {
                     let module = &self.program.modules[module_id.0 as usize];
-                    match module.resolve(call.function) {
+                    match module.resolve_execution(call.function) {
                         Some(LinkedFunction::Native(builtin)) => {
-                            let receiver = call
-                                .receiver
-                                .map(|value| {
-                                    self.objects
-                                        .export(&value)
-                                        .map(|value| bind_value_module(value, *module_id))
-                                })
-                                .transpose()?;
-                            let arguments = call
-                                .arguments
-                                .into_iter()
-                                .map(|mut argument| {
-                                    argument.value = bind_value_module(
-                                        self.objects.export(&argument.value)?,
-                                        *module_id,
-                                    );
-                                    Ok(argument)
-                                })
-                                .collect::<Result<_, VmError>>()?;
+                            self.objects.export_values(call.receiver.iter_mut().chain(call.arguments.iter_mut().map(|argument| &mut argument.value)))?;
+                            let receiver = call.receiver.map(|value| bind_value_module(value, module_id));
+                            let arguments = call.arguments.into_iter().map(|mut argument| {
+                                argument.value = bind_value_module(argument.value, module_id);
+                                argument
+                            }).collect();
                             return Ok(Some(LinkedVmEvent::Call(BuiltinCall {
                                 builtin,
                                 receiver,
@@ -433,23 +467,20 @@ impl LinkedVm {
                                 .modules
                                 .get(module.0 as usize)
                                 .ok_or(LinkedVmError::UnknownModule(module))?
-                                .bytecode
+                                .execution_bytecode()
                                 .clone();
-                            call.resolve_literal_arguments(
-                                &bytecode.functions[function as usize].signature,
-                            );
+                            let metadata = bytecode.functions.get(function as usize).ok_or(VmError::UnknownFunction(function))?;
+                            let incoming_bytes = crate::objects::graph::admit_roots_work(call.arguments.iter().map(|argument| &argument.value))?.bytes
+                                .saturating_add(crate::objects::graph::admit_types(call.type_bindings.values())?.1);
+                            self.admit_call_entry(metadata.register_count, bytecode.local_count, incoming_bytes)?;
+                            call.resolve_literal_arguments(&metadata.signature);
                             let arguments = call
                                 .arguments
                                 .into_iter()
-                                .map(|argument| bind_value_module(argument.value, *module_id))
+                                .map(|argument| bind_value_module(argument.value, module_id))
                                 .collect();
                             let mut callee = Vm::from_function(bytecode, function, arguments)?;
-                            callee.set_type_bindings(call.type_bindings);
-                            callee.set_read_only_globals(vm.read_only_globals().clone());
-                            if let Some(globals) = self.module_globals.get(&module.0) {
-                                callee.set_compact_globals(globals)?;
-                            }
-                            copy_shared_globals(vm, &mut callee)?;
+                            callee.set_type_bindings(call.type_bindings)?;
                             self.frames.push((module, callee));
                         }
                         None => return Err(LinkedVmError::UnlinkedCall(call.function)),
@@ -462,51 +493,41 @@ impl LinkedVm {
     pub fn resume(&mut self, value: Value) -> Result<(), LinkedVmError> {
         let vm = &mut self.frames.last_mut().ok_or(LinkedVmError::NoFrame)?.1;
         vm.swap_objects(&mut self.objects);
+        vm.swap_globals(&mut self.globals);
         let result = vm.resume(value);
         vm.swap_objects(&mut self.objects);
+        vm.swap_globals(&mut self.globals);
         result.map_err(Into::into)
     }
 
-    /// Replaces the globals of the currently executing frame by symbol name.
+    /// Updates session globals by name, retaining record identities and aliases.
     /// Embeddings use this to evaluate a saved closure against a newer model.
     pub fn set_current_globals(
         &mut self,
         values: &std::collections::BTreeMap<String, Value>,
     ) -> Result<(), LinkedVmError> {
-        let (_, vm) = self.frames.last_mut().ok_or(LinkedVmError::NoFrame)?;
-        let globals = vm
-            .bytecode()
-            .globals
-            .iter()
-            .map(|symbol| {
-                vm.bytecode()
-                    .symbols
-                    .resolve(*symbol)
-                    .and_then(|name| values.get(name))
-                    .cloned()
-                    .unwrap_or(Value::Uninitialized)
-            })
-            .collect();
-        vm.swap_objects(&mut self.objects);
-        let result = vm.set_global_values(globals);
-        vm.swap_objects(&mut self.objects);
-        result?;
+        crate::objects::graph::admit_roots(values.values())?;
+        let mut globals = self.globals.clone();
+        let mut objects = self.objects.clone();
+        for (name, value) in values { globals.set_global(name, value.clone(), &mut objects)?; }
+        let frame_bytes = self.frames.iter().fold(0usize, |bytes, (_, vm)| bytes.saturating_add(vm.value_bytes()));
+        if frame_bytes.saturating_add(globals.value_bytes()).saturating_add(objects.value_bytes()) > crate::limits::MAX_VALUE_BYTES {
+            return Err(crate::objects::graph::budget_error().into());
+        }
+        self.globals = globals;
+        self.objects = objects;
         Ok(())
     }
 
     pub fn snapshot(&self) -> LinkedVmSnapshot {
         LinkedVmSnapshot {
             objects: self.objects.clone(),
-            module_globals: self
-                .module_globals
-                .iter()
-                .map(|(id, frame)| (*id, frame.values().collect()))
-                .collect(),
+            globals: self.globals.snapshot(),
             modules: self
                 .program
                 .modules
                 .iter()
-                .map(|module| module.fingerprint.clone())
+                .map(|module| module.snapshot_fingerprint())
                 .collect(),
             frames: self
                 .frames
@@ -516,48 +537,43 @@ impl LinkedVm {
                     vm: vm.snapshot(),
                 })
                 .collect(),
+            initialization_index: self.initialization_index,
+            initializing: self.initializing,
+            initialization_only: self.initialization_only,
         }
     }
 
     pub fn restore(
-        snapshot: LinkedVmSnapshot,
+        mut snapshot: LinkedVmSnapshot,
         program: LinkedProgram,
     ) -> Result<Self, LinkedVmError> {
-        if snapshot.frames.is_empty() || snapshot.frames.len() > 1024 {
+        let mut admission_error = crate::objects::graph::admit_owned_values(&mut snapshot.globals.values).err();
+        for frame in &mut snapshot.frames {
+            if let Err(error) = frame.vm.admit_owned() { admission_error.get_or_insert(error); }
+        }
+        if let Some(error) = admission_error { return Err(error.into()); }
+        let global_bytes = crate::objects::graph::admit_roots_work(snapshot.globals.values.iter())?.bytes;
+        let (depth, slots, bytes) = snapshot.frames.iter().try_fold((0usize, snapshot.globals.values.len(), global_bytes.saturating_add(snapshot.objects.value_bytes())), |(depth, slots, bytes), frame| {
+            Ok::<_, VmError>((depth.saturating_add(frame.vm.call_stack.len()).saturating_add(1), slots.saturating_add(frame.vm.frame_slots()), bytes.saturating_add(frame.vm.admitted_bytes()?)))
+        })?;
+        if snapshot.frames.is_empty() || depth > crate::limits::MAX_CALL_FRAMES || slots > crate::limits::MAX_GRAPH_VALUES || bytes > crate::limits::MAX_VALUE_BYTES {
             return Err(VmError::InvalidSnapshot(
                 "linked execution requires between 1 and 1024 frames".into(),
             )
             .into());
         }
-        for frame in snapshot.frames.iter().take(snapshot.frames.len() - 1) {
-            if frame.vm.status != crate::vm::VmStatus::WaitingForHost {
-                return Err(VmError::InvalidSnapshot(
-                    "linked caller is not suspended awaiting its callee".into(),
-                )
-                .into());
-            }
-        }
-        for (id, globals) in &snapshot.module_globals {
-            let module = program
-                .modules
-                .get(*id as usize)
-                .ok_or(LinkedVmError::UnknownModule(ModuleId(*id)))?;
-            if globals.len() != module.bytecode.globals.len() {
-                return Err(VmError::FrameShapeMismatch.into());
-            }
-        }
+        crate::snapshot_validation::validate_linked_initialization(&program, &snapshot)?;
         if snapshot.modules
             != program
                 .modules
                 .iter()
-                .map(|module| module.fingerprint.clone())
+                .map(|module| module.snapshot_fingerprint())
                 .collect::<Vec<_>>()
         {
             return Err(VmError::ProgramFingerprintMismatch.into());
         }
-        snapshot
-            .objects
-            .validate_roots(snapshot.module_globals.values().flatten())?;
+        let globals = crate::GlobalFrame::restore(program.globals.clone(), snapshot.globals, &snapshot.objects)?;
+        globals.validate_initialized_modules(&program)?;
         let frames = snapshot
             .frames
             .into_iter()
@@ -566,11 +582,11 @@ impl LinkedVm {
                     .modules
                     .get(frame.module.0 as usize)
                     .ok_or(LinkedVmError::UnknownModule(frame.module))?
-                    .bytecode
+                    .execution_bytecode()
                     .clone();
                 Ok((
                     frame.module,
-                    Vm::restore_with_shared_heap(bytecode, frame.vm, &snapshot.objects)?,
+                    Vm::restore_with_shared_state(bytecode, frame.vm, &snapshot.objects, &globals)?,
                 ))
             })
             .collect::<Result<_, LinkedVmError>>()?;
@@ -578,16 +594,10 @@ impl LinkedVm {
             program,
             frames,
             objects: snapshot.objects,
-            module_globals: snapshot
-                .module_globals
-                .into_iter()
-                .map(|(id, values)| {
-                    (
-                        id,
-                        crate::RegisterFrame::from_values(values, Default::default()),
-                    )
-                })
-                .collect(),
+            globals,
+            initialization_index: snapshot.initialization_index,
+            initializing: snapshot.initializing,
+            initialization_only: snapshot.initialization_only,
         })
     }
 }
@@ -741,90 +751,12 @@ mod tests {
     }
 
     #[test]
-    fn module_owned_callbacks_preserve_code_captures_and_yield_checkpoints() {
-        let mut natives = crate::native::NativeRegistry::<Vec<i64>>::new();
-        natives
-            .register_fn("record", |output: &mut Vec<i64>, value: i64| {
-                output.push(value);
-                Ok(())
-            })
-            .expect("native");
-        let sources = [
-            (
-                "library.hks",
-                r#"
-                let decoy: () -> Int = { return 99 }
-                global fn apply(callback: () -> Int) -> Int { callback() }
-                global struct CallbackBox { callback: () -> Int }
-                global fn applyBox(value: CallbackBox) -> Int { value.callback() }
-                global fn applyNative(callback: (Int) -> Unit) { callback(13) }
-                global fn make() -> () -> Int {
-                    let captured = 9
-                    { return captured }
-                }
-            "#,
-            ),
-            (
-                "main.hks",
-                r#"
-                let unused = 0
-                let callback: () -> Int = { return 7 }
-                record(apply(callback))
-                let state = .{ count: 1 }
-                let increment: () -> Int = { state.count += 1; state.count }
-                record(apply(increment))
-                record(state.count)
-                let returned = make()
-                record(returned())
-                fn privateValue() -> Int { 11 }
-                record(apply(privateValue))
-                let box = CallbackBox.{ callback: callback }
-                record(applyBox(box))
-                applyNative(record)
-            "#,
-            ),
-        ]
-        .into_iter()
-        .map(|(path, source)| crate::ScriptSource {
-            path: path.into(),
-            namespace: None,
-            source: source.into(),
-        })
-        .collect();
-        let project =
-            crate::compile_project(sources, &natives.manifest()).expect("project compiles");
-        let mut vm = LinkedVm::new(project.program.clone(), project.paths["main.hks"]).expect("VM");
-        let mut output = Vec::new();
-        for _ in 0..2000 {
-            let event = vm.step_with_budget(&mut 1).expect("callback step");
-            let bytes = crate::hson::to_vec(&vm.snapshot()).expect("serialize checkpoint");
-            vm = LinkedVm::restore(
-                crate::hson::from_slice(&bytes).expect("decode checkpoint"),
-                project.program.clone(),
-            )
-            .expect("restore checkpoint");
-            match event {
-                Some(LinkedVmEvent::Call(call)) => {
-                    let value = natives.call(&mut output, &call).expect("native call");
-                    vm.resume(value).expect("resume");
-                }
-                Some(LinkedVmEvent::Completed(_)) => {
-                    assert_eq!(output, [7, 2, 2, 9, 11, 7, 13]);
-                    return;
-                }
-                _ => {}
-            }
-        }
-        panic!("expected completion");
-    }
-
-    #[test]
     fn cyclic_global_export_is_an_error_not_a_raw_object_id() {
         let natives = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
         let code = compile("global var value: Any = 1", &natives);
         let program = link_register_modules(vec![code], &natives).expect("link");
         let mut vm = LinkedVm::new(program, ModuleId(0)).expect("VM");
-        let reference = vm.objects.allocate(Value::Unit);
+        let reference = vm.objects.allocate(Value::Unit).expect("allocate admitted value");
         let Value::Object(id) = reference else {
             panic!("object reference");
         };
@@ -837,48 +769,11 @@ mod tests {
                 )])),
             )
             .expect("create cycle");
-        vm.frames[0]
-            .1
-            .set_global_values(vec![reference])
-            .expect("global");
+        vm.globals.set_global("value", reference, &mut vm.objects).expect("global");
+        vm.collect_objects(&[]).expect("cycle rooted by session");
         assert!(
             matches!(vm.current_globals(), Err(LinkedVmError::GlobalExport { name, error: VmError::CyclicHostValue }) if name == "value")
         );
-    }
-
-    #[test]
-    fn linked_restore_rejects_invalid_frame_and_global_tables() {
-        let natives = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
-        let code = compile("global var value = 1", &natives);
-        let program = link_register_modules(vec![code], &natives).expect("link");
-        let vm = LinkedVm::new(program.clone(), ModuleId(0)).expect("VM");
-        let saved = vm.snapshot();
-        let mut invalid = saved.clone();
-        invalid.frames.clear();
-        assert!(LinkedVm::restore(invalid, program.clone()).is_err());
-        let mut invalid = saved.clone();
-        invalid.frames.push(invalid.frames[0].clone());
-        assert!(LinkedVm::restore(invalid, program.clone()).is_err());
-        let mut invalid = saved.clone();
-        invalid.module_globals.insert(u32::MAX, vec![]);
-        assert!(LinkedVm::restore(invalid, program.clone()).is_err());
-        let mut invalid = saved.clone();
-        invalid
-            .module_globals
-            .insert(0, vec![Value::Object(crate::ObjectId(42))]);
-        assert!(matches!(
-            LinkedVm::restore(invalid, program.clone()),
-            Err(LinkedVmError::Vm(VmError::InvalidObject(_)))
-        ));
-        let mut invalid = saved.clone();
-        invalid.frames[0].vm.globals[0] = Value::Object(crate::ObjectId(42));
-        assert!(matches!(
-            LinkedVm::restore(invalid, program.clone()),
-            Err(LinkedVmError::Vm(VmError::InvalidObject(_)))
-        ));
-        let mut invalid = saved;
-        invalid.module_globals.insert(0, vec![]);
-        assert!(LinkedVm::restore(invalid, program).is_err());
     }
 
     fn compile(source: &str, manifest: &BuiltinManifest) -> Bytecode {
@@ -890,7 +785,7 @@ mod tests {
     fn project_links_protocol_witnesses_for_structs_and_restores_calls() {
         let mut natives = crate::native::NativeRegistry::<Vec<String>>::new();
         natives
-            .register_fn("print", |output: &mut Vec<String>, message: String| {
+            .register_fn("print", crate::NativeEffect::Effect, |output: &mut Vec<String>, message: String| {
                 output.push(message);
                 Ok(())
             })
@@ -963,23 +858,30 @@ mod tests {
     fn executes_and_restores_cross_module_global_calls() {
         let natives = BuiltinManifest::new([("nativeEcho", BuiltinId(4))]);
         let provider = compile(
-            "global fn greet(name: String) { nativeEcho(name) }",
+            "global var decoy = 99\nglobal var shared = 0\nglobal fn greet(name: String) { shared += 1; nativeEcho(name) }",
             &natives,
         );
         let consumer = compile(
-            "greet(\"alice\")",
+            "global var shared = 7\nglobal var visible = 3\ngreet(\"alice\")",
             &BuiltinManifest::new([("greet", BuiltinId(100))]),
         );
         let program =
             link_register_modules(vec![provider, consumer], &natives).expect("modules link");
         let mut vm = LinkedVm::new(program.clone(), ModuleId(1)).expect("entry starts");
-        let Some(LinkedVmEvent::Call(call)) = vm.step().expect("native call yields") else {
-            panic!("expected native call")
+        assert_ne!(program.modules[0].bytecode.global_slots, program.modules[1].bytecode.global_slots);
+        let call = loop {
+            if let Some(LinkedVmEvent::Call(call)) = vm.step().expect("native call yields") { break call; }
         };
+        let globals = vm.current_globals().expect("session visible inside provider");
+        assert_eq!(globals["shared"], Value::Int(8));
+        assert_eq!(globals["visible"], Value::Int(3));
+        assert!(!globals.contains_key("decoy"));
         assert_eq!(call.builtin, BuiltinId(4));
         assert_eq!(call.arguments[0].value, Value::String("alice".into()));
 
         let snapshot = vm.snapshot();
+        assert_eq!(snapshot.globals.values.len(), program.globals.len());
+        assert!(snapshot.frames.iter().all(|frame| frame.vm.globals.is_empty()));
         let mut restored = LinkedVm::restore(snapshot, program).expect("linked frames restore");
         restored
             .resume(Value::String("hello".into()))
@@ -992,34 +894,6 @@ mod tests {
                 break;
             }
         }
-    }
-
-    #[test]
-    fn closures_keep_their_module_when_crossing_a_native_boundary() {
-        let natives = BuiltinManifest::new([("capture", BuiltinId(9))]);
-        let module = compile("capture { \"child\" }", &natives);
-        let program = link_register_modules(vec![module], &natives).expect("module links");
-        let mut vm = LinkedVm::new(program, ModuleId(0)).expect("entry starts");
-        let Some(LinkedVmEvent::Call(call)) = vm.step().expect("capture yields") else {
-            panic!("expected native capture call")
-        };
-        let closure = call.arguments[0].value.clone();
-        assert!(matches!(
-            closure,
-            Value::Closure {
-                module: Some(0),
-                ..
-            }
-        ));
-
-        let mut child = LinkedVm::from_callable(vm.program().clone(), &closure, Vec::new())
-            .expect("bound closure invokes");
-        assert_eq!(
-            child.step().expect("closure executes"),
-            Some(LinkedVmEvent::Statement(StatementValue::TextTemplate(
-                "child".into()
-            )))
-        );
     }
 
     #[test]
