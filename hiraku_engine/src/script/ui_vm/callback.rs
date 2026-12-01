@@ -168,7 +168,7 @@ impl UiCallbackContinuation {
                                 | "ui.close"
                                 | "ui.complete"
                                 | "profile.read_any"
-                                | "profile.write"
+                                | "profile.write_any"
                         )
                     ) && &self.context.symbols != self.vm.symbols()
                     {

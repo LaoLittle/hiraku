@@ -328,8 +328,7 @@ impl UiComposition {
             // A live property may first take its profile-reading branch after
             // mount. Keep publishing revisions for it without rebuilding the tree.
             return matches!(self.profile, ProfileSubscription::Observed(_))
-                || ["profile.readBool", "profile.readInt", "profile.read_any"].iter()
-                    .any(|name| self.document.plan.composition_native_calls.contains(*name));
+                || self.document.plan.composition_native_calls.contains("profile.read_any");
         }
         self.document.plan.native_calls.iter().any(|name| {
             let capability = self
@@ -971,7 +970,6 @@ fn ui_native_service(name: &str, capability: Option<&str>) -> Option<&'static st
         "preferences.masterVolume"
         | "preferences.speechAvailable"
         | "preferences.speakUnvoiced"
-        | "preferences.textSpeed"
         | "preferences.textInterval"
         | "preferences.highlightRead"
         | "preferences.skipUnread"

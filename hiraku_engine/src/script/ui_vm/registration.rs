@@ -1870,10 +1870,6 @@ mod preference_actions {
     fn master_volume(context: &mut UiVmContext) -> Result<f64, NativeError> {
         Ok(f64::from(context.values.preferences().master_volume))
     }
-    #[hks(name = "textSpeed", effect = query)]
-    fn text_speed(context: &mut UiVmContext) -> Result<f64, NativeError> {
-        Ok(f64::from(context.values.preferences().text_speed))
-    }
     #[hks(name = "textInterval", effect = query)]
     fn text_interval(context: &mut UiVmContext) -> Result<ScriptDuration, NativeError> {
         ScriptDuration::from_seconds(f64::from(context.values.preferences().text_interval_seconds()))
@@ -1901,13 +1897,6 @@ mod preference_actions {
         value: f64,
     ) -> Result<UiEffectHandle, NativeError> {
         change(context, PreferenceChange::MasterVolume(value as f32))
-    }
-    #[hks(name = "setTextSpeed")]
-    fn set_text_speed(
-        context: &mut UiVmContext,
-        value: f64,
-    ) -> Result<UiEffectHandle, NativeError> {
-        change(context, PreferenceChange::TextSpeed(value as f32))
     }
     #[hks(name = "setAutoDelay")]
     fn set_auto_delay(
@@ -2537,44 +2526,10 @@ mod profile_api {
         }
         Ok(stored.unwrap_or(fallback))
     }
-    #[hks(replay = skip)]
-    fn write(context: &mut UiVmContext, key: String, value: Value) -> Result<(), NativeError> {
+    #[hks(name = "write_any", replay = skip)]
+    fn write_any(context: &mut UiVmContext, key: String, value: Value) -> Result<(), NativeError> {
         crate::storage::profile::write_object(&key, &value, &context.symbols)
             .map_err(NativeError::message)
-    }
-    #[hks(name = "readInt", effect = query)]
-    fn read_int(context: &mut UiVmContext, key: String) -> Result<i64, NativeError> {
-        let value = if context.read_mode != crate::storage::ui_queries::ReadMode::Blocking {
-            crate::storage::ui_queries::profile_int(&key, context.read_mode)?
-        } else {
-            crate::storage::profile::read_int(&key).map_err(|error| NativeError::message(error.to_string()))?
-        };
-        if let Some(reads) = &mut context.profile_reads {
-            reads.record(key, &Value::Int(value), &Value::Int(0));
-        }
-        Ok(value)
-    }
-    #[hks(name = "writeInt", replay = skip)]
-    fn write_int(_context: &mut UiVmContext, key: String, value: i64) -> Result<(), NativeError> {
-        crate::storage::profile::write_int(&key, value)
-            .map_err(|error| NativeError::message(error.to_string()))
-    }
-    #[hks(name = "readBool", effect = query)]
-    fn read_bool(context: &mut UiVmContext, key: String) -> Result<bool, NativeError> {
-        let value = if context.read_mode != crate::storage::ui_queries::ReadMode::Blocking {
-            crate::storage::ui_queries::profile_bool(&key, context.read_mode)?
-        } else {
-            crate::storage::profile::read_bool(&key).map_err(|error| NativeError::message(error.to_string()))?
-        };
-        if let Some(reads) = &mut context.profile_reads {
-            reads.record(key, &Value::Bool(value), &Value::Bool(false));
-        }
-        Ok(value)
-    }
-    #[hks(name = "writeBool", replay = skip)]
-    fn write_bool(_context: &mut UiVmContext, key: String, value: bool) -> Result<(), NativeError> {
-        crate::storage::profile::write_bool(&key, value)
-            .map_err(|error| NativeError::message(error.to_string()))
     }
 }
 

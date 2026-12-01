@@ -8,13 +8,14 @@ use std::{
 };
 
 const SOURCE: &str = r#"import ui.widgets.*
+import profile
 global var count = 0
 canvas {
     text(count.toString())
     button { text("run") }.onClick {
         count += 1
-        let before = profile.readInt("counter")
-        profile.writeInt("counter", before + 1)
+        let before = profile.read("counter", 0)
+        profile.write("counter", before + 1)
         count += 1
     }.onHoverChange { hovered: Bool -> if hovered { count += 10 } else { count += 100 } }
 }"#;
@@ -31,7 +32,7 @@ impl Workspace {
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&root).unwrap();
         let store = hiraku_storage::BufferedStorage::new(
-            root.join("profile"),
+            root.join("saves"),
             "hiraku.profile.bhson",
             "bhson",
         );
@@ -207,7 +208,7 @@ fn wait(app: &mut App, root: Entity, value: i64, wakeups: &mpsc::Receiver<()>) {
             "callback wake {error}: expected {value}, got {}, storage {:?}, active {:?}, profile file {}",
             count(app, root), hiraku_storage::runtime_status(),
             app.world().resource::<ScreenUiState>().active_root,
-            std::path::Path::new("profile/profile.bhson").exists(),
+            std::path::Path::new("saves/profile.bhson").exists(),
         ));
     }
     assert!(
@@ -242,7 +243,7 @@ fn io_callback_keeps_frames_live_and_resumes_owned_state_without_restarting() {
         0,
         "partial callback state is not committed before completion"
     );
-    assert!(!workspace.root.join("profile/profile.bhson").exists());
+    assert!(!workspace.root.join("saves/profile.bhson").exists());
     release.send(()).unwrap();
     futures_lite::future::block_on(blocker);
     wait(&mut app, root, 2, &wakeups);
@@ -300,7 +301,7 @@ fn retired_callback_does_not_touch_fresh_root_but_started_profile_body_drains() 
     let workspace = Workspace::new();
     let (mut app, screen, _wakeups) = app(&workspace);
     let root = mount(&mut app, &screen);
-    let path = workspace.root.join("profile/profile.bhson");
+    let path = workspace.root.join("saves/profile.bhson");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     assert!(
         std::process::Command::new("mkfifo")
@@ -361,11 +362,12 @@ fn cold_native_properties_and_structure_keep_frames_live_then_publish_current_da
     let screen = crate::script::ui::evaluate_ui_component_named_with_args(
         "memory://cold-properties.ui.hks",
         r#"import ui.widgets.*
+import profile
 global var frame = 0
 canvas {
-    text(profile.readInt("counter").toString())
-    button { text("restricted") }.enabled(profile.readBool("allowed")).onClick { () }
-    if profile.readInt("counter") == 0 { text("empty") } else { text("occupied") }
+    text(profile.read("counter", 0).toString())
+    button { text("restricted") }.enabled(profile.read("allowed", false)).onClick { () }
+    if profile.read("counter", 0) == 0 { text("empty") } else { text("occupied") }
     text(storage.exists("slot").toString())
 }.onUpdate { dt: Duration -> frame += 1 }"#,
         UiContext::default(),

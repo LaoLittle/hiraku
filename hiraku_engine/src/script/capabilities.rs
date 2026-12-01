@@ -1524,44 +1524,10 @@ mod profile_api {
         value.map(|value| hiraku_script::persistence::from_value(value, &context.symbols))
             .transpose().map(|value| value.unwrap_or(fallback)).map_err(NativeError::message)
     }
-    #[hks(replay = skip)]
-    fn write(context: &mut StoryHostContext, key: String, value: Value) -> Result<(), NativeError> {
+    #[hks(name = "write_any", replay = skip)]
+    fn write_any(context: &mut StoryHostContext, key: String, value: Value) -> Result<(), NativeError> {
         if !context.storage_blocking { return Err(NativeError::WouldBlock); }
         crate::storage::profile::write_object(&key, &value, &context.symbols)
             .map_err(NativeError::message)
-    }
-    #[hks(name = "readInt", effect = query)]
-    fn read_int(context: &mut StoryHostContext, key: String) -> Result<i64, NativeError> {
-        if !context.storage_blocking {
-            return crate::storage::ui_queries::profile_int(&key, crate::storage::ui_queries::ReadMode::Cached);
-        }
-        crate::storage::profile::read_int(&key).map_err(|error| NativeError::message(error.to_string()))
-    }
-    #[hks(name = "writeInt", replay = skip)]
-    fn write_int(
-        context: &mut StoryHostContext,
-        key: String,
-        value: i64,
-    ) -> Result<(), NativeError> {
-        if !context.storage_blocking { return Err(NativeError::WouldBlock); }
-        crate::storage::profile::write_int(&key, value)
-            .map_err(|error| NativeError::message(error.to_string()))
-    }
-    #[hks(name = "readBool", effect = query)]
-    fn read_bool(context: &mut StoryHostContext, key: String) -> Result<bool, NativeError> {
-        if !context.storage_blocking {
-            return crate::storage::ui_queries::profile_bool(&key, crate::storage::ui_queries::ReadMode::Cached);
-        }
-        crate::storage::profile::read_bool(&key).map_err(|error| NativeError::message(error.to_string()))
-    }
-    #[hks(name = "writeBool", replay = skip)]
-    fn write_bool(
-        context: &mut StoryHostContext,
-        key: String,
-        value: bool,
-    ) -> Result<(), NativeError> {
-        if !context.storage_blocking { return Err(NativeError::WouldBlock); }
-        crate::storage::profile::write_bool(&key, value)
-            .map_err(|error| NativeError::message(error.to_string()))
     }
 }
