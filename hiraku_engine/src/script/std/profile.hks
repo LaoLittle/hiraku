@@ -1,9 +1,14 @@
-// Durable project data is independent of story save slots. The caller chooses
-// the schema; stale or incompatible data fails rather than becoming Any.
-global fn read<T>(key: String, fallback: T) -> T {
-    profile.read_any(key, fallback) as! T
+// Durable project data is independent of story save slots.
+// `read<T>` uses `Default` when a key is missing; `readOr<T>` takes a custom fallback.
+// Persisted values are validated via `Deserialize`; writes require `Serialize`.
+global fn read<T: Deserialize + Default>(key: String) -> T {
+    deserialize<T>(profile.read_any(key, default<T>()))
 }
 
-global fn write<T>(key: String, value: T) {
-    profile.write_any(key, value)
+global fn readOr<T: Deserialize>(key: String, fallback: T) -> T {
+    deserialize<T>(profile.read_any(key, fallback))
+}
+
+global fn write<T: Serialize>(key: String, value: T) {
+    profile.write_any(key, serialize<T>(value))
 }
