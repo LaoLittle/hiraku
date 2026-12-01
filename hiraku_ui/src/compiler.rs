@@ -1,6 +1,6 @@
 use hiraku_script::{
     BuiltinManifest, CompileError, HirArena, HirArgument, HirBlock, HirExpr, HirExprKind as E,
-    HirFunction, HirProgram, HirStmt, HirStmtKind as S, ResolvedFunction, ScriptType, Span,
+    HirFunction, HirProgram, HirStmt, HirStmtKind as S, NativeEffect, ResolvedFunction, ScriptType, Span,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +22,8 @@ pub struct RegionSite {
 #[derive(Clone, Debug, Default)]
 pub struct CompositionPlan {
     pub native_calls: BTreeSet<String>,
+    /// Includes initial property evaluation, but excludes deferred handler bodies.
+    pub composition_native_calls: BTreeSet<String>,
     pub sites: Vec<RegionSite>,
     /// Conservative reads outside extracted property computations.
     pub structural_globals: BTreeSet<String>,
@@ -39,6 +41,7 @@ pub struct CompositionPlan {
 pub struct UiCompiler {
     path: String,
     pub plans: BTreeMap<String, CompositionPlan>,
+    pub(crate) declared_globals: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl hiraku_script::hir::HirPass for UiCompiler {
@@ -56,7 +59,9 @@ impl hiraku_script::hir::HirPass for UiCompiler {
             program,
             manifest,
             plan: CompositionPlan::default(),
+            declared_globals: BTreeSet::new(),
             property_depth: 0,
+            handler_depth: 0,
         };
         pass.program.entry = pass.block(pass.program.entry);
         let functions = pass
@@ -71,6 +76,7 @@ impl hiraku_script::hir::HirPass for UiCompiler {
             .collect::<Vec<_>>();
         pass.program.functions = arena.alloc_slice_copy(&functions);
         self.plans.insert(self.path.clone(), pass.plan);
+        self.declared_globals.insert(self.path.clone(), pass.declared_globals);
         Ok(())
     }
 }
@@ -80,7 +86,9 @@ struct Lower<'a, 'h> {
     program: &'a mut HirProgram<'h>,
     manifest: &'a BuiltinManifest,
     plan: CompositionPlan,
+    declared_globals: BTreeSet<String>,
     property_depth: usize,
+    handler_depth: usize,
 }
 
 fn is_property(ty: &ScriptType) -> bool {
@@ -88,6 +96,16 @@ fn is_property(ty: &ScriptType) -> bool {
 }
 
 impl<'h> Lower<'_, 'h> {
+    fn global_root(&self, expr: &HirExpr<'h>) -> Option<&str> {
+        match expr.kind {
+            E::Global(id) => self
+                .program
+                .symbols
+                .resolve(self.program.globals[id.0 as usize].name),
+            E::Member { object, .. } => self.global_root(object),
+            _ => None,
+        }
+    }
     fn global_path(&self, expr: &HirExpr<'h>) -> Option<String> {
         match expr.kind {
             E::Global(id) => self
@@ -138,10 +156,19 @@ impl<'h> Lower<'_, 'h> {
                 global,
                 value,
                 commit,
-            } => S::Global {
-                global,
-                value: value.map(|v| self.expr(v)),
-                commit: commit.map(|value| self.expr(value)),
+            } => {
+                if let Some(name) = self
+                    .program
+                    .symbols
+                    .resolve(self.program.globals[global.0 as usize].name)
+                {
+                    self.declared_globals.insert(name.to_owned());
+                }
+                S::Global {
+                    global,
+                    value: value.map(|v| self.expr(v)),
+                    commit: commit.map(|value| self.expr(value)),
+                }
             },
             S::Assign { target, value } => S::Assign {
                 target,
@@ -177,12 +204,24 @@ impl<'h> Lower<'_, 'h> {
         })
     }
     fn expr(&mut self, expr: &HirExpr<'h>) -> &'h HirExpr<'h> {
+        self.expr_with_callback(expr, false)
+    }
+    fn expr_with_callback(
+        &mut self,
+        expr: &HirExpr<'h>,
+        deferred_callback: bool,
+    ) -> &'h HirExpr<'h> {
         let explicit_property = matches!(
             self.program.types.get(expr.ty),
             Some(ScriptType::Binding(_))
         );
-        if explicit_property {
+        let deferred_body =
+            deferred_callback && matches!(expr.kind, E::Lambda { .. } | E::Block(_));
+        if explicit_property || deferred_body {
             self.property_depth += 1;
+        }
+        if deferred_body {
+            self.handler_depth += 1;
         }
         let kind = match expr.kind {
             E::Variant {
@@ -242,9 +281,13 @@ impl<'h> Lower<'_, 'h> {
             } => {
                 let callee = self.expr(callee);
                 if let ResolvedFunction::Builtin(id) = function
+                    && !matches!(callee.kind, E::Builtin(_))
                     && let Some(name) = self.manifest.callable_name(id)
                 {
                     self.plan.native_calls.insert(name.to_owned());
+                    if self.handler_depth == 0 {
+                        self.plan.composition_native_calls.insert(name.to_owned());
+                    }
                 }
                 let signature = match function {
                     ResolvedFunction::Builtin(id) => self.manifest.signature(id).cloned(),
@@ -252,18 +295,7 @@ impl<'h> Lower<'_, 'h> {
                 };
                 let event = match function {
                     ResolvedFunction::Builtin(id) => {
-                        self.manifest.callable_name(id).is_some_and(|name| {
-                            matches!(
-                                name.rsplit('.').next(),
-                                Some(
-                                    "onClick"
-                                        | "onChange"
-                                        | "onCommit"
-                                        | "onUpdate"
-                                        | "onPressedChange"
-                                )
-                            )
-                        })
+                        self.manifest.effect(id) == Some(NativeEffect::EventHandler)
                     }
                     _ => false,
                 };
@@ -286,15 +318,14 @@ impl<'h> Lower<'_, 'h> {
                                     | ScriptType::Callable { .. }
                                     | ScriptType::Function
                             )
-                            && !matches!(arg.value.kind, E::Literal(_));
-                        // Native selector receivers live in the callee's Member,
-                        // not in the explicit argument slice.
-                        let callback = event;
-                        if lift || callback {
+                            && !matches!(arg.value.kind, E::Literal(_) | E::TextTemplate { .. });
+                        // Only the callable body runs later. Other arguments,
+                        // and expressions selecting a handler, run during composition.
+                        if lift {
                             self.property_depth += 1;
                         }
-                        let mut value = self.expr(arg.value);
-                        if lift || callback {
+                        let mut value = self.expr_with_callback(arg.value, event);
+                        if lift {
                             self.property_depth -= 1;
                         }
                         if lift {
@@ -337,14 +368,14 @@ impl<'h> Lower<'_, 'h> {
                 object,
                 member,
                 safe,
+                optional_field,
             } => {
                 let path = self.global_path(expr);
                 let structural = self.property_depth == 0 && path.is_some();
                 if structural {
                     let path = path.as_ref().expect("member path");
-                    self.plan
-                        .structural_globals
-                        .insert(path.split('.').next().expect("root").into());
+                    let root = self.global_root(expr).expect("global root").to_owned();
+                    self.plan.structural_globals.insert(root);
                     self.plan.structural_paths.insert(path.clone());
                     self.property_depth += 1;
                 }
@@ -356,6 +387,7 @@ impl<'h> Lower<'_, 'h> {
                     object,
                     member,
                     safe,
+                    optional_field,
                 }
             }
             E::Intrinsic {
@@ -383,6 +415,21 @@ impl<'h> Lower<'_, 'h> {
                 op,
                 right: self.expr(right),
             },
+            E::JoinStrings(values) => {
+                let values = values.iter().map(|value| self.expr(value)).collect::<Vec<_>>();
+                E::JoinStrings(self.arena.alloc_slice_copy(&values))
+            }
+            E::TextTemplate { source, id, captures } => {
+                let captures = captures
+                    .iter()
+                    .map(|(path, value)| (*path, self.expr(value)))
+                    .collect::<Vec<_>>();
+                E::TextTemplate {
+                    source,
+                    id,
+                    captures: self.arena.alloc_slice_copy(&captures),
+                }
+            }
             E::Tuple(values) | E::List(values) => {
                 let values = values.iter().map(|v| self.expr(v)).collect::<Vec<_>>();
                 let values = self.arena.alloc_slice_copy(&values);
@@ -412,16 +459,27 @@ impl<'h> Lower<'_, 'h> {
                 return_value,
             },
             E::Block(body) => E::Block(self.block(body)),
+            E::Builtin(id) => {
+                if let Some(name) = self.manifest.callable_name(id) {
+                    self.plan.native_calls.insert(name.to_owned());
+                    if self.handler_depth == 0 {
+                        self.plan.composition_native_calls.insert(name.to_owned());
+                    }
+                }
+                expr.kind
+            }
             E::Literal(_)
             | E::Local(_)
             | E::Function(_)
-            | E::Builtin(_)
             | E::Selector(_)
             | E::Symbol(_)
             | E::Unresolved(_) => expr.kind,
         };
-        if explicit_property {
+        if explicit_property || deferred_body {
             self.property_depth -= 1;
+        }
+        if deferred_body {
+            self.handler_depth -= 1;
         }
         self.arena.alloc(HirExpr { kind, ..*expr })
     }
