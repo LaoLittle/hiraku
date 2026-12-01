@@ -3,3 +3,7 @@
 global fn read<T>(key: String, fallback: T) -> T {
     profile.read_any(key, fallback) as! T
 }
+
+global fn write<T>(key: String, value: T) {
+    profile.write_any(key, value)
+}

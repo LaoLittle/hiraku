@@ -130,15 +130,6 @@ pub(crate) fn profile_record(id: &str, mode: ReadMode) -> Result<Option<HsonValu
     }))
 }
 
-pub(crate) fn profile_int(id: &str, mode: ReadMode) -> Result<i64, NativeError> {
-    profile::decode_int(profile_record(id, mode)?)
-        .map_err(|error| NativeError::message(error.to_string()))
-}
-pub(crate) fn profile_bool(id: &str, mode: ReadMode) -> Result<bool, NativeError> {
-    profile::decode_bool(profile_record(id, mode)?)
-        .map_err(|error| NativeError::message(error.to_string()))
-}
-
 fn prepare_slot(root: PathBuf, slot: &str, stage: SlotStage, mode: ReadMode) -> NativeError {
     if mode == ReadMode::Cached {
         return NativeError::WouldBlock;
@@ -165,6 +156,7 @@ pub(crate) struct SlotView {
     pub(crate) occupied: bool,
     pub(crate) thumbnail: Option<String>,
     pub(crate) problem: Option<String>,
+    pub(crate) details: super::SlotDetails,
 }
 
 /// Unlike the authoritative storage getters, a peek never suspends composition

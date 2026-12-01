@@ -16,11 +16,12 @@ struct NativeCache {
     revision: std::sync::atomic::AtomicU64,
 }
 
-fn cache_for(root: &Path) -> std::sync::Arc<NativeCache> {
+fn cache_for(root: &Path, namespace: &str) -> std::sync::Arc<NativeCache> {
     use std::sync::{Arc, LazyLock, Mutex, Weak};
-    static CACHES: LazyLock<Mutex<std::collections::BTreeMap<PathBuf, Weak<NativeCache>>>> = LazyLock::new(Default::default);
+    static CACHES: LazyLock<Mutex<std::collections::BTreeMap<(PathBuf, String), Weak<NativeCache>>>> = LazyLock::new(Default::default);
     let mut caches = CACHES.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(cache) = caches.get(root).and_then(Weak::upgrade) { return cache; }
+    let raw_key = (root.to_owned(), namespace.to_owned());
+    if let Some(cache) = caches.get(&raw_key).and_then(Weak::upgrade) { return cache; }
     // Resolve symlinks once per live backend, including not-yet-created roots.
     let canonical = root.ancestors().find_map(|ancestor| {
         let canonical = std::fs::canonicalize(ancestor).ok()?;
@@ -34,8 +35,9 @@ fn cache_for(root: &Path) -> std::sync::Arc<NativeCache> {
         }
         Some(normalized)
     }).unwrap_or_else(|| root.to_owned());
-    if let Some(cache) = caches.get(&canonical).and_then(Weak::upgrade) {
-        caches.insert(root.to_owned(), Arc::downgrade(&cache));
+    let canonical_key = (canonical, namespace.to_owned());
+    if let Some(cache) = caches.get(&canonical_key).and_then(Weak::upgrade) {
+        caches.insert(raw_key, Arc::downgrade(&cache));
         return cache;
     }
     caches.retain(|_, cache| cache.strong_count() != 0);
@@ -43,8 +45,8 @@ fn cache_for(root: &Path) -> std::sync::Arc<NativeCache> {
         identity: crate::next_cache_revision(),
         revision: std::sync::atomic::AtomicU64::new(0),
     });
-    caches.insert(root.to_owned(), Arc::downgrade(&cache));
-    caches.insert(canonical, Arc::downgrade(&cache));
+    caches.insert(raw_key, Arc::downgrade(&cache));
+    caches.insert(canonical_key, Arc::downgrade(&cache));
     cache
 }
 
@@ -168,13 +170,13 @@ impl PlatformStorage {
         namespace: impl Into<String>,
         extension: impl Into<String>,
     ) -> Self {
-        let _ = namespace.into();
+        let namespace = namespace.into();
         let root = root.into();
         let root = if root.is_absolute() { root } else {
             std::env::current_dir().unwrap_or_default().join(root)
         };
         Self {
-            cache: cache_for(&root),
+            cache: cache_for(&root, &namespace),
             root,
             extension: extension.into(),
         }
@@ -350,6 +352,20 @@ mod tests {
         );
         assert_eq!(storage.read("quick").expect("missing read succeeds"), None);
         std::fs::remove_dir(root).expect("temporary directory is empty");
+    }
+
+    #[test]
+    fn shared_directory_namespaces_keep_independent_cache_stamps() {
+        let root = std::env::temp_dir().join(format!("hiraku-ns-cache-{}", std::process::id()));
+        let saves = PlatformStorage::new(&root, "hiraku.save", "sav");
+        let saves_index = PlatformStorage::new(&root, "hiraku.save", "index.hson");
+        let profile = PlatformStorage::new(&root, "hiraku.profile.bhson", "bhson");
+        assert_eq!(saves.cache_stamp().identity, saves_index.cache_stamp().identity);
+        assert_ne!(saves.cache_stamp().identity, profile.cache_stamp().identity);
+        let saves_before = saves.cache_stamp();
+        profile.write("profile", b"data").expect("write profile");
+        assert_eq!(saves.cache_stamp(), saves_before);
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 }
 

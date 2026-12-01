@@ -48,11 +48,8 @@ pub struct UserSettings {
     pub movie_muted: bool,
     pub guide_volume: f32,
     pub guide_muted: bool,
-    /// Multiplier on the script-authored characters-per-second.
-    pub text_speed: f32,
     /// Seconds per character at ordinary authored pacing; zero reveals instantly.
-    /// When absent, the existing script-relative `text_speed` preference applies.
-    pub text_interval: Option<f32>,
+    pub text_interval: f32,
     /// Seconds after reveal and voice completion before automatic advancement.
     pub auto_delay: f32,
     pub reading: ReadingPreferences,
@@ -107,8 +104,7 @@ impl Default for UserSettings {
             movie_muted: false,
             guide_volume: 1.0,
             guide_muted: false,
-            text_speed: 1.0,
-            text_interval: None,
+            text_interval: 1.0 / Self::DEFAULT_TEXT_CPS,
             auto_delay: 2.0,
             reading: ReadingPreferences::default(),
             fullscreen: false,
@@ -146,7 +142,6 @@ pub enum PreferenceChange {
     MovieMuted(bool),
     GuideVolume(f32),
     GuideMuted(bool),
-    TextSpeed(f32),
     TextInterval(f32),
     AutoDelay(f32),
     HighlightRead(bool),
@@ -175,7 +170,7 @@ impl UserSettings {
     pub(crate) const DEFAULT_TEXT_CPS: f32 = 30.0;
 
     pub(crate) fn text_interval_seconds(&self) -> f32 {
-        self.text_interval.unwrap_or_else(|| 1.0 / (Self::DEFAULT_TEXT_CPS * self.text_speed))
+        self.text_interval
     }
 
     fn bus_gain(&self, volume: f32, muted: bool) -> f32 {
@@ -233,12 +228,8 @@ impl UserSettings {
             PreferenceChange::MovieMuted(value) => self.movie_muted = value,
             PreferenceChange::GuideVolume(value) => self.guide_volume = bounded(value, 0.0, 1.0)?,
             PreferenceChange::GuideMuted(value) => self.guide_muted = value,
-            PreferenceChange::TextSpeed(value) => {
-                self.text_speed = bounded(value, 0.1, 3.0)?;
-                self.text_interval = None;
-            }
             PreferenceChange::TextInterval(value) => {
-                self.text_interval = Some(bounded(value, 0.0, 10.0)?);
+                self.text_interval = bounded(value, 0.0, 10.0)?;
             }
             PreferenceChange::AutoDelay(value) => self.auto_delay = bounded(value, 0.0, 10.0)?,
             PreferenceChange::HighlightRead(v) => self.reading.highlight_read = v,
@@ -278,8 +269,7 @@ impl UserSettings {
         }
         bounded(self.story_duration_scale, 0.0, 2.0)?;
         bounded(self.voice_speed, 1.0, 3.0)?;
-        bounded(self.text_speed, 0.1, 3.0)?;
-        if let Some(interval) = self.text_interval { bounded(interval, 0.0, 10.0)?; }
+        bounded(self.text_interval, 0.0, 10.0)?;
         bounded(self.auto_delay, 0.0, 10.0)?;
         let mut checked = self.clone();
         checked.apply(&PreferenceChange::Resolution {
@@ -373,15 +363,15 @@ mod tests {
     fn preferences_roundtrip_without_a_filesystem() {
         let mut settings = UserSettings::default();
         settings
-            .apply(&PreferenceChange::TextSpeed(1.5))
-            .expect("valid speed");
+            .apply(&PreferenceChange::TextInterval(0.02))
+            .expect("valid interval");
         settings
             .apply(&PreferenceChange::MasterVolume(0.5))
             .expect("valid volume");
         let encoded = hson::to_string(&settings).expect("serialize preferences");
-        assert!(encoded.contains("textSpeed"));
+        assert!(encoded.contains("textInterval"));
         let decoded: UserSettings = hson::from_str(&encoded).expect("deserialize preferences");
-        assert_eq!(decoded.text_speed, 1.5);
+        assert_eq!(decoded.text_interval, 0.02);
         assert_eq!(decoded.master_volume, 0.5);
         decoded.validate().expect("valid persisted preferences");
     }
@@ -390,11 +380,11 @@ mod tests {
         let mut settings = UserSettings::default();
         assert!(
             settings
-                .apply(&PreferenceChange::TextSpeed(f32::NAN))
+                .apply(&PreferenceChange::TextInterval(f32::NAN))
                 .is_err()
         );
         assert!(settings.apply(&PreferenceChange::AutoDelay(-1.0)).is_err());
-        assert_eq!(settings.text_speed, 1.0);
+        assert_eq!(settings.text_interval, 1.0 / UserSettings::DEFAULT_TEXT_CPS);
         assert_eq!(settings.auto_delay, 2.0);
     }
 }

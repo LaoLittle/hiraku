@@ -704,10 +704,8 @@ pub(crate) fn animate_dialogue_text_reveal(
     let interval = if skip {
         reveal.next_index = reveal.total_chars;
         0.0
-    } else if let Some(base) = preferences.text_interval {
-        base * (UserSettings::DEFAULT_TEXT_CPS * reveal.interval)
     } else {
-        reveal.interval / preferences.text_speed
+        preferences.text_interval * (UserSettings::DEFAULT_TEXT_CPS * reveal.interval)
     };
     reveal.accumulator += delta;
     while reveal.next_index < reveal.total_chars && reveal.accumulator >= interval {
@@ -1090,7 +1088,7 @@ mod preference_tests {
             .init_resource::<AnimationState>()
             .init_resource::<UserSettings>()
             .add_systems(Update, animate_dialogue_text_reveal);
-        app.world_mut().resource_mut::<UserSettings>().text_speed = 2.0;
+        app.world_mut().resource_mut::<UserSettings>().text_interval = 0.015;
         {
             let mut state = app.world_mut().resource_mut::<DialogueState>();
             state.effect.cps = 10.0;

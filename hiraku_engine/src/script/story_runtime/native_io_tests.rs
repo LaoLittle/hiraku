@@ -18,14 +18,14 @@ impl Workspace {
     fn new(profile: Option<Vec<u8>>) -> Self {
         let root =
             std::env::temp_dir().join(format!("hiraku-story-native-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(root.join("profile")).unwrap();
+        std::fs::create_dir_all(root.join("saves")).unwrap();
         if let Some(profile) = profile {
-            std::fs::write(root.join("profile/profile.bhson"), profile).unwrap();
+            std::fs::write(root.join("saves/profile.bhson"), profile).unwrap();
         }
         let previous = std::env::current_dir().unwrap();
         std::env::set_current_dir(&root).unwrap();
         let profile = hiraku_storage::BufferedStorage::new(
-            root.join("profile"),
+            root.join("saves"),
             "hiraku.profile.bhson",
             "bhson",
         );
@@ -258,12 +258,12 @@ fn cold_profile_and_every_write_suspend_the_exact_story_without_replaying_its_pr
         global var after = false
         runs += 1
         log("before")
-        value = profile.readInt("counter")
-        let flag = profile.readBool("flag")
+        value = profile.read("counter", 0)
+        let flag = profile.read("flag", false)
         let record = profile.read("record", .{ points: 0 })
         log("read")
-        profile.writeInt("counter", value + 1)
-        profile.writeBool("flag", !flag)
+        profile.write("counter", value + 1)
+        profile.write("flag", !flag)
         profile.write("record", .{ points: record.points + 1 })
         after = true
         log("done")
@@ -291,7 +291,7 @@ fn cold_profile_and_every_write_suspend_the_exact_story_without_replaying_its_pr
     blocker.release();
     // Wait for the cold read publication without letting Main consume it yet.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while crate::storage::ui_queries::profile_int(
+    while crate::storage::ui_queries::profile_record(
         "counter",
         crate::storage::ui_queries::ReadMode::Cached,
     )
@@ -354,15 +354,17 @@ fn cold_profile_and_every_write_suspend_the_exact_story_without_replaying_its_pr
     // installed, and a pending activity reports Writing before its VM resumes.
     workspace.profile.invalidate_cache();
     hiraku_storage::set_runtime_waker(None);
-    let code = crate::script::story::compile_story_bytecode(
+    let code = crate::script::project::compile_story_fixture(
         "poll-profile.hks",
         r#"
+        import profile
         global var prefix = 0
         global var after = false
         prefix += 1
-        global var result = profile.readInt("counter")
+        global var result = profile.read("counter", 0)
         after = true
     "#,
+        &[],
     )
     .unwrap();
     let mut runtime = ScriptRuntimeState::default();
@@ -527,7 +529,7 @@ fn replaced_story_cannot_consume_old_completion_but_started_profile_write_still_
         return;
     }
     let workspace = Workspace::new(None);
-    let path = workspace.root.join("profile/profile.bhson");
+    let path = workspace.root.join("saves/profile.bhson");
     assert!(
         std::process::Command::new("mkfifo")
             .arg(&path)
@@ -536,14 +538,16 @@ fn replaced_story_cannot_consume_old_completion_but_started_profile_write_still_
             .success()
     );
     workspace.profile.invalidate_cache();
-    let code = crate::script::story::compile_story_bytecode(
+    let code = crate::script::project::compile_story_fixture(
         "old.hks",
         r#"
+        import profile
         global var marker = 1
-        profile.writeInt("counter", 9)
+        profile.write("counter", 9)
         marker = 99
         log("old")
     "#,
+        &[],
     )
     .unwrap();
     let (mut app, wakes) = app(code);
@@ -597,22 +601,24 @@ fn profile_continuations_keep_main_seq_par_save_boundaries_and_replay_skips_dura
         crate::storage::profile::write_int("counter", 41).unwrap();
         futures_lite::future::block_on(hiraku_storage::wait_for_durability()).unwrap();
         let slot = format!("checkpoint-{index}");
-        let code = crate::script::story::compile_story_bytecode(
+        let code = crate::script::project::compile_story_fixture(
             "save-profile.hks",
             &format!(
                 r#"
+            import profile
             global var before = 0
             global var after = false
             log("prefix")
             {begin}
-            before = profile.readInt("counter")
-            profile.writeInt("counter", before + 1)
+            before = profile.read("counter", 0)
+            profile.write("counter", before + 1)
             storage.save("{slot}")
             after = true
             {end}
             log("joined")
         "#
             ),
+            &[],
         )
         .unwrap();
         let (mut app, wakes) = app(code.clone());
@@ -717,27 +723,29 @@ fn profile_continuations_keep_main_seq_par_save_boundaries_and_replay_skips_dura
     }
     // Both real save receipts become ready before either continuation gets a
     // frame. Suspending one profile writer must retain the other completion.
-    let code = crate::script::story::compile_story_bytecode(
+    let code = crate::script::project::compile_story_fixture(
         "concurrent-profile.hks",
         r#"
+        import profile
         global var left = 0
         global var right = 0
         let first = seq {
             storage.save("left")
-            left = profile.readInt("counter")
-            profile.writeInt("counter", left + 1)
+            left = profile.read("counter", 0)
+            profile.write("counter", left + 1)
             log("left")
         }
         let second = par {
             storage.save("right")
-            right = profile.readInt("counter")
-            profile.writeInt("counter", right + 1)
+            right = profile.read("counter", 0)
+            profile.write("counter", right + 1)
             log("right")
         }
         first.await()
         second.await()
         log("joined")
     "#,
+        &[],
     )
     .unwrap();
     let (mut app, wakes) = app(code);
@@ -819,17 +827,19 @@ fn cold_profile_errors_fail_once_without_fabricated_values_and_explicit_replacem
         return;
     }
     let workspace = Workspace::new(Some(b"broken profile document".to_vec()));
-    let code = crate::script::story::compile_story_bytecode(
+    let code = crate::script::project::compile_story_fixture(
         "corrupt.hks",
         r#"
+        import profile
         global var prefix = 0
         global var after = false
         prefix += 1
         log("before")
-        let result = profile.readInt("counter")
+        let result = profile.read("counter", 0)
         after = true
         log("incorrect")
     "#,
+        &[],
     )
     .unwrap();
     let (mut app, wakes) = app(code);
@@ -849,14 +859,15 @@ fn cold_profile_errors_fail_once_without_fabricated_values_and_explicit_replacem
     app.update();
     assert_eq!(app.world().resource::<Observed>().errors.len(), 1);
     std::fs::write(
-        workspace.root.join("profile/profile.bhson"),
+        workspace.root.join("saves/profile.bhson"),
         document([("counter", Value::Int(12))]),
     )
     .unwrap();
     workspace.profile.invalidate_cache();
-    let replacement = crate::script::story::compile_story_bytecode(
+    let replacement = crate::script::project::compile_story_fixture(
         "recover.hks",
-        "global var result = profile.readInt(\"counter\")\nlog(\"recovered\")",
+        "import profile\nglobal var result = profile.read(\"counter\", 0)\nlog(\"recovered\")",
+        &[],
     )
     .unwrap();
     app.world_mut()

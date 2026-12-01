@@ -174,7 +174,7 @@ fn write_record(id: &str, value: HsonValue) -> Result<(), StorageError> {
 pub(super) fn backend() -> PlatformStorage {
     static BACKEND: std::sync::LazyLock<std::sync::Mutex<Option<(std::path::PathBuf, PlatformStorage)>>> =
         std::sync::LazyLock::new(Default::default);
-    let root = super::workspace_base_path().join("profile");
+    let root = super::save_root_path();
     let mut backend = BACKEND.lock().unwrap_or_else(|error| error.into_inner());
     if let Some((cached_root, store)) = backend.as_ref()
         && cached_root == &root
@@ -206,19 +206,23 @@ pub(crate) fn write_object(id: &str, value: &Value, symbols: &SymbolManifest) ->
     write_record(id, value).map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 pub(crate) fn read_bool(id: &str) -> Result<bool, StorageError> {
     decode_bool(read_record(id)?)
 }
 
+#[cfg(test)]
 pub(crate) fn write_bool(id: &str, value: bool) -> Result<(), StorageError> {
     write_record(id, scalar_record(&Value::Bool(value))?)
 }
 
 /// Missing project-owned counters start at zero, independently of save slots.
+#[cfg(test)]
 pub(crate) fn read_int(id: &str) -> Result<i64, StorageError> {
     decode_int(read_record(id)?)
 }
 
+#[cfg(test)]
 pub(crate) fn write_int(id: &str, value: i64) -> Result<(), StorageError> {
     write_record(id, scalar_record(&Value::Int(value))?)
 }
@@ -264,6 +268,7 @@ fn read_from(store: &impl ByteStorage, id: &str) -> Result<bool, StorageError> {
     decode_bool(document.entries.remove(key(id)?))
 }
 
+#[cfg(test)]
 pub(super) fn decode_bool(payload: Option<HsonValue>) -> Result<bool, StorageError> {
     let Some(payload) = payload else {
         return Ok(false);
@@ -311,7 +316,7 @@ mod tests {
         let mut registry = NativeRegistry::<Context>::new();
         registry
             .register_selector_fn(
-                "profile", "write",
+                "profile", "write_any",
                 hiraku_script::NativeEffect::Effect,
                 |context: &mut Context, key: String, value: Value| {
                     let value = hiraku_script::persistence::to_value(&value, &context.symbols)
@@ -440,6 +445,7 @@ mod tests {
         assert!(error.contains("cast"), "{error}");
         let error = run_objects(
             r#"
+            import profile
             let callback: () -> Int = { 7 }
             profile.write("alice", .{ callback: callback })
         "#,

@@ -7,11 +7,13 @@ use crate::storage::ui_queries::SlotView;
 impl HksScriptType for SlotView {
     fn hks_script_type<C>(registry: &mut NativeRegistry<C>) -> ScriptType {
         let optional = Option::<String>::hks_script_type(registry);
+        let details = SlotDetails::hks_script_type(registry);
         ScriptType::Record([
             ("indexed".into(), ScriptType::Bool),
             ("occupied".into(), ScriptType::Bool),
             ("thumbnail".into(), optional.clone()),
             ("problem".into(), optional),
+            ("details".into(), details),
         ].into_iter().collect())
     }
 }
@@ -23,6 +25,7 @@ impl IntoHksValue for SlotView {
             ("occupied".into(), Value::Bool(self.occupied)),
             ("thumbnail".into(), self.thumbnail.into_hks_value()),
             ("problem".into(), self.problem.into_hks_value()),
+            ("details".into(), self.details.into_hks_value()),
         ].into_iter().collect())
     }
 }

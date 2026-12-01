@@ -275,6 +275,7 @@ pub(super) fn slot_view(root: &Path, slot: &str) -> Result<
             Ok(Some(index)) => {
                 view.occupied = true;
                 view.thumbnail = index.metadata.has_thumbnail.then(|| format!("save-thumbnail://{slot}"));
+                view.details = index.metadata.details.clone();
                 let problem = cache.errors.get(slot);
                 view.problem = problem.cloned().flatten();
                 Ok((view, problem.is_none().then_some((cache.stamp, SlotStage::Validation))))
