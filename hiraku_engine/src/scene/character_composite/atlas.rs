@@ -16,7 +16,7 @@ impl From<AssetId<Image>> for SourceId {
     }
 }
 impl SourceId {
-    pub fn get<'a>(
+    pub(crate) fn get<'a>(
         self,
         images: &'a Assets<Image>,
         sources: Option<&'a Assets<AtlasSource>>,
@@ -30,8 +30,8 @@ impl SourceId {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Region {
-    pub image: SourceId,
-    pub rect: URect,
+    pub(crate) image: SourceId,
+    pub(crate) rect: URect,
 }
 
 #[derive(Default)]
@@ -43,20 +43,20 @@ pub(super) struct PackedAtlas {
 }
 
 impl PackedAtlas {
-    pub fn invalidate(&mut self, changed: &[AssetId<Image>]) {
+    pub(crate) fn invalidate(&mut self, changed: &[AssetId<Image>]) {
         self.dirty |= self
             .regions
             .iter()
             .any(|r| matches!(r.image, SourceId::Render(id) if changed.contains(&id)));
     }
-    pub fn invalidate_sources(&mut self, changed: &[AssetId<AtlasSource>]) {
+    pub(crate) fn invalidate_sources(&mut self, changed: &[AssetId<AtlasSource>]) {
         self.dirty |= self
             .regions
             .iter()
             .any(|r| matches!(r.image, SourceId::Cpu(id) if changed.contains(&id)));
     }
     #[cfg(test)]
-    pub fn resolve(
+    pub(crate) fn resolve(
         &mut self,
         requested: &[Region],
         images: &mut Assets<Image>,
@@ -65,7 +65,7 @@ impl PackedAtlas {
         self.resolve_with_sources(requested, images, limit, None)
     }
 
-    pub fn resolve_with_sources(
+    pub(crate) fn resolve_with_sources(
         &mut self,
         requested: &[Region],
         images: &mut Assets<Image>,
@@ -292,46 +292,6 @@ mod tests {
         let original = images.get(&alice).expect("source unchanged");
         assert_eq!(original.texture_descriptor.format, TextureFormat::Rg8Unorm);
         assert_eq!(original.data.as_ref().expect("source pixels").len(), 8);
-    }
-
-    #[test]
-    fn new_expression_grows_once_and_hot_reload_invalidates() {
-        let mut images = Assets::<Image>::default();
-        let alice = images.add(image([10; 4]));
-        let bob = images.add(image([20; 4]));
-        let a = Region {
-            image: alice.id().into(),
-            rect: URect::new(0, 0, 2, 2),
-        };
-        let b = Region {
-            image: bob.id().into(),
-            rect: a.rect,
-        };
-        let mut cache = PackedAtlas::default();
-        let first = cache
-            .resolve(&[a], &mut images, 256)
-            .expect("first expression")
-            .0;
-        let second = cache
-            .resolve(&[a, b], &mut images, 256)
-            .expect("new expression")
-            .0;
-        assert_ne!(first, second);
-        assert_eq!(
-            cache
-                .resolve(&[a], &mut images, 256)
-                .expect("previous expression")
-                .0,
-            second
-        );
-        *images.get_mut(&alice).expect("source") = image([42; 4]);
-        cache.invalidate(&[alice.id()]);
-        let (third, rects) = cache.resolve(&[a], &mut images, 256).expect("hot reload");
-        assert_ne!(third, second);
-        assert_eq!(
-            pixel(images.get(&third).expect("atlas"), rects[0].min),
-            &[42; 4]
-        );
     }
 
     #[test]

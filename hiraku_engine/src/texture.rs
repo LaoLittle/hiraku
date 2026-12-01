@@ -21,44 +21,63 @@ pub(crate) fn load_static_image(server: &AssetServer, path: impl Into<String>) -
         .load(path.into())
 }
 
+/// The second field is the active language's fallback chain (without the
+/// original language); it selects declared per-language variants.
 #[derive(Clone, Debug, Default, Resource)]
-pub struct TextureCatalog {
+pub(crate) struct TextureCatalog(Option<std::sync::Arc<TextureCatalogData>>, std::sync::Arc<[Box<str>]>);
+
+#[derive(Debug)]
+struct TextureCatalogData {
     textures: BTreeMap<String, TextureDefinition>,
     metadata: BTreeMap<String, artwork::TextureMetadata>,
+    /// base name → language → variant name (`variantOf` + `language`).
+    variants: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug)]
-pub struct TextureDefinition {
-    pub path: String,
+pub(crate) struct TextureDefinition {
+    pub(crate) path: String,
     /// `[left, top, width, height]` source pixels, when this is a subtexture.
-    pub rect: Option<[f32; 4]>,
+    pub(crate) rect: Option<[f32; 4]>,
 }
 
 impl TextureCatalog {
-    pub fn resolve(&self, name: &str) -> Option<&TextureDefinition> {
-        self.textures.get(name)
+    pub(crate) fn resolve(&self, name: &str) -> Option<&TextureDefinition> {
+        let data = self.0.as_ref()?;
+        crate::localization::variant(&data.variants, &self.1, name)
+            .and_then(|variant| data.textures.get(variant))
+            .or_else(|| data.textures.get(name))
+    }
+
+    /// Follow the active language; true when it changed.
+    pub(crate) fn set_languages(&mut self, chain: &[&str]) -> bool {
+        if self.1.iter().map(|id| &**id).eq(chain.iter().copied()) {
+            return false;
+        }
+        self.1 = chain.iter().map(|id| Box::from(*id)).collect();
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_paths(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().flat_map(|data| data.metadata.keys())
     }
 }
 
-/// Build only the descriptor catalog. Image bytes are requested by consumers
-/// when a picture, character part or UI image is actually instantiated.
-pub fn prepare_texture_catalog(commands: &mut Commands, vfs: &HdpVfs) {
-    match load_texture_catalog(vfs) {
-        Ok(catalog) => {
-            commands.insert_resource(catalog);
-        }
-        Err(error) => {
-            crate::script::emit_script_diagnostic(
-                "failed to load texture catalog",
-                &error.to_string(),
-            );
-            commands.insert_resource(TextureCatalog::default());
-        }
+/// Dissolve coverage is authored over the entire image, not an atlas region.
+pub(crate) fn resolve_dissolve_mask(catalog: Option<&TextureCatalog>, name: &mut String) -> Result<(), String> {
+    let definition = catalog.and_then(|catalog| catalog.resolve(name))
+        .ok_or_else(|| format!("dissolve texture `{name}` is not defined"))?;
+    if definition.rect.is_some() {
+        return Err("dissolve masks must use a standalone texture".into());
     }
+    name.clone_from(&definition.path);
+    Ok(())
 }
+
 
 #[derive(Debug, Error)]
-pub enum TextureCatalogError {
+pub(crate) enum TextureCatalogError {
     #[error("failed to read texture data: {0}")]
     Read(#[from] VfsError),
     #[error("failed to load texture data `{path}`: {message}")]
@@ -74,6 +93,11 @@ struct TextureFile {
     image: String,
     #[serde(default)]
     regions: BTreeMap<String, TextureRegionFile>,
+    /// This texture replaces `variant_of` while `language` is active.
+    #[serde(default, rename = "variantOf")]
+    variant_of: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,7 +107,7 @@ enum TextureRegionFile {
     Definition { rect: [f64; 4] },
 }
 
-pub fn load_texture_catalog(vfs: &HdpVfs) -> Result<TextureCatalog, TextureCatalogError> {
+pub(crate) fn load_texture_catalog(vfs: &HdpVfs) -> Result<TextureCatalog, TextureCatalogError> {
     let directory = vfs.load_textures_dir_path()?;
     let mut descriptor_paths = match vfs.list_files_recursive(&directory) {
         Ok(paths) => paths,
@@ -95,6 +119,7 @@ pub fn load_texture_catalog(vfs: &HdpVfs) -> Result<TextureCatalog, TextureCatal
 
     let mut textures = BTreeMap::new();
     let mut metadata = BTreeMap::new();
+    let mut variants = BTreeMap::new();
     for descriptor_path in descriptor_paths {
         let source = vfs.read_text(&descriptor_path)?;
         let texture: TextureFile =
@@ -116,6 +141,13 @@ pub fn load_texture_catalog(vfs: &HdpVfs) -> Result<TextureCatalog, TextureCatal
             }
         }
 
+        let invalid = |message: String| TextureCatalogError::Data { path: descriptor_path.clone(), message };
+        match (texture.variant_of, texture.language, &texture.name) {
+            (Some(base), Some(language), Some(name)) =>
+                crate::localization::declare_variant(&mut variants, base, language, name.clone()).map_err(invalid)?,
+            (None, None, _) => {}
+            _ => return Err(invalid("a language variant needs `name`, `variantOf` and `language`".into())),
+        }
         if let Some(name) = texture.name {
             insert_texture(
                 &mut textures,
@@ -143,7 +175,14 @@ pub fn load_texture_catalog(vfs: &HdpVfs) -> Result<TextureCatalog, TextureCatal
             )?;
         }
     }
-    Ok(TextureCatalog { textures, metadata })
+    if let Some(base) = variants.keys().find(|base| !textures.contains_key(*base)) {
+        return Err(TextureCatalogError::Data { path: directory, message: format!("language variants replace undefined texture `{base}`") });
+    }
+    Ok(if textures.is_empty() && metadata.is_empty() {
+        TextureCatalog::default()
+    } else {
+        TextureCatalog(Some(std::sync::Arc::new(TextureCatalogData { textures, metadata, variants })), Default::default())
+    })
 }
 
 fn insert_texture(
@@ -164,6 +203,27 @@ fn insert_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composition_mask_resolves_whole_images_but_rejects_missing_and_atlas_keys() {
+        use crate::{scene::composition::CompositionCommand, script::animation::Easing};
+        let catalog = TextureCatalog(Some(std::sync::Arc::new(TextureCatalogData {
+            metadata: Default::default(), variants: Default::default(),
+            textures: [("wipe", None), ("region", Some([0.0, 0.0, 1.0, 1.0]))]
+                .into_iter().map(|(key, rect)| (key.into(), TextureDefinition {
+                    path: "textures/rules.png".into(), rect,
+                })).collect(),
+        })), Default::default());
+        let reveal = |name: &str| CompositionCommand::Reveal {
+            mask: Some(name.into()), softness: 0.1,
+            duration: std::time::Duration::from_millis(500), easing: Easing::Linear,
+        };
+        let mut command = reveal("wipe");
+        command.resolve_mask(Some(&catalog)).unwrap();
+        assert!(matches!(command, CompositionCommand::Reveal { mask: Some(path), .. } if path == "textures/rules.png"));
+        assert!(reveal("region").resolve_mask(Some(&catalog)).unwrap_err().contains("standalone"));
+        assert!(reveal("missing").resolve_mask(Some(&catalog)).unwrap_err().contains("not defined"));
+    }
 
     #[test]
     fn static_artwork_extraction_preserves_layout_metadata_without_cpu_pixels() {
@@ -219,26 +279,16 @@ mod tests {
             "startup.hks",
             store,
         );
-        let mut app = App::new();
-        app.add_systems(Update, move |mut commands: Commands| {
-            prepare_texture_catalog(&mut commands, &vfs)
-        });
-        app.update();
-        assert!(!app.world().contains_resource::<AssetServer>());
-        assert!(!app.world().contains_resource::<Assets<Image>>());
-        let entry = app
-            .world()
-            .resource::<TextureCatalog>()
-            .resolve("alice/face")
-            .expect("descriptor registered");
+        let catalog = load_texture_catalog(&vfs).expect("descriptor catalog");
+        let entry = catalog.resolve("alice/face").expect("descriptor registered");
         assert_eq!(entry.rect, Some([8.0, 16.0, 32.0, 48.0]));
         assert!(entry.path.ends_with("textures/alice.png"));
     }
 
     #[test]
     fn slider_skin_resolves_catalog_regions_without_image_loading() {
-        let textures = TextureCatalog {
-            metadata: Default::default(),
+        let textures = TextureCatalog(Some(std::sync::Arc::new(TextureCatalogData {
+            metadata: Default::default(), variants: Default::default(),
             textures: ["track", "fill", "thumb"]
                 .into_iter()
                 .map(|name| {
@@ -251,27 +301,41 @@ mod tests {
                     )
                 })
                 .collect(),
-        };
-        let screen = crate::script::evaluate_ui_component_named_with_args(
+        })), Default::default());
+        let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://controls.ui.hks",
-            "import ui.widgets.*\nscreen { slider(0.5, 0.0, 1.0).skin(\"track\", \"fill\", \"thumb\").onChange { value: Float -> () } }",
-            crate::script::UiContext::default(), &textures, &crate::glossary::TermCatalog::default(), &[],
+            r#"import ui.widgets.*
+screen {
+    slider(0.5, 0.0, 1.0).skin("track", "fill", "thumb").onChange { value: Float -> () }
+    slider(0.5, 0.0, 1.0).vertical().skin(null, null, "thumb")
+}"#,
+            crate::script::ui::UiContext::default(), &textures, &crate::glossary::TermCatalog::default(), &[crate::state::StoredValue::Map(BTreeMap::new())],
         ).expect("skinned slider builds");
         let crate::ui::ScreenNode::Input(input) = &screen.children[0] else {
             panic!("expected slider")
         };
-        let skin = input.slider_skin.as_ref().expect("skin retained");
+        let (Some(track), Some(fill), thumb) = input.slider_skin.as_ref().expect("skin retained") else {
+            panic!("expected a complete skin")
+        };
         assert!(
-            skin.iter()
+            [track, fill, thumb].iter()
                 .all(|texture| texture.rect == Some([0.0, 0.0, 32.0, 16.0]))
         );
         assert!(input.on_change.is_some());
+        let crate::ui::ScreenNode::Input(vertical) = &screen.children[1] else {
+            panic!("expected a vertical slider")
+        };
+        assert!(matches!(vertical.kind, crate::ui::InputKind::Slider { vertical: true, .. }));
+        let (None, None, thumb_only) = vertical.slider_skin.as_ref().expect("thumb-only skin retained") else {
+            panic!("null skin layers must stay absent")
+        };
+        assert_eq!(thumb_only.rect, thumb.rect);
     }
 
     #[test]
     fn story_background_effects_resolve_catalog_names() {
-        let catalog = TextureCatalog {
-            metadata: Default::default(),
+        let catalog = TextureCatalog(Some(std::sync::Arc::new(TextureCatalogData {
+            metadata: Default::default(), variants: Default::default(),
             textures: BTreeMap::from([(
                 "bg/016/001".to_string(),
                 TextureDefinition {
@@ -279,19 +343,19 @@ mod tests {
                     rect: None,
                 },
             )]),
-        };
+        })), Default::default());
 
-        let command = crate::script::script_command_from_effect(
+        let command = crate::script::story::script_command_from_effect(
             crate::script::capabilities::StoryEffect::SetBackground {
                 texture: "bg/016/001".to_string(),
-                fade_in_ms: None,
+                fade_in: None,
             },
             Some(&catalog),
         )
         .unwrap();
         assert!(matches!(
             command,
-            crate::script::ScriptCommand::Stage(crate::script::StageCommand::SetBackground {
+            crate::script::story::ScriptCommand::Stage(crate::script::story::StageCommand::SetBackground {
                 path,
                 ..
             })

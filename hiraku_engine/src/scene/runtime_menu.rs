@@ -1,13 +1,19 @@
-use super::*;
-use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
+use crate::scene::{AnimationState, BTreeMap, ChoiceUi, DialogueCharSpan, DialogueHistoryState, DialogueRoot, DialogueState, FrontendState, HintText, LineText, OverlayUiState, PendingCharacterShows, PendingScriptCommands, PendingWaits, PickingInteraction, PointerButton, RuntimeCommand, SceneChoiceState, SceneSharedState, SceneSnapshot, ScreenUiButton, ScreenUiImageButton, ScreenUiState, ScriptBootstrap, ScriptCommand, ScriptRequestId, ScriptResponseMessage, ScriptRuntimeState, SettingsCommand, SpeakerText, StageState, SystemParam, TermCatalog, TextureCatalog, UiStyle, UserSettings, VfsResource, VoiceState, advance_dialogue, clear_choice_ui, clear_overlay_ui, clear_screen_ui, find_component_ancestor, finish_all_voices, info, load_save_data, restore_scene_snapshot};
+#[cfg(test)]
+use crate::scene::{ScriptResponse, StoredValue, StoryRuntime};
+use bevy::prelude::*;
+
+use crate::storage::StorageTask;
 
 type PreparedLoad = Result<(crate::state::SaveGameData, ScriptRuntimeState), String>;
 
 #[derive(Default)]
-pub struct PendingSaveLoad {
+pub(crate) struct PendingSaveLoad {
     request: Option<SaveLoadRequest>,
-    task: Option<Task<PreparedLoad>>,
+    task: Option<StorageTask<(crate::state::SaveGameData, ScriptRuntimeState)>>,
     slot: String,
+    story_request: Option<ScriptRequestId>,
+    generation: Option<crate::script::story::RuntimeGeneration>,
 }
 
 struct SaveLoadRequest {
@@ -15,7 +21,51 @@ struct SaveLoadRequest {
     history: Option<Result<crate::state::SaveGameData, String>>,
     vfs: VfsResource,
     settings: UserSettings,
-    program: Option<crate::script::StoryProgram>,
+    program: Option<crate::script::story::StoryProgram>,
+}
+
+pub(crate) struct DeferredUiEffects {
+    effects: Vec<crate::ui::UiEffect>,
+    root: Option<Entity>,
+    generation: crate::script::story::RuntimeGeneration,
+    storage_failure_serial: u64,
+}
+
+struct ComputedUiCallback {
+    effects: Vec<crate::ui::UiEffect>,
+    globals: BTreeMap<String, hiraku_script::Value>,
+    activity: hiraku_storage::RuntimeActivity,
+}
+
+pub(crate) struct PendingUiCallback {
+    task: StorageTask<ComputedUiCallback>,
+    activity: hiraku_storage::RuntimeActivity,
+    root: Option<Entity>,
+    callback: crate::ui::UiCallback,
+    release_owner: Option<Entity>,
+    generation: crate::script::story::RuntimeGeneration,
+}
+
+fn callback_is_live(
+    ctx: &RuntimeMenuContext, root: Option<Entity>, callback: &crate::ui::UiCallback,
+    release_owner: Option<Entity>,
+) -> bool {
+    let Some(root) = root else { return release_owner.is_none(); };
+    if !ctx.entities.contains(root) { return false; }
+    let live_release = release_owner.is_some_and(|entity| ui_release_is_live(ctx, root, entity, callback));
+    (release_owner.is_none() || live_release)
+        && (live_release || ctx.screen_state.accepts_input(root, &ctx.overlay_state))
+}
+
+fn commit_callback_globals(
+    ctx: &mut RuntimeMenuContext, root: Option<Entity>, callback: &crate::ui::UiCallback,
+    updated: BTreeMap<String, hiraku_script::Value>,
+) {
+    if let Some(root) = root && let Ok(mut local) = ctx.local_states.get_mut(root) {
+        for (name, value) in updated {
+            if callback.owned_globals.contains(&name) { local.0.insert(name, value); }
+        }
+    }
 }
 
 fn prepare_load(request: SaveLoadRequest) -> PreparedLoad {
@@ -28,7 +78,7 @@ fn prepare_load(request: SaveLoadRequest) -> PreparedLoad {
         .program
         .and_then(|p| p.for_path(&bootstrap.startup_script));
     let mut runtime = ScriptRuntimeState::default();
-    crate::script::start_story_runtime_with_program(
+    crate::script::story::start_story_runtime_with_program(
         &request.vfs,
         &mut runtime,
         bootstrap,
@@ -38,56 +88,108 @@ fn prepare_load(request: SaveLoadRequest) -> PreparedLoad {
     Ok((save, runtime))
 }
 
+async fn prepare_load_after_writes(request: SaveLoadRequest) -> PreparedLoad {
+    hiraku_storage::wait_for_durability().await.map_err(|error| error.to_string())?;
+    prepare_load(request)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn load_for_playback(slot: &str, vfs: VfsResource, settings: UserSettings) -> PreparedLoad {
+    let mut runtime = ScriptRuntimeState::default();
+    let generation = runtime.generation();
+    let prepared = futures_lite::future::block_on(prepare_load_after_writes(SaveLoadRequest {
+        slot: slot.into(), vfs, settings, history: None, program: None,
+    }));
+    let save = finish_prepared_load(&mut runtime, generation, None, prepared)?.ok_or("slot load superseded")?;
+    Ok((save, runtime))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn apply_loaded_game_for_playback(app: &mut App, save: crate::state::SaveGameData) {
+    let mut save = Some(save);
+    app.add_systems(Startup, move |mut ctx: RuntimeMenuContext| {
+        finish_load(&mut ctx, save.take().expect("startup applies a prepared load exactly once"));
+    });
+}
+fn finish_prepared_load(
+    runtime: &mut ScriptRuntimeState,
+    generation: crate::script::story::RuntimeGeneration,
+    owner: Option<ScriptRequestId>,
+    result: PreparedLoad,
+) -> Result<Option<crate::state::SaveGameData>, String> {
+    if runtime.generation() != generation || owner.is_some_and(|request| !runtime.owns_request(request)) {
+        return Ok(None);
+    }
+    runtime.restore_pending = false;
+    match result {
+        Ok((save, prepared)) => {
+            runtime.apply_restored(prepared);
+            Ok(Some(save))
+        }
+        Err(error) => {
+            if owner.is_some() { runtime.fail(format!("storage.load failed: {error}")); }
+            Err(error)
+        }
+    }
+}
+
+
 /// Marker for an application-owned modal layered above Hiraku's script UI.
 #[derive(Component)]
-pub struct PauseMenuRoot;
+pub(crate) struct PauseMenuRoot;
 
 #[derive(Component)]
-pub struct RuntimeMenuButton {
-    pub callback: crate::ui::UiCallback,
+pub(crate) struct RuntimeMenuButton {
+    pub(crate) callback: crate::ui::UiCallback,
     /// Modal screen which owns this action.
-    pub screen_root: Option<Entity>,
+    pub(crate) screen_root: Option<Entity>,
 }
 
 #[derive(SystemParam)]
-pub struct RuntimeMenuContext<'w, 's> {
-    pub fades: Query<'w, 's, &'static super::ui_visuals::ScreenFade>,
-    pub preview: Res<'w, super::save_preview::SavePreview>,
-    pub local_states: Query<'w, 's, &'static mut super::widgets::UiLocalState>,
-    pub commands: Commands<'w, 's>,
-    pub asset_server: Res<'w, AssetServer>,
-    pub textures: Res<'w, TextureCatalog>,
-    pub terms: Res<'w, TermCatalog>,
-    pub vfs: Res<'w, VfsResource>,
-    pub shared_state: ResMut<'w, SceneSharedState>,
-    pub script_runtime: ResMut<'w, ScriptRuntimeState>,
-    pub frontend: ResMut<'w, FrontendState>,
-    pub user_settings: Res<'w, UserSettings>,
-    pub models: ResMut<'w, crate::ui::UiModels>,
-    pub effects: MessageWriter<'w, super::screen_ui::UiEffectMessage>,
-    pub ui_style: Res<'w, UiStyle>,
-    pub dialogue_history: ResMut<'w, DialogueHistoryState>,
-    pub stage: ResMut<'w, StageState>,
-    pub waits: ResMut<'w, PendingWaits>,
-    pub pending_script_commands: ResMut<'w, PendingScriptCommands>,
-    pub dialogue_state: ResMut<'w, DialogueState>,
-    pub choice_state: ResMut<'w, ChoiceState>,
-    pub screen_state: ResMut<'w, ScreenUiState>,
-    pub overlay_state: ResMut<'w, OverlayUiState>,
-    pub animations: ResMut<'w, AnimationState>,
-    pub voice_state: ResMut<'w, VoiceState>,
-    pub pending_characters: ResMut<'w, PendingCharacterShows>,
-    pub dialogue_chars: Query<'w, 's, &'static mut DialogueCharSpan>,
-    pub responses: MessageWriter<'w, ScriptResponseMessage>,
-    pub choice_ui_roots: Query<'w, 's, Entity, (With<ChoiceUi>, Without<ChildOf>)>,
-    pub dialogue_root:
+pub(crate) struct RuntimeMenuContext<'w, 's> {
+    host_time: Option<Res<'w, Time<Real>>>,
+    pub(crate) fades: Query<'w, 's, &'static super::ui_visuals::ScreenFade>,
+    pub(crate) preview: Res<'w, super::save_preview::SavePreview>,
+    pub(crate) local_states: Query<'w, 's, &'static mut super::widgets::UiLocalState>,
+    pub(crate) commands: Commands<'w, 's>,
+    pub(crate) asset_server: Res<'w, AssetServer>,
+    pub(crate) textures: Res<'w, TextureCatalog>,
+    audio: Option<Res<'w, crate::audio::AudioCatalog>>,
+    pub(crate) terms: Res<'w, TermCatalog>,
+    pub(crate) vfs: Res<'w, VfsResource>,
+    pub(crate) shared_state: ResMut<'w, SceneSharedState>,
+    pub(crate) script_runtime: ResMut<'w, ScriptRuntimeState>,
+    pub(crate) frontend: ResMut<'w, FrontendState>,
+    pub(crate) user_settings: Res<'w, UserSettings>,
+    pub(crate) models: ResMut<'w, crate::ui::UiModels>,
+    pub(crate) effects: MessageWriter<'w, super::screen_ui::UiEffectMessage>,
+    pub(crate) ui_style: Res<'w, UiStyle>,
+    pub(crate) dialogue_history: ResMut<'w, DialogueHistoryState>,
+    pub(crate) stage: ResMut<'w, StageState>,
+    pub(crate) waits: ResMut<'w, PendingWaits>,
+    pub(crate) pending_script_commands: ResMut<'w, PendingScriptCommands>,
+    pub(crate) dialogue_state: ResMut<'w, DialogueState>,
+    pub(crate) pacing: Option<ResMut<'w, super::playback::FastForward>>,
+    pub(crate) choice_state: ResMut<'w, SceneChoiceState>,
+    pub(crate) screen_state: ResMut<'w, ScreenUiState>,
+    pub(crate) overlay_state: ResMut<'w, OverlayUiState>,
+    pub(crate) animations: ResMut<'w, AnimationState>,
+    pub(crate) voice_state: ResMut<'w, VoiceState>,
+    pub(crate) pending_characters: ResMut<'w, PendingCharacterShows>,
+    pub(crate) dialogue_chars: Query<'w, 's, &'static mut DialogueCharSpan>,
+    pub(crate) responses: MessageWriter<'w, ScriptResponseMessage>,
+    pub(crate) choice_ui_roots: Query<'w, 's, Entity, (With<ChoiceUi>, Without<ChildOf>)>,
+    pub(crate) dialogue_root:
         Query<'w, 's, &'static mut Visibility, (With<DialogueRoot>, Without<HintText>)>,
-    pub speaker_text: Query<'w, 's, &'static mut Text, (With<SpeakerText>, Without<LineText>)>,
-    pub line_text: Query<'w, 's, &'static mut Text, (With<LineText>, Without<SpeakerText>)>,
-    pub clicks: MessageReader<'w, 's, PointerClick>,
-    pub widget_callbacks: MessageReader<'w, 's, super::widgets::UiCallbackRequest>,
-    pub entities: Query<'w, 's, Entity>,
-    pub action_query: Query<
+    pub(crate) speaker_text: Query<'w, 's, &'static mut Text, (With<SpeakerText>, Without<LineText>)>,
+    pub(crate) line_text: Query<'w, 's, &'static mut Text, (With<LineText>, Without<SpeakerText>)>,
+    pub(crate) clicks: MessageReader<'w, 's, PointerClick>,
+    click_modifiers: Option<Res<'w, crate::input::shortcut::ClickModifiers>>,
+    pub(crate) widget_callbacks: MessageReader<'w, 's, super::widgets::UiCallbackRequest>,
+    pub(crate) entities: Query<'w, 's, Entity>,
+    pub(crate) press_callbacks: Query<'w, 's, &'static super::ui_timers::UiPressCallback>,
+    hover_callbacks: Query<'w, 's, (Entity, &'static crate::ui::HoverHandler)>,
+    pub(crate) action_query: Query<
         'w,
         's,
         (
@@ -96,11 +198,25 @@ pub struct RuntimeMenuContext<'w, 's> {
             Option<&'static ScreenUiImageButton>,
         ),
     >,
-    pub parents: Query<'w, 's, &'static ChildOf>,
-    pub images: Query<'w, 's, &'static mut ImageNode>,
+    pub(crate) parents: Query<'w, 's, &'static ChildOf>,
+    pub(crate) images: Query<'w, 's, &'static mut ImageNode>,
 }
 
-pub fn update_runtime_menu_button_visuals(
+impl RuntimeMenuContext<'_, '_> {
+    fn interrupt_fast_forward(&mut self) {
+        if self.dialogue_history.seek.forward.is_some() {
+            self.dialogue_history.seek.forward = None;
+        }
+        super::playback::cancel_fast_forward(
+            &mut self.dialogue_state, &mut self.shared_state, &mut self.script_runtime,
+        );
+        if let Some(pacing) = self.pacing.as_mut() {
+            pacing.stop();
+        }
+    }
+}
+
+pub(crate) fn update_runtime_menu_button_visuals(
     ui_style: Res<UiStyle>,
     screen_state: Res<ScreenUiState>,
     overlay_state: Res<OverlayUiState>,
@@ -142,16 +258,17 @@ fn restore_frontend_scene(
     shared_state: &mut SceneSharedState,
     stage: &mut StageState,
     dialogue_state: &mut DialogueState,
-    choice_state: &mut ChoiceState,
+    choice_state: &mut SceneChoiceState,
     choice_ui: &Query<Entity, (With<ChoiceUi>, Without<ChildOf>)>,
     dialogue_root: &mut Query<&mut Visibility, (With<DialogueRoot>, Without<HintText>)>,
     speaker_text: &mut Query<&mut Text, (With<SpeakerText>, Without<LineText>)>,
     line_text: &mut Query<&mut Text, (With<LineText>, Without<SpeakerText>)>,
     user_settings: &UserSettings,
     frontend: &mut FrontendState,
-    snapshot: SceneSnapshot,
+    mut snapshot: SceneSnapshot,
 ) {
     clear_choice_ui(commands, choice_ui);
+    snapshot.input_mode.clamp_playback();
     shared_state.0 = snapshot.clone();
     restore_scene_snapshot(
         commands,
@@ -170,42 +287,177 @@ fn restore_frontend_scene(
     frontend.runtime_started = true;
 }
 
+#[derive(Default)]
+pub(crate) struct PendingUiReleases {
+    cursor: bevy::ecs::message::MessageCursor<super::widgets::UiCallbackRequest>,
+    pending: std::collections::BTreeMap<Entity, super::widgets::UiCallbackRequest>,
+    /// Timer/frame callbacks and hover edges retained across an I/O suspension.
+    queued: Vec<super::widgets::UiCallbackRequest>,
+}
+
+fn scheduled_is_live(ctx: &RuntimeMenuContext<'_, '_>, request: &super::widgets::UiCallbackRequest) -> bool {
+    ctx.entities.contains(request.root) && ctx.screen_state.contains_mount(request.root, &ctx.overlay_state)
+}
+
+/// A suspended callback may allow a structural rebuild before the next edge.
+/// Rebind to the same authored region, never an old capture or a new mount.
+fn refresh_hover_owner(ctx: &RuntimeMenuContext<'_, '_>, request: &mut super::widgets::UiCallbackRequest) -> bool {
+    let super::widgets::UiCallbackKind::Hover(site, occurrence) = request.kind else { return true };
+    if ctx.hover_callbacks.get(request.entity).is_ok_and(|(_, handler)|
+        handler.site == site && handler.occurrence == occurrence) { return true; }
+    for (entity, handler) in &ctx.hover_callbacks {
+        if handler.site != site || handler.occurrence != occurrence { continue; }
+        let mut owner = entity;
+        while owner != request.root {
+            let Ok(parent) = ctx.parents.get(owner) else { break };
+            owner = parent.parent();
+        }
+        if owner == request.root {
+            request.entity = entity;
+            request.callback = handler.callback.clone();
+            return true;
+        }
+    }
+    false
+}
+
+fn ui_release_is_live(
+    ctx: &RuntimeMenuContext<'_, '_>,
+    root: Entity,
+    entity: Entity,
+    callback: &crate::ui::UiCallback,
+) -> bool {
+    let mut owner = entity;
+    while owner != root {
+        let Ok(parent) = ctx.parents.get(owner) else { return false };
+        owner = parent.parent();
+    }
+    ctx.entities.contains(entity)
+        && ctx.entities.contains(root)
+        && ctx.screen_state.contains_mount(root, &ctx.overlay_state)
+        && ctx.local_states.contains(root)
+        && ctx.press_callbacks.get(entity).is_ok_and(|current| {
+            std::sync::Arc::ptr_eq(&current.0.callable, &callback.callable)
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn handle_runtime_menu_buttons(
+pub(crate) fn handle_runtime_menu_buttons(
     mut redraw: crate::redraw::Redraw,
     mut ctx: RuntimeMenuContext,
-    mut deferred: Local<Vec<crate::ui::UiEffect>>,
+    mut deferred: Local<Option<DeferredUiEffects>>,
     mut pending_load: Local<PendingSaveLoad>,
     dependencies: Option<Res<crate::dependencies::ScriptDependencies>>,
+    mut releases: Local<PendingUiReleases>,
+    requests: Res<Messages<super::widgets::UiCallbackRequest>>,
+    exit: Option<Res<crate::runtime_control::ExitDrain>>,
+    mut pending_callback: Local<Option<PendingUiCallback>>,
 ) {
+    // A storage/load gate drops ordinary input, but cannot discard the one
+    // release transition that ends a previously accepted held control.
+    let PendingUiReleases { cursor, pending, queued } = &mut *releases;
+    for request in cursor.read(&requests) {
+        if request.kind == super::widgets::UiCallbackKind::Release
+            && request.arguments.as_slice() == [hiraku_script::Value::Bool(false)]
+        {
+            pending.insert(request.entity, request.clone());
+        } else if matches!(request.kind, super::widgets::UiCallbackKind::Scheduled | super::widgets::UiCallbackKind::Hover(..)) {
+            queued.push(request.clone());
+        }
+    }
+    pending.retain(|_, request| ui_release_is_live(&ctx, request.root, request.entity, &request.callback));
+    queued.retain_mut(|request| scheduled_is_live(&ctx, request) && refresh_hover_owner(&ctx, request));
+    if exit.as_ref().is_some_and(|exit| exit.is_pending()) {
+        *pending_load = PendingSaveLoad::default();
+        *pending_callback = None;
+        queued.clear();
+        ctx.clicks.clear();
+        ctx.widget_callbacks.clear();
+        return;
+    }
+    if pending_callback.as_ref().is_some_and(|pending|
+        pending.generation != ctx.script_runtime.generation()
+            || !callback_is_live(&ctx, pending.root, &pending.callback, pending.release_owner))
+    {
+        *pending_callback = None;
+    }
+    if let Some(pending) = pending_callback.as_mut() {
+        ctx.clicks.clear();
+        ctx.widget_callbacks.clear();
+        if !hiraku_storage::has_runtime_waker() { redraw.request(); }
+        let Some(result) = pending.task.take() else { return; };
+        let pending = pending_callback.take().expect("inspected callback task");
+        match result {
+            Ok(ComputedUiCallback { effects, globals, activity }) => {
+                commit_callback_globals(&mut ctx, pending.root, &pending.callback, globals);
+                // The callback's UI effects are accepted by dispatch below, not
+                // by the worker. Earlier profile writes already own byte receipts.
+                drop(activity);
+                drop(pending.activity);
+                dispatch_ui_effects(&mut ctx, effects, &mut deferred, &mut pending_load, pending.root);
+                if pending_load.request.is_some() { redraw.request(); }
+            }
+            Err(error) => crate::script::emit_ui_diagnostic(
+                "UI callback failed", pending.callback.origin.as_deref(), &error,
+            ),
+        }
+        // The I/O wake may have been the last frame in a reactive host.
+        if !queued.is_empty() { redraw.request(); }
+        return;
+    }
+    if pending_load.generation.is_some_and(|generation| generation != ctx.script_runtime.generation())
+        || pending_load.story_request.is_some_and(|request| !ctx.script_runtime.owns_request(request))
+    {
+        // UI-initiated loads have no story request but still belong to one session.
+        *pending_load = PendingSaveLoad::default();
+    }
+    if deferred.as_ref().is_some_and(|batch| batch.generation != ctx.script_runtime.generation()
+        || batch.storage_failure_serial != ctx.script_runtime.ui_storage_failure_serial
+        || batch.root.is_some_and(|root| ctx.local_states.get(root).is_err()))
+    {
+        *deferred = None;
+    }
+    if pending_load.request.is_none() && pending_load.task.is_none()
+        && let Some((slot, request)) = ctx.script_runtime.storage_load_pending.take()
+        && ctx.script_runtime.owns_request(request)
+    {
+        queue_load(&mut ctx, &mut pending_load, slot, None, Some(request));
+    }
     // Give earlier effects a complete frame to submit their audio players,
     // including on executors which run tasks on the browser's main thread.
     if let Some(request) = pending_load.request.take() {
         redraw.request();
         ctx.clicks.clear();
         ctx.widget_callbacks.clear();
-        pending_load.task =
-            Some(AsyncComputeTaskPool::get().spawn(async move { prepare_load(request) }));
+        pending_load.task = Some(StorageTask::spawn(prepare_load_after_writes(request)));
         return;
     }
     if let Some(task) = pending_load.task.as_mut() {
-        redraw.request();
+        if !hiraku_storage::has_runtime_waker() { redraw.request(); }
         ctx.clicks.clear();
         ctx.widget_callbacks.clear();
-        if let Some(result) = check_ready(task) {
+        if let Some(result) = task.take() {
             pending_load.task = None;
-            ctx.script_runtime.restore_pending = false;
-            match result {
-                Ok((save, runtime)) => {
-                    ctx.script_runtime.apply_restored(runtime);
+            let story_request = pending_load.story_request.take();
+            let generation = pending_load.generation.take().expect("queued load generation");
+            match finish_prepared_load(&mut ctx.script_runtime, generation, story_request, result) {
+                Ok(Some(save)) => {
                     finish_load(&mut ctx, save);
+                    // Wake the next story dispatch even if this storage wake was
+                    // the reactive runner's last frame. It mounts the saved UI.
+                    redraw.request();
                     info!("loaded save slot `{}`", pending_load.slot);
                 }
+                Ok(None) => {}
                 Err(error) => {
-                    crate::script::emit_script_diagnostic(
-                        &format!("failed to restore slot `{}`", pending_load.slot),
-                        &error,
-                    );
+                    let context = format!("failed to restore slot `{}`", pending_load.slot);
+                    if story_request.is_some() {
+                        super::command_runtime::fail_runtime(
+                            &mut ctx.script_runtime, &mut ctx.pending_script_commands, &context, &error,
+                        );
+                    } else {
+                        crate::script::emit_script_diagnostic(&context, &error);
+                    }
                     ctx.frontend.notice = Some(format!(
                         "Failed to load slot {}: {error}",
                         pending_load.slot
@@ -220,37 +472,35 @@ pub fn handle_runtime_menu_buttons(
         ctx.widget_callbacks.clear();
         return;
     }
-    if !crate::storage::storage_ready() {
+    let cleanup_only = matches!(
+        hiraku_storage::runtime_status(), hiraku_storage::RuntimeStorageStatus::Failed(_),
+    );
+    if !crate::storage::storage_ready() || ctx.pending_script_commands.is_preparing() {
         ctx.clicks.clear();
         ctx.widget_callbacks.clear();
-        if matches!(
-            hiraku_storage::runtime_status(),
-            hiraku_storage::RuntimeStorageStatus::Failed(_)
-        ) {
-            deferred.clear();
-        }
-        return;
+        if !cleanup_only { return; }
+        // Failed storage must not strand held input. Only exact parked release
+        // callbacks survive; their native failures still follow normal errors.
+        *deferred = None;
     }
-    if !deferred.is_empty() {
+    if let Some(batch) = deferred.take() {
         redraw.request();
-        let effects = std::mem::take(&mut *deferred);
-        let root = ctx.screen_state.active_root;
-        dispatch_ui_effects(&mut ctx, effects, &mut deferred, &mut pending_load, root);
+        dispatch_ui_effects(&mut ctx, batch.effects, &mut deferred, &mut pending_load, batch.root);
         ctx.clicks.clear();
         ctx.widget_callbacks.clear();
         return;
     }
-    if ctx.shared_state.0.story_input_blocked
-        || ctx
-            .script_runtime
-            .story
-            .as_ref()
-            .is_some_and(|story| story.blocks_ui_input())
-    {
-        // Consume, rather than defer, clicks made behind an unskippable movie.
+    // Disabled input and unskippable movies consume, rather than defer, user
+    // clicks. Scheduled UI callbacks are not input and still run.
+    let user_input = cleanup_only
+        || (ctx.shared_state.0.input_mode.enabled
+            && !ctx
+                .script_runtime
+                .story()
+                .is_some_and(|story| story.blocks_ui_input()));
+    if !user_input {
         ctx.clicks.clear();
         ctx.widget_callbacks.clear();
-        return;
     }
     let mut invocations = Vec::new();
     for click in ctx.clicks.read() {
@@ -315,73 +565,136 @@ pub fn handle_runtime_menu_buttons(
                 .entity(button_entity)
                 .insert(BackgroundColor(ctx.ui_style.choice_button_bg));
         }
-        invocations.push((button.screen_root, button.callback.clone(), Vec::new()));
+        let mut callback = button.callback.clone();
+        if let Some(mods) = &ctx.click_modifiers {
+            callback.modifiers = mods.for_click(click.pointer.id);
+        }
+        invocations.push((button.screen_root, callback, Vec::new(), None, None));
     }
     for request in ctx.widget_callbacks.read() {
-        if ctx.entities.contains(request.entity)
-            && ctx
-                .screen_state
-                .accepts_input(request.root, &ctx.overlay_state)
+        if request.kind == super::widgets::UiCallbackKind::Input
+            && ctx.entities.contains(request.entity)
+            && ctx.screen_state.accepts_input(request.root, &ctx.overlay_state)
         {
             invocations.push((
-                Some(request.root),
-                request.callback.clone(),
-                request.arguments.clone(),
+                Some(request.root), request.callback.clone(), request.arguments.clone(), None, None,
             ));
         }
     }
-    for (root, callback, arguments) in invocations {
-        if let Some(root) = root
-            && !ctx.screen_state.accepts_input(root, &ctx.overlay_state)
-        {
+    if user_input {
+        for request in releases.pending.values() {
+            if request.arguments.as_slice() == [hiraku_script::Value::Bool(false)]
+                && ui_release_is_live(&ctx, request.root, request.entity, &request.callback)
+            {
+                invocations.push((
+                    Some(request.root), request.callback.clone(), request.arguments.clone(), Some(request.entity), None,
+                ));
+            }
+        }
+    }
+    for request in std::mem::take(&mut releases.queued) {
+        if matches!(request.kind, super::widgets::UiCallbackKind::Hover(..)) && (!user_input || cleanup_only) {
+            if !cleanup_only { releases.queued.push(request); }
             continue;
         }
+        invocations.push((
+            Some(request.root), request.callback.clone(), request.arguments.clone(), None, Some(request),
+        ));
+    }
+    let mut queue = invocations.into_iter();
+    'invocations: while let Some((root, mut callback, arguments, release_owner, scheduled)) = queue.next() {
+        if let Some(entity) = release_owner { releases.pending.remove(&entity); }
+        if !callback_is_live(&ctx, root, &callback, release_owner) {
+            // A covered screen's elapsed timer fires once it is on top again.
+            if let Some(request) = scheduled.filter(|request| scheduled_is_live(&ctx, request)) {
+                releases.queued.push(request);
+            }
+            continue;
+        }
+        let elapsed = ctx.host_time.as_ref().map_or(0, |t| t.elapsed().as_nanos());
+        callback.dispatch_time = hiraku_script::ScriptDuration::from_nanos(elapsed.min(i64::MAX as u128) as i64);
         // A callback can change local UI state without emitting a story
         // command. Allow the dependent layout/visual systems to finish too.
         redraw.request();
-        let story_globals = ctx
-            .script_runtime
-            .story
-            .as_ref()
-            .map(|story| story.globals());
+        let story = ctx.script_runtime.story();
         let local_globals = root.and_then(|root| ctx.local_states.get(root).ok());
         let mut globals = std::collections::BTreeMap::new();
         for name in callback.required_globals.iter() {
-            if let Some(value) = local_globals
-                .and_then(|local| local.0.get(name))
-                .or_else(|| story_globals.and_then(|story| story.get(name)))
-            {
-                globals.insert(name.clone(), value.clone());
+            let value = if let Some(value) = local_globals.and_then(|local| local.0.get(name)) {
+                Some(value.clone())
+            } else if let Some(story) = story {
+                match story.export_global(name) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        crate::script::emit_ui_diagnostic(
+                            "UI callback input failed", callback.origin.as_deref(), &error.to_string(),
+                        );
+                        continue 'invocations;
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(value) = value {
+                globals.insert(name.clone(), value);
             }
         }
-        let (effects, updated) = match crate::script::evaluate_ui_callback_with_args(
-            &callback,
-            &globals,
-            &ctx.models,
-            arguments,
+        // Dispatch can precede the model-sync system; sample current host
+        // services here rather than relying on the previous frame's snapshot.
+        ctx.models.set_preferences(&ctx.user_settings);
+        ctx.models.set_countdowns(
+            ctx.script_runtime
+                .story()
+                .map(|story| story.named_countdowns())
+                .unwrap_or_default(),
+        );
+        let (effects, updated) = match crate::script::ui::start_ui_callback_with_args(
+            &callback, &globals, &ctx.models, arguments,
         ) {
-            Ok(result) => result,
+            Ok(crate::script::ui::UiCallbackProgress::Ready(result)) => result,
+            Ok(crate::script::ui::UiCallbackProgress::Io(continuation)) => {
+                let activity = match hiraku_storage::begin_runtime_activity() {
+                    Ok(activity) => activity,
+                    Err(error) => {
+                        crate::script::emit_ui_diagnostic("UI callback failed", callback.origin.as_deref(), &error.to_string());
+                        continue;
+                    }
+                };
+                let worker_activity = match hiraku_storage::begin_runtime_activity() {
+                    Ok(activity) => activity,
+                    Err(error) => {
+                        crate::script::emit_ui_diagnostic("UI callback failed", callback.origin.as_deref(), &error.to_string());
+                        continue;
+                    }
+                };
+                let task = StorageTask::spawn(async move {
+                    let activity = worker_activity;
+                    if !activity.is_current() { return Err("UI callback session was reset".into()); }
+                    let (effects, globals) = continuation.finish().await.map_err(|error| error.to_string())?;
+                    Ok(ComputedUiCallback { effects, globals, activity })
+                });
+                *pending_callback = Some(PendingUiCallback {
+                    task, activity, root, callback, release_owner,
+                    generation: ctx.script_runtime.generation(),
+                });
+                if !hiraku_storage::has_runtime_waker() { redraw.request(); }
+                releases.queued.extend(queue.filter_map(|invocation| invocation.4));
+                return;
+            }
             Err(error) => {
-                crate::script::emit_script_diagnostic("UI callback failed", &error.to_string());
+                crate::script::emit_ui_diagnostic("UI callback failed", callback.origin.as_deref(), &error.to_string());
                 continue;
             }
         };
-        // Accept only this screen's explicitly declared state. No story writeback.
-        if let Some(root) = root
-            && let Ok(mut local) = ctx.local_states.get_mut(root)
-        {
-            for (name, value) in updated {
-                if callback.owned_globals.contains(&name) {
-                    local.0.insert(name, value);
-                }
-            }
-        }
+        commit_callback_globals(&mut ctx, root, &callback, updated);
         dispatch_ui_effects(&mut ctx, effects, &mut deferred, &mut pending_load, root);
         if pending_load.request.is_some() || pending_load.task.is_some() {
             redraw.request();
+            releases.queued.extend(queue.filter_map(|invocation| invocation.4));
             break;
         }
-        if !crate::storage::storage_ready() {
+        if !crate::storage::storage_ready() || ctx.pending_script_commands.is_preparing() {
+            releases.queued.extend(queue.filter_map(|invocation| invocation.4));
             return;
         }
     }
@@ -403,6 +716,7 @@ fn finish_load(ctx: &mut RuntimeMenuContext, mut save: crate::state::SaveGameDat
     );
     ctx.dialogue_history.restore(save.dialogue_history);
     ctx.dialogue_history.restore_records(save.history_records);
+    ctx.dialogue_history.seek.restore(save.seek_points, save.seek_cursor);
     clear_overlay_ui(&mut ctx.commands, &mut ctx.overlay_state);
     clear_screen_ui(&mut ctx.commands, &mut ctx.screen_state);
     restore_frontend_scene(
@@ -420,28 +734,73 @@ fn finish_load(ctx: &mut RuntimeMenuContext, mut save: crate::state::SaveGameDat
         &mut ctx.frontend,
         save.scene,
     );
+    ctx.script_runtime.synchronize_input_mode(&ctx.shared_state.0.input_mode);
+}
+
+fn queue_load(
+    ctx: &mut RuntimeMenuContext,
+    pending_load: &mut PendingSaveLoad,
+    slot: String,
+    history: Option<Result<crate::state::SaveGameData, String>>,
+    story_request: Option<ScriptRequestId>,
+) {
+    ctx.script_runtime.synchronize_input_mode(&ctx.shared_state.0.input_mode);
+    let program = ctx.script_runtime.retained_story().map(|story| story.entry_program());
+    pending_load.slot = slot.clone();
+    pending_load.story_request = story_request;
+    pending_load.generation = Some(ctx.script_runtime.generation());
+    ctx.script_runtime.restore_pending = true;
+    pending_load.request = Some(SaveLoadRequest {
+        slot, history, program,
+        vfs: ctx.vfs.clone(),
+        settings: ctx.user_settings.clone(),
+    });
 }
 
 fn dispatch_ui_effects(
     ctx: &mut RuntimeMenuContext,
     effects: Vec<crate::ui::UiEffect>,
-    deferred: &mut Vec<crate::ui::UiEffect>,
+    deferred: &mut Option<DeferredUiEffects>,
     pending_load: &mut PendingSaveLoad,
     root: Option<Entity>,
 ) {
-    if !crate::storage::storage_ready() {
-        deferred.extend(effects);
+    if effects.is_empty() { return; }
+    if !crate::storage::storage_ready() || ctx.pending_script_commands.is_preparing() {
+        *deferred = Some(DeferredUiEffects { effects, root, generation: ctx.script_runtime.generation(),
+            storage_failure_serial: ctx.script_runtime.ui_storage_failure_serial });
         return;
     }
     let mut effects = effects.into_iter();
     while let Some(effect) = effects.next() {
         match &effect {
+            crate::ui::UiEffect::Exit => {
+                ctx.pending_script_commands.enqueue_host(ScriptCommand::Runtime(RuntimeCommand::Exit));
+                break;
+            }
+            crate::ui::UiEffect::PlayVoice { name, .. } | crate::ui::UiEffect::PlayGuide { name } => {
+                let Some(voice) = ctx.audio.as_deref().and_then(|audio| audio.resolve_voice(name)) else {
+                    let message = format!("Voice `{name}` is not defined");
+                    crate::script::emit_script_diagnostic("UI voice playback failed", &message);
+                    ctx.frontend.notice = Some(message);
+                    continue;
+                };
+                let path = voice.path.clone();
+                let command = if let crate::ui::UiEffect::PlayVoice { volume, .. } = &effect {
+                    crate::script::story::AudioCommand::PlayVoice {
+                        path, volume: *volume, mode: crate::script::story::VoicePlaybackMode::Replay,
+                        animation_id: None,
+                    }
+                } else { crate::script::story::AudioCommand::PlayGuide { path } };
+                ctx.pending_script_commands.enqueue(ScriptCommand::Audio(command));
+            }
             crate::ui::UiEffect::StopVoice => {
-                finish_all_voices(&mut ctx.commands, &mut ctx.animations, &mut ctx.voice_state);
+                ctx.pending_script_commands.enqueue(ScriptCommand::Audio(
+                    crate::script::story::AudioCommand::StopVoice,
+                ));
             }
             crate::ui::UiEffect::VoicePaused(paused) => {
                 ctx.pending_script_commands.enqueue(ScriptCommand::Audio(
-                    crate::script::AudioCommand::VoicePaused(*paused),
+                    crate::script::story::AudioCommand::VoicePaused(*paused),
                 ));
             }
             crate::ui::UiEffect::SetPreference(change) => {
@@ -451,25 +810,29 @@ fn dispatch_ui_effects(
             }
             crate::ui::UiEffect::SetAutoDialogue(enabled) => {
                 if *enabled
-                    && (!ctx.shared_state.0.input_permissions.auto
-                        || ctx.shared_state.0.story_input_blocked)
+                    && (!ctx.shared_state.0.input_mode.permissions.auto
+                        || !ctx.shared_state.0.input_mode.enabled)
                 {
                     continue;
                 }
-                ctx.pending_script_commands.enqueue(ScriptCommand::Settings(
-                    SettingsCommand::AutoDialogue(*enabled),
-                ));
+                ctx.dialogue_state.select_auto(&mut ctx.shared_state.0.input_mode, *enabled);
+                if *enabled && let Some(pacing) = ctx.pacing.as_mut() {
+                    pacing.stop();
+                }
             }
             crate::ui::UiEffect::SetFastForward(enabled) => {
                 if *enabled
-                    && (!ctx.shared_state.0.input_permissions.fast_forward
-                        || ctx.shared_state.0.story_input_blocked)
+                    && (!ctx.shared_state.0.input_mode.permissions.fast_forward
+                        || !ctx.shared_state.0.input_mode.enabled)
                 {
                     continue;
                 }
-                ctx.pending_script_commands.enqueue(ScriptCommand::Settings(
-                    SettingsCommand::FastForward(*enabled),
-                ));
+                if *enabled {
+                    ctx.dialogue_state.select_fast_forward(&mut ctx.shared_state.0.input_mode, true);
+                    ctx.script_runtime.synchronize_input_mode(&ctx.shared_state.0.input_mode);
+                } else {
+                    ctx.interrupt_fast_forward();
+                }
             }
             crate::ui::UiEffect::SetVolume { channel, value } => {
                 ctx.pending_script_commands.enqueue(ScriptCommand::Settings(
@@ -485,38 +848,87 @@ fn dispatch_ui_effects(
                 ctx.effects
                     .write(super::screen_ui::UiEffectMessage(effect.clone(), root));
             }
-            crate::ui::UiEffect::Save { slot } => {
-                if let Err(error) = save_runtime_slot(
-                    slot,
+            crate::ui::UiEffect::Save { slot } | crate::ui::UiEffect::SaveTitled { slot, .. } => {
+                let title = match &effect {
+                    crate::ui::UiEffect::SaveTitled { title, .. } => title.clone(),
+                    _ => String::new(),
+                };
+                if let Err(error) = crate::scene::save_preview::request_runtime_save(
+                    &mut ctx.commands,
+                    slot.to_owned(),
+                    title,
                     &ctx.script_runtime,
-                    &ctx.shared_state,
                     if ctx.screen_state.active_root.is_some() {
-                        &ctx.preview.png
+                        ctx.preview.png.clone()
                     } else {
-                        &[]
+                        Vec::new()
                     },
-                    &ctx.dialogue_history,
                 ) {
-                    warn!("failed to save slot `{slot}`: {error}");
+                    crate::script::emit_script_diagnostic(&format!("UI failed to save slot `{slot}`"), &error.to_string());
                     ctx.frontend.notice = Some(format!("Failed to save slot {slot}: {error}"));
                     break;
                 }
-                ctx.models.invalidate_service("storage");
+            }
+            crate::ui::UiEffect::SetSlotComment { slot, comment } => {
+                if let Err(error) = super::save_preview::queue_comment(&mut ctx.commands, slot.clone(), comment.clone()) {
+                    let message = format!("Failed to update comment on slot {slot}: {error}");
+                    crate::script::emit_script_diagnostic("UI save comment failed", &message);
+                    ctx.frontend.notice = Some(message);
+                    break;
+                }
             }
             crate::ui::UiEffect::DeleteSave { slot } => {
-                let result = crate::storage::delete_save_slot(slot);
-                ctx.models.invalidate_service("storage");
+                let result = super::save_preview::queue_delete(&mut ctx.commands, slot.to_owned(), None);
                 if let Err(error) = result {
-                    warn!("failed to delete slot `{slot}`: {error}");
+                    crate::script::emit_script_diagnostic(&format!("UI failed to delete slot `{slot}`"), &error.to_string());
                     ctx.frontend.notice = Some(format!("Failed to delete slot {slot}: {error}"));
+                    break;
+                }
+            }
+            crate::ui::UiEffect::TransferSave { operation, source, destination } => {
+                if let Err(error) = super::save_preview::queue_transfer(
+                    &mut ctx.commands, *operation, source.to_owned(), destination.to_owned(),
+                ) {
+                    let message = format!("Failed to transfer save slot {source} to {destination}: {error}");
+                    crate::script::emit_script_diagnostic("UI slot transfer failed", &message);
+                    ctx.frontend.notice = Some(message);
+                    break;
+                }
+            }
+            crate::ui::UiEffect::RollbackScene { id } => {
+                let [scene, choice, ..] = ctx.dialogue_history.seek.available(
+                    &ctx.script_runtime, &ctx.shared_state.0, &ctx.user_settings);
+                if (scene || choice) && let Some(save) = ctx.dialogue_history.listed_save(*id) {
+                    queue_load(ctx, pending_load, format!("scene:{id}"), Some(Ok(save)), None);
+                    break;
+                }
+            }
+            crate::ui::UiEffect::PreviousCheckpoint(kind) => {
+                let [scene, choice, ..] = ctx.dialogue_history.seek.available(
+                    &ctx.script_runtime, &ctx.shared_state.0, &ctx.user_settings);
+                if match kind { crate::state::SeekKind::Scene => scene, crate::state::SeekKind::Choice => choice }
+                    && let Some(save) = ctx.dialogue_history.previous_save(*kind) {
+                    queue_load(ctx, pending_load, format!("previous:{kind:?}"), Some(Ok(save)), None);
+                    break;
+                }
+            }
+            crate::ui::UiEffect::NextCheckpoint(kind) => {
+                if ctx.dialogue_history.seek.available(&ctx.script_runtime, &ctx.shared_state.0, &ctx.user_settings)[2] {
+                    ctx.interrupt_fast_forward();
+                    ctx.dialogue_state.select_auto(&mut ctx.shared_state.0.input_mode, false);
+                    ctx.script_runtime.synchronize_input_mode(&ctx.shared_state.0.input_mode);
+                    ctx.dialogue_history.seek.forward = Some(*kind);
+                    // Admission is possible only at a dialogue wait; these are
+                    // player-owned menu/confirmation screens, never a story reply.
+                    clear_screen_ui(&mut ctx.commands, &mut ctx.screen_state);
                     break;
                 }
             }
             effect @ (crate::ui::UiEffect::Load { .. }
             | crate::ui::UiEffect::HistoryRollback { .. }) => {
                 if matches!(effect, crate::ui::UiEffect::HistoryRollback { .. })
-                    && (!ctx.shared_state.0.input_permissions.rollback
-                        || ctx.shared_state.0.story_input_blocked)
+                    && (!ctx.shared_state.0.input_mode.permissions.rollback
+                        || !ctx.shared_state.0.input_mode.enabled)
                 {
                     continue;
                 }
@@ -532,66 +944,54 @@ fn dispatch_ui_effects(
                     ),
                     _ => unreachable!(),
                 };
-                let program = ctx.script_runtime.story.as_ref().and_then(|story| {
-                    ctx.script_runtime
-                        .current_script
-                        .as_deref()
-                        .and_then(|path| story.program_for_path(path))
-                });
-                pending_load.slot = slot.clone();
-                ctx.script_runtime.restore_pending = true;
-                pending_load.request = Some(SaveLoadRequest {
-                    slot,
-                    history,
-                    program,
-                    vfs: ctx.vfs.clone(),
-                    settings: ctx.user_settings.clone(),
-                });
+                queue_load(ctx, pending_load, slot, history, None);
                 // Earlier audio messages can now reach Bevy's playback systems
                 // without waiting for disk I/O, checkpoint decoding or replay.
                 break;
             }
             crate::ui::UiEffect::OpenUi {
-                role,
+                target,
                 origin,
                 arguments,
             } => {
-                let target = ctx
-                    .script_runtime
-                    .ui_registry
-                    .get(role)
-                    .cloned()
-                    .unwrap_or_else(|| ctx.vfs.0.resolve_path(origin.as_deref(), role));
-                match super::command_runtime::evaluate_ui_at_with_arguments(
-                    &target,
-                    &ctx.script_runtime,
-                    &ctx.vfs,
-                    &ctx.user_settings,
-                    Some(&ctx.textures),
-                    Some(&ctx.terms),
-                    ctx.models
-                        .roots()
-                        .map(|(name, value)| (name.to_owned(), value.clone()))
-                        .collect(),
-                    arguments,
+                let target = match target.resolve(&ctx.script_runtime.ui_registry, origin.as_deref()) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        crate::script::emit_ui_diagnostic("UI binding missing", origin.as_deref(), &error);
+                        continue;
+                    }
+                };
+                match super::command_runtime::UiInput::capture(
+                    &target, &ctx.script_runtime, &ctx.vfs, &ctx.user_settings,
+                    &ctx.models,
+                    Some(&ctx.textures), Some(&ctx.terms),
+                    ctx.models.roots().map(|(name, value)| (name.to_owned(), value.clone())).collect(),
+                    Some(arguments.clone()),
                 ) {
-                    Ok(screen) => {
-                        ctx.pending_script_commands.enqueue(ScriptCommand::Ui(
-                            UiCommand::ShowScreen {
-                                screen,
-                                done: None,
-                                push: true,
-                            },
-                        ));
+                    Ok(input) => {
+                        ctx.pending_script_commands.enqueue_ui(input,
+                            super::command_runtime::UiPlacement::Screen { done: None, push: true },
+                            super::command_runtime::UiFailure::Input { description: format!("failed to open UI `{target}`"), root });
                     }
                     Err(error) => crate::script::emit_script_diagnostic(
-                        &format!("failed to open UI role `{role}`"),
-                        &error.to_string(),
-                    ),
+                        &format!("failed to open UI `{target}`"), &error),
                 }
             }
             crate::ui::UiEffect::CloseUi { value } | crate::ui::UiEffect::CompleteUi { value } => {
                 let complete = matches!(&effect, crate::ui::UiEffect::CompleteUi { .. });
+                if ctx.screen_state.closing_root.is_some() { continue; }
+                ctx.script_runtime.synchronize_input_mode(&ctx.shared_state.0.input_mode);
+                let request = ctx.screen_state.waiting.or_else(|| {
+                    complete.then(|| ctx.screen_state.stack.iter().rev().find_map(|(_, request)| *request)).flatten()
+                });
+                if let Some(request) = request {
+                    let valid = ctx.script_runtime.story_mut().is_some_and(|story| story.prepare_ui_response(request, value));
+                    if !valid {
+                        crate::script::emit_script_diagnostic("UI result rejected",
+                            "result does not match the active modal invocation; the screen remains open");
+                        continue;
+                    }
+                }
                 if let Some(root) = ctx.screen_state.active_root {
                     if ctx.fades.contains(root) {
                         if ctx.screen_state.closing_root.is_none() {
@@ -621,29 +1021,61 @@ fn dispatch_ui_effects(
                 {
                     journal.complete = false;
                 }
-                ctx.pending_script_commands.enqueue(ScriptCommand::Runtime(
+                ctx.pending_script_commands.enqueue_host(ScriptCommand::Runtime(
                     RuntimeCommand::Navigate {
                         request: navigation.clone(),
                         program: None,
                     },
                 ));
             }
+            crate::ui::UiEffect::SuppressShortcut { name, duration } => {
+                let Some(chord) = crate::input::shortcut::Chord::parse(name) else {
+                    crate::script::emit_script_diagnostic("UI input rejected", &format!("unknown shortcut `{name}`"));
+                    continue;
+                };
+                if let Some(clock) = &ctx.host_time {
+                    let now = clock.elapsed();
+                    let blocks = &mut ctx.screen_state.shortcut_blocks;
+                    blocks.retain(|(key, until)| *key != chord && *until >= now);
+                    if duration.as_nanos() > 0 {
+                        blocks.push((chord, now.saturating_add(std::time::Duration::from_nanos(duration.as_nanos() as u64))));
+                    }
+                }
+            }
+            crate::ui::UiEffect::HideInterface => {
+                let input = &ctx.shared_state.0.input_mode;
+                if input.enabled && input.permissions.visibility
+                    && ctx.screen_state.active_root.is_none() && ctx.screen_state.pending_root.is_none()
+                    && ctx.choice_state.waiting.is_none()
+                {
+                    ctx.interrupt_fast_forward();
+                    ctx.screen_state.interface_hidden = true;
+                }
+            }
             crate::ui::UiEffect::NextDialogue => {
-                if ctx.shared_state.0.story_input_blocked
-                    || !ctx.shared_state.0.input_permissions.advance
+                if !ctx.shared_state.0.input_mode.enabled
+                    || !ctx.shared_state.0.input_mode.permissions.advance
                 {
                     continue;
                 }
-                advance_dialogue(
+                let advanced = advance_dialogue(
                     &mut ctx.dialogue_state,
                     &mut ctx.animations,
                     &mut ctx.dialogue_chars,
                     &mut ctx.responses,
                 );
+                if advanced && ctx.shared_state.0.reading.is_none()
+                    && super::dialogue::cut_page_voice(&ctx.user_settings, ctx.dialogue_state.auto_enabled) {
+                    super::audio_runtime::finish_all_voices(&mut ctx.commands, &mut ctx.animations, &mut ctx.voice_state);
+                }
             }
         }
-        if !crate::storage::storage_ready() {
-            deferred.extend(effects);
+        if !crate::storage::storage_ready() || ctx.pending_script_commands.is_preparing() {
+            let effects: Vec<_> = effects.collect();
+            if !effects.is_empty() {
+                *deferred = Some(DeferredUiEffects { effects, root, generation: ctx.script_runtime.generation(),
+                    storage_failure_serial: ctx.script_runtime.ui_storage_failure_serial });
+            }
             break;
         }
     }
@@ -666,9 +1098,109 @@ fn restore_image_source(
 mod tests {
     use super::*;
 
+    fn synthetic_vfs() -> VfsResource {
+        VfsResource(crate::vfs::HdpVfs::new_with_config_and_store(
+            std::path::PathBuf::new(), "settings.hson", "startup.hks",
+            crate::vfs::HdpArchiveStore::default(),
+        ).into())
+    }
+
+    fn loading_runtime(slot: &str) -> (ScriptRuntimeState, ScriptRequestId) {
+        let code = crate::script::story::compile_story_bytecode("storage-load.hks", &format!(
+            "storage.load({slot:?}); log(\"obsolete execution\")",
+        )).unwrap();
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(StoryRuntime::new(code).unwrap());
+        let Some(crate::script::story::StoryRuntimeEvent::TaskEffect {
+            instance, effect: crate::script::capabilities::StoryEffect::LoadSlot(_), ..
+        }) = runtime.story_mut().unwrap().step().unwrap() else { panic!("native load boundary") };
+        let request = runtime.register_effect_request(instance).unwrap();
+        runtime.restore_pending = true;
+        (runtime, request)
+    }
+
+    #[test]
+    fn story_load_commits_prepared_fixture_without_resuming_obsolete_or_cancelled_execution() {
+        let program = crate::script::story::compile_story_fixture(
+            "memory://storage-restored.hks", "log(\"checkpoint\"); log(\"loaded execution\")", &[],
+        ).unwrap();
+        let mut saved = ScriptRuntimeState::default();
+        saved.start_story(StoryRuntime::new(program.clone()).unwrap());
+        assert!(matches!(saved.story_mut().unwrap().step().unwrap(),
+            Some(crate::script::story::StoryRuntimeEvent::Effect(crate::script::capabilities::StoryEffect::Log(_)))));
+        let data = crate::script::story::capture_runtime_save(
+            &saved, &SceneSharedState::default(),
+        ).unwrap();
+        let slot = format!("storage-load-{}", uuid::Uuid::new_v4().simple());
+        crate::storage::write_save_data_to_root(&crate::storage::save_root_path(), &slot, &data).unwrap();
+        let prepare = || prepare_load(SaveLoadRequest {
+            slot: slot.clone(), history: None, vfs: synthetic_vfs(),
+            settings: UserSettings::default(), program: Some(program.clone()),
+        });
+        let (mut live, owner) = loading_runtime(&slot);
+        let generation = live.generation();
+        let prepared = prepare();
+        assert!(live.restore_pending);
+        assert!(live.owns_request(owner));
+        assert_eq!(live.story_mut().unwrap().step().unwrap(), None);
+        assert!(finish_prepared_load(&mut live, generation, Some(owner), prepared).unwrap().is_some());
+        assert!(!live.restore_pending);
+        assert!(!live.owns_request(owner));
+        live.accept_response(ScriptResponseMessage { request: owner, response: ScriptResponse::Continue });
+        assert!(live.response_inbox.is_empty());
+        assert!(matches!(live.story_mut().unwrap().step().unwrap(),
+            Some(crate::script::story::StoryRuntimeEvent::Effect(crate::script::capabilities::StoryEffect::Log(value)))
+                if value == "loaded execution"));
+
+        let (mut cancelled, stale_owner) = loading_runtime(&slot);
+        let cancelled_generation = cancelled.generation();
+        let prepared = prepare();
+        cancelled.start_story(StoryRuntime::new(program.clone()).unwrap());
+        assert!(finish_prepared_load(&mut cancelled, cancelled_generation, Some(stale_owner), prepared).unwrap().is_none());
+        assert!(matches!(cancelled.story_mut().unwrap().step().unwrap(),
+            Some(crate::script::story::StoryRuntimeEvent::Effect(crate::script::capabilities::StoryEffect::Log(value)))
+                if value == "checkpoint"));
+        let (mut ui_caller, _) = loading_runtime(&slot);
+        let ui_generation = ui_caller.generation();
+        let prepared = prepare();
+        ui_caller.start_story(StoryRuntime::new(program).unwrap());
+        assert!(finish_prepared_load(&mut ui_caller, ui_generation, None, prepared).unwrap().is_none());
+        assert!(matches!(ui_caller.story_mut().unwrap().step().unwrap(),
+            Some(crate::script::story::StoryRuntimeEvent::Effect(crate::script::capabilities::StoryEffect::Log(value)))
+                if value == "checkpoint"));
+        crate::storage::delete_save_slot(&slot).unwrap();
+    }
+
+    #[test]
+    fn failed_story_load_retains_failure_ownership_while_ui_load_preserves_its_caller() {
+        let slot = format!("missing-storage-load-{}", uuid::Uuid::new_v4().simple());
+        let prepare = || prepare_load(SaveLoadRequest {
+            slot: slot.clone(), history: None, vfs: synthetic_vfs(),
+            settings: UserSettings::default(), program: None,
+        });
+        let (mut story, owner) = loading_runtime(&slot);
+        let generation = story.generation();
+        assert!(finish_prepared_load(&mut story, generation, Some(owner), prepare()).is_err());
+        assert!(story.is_failed());
+        assert!(story.retained_story().is_some());
+        assert!(story.story_mut().is_none());
+        assert!(!story.restore_pending);
+        assert!(!story.owns_request(owner));
+        story.accept_response(ScriptResponseMessage { request: owner, response: ScriptResponse::Continue });
+        assert!(story.response_inbox.is_empty());
+
+        let (mut ui_caller, pending) = loading_runtime(&slot);
+        let generation = ui_caller.generation();
+        assert!(finish_prepared_load(&mut ui_caller, generation, None, prepare()).is_err());
+        assert!(!ui_caller.is_failed());
+        assert!(!ui_caller.restore_pending);
+        assert!(ui_caller.owns_request(pending));
+        assert_eq!(ui_caller.story_mut().unwrap().step().unwrap(), None);
+    }
+
     #[test]
     fn load_callback_emits_sound_before_requesting_session_restore() {
-        let screen = crate::script::evaluate_ui_component_named_with_args(
+        let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://slots.ui.hks",
             r#"
                 import ui.widgets.*
@@ -676,16 +1208,16 @@ mod tests {
                     button { text("Load") }.onClick { sfx("ui/load"); storage.load("alice") }
                 }
             "#,
-            crate::script::ui_runtime::UiContext::default(),
+            crate::script::ui::UiContext::default(),
             &TextureCatalog::default(),
             &TermCatalog::default(),
-            &[],
+            &[StoredValue::Map(BTreeMap::new())],
         )
         .expect("compile load button");
         let crate::ui::ScreenNode::Button(button) = &screen.children[0] else {
             panic!("expected button");
         };
-        let (effects, _) = crate::script::evaluate_ui_callback_with_args(
+        let (effects, _) = crate::script::ui::evaluate_ui_callback_with_args(
             button.on_click.as_ref().expect("click callback"),
             &Default::default(),
             &crate::ui::UiModels::default(),
@@ -717,6 +1249,49 @@ mod tests {
             assert_eq!(image.rect, rect);
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn load_waits_for_previously_accepted_save_preparation_and_publication() {
+        const CHILD: &str = "HIRAKU_ORDERED_LOAD_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "scene::runtime_menu::tests::load_waits_for_previously_accepted_save_preparation_and_publication", "--nocapture"])
+                .env(CHILD, "1").status().unwrap().success());
+            return;
+        }
+        let original = std::env::current_dir().unwrap();
+        let root = std::env::temp_dir().join(format!("hiraku-ordered-load-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        hiraku_storage::initialize_runtime("ordered-load", Vec::new());
+        let program = crate::script::story::compile_story_fixture(
+            "memory://ordered-load.hks", "log(\"checkpoint\"); log(\"newly saved execution\")", &[],
+        ).unwrap();
+        let mut saved = ScriptRuntimeState::default();
+        saved.start_story(StoryRuntime::new(program.clone()).unwrap());
+        assert!(matches!(saved.story_mut().unwrap().step().unwrap(),
+            Some(crate::script::story::StoryRuntimeEvent::Effect(crate::script::capabilities::StoryEffect::Log(_)))));
+        let data = crate::script::story::capture_runtime_save(&saved, &SceneSharedState::default()).unwrap();
+        let (mut live, owner) = loading_runtime("ordered");
+        let generation = live.generation();
+        let preparation = hiraku_storage::begin_runtime_activity().unwrap();
+        let mut load = Box::pin(prepare_load_after_writes(SaveLoadRequest {
+            slot: "ordered".into(), history: None, vfs: synthetic_vfs(),
+            settings: UserSettings::default(), program: Some(program),
+        }));
+        assert!(futures_lite::future::block_on(futures_lite::future::poll_once(&mut load)).is_none(),
+            "the load must not read the still-missing slot before accepted preparation publishes it");
+        crate::storage::write_save_data_to_root(&crate::storage::save_root_path(), "ordered", &data).unwrap();
+        drop(preparation);
+        let result = futures_lite::future::block_on(load);
+        assert!(finish_prepared_load(&mut live, generation, Some(owner), result).unwrap().is_some());
+        assert!(matches!(live.story_mut().unwrap().step().unwrap(),
+            Some(crate::script::story::StoryRuntimeEvent::Effect(crate::script::capabilities::StoryEffect::Log(value)))
+                if value == "newly saved execution"));
+        std::env::set_current_dir(original).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -724,7 +1299,7 @@ fn abort_runtime_waiters(
     commands: &mut Commands,
     waits: &mut PendingWaits,
     dialogue_state: &mut DialogueState,
-    choice_state: &mut ChoiceState,
+    choice_state: &mut SceneChoiceState,
     screen_state: &mut ScreenUiState,
     pending_script_commands: &mut PendingScriptCommands,
     pending_characters: &mut PendingCharacterShows,
@@ -743,3 +1318,9 @@ fn abort_runtime_waiters(
     animations.waits.clear();
     finish_all_voices(commands, animations, voice_state);
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod callback_runtime_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod scheduled_callback_tests;

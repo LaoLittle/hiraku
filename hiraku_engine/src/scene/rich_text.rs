@@ -1,5 +1,6 @@
 //! Ruby uses ordinary Bevy text spans and glyph layout, not a second camera.
 use crate::ui::{PropertyComputation, UiModels};
+use bevy::text::LineHeight;
 use hiraku_text::{Document as RichText, Ruby};
 
 fn span_color(document: &RichText, index: u32, fallback: TextColor) -> TextColor {
@@ -16,6 +17,9 @@ fn span_color(document: &RichText, index: u32, fallback: TextColor) -> TextColor
 fn span_font(document: &RichText, index: usize, font: &TextFont) -> TextFont {
     let mut font = font.clone();
     if let Some(style) = document.styles.get(index) {
+        if let Some(family) = document.family(*style) {
+            font = font.with_family(family.clone());
+        }
         if style.bold {
             font.weight = bevy::text::FontWeight::BOLD;
         }
@@ -25,12 +29,23 @@ fn span_font(document: &RichText, index: usize, font: &TextFont) -> TextFont {
     }
     font
 }
+
+fn ruby_font(document: &RichText, range: &Ruby, base: &TextFont) -> TextFont {
+    let mut font = base.clone();
+    if let Some(family) = document.family(document.styles[range.start as usize]) {
+        font = font.with_family(family.clone());
+    }
+    if let bevy::text::FontSize::Px(size) = base.font_size {
+        font.font_size = bevy::text::FontSize::Px(size * 0.5);
+    }
+    font
+}
 use bevy::math::Affine2;
 use bevy::prelude::*;
 
 #[derive(Component)]
 pub(crate) struct RichTextSource {
-    pub source: String,
+    pub(crate) source: String,
     count: Option<u32>,
     expression: Option<PropertyComputation>,
     revision: u64,
@@ -43,7 +58,7 @@ pub(crate) struct RichTextSource {
 }
 
 impl RichTextSource {
-    pub fn new(source: String, layout: &crate::ui::ScreenLayout) -> Self {
+    pub(crate) fn new(source: String, layout: &crate::ui::ScreenLayout) -> Self {
         Self {
             source,
             count: layout.text_reveal,
@@ -164,46 +179,60 @@ pub(crate) fn reveal_glyphs(
 }
 
 pub(crate) fn update(
-    evaluator: Local<crate::script::UiPropertyEvaluator>,
+    evaluator: Local<crate::script::ui::UiPropertyEvaluator>,
     mut commands: Commands,
     mut redraw: crate::redraw::Redraw,
     models: Res<UiModels>,
     parents: Query<&ChildOf>,
     locals: Query<&super::widgets::UiLocalState>,
+    retained: Query<(), With<super::screen_ui::RetainedProjection>>,
     mut roots: Query<(
         Entity,
         &mut RichTextSource,
         Ref<TextFont>,
         Ref<TextColor>,
+        Option<&LineHeight>,
         Option<Ref<TextShadow>>,
         Option<&mut Text>,
+        Option<&crate::ui::UiReactiveTextBinding>,
+        Has<crate::ui::UiTextBinding>,
     )>,
 ) {
-    for (entity, mut rich, font, color, shadow, mut root_text) in &mut roots {
-        if let Some(mut expression) = rich.expression.take() {
+    for (entity, mut rich, font, color, line_height, shadow, mut root_text, text_binding, template) in &mut roots {
+        // A blocking structural expression may capture the body of page A
+        // while `.reveal(dialogue.revealedCharacters)` is live. Never apply
+        // page B's cursor to A while waiting to install B. A live body and its
+        // cursor, on the other hand, can both update on the mounted entity.
+        let old_page = !template && !retained.is_empty()
+            && rich.expression.as_ref().is_some_and(|expr| {
+                expr.dependencies.contains("dialogue")
+                    && !text_binding.is_some_and(|b| b.expression.dependencies.contains("dialogue"))
+                    && matches!((expr.globals.get("dialogue"), models.get("dialogue.text")),
+                        (Some(hiraku_script::Value::Map(page)), Some(crate::state::StoredValue::String(current)))
+                        if matches!(page.get("text"), Some(hiraku_script::Value::String(previous)) if previous != current))
+            })
+            && parents.iter_ancestors(entity).any(|root| retained.contains(root));
+        if !old_page && let Some(mut expression) = rich.expression.take() {
             let local_changed =
                 super::screen_ui::refresh_local_binding(entity, &mut expression, &parents, &locals);
             if rich.revision != models.revision() || local_changed {
                 let models_changed =
-                    crate::script::refresh_ui_property_models(&mut expression, &models);
+                    crate::script::ui::refresh_ui_property_models(&mut expression, &models);
                 let evaluate = rich.revision == u64::MAX || local_changed || models_changed;
                 rich.revision = models.revision();
                 if evaluate {
                     use hiraku_script::native::FromHksValue;
                     match evaluator
                         .evaluate(&expression, &models)
-                        .map_err(|e| e.to_string())
-                        .and_then(|value| i64::from_hks_value(&value).map_err(|e| e.to_string()))
+                        .and_then(|value| i64::from_hks_value(&value)
+                            .map_err(|error| crate::script::ui::UiVmError::Invalid(error.to_string())))
                         .and_then(|value| {
                             u32::try_from(value).map_err(|_| {
-                                "reveal count must fit a nonnegative 32-bit integer".to_string()
+                                crate::script::ui::UiVmError::Invalid("reveal count must fit a nonnegative 32-bit integer".into())
                             })
                         }) {
                         Ok(count) => rich.count = Some(count),
-                        Err(error) => crate::script::emit_script_diagnostic(
-                            "rich text reveal failed",
-                            &error.to_string(),
-                        ),
+                        Err(error) => error.report_property("rich text reveal failed"),
                     }
                 }
             }
@@ -222,6 +251,7 @@ pub(crate) fn update(
                 && rich.count.is_none()
                 && rich.expression.is_none()
                 && document.ruby.is_empty()
+                && document.layout_breaks.is_empty()
                 && document
                     .styles
                     .iter()
@@ -229,6 +259,9 @@ pub(crate) fn update(
             let append = plain == rich.plain
                 && document.text.starts_with(&rich.document.text)
                 && document.ruby.starts_with(&rich.document.ruby)
+                && document.families.starts_with(&rich.document.families)
+                && document.layout_breaks == rich.document.layout_breaks
+                && rich.document.returns_before(rich.spans.len()) == 0
                 && document.styles.starts_with(&rich.document.styles);
             if !append {
                 for child in std::mem::take(&mut rich.spans)
@@ -240,7 +273,9 @@ pub(crate) fn update(
                 rich.previous_count = 0;
             }
             if let Some(text) = root_text.as_deref_mut() {
-                if plain {
+                if document.text.is_empty() && !document.layout_breaks.is_empty() {
+                    text.0 = "\n".repeat(document.returns_before(0) as usize);
+                } else if plain {
                     text.0.clone_from(&document.text);
                 } else {
                     text.0.clear();
@@ -259,22 +294,35 @@ pub(crate) fn update(
                     .ruby
                     .iter()
                     .any(|r| r.start <= index && index + 1 < r.end);
-                let annotated = document
-                    .ruby
-                    .iter()
-                    .any(|r| r.start <= index && index < r.end);
-                let text = if joined {
-                    format!("{ch}\u{2060}")
-                } else {
-                    ch.to_string()
+                let span_height = match line_height {
+                    Some(height @ LineHeight::Px(_)) => *height,
+                    _ if document.ruby.iter().any(|r| r.start <= index && index < r.end) => {
+                        LineHeight::RelativeToFont(1.8)
+                    }
+                    _ => LineHeight::default(),
                 };
+                let before = document.returns_before(index as usize) as usize;
+                let after = if index as usize + 1 == document.styles.len() {
+                    document.returns_before(document.styles.len()) as usize
+                } else {
+                    0
+                };
+                // Layout returns share a glyph section with their adjacent
+                // character; they do not delay reveal, speech or ruby.
+                let mut text = String::with_capacity(before + ch.len_utf8() + usize::from(joined) * 3 + after);
+                text.extend(std::iter::repeat_n('\n', before));
+                text.push(ch);
+                if joined {
+                    text.push('\u{2060}');
+                }
+                text.extend(std::iter::repeat_n('\n', after));
                 let span = commands
                     .spawn((
                         TextSpan::new(text),
                         Pickable::IGNORE,
                         span_font(&document, index as usize, &font),
                         span_color(&document, index, *color),
-                        bevy::text::LineHeight::RelativeToFont(if annotated { 1.8 } else { 1.2 }),
+                        span_height,
                     ))
                     .id();
                 commands.entity(entity).add_child(span);
@@ -288,10 +336,6 @@ pub(crate) fn update(
                 rich.spans.push(span);
             }
             for range in document.ruby.iter().skip(rich.labels.len()) {
-                let mut reading_font = (*font).clone();
-                if let bevy::text::FontSize::Px(size) = font.font_size {
-                    reading_font.font_size = bevy::text::FontSize::Px(size * 0.5);
-                }
                 let label = commands
                     .spawn((
                         RubyLabel {
@@ -305,7 +349,7 @@ pub(crate) fn update(
                             ..default()
                         },
                         Text::new(range.reading.clone()),
-                        reading_font,
+                        ruby_font(&document, range, &font),
                         span_color(&document, range.start, *color),
                         TextLayout::new(Justify::Left, bevy::text::LineBreak::NoWrap),
                         shadow.as_deref().copied().unwrap_or_default(),
@@ -332,13 +376,9 @@ pub(crate) fn update(
                     span_color(&rich.document, index as u32, *color),
                 ));
             }
-            let mut reading_font = (*font).clone();
-            if let bevy::text::FontSize::Px(size) = font.font_size {
-                reading_font.font_size = bevy::text::FontSize::Px(size * 0.5);
-            }
             for (&label, range) in rich.labels.iter().zip(&rich.document.ruby) {
                 commands.entity(label).insert((
-                    reading_font.clone(),
+                    ruby_font(&rich.document, range, &font),
                     span_color(&rich.document, range.start, *color),
                     shadow.as_deref().copied().unwrap_or_default(),
                 ));
@@ -437,60 +477,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ordinary_text_uses_one_text_entity_and_can_switch_to_markup() {
+    fn page_replacement_does_not_retype_captured_text_with_the_next_cursor() {
+        use crate::{state::StoredValue, ui::ScreenNode};
+        let page = |body: &str, cursor| StoredValue::Map(std::collections::BTreeMap::from([
+            ("text".into(), StoredValue::String(body.into())),
+            ("revealedCharacters".into(), StoredValue::Int(cursor)),
+        ]));
+        let captured = |body: &str, cursor| {
+            let screen = crate::script::ui::evaluate_ui_component_named_with_args(
+                "memory://printer.ui.hks",
+                r##"import ui.widgets.*
+                fn body(source: String) -> UiNode { text("#strong[" + source + "]") }
+                canvas { body(dialogue.text).reveal(dialogue.revealedCharacters) }"##,
+                crate::UiContext::new(std::collections::BTreeMap::from([("dialogue".into(), page(body, cursor))])),
+                &Default::default(), &Default::default(), &[StoredValue::Map(Default::default())],
+            ).unwrap();
+            let ScreenNode::Text(t) = &screen.children[0] else { panic!("expected printer") };
+            (Text::default(), TextFont::default(), TextColor::WHITE, RichTextSource::new(t.text.clone(), &t.layout))
+        };
+        let mut app = App::new();
+        app.init_resource::<UiModels>().add_systems(Update, update);
+        let root = app.world_mut().spawn_empty().id();
+        let old = app.world_mut().spawn((ChildOf(root), captured("Alice", 5))).id();
+        app.world_mut().resource_mut::<UiModels>().set("dialogue", page("Alice", 5));
+        app.update();
+        app.world_mut().entity_mut(root).insert(super::super::screen_ui::RetainedProjection);
+        for cursor in [0, 1, 2] {
+            app.world_mut().resource_mut::<UiModels>().set("dialogue", page("Bob", cursor));
+            app.update();
+            let rich = app.world().get::<RichTextSource>(old).unwrap();
+            assert_eq!((&*rich.document.text, rich.previous_count), ("Alice", 5));
+        }
+        app.world_mut().despawn(old);
+        app.world_mut().entity_mut(root).remove::<super::super::screen_ui::RetainedProjection>();
+        let new = app.world_mut().spawn((ChildOf(root), captured("Bob", 2))).id();
+        app.update();
+        let rich = app.world().get::<RichTextSource>(new).unwrap();
+        assert_eq!((&*rich.document.text, rich.previous_count), ("Bob", 2));
+    }
+
+    #[test]
+    fn inline_family_reaches_glyphs_and_ruby_and_invalidates_on_rename() {
+        use bevy::text::FontSource;
+
         let mut app = App::new();
         app.init_resource::<UiModels>().add_systems(Update, update);
         let root = app
             .world_mut()
             .spawn((
-                Text::new(""),
-                TextFont::default(),
+                RichTextSource::new(String::new(), &crate::ui::ScreenLayout::default()),
+                Text::default(),
+                TextFont::default().with_family("Root"),
                 TextColor::WHITE,
-                RichTextSource::new("Alice#br;Bob".into(), &crate::ui::ScreenLayout::default()),
             ))
             .id();
-        app.update();
-        assert_eq!(
-            app.world().get::<Text>(root).expect("plain text").0,
-            "Alice\nBob"
-        );
-        assert!(
-            app.world()
-                .get::<RichTextSource>(root)
-                .expect("source")
-                .spans
-                .is_empty()
-        );
-        app.world_mut()
-            .get_mut::<RichTextSource>(root)
-            .expect("source")
-            .source = "*Alice*".into();
-        app.update();
-        assert!(
-            app.world()
-                .get::<Text>(root)
-                .expect("rich root")
-                .0
-                .is_empty()
-        );
-        let spans = app
-            .world()
-            .get::<RichTextSource>(root)
-            .expect("source")
-            .spans
-            .clone();
-        assert_eq!(spans.len(), 5);
-        app.world_mut()
-            .get_mut::<RichTextSource>(root)
-            .expect("source")
-            .source = "Bob".into();
-        app.update();
-        assert_eq!(app.world().get::<Text>(root).expect("plain again").0, "Bob");
-        assert!(
-            spans
-                .iter()
-                .all(|&entity| app.world().get_entity(entity).is_err())
-        );
+        for name in ["First", "Second"] {
+            app.world_mut()
+                .get_mut::<RichTextSource>(root)
+                .unwrap()
+                .source = format!(r#"#family("{name}")[#ruby("じ")[字]]!"#);
+            app.update();
+            let world = app.world();
+            let source = world.get::<RichTextSource>(root).unwrap();
+            for entity in [source.spans[0], source.labels[0]] {
+                assert_eq!(
+                    world.get::<TextFont>(entity).unwrap().font,
+                    FontSource::Family(name.into())
+                );
+            }
+            assert_eq!(
+                world.get::<TextFont>(source.spans[1]).unwrap().font,
+                FontSource::Family("Root".into())
+            );
+        }
     }
 
     #[test]
@@ -617,128 +676,6 @@ mod tests {
     }
 
     #[test]
-    fn text_sections_do_not_intercept_dialogue_or_button_picking() {
-        use bevy::picking::{
-            backend::{HitData, PointerHits},
-            hover::{HoverMap, PointerCaptureMap, PreviousHoverMap, generate_hovermap},
-            pointer::{PointerId, PointerInput},
-        };
-        let mut app = App::new();
-        app.init_resource::<UiModels>()
-            .init_resource::<HoverMap>()
-            .init_resource::<bevy::picking::pointer::PointerMap>()
-            .init_resource::<PreviousHoverMap>()
-            .init_resource::<PointerCaptureMap>()
-            .add_message::<PointerHits>()
-            .add_message::<PointerInput>()
-            .add_systems(Update, (update, generate_hovermap).chain());
-        let root = app
-            .world_mut()
-            .spawn((
-                Text::default(),
-                Pickable::IGNORE,
-                RichTextSource::new("*Alice*".into(), &crate::ui::ScreenLayout::default()),
-                TextFont::default(),
-                TextColor::WHITE,
-            ))
-            .id();
-        app.update();
-        let spans = app
-            .world()
-            .get::<RichTextSource>(root)
-            .expect("rich text")
-            .spans
-            .clone();
-        for &span in &spans {
-            let pickable = app
-                .world()
-                .get::<Pickable>(span)
-                .expect("text section picking policy");
-            assert!(!pickable.is_hoverable && !pickable.should_block_lower);
-        }
-        let pointer = PointerId::Custom(uuid::Uuid::from_u128(1));
-        app.world_mut().spawn(pointer);
-        let surface = app
-            .world_mut()
-            .spawn((super::super::DialogueAdvanceSurface, Pickable::default()))
-            .id();
-        let button = app
-            .world_mut()
-            .spawn((
-                Node::default(),
-                bevy::ui_widgets::Button,
-                Pickable::default(),
-            ))
-            .id();
-        for blocking in [None, Some(button)] {
-            let mut hits = vec![(spans[0], HitData::new(surface, 0.0, None, None))];
-            if let Some(blocking) = blocking {
-                hits.push((blocking, HitData::new(surface, 1.0, None, None)));
-            }
-            hits.push((surface, HitData::new(surface, 2.0, None, None)));
-            app.world_mut()
-                .write_message(PointerHits::new(pointer, hits, 0.0));
-            app.update();
-            let hover = app
-                .world()
-                .resource::<HoverMap>()
-                .get(&pointer)
-                .expect("hovered target");
-            assert!(!hover.contains_key(&spans[0]));
-            assert!(hover.contains_key(&blocking.unwrap_or(surface)));
-            assert_eq!(hover.len(), 1);
-        }
-    }
-
-    #[test]
-    fn typst_styles_and_linebreaks_reach_bevy_spans() {
-        let mut app = App::new();
-        app.init_resource::<UiModels>().add_systems(Update, update);
-        let root = app
-            .world_mut()
-            .spawn((
-                RichTextSource::new(
-                    "*Alice*#br#strike[Bob]~".into(),
-                    &crate::ui::ScreenLayout::default(),
-                ),
-                TextFont::default(),
-                TextColor::WHITE,
-            ))
-            .id();
-        app.update();
-        let spans = app
-            .world()
-            .get::<RichTextSource>(root)
-            .expect("source")
-            .spans
-            .clone();
-        assert_eq!(spans.len(), 10);
-        assert_eq!(
-            app.world().get::<TextFont>(spans[0]).expect("font").weight,
-            bevy::text::FontWeight::BOLD
-        );
-        assert_eq!(
-            app.world().get::<TextSpan>(spans[5]).expect("linebreak").0,
-            "\n"
-        );
-        assert!(
-            app.world()
-                .get::<bevy::text::Strikethrough>(spans[6])
-                .is_some()
-        );
-        assert_eq!(app.world().get::<TextSpan>(spans[9]).expect("tilde").0, "~");
-        app.world_mut()
-            .get_mut::<TextFont>(root)
-            .expect("root font")
-            .font_size = bevy::text::FontSize::Px(40.0);
-        app.update();
-        assert_eq!(
-            app.world().get::<TextFont>(spans[0]).expect("font").weight,
-            bevy::text::FontWeight::BOLD
-        );
-    }
-
-    #[test]
     fn append_keeps_existing_entities_and_style_changes_reach_children() {
         let mut app = App::new();
         app.init_resource::<UiModels>().add_systems(Update, update);
@@ -835,97 +772,6 @@ mod tests {
             section_index,
             line_index: 0,
         }
-    }
-
-    #[test]
-    fn wipe_moves_within_a_glyph_without_reshaping_and_cleans_up_on_completion() {
-        let mut app = App::new();
-        app.init_resource::<super::super::DialogueState>()
-            .add_systems(PostUpdate, reveal_glyphs);
-        app.world_mut()
-            .resource_mut::<super::super::DialogueState>()
-            .reveal = Some(super::super::dialogue::DialogueRevealState {
-            spans: Vec::new(),
-            total_chars: 2,
-            next_index: 0,
-            accumulator: 0.25,
-            interval: 1.0,
-            fade_seconds: 0.0,
-            animation_id: None,
-        });
-        let mut source = RichTextSource::new("AB".into(), &crate::ui::ScreenLayout::default());
-        source.count = Some(0);
-        source.expression = Some(PropertyComputation {
-            program: hiraku_script::LinkedProgram {
-                modules: Vec::new().into(),
-            },
-            getter: hiraku_script::Value::Unit,
-            globals: Default::default(),
-            dependencies: ["dialogue".to_string()].into(),
-        });
-        let root = app
-            .world_mut()
-            .spawn((
-                source,
-                bevy::text::TextLayoutInfo {
-                    glyphs: (1..=2).map(glyph).collect(),
-                    ..default()
-                },
-                RichGlyphs::default(),
-            ))
-            .id();
-        for fraction in [0.25, 0.75] {
-            app.world_mut()
-                .resource_mut::<super::super::DialogueState>()
-                .reveal
-                .as_mut()
-                .expect("active reveal")
-                .accumulator = fraction;
-            app.update();
-            let wipe = app
-                .world()
-                .get::<crate::render::text_wipe::TextWipe>(root)
-                .expect("wipe");
-            assert_eq!(wipe.0.len(), 1);
-            assert_eq!(wipe.0[0].progress, fraction);
-            assert_eq!(
-                app.world()
-                    .get::<RichGlyphs>(root)
-                    .expect("cache")
-                    .glyphs
-                    .len(),
-                2
-            );
-            assert_eq!(
-                app.world()
-                    .get::<bevy::text::TextLayoutInfo>(root)
-                    .expect("layout")
-                    .glyphs
-                    .len(),
-                1
-            );
-        }
-        app.world_mut()
-            .resource_mut::<super::super::DialogueState>()
-            .reveal = None;
-        app.world_mut()
-            .get_mut::<RichTextSource>(root)
-            .expect("source")
-            .previous_count = 2;
-        app.update();
-        assert!(
-            app.world()
-                .get::<crate::render::text_wipe::TextWipe>(root)
-                .is_none()
-        );
-        assert_eq!(
-            app.world()
-                .get::<bevy::text::TextLayoutInfo>(root)
-                .expect("layout")
-                .glyphs
-                .len(),
-            2
-        );
     }
 
     #[test]

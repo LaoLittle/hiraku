@@ -258,11 +258,11 @@ mod tests {
 
     #[test]
     fn playback_replacement_and_snapshot_preserve_identity_and_position() {
-        use super::super::runtime::{StageCommand, StageSnapshot};
+        use crate::stage::runtime::{StageRuntimeCommand, StageSnapshot};
         let mut stage = None;
         StageSnapshot::apply(
             &mut stage,
-            StageCommand::Open {
+            StageRuntimeCommand::Open {
                 id: 1,
                 path: "room.stage.hson".into(),
             },
@@ -270,7 +270,7 @@ mod tests {
         .expect("open");
         StageSnapshot::apply(
             &mut stage,
-            StageCommand::Play {
+            StageRuntimeCommand::Play {
                 id: 1,
                 playback: 2,
                 name: "idle".into(),
@@ -299,7 +299,7 @@ mod tests {
         assert!(playback.looping);
         StageSnapshot::apply(
             &mut restored,
-            StageCommand::Play {
+            StageRuntimeCommand::Play {
                 id: 1,
                 playback: 3,
                 name: "closing".into(),

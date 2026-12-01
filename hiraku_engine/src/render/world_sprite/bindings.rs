@@ -1,5 +1,6 @@
 //! Keep engine texture bindings derived, while allowing an author-owned uniform layout.
-use super::*;
+use crate::render::world_sprite::{Handle, WorldSpriteKey, WorldSpriteMaterial, WorldSpriteUniform};
+use bevy::prelude::*;
 use crate::effect::kawase::{BlurPipeline, MaterialBlurCache};
 use crate::effect::program::{EFFECT_UNIFORM_BINDING, EffectUniform, uniform_layout_entry};
 use bevy::{

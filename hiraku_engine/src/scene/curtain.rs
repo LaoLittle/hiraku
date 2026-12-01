@@ -1,26 +1,31 @@
 //! Data-driven scene curtain transitions. Mask loading never consumes fade time.
-use super::*;
+use crate::scene::{OverlayMarker, ScriptRequestId, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, StageState, VisualTween, WorldSprite};
+#[cfg(test)]
+use crate::scene::{StoryRuntime};
+use bevy::prelude::*;
 use crate::render::world_sprite::DissolveMask;
 use std::time::Duration;
 
 #[derive(Component)]
-pub struct PendingCurtain {
-    pub color: [u8; 3],
-    pub opacity: f32,
-    pub duration: Option<Duration>,
-    pub mask: Option<DissolveMask>,
+pub(crate) struct PendingCurtain {
+    pub(crate) color: [u8; 3],
+    pub(crate) opacity: f32,
+    pub(crate) duration: Option<Duration>,
+    pub(crate) mask: Option<DissolveMask>,
 }
 
 #[derive(Component)]
-pub struct CurtainWait(pub ScriptRequestId);
+pub(crate) struct CurtainWait(pub(crate) ScriptRequestId);
 
 #[derive(Component)]
-pub struct CurtainFailed(pub String);
+pub(crate) struct CurtainFailed(pub(crate) String);
 
-pub fn complete_curtain_waits(
+pub(crate) fn complete_curtain_waits(
     mut commands: Commands,
     mut runtime: ResMut<ScriptRuntimeState>,
+    mut pending: ResMut<super::command_runtime::PendingScriptCommands>,
     stage: Res<StageState>,
+    owners: Res<super::effect_wait::SceneEffectOwners>,
     waits: Query<(Entity, &CurtainWait)>,
     curtains: Query<
         (
@@ -33,7 +38,15 @@ pub fn complete_curtain_waits(
     mut responses: MessageWriter<ScriptResponseMessage>,
 ) {
     for (entity, wait) in &waits {
-        if runtime.wait_request != Some(wait.0) && !runtime.task_requests.contains_key(&wait.0) {
+        if !runtime.owns_request(wait.0) {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
+        if owners.0.get("curtain") != Some(&wait.0) {
+            responses.write(ScriptResponseMessage {
+                request: wait.0,
+                response: ScriptResponse::Continue,
+            });
             commands.entity(entity).try_despawn();
             continue;
         }
@@ -44,9 +57,8 @@ pub fn complete_curtain_waits(
             _ => None,
         };
         if let Some(error) = failure {
-            crate::script::emit_script_diagnostic("curtain transition failed", error);
-            runtime.story = None;
-            runtime.wait_request = None;
+            runtime.fail(format!("curtain transition failed: {error}"));
+            pending.discard_failed_story_commands();
         } else if let Some((pending, tween, _)) = state {
             if pending.is_some() || tween.is_some_and(|tween| !tween.timer.is_finished()) {
                 continue;
@@ -60,12 +72,12 @@ pub fn complete_curtain_waits(
     }
 }
 
-pub fn update_curtains(
+pub(crate) fn update_curtains(
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
     images: Res<Assets<Image>>,
     server: Res<AssetServer>,
-    canvas: Res<crate::HirakuCanvas>,
+    canvas: crate::display::SceneCanvas,
     mut curtains: Query<(Entity, &mut WorldSprite, &PendingCurtain)>,
 ) {
     if !curtains.is_empty() {
@@ -123,16 +135,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn waiter_requires_loaded_and_finished_transition_and_ignores_stale_requests() {
+    fn superseded_curtain_completes_its_request_without_observing_replacement() {
         let mut app = App::new();
         app.init_resource::<ScriptRuntimeState>()
+            .init_resource::<crate::scene::command_runtime::PendingScriptCommands>()
+            .init_resource::<crate::scene::effect_wait::SceneEffectOwners>()
             .init_resource::<StageState>()
             .add_message::<ScriptResponseMessage>()
             .add_systems(Update, complete_curtain_waits);
+        let code = crate::script::story::compile_story_bytecode("curtain.hks", "delay().time(1s).await()").unwrap();
+        let mut story = StoryRuntime::new(code).unwrap();
+        let Some(crate::script::story::StoryRuntimeEvent::TaskEffect { instance, .. }) = story.step().unwrap() else { panic!("operation") };
         let request = ScriptRequestId(7);
-        app.world_mut()
-            .resource_mut::<ScriptRuntimeState>()
-            .wait_request = Some(request);
+        story.bind_effect_request(request, instance).unwrap();
+        app.world_mut().resource_mut::<ScriptRuntimeState>().start_story(story);
+        app.world_mut().resource_mut::<crate::scene::effect_wait::SceneEffectOwners>().0.insert("curtain".into(), ScriptRequestId(8));
+        let waiter = app.world_mut().spawn(CurtainWait(request)).id();
+        app.update();
+        assert!(app.world().get_entity(waiter).is_err());
+        let replies: Vec<_> = app.world_mut()
+            .resource_mut::<bevy::ecs::message::Messages<ScriptResponseMessage>>()
+            .drain().collect();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].request, request);
+    }
+
+    #[test]
+    fn waiter_requires_loaded_and_finished_transition_and_ignores_stale_requests() {
+        let mut app = App::new();
+        app.init_resource::<ScriptRuntimeState>()
+            .init_resource::<crate::scene::command_runtime::PendingScriptCommands>()
+            .init_resource::<StageState>()
+            .init_resource::<crate::scene::effect_wait::SceneEffectOwners>()
+            .add_message::<ScriptResponseMessage>()
+            .add_systems(Update, complete_curtain_waits);
+        let request = ScriptRequestId(7);
+        let code = crate::script::story::compile_story_bytecode("curtain.hks", "delay().time(30s).await()").unwrap();
+        let mut story = StoryRuntime::new(code).unwrap();
+        let Some(crate::script::story::StoryRuntimeEvent::TaskEffect { instance, .. }) = story.step().unwrap() else { panic!("delay operation") };
+        story.bind_effect_request(request, instance).unwrap();
+        app.world_mut().resource_mut::<crate::scene::effect_wait::SceneEffectOwners>().0.insert("curtain".into(), request);
+        app.world_mut().resource_mut::<ScriptRuntimeState>().start_story(story);
         let overlay = app
             .world_mut()
             .spawn((
@@ -213,7 +256,7 @@ mod tests {
                 PendingCurtain {
                     color: [255, 32, 0],
                     opacity: 1.0,
-                    duration: Some(Duration::from_millis(900)),
+                    duration: Some(Duration::from_nanos(900_000_001)),
                     mask: Some(DissolveMask {
                         image: image.clone(),
                         path: "memory://mask.png".into(),
@@ -253,7 +296,7 @@ mod tests {
             .world()
             .get::<VisualTween>(entity)
             .expect("transition starts once loaded");
-        assert_eq!(tween.timer.remaining(), Duration::from_millis(900));
+        assert_eq!(tween.timer.remaining(), Duration::from_nanos(900_000_001));
         assert_eq!(
             app.world()
                 .get::<WorldSprite>(entity)
@@ -268,7 +311,7 @@ mod tests {
 
     #[test]
     fn scene_save_preserves_dissolve_progress_and_remaining_time() {
-        let original = crate::state::SceneSnapshot {
+        let original = crate::state::SceneSnapshot::from(crate::state::SceneSnapshotData {
             overlay_alpha: 0.4,
             curtain: Some(crate::state::CurtainSnapshot {
                 color: [255, 0, 0],
@@ -276,19 +319,17 @@ mod tests {
                 mask: Some("textures/mask.png".into()),
                 softness: 0.05,
                 target: 1.0,
-                remaining_ms: 540,
+                remaining: Duration::from_millis(540),
             }),
             ..default()
-        };
-        let encoded = crate::proto::SceneSnapshot::from(&original);
-        let restored =
-            crate::state::SceneSnapshot::try_from(encoded).expect("curtain snapshot round trips");
+        });
+        let restored = crate::storage::roundtrip_scene(&original).expect("curtain snapshot round trips");
         assert_eq!(restored.overlay_alpha, 0.4);
-        let curtain = restored.curtain.expect("saved curtain");
+        let curtain = restored.curtain.as_ref().expect("saved curtain");
         assert_eq!(curtain.color, [255, 0, 0]);
         assert_eq!(curtain.target_color, [0, 0, 255]);
         assert_eq!(curtain.mask.as_deref(), Some("textures/mask.png"));
         assert_eq!(curtain.target, 1.0);
-        assert_eq!(curtain.remaining_ms, 540);
+        assert_eq!(curtain.remaining, Duration::from_millis(540));
     }
 }

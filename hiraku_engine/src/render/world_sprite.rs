@@ -169,6 +169,8 @@ impl Material for WorldSpriteMaterial {
         _layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        // Mirroring a picture along one axis reverses the quad's winding.
+        descriptor.primitive.cull_mode = None;
         if let Some(fragment) = &mut descriptor.fragment {
             fragment.shader_defs.push(bevy::shader::ShaderDefVal::Bool(
                 "HIRAKU_MATERIAL".into(),
@@ -253,7 +255,7 @@ fn material_from_sprite(sprite: &WorldSprite) -> WorldSpriteMaterial {
 /// assets. No transform is rewritten, so animation state stays independent.
 pub(crate) fn sync_world_sprites(
     mut commands: Commands,
-    canvas: Option<Res<crate::HirakuCanvas>>,
+    canvas: crate::display::SceneCanvas,
     images: Res<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WorldSpriteMaterial>>,
@@ -287,7 +289,7 @@ pub(crate) fn sync_world_sprites(
         let size = size.map(|size| {
             if background && sprite.custom_size.is_none() {
                 canvas
-                    .as_ref()
+                    .get()
                     .map_or(size, |canvas| fit_background(size, canvas.size.as_vec2()))
             } else {
                 size

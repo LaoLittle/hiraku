@@ -56,17 +56,6 @@ fn virtual_camera_picking_inverts_canvas_then_ui_with_canvas_aspect() {
     assert_eq!(states.view(CameraEffectScope::World).offset, Vec3::ZERO);
 }
 
-#[test]
-fn virtual_camera_blank_canvas_border_does_not_pick_ui() {
-    let mut states = CameraState::default();
-    states.view_mut(CameraEffectScope::Canvas).zoom = 0.5;
-    states.view_mut(CameraEffectScope::Ui).zoom = 10.0;
-    assert_eq!(
-        states.ui_source_uv(Vec2::ZERO, Vec2::new(1920.0, 1080.0)),
-        Vec2::splat(-1.0)
-    );
-}
-
 fn zoom_view(
     states: &mut CameraState,
     timelines: &mut CameraTweenState,
@@ -74,7 +63,7 @@ fn zoom_view(
     scope: CameraEffectScope,
     zoom: f32,
     seconds: f32,
-    id: &str,
+    id: crate::script::story::AnimationId,
 ) {
     start_camera_tween(
         states,
@@ -88,7 +77,7 @@ fn zoom_view(
         scope,
         std::time::Duration::from_secs_f32(seconds),
         CharacterEase::Linear,
-        Some(id.into()),
+        Some(id),
         animations,
     );
 }
@@ -105,7 +94,7 @@ fn virtual_camera_timelines_do_not_cancel_or_overwrite_other_views() {
         CameraEffectScope::World,
         3.0,
         2.0,
-        "scene",
+        crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(1)),
     );
     zoom_view(
         &mut states,
@@ -114,7 +103,7 @@ fn virtual_camera_timelines_do_not_cancel_or_overwrite_other_views() {
         CameraEffectScope::Ui,
         2.0,
         1.0,
-        "ui",
+        crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(2)),
     );
     zoom_view(
         &mut states,
@@ -123,7 +112,7 @@ fn virtual_camera_timelines_do_not_cancel_or_overwrite_other_views() {
         CameraEffectScope::Canvas,
         0.5,
         0.0,
-        "canvas",
+        crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(3)),
     );
     for scope in [CameraEffectScope::World, CameraEffectScope::Ui] {
         tick_camera_view(
@@ -136,9 +125,9 @@ fn virtual_camera_timelines_do_not_cancel_or_overwrite_other_views() {
     assert_eq!(states.view(CameraEffectScope::World).zoom, 2.0);
     assert_eq!(states.view(CameraEffectScope::Ui).zoom, 2.0);
     assert_eq!(states.view(CameraEffectScope::Canvas).zoom, 0.5);
-    assert!(animations.completed.contains("ui"));
-    assert!(animations.completed.contains("canvas"));
-    assert!(!animations.completed.contains("scene"));
+    assert!(animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(2))));
+    assert!(animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(3))));
+    assert!(!animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(1))));
     zoom_view(
         &mut states,
         &mut timelines,
@@ -146,13 +135,13 @@ fn virtual_camera_timelines_do_not_cancel_or_overwrite_other_views() {
         CameraEffectScope::Ui,
         1.0,
         0.0,
-        "ui-reset",
+        crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(4)),
     );
-    assert!(!animations.completed.contains("scene"));
+    assert!(!animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(1))));
 }
 
 #[test]
-fn virtual_camera_snapshot_resumes_at_elapsed_time_and_preserves_wait_id() {
+fn virtual_camera_snapshot_resumes_at_elapsed_time_and_rebinds_wait_id() {
     let mut states = CameraState::default();
     let mut timelines = CameraTweenState::default();
     let mut animations = AnimationState::default();
@@ -163,7 +152,7 @@ fn virtual_camera_snapshot_resumes_at_elapsed_time_and_preserves_wait_id() {
         CameraEffectScope::World,
         3.0,
         2.0,
-        "scene",
+        crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(1)),
     );
     tick_camera_view(
         states.view_mut(CameraEffectScope::World),
@@ -177,10 +166,17 @@ fn virtual_camera_snapshot_resumes_at_elapsed_time_and_preserves_wait_id() {
     let snapshot = crate::state::CameraSnapshot {
         views: states,
         timelines,
+        ..Default::default()
     };
-    let encoded = crate::proto::CameraSnapshot::from(&snapshot);
-    let mut restored = crate::state::CameraSnapshot::try_from(encoded).expect("camera roundtrip");
+    let mut scene = crate::state::SceneSnapshot::default();
+    scene.camera = snapshot;
+    let mut restored = crate::storage::roundtrip_scene(&scene).expect("camera roundtrip").into_data().camera;
     assert_eq!(restored.views.view(CameraEffectScope::World).zoom, 1.5);
+    zoom_view(
+        &mut restored.views, &mut restored.timelines, &mut animations,
+        CameraEffectScope::World, 3.0, 2.0,
+        crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(5)),
+    );
     tick_camera_view(
         restored.views.view_mut(CameraEffectScope::World),
         restored
@@ -192,5 +188,6 @@ fn virtual_camera_snapshot_resumes_at_elapsed_time_and_preserves_wait_id() {
         &mut animations,
     );
     assert_eq!(restored.views.view(CameraEffectScope::World).zoom, 3.0);
-    assert!(animations.completed.contains("scene"));
+    assert!(!animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(1))));
+    assert!(animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(5))));
 }

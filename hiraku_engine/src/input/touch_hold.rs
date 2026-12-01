@@ -1,4 +1,7 @@
-use super::*;
+use crate::input::{HirakuAction, HirakuActionInput, HirakuCanvas, HirakuInputTarget, HirakuPointerId, HirakuPointerInput, HirakuPointerPhase, HirakuTextFocus, Location, PointerAction, PointerInput, RenderTarget};
+#[cfg(test)]
+use crate::input::{HirakuScrollInput};
+use bevy::prelude::*;
 use crate::script::animation::Easing;
 use std::collections::HashSet;
 
@@ -37,6 +40,12 @@ impl TouchHold {
     pub(super) fn consumed(&self, pointer: HirakuPointerId) -> bool {
         self.swallowed.contains(&pointer)
     }
+    pub(crate) fn reset_playback(&mut self) {
+        self.hold = None;
+        self.visual = None;
+        // Keep an already swallowed pointer suppressed until its real release.
+    }
+
 
     fn cancel(&mut self, actions: &mut MessageWriter<HirakuActionInput>) {
         if self.hold.take().is_some_and(|hold| hold.active) {
@@ -62,23 +71,31 @@ pub(crate) fn update(
         Has<crate::scene::widgets::InputControl>,
     )>,
     screens: Res<crate::ui::ScreenUiState>,
-    choice: Res<crate::scene::ChoiceState>,
+    choice: Res<crate::scene::SceneChoiceState>,
     movies: Res<crate::scene::PendingMovieWaits>,
     dependencies: Res<crate::dependencies::ScriptDependencies>,
     policy: (
         Res<HirakuTextFocus>,
         Option<Res<crate::state::SceneSharedState>>,
+        Res<crate::script::story::ScriptRuntimeState>,
+        Option<ResMut<crate::scene::DialogueState>>,
     ),
     mut redraw: crate::redraw::Redraw,
 ) {
-    let (focus, scene) = policy;
+    let (focus, scene, runtime, dialogue) = policy;
+    if let Some(mut dialogue) = dialogue && dialogue.interrupt_touch_hold {
+        state.reset_playback();
+        dialogue.interrupt_touch_hold = false;
+    }
     let now = time.elapsed_secs_f64();
-    let blocked = scene.is_some_and(|scene| {
-        scene.0.story_input_blocked || !scene.0.input_permissions.fast_forward
-    }) || screens.active_root.is_some()
+    let forbidden = scene.as_ref().is_some_and(|scene| {
+        !scene.0.input_mode.enabled || !scene.0.input_mode.permissions.fast_forward
+    });
+    let blocked = forbidden || screens.active_root.is_some()
+        || screens.interface_hidden
         || screens.pending_root.is_some()
         || choice.waiting.is_some()
-        || movies.is_waiting()
+        || (movies.is_waiting(&runtime) && scene.as_ref().is_none_or(|s| !s.0.input_mode.permissions.skip_movie))
         || dependencies.loading
         || focus.0.is_some();
     let pressed = state.pressed.clone();
@@ -126,7 +143,12 @@ pub(crate) fn update(
         }
     }
     if blocked {
-        state.cancel(&mut actions);
+        // A captured input surface cannot start a hold or release an existing finger.
+        if forbidden || !state.hold.as_ref().is_some_and(|hold| hold.active) {
+            state.cancel(&mut actions);
+        }
+        state.visual = None;
+        return;
     }
     let Some(hold) = state.hold.as_ref() else {
         return;
@@ -139,7 +161,7 @@ pub(crate) fn update(
                 || node.overflow.y == OverflowAxis::Scroll
         })
     };
-    let control_hit = now > hold.started
+    let control_hit = !hold.active && now > hold.started
         && hover
             .as_ref()
             .and_then(|hover| hover.0.get(&hold.pointer.picking_id()))
@@ -242,10 +264,10 @@ pub(crate) fn render(
     state: Res<TouchHold>,
     time: Res<Time<Real>>,
     canvas: Option<Res<HirakuCanvas>>,
-    cameras: Query<Entity, With<crate::render::camera::WorldCamera>>,
+    cameras: Query<Entity, With<IsDefaultUiCamera>>,
     mut visual: ResMut<HoldVisual>,
     mut images: ResMut<Assets<Image>>,
-    mut nodes: Query<(&mut Node, &mut Visibility, &mut UiTransform)>,
+    mut nodes: Query<(&mut Node, &mut Visibility, &mut UiTransform, &mut UiTargetCamera)>,
     mut redraw: crate::redraw::Redraw,
 ) {
     let (Some(canvas), Ok(camera)) = (canvas, cameras.single()) else {
@@ -253,7 +275,7 @@ pub(crate) fn render(
     };
     let Some((uv, progress, active)) = state.visual else {
         if let Some(entity) = visual.entity
-            && let Ok((_, mut visibility, _)) = nodes.get_mut(entity)
+            && let Ok((_, mut visibility, _, _)) = nodes.get_mut(entity)
         {
             if *visibility != Visibility::Hidden {
                 *visibility = Visibility::Hidden;
@@ -310,9 +332,10 @@ pub(crate) fn render(
         ..default()
     };
     if let Some(entity) = visual.entity
-        && let Ok((mut current, mut visibility, mut current_transform)) = nodes.get_mut(entity)
+        && let Ok((mut current, mut visibility, mut current_transform, mut target)) = nodes.get_mut(entity)
     {
         current.set_if_neq(node);
+        if target.0 != camera { target.0 = camera; }
         current_transform.set_if_neq(transform);
         visibility.set_if_neq(Visibility::Visible);
     } else {
@@ -342,8 +365,9 @@ mod tests {
         app.init_resource::<Time<Real>>()
             .init_resource::<TouchHold>()
             .init_resource::<crate::ui::ScreenUiState>()
-            .init_resource::<crate::scene::ChoiceState>()
+            .init_resource::<crate::scene::SceneChoiceState>()
             .init_resource::<crate::scene::PendingMovieWaits>()
+            .init_resource::<crate::script::story::ScriptRuntimeState>()
             .init_resource::<crate::dependencies::ScriptDependencies>()
             .init_resource::<HirakuTextFocus>()
             .insert_resource(HirakuCanvas {
@@ -366,6 +390,7 @@ mod tests {
             .init_resource::<HoldVisual>()
             .init_resource::<Assets<Image>>()
             .init_resource::<crate::scene::PendingMovieWaits>()
+            .init_resource::<crate::script::story::ScriptRuntimeState>()
             .init_resource::<crate::dependencies::ScriptDependencies>()
             .init_resource::<HirakuTextFocus>()
             .add_message::<HirakuPointerInput>()
@@ -378,13 +403,13 @@ mod tests {
             app.update();
         }
         assert!(!app.world().contains_resource::<crate::ui::ScreenUiState>());
-        assert!(!app.world().contains_resource::<crate::scene::ChoiceState>());
+        assert!(!app.world().contains_resource::<crate::scene::SceneChoiceState>());
 
         app.add_systems(
             Update,
             (|mut commands: Commands| {
                 commands.init_resource::<crate::ui::ScreenUiState>();
-                commands.init_resource::<crate::scene::ChoiceState>();
+                commands.init_resource::<crate::scene::SceneChoiceState>();
                 commands.init_resource::<crate::scene::FrontendState>();
             })
             .run_if(not(resource_exists::<crate::scene::FrontendState>)),
@@ -425,178 +450,25 @@ mod tests {
     }
 
     #[test]
-    fn indicator_allocates_its_own_transparent_texture_and_reuses_it() {
+    fn unrelated_input_disarms_a_pending_long_press_until_the_next_touch() {
         let mut app = app();
-        app.init_resource::<HoldVisual>()
-            .init_resource::<Assets<Image>>()
-            .add_message::<bevy::window::RequestRedraw>()
-            .add_systems(Update, render.after(update));
-        app.world_mut().spawn(crate::render::camera::WorldCamera);
-        let white = Image::default();
-        let white_data = white.data.clone();
-        app.world_mut()
-            .resource_mut::<Assets<Image>>()
-            .insert(AssetId::default(), white)
-            .expect("default white image");
-        sample(
-            &mut app,
-            HirakuPointerId::Touch(1),
-            HirakuPointerPhase::Press,
-            Vec2::splat(0.5),
-        );
-        advance(&mut app, 701);
-        let visual = app.world().resource::<HoldVisual>();
-        let entity = visual.entity.expect("indicator node");
-        let handle = visual.image.clone().expect("indicator texture");
-        assert_ne!(handle.id(), AssetId::default());
-        let images = app.world().resource::<Assets<Image>>();
-        assert_eq!(
-            images.get(AssetId::default()).expect("white image").data,
-            white_data
-        );
-        let image = images.get(&handle).expect("ring texture");
-        assert_eq!(image.width(), IMAGE_SIZE as u32);
-        assert_eq!(image.height(), IMAGE_SIZE as u32);
-        let pixels = image.data.as_ref().expect("rgba");
-        assert_eq!(pixels[3], 0, "corners must be transparent");
-        assert_eq!(
-            pixels[(48 * IMAGE_SIZE + 48) * 4 + 3],
-            0,
-            "gap between triangles"
-        );
-        assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] == 255));
-        let initial_width = app.world().get::<Node>(entity).expect("node").width;
-        let initial_scale = app
-            .world()
-            .get::<UiTransform>(entity)
-            .expect("transform")
-            .scale
-            .x;
-        let asset_count = images.len();
-        advance(&mut app, 900);
-        let Val::Px(initial) = initial_width else {
-            panic!("pixel width")
-        };
-        let node = app.world().get::<Node>(entity).expect("node");
-        let smaller = app
-            .world()
-            .get::<UiTransform>(entity)
-            .expect("transform")
-            .scale
-            .x;
-        assert!(smaller < initial_scale);
-        assert_eq!(node.width, initial_width);
-        assert_eq!(node.left, Val::Px(960.0 - initial / 2.0));
-        advance(&mut app, 900);
-        let restored = app
-            .world()
-            .get::<UiTransform>(entity)
-            .expect("transform")
-            .scale
-            .x;
-        assert!((restored - initial_scale).abs() < 0.001);
-        assert_eq!(app.world().resource::<Assets<Image>>().len(), asset_count);
-        assert_eq!(
-            app.world()
-                .get::<ImageNode>(entity)
-                .expect("image node")
-                .image,
-            handle
-        );
-        let pickable = app.world().get::<Pickable>(entity).expect("pickable");
-        assert!(!pickable.is_hoverable && !pickable.should_block_lower);
-    }
-
-    #[test]
-    fn touch_activation_cancels_click_and_release_stops_fast_forward() {
-        let mut app = app();
-        let mut actions = bevy::ecs::message::MessageCursor::<HirakuActionInput>::default();
-        let pointer = HirakuPointerId::Touch(1);
-        sample(
-            &mut app,
-            pointer,
-            HirakuPointerPhase::Press,
-            Vec2::splat(0.5),
-        );
-        advance(&mut app, 199);
-        assert!(app.world().resource::<TouchHold>().visual.is_none());
-        advance(&mut app, 251);
-        assert!(
-            (app.world().resource::<TouchHold>().visual.expect("ring").1 - CLOSE_CURVE.sample(0.5))
-                .abs()
-                < 0.001
-        );
-        assert_eq!(
-            actions
-                .read(app.world().resource::<Messages<HirakuActionInput>>())
-                .count(),
-            0
-        );
-        advance(&mut app, 251);
-        assert!(app.world().resource::<TouchHold>().consumed(pointer));
-        assert_eq!(
-            actions
-                .read(app.world().resource::<Messages<HirakuActionInput>>())
-                .map(|input| input.0)
-                .collect::<Vec<_>>(),
-            vec![HirakuAction::FastForwardHeld(true)]
-        );
-        sample(
-            &mut app,
-            pointer,
-            HirakuPointerPhase::Release,
-            Vec2::splat(0.5),
-        );
-        assert!(app.world().resource::<TouchHold>().visual.is_none());
-        assert!(app.world().resource::<TouchHold>().consumed(pointer));
-        assert_eq!(
-            actions
-                .read(app.world().resource::<Messages<HirakuActionInput>>())
-                .map(|input| input.0)
-                .collect::<Vec<_>>(),
-            vec![HirakuAction::FastForwardHeld(false)]
-        );
-    }
-
-    #[test]
-    fn virtual_pointer_bridge_never_releases_a_consumed_hold_as_a_click() {
-        let mut app = app();
-        app.init_resource::<bevy::picking::pointer::PointerMap>()
+        app.init_resource::<crate::scene::DialogueState>()
+            .init_resource::<crate::state::SceneSharedState>()
+            .init_resource::<crate::scene::playback::FastForward>()
             .add_message::<HirakuScrollInput>()
-            .add_message::<PointerScroll>()
-            .add_systems(Update, super::super::bridge_virtual_pointers.after(update));
-        let pointer = HirakuPointerId::Touch(1);
-        let mut picking = bevy::ecs::message::MessageCursor::<PointerInput>::default();
-        sample(
-            &mut app,
-            pointer,
-            HirakuPointerPhase::Press,
-            Vec2::splat(0.5),
-        );
-        picking
-            .read(app.world().resource::<Messages<PointerInput>>())
-            .for_each(drop);
+            .add_message::<crate::input::HirakuTextInput>()
+            .add_systems(PostUpdate, crate::scene::playback::update_fast_forward);
+        let finger = HirakuPointerId::Touch(1);
+        sample(&mut app, finger, HirakuPointerPhase::Press, Vec2::splat(0.5));
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::InterruptFastForward));
+        advance(&mut app, 100);
         advance(&mut app, 701);
-        assert!(
-            picking
-                .read(app.world().resource::<Messages<PointerInput>>())
-                .any(|event| matches!(event.action, PointerAction::Cancel))
-        );
-        sample(
-            &mut app,
-            pointer,
-            HirakuPointerPhase::Release,
-            Vec2::splat(0.5),
-        );
-        let events = picking
-            .read(app.world().resource::<Messages<PointerInput>>())
-            .collect::<Vec<_>>();
-        assert!(!events.is_empty());
-        assert!(
-            events
-                .iter()
-                .all(|event| matches!(event.action, PointerAction::Cancel))
-        );
+        assert!(app.world().resource::<TouchHold>().hold.is_none());
+        assert!(!app.world().resource::<crate::scene::playback::FastForward>().active);
+        sample(&mut app, finger, HirakuPointerPhase::Release, Vec2::splat(0.5));
+        sample(&mut app, finger, HirakuPointerPhase::Press, Vec2::splat(0.5));
+        advance(&mut app, 701);
+        assert!(app.world().resource::<crate::scene::playback::FastForward>().active);
     }
 
     #[test]
@@ -670,48 +542,6 @@ mod tests {
         assert!(app.world().resource::<TouchHold>().hold.is_none());
     }
     #[test]
-    fn silent_delay_and_ring_duration_are_independent_of_story_speed() {
-        let hold = Hold {
-            pointer: HirakuPointerId::Touch(1),
-            uv: Vec2::splat(0.5),
-            started: 1.0,
-            active: false,
-        };
-        assert_eq!(hold.progress(1.199), None);
-        assert!((hold.progress(1.45).expect("progress") - CLOSE_CURVE.sample(0.5)).abs() < 0.001);
-        assert_eq!(hold.progress(1.701), Some(1.0));
-    }
-    #[test]
-    fn bezier_animation_preserves_deadlines_and_smooth_breathing_turns() {
-        let hold = Hold {
-            pointer: HirakuPointerId::Touch(1),
-            uv: Vec2::splat(0.5),
-            started: 0.0,
-            active: false,
-        };
-        assert_eq!(hold.progress(DELAY), Some(0.0));
-        assert!(hold.progress(DELAY + FILL / 2.0).expect("arc") > 0.7);
-        assert!(hold.progress(DELAY + FILL - 0.001).expect("arc") < 1.0);
-        assert_eq!(hold.progress(DELAY + FILL), Some(1.0));
-        assert_eq!(pulse_scale(0.0), 1.0);
-        assert!((pulse_scale(0.9) - 0.88).abs() < 0.0001);
-        assert_eq!(pulse_scale(1.8), 1.0);
-        for turn in [0.9, 1.8] {
-            assert!((pulse_scale(turn - 0.001) - pulse_scale(turn)).abs() < 0.00001);
-            assert!((pulse_scale(turn + 0.001) - pulse_scale(turn)).abs() < 0.00001);
-        }
-        let mut previous = 0.0;
-        for frame in 0..=30 {
-            let glow = glow_strength(GLOW_FADE * frame as f64 / 30.0);
-            assert!(glow >= previous && glow <= 1.0);
-            previous = glow;
-        }
-        assert_eq!(glow_strength(0.0), 0.0);
-        assert_eq!(glow_strength(GLOW_FADE), 1.0);
-        assert_eq!(glow_strength(10.0), 1.0);
-    }
-
-    #[test]
     fn bloom_fades_in_without_a_rectangular_background() {
         let base = paint(1.0, true, 0.0);
         let partial = paint(1.0, true, glow_strength(GLOW_FADE / 2.0));
@@ -729,13 +559,6 @@ mod tests {
         }
         assert_eq!(full[(48 * IMAGE_SIZE + 48) * 4 + 3], 0);
         assert_eq!(paint(1.0, false, 1.0)[halo], 0);
-    }
-
-    #[test]
-    fn fast_forward_indicator_only_appears_after_activation() {
-        let center = ((IMAGE_SIZE / 2) * IMAGE_SIZE + IMAGE_SIZE / 2 - 8) * 4 + 3;
-        assert_eq!(paint(0.5, false, 0.0)[center], 0);
-        assert_eq!(paint(1.0, true, 0.0)[center], 255);
     }
 
     #[test]

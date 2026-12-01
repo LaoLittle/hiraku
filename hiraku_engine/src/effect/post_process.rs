@@ -116,12 +116,12 @@ impl PostProcessSettings {
         self.ui.validate()?;
         self.canvas.validate()
     }
-    pub fn layer_mut(&mut self, layer: crate::script::CameraEffectScope) -> &mut EffectParameters {
+    pub fn layer_mut(&mut self, layer: crate::script::story::CameraEffectScope) -> &mut EffectParameters {
         match layer {
-            crate::script::CameraEffectScope::Background => &mut self.background,
-            crate::script::CameraEffectScope::World => &mut self.scene,
-            crate::script::CameraEffectScope::Ui => &mut self.ui,
-            crate::script::CameraEffectScope::Canvas => &mut self.canvas,
+            crate::script::story::CameraEffectScope::Background => &mut self.background,
+            crate::script::story::CameraEffectScope::World => &mut self.scene,
+            crate::script::story::CameraEffectScope::Ui => &mut self.ui,
+            crate::script::story::CameraEffectScope::Canvas => &mut self.canvas,
         }
     }
 }
@@ -135,8 +135,7 @@ mod tests {
         scene.post_process.scene.blur_radius = 12.0;
         scene.post_process.ui.saturation = 0.0;
         scene.post_process.canvas.exposure = -1.0;
-        let encoded = crate::proto::SceneSnapshot::from(&scene);
-        let decoded = crate::state::SceneSnapshot::try_from(encoded).expect("valid snapshot");
+        let decoded = crate::storage::roundtrip_scene(&scene).expect("valid snapshot");
         assert_eq!(decoded.post_process, scene.post_process);
         assert!(decoded.post_process.validate().is_ok());
     }
@@ -173,7 +172,7 @@ mod tests {
     }
 }
 
-pub struct PostProcessPlugin;
+pub(crate) struct PostProcessPlugin;
 
 impl Plugin for PostProcessPlugin {
     fn build(&self, app: &mut App) {
@@ -185,7 +184,9 @@ impl Plugin for PostProcessPlugin {
         bevy::asset::embedded_asset!(app, "shaders/blur.wesl");
         super::kawase::install(app);
         super::background::install(app);
+        super::stage_composition::install(app);
         app.add_plugins((
+            ExtractComponentPlugin::<crate::display::ExtendedStage>::default(),
             ExtractComponentPlugin::<PostProcessSettings>::default(),
             ExtractComponentPlugin::<LayerEffectShaders>::default(),
         ));
@@ -200,12 +201,24 @@ impl Plugin for PostProcessPlugin {
                 (prepare_custom_pipelines.in_set(RenderSystems::PrepareResources),),
             )
             .add_systems(
+                bevy::core_pipeline::Core2d,
+                (
+                    isolate_ui.after(bevy::core_pipeline::Core2dSystems::PostProcess).before(draw_isolated_ui),
+                    draw_isolated_ui.before(bevy::ui_render::ui_pass),
+                    restore_ui.after(bevy::ui_render::ui_pass).before(canvas_pass),
+                    canvas_pass.before(upscaling),
+                ),
+            )
+            .add_systems(
                 Core3d,
                 (
                     scene_pass
                         .after(Core3dSystems::PostProcess)
-                        .before(isolate_ui),
-                    isolate_ui.before(draw_isolated_ui),
+                        .before(super::stage_composition::StageCompositionPass),
+                    isolate_ui
+                        .in_set(super::stage_composition::StageUiBoundary)
+                        .after(super::stage_composition::StageCompositionPass)
+                        .before(draw_isolated_ui),
                     draw_isolated_ui.before(bevy::ui_render::ui_pass),
                     restore_ui
                         .after(bevy::ui_render::ui_pass)
@@ -344,6 +357,15 @@ fn prepare_custom_pipelines(
 }
 
 impl EffectPipeline {
+    pub(super) fn pipeline_id(
+        &self,
+        target: &ViewTarget,
+        stage: u32,
+        programs: Option<&LayerEffectShaders>,
+    ) -> Option<CachedRenderPipelineId> {
+        self.pipelines.get(&self.key(target, stage, programs)).copied()
+    }
+
     fn key(
         &self,
         target: &ViewTarget,
@@ -399,7 +421,7 @@ fn canvas_pass(
         &ViewTarget,
         &PostProcessSettings,
         Option<&LayerEffectShaders>,
-    )>,
+    ), Without<crate::display::ExtendedStage>>,
     pipeline: Option<Res<EffectPipeline>>,
     cache: Res<PipelineCache>,
     mut uniform: Local<Option<PreparedEffectUniform>>,

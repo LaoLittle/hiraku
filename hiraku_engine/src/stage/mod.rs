@@ -20,7 +20,7 @@ pub(crate) mod views;
 pub use definition::{
     StageCamera, StageCameraPose, StageDefinition, StageOrbit, StagePose, StageProjection,
 };
-pub use runtime::{StageCommand, StageSnapshot};
+pub use runtime::{StageRuntimeCommand, StageSnapshot};
 
 use bevy::{
     asset::{AssetLoader, LoadContext, io::Reader},
@@ -38,6 +38,7 @@ impl Plugin for StagePlugin {
         app.init_resource::<runtime::StageRuntime>().add_systems(
             Update,
             runtime::sync
+                .in_set(crate::RuntimePhase::Animate)
                 .after(crate::render::camera::animate_camera_shake)
                 .before(crate::scene::pictures::sync_pictures)
                 .before(crate::scene::effect_wait::complete)
@@ -46,22 +47,26 @@ impl Plugin for StagePlugin {
         app.init_resource::<views::StageViews>().add_systems(
             Update,
             views::sync
+                .in_set(crate::RuntimePhase::Animate)
                 .after(runtime::sync)
                 .run_if(crate::runtime_initialized),
         );
         app.add_systems(
             PostUpdate,
-            runtime::prepare_surfaces.run_if(crate::runtime_initialized),
+            runtime::prepare_surfaces.in_set(crate::RuntimePhase::Reconcile)
+                .run_if(crate::runtime_initialized),
         );
         app.add_systems(
             PostUpdate,
             lights::sync
+                .in_set(crate::RuntimePhase::Reconcile)
                 .after(runtime::prepare_surfaces)
                 .run_if(crate::runtime_initialized),
         );
         app.add_systems(
             PostUpdate,
             animation::sync
+                .in_set(crate::RuntimePhase::Reconcile)
                 .after(runtime::prepare_surfaces)
                 .before(bevy::app::AnimationSystems)
                 .run_if(crate::runtime_initialized),

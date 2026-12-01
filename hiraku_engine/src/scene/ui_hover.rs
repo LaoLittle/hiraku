@@ -1,15 +1,18 @@
 //! State-driven UI movement, with normal Bevy picking on the transformed subtree.
-use super::*;
+use crate::scene::{HashSet, OverlayUiState, ScreenLayout, ScreenUiRoot, ScreenUiState, UiModels, find_component_ancestor};
+use bevy::prelude::*;
 use bevy::picking::hover::HoverMap;
 
+pub(crate) mod changes;
+
 #[derive(Component)]
-pub struct HoverMotion {
+pub(crate) struct HoverMotion {
     offset: Vec2,
     current: Vec2,
     from: Vec2,
     target: Vec2,
     elapsed: f32,
-    animation: crate::script::AnimationSpec,
+    animation: crate::script::animation::AnimationSpec,
     selected: bool,
     binding: Option<crate::ui::PropertyComputation>,
     revision: u64,
@@ -22,7 +25,7 @@ impl HoverMotion {
             ..UiTransform::IDENTITY
         }
     }
-    pub fn new(layout: &ScreenLayout) -> Self {
+    pub(crate) fn new(layout: &ScreenLayout) -> Self {
         let offset = Vec2::from_array(layout.hover_offset.unwrap_or_default());
         let initial = if layout.hover_active {
             offset
@@ -37,7 +40,7 @@ impl HoverMotion {
             elapsed: 0.0,
             animation: layout
                 .animation
-                .unwrap_or(crate::script::AnimationSpec::Linear(0.2, false)),
+                .unwrap_or(crate::script::animation::AnimationSpec::Linear(0.2, false)),
             selected: layout.hover_active,
             binding: layout.reactive_hover_active.clone(),
             revision: u64::MAX,
@@ -63,8 +66,8 @@ impl HoverMotion {
     }
 }
 
-pub fn animate_hover(
-    evaluator: Local<crate::script::UiPropertyEvaluator>,
+pub(crate) fn animate_hover(
+    evaluator: Local<crate::script::ui::UiPropertyEvaluator>,
     mut redraw: crate::redraw::Redraw,
     time: super::ui_timers::UiClock,
     models: Res<UiModels>,
@@ -76,24 +79,21 @@ pub fn animate_hover(
     containers: Query<(), With<HoverMotion>>,
     mut motions: Query<(Entity, &mut HoverMotion, &mut UiTransform)>,
     hover_map: Option<Res<HoverMap>>,
+    focus: Option<Res<super::focus::Selection>>,
 ) {
     // Read Bevy's current picking state, including virtual pointers. Derive
     // ancestor hover afresh so removed children cannot leave a stuck pose.
     let mut hovered = HashSet::new();
-    if let Some(hover_map) = hover_map {
+    let mut visit = |mut entity: Entity| loop {
+        if containers.contains(entity) { hovered.insert(entity); }
+        let Ok(parent) = parents.get(entity) else { break };
+        entity = parent.parent();
+    };
+    if let Some(entity) = focus.and_then(|s| s.target) {
+        visit(entity);
+    } else if let Some(hover_map) = hover_map {
         for hits in hover_map.0.values() {
-            for hit in hits.keys() {
-                let mut entity = *hit;
-                loop {
-                    if containers.contains(entity) {
-                        hovered.insert(entity);
-                    }
-                    let Ok(parent) = parents.get(entity) else {
-                        break;
-                    };
-                    entity = parent.parent();
-                }
-            }
+            for &entity in hits.keys() { visit(entity); }
         }
     }
     for (entity, mut motion, mut transform) in &mut motions {
@@ -109,15 +109,12 @@ pub fn animate_hover(
             let changed =
                 super::screen_ui::refresh_local_binding(entity, binding, &parents, &local_states);
             if changed || revision != old_revision {
-                let models_changed = crate::script::refresh_ui_property_models(binding, &models);
+                let models_changed = crate::script::ui::refresh_ui_property_models(binding, &models);
                 if old_revision == u64::MAX || changed || models_changed {
                     match evaluator.evaluate(binding, &models) {
                         Ok(hiraku_script::Value::Bool(value)) => motion.selected = value,
-                        Ok(_) => warn!("hover active expression must return Bool"),
-                        Err(error) => crate::script::emit_script_diagnostic(
-                            "hover expression failed",
-                            &error.to_string(),
-                        ),
+                        Ok(value) => crate::script::report_ui_value_error("UI hover active", "Bool", &value),
+                        Err(error) => error.report_property("hover expression failed"),
                     }
                 }
             }

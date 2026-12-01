@@ -1,6 +1,10 @@
 //! Model-owned controls. Picking edits transient interaction state, never the
 //! script model. Only a callback can accept a proposed value.
-use super::*;
+use crate::scene::{BTreeMap, OverlayUiState, PointerButton, ScreenUiNode, ScreenUiState, ScreenUiToggle, ScriptRuntimeState, StoredValue, UiFonts, UiModels, color_from_rgba, find_component_ancestor, ui_text_font};
+#[cfg(test)]
+use crate::scene::{ScreenNode, ScriptRequestId, TermCatalog, TextureCatalog};
+use bevy::prelude::*;
+
 use crate::input::{HirakuTextFocus, HirakuTextInput};
 use crate::ui::{InputKind, InputNode, UiCallback};
 use bevy::picking::pointer::PointerId;
@@ -9,23 +13,53 @@ use hiraku_script::Value;
 
 /// Transient state belonging to one mounted UI, never to the story snapshot.
 #[derive(Component, Default)]
-pub(crate) struct UiLocalState(pub BTreeMap<String, Value>);
+pub(crate) struct UiLocalState(pub(crate) BTreeMap<String, Value>);
 
 #[derive(Component)]
 pub(crate) struct ToggleCallback {
-    pub root: Entity,
-    pub enabled: bool,
-    pub enabled_binding: Option<crate::ui::PropertyComputation>,
-    pub callback: Option<UiCallback>,
-    pub binding: Option<crate::ui::PropertyComputation>,
-    pub revision: u64,
-    pub globals: BTreeMap<String, Value>,
+    pub(crate) root: Entity,
+    pub(crate) enabled: bool,
+    pub(crate) enabled_binding: Option<crate::ui::PropertyComputation>,
+    pub(crate) callback: Option<UiCallback>,
+    pub(crate) binding: Option<crate::ui::PropertyComputation>,
+    pub(crate) revision: u64,
+    pub(crate) story_revision: Option<hiraku_script::GlobalRevision>,
+    pub(crate) had_local_state: bool,
+}
+
+/// Refresh only inputs read by this property, never the entire story namespace.
+fn refresh_widget_binding(
+    binding: &mut crate::ui::PropertyComputation,
+    story: Option<&crate::script::story::StoryRuntime>,
+    local: Option<&UiLocalState>,
+    globals_changed: bool,
+    models: &UiModels,
+) -> Result<bool, crate::script::ui::UiVmError> {
+    let mut changed = false;
+    if globals_changed {
+        for name in &binding.dependencies {
+            let value = if let Some(value) = local.and_then(|local| local.0.get(name)) {
+                Some(value.clone())
+            } else if let Some(story) = story {
+                story.export_global(name).map_err(|error| crate::script::ui::UiVmError::Runtime(error.to_string()))?
+            } else {
+                None
+            };
+            if let Some(value) = value
+                && binding.globals.get(name) != Some(&value)
+            {
+                binding.globals.insert(name.clone(), value);
+                changed = true;
+            }
+        }
+    }
+    Ok(crate::script::ui::refresh_ui_property_models(binding, models) || changed)
 }
 
 pub(crate) fn sync_toggles(
     mut commands: Commands,
-    evaluator: Local<crate::script::UiPropertyEvaluator>,
-    local_states: Query<&UiLocalState>,
+    evaluator: Local<crate::script::ui::UiPropertyEvaluator>,
+    local_states: Query<Ref<UiLocalState>>,
     runtime: Res<ScriptRuntimeState>,
     models: Res<UiModels>,
     mut toggles: Query<(
@@ -36,32 +70,33 @@ pub(crate) fn sync_toggles(
         &mut Node,
     )>,
 ) {
-    let globals = runtime
-        .story
-        .as_ref()
-        .map(|story| story.globals().clone())
-        .unwrap_or_default();
+    let story = runtime.story();
+    let story_revision = story.map(crate::script::story::StoryRuntime::globals_revision);
     for (entity, mut model, mut toggle, mut image, mut node) in &mut toggles {
-        let mut globals = globals.clone();
-        if let Ok(local) = local_states.get(model.root) {
-            globals.extend(local.0.clone());
-        }
-        if model.revision == models.revision() && model.globals == globals {
+        let local = local_states.get(model.root).ok();
+        let first = model.revision == u64::MAX;
+        let globals_changed = first
+            || model.story_revision != story_revision
+            || model.had_local_state != local.is_some()
+            || local.as_ref().is_some_and(|local| local.is_changed());
+        if !globals_changed && model.revision == models.revision() {
             continue;
         }
-        let first = model.revision == u64::MAX;
-        let globals_changed = model.globals != globals;
         model.revision = models.revision();
-        model.globals = globals.clone();
-        if let Some(mut binding) = model.enabled_binding.clone() {
-            if globals_changed {
-                binding.globals.extend(globals.clone());
-            }
-            let changed = crate::script::refresh_ui_property_models(&mut binding, &models);
-            model.enabled_binding = Some(binding.clone());
-            if first || globals_changed || changed {
-                match evaluator.evaluate(&binding, &models) {
-                    Ok(Value::Bool(enabled)) => {
+        model.story_revision = story_revision;
+        model.had_local_state = local.is_some();
+        if let Some(binding) = model.enabled_binding.as_mut() {
+            let result = refresh_widget_binding(
+                binding, story, local.as_deref(), globals_changed, &models,
+            ).and_then(|changed| {
+                if first || changed {
+                    evaluator.evaluate(binding, &models).map(Some)
+                } else {
+                    Ok(None)
+                }
+            });
+            match result {
+                    Ok(Some(Value::Bool(enabled))) => {
                         if model.enabled != enabled {
                             model.enabled = enabled;
                             if enabled {
@@ -75,30 +110,35 @@ pub(crate) fn sync_toggles(
                             }
                         }
                     }
+                    Ok(None) => {}
                     result => {
                         let message = match result {
-                            Ok(_) => "toggle enabled state requires Bool".to_string(),
-                            Err(error) => error.to_string(),
+                            Ok(Some(_)) => crate::script::ui::UiVmError::Invalid("toggle enabled state requires Bool".into()),
+                            Ok(None) => unreachable!("unchanged binding handled above"),
+                            Err(error) => error,
                         };
-                        crate::script::emit_script_diagnostic(
-                            "toggle enabled state failed",
-                            &message,
-                        );
+                        message.report_property("toggle enabled state failed");
                         model.enabled = false;
-                        model.enabled_binding = None;
                         commands
                             .entity(entity)
                             .insert(bevy::ui::InteractionDisabled);
                     }
                 }
-            }
         }
-        let Some(mut binding) = model.binding.clone() else {
+        let Some(binding) = model.binding.as_mut() else {
             continue;
         };
-        binding.globals.extend(globals.clone());
-        match evaluator.evaluate(&binding, &models) {
-            Ok(Value::Bool(checked)) if checked != toggle.checked => {
+        let result = refresh_widget_binding(
+            binding, story, local.as_deref(), globals_changed, &models,
+        ).and_then(|changed| {
+            if first || changed {
+                evaluator.evaluate(binding, &models).map(Some)
+            } else {
+                Ok(None)
+            }
+        });
+        match result {
+            Ok(Some(Value::Bool(checked))) if checked != toggle.checked => {
                 toggle.checked = checked;
                 if checked {
                     image.image = toggle.checked_texture.clone();
@@ -112,36 +152,49 @@ pub(crate) fn sync_toggles(
                     *node = toggle.unchecked_node.clone();
                 }
             }
-            Ok(_) => {}
+            Ok(None | Some(Value::Bool(_))) => {}
+            Ok(Some(value)) => crate::script::report_ui_value_error("UI toggle value", "Bool", &value),
             Err(error) => {
-                crate::script::emit_script_diagnostic("toggle value failed", &error.to_string());
-                model.binding = None;
+                error.report_property("toggle value failed");
             }
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UiCallbackKind {
+    /// Player input; dropped while story input is disabled.
+    Input,
+    /// Physical boundary crossing; retain the edge if a prior callback suspends.
+    Hover(crate::ui::UiNodeOrigin, usize),
+    Release,
+    /// `.after` timers and `onUpdate`; postponed by gates, never dropped.
+    Scheduled,
+}
+
 #[derive(Clone, Message)]
 pub(crate) struct UiCallbackRequest {
-    pub entity: Entity,
-    pub root: Entity,
-    pub callback: UiCallback,
-    pub arguments: Vec<Value>,
+    pub(crate) entity: Entity,
+    pub(crate) root: Entity,
+    pub(crate) callback: UiCallback,
+    pub(crate) arguments: Vec<Value>,
+    pub(crate) kind: UiCallbackKind,
 }
 
 #[derive(Component)]
 pub(crate) struct InputControl {
     entity: Entity,
-    pub root: Entity,
-    pub spec: InputNode,
+    pub(crate) root: Entity,
+    pub(crate) spec: InputNode,
     label: Entity,
     fill: Option<Entity>,
     thumb: Option<Entity>,
     edit: TextEdit,
     drag: Option<PointerId>,
-    proposal: Option<Value>,
+    proposal: Option<f64>,
     rendered_revision: u64,
-    rendered_globals: BTreeMap<String, Value>,
+    rendered_story_revision: Option<hiraku_script::GlobalRevision>,
+    had_local_state: bool,
 }
 
 #[derive(Default, Debug)]
@@ -229,6 +282,33 @@ impl TextEdit {
     }
 }
 
+fn slider_bar_node(vertical: bool, skinned: bool, length: Val) -> Node {
+    let mut bar = Node {
+        position_type: PositionType::Absolute,
+        left: px(0),
+        top: px(0),
+        ..default()
+    };
+    if vertical {
+        bar.height = length;
+        if skinned {
+            bar.left = percent(22);
+            bar.width = percent(56);
+        } else {
+            bar.right = px(0);
+        }
+    } else {
+        bar.width = length;
+        if skinned {
+            bar.top = percent(22);
+            bar.height = percent(56);
+        } else {
+            bar.bottom = px(0);
+        }
+    }
+    bar
+}
+
 pub(super) fn spawn_input(
     commands: &mut Commands,
     root: Entity,
@@ -237,9 +317,10 @@ pub(super) fn spawn_input(
     assets: &AssetServer,
     image_handles: &mut Vec<Handle<Image>>,
 ) -> Entity {
+    let vertical = matches!(spec.kind, InputKind::Slider { vertical: true, .. });
     let mut node = Node {
-        width: px(320),
-        height: px(48),
+        width: px(if vertical { 48 } else { 320 }),
+        height: px(if vertical { 320 } else { 48 }),
         padding: UiRect::axes(px(12), px(6)),
         align_items: AlignItems::Center,
         overflow: Overflow::clip(),
@@ -262,18 +343,13 @@ pub(super) fn spawn_input(
             ),
         ))
         .id();
-    let fill = if matches!(spec.kind, InputKind::Slider { .. }) {
+    let fill = if matches!(spec.kind, InputKind::Slider { .. })
+        && spec.slider_skin.as_ref().is_none_or(|(_, fill, _)| fill.is_some())
+    {
         Some(
             commands
                 .spawn((
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: px(0),
-                        top: px(0),
-                        bottom: px(0),
-                        width: percent(0),
-                        ..default()
-                    },
+                    slider_bar_node(vertical, spec.slider_skin.is_some(), percent(0)),
                     BackgroundColor(Color::srgb(0.22, 0.40, 0.65)),
                     Pickable::IGNORE,
                 ))
@@ -293,60 +369,54 @@ pub(super) fn spawn_input(
     if let Some(fill) = fill {
         commands.entity(entity).add_child(fill);
     }
-    let thumb = spec.slider_skin.as_ref().map(|skin| {
+    let thumb = spec.slider_skin.as_ref().map(|(track, fill_texture, thumb)| {
         commands.entity(entity).insert(BackgroundColor(Color::NONE));
         commands.entity(label).insert(Visibility::Hidden);
-        let mut image = |texture: &crate::ui::ScreenTexture| {
+        let mut image = |texture: &crate::ui::ScreenTexture, mode| {
             let handle = super::save_preview::load_image(assets, &texture.path);
             image_handles.push(handle.clone());
-            let mut image = ImageNode::new(handle).with_mode(NodeImageMode::Stretch);
+            let mut image = ImageNode::new(handle).with_mode(mode);
             image.rect = texture.rect.map(|r| {
                 Rect::from_corners(Vec2::new(r[0], r[1]), Vec2::new(r[0] + r[2], r[1] + r[3]))
             });
             image
         };
-        // Decoration is never a picking target: the input retains one hit area.
-        let track = commands
-            .spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(0),
-                    top: percent(22),
-                    width: percent(100),
-                    height: percent(56),
-                    ..default()
-                },
-                image(&skin[0]),
+        // Only the thumb can extend outside the vertical track's hit area.
+        if let Some(track) = track {
+            let track = commands.spawn((
+                slider_bar_node(vertical, true, percent(100)),
+                image(track, NodeImageMode::Stretch),
                 Pickable::IGNORE,
-            ))
-            .id();
-        commands.entity(entity).insert_children(0, &[track]);
-        if let Some(fill) = fill {
+            )).id();
+            commands.entity(entity).insert_children(0, &[track]);
+        }
+        if let (Some(fill), Some(texture)) = (fill, fill_texture) {
             commands.entity(fill).insert((
-                image(&skin[1]),
+                image(texture, NodeImageMode::Stretch),
                 BackgroundColor(Color::NONE),
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(0),
-                    top: percent(22),
-                    width: percent(0),
-                    height: percent(56),
-                    ..default()
-                },
             ));
         }
+        // Horizontal skins historically have a square thumb. A vertical thumb
+        // uses its image/atlas region ratio, with width set by the hit area.
+        let (width, height, aspect_ratio, mode, center) = if vertical {
+            (percent(100), Val::Auto, None, NodeImageMode::Auto, Val2::percent(0, -50))
+        } else {
+            (Val::Auto, percent(100), Some(1.0), NodeImageMode::Stretch, Val2::percent(-50, 0))
+        };
         let thumb = commands
             .spawn((
                 Node {
                     position_type: PositionType::Absolute,
                     left: percent(0),
                     top: px(0),
-                    height: percent(100),
-                    aspect_ratio: Some(1.0),
+                    width,
+                    height,
+                    aspect_ratio,
                     ..default()
                 },
-                image(&skin[2]),
-                Pickable::IGNORE,
+                UiTransform::from_translation(center),
+                image(thumb, mode),
+                if vertical { Pickable::default() } else { Pickable::IGNORE },
             ))
             .id();
         commands.entity(entity).add_child(thumb);
@@ -372,7 +442,8 @@ pub(super) fn spawn_input(
         drag: None,
         proposal: None,
         rendered_revision: u64::MAX,
-        rendered_globals: BTreeMap::new(),
+        rendered_story_revision: None,
+        had_local_state: false,
     });
     super::screen_ui::apply_live_layout_bindings(commands, entity, &spec.layout);
     entity
@@ -383,7 +454,7 @@ fn is_active(root: Entity, screen: &ScreenUiState, overlays: &OverlayUiState) ->
     screen.accepts_input(root, overlays)
 }
 
-fn request(
+pub(super) fn request(
     output: &mut MessageWriter<UiCallbackRequest>,
     entity: Entity,
     control: &InputControl,
@@ -401,6 +472,7 @@ fn request(
             root: control.root,
             callback: callback.clone(),
             arguments: vec![value],
+            kind: UiCallbackKind::Input,
         });
     }
 }
@@ -517,7 +589,7 @@ pub(crate) fn input_events(
                 && is_active(control.root, &screen, &overlays)
                 && let Some(value) = control.proposal.take()
             {
-                request(&mut output, entity, &control, value, true);
+                request(&mut output, entity, &control, Value::Number(value), true);
             }
         }
     }
@@ -534,7 +606,7 @@ pub(crate) fn input_events(
                     && is_active(control.root, &screen, &overlays)
                     && let Some(value) = control.proposal.take()
                 {
-                    request(&mut output, control.entity, &control, value, true);
+                    request(&mut output, control.entity, &control, Value::Number(value), true);
                 }
             }
         }
@@ -576,110 +648,134 @@ fn propose_slider(
     entity: Entity,
     output: &mut MessageWriter<UiCallbackRequest>,
 ) {
-    let InputKind::Slider { min, max } = control.spec.kind else {
+    let InputKind::Slider { min, max, vertical } = control.spec.kind else {
         return;
     };
     let Some(inverse) = transform.try_inverse() else {
         return;
     };
-    if computed.size().x <= 0.0 {
+    let length = if vertical { computed.size().y } else { computed.size().x };
+    if length <= 0.0 {
         return;
     }
     let local = inverse.transform_point2(position / computed.inverse_scale_factor());
-    let fraction = (local.x / computed.size().x + 0.5).clamp(0.0, 1.0);
-    let value = Value::Number(min + (max - min) * fraction as f64);
-    if control.proposal.as_ref() != Some(&value) {
-        control.proposal = Some(value.clone());
-        request(output, entity, control, value, false);
+    let offset = if vertical { local.y } else { local.x };
+    let fraction = (offset / length + 0.5).clamp(0.0, 1.0);
+    let value = min + (max - min) * f64::from(fraction);
+    if control.proposal != Some(value) {
+        control.proposal = Some(value);
+        request(output, entity, control, Value::Number(value), false);
     }
 }
 
 pub(crate) fn sync_inputs(
-    evaluator: Local<crate::script::UiPropertyEvaluator>,
-    local_states: Query<&UiLocalState>,
-    mut controls: Query<(Entity, &mut InputControl, &ComputedNode)>,
+    evaluator: Local<crate::script::ui::UiPropertyEvaluator>,
+    local_states: Query<Ref<UiLocalState>>,
+    mut controls: Query<(Entity, &mut InputControl)>,
     mut texts: Query<&mut Text>,
     mut nodes: Query<&mut Node>,
     runtime: Res<ScriptRuntimeState>,
     models: Res<UiModels>,
     focus: Res<HirakuTextFocus>,
 ) {
-    let globals = runtime
-        .story
-        .as_ref()
-        .map(|story| story.globals().clone())
-        .unwrap_or_default();
-    for (entity, mut control, computed) in &mut controls {
-        let mut globals = globals.clone();
-        if let Ok(local) = local_states.get(control.root) {
-            globals.extend(local.0.clone());
-        }
-        if (control.rendered_revision != models.revision() || control.rendered_globals != globals)
-            && let Some(mut binding) = control.spec.reactive_enabled.clone()
-        {
-            binding.globals.extend(globals.clone());
-            match evaluator.evaluate(&binding, &models) {
-                Ok(Value::Bool(enabled)) => control.spec.enabled = enabled,
-                Ok(_) => control.spec.enabled = false,
-                Err(error) => {
-                    crate::script::emit_script_diagnostic(
-                        "input enabled state failed",
-                        &error.to_string(),
-                    );
+    let story = runtime.story();
+    let story_revision = story.map(crate::script::story::StoryRuntime::globals_revision);
+    for (entity, mut control) in &mut controls {
+        let local = local_states.get(control.root).ok();
+        let first = control.rendered_revision == u64::MAX;
+        let globals_changed = first
+            || control.rendered_story_revision != story_revision
+            || control.had_local_state != local.is_some()
+            || local.as_ref().is_some_and(|local| local.is_changed());
+        let inputs_changed = globals_changed || control.rendered_revision != models.revision();
+        if inputs_changed && let Some(binding) = control.spec.reactive_enabled.as_mut() {
+            let result = refresh_widget_binding(
+                binding, story, local.as_deref(), globals_changed, &models,
+            ).and_then(|changed| {
+                if first || changed {
+                    evaluator.evaluate(binding, &models).map(Some)
+                } else {
+                    Ok(None)
+                }
+            });
+            match result {
+                Ok(Some(Value::Bool(enabled))) => control.spec.enabled = enabled,
+                Ok(None) => {}
+                Ok(Some(value)) => {
+                    crate::script::report_ui_value_error("UI input enabled", "Bool", &value);
                     control.spec.enabled = false;
-                    control.spec.reactive_enabled = None;
+                }
+                Err(error) => {
+                    error.report_property("input enabled state failed");
+                    control.spec.enabled = false;
                 }
             }
         }
-        if (control.rendered_revision != models.revision() || control.rendered_globals != globals)
-            && let Some(mut binding) = control.spec.reactive_value.clone()
-        {
-            binding.globals.extend(globals.clone());
-            match evaluator.evaluate(&binding, &models) {
-                Ok(Value::Bool(value)) if matches!(control.spec.kind, InputKind::Checkbox) => {
+        if inputs_changed && let Some(binding) = control.spec.reactive_value.as_mut() {
+            let result = refresh_widget_binding(
+                binding, story, local.as_deref(), globals_changed, &models,
+            ).and_then(|changed| {
+                if first || changed {
+                    evaluator.evaluate(binding, &models).map(Some)
+                } else {
+                    Ok(None)
+                }
+            });
+            match result {
+                Ok(Some(Value::Bool(value))) if matches!(control.spec.kind, InputKind::Checkbox) => {
                     control.spec.value = StoredValue::Bool(value)
                 }
-                Ok(Value::Number(value))
+                Ok(Some(Value::Number(value)))
                     if value.is_finite()
                         && matches!(control.spec.kind, InputKind::Slider { .. }) =>
                 {
                     control.spec.value = StoredValue::Float(value)
                 }
-                Ok(Value::String(value))
+                Ok(Some(Value::String(value)))
                     if matches!(control.spec.kind, InputKind::TextInput { .. }) =>
                 {
                     control.spec.value = StoredValue::String(value)
                 }
-                Ok(_) => {}
+                Ok(None) => {}
+                Ok(Some(value)) => {
+                    let expected = match &control.spec.kind {
+                        InputKind::Checkbox => "Bool",
+                        InputKind::Slider { .. } => "finite Float",
+                        InputKind::TextInput { .. } => "String",
+                    };
+                    crate::script::report_ui_value_error("UI input value", expected, &value);
+                }
                 Err(error) => {
-                    crate::script::emit_script_diagnostic("input value failed", &error.to_string());
-                    control.spec.reactive_value = None;
+                    error.report_property("input value failed");
                 }
             }
         }
         control.rendered_revision = models.revision();
-        if control.rendered_globals != globals {
-            control.rendered_globals = globals.clone();
-        }
+        control.rendered_story_revision = story_revision;
+        control.had_local_state = local.is_some();
         let display = match (&control.spec.kind, &control.spec.value) {
             (InputKind::Checkbox, StoredValue::Bool(value)) => {
                 if *value { "[x]" } else { "[ ]" }.into()
             }
-            (InputKind::Slider { min, max }, StoredValue::Float(value)) => {
+            (InputKind::Slider { min, max, vertical }, StoredValue::Float(value)) => {
+                let progress = percent(((value - min) / (max - min)).clamp(0.0, 1.0) as f32 * 100.0);
                 if let Some(thumb) = control.thumb
                     && let Ok(mut node) = nodes.get_mut(thumb)
                 {
-                    node.left =
-                        percent(((value - min) / (max - min)).clamp(0.0, 1.0) as f32 * 100.0);
-                    node.margin.left =
-                        px(-0.5 * computed.size().y * computed.inverse_scale_factor());
+                    let offset = if *vertical { node.top } else { node.left };
+                    if offset != progress {
+                        if *vertical { node.top = progress } else { node.left = progress }
+                    }
                 }
                 if let Some(fill) = control.fill
                     && let Ok(mut node) = nodes.get_mut(fill)
                 {
-                    node.width =
-                        percent(((value - min) / (max - min)).clamp(0.0, 1.0) as f32 * 100.0);
+                    let length = if *vertical { node.height } else { node.width };
+                    if length != progress {
+                        if *vertical { node.height = progress } else { node.width = progress }
+                    }
                 }
+                if control.thumb.is_some() { continue; } // Skins have no numeric label.
                 format!("{value:.2}")
             }
             (InputKind::TextInput { placeholder }, StoredValue::String(value)) => {
@@ -715,10 +811,10 @@ mod tests {
     use super::*;
 
     fn text_input_app() -> (App, Entity, Entity) {
-        let screen = crate::script::evaluate_ui_component_named_with_args(
+        let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://text_input.ui.hks",
             "import ui.widgets.*\nscreen { textInput(\"alice\").onChange { value: String -> () }.onCommit { value: String -> () } }",
-            crate::script::UiContext::default(), &TextureCatalog::default(), &TermCatalog::default(), &[],
+            crate::script::ui::UiContext::default(), &TextureCatalog::default(), &TermCatalog::default(), &[StoredValue::Map(BTreeMap::new())],
         ).expect("synthetic text input mounts");
         let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("one input") else {
             panic!("expected input")
@@ -763,7 +859,8 @@ mod tests {
             drag: None,
             proposal: None,
             rendered_revision: u64::MAX,
-            rendered_globals: BTreeMap::new(),
+            rendered_story_revision: None,
+            had_local_state: false,
         });
         app.world_mut().resource_mut::<HirakuTextFocus>().0 = Some(entity);
         (app, entity, label)
@@ -846,15 +943,19 @@ mod tests {
 
     #[test]
     fn slider_click_without_drag_commits_once_on_release() {
+        slider_gesture("", Vec2::new(25.0, 0.0), &[], &[0.75, 0.75]);
+    }
+
+    fn slider_gesture(modifier: &str, press: Vec2, drags: &[Vec2], expected: &[f64]) {
         use bevy::{
             camera::NormalizedRenderTarget,
             picking::{backend::HitData, pointer::Location},
         };
         let (mut app, entity, _) = text_input_app();
-        let screen = crate::script::evaluate_ui_component_named_with_args(
+        let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://slider.ui.hks",
-            "import ui.widgets.*\nscreen { slider(0.5, 0.0, 1.0).onChange { value: Float -> () }.onCommit { value: Float -> () } }",
-            crate::script::UiContext::default(), &TextureCatalog::default(), &TermCatalog::default(), &[],
+            &format!("import ui.widgets.*\nscreen {{ slider(0.5, 0.0, 1.0){modifier}.onChange {{ value: Float -> () }}.onCommit {{ value: Float -> () }} }}"),
+            crate::script::ui::UiContext::default(), &TextureCatalog::default(), &TermCatalog::default(), &[StoredValue::Map(BTreeMap::new())],
         ).expect("slider mounts");
         let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("one slider")
         else {
@@ -868,12 +969,12 @@ mod tests {
             .get_mut::<ComputedNode>(entity)
             .expect("layout exists")
             .size = Vec2::new(100.0, 48.0);
-        let location = Location {
+        let mut location = Location {
             target: NormalizedRenderTarget::None {
                 width: 100,
                 height: 48,
             },
-            position: Vec2::new(25.0, 0.0),
+            position: press,
         };
         let hit = HitData {
             camera: entity,
@@ -890,6 +991,17 @@ mod tests {
             hit: hit.clone(),
             count: 1,
         });
+        for &position in drags {
+            let delta = position - location.position;
+            location.position = position;
+            app.world_mut().write_message(PointerDrag {
+                entity,
+                pointer: Pointer::new(pointer, location.clone()),
+                button: PointerButton::Primary,
+                distance: position - press,
+                delta,
+            });
+        }
         app.world_mut().write_message(PointerRelease {
             entity,
             pointer: Pointer::new(pointer, location),
@@ -902,9 +1014,10 @@ mod tests {
             .resource_mut::<Messages<UiCallbackRequest>>()
             .drain()
             .collect::<Vec<_>>();
-        assert_eq!(requests.len(), 2, "one proposal and one commit");
-        assert_eq!(requests[0].arguments, [Value::Number(0.75)]);
-        assert_eq!(requests[1].arguments, [Value::Number(0.75)]);
+        assert_eq!(requests.len(), expected.len(), "distinct proposals and one commit");
+        for (request, &value) in requests.iter().zip(expected) {
+            assert_eq!(request.arguments, [Value::Number(value)]);
+        }
         assert_eq!(
             app.world()
                 .get::<InputControl>(entity)
@@ -935,5 +1048,86 @@ mod tests {
         edit.apply(&HirakuTextInput::Insert("bob".into()));
         assert_eq!(edit.text, "bob");
         assert_eq!(edit.cursor, 3);
+    }
+
+    #[test]
+    fn reactive_inputs_follow_alias_mutation_local_override_and_new_sessions() {
+        use crate::script::{story::{StoryRuntime, StoryRuntimeEvent}};
+
+        let make_story = |name: &str| {
+            let code = crate::script::story::compile_story_bytecode(
+                "memory://widgets.hks",
+                &format!(r#"
+                    struct Ring {{ next: Ring? }}
+                    global let unread = Ring.{{ next: null }}
+                    unread.next = unread
+                    global let player = .{{ name: "{name}" }}
+                    delay().time(1s).await()
+                    let alias = player
+                    alias.name = "bob"
+                    delay().time(1s).await()
+                "#),
+            ).expect("story compiles");
+            let mut story = StoryRuntime::new(code).expect("story initializes");
+            let Some(StoryRuntimeEvent::TaskEffect { instance, .. }) =
+                story.step().expect("initialize globals") else { panic!("first delay effect") };
+            story.bind_effect_request(ScriptRequestId(999), instance).expect("bind first delay");
+            assert!(story.step().expect("await first delay").is_none());
+            story
+        };
+        let (mut app, entity, label) = text_input_app();
+        let screen = crate::script::ui::evaluate_ui_component_named_with_args(
+            "memory://bound-input.ui.hks",
+            "import ui.widgets.*\nscreen { textInput(${player.name}) }",
+            crate::script::ui::UiContext::new(BTreeMap::from([(
+                "player".into(),
+                StoredValue::Map(BTreeMap::from([(
+                    "name".into(), StoredValue::String("alice".into()),
+                )])),
+            )])),
+            &TextureCatalog::default(), &TermCatalog::default(), &[StoredValue::Map(BTreeMap::new())],
+        ).expect("bound input mounts");
+        let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("input") else {
+            panic!("expected input")
+        };
+        app.world_mut().get_mut::<InputControl>(entity).unwrap().spec = spec;
+        app.world_mut().resource_mut::<ScriptRuntimeState>().start_story(make_story("alice"));
+        let rendered = |app: &App| {
+            app.world().get::<Text>(label).unwrap().0.replace('│', "")
+        };
+        app.update();
+        assert_eq!(rendered(&app), "alice");
+        {
+            let mut runtime = app.world_mut().resource_mut::<ScriptRuntimeState>();
+            let story = runtime.story_mut().unwrap();
+            let revision = story.globals_revision();
+            story.consume_response(ScriptRequestId(999), &crate::script::story::ScriptResponse::Continue).expect("advance");
+            assert!(matches!(
+                story.step().expect("mutate through alias"),
+                Some(StoryRuntimeEvent::TaskEffect { .. })
+            ));
+            assert_ne!(story.globals_revision(), revision);
+        }
+        app.update();
+        assert_eq!(rendered(&app), "bob");
+        let root = app.world().get::<InputControl>(entity).unwrap().root;
+        for name in ["clara", "dora"] {
+            app.world_mut().entity_mut(root).insert(UiLocalState(BTreeMap::from([(
+                "player".into(),
+                Value::Map(BTreeMap::from([("name".into(), Value::String(name.into()))])),
+            )])));
+            app.update();
+            assert_eq!(rendered(&app), name);
+        }
+        app.world_mut().entity_mut(root).remove::<UiLocalState>();
+        app.update();
+        assert_eq!(rendered(&app), "bob");
+        app.world_mut().resource_mut::<ScriptRuntimeState>().start_story(make_story("erin"));
+        app.update();
+        assert_eq!(rendered(&app), "erin");
+        assert!(
+            app.world().resource::<Messages<UiCallbackRequest>>().is_empty(),
+            "external updates never emit edit proposals"
+        );
     }
 }

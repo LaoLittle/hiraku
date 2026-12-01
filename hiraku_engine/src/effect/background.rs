@@ -34,7 +34,7 @@ struct BackgroundComposition;
 struct BackgroundPhases(HashMap<Entity, SortedRenderPhase<Transparent3d>>);
 
 #[derive(Component)]
-struct BackgroundComposite(CachedRenderPipelineId);
+pub(super) struct BackgroundComposite(pub(super) CachedRenderPipelineId);
 
 fn prepare_composite(
     mut commands: Commands,

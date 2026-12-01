@@ -1,7 +1,9 @@
 mod background;
-pub mod composition;
-pub mod custom;
+pub(crate) mod composition;
+pub(crate) mod custom;
 pub(crate) mod kawase;
-pub mod post_process;
-pub mod program;
-pub mod transition;
+pub(crate) mod post_process;
+pub(crate) mod program;
+pub(crate) mod stage_composition;
+pub(crate) mod reading_hold;
+pub(crate) mod transition;

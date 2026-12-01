@@ -1,0 +1,193 @@
+//! Optional extended-height presentation: the stage retains its authored lens and pixels,
+//! while UI can place content in the extra space. The public canvas remains the final image.
+use crate::{HirakuCanvas, UserSettings, render::camera::WorldCamera, ui::ScreenUiNode};
+use bevy::{camera::{RenderTarget, ScalingMode, visibility::RenderLayers}, ecs::system::SystemParam, prelude::*, render::render_resource::TextureFormat};
+use std::time::Duration;
+
+/// Content which normally fills the authored screen. The outer modal pick surface
+/// always fills the entire output, including the extended area.
+#[derive(Component)]
+pub(crate) struct DesignHeight;
+
+#[derive(Resource)]
+pub(crate) struct ExtendedCanvas { source: HirakuCanvas, camera: Entity, sprite: Entity }
+
+#[derive(Component, Clone, Copy, bevy::render::extract_component::ExtractComponent)]
+#[extract_app(bevy::render::RenderApp)]
+pub(crate) struct ExtendedStage;
+#[derive(Component)]
+struct CompositeCamera;
+
+#[derive(SystemParam)]
+pub(crate) struct SceneCanvas<'w> {
+    output: Option<Res<'w, HirakuCanvas>>,
+    extended: Option<Res<'w, ExtendedCanvas>>,
+}
+impl SceneCanvas<'_> {
+    pub(crate) fn output_size(&self) -> Option<UVec2> { self.output.as_ref().map(|c| c.size) }
+    pub(crate) fn output(&self) -> &HirakuCanvas { self.output.as_deref().expect("initialized output canvas") }
+    pub(crate) fn get(&self) -> Option<&HirakuCanvas> {
+        self.extended.as_ref().map(|ext| &ext.source).or(self.output.as_deref())
+    }
+}
+
+impl std::ops::Deref for SceneCanvas<'_> {
+    type Target = HirakuCanvas;
+    fn deref(&self) -> &HirakuCanvas { self.get().expect("initialized scene canvas") }
+}
+
+pub(crate) fn install(app: &mut App) {
+    app.add_systems(PreUpdate, update_aspect.run_if(resource_exists::<HirakuCanvas>))
+        .add_systems(PostUpdate, sync_composite_effects.run_if(resource_exists::<ExtendedCanvas>))
+        .add_systems(PostUpdate, fit_ui_viewport.before(bevy::ui::UiSystems::Layout));
+}
+
+fn update_aspect(
+    mut commands: Commands, settings: Res<UserSettings>, mut output: ResMut<HirakuCanvas>,
+    extended: Option<Res<ExtendedCanvas>>, mut images: ResMut<Assets<Image>>,
+    mut scene: Query<(Entity, &mut RenderTarget, &mut Camera), With<WorldCamera>>,
+    mut redraw: crate::redraw::Redraw,
+) {
+    let wide = extended.as_ref().map_or(output.size, |e| e.source.size);
+    let height = wide.x.saturating_mul(3) / 4;
+    let enabled = settings.four_three && height > wide.y;
+    if enabled == extended.is_some() { return; }
+    let Ok((world, mut target, mut camera)) = scene.single_mut() else { return };
+    {
+        let Some(mut final_image) = images.get_mut(&output.image) else { return };
+        let mut extent = final_image.texture_descriptor.size;
+        extent.height = if enabled { height } else { wide.y };
+        final_image.resize(extent);
+        output.size.y = extent.height;
+    }
+    if let Some(ext) = extended {
+        commands.entity(ext.camera).despawn();
+        commands.entity(ext.sprite).despawn();
+        commands.remove_resource::<ExtendedCanvas>();
+        commands.entity(world).remove::<ExtendedStage>().insert(IsDefaultUiCamera);
+        *target = RenderTarget::Image(output.image.clone().into());
+        camera.order += 1;
+    } else {
+        let image = images.add(Image::new_target_texture(wide.x, wide.y, TextureFormat::Rgba8Unorm, Some(TextureFormat::Rgba8UnormSrgb)));
+        *target = RenderTarget::Image(image.clone().into());
+        commands.entity(world).remove::<IsDefaultUiCamera>().insert(ExtendedStage);
+        let layer = RenderLayers::layer(30);
+        let scene_sprite = commands.spawn((Sprite::from_image(image.clone()), layer.clone(), Pickable::IGNORE,
+            Transform::from_xyz(0.0, (height-wide.y) as f32 * 0.5, 0.0))).id();
+        let composite = commands.spawn((Camera2d, IsDefaultUiCamera, CompositeCamera, crate::PostProcessSettings::default(), layer,
+            Projection::Orthographic(OrthographicProjection { scaling_mode: ScalingMode::FixedVertical { viewport_height: height as f32 }, ..OrthographicProjection::default_2d() }),
+            RenderTarget::Image(output.image.clone().into()),
+            Camera { order: camera.order, clear_color: ClearColorConfig::Custom(Color::BLACK), ..default() },
+        )).id();
+        camera.order -= 1;
+        commands.insert_resource(ExtendedCanvas { source: HirakuCanvas { image, size: wide }, camera: composite, sprite: scene_sprite });
+    }
+    redraw.request();
+}
+
+// World/background still run before the source's capture boundary. UI and canvas
+// run once on the final output, so picking and visual transforms continue to agree.
+fn sync_composite_effects(
+    mut commands: Commands,
+    world: Query<(&crate::PostProcessSettings, Option<Ref<crate::effect::program::LayerEffectShaders>>), With<WorldCamera>>,
+    mut output: Query<(Entity, &mut crate::PostProcessSettings, Has<crate::effect::program::LayerEffectShaders>), (With<CompositeCamera>, Without<WorldCamera>)>,
+) {
+    use crate::effect::program::LayerEffectShaders;
+    let (Ok((source, shaders)), Ok((entity, mut final_effects, had_shaders))) = (world.single(), output.single_mut()) else { return; };
+    final_effects.set_if_neq(crate::PostProcessSettings { ui: source.ui, canvas: source.canvas, ..default() });
+    if let Some(shaders) = shaders.filter(|p| p.ui.is_some() || p.canvas.is_some()) {
+        if !had_shaders || shaders.is_changed() {
+            commands.entity(entity).insert(LayerEffectShaders { ui: shaders.ui.clone(), canvas: shaders.canvas.clone(), ..default() });
+        }
+    } else if had_shaders { commands.entity(entity).remove::<LayerEffectShaders>(); }
+}
+
+fn fit_ui_viewport(extended: Option<Res<ExtendedCanvas>>, mut previous: Local<Option<f32>>,
+    mut nodes: Query<(&mut Node, Has<DesignHeight>), With<ScreenUiNode>>) {
+    let ratio = extended.as_ref().map(|ext| ext.source.size.y as f32 / ext.source.size.x as f32);
+    if ratio.is_none() && previous.is_none() { return; }
+    let switched = ratio != *previous;
+    // HKS relative vertical lengths materialize as Vh, never Vw. Width is
+    // invariant across modes, unlike physical viewport height. Reapply after
+    // hover variants and bound positions replace a Node with fresh authored Vh.
+    let resolve = |val| match (ratio, *previous, val) {
+        (Some(r), _, Val::Vh(v)) => vw(v * r),
+        (None, Some(r), Val::Vw(v)) => vh(v / r),
+        (Some(r), Some(old), Val::Vw(v)) if switched => vw(v / old * r),
+        _ => val,
+    };
+    for (mut node, fills) in &mut nodes {
+        if !switched && !node.is_changed() { continue; }
+        let height = if fills { ratio.map_or(percent(100.), |r| vw(100. * r)) } else { resolve(node.height) };
+        let top = resolve(node.top);
+        let bottom = resolve(node.bottom);
+        if node.height != height { node.height = height; }
+        if node.top != top { node.top = top; }
+        if node.bottom != bottom { node.bottom = bottom; }
+    }
+    *previous = ratio;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aspect_switch_preserves_stage_pixels_and_final_handle() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>().init_resource::<UserSettings>()
+            .add_systems(Update, (update_aspect, fit_ui_viewport).chain());
+        let size = UVec2::new(160, 90);
+        let image = app.world_mut().resource_mut::<Assets<Image>>().add(Image::new_target_texture(
+            size.x, size.y, TextureFormat::Rgba8Unorm, Some(TextureFormat::Rgba8UnormSrgb)));
+        app.insert_resource(HirakuCanvas { image: image.clone(), size });
+        let world = app.world_mut().spawn((WorldCamera, IsDefaultUiCamera, Camera { order: 17, ..default() }, RenderTarget::Image(image.clone().into()))).id();
+        let artwork = app.world_mut().spawn((ScreenUiNode, Node { top: vh(80.), height: vh(10.), ..default() })).id();
+        app.world_mut().resource_mut::<UserSettings>().four_three = true;
+        app.update();
+        let extended = app.world().resource::<ExtendedCanvas>();
+        assert_eq!(extended.source.size, size);
+        assert_ne!(extended.source.image, image);
+        assert_eq!(app.world().get::<Node>(artwork).unwrap().top, vw(45.));
+        assert_eq!(app.world().get::<Transform>(extended.sprite).unwrap().translation.y, 15.0);
+        assert!(app.world().get::<IsDefaultUiCamera>(extended.camera).is_some());
+        assert_eq!(app.world().resource::<HirakuCanvas>().size, UVec2::new(160, 120));
+        assert_eq!(app.world().resource::<Assets<Image>>().get(&image).unwrap().size(), UVec2::new(160, 120));
+        app.world_mut().resource_mut::<UserSettings>().four_three = false;
+        app.update();
+        assert_eq!(app.world().get::<Node>(artwork).unwrap().top, vh(80.));
+        assert!(!app.world().contains_resource::<ExtendedCanvas>());
+        assert!(app.world().get::<IsDefaultUiCamera>(world).is_some());
+        assert_eq!(app.world().get::<Camera>(world).unwrap().order, 17);
+        assert_eq!(app.world().resource::<HirakuCanvas>().image, image);
+        assert_eq!(app.world().resource::<Assets<Image>>().get(&image).unwrap().size(), size);
+    }
+}
+
+/// Remove transition time, not the authored final composition or its completion receipts.
+/// Explicit delays, dialogue, movies and sound keep their independent clocks.
+pub(crate) fn suppress_transition(command: &mut crate::script::story::ScriptCommand) {
+    use crate::{scene::{composition::CompositionCommand, pictures::PictureCommand as P},
+        script::story::{CameraCommand as C, CharacterCommand as A, ScriptCommand as S, StageCommand as G, UiCommand}, stage::StageRuntimeCommand as V};
+    match command {
+        S::Camera(C::Set { duration, .. } | C::Shake { duration, .. })
+        | S::Character(A::Hide { duration, .. })
+        | S::Ui(UiCommand::SetPrinterVisible { duration, .. } | UiCommand::HideOverlay { duration, .. }) => *duration = Duration::ZERO,
+        S::Camera(C::SetPersistentShake(shake)) => *shake = None,
+        S::Stage(G::Composition { transition: CompositionCommand::Reveal { duration, mask, .. }, .. }) => { *duration = Duration::ZERO; *mask = None; }
+        S::Stage(G::SetCurtain { fade, mask, .. }) => { *fade = None; *mask = None; }
+        S::Stage(G::SetBackground { fade, .. }) => *fade = None,
+        S::Stage(G::Spatial(V::Camera { animation, .. } | V::Shake { animation, .. } | V::View { animation, .. }))
+        | S::Character(A::Tint { animation, .. } | A::Blur { animation, .. }) => animation.seconds = 0.0,
+        S::Character(A::Motion { transition, .. }) => transition.animation.seconds = 0.0,
+        S::Character(A::Show { fade, dissolve, placement_animation, .. }) => {
+            *fade = None; *dissolve = None;
+            if let Some(animation) = placement_animation { animation.seconds = 0.0; }
+        }
+        S::Stage(G::Picture(P::Show { seconds, dissolve, .. })) => { *seconds = 0.0; *dissolve = None; }
+        S::Stage(G::Picture(P::Tint { seconds, .. } | P::Blur { seconds, .. } | P::Hide { seconds, .. }
+            | P::Exit { seconds, .. } | P::Oscillate { seconds, .. } | P::Transform { seconds, .. })) => *seconds = 0.0,
+        S::Stage(G::Picture(P::AnimateX { step_seconds, .. })) => *step_seconds = 0.0,
+        _ => (),
+    }
+}

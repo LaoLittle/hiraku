@@ -7,16 +7,14 @@ use bevy::{
     shader::ShaderRef,
 };
 
-pub fn load_internal_shaders(app: &mut App) {
+pub(crate) fn load_internal_shaders(app: &mut App) {
     bevy::asset::embedded_asset!(app, "shaders/rule_transition_2d.wesl");
 }
 
-#[derive(Resource, Clone)]
-pub struct RuleTransitionMesh(pub Handle<Mesh>);
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
 #[uniform(0, RuleTransitionUniform)]
-pub struct RuleTransitionMaterial {
+pub(crate) struct RuleTransitionMaterial {
     #[uniform(15)]
     pub sampling: UVec4,
     #[texture(1)]
@@ -33,7 +31,7 @@ pub struct RuleTransitionMaterial {
 }
 
 #[derive(Clone, Debug, ShaderType)]
-pub struct RuleTransitionUniform {
+pub(crate) struct RuleTransitionUniform {
     pub progress: f32,
     pub vague: f32,
     pub _padding: Vec2,
@@ -64,11 +62,11 @@ impl Material for RuleTransitionMaterial {
 }
 
 #[derive(Component)]
-pub struct RuleTransitionPlayer {
+pub(crate) struct RuleTransitionPlayer {
     pub material: Handle<RuleTransitionMaterial>,
     pub target_path: String,
     pub target_image: Handle<Image>,
     pub previous_background: Entity,
     pub timer: Timer,
-    pub animation_id: Option<String>,
+    pub(crate) animation_id: Option<crate::script::story::AnimationId>,
 }

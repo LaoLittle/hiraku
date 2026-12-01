@@ -1,0 +1,710 @@
+use crate::scene::screen_ui::{
+    BTreeMap, PickingInteraction, ScreenComposition, ScreenUiButton, ScreenUiButtonText,
+    ScreenUiImageButton, UiModels, UserSettings, apply_screen_layout, image_button_node,
+    printer_visibility,
+};
+use crate::scene::{
+    DialogueHistoryState, DialogueState, SceneSharedState, StoredValue, UiEnabledBinding,
+    UiProgressBinding, UiReactiveEnabledBinding, UiReactiveProgressBinding, UiReactiveTextBinding,
+    UiReactiveVisibilityBinding, UiTextBinding, UiVisibilityBinding,
+};
+use crate::script::report_ui_value_error;
+use bevy::prelude::*;
+
+pub(crate) struct DialogueUiInputs {
+    speaker: String,
+    text: String,
+    secondary_text: String,
+    voice: String,
+    summary: String,
+    visible: bool,
+    previously_read: bool,
+    fast_forward: bool,
+    auto: bool,
+    revealed: usize,
+    fully_revealed: bool,
+    can_advance: bool,
+}
+
+impl DialogueUiInputs {
+    fn model(&self) -> StoredValue {
+        StoredValue::Map(BTreeMap::from([
+            ("speaker".into(), StoredValue::String(self.speaker.clone())),
+            ("text".into(), StoredValue::String(self.text.clone())),
+            ("voice".into(), StoredValue::String(self.voice.clone())),
+            ("secondaryText".into(), StoredValue::String(self.secondary_text.clone())),
+            ("summary".into(), StoredValue::String(self.summary.clone())),
+            ("visible".into(), StoredValue::Bool(self.visible)),
+            ("previouslyRead".into(), StoredValue::Bool(self.previously_read)),
+            (
+                "fastForwardEnabled".into(),
+                StoredValue::Bool(self.fast_forward),
+            ),
+            ("autoEnabled".into(), StoredValue::Bool(self.auto)),
+            (
+                "revealedCharacters".into(),
+                StoredValue::Int(self.revealed as i64),
+            ),
+            ("fullyRevealed".into(), StoredValue::Bool(self.fully_revealed)),
+            ("canAdvance".into(), StoredValue::Bool(self.can_advance)),
+        ]))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct BuiltinUiModelInputs {
+    input: Option<crate::input::policy::InputMode>,
+    dialogue: Option<DialogueUiInputs>,
+    seek: [bool; 4],
+    scene_titles: Option<std::sync::Arc<[String]>>,
+    text_characters: usize,
+    localization_revision: u64,
+    profile: Option<hiraku_storage::CacheStamp>,
+    storage: Option<hiraku_storage::CacheStamp>,
+    slot_view: Option<(hiraku_storage::CacheStamp, u64)>,
+}
+
+pub(crate) fn update_builtin_ui_models(
+    mut redraw: crate::redraw::Redraw,
+    compositions: Query<&ScreenComposition>,
+    time: Res<Time>,
+    printer: Query<&printer_visibility::PrinterUiRoot>,
+    scene: Res<SceneSharedState>,
+    dialogue_state: Res<DialogueState>,
+    dialogue_history: Res<DialogueHistoryState>,
+    runtime: Option<Res<crate::script::story::ScriptRuntimeState>>,
+    user_settings: Res<UserSettings>,
+    mut models: ResMut<UiModels>,
+    mut previous: Local<BuiltinUiModelInputs>,
+) {
+    models.set_preferences(&user_settings);
+    models.set_current_music(&scene.0);
+    let query_revisions = crate::storage::ui_queries::revisions();
+    models.set_query_revisions(query_revisions);
+    if compositions
+        .iter()
+        .any(|composition| composition.renderer.observes_service("profile"))
+    {
+        let revision = crate::storage::profile::revision();
+        if previous.profile != Some(revision) {
+            previous.profile = Some(revision);
+            models.invalidate_service("profile");
+        }
+    } else {
+        previous.profile = None;
+    }
+    if compositions
+        .iter()
+        .any(|composition| composition.renderer.observes_service("storage"))
+    {
+        let revision = crate::storage::slots_revision();
+        if previous.storage != Some(revision) {
+            previous.storage = Some(revision);
+            models.invalidate_service("storage");
+        }
+    } else {
+        previous.storage = None;
+    }
+    if compositions.iter().any(|composition| composition.renderer.observes_service("slotView")) {
+        let revision = (crate::storage::slots_revision(), query_revisions[1]);
+        if previous.slot_view != Some(revision) {
+            previous.slot_view = Some(revision);
+            models.invalidate_service("slotView");
+        }
+    } else {
+        previous.slot_view = None;
+    }
+    let elapsed = hiraku_script::ScriptDuration::from_nanos(
+        i64::try_from(time.elapsed().as_nanos()).expect("UI elapsed clock must fit Duration"),
+    );
+    let observes_clock = compositions.iter().any(|composition| {
+        composition
+            .renderer
+            .document
+            .plan
+            .read_globals
+            .contains("time")
+    });
+    if observes_clock {
+        redraw.request_after(std::time::Duration::from_nanos(
+            1_000_000_000 - time.elapsed().subsec_nanos() as u64,
+        ));
+    }
+    if observes_clock || models.get("time").is_none() {
+        let unix = hiraku_script::ScriptDuration::from_nanos(
+            i64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos())
+                .expect("UI unix clock must fit Duration"),
+        );
+        models.set(
+            "time",
+            StoredValue::Map(BTreeMap::from([
+                ("elapsedSeconds".to_string(), StoredValue::Duration(elapsed)),
+                ("unixSeconds".to_string(), StoredValue::Duration(unix)),
+            ])),
+        );
+    }
+
+    if previous.input.as_ref().is_none_or(|previous| {
+        previous.enabled != scene.0.input_mode.enabled
+            || previous.permissions != scene.0.input_mode.permissions
+    }) || models.get("input").is_none()
+    {
+        models.set("input", scene.0.input_mode.model());
+        previous.input = Some(scene.0.input_mode.clone());
+    }
+    let dialogue = scene.0.dialogue.as_ref();
+    let text = dialogue
+        .map(|value| value.text.as_str())
+        .unwrap_or_default();
+    if previous
+        .dialogue
+        .as_ref()
+        .is_none_or(|previous| previous.text != text)
+    {
+        previous.text_characters = hiraku_text::character_count(text);
+    }
+    let revealed = dialogue_state
+        .reveal
+        .as_ref()
+        .map(|reveal| reveal.next_index)
+        .unwrap_or(previous.text_characters);
+    let fully_revealed = dialogue.is_some() && dialogue_state.partial_reveal().is_none();
+    let speaker = dialogue
+        .map(|value| value.speaker.as_str())
+        .unwrap_or_default();
+    let voice = dialogue.map_or("", |line| line.voice.as_str());
+    let summary = dialogue.and_then(|line| line.summary.as_deref()).unwrap_or_default();
+    // The page is the latest history entry; render its frozen records again.
+    let secondary_text = dialogue
+        .filter(|line| dialogue_history.entries.last().is_some_and(|entry| entry.text == line.text))
+        .map_or_else(String::new, |_| dialogue_history.secondary_text(dialogue_history.entries.len() - 1, &models.localization));
+    let previously_read = scene.0.reading.is_some_and(|p| p.previously_read);
+    let spoken = scene.0.reading.map_or(!voice.is_empty(), |page| page.voiced)
+        || (!text.is_empty() && user_settings.speech_available && user_settings.speak_unvoiced);
+    let visible = dialogue.is_some()
+        && !(user_settings.reading.theater && dialogue_state.auto_enabled
+            && !dialogue_state.fast_forward_enabled && !dialogue_state.fast_forward_held
+            && dialogue_history.seek.forward.is_none() && spoken)
+        && printer
+            .iter()
+            .next()
+            .map_or(scene.0.printer_visible, |printer| printer.presented());
+    let fast_forward = dialogue_state.fast_forward_enabled || dialogue_state.fast_forward_held;
+    let auto = dialogue_state.auto_enabled;
+    let can_advance = dialogue_state.waiting.is_some();
+    let current = (
+        speaker,
+        text,
+        secondary_text.as_str(),
+        voice,
+        summary,
+        visible,
+        previously_read,
+        fast_forward,
+        auto,
+        revealed,
+        fully_revealed,
+        can_advance,
+    );
+    let unchanged = previous.dialogue.as_ref().is_some_and(|value| {
+        (
+            value.speaker.as_str(),
+            value.text.as_str(),
+            value.secondary_text.as_str(),
+            value.voice.as_str(),
+            value.summary.as_str(),
+            value.visible,
+            value.previously_read,
+            value.fast_forward,
+            value.auto,
+            value.revealed,
+            value.fully_revealed,
+            value.can_advance,
+        ) == current
+    });
+    if !unchanged || models.get("dialogue").is_none() {
+        let next = DialogueUiInputs {
+            speaker: speaker.to_owned(),
+            text: text.to_owned(),
+            secondary_text,
+            voice: voice.to_owned(),
+            summary: summary.to_owned(),
+            visible,
+            previously_read,
+            fast_forward,
+            auto,
+            revealed,
+            fully_revealed,
+            can_advance,
+        };
+        models.set("dialogue", next.model());
+        previous.dialogue = Some(next);
+    }
+
+    // History changes per utterance, not per frame or revealed character.
+    // Avoid cloning and joining the entire log while rendering an unchanged UI.
+    let seek = runtime.as_deref().map_or([false; 4], |runtime|
+        dialogue_history.seek.available(runtime, &scene.0, &user_settings));
+    let localization_revision = models.localization.revision;
+    if previous.seek == seek && !dialogue_history.is_changed() && models.get("history").is_some()
+        && previous.localization_revision == localization_revision
+        && previous.scene_titles.as_ref().is_some_and(|titles| std::sync::Arc::ptr_eq(titles, &scene.0.scene_titles)) {
+        return;
+    }
+    previous.seek = seek;
+    previous.scene_titles = Some(scene.0.scene_titles.clone());
+    previous.localization_revision = localization_revision;
+    let history = dialogue_history.ui_model(&scene.0, seek, &models.localization);
+    models.set("history", history);
+}
+
+impl DialogueHistoryState {
+    /// Project the recorder, including its stable IDs, into the authored history UI.
+    pub(crate) fn ui_model(&self, scene: &crate::state::SceneSnapshot, seek: [bool; 4], localization: &crate::localization::Localization) -> StoredValue {
+        let entries = self.entries.iter().enumerate().map(|(index, entry)| {
+            let record = self.records.get(index);
+            StoredValue::Map(BTreeMap::from([
+                ("id".into(), StoredValue::Int(record.map_or(0, |r| r.id as i64))),
+                ("canRollback".into(), StoredValue::Bool(record.is_some_and(|r| r.checkpoint.is_some()))),
+                ("speaker".into(), StoredValue::String(entry.speaker.clone())),
+                ("text".into(), StoredValue::String(entry.text.clone())),
+                ("secondaryText".into(), StoredValue::String(self.secondary_text(index, localization))),
+                ("voice".into(), StoredValue::String(entry.voice.clone())),
+                ("summary".into(), StoredValue::String(entry.summary.clone().unwrap_or_default())),
+            ]))
+        }).collect();
+        let mut text = String::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if index > 0 { text.push_str("\n\n"); }
+            if !entry.speaker.is_empty() {
+                text.push_str(&entry.speaker);
+                text.push('\n');
+            }
+            text.push_str(&entry.text);
+        }
+        StoredValue::Map(BTreeMap::from([
+            ("entries".into(), StoredValue::Array(entries)),
+            ("text".into(), StoredValue::String(text)),
+            ("currentSceneTitles".into(), StoredValue::Array(scene.scene_titles.iter().cloned().map(StoredValue::String).collect())),
+            ("scenes".into(), self.seek.scene_rows(seek[0] || seek[1])),
+            ("canPreviousScene".into(), StoredValue::Bool(seek[0])),
+            ("canPreviousChoice".into(), StoredValue::Bool(seek[1])),
+            ("canNextScene".into(), StoredValue::Bool(seek[2])),
+            ("canNextChoice".into(), StoredValue::Bool(seek[3])),
+        ]))
+    }
+
+    /// An entry in the second language, or empty when none is selected or the
+    /// entry predates its text records (old saves).
+    pub(crate) fn secondary_text(&self, index: usize, localization: &crate::localization::Localization) -> String {
+        let (Some(secondary), Some(record)) = (localization.secondary(), self.records.get(index)) else {
+            return String::new();
+        };
+        if self.records.len() != self.entries.len() {
+            return String::new();
+        }
+        record.text.iter()
+            .map(|part| crate::script::text::render_text(part, &secondary).unwrap_or_else(|_| part.source.clone()))
+            .collect()
+    }
+}
+
+pub(crate) fn update_ui_text_bindings(
+    models: Res<UiModels>,
+    mut text_bindings: Query<(
+        &mut UiTextBinding,
+        &mut Text,
+        Option<&mut crate::scene::rich_text::RichTextSource>,
+    )>,
+    mut visibility_bindings: Query<(&mut UiVisibilityBinding, &mut Visibility)>,
+    mut button_bindings: Query<
+        (
+            &mut UiEnabledBinding,
+            &mut ScreenUiButton,
+            &mut BackgroundColor,
+        ),
+        Without<ScreenUiImageButton>,
+    >,
+    mut image_button_bindings: Query<
+        (&mut UiEnabledBinding, &mut ScreenUiImageButton),
+        Without<ScreenUiButton>,
+    >,
+    mut progress_bindings: Query<(&mut UiProgressBinding, &mut Node)>,
+    mut button_texts: Query<&mut TextColor, With<ScreenUiButtonText>>,
+) {
+    let revision = models.revision();
+    for (mut binding, mut text, rich) in &mut text_bindings {
+        if binding.rendered_revision == revision {
+            continue;
+        }
+        let rendered = expand_model_template(&binding.template, &models);
+        if let Some(mut rich) = rich {
+            if rich.source != rendered {
+                rich.source = rendered;
+            }
+        } else if text.0 != rendered {
+            text.0 = rendered;
+        }
+        binding.rendered_revision = revision;
+    }
+    for (mut binding, mut visibility) in &mut visibility_bindings {
+        if binding.rendered_revision == revision {
+            continue;
+        }
+        if let Some(visible) = models.get(&binding.signal).and_then(StoredValue::as_bool) {
+            *visibility = if visible {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+        }
+        binding.rendered_revision = revision;
+    }
+    for (mut binding, mut button, mut background) in &mut button_bindings {
+        if binding.rendered_revision == revision {
+            continue;
+        }
+        if let Some(enabled) = models.get(&binding.signal).and_then(StoredValue::as_bool) {
+            button.enabled = enabled;
+            *background = if enabled {
+                button.normal_background
+            } else {
+                button.insensitive_background
+            }
+            .into();
+            if let Ok(mut color) = button_texts.get_mut(button.text_entity) {
+                *color = if enabled {
+                    button.normal_text_color
+                } else {
+                    button.insensitive_text_color
+                }
+                .into();
+            }
+        }
+        binding.rendered_revision = revision;
+    }
+    for (mut binding, mut button) in &mut image_button_bindings {
+        if binding.rendered_revision == revision {
+            continue;
+        }
+        if let Some(enabled) = models.get(&binding.signal).and_then(StoredValue::as_bool) {
+            button.enabled = enabled;
+        }
+        binding.rendered_revision = revision;
+    }
+    for (mut binding, mut node) in &mut progress_bindings {
+        if binding.rendered_revision == revision {
+            continue;
+        }
+        if let Some(value) = models.get(&binding.signal).and_then(StoredValue::as_number) {
+            let span = (binding.max - binding.min).max(f32::EPSILON);
+            let progress = ((value as f32 - binding.min) / span).clamp(0.0, 1.0);
+            node.width = percent(progress * 100.0);
+        }
+        binding.rendered_revision = revision;
+    }
+}
+
+#[derive(Component)]
+pub(crate) struct UiReactiveGeometry {
+    pub(crate) properties: Vec<(bool, crate::ui::PropertyComputation, u64)>,
+    pub(crate) preserve_width: bool,
+}
+
+/// Layout properties update in place, including while picking holds the node.
+/// Keep this separate from the progress/widget queries to avoid mutable Node
+/// aliases and let Bevy schedule the systems using their component accesses.
+pub(crate) fn update_ui_geometry(
+    evaluator: Local<crate::script::ui::UiPropertyEvaluator>,
+    models: Res<UiModels>,
+    parents: Query<&ChildOf>,
+    states: Query<&crate::scene::widgets::UiLocalState>,
+    mut nodes: Query<(
+        Entity,
+        &mut UiReactiveGeometry,
+        &mut Node,
+        Option<&mut ScreenUiImageButton>,
+        Option<&PickingInteraction>,
+    )>,
+    mut redraw: crate::redraw::Redraw,
+) {
+    for (entity, mut geometry, mut node, mut button, interaction) in &mut nodes {
+        let preserve_width = geometry.preserve_width;
+        geometry
+            .properties
+            .retain_mut(|(size, expression, revision)| {
+                let changed = refresh_local_binding(entity, expression, &parents, &states);
+                if *revision == models.revision() && !changed {
+                    return true;
+                }
+                let models_changed =
+                    crate::script::ui::refresh_ui_property_models(expression, &models);
+                if *revision != u64::MAX && !changed && !models_changed {
+                    *revision = models.revision();
+                    return true;
+                }
+                *revision = models.revision();
+                match evaluator.evaluate(expression, &models).and_then(|value| {
+                    crate::script::ui::ui_geometry(&value, *size)
+                        .map_err(|error| crate::script::ui::UiVmError::Invalid(error.to_string()))
+                }) {
+                    Ok(layout) => {
+                        // These properties belong to the normal artwork. Updating
+                        // the displayed Node directly would replace hover/press
+                        // geometry until the next pointer movement reapplies it.
+                        let mut next = button
+                            .as_ref()
+                            .map_or_else(|| node.clone(), |button| button.normal_node.clone());
+                        let width = next.width;
+                        apply_screen_layout(&mut next, &layout);
+                        if *size && preserve_width {
+                            next.width = width;
+                        }
+                        if let Some(button) = button.as_deref_mut() {
+                            if button.normal_node != next {
+                                button.normal_node = next;
+                            }
+                            let active = image_button_node(
+                                button,
+                                interaction.copied().unwrap_or(PickingInteraction::None),
+                            );
+                            node.set_if_neq(active.clone());
+                        } else {
+                            node.set_if_neq(next);
+                        }
+                        redraw.request();
+                        true
+                    }
+                    Err(error) => {
+                        error.report_property("UI geometry failed");
+                        true
+                    }
+                }
+            });
+    }
+}
+
+pub(crate) fn update_ui_reactive_bindings(
+    evaluator: Local<crate::script::ui::UiPropertyEvaluator>,
+    models: Res<UiModels>,
+    parents: Query<&ChildOf>,
+    local_states: Query<&crate::scene::widgets::UiLocalState>,
+    mut text_bindings: Query<(
+        Entity,
+        &mut UiReactiveTextBinding,
+        &mut Text,
+        Option<&mut crate::scene::rich_text::RichTextSource>,
+    )>,
+    mut visibility_bindings: Query<(Entity, &mut UiReactiveVisibilityBinding, &mut Visibility)>,
+    mut button_bindings: Query<
+        (
+            Entity,
+            &mut UiReactiveEnabledBinding,
+            &mut ScreenUiButton,
+            &mut BackgroundColor,
+        ),
+        Without<ScreenUiImageButton>,
+    >,
+    mut image_button_bindings: Query<
+        (
+            Entity,
+            &mut UiReactiveEnabledBinding,
+            &mut ScreenUiImageButton,
+        ),
+        Without<ScreenUiButton>,
+    >,
+    mut progress_bindings: Query<(Entity, &mut UiReactiveProgressBinding, &mut Node)>,
+    mut button_texts: Query<&mut TextColor, With<ScreenUiButtonText>>,
+) {
+    let revision = models.revision();
+    for (entity, mut binding, mut text, rich) in &mut text_bindings {
+        let changed =
+            refresh_local_binding(entity, &mut binding.expression, &parents, &local_states);
+        if binding.rendered_revision == revision && !changed {
+            continue;
+        }
+        let models_changed =
+            crate::script::ui::refresh_ui_property_models(&mut binding.expression, &models);
+        if binding.rendered_revision != u64::MAX && !changed && !models_changed {
+            binding.rendered_revision = revision;
+            continue;
+        }
+        match evaluator.evaluate(&binding.expression, &models) {
+            Ok(hiraku_script::Value::String(value)) => {
+                if let Some(mut rich) = rich {
+                    if rich.source != value {
+                        rich.source = value;
+                    }
+                } else if text.0 != value {
+                    text.0 = value;
+                }
+            }
+            Ok(value) => report_ui_value_error("Reactive UI text", "String", &value),
+            Err(error) => error.report_property("reactive UI text failed"),
+        }
+        binding.rendered_revision = revision;
+    }
+    for (entity, mut binding, mut visibility) in &mut visibility_bindings {
+        let changed =
+            refresh_local_binding(entity, &mut binding.expression, &parents, &local_states);
+        if binding.rendered_revision == revision && !changed {
+            continue;
+        }
+        let models_changed =
+            crate::script::ui::refresh_ui_property_models(&mut binding.expression, &models);
+        if binding.rendered_revision != u64::MAX && !changed && !models_changed {
+            binding.rendered_revision = revision;
+            continue;
+        }
+        match evaluator.evaluate(&binding.expression, &models) {
+            Ok(hiraku_script::Value::Bool(visible)) => {
+                *visibility = if visible {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                };
+            }
+            Ok(value) => report_ui_value_error("Reactive UI visibility", "Bool", &value),
+            Err(error) => error.report_property("reactive UI visibility failed"),
+        }
+        binding.rendered_revision = revision;
+    }
+    for (entity, mut binding, mut button, mut background) in &mut button_bindings {
+        let changed =
+            refresh_local_binding(entity, &mut binding.expression, &parents, &local_states);
+        if binding.rendered_revision == revision && !changed {
+            continue;
+        }
+        let models_changed =
+            crate::script::ui::refresh_ui_property_models(&mut binding.expression, &models);
+        if binding.rendered_revision != u64::MAX && !changed && !models_changed {
+            binding.rendered_revision = revision;
+            continue;
+        }
+        match evaluator.evaluate(&binding.expression, &models) {
+            Ok(hiraku_script::Value::Bool(enabled)) => {
+                button.enabled = enabled;
+                *background = if enabled {
+                    button.normal_background
+                } else {
+                    button.insensitive_background
+                }
+                .into();
+                if let Ok(mut color) = button_texts.get_mut(button.text_entity) {
+                    *color = if enabled {
+                        button.normal_text_color
+                    } else {
+                        button.insensitive_text_color
+                    }
+                    .into();
+                }
+            }
+            Ok(value) => report_ui_value_error("Reactive UI button enabled", "Bool", &value),
+            Err(error) => {
+                error.report_property("reactive UI enabled expression failed");
+                button.enabled = false;
+                *background = button.insensitive_background.into();
+                if let Ok(mut color) = button_texts.get_mut(button.text_entity) {
+                    *color = button.insensitive_text_color.into();
+                }
+            }
+        }
+        binding.rendered_revision = revision;
+    }
+    for (entity, mut binding, mut button) in &mut image_button_bindings {
+        let changed =
+            refresh_local_binding(entity, &mut binding.expression, &parents, &local_states);
+        if binding.rendered_revision == revision && !changed {
+            continue;
+        }
+        let models_changed =
+            crate::script::ui::refresh_ui_property_models(&mut binding.expression, &models);
+        if binding.rendered_revision != u64::MAX && !changed && !models_changed {
+            binding.rendered_revision = revision;
+            continue;
+        }
+        match evaluator.evaluate(&binding.expression, &models) {
+            Ok(hiraku_script::Value::Bool(enabled)) => button.enabled = enabled,
+            Ok(value) => report_ui_value_error("Reactive UI image button enabled", "Bool", &value),
+            Err(error) => {
+                error.report_property("reactive UI enabled expression failed");
+                button.enabled = false;
+            }
+        }
+        binding.rendered_revision = revision;
+    }
+    for (entity, mut binding, mut node) in &mut progress_bindings {
+        let changed =
+            refresh_local_binding(entity, &mut binding.expression, &parents, &local_states);
+        if binding.rendered_revision == revision && !changed {
+            continue;
+        }
+        let models_changed =
+            crate::script::ui::refresh_ui_property_models(&mut binding.expression, &models);
+        if binding.rendered_revision != u64::MAX && !changed && !models_changed {
+            binding.rendered_revision = revision;
+            continue;
+        }
+        match evaluator.evaluate(&binding.expression, &models) {
+            Ok(hiraku_script::Value::Number(value)) => {
+                let span = (binding.max - binding.min).max(f32::EPSILON);
+                let progress = ((value as f32 - binding.min) / span).clamp(0.0, 1.0);
+                node.width = percent(progress * 100.0);
+            }
+            Ok(value) => report_ui_value_error("Reactive UI progress", "Float", &value),
+            Err(error) => error.report_property("reactive UI progress failed"),
+        }
+        binding.rendered_revision = revision;
+    }
+}
+
+pub(crate) fn refresh_local_binding(
+    mut entity: Entity,
+    expression: &mut crate::ui::PropertyComputation,
+    parents: &Query<&ChildOf>,
+    local_states: &Query<&crate::scene::widgets::UiLocalState>,
+) -> bool {
+    loop {
+        if let Ok(local) = local_states.get(entity) {
+            let mut changed = false;
+            for (name, value) in &local.0 {
+                if !expression.dependencies.contains(name) {
+                    continue;
+                }
+                if expression.globals.get(name) != Some(value) {
+                    expression.globals.insert(name.clone(), value.clone());
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        let Ok(parent) = parents.get(entity) else {
+            return false;
+        };
+        entity = parent.parent();
+    }
+}
+
+pub(crate) fn expand_model_template(template: &str, models: &UiModels) -> String {
+    let mut output = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("${") {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            output.push_str(&rest[start..]);
+            return output;
+        };
+        let key = &after[..end];
+        if let Some(value) = models.get(key) {
+            output.push_str(&value.display());
+        } else {
+            output.push_str("${");
+            output.push_str(key);
+            output.push('}');
+        }
+        rest = &after[end + 1..];
+    }
+    output.push_str(rest);
+    output
+}

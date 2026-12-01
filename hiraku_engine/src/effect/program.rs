@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 /// The only author uniform slot. Other bindings in the target group are owned
 /// by the rendering library. Uniform field layout is entirely shader-owned.
-pub const EFFECT_UNIFORM_BINDING: u32 = 7;
+pub(crate) const EFFECT_UNIFORM_BINDING: u32 = 7;
 
 pub(crate) fn uniform_layout_entry() -> bevy::render::render_resource::BindGroupLayoutEntry {
     use bevy::render::render_resource::*;
@@ -188,9 +188,9 @@ mod tests {
             .id();
         assert_eq!(
             world
-                .get::<super::super::post_process::PostProcessSettings>(entity)
+                .get::<crate::effect::post_process::PostProcessSettings>(entity)
                 .expect("required settings"),
-            &super::super::post_process::PostProcessSettings::default()
+            &crate::effect::post_process::PostProcessSettings::default()
         );
     }
 }

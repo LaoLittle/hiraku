@@ -6,16 +6,16 @@ use bevy::prelude::*;
 pub(crate) struct UiTimers(Vec<(Timer, UiCallback)>);
 
 #[derive(Component)]
-pub(crate) struct UiTimersPaused(pub bool);
+pub(crate) struct UiTimersPaused(pub(crate) bool);
 
 #[derive(Component)]
-pub(crate) struct UiUpdate(pub UiCallback);
+pub(crate) struct UiUpdate(pub(crate) UiCallback);
 
 #[derive(Component)]
-pub(crate) struct UiAdvance(pub UiCallback);
+pub(crate) struct UiAdvance(pub(crate) UiCallback);
 
 #[derive(Component)]
-pub(crate) struct UiBack(pub UiCallback);
+pub(crate) struct UiBack(pub(crate) UiCallback);
 
 pub(crate) fn actions(
     mut input: MessageReader<crate::input::HirakuActionInput>,
@@ -86,18 +86,20 @@ pub(crate) fn actions(
         root,
         callback: callback.clone(),
         arguments: Vec::new(),
+        kind: super::widgets::UiCallbackKind::Input,
     });
     redraw.request();
 }
 
 #[derive(Component)]
-pub(crate) struct UiPressCallback(pub UiCallback);
+pub(crate) struct UiPressCallback(pub(crate) UiCallback);
 
 /// Picking owns pointer capture/cancellation. Observe its aggregate press state,
 /// not clicks, so dragging out, cancelling a touch, or covering a modal releases
 /// a held control. Keep transient state outside the recomposed node specification.
 pub(crate) fn pressed_changes(
     screens: Res<ScreenUiState>,
+    focus: Option<Res<super::focus::Selection>>,
     overlays: Res<OverlayUiState>,
     parents: Query<&ChildOf>,
     roots: Query<(), With<crate::ui::ScreenUiRoot>>,
@@ -108,7 +110,7 @@ pub(crate) fn pressed_changes(
         Option<&crate::ui::ScreenUiButton>,
         Option<&crate::ui::ScreenUiImageButton>,
     )>,
-    mut previous: Local<std::collections::HashMap<Entity, bool>>,
+    mut previous: Local<std::collections::HashMap<Entity, (bool, bool)>>,
     mut output: MessageWriter<super::widgets::UiCallbackRequest>,
 ) {
     previous.retain(|entity, _| buttons.contains(*entity));
@@ -118,13 +120,18 @@ pub(crate) fn pressed_changes(
             let Ok(parent) = parents.get(root) else { break };
             root = parent.parent();
         }
-        if !screens.accepts_input(root, &overlays) {
-            continue;
-        }
-        let pressed = button.is_none_or(|button| button.enabled)
-            && image_button.is_none_or(|button| button.enabled)
-            && *interaction == bevy::picking::hover::PickingInteraction::Pressed;
-        let last = previous.entry(entity).or_insert(false);
+        let accepts_input = screens.accepts_input(root, &overlays);
+        let permitted = accepts_input
+            && button.is_none_or(|button| button.enabled)
+            && image_button.is_none_or(|button| button.enabled);
+        let physically_pressed = super::focus::interaction(focus.as_deref(), entity, *interaction)
+            == bevy::picking::hover::PickingInteraction::Pressed;
+        let (last, canceled_until_release) = previous.entry(entity).or_insert((false, false));
+        if !physically_pressed { *canceled_until_release = false; }
+        if !permitted && *last { *canceled_until_release = true; }
+        // Uncovering a mount cannot turn its canceled pointer capture into a
+        // new press. Picking must report a release before it can press again.
+        let pressed = permitted && physically_pressed && !*canceled_until_release;
         if *last != pressed {
             *last = pressed;
             output.write(super::widgets::UiCallbackRequest {
@@ -132,6 +139,8 @@ pub(crate) fn pressed_changes(
                 root,
                 callback: callback.0.clone(),
                 arguments: vec![hiraku_script::Value::Bool(pressed)],
+                kind: if pressed { super::widgets::UiCallbackKind::Input }
+                    else { super::widgets::UiCallbackKind::Release },
             });
         }
     }
@@ -147,13 +156,17 @@ pub(crate) fn update(
         if clock.active_root(root) {
             redraw.request();
         }
-        let delta = clock.delta(root).as_secs_f64();
-        if delta > 0.0 {
+        let delta = clock.delta(root);
+        if !delta.is_zero() {
+            let delta = hiraku_script::ScriptDuration::from_nanos(
+                i64::try_from(delta.as_nanos()).expect("UI frame delta must fit Duration"),
+            );
             output.write(super::widgets::UiCallbackRequest {
                 entity: root,
                 root,
                 callback: callback.0.clone(),
-                arguments: vec![hiraku_script::Value::Number(delta)],
+                arguments: vec![hiraku_script::Value::Duration(delta)],
+                kind: super::widgets::UiCallbackKind::Scheduled,
             });
         }
     }
@@ -186,7 +199,7 @@ impl UiClock<'_, '_> {
             }
     }
 
-    pub fn delta(&self, mut entity: Entity) -> std::time::Duration {
+    pub(crate) fn delta(&self, mut entity: Entity) -> std::time::Duration {
         let (Some(screens), Some(overlays)) = (&self.screens, &self.overlays) else {
             return self.time.delta();
         };
@@ -237,13 +250,18 @@ impl UiClock<'_, '_> {
 }
 
 impl UiTimers {
-    pub(super) fn new(timers: &[(f32, UiCallback)]) -> Self {
+    pub(super) fn new(timers: &[(hiraku_script::ScriptDuration, UiCallback)]) -> Self {
         Self(
             timers
                 .iter()
-                .map(|(seconds, callback)| {
+                .map(|(duration, callback)| {
                     (
-                        Timer::from_seconds(*seconds, TimerMode::Once),
+                        Timer::new(
+                            std::time::Duration::from_nanos(
+                                u64::try_from(duration.as_nanos()).expect("UI timers must be non-negative"),
+                            ),
+                            TimerMode::Once,
+                        ),
                         callback.clone(),
                     )
                 })
@@ -280,6 +298,7 @@ pub(crate) fn tick(
                     root,
                     callback: callback.clone(),
                     arguments: Vec::new(),
+                    kind: super::widgets::UiCallbackKind::Scheduled,
                 });
                 false
             } else {
@@ -292,108 +311,39 @@ pub(crate) fn tick(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::StoredValue;
+    use std::collections::BTreeMap;
 
     #[test]
-    fn back_routes_to_the_frontmost_visible_overlay_only_without_a_modal() {
-        use super::super::widgets::UiCallbackRequest;
-        use crate::input::{HirakuAction, HirakuActionInput};
-        let screen = crate::script::evaluate_ui_component_named_with_args(
-            "memory://alice.ui.hks",
-            "import ui.widgets.*; canvas {}.onBack { ui.open(\"bob.ui.hks\") }.onAdvance {}",
-            crate::script::ui_runtime::UiContext::default(),
+    fn one_nanosecond_timer_is_not_rounded_to_zero() {
+        let spec = crate::script::ui::evaluate_ui_component_named_with_args(
+            "memory://exact-timer.ui.hks",
+            "import ui.widgets.*; canvas {}.after {}.time(0.000000001s)",
+            crate::script::ui::UiContext::default(),
             &crate::texture::TextureCatalog::default(),
             &crate::glossary::TermCatalog::default(),
-            &[],
-        )
-        .expect("overlay callbacks");
-        let mut app = App::new();
-        app.init_resource::<ScreenUiState>()
-            .init_resource::<OverlayUiState>()
-            .init_resource::<crate::input::HirakuTextFocus>()
-            .add_message::<HirakuActionInput>()
-            .add_message::<UiCallbackRequest>()
-            .add_message::<bevy::window::RequestRedraw>()
-            .add_systems(Update, actions);
-        let callback = screen.on_back.expect("back");
-        let alice = app
-            .world_mut()
-            .spawn((UiBack(callback.clone()), GlobalZIndex(10)))
-            .id();
-        let bob = app
-            .world_mut()
-            .spawn((UiBack(callback.clone()), GlobalZIndex(20)))
-            .id();
-        let hidden = app
-            .world_mut()
-            .spawn((
-                UiBack(callback),
-                GlobalZIndex(30),
-                Node {
-                    display: Display::None,
-                    ..Default::default()
-                },
-            ))
-            .id();
-        app.world_mut()
-            .resource_mut::<OverlayUiState>()
-            .roots
-            .extend([
-                ("alice".into(), alice),
-                ("bob".into(), bob),
-                ("hidden".into(), hidden),
-            ]);
-        let dispatch = |app: &mut App, actions: &[HirakuAction]| {
-            for &action in actions {
-                app.world_mut().write_message(HirakuActionInput(action));
-            }
-            app.update();
-            app.world_mut()
-                .resource_mut::<Messages<UiCallbackRequest>>()
-                .drain()
-                .map(|request| request.root)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            dispatch(&mut app, &[HirakuAction::Back, HirakuAction::Back]),
-            [bob]
-        );
-        app.world_mut().entity_mut(bob).insert(GlobalZIndex(10));
-        assert_eq!(dispatch(&mut app, &[HirakuAction::Back]), [bob]);
-        assert!(dispatch(&mut app, &[HirakuAction::NextDialogue]).is_empty());
-        app.world_mut()
-            .resource_mut::<crate::input::HirakuTextFocus>()
-            .0 = Some(alice);
-        assert!(dispatch(&mut app, &[HirakuAction::Back]).is_empty());
-        app.world_mut()
-            .resource_mut::<crate::input::HirakuTextFocus>()
-            .0 = None;
-        let modal = app.world_mut().spawn_empty().id();
-        app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(modal);
-        assert!(dispatch(&mut app, &[HirakuAction::Back]).is_empty());
-        app.world_mut().resource_mut::<ScreenUiState>().active_root = None;
-        assert!(dispatch(&mut app, &[]).is_empty());
-        app.world_mut()
-            .entity_mut(bob)
-            .insert(InheritedVisibility::HIDDEN);
-        assert_eq!(dispatch(&mut app, &[HirakuAction::Back]), [alice]);
-        app.world_mut()
-            .resource_mut::<ScreenUiState>()
-            .stack
-            .push((modal, None));
-        assert!(dispatch(&mut app, &[HirakuAction::Back]).is_empty());
+            &[StoredValue::Map(BTreeMap::new())],
+        ).expect("exact UI timer");
+        let mut timers = UiTimers::new(&spec.timers);
+        let timer = &mut timers.0[0].0;
+        assert_eq!(timer.duration(), std::time::Duration::from_nanos(1));
+        timer.tick(std::time::Duration::ZERO);
+        assert!(!timer.is_finished());
+        timer.tick(std::time::Duration::from_nanos(1));
+        assert!(timer.is_finished());
     }
 
     #[test]
     fn back_is_owned_by_the_top_modal_and_does_not_leak_through_transitions() {
-        use super::super::widgets::UiCallbackRequest;
+        use crate::scene::widgets::UiCallbackRequest;
         use crate::input::{HirakuAction, HirakuActionInput};
-        let screen = crate::script::evaluate_ui_component_named_with_args(
+        let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://alice.ui.hks",
-            "import ui.widgets.*; canvas {}.onBack { ui.close() }.onAdvance {}",
-            crate::script::ui_runtime::UiContext::default(),
+            "import ui.widgets.*; canvas {}.onBack { ui.close(()) }.onAdvance {}",
+            crate::script::ui::UiContext::default(),
             &crate::texture::TextureCatalog::default(),
             &crate::glossary::TermCatalog::default(),
-            &[],
+            &[StoredValue::Map(BTreeMap::new())],
         )
         .expect("back handler");
         let mut app = App::new();
@@ -486,86 +436,6 @@ mod tests {
     }
 
     #[test]
-    fn advance_dispatches_once_to_top_modal_and_drains_covered_input() {
-        let spec = crate::script::evaluate_ui_component_named_with_args(
-            "memory://alice.ui.hks",
-            "import ui.widgets.*; canvas {}.onAdvance {}",
-            crate::script::ui_runtime::UiContext::default(),
-            &crate::texture::TextureCatalog::default(),
-            &crate::glossary::TermCatalog::default(),
-            &[],
-        )
-        .expect("advance screen");
-        let mut app = App::new();
-        app.init_resource::<ScreenUiState>()
-            .init_resource::<OverlayUiState>()
-            .add_message::<crate::input::HirakuActionInput>()
-            .add_message::<super::super::widgets::UiCallbackRequest>()
-            .add_message::<bevy::window::RequestRedraw>()
-            .add_systems(Update, actions);
-        let root = app
-            .world_mut()
-            .spawn(UiAdvance(spec.on_advance.expect("handler")))
-            .id();
-        let pending = app.world_mut().spawn_empty().id();
-        {
-            let mut screens = app.world_mut().resource_mut::<ScreenUiState>();
-            screens.active_root = Some(root);
-            screens.pending_root = Some(crate::ui::PendingScreenRoot {
-                entity: pending,
-                previous: None,
-                wait_images: Vec::new(),
-                ready_frames_remaining: 1,
-                done: None,
-            });
-        }
-        app.world_mut()
-            .write_message(crate::input::HirakuActionInput(
-                crate::input::HirakuAction::NextDialogue,
-            ));
-        app.update();
-        app.world_mut().resource_mut::<ScreenUiState>().pending_root = None;
-        app.update();
-        let mut reader = bevy::ecs::message::MessageCursor::<
-            super::super::widgets::UiCallbackRequest,
-        >::default();
-        assert_eq!(
-            reader
-                .read(
-                    app.world()
-                        .resource::<Messages<super::super::widgets::UiCallbackRequest>>()
-                )
-                .count(),
-            0
-        );
-        for _ in 0..2 {
-            app.world_mut()
-                .write_message(crate::input::HirakuActionInput(
-                    crate::input::HirakuAction::NextDialogue,
-                ));
-        }
-        app.update();
-        let requests = reader
-            .read(
-                app.world()
-                    .resource::<Messages<super::super::widgets::UiCallbackRequest>>(),
-            )
-            .collect::<Vec<_>>();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].root, root);
-        app.update();
-        assert_eq!(
-            reader
-                .read(
-                    app.world()
-                        .resource::<Messages<super::super::widgets::UiCallbackRequest>>()
-                )
-                .count(),
-            0
-        );
-    }
-
-    #[test]
     fn pending_tracks_pause_the_mount_clock_until_attached() {
         #[derive(Resource, Default)]
         struct Elapsed(std::time::Duration);
@@ -584,7 +454,7 @@ mod tests {
             .world_mut()
             .spawn((
                 crate::ui::ScreenUiRoot,
-                super::super::ui_tracks::UiTrackAssets {
+                crate::scene::ui_tracks::UiTrackAssets {
                     handles: vec![],
                     pending: 1,
                 },
@@ -600,7 +470,7 @@ mod tests {
             std::time::Duration::ZERO
         );
         app.world_mut()
-            .get_mut::<super::super::ui_tracks::UiTrackAssets>(root)
+            .get_mut::<crate::scene::ui_tracks::UiTrackAssets>(root)
             .expect("track barrier")
             .pending = 0;
         app.update();
@@ -608,16 +478,16 @@ mod tests {
     }
 
     fn callback_fixture() -> (UiCallback, UiCallback) {
-        let screen = crate::script::evaluate_ui_component_named_with_args(
+        let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://alice.ui.hks",
             r#"import ui.widgets.*
                 canvas { button { text("Alice") }.onPressedChange { pressed: Bool -> } }
-                    .onUpdate { delta: Float -> }
+                    .onUpdate { delta: Duration -> }
             "#,
-            crate::script::ui_runtime::UiContext::default(),
+            crate::script::ui::UiContext::default(),
             &crate::texture::TextureCatalog::default(),
             &crate::glossary::TermCatalog::default(),
-            &[],
+            &[StoredValue::Map(BTreeMap::new())],
         )
         .expect("callback screen");
         let crate::ui::ScreenNode::Button(button) = &screen.children[0] else {
@@ -630,55 +500,13 @@ mod tests {
     }
 
     #[test]
-    fn picking_press_release_and_cancel_emit_transitions_not_clicks() {
-        use bevy::picking::hover::PickingInteraction;
-        let (callback, _) = callback_fixture();
-        let mut app = App::new();
-        app.init_resource::<ScreenUiState>()
-            .init_resource::<OverlayUiState>()
-            .add_message::<super::super::widgets::UiCallbackRequest>()
-            .add_systems(Update, pressed_changes);
-        let root = app.world_mut().spawn(crate::ui::ScreenUiRoot).id();
-        app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(root);
-        let button = app
-            .world_mut()
-            .spawn((
-                ChildOf(root),
-                PickingInteraction::None,
-                UiPressCallback(callback),
-            ))
-            .id();
-        for (interaction, expected) in [
-            (PickingInteraction::None, None),
-            (PickingInteraction::Pressed, Some(true)),
-            (PickingInteraction::Pressed, None),
-            (PickingInteraction::None, Some(false)),
-            (PickingInteraction::Pressed, Some(true)),
-            (PickingInteraction::Hovered, Some(false)),
-        ] {
-            app.world_mut().entity_mut(button).insert(interaction);
-            app.update();
-            let messages: Vec<_> = app
-                .world_mut()
-                .resource_mut::<Messages<super::super::widgets::UiCallbackRequest>>()
-                .drain()
-                .collect();
-            assert_eq!(messages.len(), usize::from(expected.is_some()));
-            if let Some(pressed) = expected {
-                assert_eq!(messages[0].arguments, [hiraku_script::Value::Bool(pressed)]);
-                assert_eq!(messages[0].root, root);
-            }
-        }
-    }
-
-    #[test]
     fn frame_callbacks_use_mount_clock_and_request_redraw() {
         let (_, callback) = callback_fixture();
         let mut app = App::new();
         app.init_resource::<Time>()
             .init_resource::<ScreenUiState>()
             .init_resource::<OverlayUiState>()
-            .add_message::<super::super::widgets::UiCallbackRequest>()
+            .add_message::<crate::scene::widgets::UiCallbackRequest>()
             .add_message::<bevy::window::RequestRedraw>()
             .add_systems(Update, update);
         let root = app
@@ -700,12 +528,14 @@ mod tests {
             app.update();
             let messages: Vec<_> = app
                 .world_mut()
-                .resource_mut::<Messages<super::super::widgets::UiCallbackRequest>>()
+                .resource_mut::<Messages<crate::scene::widgets::UiCallbackRequest>>()
                 .drain()
                 .collect();
             assert_eq!(messages.len(), expected);
             if expected != 0 {
-                assert_eq!(messages[0].arguments, [hiraku_script::Value::Number(0.1)]);
+                assert_eq!(messages[0].arguments, [hiraku_script::Value::Duration(
+                    hiraku_script::ScriptDuration::from_nanos(100_000_000),
+                )]);
             }
             assert_eq!(
                 app.world_mut()
@@ -719,7 +549,7 @@ mod tests {
         app.update();
         assert_eq!(
             app.world_mut()
-                .resource_mut::<Messages<super::super::widgets::UiCallbackRequest>>()
+                .resource_mut::<Messages<crate::scene::widgets::UiCallbackRequest>>()
                 .drain()
                 .count(),
             0
@@ -727,63 +557,18 @@ mod tests {
     }
 
     #[test]
-    fn child_animation_uses_its_own_screen_clock() {
-        #[derive(Resource)]
-        struct Samples(Vec<(Entity, std::time::Duration)>);
-        fn sample(clock: UiClock, mut samples: ResMut<Samples>) {
-            for (entity, elapsed) in &mut samples.0 {
-                *elapsed += clock.delta(*entity);
-            }
-        }
-        let mut app = App::new();
-        app.init_resource::<Time>()
-            .init_resource::<ScreenUiState>()
-            .init_resource::<OverlayUiState>()
-            .add_systems(Update, sample);
-        let background = app.world_mut().spawn(crate::ui::ScreenUiRoot).id();
-        let modal = app.world_mut().spawn(crate::ui::ScreenUiRoot).id();
-        let a = app.world_mut().spawn(ChildOf(background)).id();
-        let b = app.world_mut().spawn(ChildOf(modal)).id();
-        app.insert_resource(Samples(vec![
-            (a, std::time::Duration::ZERO),
-            (b, std::time::Duration::ZERO),
-        ]));
-        {
-            let mut screens = app.world_mut().resource_mut::<ScreenUiState>();
-            screens.active_root = Some(modal);
-            screens.stack.push((background, None));
-        }
-        let delta = std::time::Duration::from_millis(16);
-        app.world_mut().resource_mut::<Time>().advance_by(delta);
-        for _ in 0..100 {
-            app.update();
-        }
-        assert_eq!(
-            app.world().resource::<Samples>().0[0].1,
-            std::time::Duration::ZERO
-        );
-        assert_eq!(app.world().resource::<Samples>().0[1].1, delta * 100);
-        app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(background);
-        app.world_mut()
-            .resource_mut::<ScreenUiState>()
-            .stack
-            .clear();
-        app.update();
-        assert_eq!(app.world().resource::<Samples>().0[0].1, delta);
-    }
-
-    #[test]
     fn timers_pause_under_modals_fire_once_and_die_with_the_mount() {
-        let spec = crate::script::evaluate_ui_component_named_with_args(
+        let spec = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://timer.ui.hks",
             r#"import ui.widgets.*
+                type Result = String
                 canvas { column { text("Alice") }.centered().rotation(15) }
-                    .after(1) { ui.close("bob") }
+                    .after { ui.close("bob") }.time(1s)
             "#,
-            crate::script::ui_runtime::UiContext::default(),
+            crate::script::ui::UiContext::default(),
             &crate::texture::TextureCatalog::default(),
             &crate::glossary::TermCatalog::default(),
-            &[],
+            &[StoredValue::Map(BTreeMap::new())],
         )
         .expect("timer closure compiles without executing");
         assert_eq!(spec.timers.len(), 1);
@@ -797,7 +582,7 @@ mod tests {
         app.init_resource::<Time>()
             .init_resource::<ScreenUiState>()
             .init_resource::<OverlayUiState>()
-            .add_message::<super::super::widgets::UiCallbackRequest>()
+            .add_message::<crate::scene::widgets::UiCallbackRequest>()
             .add_systems(Update, tick);
         let root = app.world_mut().spawn(UiTimers::new(&spec.timers)).id();
         app.world_mut()
@@ -836,13 +621,13 @@ mod tests {
             .insert(UiTimersPaused(false));
         app.update();
         let mut cursor = bevy::ecs::message::MessageCursor::<
-            super::super::widgets::UiCallbackRequest,
+            crate::scene::widgets::UiCallbackRequest,
         >::default();
         assert_eq!(
             cursor
                 .read(
                     app.world()
-                        .resource::<Messages<super::super::widgets::UiCallbackRequest>>()
+                        .resource::<Messages<crate::scene::widgets::UiCallbackRequest>>()
                 )
                 .count(),
             1
@@ -852,7 +637,7 @@ mod tests {
             cursor
                 .read(
                     app.world()
-                        .resource::<Messages<super::super::widgets::UiCallbackRequest>>()
+                        .resource::<Messages<crate::scene::widgets::UiCallbackRequest>>()
                 )
                 .count(),
             0

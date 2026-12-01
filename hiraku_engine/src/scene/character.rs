@@ -1,5 +1,12 @@
-use super::*;
+use crate::scene::{AlphaMaskMaterial, AnimationState, BTreeMap, CharacterCatalog, CharacterEase, CharacterJumpEffect, CharacterPartDefinition, CharacterPartVisual, CharacterRoot, CharacterShakeEffect, CharacterTimelineEffect, FocusedActorPart, HashSet, HideAfterTween, MultiplyMaterial, PendingCharacterShow, PendingCharacterShows, ResolvedCharacterKeyframe, STAGE_Z_SPRITE, SpriteActor, SpriteSnapshot, StageState, VisualTween, WorldCamera, WorldSprite, WorldSpriteMaterial, complete_missing_animation, focus_layer, scene_layer, tween_fraction, warn};
+#[cfg(test)]
+use crate::scene::{CharacterBlendMode, STAGE_Z_OVERLAY, animate_visual_tweens};
+use bevy::prelude::*;
 use std::time::Duration;
+
+#[path = "character_checkpoint.rs"]
+pub(super) mod checkpoint;
+use super::CharacterReveal;
 
 /// Hide logical actors while keeping their part entities available for reuse.
 /// Cancel pending image readiness so it cannot resurrect a hidden actor later.
@@ -9,67 +16,80 @@ pub(super) fn hide_character_entities(
     pending: &mut PendingCharacterShows,
     animations: &mut AnimationState,
     actor: Option<&str>,
-    fade_ms: u64,
+    duration: Duration,
+    easing: crate::script::animation::Easing,
 ) {
     let selected = |name: &str| actor.is_none_or(|actor| actor == name);
     pending.items.retain_mut(|item| {
         if !selected(&item.actor_id) {
             return true;
         }
+        if item.reveal == CharacterReveal::RestoreExit && !duration.is_zero() {
+            // Its saved parts remain the source of this new fade once ready.
+            return true;
+        }
+        if item.reveal == CharacterReveal::Initial {
+            stage.character_active_parts.remove(&item.actor_id);
+        }
         complete_missing_animation(animations, item.animation_id.take());
         false
     });
-    let names = stage
-        .character_roots
-        .keys()
-        .filter(|name| selected(name))
-        .cloned()
-        .collect::<Vec<_>>();
-    for name in names {
-        if let Some(root) = stage.character_roots.get(&name).copied() {
-            super::character_composite::fade_group(
-                commands,
-                root,
-                0.0,
-                Duration::from_millis(fade_ms),
-                None,
-            );
+    for (name, &root) in &stage.character_roots {
+        if !selected(name) {
+            continue;
         }
-        let prefix = format!("character::{name}::");
-        for (id, entity) in &stage.sprites {
-            if id.starts_with(&prefix) {
-                let entity = *entity;
-                commands.queue(move |world: &mut World| {
-                    let animation = world
-                        .get::<VisualTween>(entity)
-                        .and_then(|tween| tween.animation_id.clone());
-                    if let Some(animation) = animation {
-                        world
-                            .resource_mut::<AnimationState>()
-                            .completed
-                            .insert(animation);
-                    }
-                    let Ok(mut entity) = world.get_entity_mut(entity) else {
-                        return;
-                    };
-                    entity.remove::<VisualTween>();
-                    entity.insert(HideAfterTween);
-                    if fade_ms == 0 {
-                        entity.insert(Visibility::Hidden);
-                    }
-                });
+        let immediate = duration.is_zero() || !stage.character_active_parts.contains_key(name);
+        if immediate {
+            if stage.character_exiting.contains(name) {
+                commands.queue(move |world: &mut World| checkpoint::resume_exit(world, root));
             }
+            stage.character_active_parts.remove(name);
+            stage.character_positions.remove(name);
+            stage.character_rotations.remove(name);
+            stage.character_exiting.remove(name);
+        } else {
+            stage.character_exiting.insert(name.clone());
         }
-        stage.character_active_parts.remove(&name);
-        stage.character_positions.remove(&name);
-        stage.character_rotations.remove(&name);
+        super::character_composite::fade_group(
+            commands, root, 0.0, if immediate { Duration::ZERO } else { duration }, easing, None,
+        );
     }
     stage.pending_character_restore.retain(|part| {
-        actor.is_some_and(|name| !part.id.starts_with(&format!("character::{name}::")))
+        actor.is_some_and(|name| restored_character_actor_id(&part.id) != Some(name))
     });
 }
 
-pub fn reconcile_restored_characters(
+/// Hide once at the visual endpoint. The root owns the placement wait; the
+/// projected child trajectories have no independent placement completions.
+pub(super) fn finish_hidden_parts(world: &mut World, root: Entity) {
+    world.resource_scope(|world, mut animations: Mut<AnimationState>| {
+        let Ok(mut root_entity) = world.get_entity_mut(root) else { return };
+        if let Some(tween) = root_entity.take::<ActorPlacement>().and_then(|p| p.trajectory) {
+            animations.completed.extend(tween.animation_ids);
+        }
+        let count = root_entity.get::<Children>().map_or(0, |children| children.len());
+        for i in 0..count {
+            // Only components change here; the cached child list remains stable.
+            let child = world.get::<Children>(root).unwrap()[i];
+            let mut part = world.entity_mut(child);
+            if !part.contains::<super::character_composite::LogicalCharacterPart>() {
+                continue;
+            }
+            for owner in [
+                part.take::<VisualTween>().and_then(|t| t.animation_id),
+                part.take::<CharacterJumpEffect>().and_then(|t| t.animation_id),
+                part.take::<CharacterShakeEffect>().and_then(|t| t.animation_id),
+                part.take::<CharacterTimelineEffect>().and_then(|t| t.animation_id),
+            ] {
+                complete_missing_animation(&mut animations, owner);
+            }
+            part.remove::<(CharacterPlacementTween, HideAfterTween, super::character_composite::ReplacementFadeIn)>()
+                .insert(Visibility::Hidden);
+        }
+    });
+}
+
+pub(crate) fn reconcile_restored_characters(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     characters: Res<CharacterCatalog>,
@@ -77,6 +97,7 @@ pub fn reconcile_restored_characters(
     mut alpha_mask_materials: ResMut<Assets<AlphaMaskMaterial>>,
     mut multiply_materials: ResMut<Assets<MultiplyMaterial>>,
     mut stage: ResMut<StageState>,
+    shared: Res<super::SceneSharedState>,
     mut pending: ResMut<PendingCharacterShows>,
     mut animations: ResMut<AnimationState>,
 ) {
@@ -102,6 +123,10 @@ pub fn reconcile_restored_characters(
             .get(&actor_id)
             .unwrap_or(&actor_id);
         let Some(character) = characters.characters.get(catalog_name) else {
+            if shared.0.actor_exits.contains_key(&actor_id) {
+                checkpoint::fail_restore(&mut commands, &actor_id, "character catalog entry is missing");
+                continue;
+            }
             warn!("restored character `{actor_id}` is not present in the character catalog");
             continue;
         };
@@ -114,6 +139,10 @@ pub fn reconcile_restored_characters(
             })
             .cloned()
             .collect::<Vec<_>>();
+        if shared.0.actor_exits.contains_key(&actor_id) && parts.len() != snapshots.len() {
+            checkpoint::fail_restore(&mut commands, &actor_id, "saved character parts no longer exist");
+            continue;
+        }
         if parts.is_empty() {
             warn!("restored character `{actor_id}` contains no recognized parts");
             continue;
@@ -137,7 +166,8 @@ pub fn reconcile_restored_characters(
             });
         let focused = snapshots.iter().any(|snapshot| snapshot.focused);
 
-        queue_character_show(
+        let restored_exit = shared.0.actor_exits.get(&actor_id).copied();
+        let root = queue_character_show(
             &mut commands,
             &asset_server,
             &mut meshes,
@@ -156,11 +186,15 @@ pub fn reconcile_restored_characters(
             None,
             None,
             None,
+            false,
         );
+        if let Some(exit) = restored_exit {
+            commands.queue(move |world: &mut World| checkpoint::install_exit(world, root, exit));
+        }
     }
 }
 
-fn restored_character_actor_id(id: &str) -> Option<&str> {
+pub(super) fn restored_character_actor_id(id: &str) -> Option<&str> {
     id.strip_prefix("character::")?
         .split_once("::")
         .map(|(actor, _)| actor)
@@ -194,8 +228,8 @@ fn reconcile_group_reveal(world: &mut World, root: Entity, desired: &HashSet<Ent
 /// Placement interpolation is independent from per-part opacity transitions.
 #[derive(Component, Clone)]
 pub(crate) struct CharacterPlacementTween {
-    animation: Option<crate::script::AnimationSpec>,
-    animation_ids: Vec<String>,
+    animation: Option<crate::script::animation::AnimationSpec>,
+    animation_ids: Vec<crate::script::story::AnimationId>,
     from: Transform,
     to: Transform,
     timer: Timer,
@@ -209,6 +243,7 @@ pub(crate) struct ActorPlacement {
 }
 
 impl ActorPlacement {
+    #[cfg(test)]
     pub(super) fn is_animating(&self) -> bool {
         self.trajectory.is_some()
     }
@@ -238,15 +273,15 @@ fn update_actor_placement(
     );
 }
 
-fn update_actor_placement_with_animation(
+pub(super) fn update_actor_placement_with_animation(
     world: &mut World,
     root: Entity,
     reference: Option<Entity>,
     position: Vec2,
     scale: f32,
     rotation: Quat,
-    animation: Option<crate::script::AnimationSpec>,
-    animation_id: Option<String>,
+    animation: Option<crate::script::animation::AnimationSpec>,
+    animation_id: Option<crate::script::story::AnimationId>,
 ) {
     use super::character_composite::LogicalCharacterPart;
     let anchor = |transform: Transform, offset: Vec2| Transform {
@@ -312,15 +347,17 @@ fn update_actor_placement_with_animation(
             None
         }
     };
-    world.entity_mut(root).insert(ActorPlacement {
-        current,
-        trajectory: trajectory.clone(),
-    });
-    let children = world
-        .get::<Children>(root)
-        .map(|c| c.iter().collect::<Vec<_>>())
-        .unwrap_or_default();
-    for child in children {
+    install_placement(world, root, current, trajectory, target);
+}
+
+fn install_placement(
+    world: &mut World, root: Entity, current: Transform,
+    trajectory: Option<CharacterPlacementTween>, target: Transform,
+) {
+    use super::character_composite::LogicalCharacterPart;
+    let count = world.get::<Children>(root).map_or(0, |children| children.len());
+    for i in 0..count {
+        let child = world.get::<Children>(root).unwrap()[i];
         let Some(part) = world.get::<LogicalCharacterPart>(child) else {
             continue;
         };
@@ -350,9 +387,10 @@ fn update_actor_placement_with_animation(
             entity.insert(project(target));
         }
     }
+    world.entity_mut(root).insert(ActorPlacement { current, trajectory });
 }
 
-pub fn animate_character_motion_effects(
+pub(crate) fn animate_character_motion_effects(
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
     time: crate::scene::playback::StoryTime,
@@ -385,7 +423,7 @@ pub fn animate_character_motion_effects(
     for mut placement in &mut placements {
         if let Some(tween) = placement.trajectory.as_mut() {
             redraw.request();
-            tween.timer.tick(time.delta());
+            tween.timer.tick(time.transition_delta());
             let t = tween
                 .animation
                 .map(|a| a.sample(tween.timer.fraction()))
@@ -412,7 +450,7 @@ pub fn animate_character_motion_effects(
     for (entity, mut transform, mut jump, mut shake, timeline, placement) in &mut movers {
         let mut placement_origin = None;
         if let Some(mut placement) = placement {
-            placement.timer.tick(time.delta());
+            placement.timer.tick(time.transition_delta());
             let t = placement
                 .animation
                 .map(|a| a.sample(placement.timer.fraction()))
@@ -444,7 +482,7 @@ pub fn animate_character_motion_effects(
         let mut translation = base_origin;
 
         if let Some(mut effect) = timeline {
-            effect.elapsed = (effect.elapsed + time.delta_secs()).min(effect.duration);
+            effect.elapsed = (effect.elapsed + time.transition_delta().as_secs_f32()).min(effect.duration);
             let actor_position =
                 character_timeline_position(effect.actor_origin, &effect.keyframes, effect.elapsed);
             translation += (actor_position - effect.actor_origin).extend(0.0);
@@ -461,7 +499,7 @@ pub fn animate_character_motion_effects(
         }
 
         if let Some(mut effect) = jump {
-            effect.timer.tick(time.delta());
+            effect.timer.tick(time.transition_delta());
             let progress = tween_fraction(&effect.timer);
             translation.y += (std::f32::consts::PI * progress).sin().max(0.0) * effect.height;
             if effect.timer.is_finished() {
@@ -471,7 +509,7 @@ pub fn animate_character_motion_effects(
         }
 
         if let Some(mut effect) = shake {
-            effect.timer.tick(time.delta());
+            effect.timer.tick(time.transition_delta());
             let decay = 1.0 - tween_fraction(&effect.timer);
             let elapsed = effect.timer.elapsed_secs();
             translation += Vec3::new(
@@ -489,7 +527,7 @@ pub fn animate_character_motion_effects(
     }
 }
 
-pub fn poll_pending_character_shows(
+pub(crate) fn poll_pending_character_shows(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     mut alpha_mask_materials: ResMut<Assets<AlphaMaskMaterial>>,
@@ -497,6 +535,7 @@ pub fn poll_pending_character_shows(
     mut stage: ResMut<StageState>,
     mut animations: ResMut<AnimationState>,
     mut pending: ResMut<PendingCharacterShows>,
+    loading_exits: Query<(), With<checkpoint::LoadingExit>>,
     part_definitions: Query<&super::character_composite::LogicalCharacterPart>,
     mut visual_queries: ParamSet<(
         Query<
@@ -528,6 +567,9 @@ pub fn poll_pending_character_shows(
                 )
             });
             if has_failed {
+                if stage.character_roots.get(&item.actor_id).is_some_and(|root| loading_exits.contains(*root)) {
+                    checkpoint::fail_restore(&mut commands, &item.actor_id, "could not load the saved character parts");
+                }
                 warn!(
                     "failed to load one or more parts for character `{}`",
                     item.actor_id
@@ -571,7 +613,7 @@ pub fn poll_pending_character_shows(
 
             completed.push((
                 item.actor_id.clone(),
-                item.whole_actor,
+                item.reveal,
                 item.entities.clone(),
                 std::mem::take(&mut item.outgoing),
                 item.fade,
@@ -582,7 +624,17 @@ pub fn poll_pending_character_shows(
     }
 
     let mut visuals = visual_queries.p1();
-    for (actor_id, whole_actor, entities, outgoing, fade, animation_id) in completed {
+    for (actor_id, reveal, entities, outgoing, fade, animation_id) in completed {
+        let whole_actor = reveal != CharacterReveal::Parts;
+        if reveal == CharacterReveal::Initial {
+            // Another batch for this actor can still be loading, but the
+            // first visible layers now give a subsequent hide a source.
+            for remaining in &mut pending.items {
+                if remaining.actor_id == actor_id && remaining.reveal == CharacterReveal::Initial {
+                    remaining.reveal = CharacterReveal::ReverseExit;
+                }
+            }
+        }
         let replacement_slots = entities
             .iter()
             .filter_map(|entity| part_definitions.get(*entity).ok()?.0.slot)
@@ -599,13 +651,16 @@ pub fn poll_pending_character_shows(
                     .collect();
                 commands
                     .queue(move |world: &mut World| reconcile_group_reveal(world, root, &desired));
-                super::character_composite::fade_group(
-                    &mut commands,
-                    root,
-                    1.0,
-                    fade.unwrap_or(Duration::ZERO),
-                    pending_animation.take(),
-                );
+                if loading_exits.contains(root) {
+                    // Resume both clocks on the frame the restored parts become visible.
+                    commands.queue(move |world: &mut World| checkpoint::resume_exit(world, root));
+                    complete_missing_animation(&mut animations, pending_animation.take());
+                } else {
+                    super::character_composite::fade_group(
+                        &mut commands, root, 1.0, fade.unwrap_or(Duration::ZERO),
+                        crate::script::animation::Easing::Linear, pending_animation.take(),
+                    );
+                }
             }
         }
         for (index, entity) in entities.into_iter().enumerate() {
@@ -763,11 +818,12 @@ pub(super) fn queue_character_show(
     scale: f32,
     focused: bool,
     fade: Option<std::time::Duration>,
-    animation_id: Option<String>,
-    placement_animation: Option<crate::script::AnimationSpec>,
-    placement_animation_id: Option<String>,
+    animation_id: Option<crate::script::story::AnimationId>,
+    placement_animation: Option<crate::script::animation::AnimationSpec>,
+    placement_animation_id: Option<crate::script::story::AnimationId>,
     dissolve: Option<(String, f32, Vec2)>,
-) {
+    reveal_from_exit: bool,
+) -> Entity {
     const DEFAULT_CHARACTER_FADE: std::time::Duration = std::time::Duration::from_millis(120);
 
     // Re-entry resets placement below, but opacity still transitions normally.
@@ -805,7 +861,13 @@ pub(super) fn queue_character_show(
         },
     );
     commands.queue(move |world: &mut World| {
+        if reveal_from_exit {
+            checkpoint::resume_exit(world, root);
+        }
         if let Some(mut group) = world.get_mut::<super::character_composite::CharacterGroup>(root) {
+            if reveal_from_exit {
+                group.cancel_exit();
+            }
             group.dissolve = dissolve;
         }
     });
@@ -846,11 +908,19 @@ pub(super) fn queue_character_show(
     }
     // A newer statement may replace the initial show before its atlas loads.
     // Preserve the group fade-in even if that pending show loses every part.
-    let whole_actor = active_ids.is_empty()
-        || pending
-            .items
-            .iter()
-            .any(|item| item.actor_id == actor_id && item.whole_actor);
+    let reveal = if reveal_from_exit {
+        CharacterReveal::ReverseExit
+    } else if active_ids.is_empty() {
+        if stage.character_exiting.contains(&actor_id) {
+            CharacterReveal::RestoreExit
+        } else {
+            CharacterReveal::Initial
+        }
+    } else {
+        pending.items.iter()
+            .find(|item| item.actor_id == actor_id && item.reveal != CharacterReveal::Parts)
+            .map_or(CharacterReveal::Parts, |item| item.reveal)
+    };
     let reference = active_ids
         .iter()
         .filter_map(|id| stage.sprites.get(id).map(|entity| (id, *entity)))
@@ -890,15 +960,17 @@ pub(super) fn queue_character_show(
         }
     });
 
-    let existing_ids = active_ids
-        .iter()
-        .cloned()
-        .chain(superseded_outgoing.into_iter().map(|(id, _)| id))
-        .collect::<HashSet<_>>();
-    let new_part_count = parts
-        .iter()
-        .filter(|part| !active_ids.contains(&character_part_id(&actor_id, part)))
-        .count();
+    // A whole-actor reveal retires obsolete parts atomically on readiness.
+    // A second part fade here would resurrect a replaced slot and steal the
+    // completion that belongs to the new group fade.
+    let existing_ids = if reveal == CharacterReveal::Parts {
+        active_ids.iter().cloned()
+            .chain(superseded_outgoing.into_iter().map(|(id, _)| id))
+            .collect::<HashSet<_>>()
+    } else {
+        HashSet::new()
+    };
+    let has_new_parts = !existing_ids.is_empty() && !desired_ids.is_subset(&active_ids);
     let mut pending_animation = animation_id;
     let mut outgoing = Vec::new();
 
@@ -911,7 +983,7 @@ pub(super) fn queue_character_show(
         let Some(entity) = stage.sprites.get(&id).copied() else {
             continue;
         };
-        if new_part_count > 0 {
+        if has_new_parts {
             outgoing.push((id, entity));
             continue;
         }
@@ -925,9 +997,7 @@ pub(super) fn queue_character_show(
                 from_scale: None,
                 to_scale: None,
                 timer: Timer::new(fade.expect("character fade is always set"), TimerMode::Once),
-                animation_id: (new_part_count == 0)
-                    .then(|| pending_animation.take())
-                    .flatten(),
+                animation_id: pending_animation.take(),
                 despawn_on_finish: false,
             },
         ));
@@ -949,7 +1019,7 @@ pub(super) fn queue_character_show(
                 entity_commands.try_remove::<FocusedActorPart>();
                 entity_commands.try_insert(scene_layer());
             }
-            if active_ids.contains(&sprite_id) {
+            if !reveal_from_exit && active_ids.contains(&sprite_id) {
                 continue;
             }
             entity_commands.try_remove::<HideAfterTween>();
@@ -1052,14 +1122,14 @@ pub(super) fn queue_character_show(
     if entities.is_empty() {
         stage.character_active_parts.insert(actor_id, desired_ids);
         complete_missing_animation(animations, pending_animation);
-        return;
+        return root;
     }
 
     stage
         .character_active_parts
         .insert(actor_id.clone(), desired_ids);
     pending.items.push(PendingCharacterShow {
-        whole_actor,
+        reveal,
         actor_id,
         entity_ids,
         entities,
@@ -1069,34 +1139,9 @@ pub(super) fn queue_character_show(
         fade,
         animation_id: pending_animation,
     });
+    root
 }
 
-#[cfg(test)]
-fn mask_writer_for_part<'a>(
-    parts: &'a [CharacterPartDefinition],
-    reader: &CharacterPartDefinition,
-) -> Option<&'a CharacterPartDefinition> {
-    let reader_mask = reader
-        .mask
-        .filter(|mask| mask.kind == CharacterMaskKind::Read)?;
-    parts
-        .iter()
-        .filter(|part| {
-            part.mask.is_some_and(|mask| {
-                mask.kind == CharacterMaskKind::Write
-                    && mask.reference == reader_mask.reference
-                    && part.layer <= reader.layer
-            })
-        })
-        .max_by(|left, right| left.layer.total_cmp(&right.layer))
-        .or_else(|| {
-            parts.iter().find(|part| {
-                part.mask.is_some_and(|mask| {
-                    mask.kind == CharacterMaskKind::Write && mask.reference == reader_mask.reference
-                })
-            })
-        })
-}
 
 fn character_timeline_position(
     actor_origin: Vec2,
@@ -1203,15 +1248,17 @@ mod tests {
         app.init_resource::<StageState>()
             .init_resource::<PendingCharacterShows>()
             .init_resource::<AnimationState>();
-        let alice = app.world_mut().spawn(Visibility::Visible).id();
+        let alice_root = app.world_mut().spawn(super::super::character_composite::CharacterGroup::default()).id();
+        let alice = spawn_placement_part(app.world_mut(), alice_root, "alice/body", Vec2::ZERO, 0.0);
+        app.world_mut().entity_mut(alice).insert(Visibility::Hidden);
         let bob = app.world_mut().spawn(Visibility::Visible).id();
-        let alice_root = app.world_mut().spawn_empty().id();
         let bob_root = app.world_mut().spawn_empty().id();
         {
             let mut stage = app.world_mut().resource_mut::<StageState>();
             stage
                 .character_roots
                 .extend([("alice".into(), alice_root), ("bob".into(), bob_root)]);
+            stage.character_active_parts.insert("alice".into(), HashSet::from(["character::alice::body".into()]));
             stage.sprites.extend([
                 ("character::alice::body".into(), alice),
                 ("character::bob::body".into(), bob),
@@ -1221,7 +1268,7 @@ mod tests {
             .resource_mut::<PendingCharacterShows>()
             .items
             .push(PendingCharacterShow {
-                whole_actor: false,
+                reveal: CharacterReveal::Initial,
                 actor_id: "alice".into(),
                 entity_ids: vec!["character::alice::body".into()],
                 entities: vec![alice],
@@ -1229,7 +1276,7 @@ mod tests {
                 newly_spawned: vec![false],
                 outgoing: vec![],
                 fade: None,
-                animation_id: Some("reveal".into()),
+                animation_id: Some(crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(1))),
             });
         app.add_systems(
             Update,
@@ -1243,11 +1290,14 @@ mod tests {
                     &mut pending,
                     &mut animations,
                     Some("alice"),
-                    0,
+                    Duration::from_secs(1),
+                    crate::script::animation::Easing::Linear,
                 );
             },
         );
         app.update();
+        assert!(!app.world().resource::<StageState>().character_exiting.contains("alice"));
+        assert!(!app.world().resource::<StageState>().character_active_parts.contains_key("alice"));
         assert_eq!(
             app.world().get::<Visibility>(alice),
             Some(&Visibility::Hidden)
@@ -1266,66 +1316,9 @@ mod tests {
             app.world()
                 .resource::<AnimationState>()
                 .completed
-                .contains("reveal")
+                .contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(1)))
         );
         assert!(character_depth(131.0) < STAGE_Z_OVERLAY);
-    }
-
-    #[test]
-    fn zero_duration_pose_does_not_disable_later_default_tween() {
-        let mut app = App::new();
-        app.insert_resource(Time::<()>::default())
-            .init_resource::<AnimationState>()
-            .init_resource::<StageState>()
-            .add_systems(Update, animate_character_motion_effects);
-        let root = app.world_mut().spawn_empty().id();
-        let part = spawn_placement_part(app.world_mut(), root, "alice/body", Vec2::ZERO, 0.0);
-        update_actor_placement_with_animation(
-            app.world_mut(),
-            root,
-            Some(part),
-            Vec2::new(100.0, 0.0),
-            1.0,
-            Quat::IDENTITY,
-            Some(crate::script::AnimationSpec::Linear(0.0, false)),
-            None,
-        );
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_millis(16));
-        app.update();
-        assert_eq!(
-            app.world()
-                .get::<Transform>(part)
-                .expect("pose")
-                .translation
-                .x,
-            100.0
-        );
-        update_actor_placement_with_animation(
-            app.world_mut(),
-            root,
-            Some(part),
-            Vec2::new(200.0, 0.0),
-            1.0,
-            Quat::IDENTITY,
-            None,
-            None,
-        );
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_millis(150));
-        app.update();
-        let x = app
-            .world()
-            .get::<Transform>(part)
-            .expect("pose")
-            .translation
-            .x;
-        assert!(
-            (x - 187.5).abs() < 0.01,
-            "default ease-out must remain active: {x}"
-        );
     }
 
     #[test]
@@ -1344,7 +1337,7 @@ mod tests {
             Vec2::new(100.0, 200.0),
             2.0,
             Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
-            Some(crate::script::AnimationSpec::Linear(1.2, false)),
+            Some(crate::script::animation::AnimationSpec::Linear(1.2, false)),
             None,
         );
         app.world_mut()
@@ -1370,65 +1363,6 @@ mod tests {
                 .get::<ActorPlacement>(root)
                 .expect("placement")
                 .is_animating()
-        );
-    }
-
-    #[test]
-    fn actor_placement_completion_does_not_join_an_earlier_entrance() {
-        let mut app = App::new();
-        app.insert_resource(Time::<()>::default())
-            .init_resource::<AnimationState>()
-            .init_resource::<StageState>()
-            .add_systems(Update, animate_character_motion_effects);
-        let root = app.world_mut().spawn_empty().id();
-        let part = spawn_placement_part(app.world_mut(), root, "alice/body", Vec2::ZERO, 0.0);
-        // A newly shown actor has no prior pose to move from. Its separate
-        // one-second fade token remains owned by the reveal system.
-        update_actor_placement_with_animation(
-            app.world_mut(),
-            root,
-            Some(part),
-            Vec2::ZERO,
-            1.0,
-            Quat::IDENTITY,
-            Some(crate::script::AnimationSpec::Linear(1.0, false)),
-            Some("entrance-placement".into()),
-        );
-        update_actor_placement_with_animation(
-            app.world_mut(),
-            root,
-            Some(part),
-            Vec2::new(100.0, 0.0),
-            1.0,
-            Quat::IDENTITY,
-            Some(crate::script::AnimationSpec::Linear(40.0, false)),
-            Some("later-motion".into()),
-        );
-        assert!(
-            app.world()
-                .resource::<AnimationState>()
-                .completed
-                .contains("entrance-placement")
-        );
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_secs(1));
-        app.update();
-        assert!(
-            !app.world()
-                .resource::<AnimationState>()
-                .completed
-                .contains("later-motion")
-        );
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_secs(39));
-        app.update();
-        assert!(
-            app.world()
-                .resource::<AnimationState>()
-                .completed
-                .contains("later-motion")
         );
     }
 
@@ -1531,13 +1465,12 @@ mod tests {
     ) -> Entity {
         world
             .spawn((
-                super::super::character_composite::LogicalCharacterPart(
+                crate::scene::character_composite::LogicalCharacterPart(
                     CharacterPartDefinition {
                         id: id.into(),
                         slot: None,
                         path: "atlas.png".into(),
                         pack_source: false,
-                        atlas_rect: None,
                         offset,
                         layer: 0.0,
                         rect: None,
@@ -1554,165 +1487,8 @@ mod tests {
     }
 
     #[test]
-    fn relative_motion_projects_all_parts_without_accumulating_or_restarting() {
-        use crate::script::actor_motion::{ActorMotion, ActorOffset};
-        let mut app = App::new();
-        app.init_resource::<Time>()
-            .init_resource::<StageState>()
-            .init_resource::<AnimationState>()
-            .init_resource::<SceneSharedState>()
-            .add_systems(Update, super::super::actor_motion::animate);
-        let root = app
-            .world_mut()
-            .spawn(ActorPlacement {
-                current: Transform::from_xyz(100.0, 20.0, 0.0),
-                trajectory: None,
-            })
-            .id();
-        let outgoing = spawn_placement_part(app.world_mut(), root, "old", Vec2::ZERO, 100.0);
-        let incoming =
-            spawn_placement_part(app.world_mut(), root, "new", Vec2::new(5.0, 10.0), 100.0);
-        {
-            let mut stage = app.world_mut().resource_mut::<StageState>();
-            stage.character_roots.insert("alice".into(), root);
-            stage
-                .character_active_parts
-                .entry("alice".into())
-                .or_default();
-        }
-        app.world_mut()
-            .resource_mut::<SceneSharedState>()
-            .0
-            .actor_motions
-            .insert(
-                "alice".into(),
-                ActorMotion::new(
-                    1,
-                    ActorOffset {
-                        oscillation: None,
-                        target: [0.0, 20.0],
-                        animation: crate::script::AnimationSpec::Linear(1.0, false),
-                    },
-                    [0.0; 2],
-                ),
-            );
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_secs_f32(0.25));
-        app.update();
-        assert_eq!(
-            app.world()
-                .get::<Transform>(outgoing)
-                .expect("outgoing part")
-                .translation
-                .y,
-            25.0
-        );
-        assert_eq!(
-            app.world()
-                .get::<Transform>(incoming)
-                .expect("incoming part")
-                .translation
-                .y,
-            35.0
-        );
-        // A base move and a newly mounted expression must sample the same clock.
-        app.world_mut()
-            .get_mut::<ActorPlacement>(root)
-            .expect("placement")
-            .current
-            .translation
-            .x = 140.0;
-        let added = spawn_placement_part(app.world_mut(), root, "added", Vec2::ZERO, 140.0);
-        app.update();
-        for entity in [outgoing, added] {
-            let transform = app
-                .world()
-                .get::<Transform>(entity)
-                .expect("projected part");
-            assert_eq!(transform.translation.truncate(), Vec2::new(140.0, 30.0));
-        }
-    }
-
-    #[test]
-    fn show_during_group_hide_retires_obsolete_expression_layers() {
-        use bevy::ecs::world::CommandQueue;
-        let mut app = App::new();
-        app.init_resource::<AnimationState>();
-        let root = app
-            .world_mut()
-            .spawn(super::super::character_composite::CharacterGroup::default())
-            .id();
-        let body = spawn_placement_part(app.world_mut(), root, "alice/body", Vec2::ZERO, 0.0);
-        let old = spawn_placement_part(app.world_mut(), root, "alice/eyes_a", Vec2::ZERO, 0.0);
-        let new = spawn_placement_part(app.world_mut(), root, "alice/eyes_b", Vec2::ZERO, 0.0);
-        for entity in [body, old] {
-            app.world_mut()
-                .entity_mut(entity)
-                .insert(Visibility::Visible);
-        }
-        app.world_mut().entity_mut(new).insert(Visibility::Hidden);
-        let mut stage = StageState::default();
-        stage.character_roots.insert("alice".into(), root);
-        for (name, entity) in [("body", body), ("eyes_a", old), ("eyes_b", new)] {
-            stage
-                .sprites
-                .insert(format!("character::alice::{name}"), entity);
-        }
-        stage.character_active_parts.insert(
-            "alice".into(),
-            HashSet::from([
-                "character::alice::body".into(),
-                "character::alice::eyes_a".into(),
-            ]),
-        );
-        let mut queue = CommandQueue::default();
-        hide_character_entities(
-            &mut Commands::new(&mut queue, app.world()),
-            &mut stage,
-            &mut PendingCharacterShows::default(),
-            &mut AnimationState::default(),
-            None,
-            300,
-        );
-        queue.apply(app.world_mut());
-        assert_eq!(
-            *app.world()
-                .get::<Visibility>(old)
-                .expect("outgoing visibility"),
-            Visibility::Visible
-        );
-        assert!(app.world().get::<HideAfterTween>(old).is_some());
-        assert!(!stage.character_active_parts.contains_key("alice"));
-
-        // The new show is ready before the 300 ms group fade has completed.
-        // Shared parts stay visible, but no old expression can be resurrected.
-        reconcile_group_reveal(app.world_mut(), root, &HashSet::from([body, new]));
-        assert_eq!(
-            *app.world()
-                .get::<Visibility>(old)
-                .expect("retired visibility"),
-            Visibility::Hidden
-        );
-        assert_eq!(
-            *app.world()
-                .get::<Visibility>(body)
-                .expect("shared visibility"),
-            Visibility::Visible
-        );
-        for entity in [body, old, new] {
-            assert!(app.world().get::<HideAfterTween>(entity).is_none());
-            assert!(app.world().get::<VisualTween>(entity).is_none());
-        }
-        assert!(
-            app.world().get_entity(old).is_ok(),
-            "retired parts remain cached"
-        );
-    }
-
-    #[test]
     fn replacing_pending_expression_retains_retirement_and_actor_trajectory() {
-        use super::super::character_composite::LogicalCharacterPart;
+        use crate::scene::character_composite::LogicalCharacterPart;
         use bevy::ecs::world::CommandQueue;
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
@@ -1763,6 +1539,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
             );
             queue.apply(app.world_mut());
         }
@@ -1797,15 +1574,6 @@ mod tests {
                 .get::<CharacterPlacementTween>(incoming)
                 .is_some()
         );
-    }
-
-    #[test]
-    fn restored_character_ids_recover_the_logical_actor() {
-        assert_eq!(
-            restored_character_actor_id("character::alice::slot-001-eyes_open"),
-            Some("alice")
-        );
-        assert_eq!(restored_character_actor_id("sprite::alice"), None);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 mod source;
+pub(crate) mod tempo;
 use EngineAudioSource as AudioSource;
 pub use source::{EngineAudioLoader, EngineAudioSource};
 
@@ -16,28 +17,28 @@ use thiserror::Error;
 use crate::vfs::{HdpVfs, VfsError};
 
 #[derive(Clone, Debug, Default, Resource)]
-pub struct AudioCatalog {
+pub(crate) struct AudioCatalog {
     music: BTreeMap<String, AudioDefinition>,
     voices: BTreeMap<String, AudioDefinition>,
     sfx: BTreeMap<String, AudioDefinition>,
 }
 
 #[derive(Clone, Debug)]
-pub struct AudioDefinition {
+pub(crate) struct AudioDefinition {
     pub path: String,
     pub prelude: Option<String>,
 }
 
 /// Plays a one-shot prelude followed by an indefinitely decoded loop on one audio sink.
 #[derive(Asset, Clone, Debug, TypePath)]
-pub struct PreludeLoopAudio {
+pub(crate) struct PreludeLoopAudio {
     prelude: AudioSource,
     loop_audio: AudioSource,
     looped: bool,
 }
 
 impl PreludeLoopAudio {
-    pub fn new(prelude: AudioSource, loop_audio: AudioSource, looped: bool) -> Self {
+    pub(crate) fn new(prelude: AudioSource, loop_audio: AudioSource, looped: bool) -> Self {
         Self {
             prelude,
             loop_audio,
@@ -48,7 +49,7 @@ impl PreludeLoopAudio {
 
 type FileAudioDecoder = <AudioSource as Decodable>::Decoder;
 
-pub struct PreludeLoopDecoder {
+pub(crate) struct PreludeLoopDecoder {
     prelude: Option<FileAudioDecoder>,
     loop_audio: AudioSource,
     loop_decoder: FileAudioDecoder,
@@ -129,19 +130,19 @@ impl Decodable for PreludeLoopAudio {
 }
 
 impl AudioCatalog {
-    pub fn resolve_music(&self, name: &str) -> Option<&AudioDefinition> {
+    pub(crate) fn resolve_music(&self, name: &str) -> Option<&AudioDefinition> {
         self.music.get(name)
     }
 
-    pub fn resolve_voice(&self, name: &str) -> Option<&AudioDefinition> {
+    pub(crate) fn resolve_voice(&self, name: &str) -> Option<&AudioDefinition> {
         self.voices.get(name)
     }
 
-    pub fn resolve_sfx(&self, name: &str) -> Option<&AudioDefinition> {
+    pub(crate) fn resolve_sfx(&self, name: &str) -> Option<&AudioDefinition> {
         self.sfx.get(name)
     }
 
-    pub fn resolve_music_path(&self, path: &str) -> Option<&AudioDefinition> {
+    pub(crate) fn resolve_music_path(&self, path: &str) -> Option<&AudioDefinition> {
         self.music
             .values()
             .find(|definition| definition.path == path)
@@ -149,7 +150,7 @@ impl AudioCatalog {
 }
 
 #[derive(Debug, Error)]
-pub enum AudioCatalogError {
+pub(crate) enum AudioCatalogError {
     #[error("failed to read audio data: {0}")]
     Read(#[from] VfsError),
     #[error("failed to load audio data `{path}`: {message}")]
@@ -164,13 +165,17 @@ struct AudioFile {
     prelude: Option<String>,
 }
 
-pub fn load_audio_catalog(vfs: &HdpVfs) -> Result<AudioCatalog, AudioCatalogError> {
+pub(crate) fn load_audio_catalog(vfs: &HdpVfs) -> Result<AudioCatalog, AudioCatalogError> {
     let voice_directory = vfs.load_voice_dir_path(None)?;
     Ok(AudioCatalog {
         music: load_channel(vfs, &vfs.load_bgm_dir_path(None)?, ".music.hson")?,
         voices: load_voice_channel(vfs, &voice_directory)?,
-        sfx: load_channel(vfs, &vfs.load_soundeffects_dir_path(None)?, ".sfx.hson")?,
+        sfx: load_sfx_definitions(vfs)?,
     })
+}
+
+pub(crate) fn load_sfx_definitions(vfs: &HdpVfs) -> Result<BTreeMap<String, AudioDefinition>, AudioCatalogError> {
+    load_channel(vfs, &vfs.load_soundeffects_dir_path(None)?, ".sfx.hson")
 }
 
 #[derive(Debug, Deserialize)]

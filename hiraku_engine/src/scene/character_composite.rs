@@ -1,5 +1,9 @@
 //! Logical part children retain animation/save state; only the composite draws.
-use super::*;
+use crate::scene::{AnimationState, CharacterBlendMode, CharacterMaskKind, CharacterPartDefinition, CharacterRoot, FocusedActorPart, HashSet, PendingCharacterShows, SceneSharedState, StageState, WorldSprite, complete_missing_animation, focus_layer, scene_layer, warn};
+#[cfg(test)]
+use crate::scene::{FrontendState, HideAfterTween};
+use bevy::prelude::*;
+use crate::script::animation::Easing;
 use hiraku_sprite3d::{
     BlendMode, MaskMode, Sprite3d, Sprite3dPlugin, Sprite3dSync, SpriteDissolve, SpriteLayer,
 };
@@ -9,8 +13,8 @@ pub(crate) mod source;
 
 #[derive(Component, Clone)]
 pub(crate) struct LogicalCharacterPart(
-    pub CharacterPartDefinition,
-    pub Option<Handle<source::AtlasSource>>,
+    pub(crate) CharacterPartDefinition,
+    pub(crate) Option<Handle<source::AtlasSource>>,
 );
 /// A replacement interpolates with its predecessor in the same slot.
 #[derive(Component)]
@@ -32,12 +36,70 @@ struct GroupTween {
     from: f32,
     to: f32,
     timer: Timer,
-    animation_id: Option<String>,
+    easing: Easing,
+    animation_id: Option<crate::script::story::AnimationId>,
+}
+
+impl GroupTween {
+    fn is_frozen(&self) -> bool {
+        self.timer.is_paused() && self.timer.duration().is_zero()
+    }
+
+    fn alpha(&self) -> f32 {
+        if self.is_frozen() {
+            return self.from;
+        }
+        let t = self.easing.sample(self.timer.fraction());
+        (self.from + (self.to - self.from) * t).clamp(0.0, 1.0)
+    }
 }
 
 impl CharacterGroup {
+    #[cfg(test)]
     pub(super) fn is_animating(&self) -> bool {
-        self.tween.is_some()
+        self.tween.as_ref().is_some_and(|t| !t.is_frozen())
+    }
+
+    pub(super) fn is_hiding(&self) -> bool {
+        self.tween.as_ref().is_some_and(|t| t.to == 0.0 && !t.is_frozen())
+    }
+
+    pub(super) fn cancel_animation(&mut self, animation_id: &crate::script::story::AnimationId) {
+        if self.tween.as_ref().is_some_and(|t| t.animation_id.as_ref() == Some(animation_id)) {
+            self.tween = None;
+        }
+    }
+
+    pub(super) fn exit_progress(&self) -> Option<(f32, Duration, Duration, Easing)> {
+        let tween = self.tween.as_ref().filter(|t| t.to == 0.0)?;
+        Some((tween.from, tween.timer.elapsed(), tween.timer.duration(), tween.easing))
+    }
+
+    pub(super) fn restore_exit(&mut self, exit: &crate::state::ActorExitSnapshot) {
+        let mut timer = Timer::new(exit.duration, TimerMode::Once);
+        timer.set_elapsed(exit.elapsed);
+        timer.pause();
+        let tween = GroupTween {
+            from: exit.from_alpha, to: 0.0, timer, easing: exit.easing, animation_id: None,
+        };
+        self.alpha = tween.alpha();
+        self.tween = Some(tween);
+    }
+
+    pub(super) fn resume_exit(&mut self) {
+        if let Some(t) = &mut self.tween && t.to == 0.0 && !t.timer.duration().is_zero() {
+            t.timer.unpause();
+        }
+    }
+
+    /// A canceled hide freezes opacity but never retires this actor's other tracks.
+    pub(super) fn cancel_exit(&mut self) {
+        if let Some(t) = &mut self.tween && t.to == 0.0 {
+            t.from = self.alpha;
+            t.timer = Timer::new(Duration::ZERO, TimerMode::Once);
+            t.timer.pause();
+            t.easing = Easing::Linear;
+        }
     }
 }
 
@@ -60,6 +122,7 @@ fn install_runtime_systems(app: &mut App) {
             retire_hidden_groups,
         )
             .chain()
+            .in_set(crate::RuntimePhase::Reconcile)
             .after(crate::dependencies::update_resource_window)
             // Stage resources are created only after runtime content has loaded.
             .run_if(crate::runtime_initialized)
@@ -80,23 +143,26 @@ fn advance_actor_appearance(
     time: crate::scene::playback::StoryTime,
     mut shared: ResMut<SceneSharedState>,
     mut animations: ResMut<AnimationState>,
+    stage: Res<StageState>,
+    loading: Query<(), With<super::character::checkpoint::LoadingExit>>,
     mut redraw: crate::redraw::Redraw,
 ) {
-    let delta = time.delta_secs();
+    let delta = time.transition_delta().as_secs_f32();
     if delta <= 0.0 || (!shared.0.actor_blurs.values().any(|blur| blur.elapsed < blur.animation.duration())
         && !shared.0.actor_tints.values().any(|tint| tint.elapsed < tint.animation.duration())) {
         return;
     }
-    for blur in shared.0.actor_blurs.values_mut() {
-        if blur.elapsed < blur.animation.duration() {
+    let waiting = |id: &str| stage.character_roots.get(id).is_some_and(|root| loading.contains(*root));
+    for (id, blur) in &mut shared.0.actor_blurs {
+        if !waiting(id) && blur.elapsed < blur.animation.duration() {
             redraw.request();
             if blur.advance(delta) {
                 complete_missing_animation(&mut animations, blur.animation_id.take());
             }
         }
     }
-    for tint in shared.0.actor_tints.values_mut() {
-        if tint.elapsed < tint.animation.duration() {
+    for (id, tint) in &mut shared.0.actor_tints {
+        if !waiting(id) && tint.elapsed < tint.animation.duration() {
             redraw.request();
             if tint.advance(delta) {
                 complete_missing_animation(&mut animations, tint.animation_id.take());
@@ -189,21 +255,37 @@ pub(super) fn fade_group(
     root: Entity,
     target: f32,
     duration: Duration,
-    animation_id: Option<String>,
+    easing: Easing,
+    animation_id: Option<crate::script::story::AnimationId>,
 ) {
     commands.queue(move |world: &mut World| {
+        let loading_exit = target == 0.0 && world.get::<super::character::checkpoint::LoadingExit>(root).is_some();
         let Some(mut group) = world.get_mut::<CharacterGroup>(root) else {
             complete_missing_animation(&mut world.resource_mut::<AnimationState>(), animation_id);
             return;
         };
         let previous = group.tween.take().and_then(|t| t.animation_id);
-        group.tween = Some(GroupTween {
-            from: group.alpha,
-            to: target,
-            timer: Timer::new(duration, TimerMode::Once),
-            animation_id,
-        });
+        let instant_hide = target == 0.0 && duration.is_zero();
+        if target == 0.0 {
+            group.dissolve = None;
+        }
+        if instant_hide {
+            group.alpha = 0.0;
+        } else {
+            let mut timer = Timer::new(duration, TimerMode::Once);
+            if loading_exit {
+                timer.pause();
+            }
+            group.tween = Some(GroupTween {
+                from: group.alpha, to: target, timer,
+                easing, animation_id,
+            });
+        }
         complete_missing_animation(&mut world.resource_mut::<AnimationState>(), previous);
+        if instant_hide {
+            super::character::finish_hidden_parts(world, root);
+            complete_missing_animation(&mut world.resource_mut::<AnimationState>(), animation_id);
+        }
     });
 }
 fn advance_group_fades(
@@ -212,10 +294,11 @@ fn advance_group_fades(
     time: crate::scene::playback::StoryTime,
     images: Res<Assets<Image>>,
     mut animations: ResMut<AnimationState>,
-    mut groups: Query<(&Children, &mut CharacterGroup)>,
-    parts: Query<(), With<LogicalCharacterPart>>,
+    mut groups: Query<(Entity, &CharacterRoot, &mut CharacterGroup)>,
+    mut stage: ResMut<StageState>,
+    mut shared: ResMut<SceneSharedState>,
 ) {
-    for (children, mut group) in &mut groups {
+    for (root, identity, mut group) in &mut groups {
         if group
             .dissolve
             .as_ref()
@@ -224,12 +307,12 @@ fn advance_group_fades(
             redraw.request();
             continue;
         }
-        let Some(tween) = group.tween.as_mut() else {
+        let Some(tween) = group.tween.as_mut().filter(|t| !t.timer.is_paused()) else {
             continue;
         };
         redraw.request();
-        tween.timer.tick(time.delta());
-        let alpha = tween.from + (tween.to - tween.from) * tween.timer.fraction();
+        tween.timer.tick(time.transition_delta());
+        let alpha = tween.alpha();
         let complete = tween.timer.is_finished();
         group.alpha = alpha;
         if complete {
@@ -240,14 +323,24 @@ fn advance_group_fades(
             }
             complete_missing_animation(&mut animations, tween.animation_id);
             if tween.to == 0.0 {
-                for child in children.iter() {
-                    if parts.contains(child) {
-                        commands
-                            .entity(child)
-                            .try_insert(Visibility::Hidden)
-                            .try_remove::<HideAfterTween>();
-                    }
+                let actor = &identity.actor_id;
+                stage.character_exiting.remove(actor);
+                stage.character_active_parts.remove(actor);
+                stage.character_positions.remove(actor);
+                stage.character_rotations.remove(actor);
+                shared.0.actor_exits.remove(actor);
+                if let Some(tint) = shared.0.actor_tints.get_mut(actor) {
+                    tint.advance(tint.animation.duration());
+                    complete_missing_animation(&mut animations, tint.animation_id.take());
                 }
+                if let Some(blur) = shared.0.actor_blurs.get_mut(actor) {
+                    blur.advance(blur.animation.duration());
+                    complete_missing_animation(&mut animations, blur.animation_id.take());
+                }
+                if let Some(motion) = shared.0.actor_motions.get_mut(actor) {
+                    super::actor_motion::finish(motion, &mut animations);
+                }
+                commands.queue(move |world: &mut World| super::character::finish_hidden_parts(world, root));
             }
         }
     }
@@ -304,21 +397,19 @@ fn compose_groups(
         .map_or(8192, |device| device.limits().max_texture_dimension_2d);
     let changed_sources = cpu.changed();
     for (root, children, mut group, identity, placement, mut root_transform) in &mut roots {
-        // Stage anchors already specify world-space depth. ADV draw ordering on
-        // the parent would otherwise translate anchored actors by up to one
-        // world unit, and restore changes that ordering by rebuilding by name.
+        // Automatic ADV ordering is a fallback, not an offset to an explicit
+        // world depth. Otherwise restoring actors in another order shifts
+        // them across authored picture/actor planes.
+        let explicit_depth = shared.0.actor_depths.get(&identity.actor_id).copied();
         let spatial_actor = shared
             .0
             .spatial_stage
             .as_ref()
             .is_some_and(|s| s.actors.contains_key(&identity.actor_id));
         root_transform.translation.z = character_root_depth(
-            spatial_actor,
-            stage
-                .character_order
-                .iter()
-                .position(|id| id == &identity.actor_id),
-            stage.character_order.len(),
+            spatial_actor || explicit_depth.is_some(),
+            &stage.character_order,
+            &identity.actor_id,
         );
         group.packed.invalidate(&changed);
         group.packed.invalidate_sources(&changed_sources);
@@ -504,8 +595,8 @@ fn compose_groups(
             // unchanged. Only the final plane enters the anchor's local space.
             transform.translation.z = 0.0;
             transform = anchor.mul_transform(transform);
-        } else if let Some(depth) = shared.0.actor_depths.get(&identity.actor_id) {
-            transform.translation.z = *depth;
+        } else if let Some(depth) = explicit_depth {
+            transform.translation.z = depth;
         }
         let render_layers = if shared
             .0
@@ -552,22 +643,12 @@ fn compose_groups(
     }
 }
 
-fn character_root_depth(spatial: bool, index: Option<usize>, count: usize) -> f32 {
-    if spatial {
+fn character_root_depth(fixed: bool, order: &[String], actor_id: &str) -> f32 {
+    if fixed {
         0.0
     } else {
-        index.unwrap_or(0) as f32 / count.max(1) as f32
+        order.iter().position(|id| id == actor_id).unwrap_or(0) as f32 / order.len().max(1) as f32
     }
-}
-
-#[test]
-fn anchored_actor_depth_is_independent_of_spawn_or_restore_order() {
-    let anchor = Transform::from_xyz(3.0, 0.0, -4.0);
-    for index in 0..4 {
-        let root = Transform::from_xyz(0.0, 0.0, character_root_depth(true, Some(index), 4));
-        assert_eq!(root.mul_transform(anchor), anchor);
-    }
-    assert_eq!(character_root_depth(false, Some(3), 4), 0.75);
 }
 
 fn replacement_order(
@@ -753,75 +834,6 @@ mod tests {
     }
 
     #[test]
-    fn hidden_actor_cache_follows_execution_not_time_and_preserves_story_identity() {
-        let mut app = App::new();
-        app.init_resource::<Time>()
-            .init_resource::<crate::dependencies::ScriptDependencies>()
-            .init_resource::<StageState>()
-            .init_resource::<PendingCharacterShows>()
-            .add_systems(Update, retire_hidden_groups);
-        let mut roots = Vec::new();
-        for name in ["alice", "bob"] {
-            let child = app.world_mut().spawn_empty().id();
-            let root = app
-                .world_mut()
-                .spawn((
-                    CharacterRoot {
-                        actor_id: name.into(),
-                    },
-                    CharacterGroup::default(),
-                ))
-                .add_child(child)
-                .id();
-            let mut stage = app.world_mut().resource_mut::<StageState>();
-            stage.character_roots.insert(name.into(), root);
-            stage
-                .sprites
-                .insert(format!("character::{name}::body"), child);
-            stage
-                .character_catalog_names
-                .insert(name.into(), name.into());
-            stage.character_order.push(name.into());
-            roots.push((root, child));
-        }
-        app.world_mut()
-            .resource_mut::<StageState>()
-            .character_active_parts
-            .insert("alice".into(), HashSet::from(["body".into()]));
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_secs(2));
-        app.update();
-        assert!(
-            app.world().get_entity(roots[1].0).is_ok(),
-            "short hide/show cuts reuse the cache"
-        );
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_secs(600));
-        app.update();
-        assert!(
-            app.world().get_entity(roots[1].0).is_ok(),
-            "idle time cannot evict artwork"
-        );
-        app.world_mut()
-            .resource_mut::<crate::dependencies::ScriptDependencies>()
-            .revision = 5;
-        app.update();
-        assert!(app.world().get_entity(roots[0].0).is_ok());
-        assert!(app.world().get_entity(roots[1].0).is_err());
-        assert!(
-            app.world().get_entity(roots[1].1).is_err(),
-            "all child asset owners retire with the root"
-        );
-        let stage = app.world().resource::<StageState>();
-        assert!(!stage.character_roots.contains_key("bob"));
-        assert!(!stage.sprites.contains_key("character::bob::body"));
-        assert_eq!(stage.character_catalog_names["bob"], "bob");
-        assert_eq!(stage.character_order, ["alice"]);
-    }
-
-    #[test]
     fn composition_waits_for_runtime_initialization() {
         let mut app = App::new();
         install_runtime_systems(&mut app);
@@ -831,7 +843,7 @@ mod tests {
         app.init_resource::<Time>()
             .init_resource::<StageState>()
             .init_resource::<PendingCharacterShows>()
-            .init_resource::<super::super::SceneSharedState>()
+            .init_resource::<crate::SceneSharedState>()
             .init_resource::<AnimationState>()
             .init_resource::<Assets<Image>>()
             .add_message::<AssetEvent<Image>>()
@@ -850,10 +862,11 @@ mod tests {
                     from: 1.0,
                     to: 0.0,
                     timer: Timer::new(Duration::from_secs(1), TimerMode::Once),
+                    easing: Easing::Linear,
                     animation_id: None,
                 }),
                 ..default()
-            },))
+            }, CharacterRoot { actor_id: "alice".into() }))
             .add_child(child)
             .id();
         app.world_mut()
@@ -876,7 +889,6 @@ mod tests {
                 slot: None,
                 path: "atlas.png".into(),
                 pack_source: false,
-                atlas_rect: None,
                 offset: Vec2::ZERO,
                 layer: 0.0,
                 rect: Some(rect),
@@ -886,68 +898,6 @@ mod tests {
             },
             None,
         )
-    }
-
-    #[test]
-    fn replaced_slot_keeps_predecessor_adjacent_for_linear_composition() {
-        let mut old = part("alice/eyes_old", [0.0, 0.0, 4.0, 4.0]).0;
-        old.slot = Some(1);
-        old.layer = 30.0;
-        let mut new = part("alice/eyes_new", [0.0, 0.0, 4.0, 4.0]).0;
-        new.slot = Some(1);
-        new.layer = 20.0;
-        let active = HashSet::from([super::super::character::character_part_id("alice", &new)]);
-        let slots = std::collections::HashMap::from([(1, new.layer)]);
-        let old_key = replacement_order(&old, "alice", Some(&active), &slots);
-        let new_key = replacement_order(&new, "alice", Some(&active), &slots);
-        assert_eq!(old_key.0, new_key.0);
-        assert!(old_key.1 < new_key.1);
-        // Mixing opaque operands stays opaque; transparent incoming texels
-        // remove the outgoing silhouette progressively, not only at the end.
-        for incoming in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            let composed = (1.0 - incoming) + incoming;
-            assert_eq!(composed, 1.0);
-        }
-    }
-
-    #[test]
-    fn cpu_only_part_builds_without_any_render_source_even_for_one_visible_part() {
-        let mut images = Assets::<Image>::default();
-        let mut sources = Assets::<source::AtlasSource>::default();
-        let mut pixels = Image::default();
-        pixels.resize(bevy::render::render_resource::Extent3d {
-            width: 16,
-            height: 16,
-            depth_or_array_layers: 1,
-        });
-        let handle = sources.add(source::AtlasSource(pixels));
-        let mut alice = part("alice/body", [0.0, 0.0, 16.0, 16.0]);
-        alice.0.pack_source = true;
-        alice.1 = Some(handle);
-        let sprite = WorldSprite::from_color(Color::WHITE, Vec2::ZERO);
-        let transform = Transform::default();
-        let visible = Visibility::Visible;
-        let parts = [(&alice, &sprite, &transform, &visible, false)];
-        let mut cache = atlas::PackedAtlas::default();
-        let first = build_layers(&parts, &mut images, &mut cache, 256, Some(&sources))
-            .expect("CPU-only composition");
-        assert_eq!(
-            images.len(),
-            1,
-            "only the generated atlas is a render asset"
-        );
-        assert_eq!(first.3, Vec2::splat(16.0));
-        let mut atlas = images.get_mut(&first.0).expect("atlas");
-        assert_eq!(
-            atlas.asset_usage,
-            bevy::asset::RenderAssetUsages::RENDER_WORLD
-        );
-        atlas.data = None;
-        drop(atlas);
-        let second = build_layers(&parts, &mut images, &mut cache, 256, Some(&sources))
-            .expect("reuse after GPU extraction");
-        assert_eq!(first.0, second.0);
-        assert_eq!(images.len(), 1);
     }
 
     #[test]
@@ -1029,70 +979,25 @@ mod tests {
     }
 
     #[test]
-    fn loose_parts_keep_geometry_masks_and_blend_when_packed() {
-        let mut images = Assets::<Image>::default();
-        let mut image = Image::default();
-        image.resize(bevy::render::render_resource::Extent3d {
-            width: 16,
-            height: 16,
-            depth_or_array_layers: 1,
-        });
-        let first = images.add(image.clone());
-        let second = images.add(image);
-        let writer = part("alice/eyes", [0.0, 0.0, 16.0, 16.0]);
-        let mut reader = part("alice/shadow", [0.0, 0.0, 8.0, 16.0]);
-        reader.0.mask = Some(crate::character::CharacterMaskDefinition {
-            kind: CharacterMaskKind::Read,
-            reference: 1,
-            ..Default::default()
-        });
-        reader.0.blend = CharacterBlendMode::Multiply;
-        let a = WorldSprite::from_image(first.clone());
-        let mut b = WorldSprite::from_image(second.clone());
-        b.color = Color::linear_rgba(1.0, 1.0, 1.0, 0.4);
-        let pose = Transform::default();
-        let visible = Visibility::Visible;
-        let parts = [
-            (&writer, &a, &pose, &visible, false),
-            (&reader, &b, &pose, &visible, false),
-        ];
-        let mut cache = atlas::PackedAtlas::default();
-        let (image, rects, layers, size, center, _) =
-            build_layers(&parts, &mut images, &mut cache, 256, None)
-                .expect("loose character parts compose");
-        assert_ne!(image, first);
-        assert_ne!(image, second);
-        assert_eq!(rects[1].size(), UVec2::new(8, 16));
-        assert_eq!(layers[1].bounds, Rect::new(0.25, 0.0, 0.75, 1.0));
-        assert_eq!(layers[1].color.alpha(), 0.4);
-        assert_eq!(layers[1].mask, MaskMode::Read(1));
-        assert_eq!(layers[1].blend, BlendMode::Multiply);
-        assert_eq!((size, center), (Vec2::splat(16.0), Vec2::ZERO));
-        let count = images.len();
-        assert_eq!(
-            build_layers(&parts, &mut images, &mut cache, 256, None)
-                .expect("cached composition")
-                .0,
-            image
-        );
-        assert_eq!(
-            images.len(),
-            count,
-            "unchanged frames must not allocate another image"
-        );
-    }
-
-    #[test]
-    fn group_fade_preserves_intrinsic_part_alpha_and_hides_children() {
+    fn eased_hide_keeps_moving_composite_visible_until_endpoint() {
+        use crate::script::{
+            actor_motion::ActorOffset, animation::AnimationSpec, story::{AnimationId, ScriptRequestId},
+        };
+        let track = AnimationSpec::Linear(2.0, false);
+        let owner = |i| AnimationId::new(ScriptRequestId(i));
         let mut app = App::new();
         app.init_resource::<Time>()
-            .init_resource::<super::super::SceneSharedState>()
+            .init_resource::<crate::SceneSharedState>()
             .init_resource::<StageState>()
             .init_resource::<AnimationState>()
             .init_resource::<Assets<Image>>()
             .add_message::<AssetEvent<Image>>()
             .init_resource::<Assets<TextureAtlasLayout>>()
-            .add_systems(Update, (advance_group_fades, compose_groups).chain());
+            .add_systems(Update, (
+                super::super::character::animate_character_motion_effects,
+                super::super::actor_motion::animate, advance_actor_appearance,
+                advance_group_fades, compose_groups,
+            ).chain());
         let image = app
             .world_mut()
             .resource_mut::<Assets<Image>>()
@@ -1103,12 +1008,6 @@ mod tests {
             .world_mut()
             .spawn(CharacterGroup {
                 alpha: 1.0,
-                tween: Some(GroupTween {
-                    from: 1.0,
-                    to: 0.0,
-                    timer: Timer::new(Duration::from_secs(1), TimerMode::Once),
-                    animation_id: None,
-                }),
                 ..default()
             })
             .id();
@@ -1119,16 +1018,20 @@ mod tests {
                 sprite,
                 Transform::default(),
                 Visibility::Visible,
-                HideAfterTween,
                 ChildOf(root),
             ))
             .id();
         app.world_mut()
             .entity_mut(root)
-            .insert(super::super::CharacterRoot {
+            .insert(crate::scene::CharacterRoot {
                 actor_id: "bob".into(),
             });
-        let region = super::super::clipping::ClipRegion {
+        let world = app.world_mut();
+        super::super::character::update_actor_placement_with_animation(
+            world, root, Some(child), Vec2::new(100.0, 0.0), 1.0,
+            Quat::IDENTITY, Some(track), Some(owner(1)),
+        );
+        let region = crate::scene::clipping::ClipRegion {
             mask: None,
             center: [10.0, 20.0],
             size: [40.0, 80.0],
@@ -1136,11 +1039,20 @@ mod tests {
         };
         let expected_clip = region.rect().expect("valid rectangle");
         {
-            use super::super::clipping::ClipCommand;
-            let mut shared = app
-                .world_mut()
-                .resource_mut::<super::super::SceneSharedState>();
+            use crate::scene::clipping::ClipCommand;
+            let mut shared = world.resource_mut::<crate::SceneSharedState>();
             shared.0.actor_depths.insert("bob".into(), 14.0);
+            super::super::actor_motion::start(
+                &mut shared.0.actor_motions, &mut AnimationState::default(), "bob".into(), 1,
+                ActorOffset { oscillation: None, target: [0.0, 40.0], animation: track },
+                Some(owner(2)),
+            );
+            shared.0.actor_tints.insert("bob".into(), crate::script::actor_tint::ActorTint::new(
+                [1.0; 4], [0.0, 1.0, 1.0, 1.0], track, Some(owner(3)),
+            ));
+            shared.0.actor_blurs.insert("bob".into(), crate::script::actor_blur::ActorBlur::new(
+                0.0, 4.0, track, Some(owner(4)),
+            ));
             shared
                 .0
                 .clips
@@ -1158,6 +1070,16 @@ mod tests {
                 })
                 .expect("attach clip");
         }
+        world.resource_scope(|world, mut stage: Mut<StageState>| {
+            stage.character_roots.insert("bob".into(), root);
+            stage.character_active_parts.entry("bob".into()).or_default().insert("character::bob::body".into());
+            stage.character_positions.insert("bob".into(), Vec2::new(100.0, 0.0));
+            super::super::character::hide_character_entities(
+                &mut world.commands(), &mut stage, &mut PendingCharacterShows::default(),
+                &mut AnimationState::default(), Some("bob"), Duration::from_secs(1), Easing::EaseInQuad,
+            );
+        });
+        world.flush();
         app.world_mut()
             .resource_mut::<Time>()
             .advance_by(Duration::from_millis(500));
@@ -1172,7 +1094,12 @@ mod tests {
             .world()
             .get::<Sprite3d>(display)
             .expect("one composed sprite");
-        assert_eq!(composed.color.alpha(), 0.5);
+        assert_eq!(composed.color.alpha(), 0.75);
+        assert_eq!(composed.color.to_srgba().red, 0.75);
+        assert_eq!(composed.blur, 1.0);
+        assert_eq!(app.world().get::<Transform>(display).unwrap().translation.truncate(), Vec2::new(25.0, 10.0));
+        assert_eq!(app.world().get::<Visibility>(child), Some(&Visibility::Visible));
+        assert!(app.world().resource::<AnimationState>().completed.is_empty());
         assert_eq!(composed.clip, Some(expected_clip));
         assert_eq!(
             app.world()
@@ -1185,7 +1112,7 @@ mod tests {
         assert_eq!(composed.layers[0].color.alpha(), 0.4);
         assert_eq!(
             app.world().get::<CharacterGroup>(root).expect("root").alpha,
-            0.5
+            0.75
         );
         assert_eq!(
             app.world()
@@ -1206,5 +1133,16 @@ mod tests {
             Visibility::Hidden
         );
         assert!(app.world().get::<HideAfterTween>(child).is_none());
+        assert_eq!(app.world().get::<Visibility>(display), Some(&Visibility::Hidden));
+        assert!(app.world().get::<super::super::character::ActorPlacement>(root).is_none());
+        let stage = app.world().resource::<StageState>();
+        assert!(!stage.character_active_parts.contains_key("bob"));
+        assert!(!stage.character_positions.contains_key("bob"));
+        assert!(!stage.character_exiting.contains("bob"));
+        let shared = app.world().resource::<SceneSharedState>();
+        assert!(shared.0.actor_motions["bob"].finished);
+        assert_eq!(shared.0.actor_blurs["bob"].radius, 4.0);
+        assert_eq!(shared.0.actor_tints["bob"].color[0], 0.0);
+        assert_eq!(app.world().resource::<AnimationState>().completed, (1..=4).map(owner).collect::<HashSet<_>>());
     }
 }

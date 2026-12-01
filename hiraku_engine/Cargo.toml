@@ -10,9 +10,12 @@ license.workspace = true
 hiraku-codec.workspace = true
 ogg = "0.9"
 rodio = { version = "0.22", default-features = false }
+symphonia-core = "0.6"
 hiraku-uastc.workspace = true
 hiraku-sprite3d.workspace = true
 bevy.workspace = true
+fontique = { version = "0.11", default-features = false, features = ["std"] }
+read-fonts = "0.41"
 image = { version = "0.25", default-features = false, features = ["png"] }
 event-listener.workspace = true
 futures-lite.workspace = true
@@ -31,17 +34,27 @@ time.workspace = true
 blake3 = "1"
 rand_pcg.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bevy = { workspace = true, features = ["system_font_discovery"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_vendor = "apple")'.dependencies]
 libc = "0.2"
 mach2 = "0.6"
+objc2 = "0.6"
+objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVSpeechSynthesis"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+windows = { version = "0.62", features = ["Win32_Globalization", "Win32_Media_Speech", "Win32_System_Com"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Worker", "DedicatedWorkerGlobalScope", "MessageEvent", "ErrorEvent"] }
+web-sys = { version = "0.3", features = ["Worker", "DedicatedWorkerGlobalScope", "MessageEvent", "ErrorEvent", "Window", "Document", "Navigator", "UserActivation", "EventTarget", "SpeechSynthesis", "SpeechSynthesisUtterance"] }
 serde-wasm-bindgen = "0.6"
 serde_bytes = "0.11"
 futures-channel = "0.3"

@@ -1,5 +1,22 @@
 //! Window-independent scheduling requests for reactive application runners.
 use bevy::{ecs::system::SystemParam, prelude::*, window::RequestRedraw};
+use bevy::platform::time::Instant;
+use std::time::Duration;
+
+/// Earliest requested runner wake. Hosts consume this once, after each frame,
+/// and may sleep until it instead of continuously requesting redraws.
+#[derive(Resource, Default)]
+pub struct RuntimeRedrawDeadline(Option<Instant>);
+
+impl RuntimeRedrawDeadline {
+    pub fn take(&mut self) -> Option<Instant> {
+        self.0.take()
+    }
+
+    pub fn request_at(&mut self, deadline: Instant) {
+        self.0 = Some(self.0.map_or(deadline, |previous| previous.min(deadline)));
+    }
+}
 
 /// At most one request per system invocation. Windowless embeddings and unit
 /// tests may omit the window message resource entirely.
@@ -7,6 +24,7 @@ use bevy::{ecs::system::SystemParam, prelude::*, window::RequestRedraw};
 pub(crate) struct Redraw<'w, 's> {
     commands: Commands<'w, 's>,
     messages: Option<Res<'w, Messages<RequestRedraw>>>,
+    deadline: Option<Res<'w, RuntimeRedrawDeadline>>,
 }
 
 impl Redraw<'_, '_> {
@@ -16,6 +34,18 @@ impl Redraw<'_, '_> {
             // in parallel rather than all borrowing the message queue mutably.
             self.commands.write_message(RequestRedraw);
         }
+    }
+
+    pub(crate) fn request_after(&mut self, delay: Duration) {
+        if self.deadline.is_none() {
+            return;
+        }
+        let Some(deadline) = Instant::now().checked_add(delay) else { return };
+        self.commands.queue(move |world: &mut World| {
+            if let Some(mut pending) = world.get_resource_mut::<RuntimeRedrawDeadline>() {
+                pending.request_at(deadline);
+            }
+        });
     }
 }
 

@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub enum TextureType {
+pub(crate) enum TextureType {
     #[default]
     Color,
     Mask,
@@ -13,19 +13,19 @@ pub enum TextureType {
 }
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub enum ColorSpace {
+pub(crate) enum ColorSpace {
     Srgb,
     Linear,
 }
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct TextureMetadata {
+pub(crate) struct TextureMetadata {
     #[serde(default)]
-    pub texture_type: TextureType,
-    pub color_space: Option<ColorSpace>,
+    pub(crate) texture_type: TextureType,
+    pub(crate) color_space: Option<ColorSpace>,
 }
 impl TextureMetadata {
-    pub fn canonical(self) -> Self {
+    pub(crate) fn canonical(self) -> Self {
         let color_space = if self.texture_type == TextureType::Data {
             ColorSpace::Linear
         } else {
@@ -41,7 +41,7 @@ impl TextureMetadata {
             ..self
         }
     }
-    pub fn mode(self, format: bevy::render::render_resource::TextureFormat) -> u32 {
+    pub(crate) fn mode(self, format: bevy::render::render_resource::TextureFormat) -> u32 {
         let srgb = self
             .color_space
             .unwrap_or(if self.texture_type == TextureType::Color {
@@ -89,7 +89,8 @@ fn update_metadata(
         let path = path.to_string();
         let metadata = catalog
             .as_ref()
-            .and_then(|c| c.metadata.get(&path))
+            .and_then(|c| c.0.as_ref())
+            .and_then(|data| data.metadata.get(&path))
             .copied()
             .unwrap_or_default();
         next.insert(id, metadata.mode(image.texture_descriptor.format));
@@ -146,7 +147,21 @@ fn sync_materials(
         m,
         UVec4::new(mode(&m.source_texture), mode(&m.target_texture), 0, 0)
     );
-    sync!(ui, m, UVec4::new(mode(&m.image), 0, 0, 0));
+    // An upload can finish after a projected image's last keyframe. Sampling
+    // and atlas bounds belong to the current image, not the animation clock.
+    let updates: Vec<_> = ui.iter().filter_map(|(id, m)| {
+        let sampling = UVec4::new(mode(&m.image), 0, 0, 0);
+        let uv = images.get(&m.image).map_or(Vec4::ZERO, |image| {
+            crate::render::ui_quad::image_uv_rect(m.image_pixel_rect, image.size_f32())
+        });
+        (m.sampling != sampling || m.image_uv_rect != uv).then_some((id, sampling, uv))
+    }).collect();
+    for (id, sampling, uv) in updates {
+        if let Some(mut material) = ui.get_mut(id) {
+            material.sampling = sampling;
+            material.image_uv_rect = uv;
+        }
+    }
 }
 
 #[cfg(test)]

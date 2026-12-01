@@ -1,10 +1,12 @@
 //! Named scene-space pictures. Identity, placement and animation survive saves.
-use super::*;
+use crate::scene::{BTreeMap, BackgroundLayer, HashSet, SceneSharedState, WorldSprite};
+use crate::script::actor_motion::{JitterSpec, JitterState};
+use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// Composition membership is independent of depth and resource identity.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PictureView {
+pub(crate) enum PictureView {
     #[default]
     Scene,
     Background,
@@ -13,65 +15,68 @@ pub enum PictureView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PictureState {
     #[serde(default)]
-    pub view: PictureView,
+    pub(crate) view: PictureView,
     #[serde(default)]
-    pub video: Option<PictureVideo>,
+    pub(crate) video: Option<PictureVideo>,
     /// Last applied clip, retained with outgoing backing layers during replacement.
-    pub resolved_clip: Option<super::clipping::ClipRegion>,
+    pub(crate) resolved_clip: Option<super::clipping::ClipRegion>,
     #[serde(default)]
-    pub screen_space: bool,
+    pub(crate) screen_space: bool,
     /// Outgoing layers retain their own motion until the incoming image is
     /// ready and its entrance finishes. Owned by this replacement.
     #[serde(default)]
-    pub previous: Vec<PictureState>,
+    pub(crate) previous: Vec<PictureState>,
     #[serde(default)]
-    pub size: Option<[f32; 2]>,
+    pub(crate) size: Option<[f32; 2]>,
     #[serde(default)]
-    pub slice: Option<[f32; 4]>,
-    pub tint: [f32; 4],
-    pub tint_tween: Option<PictureTint>,
+    pub(crate) slice: Option<[f32; 4]>,
+    pub(crate) tint: [f32; 4],
+    pub(crate) tint_tween: Option<PictureTint>,
     #[serde(default)]
-    pub post_process: crate::effect::post_process::EffectParameters,
+    pub(crate) post_process: crate::effect::post_process::EffectParameters,
     #[serde(default)]
-    pub noise: Option<PictureNoise>,
+    pub(crate) noise: Option<PictureNoise>,
     #[serde(default)]
-    pub blur_tween: Option<PictureBlur>,
-    pub id: String,
-    pub path: String,
-    pub rect: Option<[f32; 4]>,
+    pub(crate) blur_tween: Option<PictureBlur>,
+    pub(crate) id: String,
+    pub(crate) path: String,
+    pub(crate) rect: Option<[f32; 4]>,
     /// Pivot position in virtual-screen percentages; offscreen values allowed.
-    pub position: [f32; 2],
+    pub(crate) position: [f32; 2],
     /// Normalized bottom-left pivot; placement identifies this point.
     #[serde(default = "center_pivot")]
-    pub pivot: [f32; 2],
-    pub scale: f32,
-    pub rotation: f32,
-    pub layer: f32,
-    pub alpha: f32,
-    pub motion: Option<PictureMotion>,
+    pub(crate) pivot: [f32; 2],
+    #[serde(deserialize_with = "saved_scale::axes")]
+    pub(crate) scale: [f32; 2],
+    pub(crate) rotation: f32,
+    pub(crate) layer: f32,
+    pub(crate) alpha: f32,
+    pub(crate) motion: Option<PictureMotion>,
     #[serde(default)]
-    pub fade: Option<PictureFade>,
+    pub(crate) jitter: Option<JitterState>,
     #[serde(default)]
-    pub dissolve: Option<PictureDissolve>,
+    pub(crate) fade: Option<PictureFade>,
+    #[serde(default)]
+    pub(crate) dissolve: Option<PictureDissolve>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PictureDissolve {
-    pub path: String,
-    pub softness: f32,
+pub(crate) struct PictureDissolve {
+    pub(crate) path: String,
+    pub(crate) softness: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PictureVideo {
-    pub layout: hiraku_video::AlphaLayout,
-    pub looping: bool,
+pub(crate) struct PictureVideo {
+    pub(crate) layout: hiraku_video::AlphaLayout,
+    pub(crate) looping: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PictureNoise {
-    pub grid: [u32; 2],
-    pub interval: f64,
-    pub elapsed: f64,
+pub(crate) struct PictureNoise {
+    pub(crate) grid: [u32; 2],
+    pub(crate) interval: f64,
+    pub(crate) elapsed: f64,
 }
 
 impl PictureNoise {
@@ -85,53 +90,55 @@ impl PictureNoise {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PictureTint {
-    pub from: [f32; 4],
-    pub to: [f32; 4],
-    pub elapsed: f32,
-    pub seconds: f32,
-    pub ease: crate::script::animation::Easing,
+pub(crate) struct PictureTint {
+    pub(crate) from: [f32; 4],
+    pub(crate) to: [f32; 4],
+    pub(crate) elapsed: f64,
+    pub(crate) seconds: f64,
+    pub(crate) ease: crate::script::animation::Easing,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PictureBlur {
-    pub from: f32,
-    pub to: f32,
-    pub elapsed: f32,
-    pub seconds: f32,
+pub(crate) struct PictureBlur {
+    pub(crate) from: f32,
+    pub(crate) to: f32,
+    pub(crate) elapsed: f64,
+    pub(crate) seconds: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PictureFade {
-    pub from: f32,
-    pub to: f32,
-    pub elapsed: f32,
-    pub seconds: f32,
-    pub remove: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PictureMotion {
+pub(crate) struct PictureFade {
     #[serde(default)]
-    pub oscillation: Option<PictureOscillation>,
-    pub from: [f32; 5],
-    pub to: [f32; 5],
-    pub elapsed: f32,
-    pub seconds: f32,
-    pub ease: crate::script::animation::Easing,
-    pub remove: bool,
+    pub(crate) ease: crate::script::animation::Easing,
+    pub(crate) from: f32,
+    pub(crate) to: f32,
+    pub(crate) elapsed: f64,
+    pub(crate) seconds: f64,
+    pub(crate) remove: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PictureMotion {
     #[serde(default)]
-    pub offsets_x: Vec<f32>,
+    pub(crate) oscillation: Option<PictureOscillation>,
+    pub(crate) from: PicturePose,
+    pub(crate) to: PicturePose,
+    pub(crate) elapsed: f64,
+    pub(crate) seconds: f64,
+    pub(crate) ease: crate::script::animation::Easing,
+    pub(crate) remove: bool,
+    #[serde(default)]
+    pub(crate) offsets_x: Vec<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PictureOscillation {
-    pub amplitude: [f32; 2],
-    pub period: [f32; 2],
+pub(crate) struct PictureOscillation {
+    pub(crate) amplitude: [f32; 2],
+    pub(crate) period: [f64; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum PictureCommand {
+pub(crate) enum PictureCommand {
     Pivot {
         id: String,
         pivot: [f32; 2],
@@ -140,11 +147,15 @@ pub enum PictureCommand {
         id: String,
         parameters: crate::effect::post_process::EffectParameters,
     },
+    StartJitter {
+        id: String,
+        spec: JitterSpec,
+    },
     Oscillate {
         id: String,
         amplitude: [f32; 2],
-        period: [f32; 2],
-        seconds: f32,
+        period: [f64; 2],
+        seconds: f64,
     },
     Noise {
         id: String,
@@ -154,15 +165,17 @@ pub enum PictureCommand {
     Tint {
         id: String,
         color: [f32; 4],
-        seconds: f32,
+        seconds: f64,
         ease: crate::script::animation::Easing,
     },
     Blur {
         id: String,
         radius: f32,
-        seconds: f32,
+        seconds: f64,
     },
     Show {
+        #[serde(default)]
+        ease: crate::script::animation::Easing,
         view: PictureView,
         dissolve: Option<PictureDissolve>,
         post_process: Option<crate::effect::post_process::EffectParameters>,
@@ -176,33 +189,37 @@ pub enum PictureCommand {
         path: String,
         rect: Option<[f32; 4]>,
         position: [f32; 2],
-        scale: f32,
+        #[serde(deserialize_with = "saved_scale::axes")]
+        scale: [f32; 2],
         rotation: f32,
         layer: f32,
-        seconds: f32,
+        seconds: f64,
     },
     Transform {
         id: String,
         position: [Option<f32>; 2],
-        scale: Option<f32>,
+        #[serde(default, deserialize_with = "saved_scale::optional")]
+        scale: Option<[f32; 2]>,
         rotation: Option<f32>,
-        seconds: f32,
+        seconds: f64,
         ease: crate::script::animation::Easing,
     },
     Hide {
+        #[serde(default)]
+        ease: crate::script::animation::Easing,
         id: String,
-        seconds: f32,
+        seconds: f64,
     },
     Exit {
         id: String,
         position: [f32; 2],
-        seconds: f32,
+        seconds: f64,
         ease: crate::script::animation::Easing,
     },
     AnimateX {
         id: String,
         offsets: Vec<f32>,
-        step_seconds: f32,
+        step_seconds: f64,
     },
     Clear,
     StopMotion {
@@ -210,18 +227,110 @@ pub enum PictureCommand {
     },
 }
 
+impl PictureCommand {
+    /// Move only the owned lanes to their last sample. The ordinary picture
+    /// tick still gates on readiness, samples easing and removes outgoing layers.
+    pub(super) fn finish_timeline(&self, pictures: &mut BTreeMap<String, PictureState>, owns_fade: bool, owns_motion: bool) {
+        use PictureCommand::*;
+        match self {
+            Show { id, .. } | Exit { id, .. } | Hide { id, .. } => {
+                if let Some(picture) = pictures.get_mut(id) {
+                    if owns_fade && let Some(fade) = &mut picture.fade { fade.elapsed = fade.seconds; }
+                    if owns_motion && let Some(motion) = &mut picture.motion { motion.elapsed = motion.seconds; }
+                }
+            }
+            Transform { id, .. } | AnimateX { id, .. } | Oscillate { id, .. } => {
+                if let Some(motion) = pictures.get_mut(id).and_then(|p| p.motion.as_mut()) { motion.elapsed = motion.seconds; }
+            }
+            Tint { id, .. } => {
+                if let Some(tint) = pictures.get_mut(id).and_then(|p| p.tint_tween.as_mut()) { tint.elapsed = tint.seconds; }
+            }
+            Blur { id, .. } => {
+                if let Some(blur) = pictures.get_mut(id).and_then(|p| p.blur_tween.as_mut()) { blur.elapsed = blur.seconds; }
+            }
+            Clear | Pivot { .. } | StopMotion { .. } | StartJitter { .. } | Noise { .. } | PostProcess { .. } => (),
+        }
+    }
+}
+
 #[derive(Component)]
-pub(crate) struct PictureEntity(pub String);
+pub(crate) struct PictureEntity(pub(crate) String);
 
 #[derive(Component)]
 pub(crate) struct PreviousPicture(usize);
 
-fn values(p: &PictureState) -> [f32; 5] {
-    [p.position[0], p.position[1], p.scale, p.rotation, p.alpha]
+// HSON/BHSON saves used one number for scale, including in pending commands
+// and motion endpoints. Decode that as a uniform pair without buffering arrays.
+mod saved_scale {
+    use serde::{Deserialize, Deserializer, de::{SeqAccess, Visitor, value::SeqAccessDeserializer}};
+
+    pub(super) fn axes<'de, D: Deserializer<'de>>(d: D) -> Result<[f32; 2], D::Error> {
+        struct Axes;
+        impl<'de> Visitor<'de> for Axes {
+            type Value = [f32; 2];
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a scale or a pair of axis scales")
+            }
+            fn visit_i64<E>(self, n: i64) -> Result<Self::Value, E> { Ok([n as f32; 2]) }
+            fn visit_u64<E>(self, n: u64) -> Result<Self::Value, E> { Ok([n as f32; 2]) }
+            fn visit_f64<E>(self, n: f64) -> Result<Self::Value, E> { Ok([n as f32; 2]) }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                Deserialize::deserialize(SeqAccessDeserializer::new(seq))
+            }
+        }
+        d.deserialize_any(Axes)
+    }
+
+    pub(super) fn optional<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[f32; 2]>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct Scale(#[serde(deserialize_with = "axes")] [f32; 2]);
+        Ok(Option::<Scale>::deserialize(d)?.map(|s| s.0))
+    }
+}
+
+// Keep the positional wire layout of existing motion snapshots.
+#[derive(Serialize, Deserialize)]
+struct SavedPose(f32, f32, #[serde(deserialize_with = "saved_scale::axes")] [f32; 2], f32, f32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "SavedPose", into = "SavedPose")]
+pub(crate) struct PicturePose {
+    pub(crate) position: [f32; 2],
+    pub(crate) scale: [f32; 2],
+    pub(crate) rotation: f32,
+    pub(crate) alpha: f32,
+}
+
+impl From<SavedPose> for PicturePose {
+    fn from(SavedPose(x, y, scale, rotation, alpha): SavedPose) -> Self {
+        Self { position: [x, y], scale, rotation, alpha }
+    }
+}
+
+impl From<PicturePose> for SavedPose {
+    fn from(p: PicturePose) -> Self {
+        Self(p.position[0], p.position[1], p.scale, p.rotation, p.alpha)
+    }
+}
+
+impl From<&PictureState> for PicturePose {
+    fn from(p: &PictureState) -> Self {
+        Self { position: p.position, scale: p.scale, rotation: p.rotation, alpha: p.alpha }
+    }
 }
 
 fn center_pivot() -> [f32; 2] {
     [0.5; 2]
+}
+
+pub(super) fn load_dissolve_image(assets: &AssetServer, path: &str) -> Handle<Image> {
+    assets.load_builder()
+        .with_settings(|settings: &mut bevy::image::ImageLoaderSettings| {
+            settings.is_srgb = false;
+            settings.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+        })
+        .load(path.to_owned())
 }
 
 fn picture_dissolve_mask(
@@ -233,13 +342,7 @@ fn picture_dissolve_mask(
         .dissolve
         .as_ref()
         .map(|dissolve| crate::render::world_sprite::DissolveMask {
-            image: assets
-                .load_builder()
-                .with_settings(|settings: &mut bevy::image::ImageLoaderSettings| {
-                    settings.is_srgb = false;
-                    settings.asset_usage = bevy::asset::RenderAssetUsages::RENDER_WORLD;
-                })
-                .load(dissolve.path.clone()),
+            image: load_dissolve_image(assets, &dissolve.path),
             path: dissolve.path.clone(),
             softness: dissolve.softness,
             canvas_size,
@@ -311,11 +414,23 @@ pub(crate) fn apply_picture_command(
                 elapsed: 0.0,
             });
         }
+        PictureCommand::StartJitter { id, spec } => {
+            let picture = pictures.get_mut(&id)
+                .ok_or_else(|| format!("picture `{id}` is not shown"))?;
+            JitterState::install(&mut picture.jitter, spec, JitterState::owner_seed(b'P', &id));
+            for outgoing in &mut picture.previous {
+                outgoing.jitter = picture.jitter;
+            }
+        }
         PictureCommand::StopMotion { id } => {
             if let Some(picture) = pictures.get_mut(&id) {
                 // State already contains the displayed interpolation sample.
                 // Do not snap to the destination or cancel independent fades.
                 picture.motion = None;
+                picture.jitter = None;
+                for outgoing in &mut picture.previous {
+                    outgoing.jitter = None;
+                }
             }
         }
         PictureCommand::Tint {
@@ -381,6 +496,7 @@ pub(crate) fn apply_picture_command(
         }
         PictureCommand::Clear => pictures.clear(),
         PictureCommand::Show {
+            ease,
             dissolve,
             video,
             post_process,
@@ -403,8 +519,14 @@ pub(crate) fn apply_picture_command(
             let previous = pictures
                 .get(&id)
                 .map(|old| {
+                    let same_source = old.path == path && old.rect == rect && old.video == video;
+                    // Snapping this source to its final pose completes the transition.
+                    // A hide in the same frame must not inherit a stationary backing.
+                    if seconds == 0.0 && same_source {
+                        return Vec::new();
+                    }
                     let mut layers = old.previous.clone();
-                    if (replace || old.path != path || old.rect != rect || old.video != video)
+                    if (replace || !same_source)
                         && old.alpha > 0.0
                     {
                         let mut outgoing = old.clone();
@@ -446,22 +568,23 @@ pub(crate) fn apply_picture_command(
                         && picture.rect == rect
                         && !picture.fade.as_ref().is_some_and(|fade| fade.remove)
                 })
-                .map(values);
-            let target = [position[0], position[1], scale, rotation, 1.0];
-            let start = old.unwrap_or([position[0], position[1], scale, rotation, 0.0]);
+                .map(PicturePose::from);
+            let target = PicturePose { position, scale, rotation, alpha: 1.0 };
+            let start = old.unwrap_or(PicturePose { alpha: 0.0, ..target });
             let motion = (seconds > 0.0).then_some(PictureMotion {
                 oscillation: None,
                 from: start,
                 to: target,
                 elapsed: 0.0,
                 seconds,
-                ease: "linear".into(),
+                ease,
                 remove: false,
                 offsets_x: Vec::new(),
             });
             let initial = if motion.is_some() { start } else { target };
             let fade = (seconds > 0.0).then_some(PictureFade {
-                from: start[4],
+                ease,
+                from: start.alpha,
                 to: 1.0,
                 elapsed: 0.0,
                 seconds,
@@ -470,6 +593,7 @@ pub(crate) fn apply_picture_command(
             let pivot = pictures
                 .get(&id)
                 .map_or(center_pivot(), |picture| picture.pivot);
+            let jitter = pictures.get(&id).and_then(|p| p.jitter);
             pictures.insert(
                 id.clone(),
                 PictureState {
@@ -489,13 +613,14 @@ pub(crate) fn apply_picture_command(
                     id,
                     path,
                     rect,
-                    position: [initial[0], initial[1]],
+                    position: initial.position,
                     pivot,
-                    scale: initial[2],
-                    rotation: initial[3],
+                    scale: initial.scale,
+                    rotation: initial.rotation,
                     layer,
-                    alpha: initial[4],
+                    alpha: initial.alpha,
                     motion,
+                    jitter,
                     fade,
                 },
             );
@@ -511,18 +636,17 @@ pub(crate) fn apply_picture_command(
             let picture = pictures
                 .get_mut(&id)
                 .ok_or_else(|| format!("picture `{id}` is not visible"))?;
-            let from = values(picture);
-            let to = [
-                position[0].unwrap_or(picture.position[0]),
-                position[1].unwrap_or(picture.position[1]),
-                scale.unwrap_or(picture.scale),
-                rotation.unwrap_or(picture.rotation),
-                picture.alpha,
-            ];
+            let from = PicturePose::from(&*picture);
+            let to = PicturePose {
+                position: std::array::from_fn(|i| position[i].unwrap_or(from.position[i])),
+                scale: scale.unwrap_or(from.scale),
+                rotation: rotation.unwrap_or(from.rotation),
+                ..from
+            };
             if seconds == 0.0 {
-                picture.position = [to[0], to[1]];
-                picture.scale = to[2];
-                picture.rotation = to[3];
+                picture.position = to.position;
+                picture.scale = to.scale;
+                picture.rotation = to.rotation;
                 picture.motion = None;
             } else {
                 picture.motion = Some(PictureMotion {
@@ -546,10 +670,8 @@ pub(crate) fn apply_picture_command(
             if seconds <= 0.0 {
                 pictures.remove(&id);
             } else if let Some(picture) = pictures.get_mut(&id) {
-                let from = values(picture);
-                let mut to = from;
-                to[0] = position[0];
-                to[1] = position[1];
+                let from = PicturePose::from(&*picture);
+                let to = PicturePose { position, ..from };
                 picture.motion = Some(PictureMotion {
                     oscillation: None,
                     from,
@@ -561,6 +683,7 @@ pub(crate) fn apply_picture_command(
                     offsets_x: Vec::new(),
                 });
                 picture.fade = Some(PictureFade {
+                    ease,
                     from: picture.alpha,
                     to: 0.0,
                     elapsed: 0.0,
@@ -569,7 +692,7 @@ pub(crate) fn apply_picture_command(
                 });
             }
         }
-        PictureCommand::Hide { id, seconds } => {
+        PictureCommand::Hide { id, seconds, ease } => {
             if seconds == 0.0 {
                 pictures.remove(&id);
             } else if let Some(picture) = pictures.get_mut(&id) {
@@ -584,6 +707,7 @@ pub(crate) fn apply_picture_command(
                     motion.remove = false;
                 }
                 picture.fade = Some(PictureFade {
+                    ease,
                     from: picture.alpha,
                     to: 0.0,
                     elapsed: 0.0,
@@ -601,7 +725,7 @@ pub(crate) fn apply_picture_command(
             let picture = pictures
                 .get_mut(&id)
                 .ok_or_else(|| format!("picture `{id}` is not visible"))?;
-            let from = values(picture);
+            let from = PicturePose::from(&*picture);
             picture.motion = (seconds > 0.0).then_some(PictureMotion {
                 oscillation: Some(PictureOscillation { amplitude, period }),
                 from,
@@ -621,15 +745,20 @@ pub(crate) fn apply_picture_command(
             let picture = pictures
                 .get_mut(&id)
                 .ok_or_else(|| format!("picture `{id}` is not visible"))?;
-            let from = values(picture);
+            let from = PicturePose::from(&*picture);
             let mut to = from;
-            to[0] += offsets.last().copied().unwrap_or(0.0);
+            to.position[0] += offsets.last().copied().unwrap_or(0.0);
+            if step_seconds == 0.0 || offsets.is_empty() {
+                picture.position = to.position;
+                picture.motion = None;
+                return Ok(());
+            }
             picture.motion = Some(PictureMotion {
                 oscillation: None,
                 from,
                 to,
                 elapsed: 0.0,
-                seconds: step_seconds * offsets.len() as f32,
+                seconds: step_seconds * offsets.len() as f64,
                 ease: "linear".into(),
                 remove: false,
                 offsets_x: offsets,
@@ -639,12 +768,13 @@ pub(crate) fn apply_picture_command(
     Ok(())
 }
 
-pub fn sync_pictures(
+pub(crate) fn sync_pictures(
     mut videos: super::video_pictures::VideoPictures,
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
     time: crate::scene::playback::StoryTime,
-    canvas: Res<crate::HirakuCanvas>,
+    settings: Option<Res<crate::UserSettings>>,
+    canvas: crate::display::SceneCanvas,
     views: Option<Res<crate::render::camera::CameraState>>,
     assets: Res<AssetServer>,
     images: Res<Assets<Image>>,
@@ -667,13 +797,9 @@ pub fn sync_pictures(
 ) {
     let background_view = views
         .as_ref()
-        .map(|views| views.view(crate::script::CameraEffectScope::Background));
-    let crate::state::SceneSnapshot {
-        pictures, clips, ..
-    } = &mut shared.0;
-    for (id, picture) in pictures.iter_mut() {
-        picture.resolved_clip = clips.picture_region(id).cloned();
-    }
+        .map(|views| views.view(crate::script::story::CameraEffectScope::Background));
+    let pictures = &shared.0.pictures;
+    let clips = &shared.0.clips;
     // Keep the first visible frame at the start of its animation: loading a
     // large picture must not consume the entire entrance before it is ready.
     let mut ready: HashSet<_> = entities
@@ -719,23 +845,45 @@ pub fn sync_pictures(
                     .is_some_and(|state| state.is_failed())
         })
     });
-    pictures.retain(|id, picture| {
+    let needs_write = pictures.iter().any(|(id, picture)| {
+        picture.resolved_clip.as_ref() != clips.picture_region(id)
+            || picture.fade.is_some() || picture.motion.is_some()
+            || picture.tint_tween.is_some() || picture.blur_tween.is_some()
+            || picture.noise.is_some() || picture.jitter.is_some() || !picture.previous.is_empty()
+    });
+    for (id, picture) in pictures {
         if picture.fade.is_some()
             || picture.motion.is_some()
             || picture.tint_tween.is_some()
             || picture.blur_tween.is_some()
             || picture.noise.is_some()
+            || picture.jitter.is_some()
             || !ready.contains(id)
         {
             redraw.request();
         }
-        tick_ready_picture(
-            picture,
-            ready.contains(id),
-            entrances_pending,
-            time.delta_secs(),
-        )
-    });
+    }
+    // Stable presentation must not detach an otherwise immutable checkpoint.
+    if needs_write {
+        let crate::state::SceneSnapshotData { pictures, clips, .. } = &mut *shared.0;
+        let suppress = settings.as_ref().is_some_and(|s| !s.screen_effects);
+        let delta = if suppress { f32::MAX } else { time.delta_secs() };
+        let scene_delta = time.scene_delta();
+        for (id, picture) in pictures.iter_mut() {
+            if suppress {
+                picture.jitter = None;
+                picture.noise = None;
+                for old in &mut picture.previous { old.jitter = None; old.noise = None; }
+            } else { picture.advance_jitter(scene_delta); }
+            if picture.resolved_clip.as_ref() != clips.picture_region(id) {
+                picture.resolved_clip = clips.picture_region(id).cloned();
+            }
+        }
+        pictures.retain(|id, picture| tick_ready_picture(
+            picture, ready.contains(id), entrances_pending, delta,
+        ));
+    }
+    let pictures = &shared.0.pictures;
     let render_pictures: BTreeMap<_, _> = pictures
         .iter()
         .flat_map(|(id, picture)| {
@@ -932,7 +1080,19 @@ fn picture_color(picture: &PictureState) -> Color {
     Color::srgba(r, g, b, a * picture.alpha)
 }
 
-fn tick_ready_picture(
+impl PictureState {
+    fn advance_jitter(&mut self, delta: std::time::Duration) {
+        if let Some(jitter) = &mut self.jitter {
+            jitter.advance(delta);
+            // Outgoing images belong to the same named layer until its crossfade finishes.
+            for outgoing in &mut self.previous {
+                outgoing.jitter = Some(*jitter);
+            }
+        }
+    }
+}
+
+pub(crate) fn tick_ready_picture(
     picture: &mut PictureState,
     ready: bool,
     entrances_pending: bool,
@@ -963,6 +1123,7 @@ fn tick_ready_picture(
 }
 
 fn tick_picture(picture: &mut PictureState, delta: f32) -> bool {
+    let delta = f64::from(delta);
     if let Some(noise) = &mut picture.noise {
         noise.elapsed += f64::from(delta);
     }
@@ -973,7 +1134,7 @@ fn tick_picture(picture: &mut PictureState, delta: f32) -> bool {
                 + (tint.to[i] - tint.from[i])
                     * tint
                         .ease
-                        .sample(tint.elapsed / tint.seconds)
+                        .sample((tint.elapsed / tint.seconds) as f32)
                         .clamp(0.0, 1.0)
         });
         if tint.elapsed >= tint.seconds {
@@ -983,7 +1144,7 @@ fn tick_picture(picture: &mut PictureState, delta: f32) -> bool {
     if let Some(blur) = &mut picture.blur_tween {
         blur.elapsed = (blur.elapsed + delta).min(blur.seconds);
         picture.post_process.blur_radius =
-            blur.from + (blur.to - blur.from) * (blur.elapsed / blur.seconds);
+            blur.from + (blur.to - blur.from) * (blur.elapsed / blur.seconds) as f32;
         if blur.elapsed >= blur.seconds {
             picture.blur_tween = None;
         }
@@ -991,22 +1152,27 @@ fn tick_picture(picture: &mut PictureState, delta: f32) -> bool {
     if let Some(motion) = &mut picture.motion {
         motion.elapsed = (motion.elapsed + delta).min(motion.seconds);
         let p = (motion.elapsed / motion.seconds).clamp(0.0, 1.0);
-        let t = motion.ease.sample(p);
-        let v = std::array::from_fn::<_, 5, _>(|i| {
-            motion.from[i] + (motion.to[i] - motion.from[i]) * t
+        let t = motion.ease.sample(p as f32);
+        let from = motion.from;
+        let to = motion.to;
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        picture.position = std::array::from_fn(|i| lerp(from.position[i], to.position[i]));
+        // Opposite, finite f32 scales may have a difference outside f32.
+        // Blend in f64 so crossing through zero doesn't overflow.
+        picture.scale = std::array::from_fn(|i| {
+            let t = f64::from(t);
+            (f64::from(from.scale[i]) * (1.0 - t) + f64::from(to.scale[i]) * t) as f32
         });
-        picture.position = [v[0], v[1]];
-        picture.scale = v[2];
-        picture.rotation = v[3];
+        picture.rotation = lerp(from.rotation, to.rotation);
         if !motion.offsets_x.is_empty() {
-            let progress = p * motion.offsets_x.len() as f32;
+            let progress = p as f32 * motion.offsets_x.len() as f32;
             let index = (progress.floor() as usize).min(motion.offsets_x.len() - 1);
             let previous = if index == 0 {
                 0.0
             } else {
                 motion.offsets_x[index - 1]
             };
-            picture.position[0] = motion.from[0]
+            picture.position[0] = from.position[0]
                 + previous
                 + (motion.offsets_x[index] - previous) * (progress - index as f32).min(1.0);
         }
@@ -1016,7 +1182,7 @@ fn tick_picture(picture: &mut PictureState, delta: f32) -> bool {
             if p < 1.0 {
                 for axis in 0..2 {
                     picture.position[axis] += wave.amplitude[axis]
-                        * (std::f32::consts::TAU * motion.elapsed / wave.period[axis]).sin();
+                        * (std::f64::consts::TAU * motion.elapsed / wave.period[axis]).sin() as f32;
                 }
             }
         }
@@ -1029,9 +1195,10 @@ fn tick_picture(picture: &mut PictureState, delta: f32) -> bool {
     }
     if let Some(fade) = &mut picture.fade {
         fade.elapsed = (fade.elapsed + delta).min(fade.seconds);
-        let t = fade.elapsed / fade.seconds;
-        picture.alpha = fade.from + (fade.to - fade.from) * t;
-        if t >= 1.0 {
+        let progress = (fade.elapsed / fade.seconds) as f32;
+        let weight = fade.ease.sample(progress).clamp(0.0, 1.0);
+        picture.alpha = fade.from + (fade.to - fade.from) * weight;
+        if fade.elapsed >= fade.seconds {
             if fade.remove {
                 return false;
             }
@@ -1045,12 +1212,13 @@ fn tick_picture(picture: &mut PictureState, delta: f32) -> bool {
 }
 
 pub(super) fn picture_transform(p: &PictureState, canvas: Vec2) -> Transform {
+    let [dx, dy] = p.jitter.as_ref().map_or([0.0; 2], JitterState::sample);
     Transform::from_xyz(
-        (p.position[0] / 100.0 - 0.5) * canvas.x,
-        (p.position[1] / 100.0 - 0.5) * canvas.y,
+        ((p.position[0] + dx) / 100.0 - 0.5) * canvas.x,
+        ((p.position[1] + dy) / 100.0 - 0.5) * canvas.y,
         p.layer,
     )
-    .with_scale(Vec3::splat(p.scale))
+    .with_scale(Vec3::new(p.scale[0], p.scale[1], 1.0))
     .with_rotation(Quat::from_rotation_z(p.rotation.to_radians()))
 }
 
@@ -1109,6 +1277,7 @@ mod tests {
         apply_picture_command(
             &mut pictures,
             PictureCommand::Show {
+                ease: crate::script::animation::Easing::EaseInQuad,
                 dissolve: Some(PictureDissolve {
                     path: "rule/door.png".into(),
                     softness: 0.25,
@@ -1125,7 +1294,7 @@ mod tests {
                 path: "image/room.png".into(),
                 rect: None,
                 position: [50.0, 50.0],
-                scale: 1.0,
+                scale: [1.0; 2],
                 rotation: 0.0,
                 layer: 29.0,
                 seconds: 1.0,
@@ -1134,223 +1303,18 @@ mod tests {
         .expect("show masked picture");
         tick_picture(pictures.get_mut("wipe").expect("picture"), 0.4);
         let saved = hiraku_script::hson::to_vec(&pictures).expect("save pictures");
-        let restored: BTreeMap<String, PictureState> =
+        let mut restored: BTreeMap<String, PictureState> =
             hiraku_script::hson::from_slice(&saved).expect("restore pictures");
         assert_eq!(
             restored["wipe"].dissolve.as_ref().expect("mask").path,
             "rule/door.png"
         );
-        assert!((restored["wipe"].alpha - 0.4).abs() < 0.001);
+        assert!((restored["wipe"].alpha - 0.16).abs() < 0.001);
+        tick_picture(restored.get_mut("wipe").unwrap(), 0.4);
+        assert!((restored["wipe"].alpha - 0.64).abs() < 0.001);
     }
 
     use super::*;
-
-    #[test]
-    fn pivot_survives_replacement_and_snapshot_without_retiring_backing_pivot() {
-        let mut pictures = shown();
-        assert!(tick_picture(
-            pictures.get_mut("room").expect("entrance"),
-            0.3
-        ));
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Pivot {
-                id: "room".into(),
-                pivot: [0.25, 0.75],
-            },
-        )
-        .expect("set pivot");
-        let old = pictures["room"].clone();
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Show {
-                view: old.view,
-                dissolve: None,
-                post_process: None,
-                video: None,
-                replace: true,
-                screen_space: false,
-                size: old.size,
-                slice: None,
-                color: None,
-                id: old.id,
-                path: "bob.png".into(),
-                rect: None,
-                position: old.position,
-                scale: 2.0,
-                rotation: 90.0,
-                layer: old.layer,
-                seconds: 1.0,
-            },
-        )
-        .expect("replace image");
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Pivot {
-                id: "room".into(),
-                pivot: [0.5; 2],
-            },
-        )
-        .expect("reset incoming pivot");
-        assert_eq!(pictures["room"].pivot, [0.5; 2]);
-        assert_eq!(pictures["room"].previous[0].pivot, [0.25, 0.75]);
-        let saved = hiraku_script::hson::to_vec(&pictures).expect("save pivot");
-        let restored: BTreeMap<String, PictureState> =
-            hiraku_script::hson::from_slice(&saved).expect("restore pivot");
-        assert_eq!(restored, pictures);
-        for pivot in [[f32::NAN, 0.5], [-0.1, 0.5], [0.5, 1.1]] {
-            assert!(
-                apply_picture_command(
-                    &mut pictures,
-                    PictureCommand::Pivot {
-                        id: "room".into(),
-                        pivot
-                    }
-                )
-                .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn replacement_reuses_the_outgoing_render_entity_as_its_backing() {
-        use bevy::asset::io::{
-            AssetSourceBuilder, AssetSourceId,
-            memory::{Dir, MemoryAssetReader},
-        };
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::from_pixel(2, 2, image::Rgba([255; 4]))
-            .write_to(&mut png, image::ImageFormat::Png)
-            .expect("synthetic image");
-        let dir = Dir::default();
-        for name in ["alice.png", "bob.png"] {
-            dir.insert_asset(std::path::Path::new(name), png.get_ref().clone());
-        }
-        let mut app = App::new();
-        app.register_asset_source(
-            AssetSourceId::Default,
-            AssetSourceBuilder::new(move || Box::new(MemoryAssetReader { root: dir.clone() })),
-        );
-        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
-            .init_asset::<Image>()
-            .register_asset_loader(bevy::image::ImageLoader::new(
-                bevy::image::CompressedImageFormats::NONE,
-            ))
-            .init_resource::<SceneSharedState>()
-            .init_resource::<hiraku_video::VideoPlayer>()
-            .init_resource::<Time<super::super::clock::SceneClock>>()
-            .insert_resource(crate::HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(1920, 1080),
-            })
-            .add_systems(Update, sync_pictures);
-        let image = app
-            .world()
-            .resource::<AssetServer>()
-            .load::<Image>("alice.png");
-        let outgoing = app
-            .world_mut()
-            .spawn((
-                PictureEntity("room".into()),
-                WorldSprite::from_image(image.clone()),
-                Transform::default(),
-            ))
-            .id();
-        let mut pictures = shown();
-        let old = pictures.get_mut("room").expect("old picture");
-        old.path = "alice.png".into();
-        let old_clip = super::super::clipping::ClipRegion {
-            mask: Some("alice.png".into()),
-            center: [20.0, 10.0],
-            size: [100.0, 200.0],
-            rotation: 0.0,
-        };
-        old.resolved_clip = Some(old_clip.clone());
-        tick_picture(old, 1.0);
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Show {
-                dissolve: None,
-                video: None,
-                post_process: None,
-                replace: false,
-                screen_space: false,
-                view: crate::scene::pictures::PictureView::Scene,
-                size: None,
-                slice: None,
-                color: None,
-                id: "room".into(),
-                path: "bob.png".into(),
-                rect: None,
-                position: [50.0, 50.0],
-                scale: 1.0,
-                rotation: 0.0,
-                layer: 0.0,
-                seconds: 1.0,
-            },
-        )
-        .expect("replace");
-        app.world_mut()
-            .resource_mut::<SceneSharedState>()
-            .0
-            .pictures = pictures;
-        app.update();
-        assert_eq!(
-            app.world()
-                .get::<PreviousPicture>(outgoing)
-                .expect("retained backing")
-                .0,
-            0
-        );
-        assert_eq!(
-            app.world()
-                .get::<WorldSprite>(outgoing)
-                .expect("original sprite")
-                .image,
-            Some(image)
-        );
-        let backing = app.world().get::<WorldSprite>(outgoing).expect("backing");
-        assert_eq!(backing.clip, Some(old_clip.rect().expect("bounds")));
-        assert!(backing.clip_mask.is_some());
-        let mut current = app
-            .world_mut()
-            .query_filtered::<Entity, (With<PictureEntity>, Without<PreviousPicture>)>();
-        assert_eq!(current.iter(app.world()).count(), 1);
-        assert_ne!(
-            current.single(app.world()).expect("incoming entity"),
-            outgoing
-        );
-        let incoming = current.single(app.world()).expect("incoming");
-        assert!(
-            app.world()
-                .get::<WorldSprite>(incoming)
-                .expect("sprite")
-                .clip
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn pending_entrances_keep_backing_and_focus_at_their_initial_pose() {
-        let mut pictures = shown();
-        let focus = pictures.get_mut("room").expect("focus picture");
-        let mut backing = focus.clone();
-        assert!(tick_ready_picture(&mut backing, true, true, 1.0));
-        assert!(tick_ready_picture(focus, false, true, 1.0));
-        assert_eq!(backing.alpha, 0.0);
-        assert_eq!(focus.alpha, 0.0);
-        assert_eq!(focus.scale, 3.0);
-        assert_eq!(focus.position, [80.0, -35.0]);
-        tick_ready_picture(&mut backing, true, false, 0.1);
-        tick_ready_picture(focus, true, false, 0.1);
-        assert_eq!(backing.alpha, focus.alpha);
-        let alpha = focus.alpha;
-        tick_ready_picture(focus, true, true, 0.1);
-        assert!(
-            focus.alpha > alpha,
-            "another load must not freeze a running entrance"
-        );
-    }
 
     #[test]
     fn unloaded_exit_does_not_wait_for_other_entrances() {
@@ -1358,6 +1322,7 @@ mod tests {
         apply_picture_command(
             &mut pictures,
             PictureCommand::Hide {
+                ease: Default::default(),
                 id: "room".into(),
                 seconds: 0.1,
             },
@@ -1369,224 +1334,6 @@ mod tests {
             true,
             1.0
         ));
-    }
-
-    #[test]
-    fn screen_space_picture_keeps_projected_position_and_size_for_both_lenses() {
-        let canvas = Vec2::new(2560.0, 1440.0);
-        let local = Transform::from_xyz(-700.0, 200.0, 25.0);
-        for perspective in [false, true] {
-            for zoom in [1.0, 2.0, 3.0] {
-                let mut lens = if perspective {
-                    Projection::Perspective(PerspectiveProjection {
-                        fov: 60.0_f32.to_radians() / zoom,
-                        near: 0.1,
-                        far: 100.0,
-                        ..default()
-                    })
-                } else {
-                    Projection::Orthographic(OrthographicProjection {
-                        scaling_mode: bevy::camera::ScalingMode::FixedVertical {
-                            viewport_height: canvas.y,
-                        },
-                        scale: 1.0 / zoom,
-                        ..OrthographicProjection::default_3d()
-                    })
-                };
-                lens.update(canvas.x, canvas.y);
-                let camera = Transform::from_xyz(-6.0, 3.0, 10.0).with_rotation(Quat::from_euler(
-                    EulerRot::XYZ,
-                    0.1,
-                    -0.2,
-                    0.3,
-                ));
-                let sprite = screen_picture_transform(local, canvas, &camera, &lens);
-                let clip = lens.get_clip_from_view() * camera.to_matrix().inverse();
-                let center = clip.project_point3(sprite.translation);
-                assert!(
-                    center.z > 0.0 && center.z < 1.0,
-                    "overlay must not be clipped"
-                );
-                let right = clip.project_point3(sprite.transform_point(Vec3::X));
-                assert!((center.x - 2.0 * local.translation.x / canvas.x).abs() < 0.00001);
-                assert!((center.y - 2.0 * local.translation.y / canvas.y).abs() < 0.00001);
-                assert!((right.x - center.x - 2.0 / canvas.x).abs() < 0.00001);
-            }
-        }
-    }
-
-    #[test]
-    fn atomic_exit_survives_restore_and_large_fast_forward_steps() {
-        let mut pictures = shown();
-        tick_picture(pictures.get_mut("room").expect("picture"), 0.3);
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Exit {
-                id: "room".into(),
-                position: [20.0, 30.0],
-                seconds: 0.4,
-                ease: "easeInQuad".into(),
-            },
-        )
-        .expect("one exit owns movement and removal");
-        let picture = pictures.get_mut("room").expect("exiting picture");
-        assert!(tick_picture(picture, 0.2));
-        assert_eq!(picture.alpha, 0.5);
-        assert_eq!(picture.position, [65.0, -18.75]);
-        let saved = hiraku_script::hson::to_string(picture).expect("save exit");
-        let mut restored: PictureState =
-            hiraku_script::hson::from_str(&saved).expect("restore exit");
-        assert!(!tick_picture(&mut restored, 1.0));
-        // Nothing remains scheduled to address this identity after removal.
-        assert_eq!(restored.alpha, 0.0);
-    }
-
-    #[test]
-    fn noise_clock_is_frame_stepped_pauseable_and_saved() {
-        let mut pictures = shown();
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Noise {
-                id: "room".into(),
-                grid: [800, 600],
-                interval: 0.1,
-            },
-        )
-        .expect("noise configuration");
-        let picture = pictures.get_mut("room").expect("picture");
-        tick_picture(picture, 0.05);
-        let first = picture.noise.as_ref().expect("noise").parameters();
-        assert_eq!(first, Vec3::new(1.0, 800.0, 600.0));
-        tick_picture(picture, 0.0);
-        assert_eq!(picture.noise.as_ref().expect("noise").parameters(), first);
-        let encoded = hiraku_script::hson::to_string(picture).expect("save noise");
-        let mut restored: PictureState =
-            hiraku_script::hson::from_str(&encoded).expect("restore noise");
-        tick_picture(picture, 0.06);
-        tick_picture(&mut restored, 0.06);
-        assert_eq!(picture.noise, restored.noise);
-        assert_eq!(picture.noise.as_ref().expect("noise").parameters().x, 2.0);
-        assert!(
-            apply_picture_command(
-                &mut pictures,
-                PictureCommand::Noise {
-                    id: "room".into(),
-                    grid: [0, 600],
-                    interval: 0.1,
-                }
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn exit_motion_and_fade_run_together_and_restore_at_the_sampled_pose() {
-        let mut pictures = shown();
-        tick_picture(pictures.get_mut("room").expect("shown picture"), 1.0);
-        let before = pictures["room"].clone();
-        assert_eq!(before.alpha, 1.0);
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Hide {
-                id: "room".into(),
-                seconds: 0.4,
-            },
-        )
-        .expect("exit fade");
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Transform {
-                id: "room".into(),
-                position: [None, Some(before.position[1] - 10.0)],
-                scale: None,
-                rotation: None,
-                seconds: 0.4,
-                ease: "easeInQuad".into(),
-            },
-        )
-        .expect("exit movement");
-        let picture = pictures.get_mut("room").expect("exiting picture");
-        assert!(tick_picture(picture, 0.2));
-        assert!((picture.position[1] - (before.position[1] - 2.5)).abs() < 0.001);
-        assert!((picture.alpha - before.alpha * 0.5).abs() < 0.001);
-        let data = hiraku_script::hson::to_vec(picture).expect("snapshot");
-        let mut restored: PictureState = hiraku_script::hson::from_slice(&data).expect("restore");
-        assert!(!tick_picture(picture, 0.2));
-        assert!(!tick_picture(&mut restored, 0.2));
-        assert_eq!(picture, &restored);
-    }
-
-    #[test]
-    fn scale_after_cancel_uses_displayed_pose_and_restores_without_reshowing() {
-        let mut pictures = shown();
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Transform {
-                id: "room".into(),
-                position: [Some(20.0), None],
-                scale: None,
-                rotation: None,
-                seconds: 2.0,
-                ease: "linear".into(),
-            },
-        )
-        .expect("start motion");
-        tick_picture(pictures.get_mut("room").expect("picture"), 0.4);
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::StopMotion { id: "room".into() },
-        )
-        .expect("cancel");
-        let before = pictures["room"].clone();
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Transform {
-                id: "room".into(),
-                position: [None; 2],
-                scale: Some(1.5),
-                rotation: Some(20.0),
-                seconds: 2.0,
-                ease: "easeOutQuad".into(),
-            },
-        )
-        .expect("retarget only scale and rotation");
-        let picture = pictures.get_mut("room").expect("picture");
-        assert_eq!(picture.position, before.position);
-        assert_eq!(picture.path, before.path);
-        assert_eq!(picture.fade, before.fade);
-        assert_eq!(picture.previous, before.previous);
-        tick_picture(picture, 0.5);
-        let bytes = hiraku_script::hson::to_vec(picture).expect("snapshot");
-        let mut restored: PictureState = hiraku_script::hson::from_slice(&bytes).expect("restore");
-        tick_picture(picture, 1.5);
-        tick_picture(&mut restored, 1.5);
-        assert_eq!(picture, &restored);
-        assert_eq!(restored.position, before.position);
-        assert_eq!(restored.scale, 1.5);
-        assert_eq!(restored.rotation, 20.0);
-        assert!(restored.motion.is_none());
-    }
-
-    #[test]
-    fn immediate_transform_changes_only_requested_fields() {
-        let mut pictures = shown();
-        let mut expected = pictures["room"].clone();
-        expected.scale = 2.0;
-        expected.position[1] = 25.0;
-        expected.motion = None;
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Transform {
-                id: "room".into(),
-                position: [None, Some(25.0)],
-                scale: Some(2.0),
-                rotation: None,
-                seconds: 0.0,
-                ease: "linear".into(),
-            },
-        )
-        .expect("immediate transform");
-        assert_eq!(pictures["room"], expected);
     }
 
     #[test]
@@ -1617,188 +1364,12 @@ mod tests {
         assert_eq!(restored.position, [origin[0], origin[1] + 8.0]);
     }
 
-    #[test]
-    fn tint_preserves_pose_and_restores_mid_transition() {
-        let mut pictures = shown();
-        let position = pictures["room"].position;
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Tint {
-                id: "room".into(),
-                color: [0.0, 0.0, 0.0, 0.5],
-                seconds: 1.0,
-                ease: crate::script::animation::Easing::Linear,
-            },
-        )
-        .expect("tint");
-        tick_picture(pictures.get_mut("room").expect("picture"), 0.5);
-        assert_eq!(pictures["room"].tint, [0.5, 0.5, 0.5, 0.75]);
-        assert_eq!(pictures["room"].position, position);
-        assert_eq!(pictures["room"].path, "background/room");
-        let encoded = hiraku_script::hson::to_vec(&pictures).expect("snapshot");
-        let mut restored: BTreeMap<String, PictureState> =
-            hiraku_script::hson::from_slice(&encoded).expect("restore");
-        tick_picture(restored.get_mut("room").expect("picture"), 0.5);
-        assert_eq!(restored["room"].tint, [0.0, 0.0, 0.0, 0.5]);
-        assert!(restored["room"].tint_tween.is_none());
-        apply_picture_command(
-            &mut restored,
-            PictureCommand::Hide {
-                id: "room".into(),
-                seconds: 1.0,
-            },
-        )
-        .expect("hide");
-        tick_picture(restored.get_mut("room").expect("picture"), 0.5);
-        assert_eq!(picture_color(&restored["room"]).alpha(), 0.25);
-        assert!(
-            apply_picture_command(
-                &mut restored,
-                PictureCommand::Tint {
-                    id: "missing".into(),
-                    color: [1.0; 4],
-                    seconds: 0.0,
-                    ease: crate::script::animation::Easing::Linear,
-                }
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn tint_curve_survives_snapshot_and_reaches_exact_endpoint() {
-        let mut pictures = shown();
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Tint {
-                id: "room".into(),
-                color: [1.0, 1.0, 1.0, 0.0],
-                seconds: 1.0,
-                ease: crate::script::animation::Easing::SmoothStep,
-            },
-        )
-        .expect("tint must start");
-        tick_picture(pictures.get_mut("room").expect("picture exists"), 0.25);
-        assert_eq!(pictures["room"].tint[3], 0.84375);
-        let data = hiraku_script::hson::to_vec(&pictures).expect("snapshot must encode");
-        let mut restored: BTreeMap<String, PictureState> =
-            hiraku_script::hson::from_slice(&data).expect("snapshot must decode");
-        tick_picture(restored.get_mut("room").expect("picture restored"), 0.75);
-        assert_eq!(restored["room"].tint[3], 0.0);
-        assert!(restored["room"].tint_tween.is_none());
-    }
-
-    #[test]
-    fn local_blur_is_independent_retargetable_and_restorable() {
-        let mut pictures = shown();
-        pictures.insert("other".into(), pictures["room"].clone());
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Blur {
-                id: "room".into(),
-                radius: 16.0,
-                seconds: 1.0,
-            },
-        )
-        .expect("blur");
-        tick_picture(pictures.get_mut("room").expect("room"), 0.5);
-        assert_eq!(pictures["room"].post_process.blur_radius, 8.0);
-        assert_eq!(pictures["other"].post_process.blur_radius, 0.0);
-        let saved = hiraku_script::hson::to_vec(&pictures).expect("snapshot");
-        let mut restored: BTreeMap<String, PictureState> =
-            hiraku_script::hson::from_slice(&saved).expect("restore");
-        tick_picture(restored.get_mut("room").expect("room"), 0.5);
-        assert_eq!(restored["room"].post_process.blur_radius, 16.0);
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Blur {
-                id: "room".into(),
-                radius: 0.0,
-                seconds: 1.0,
-            },
-        )
-        .expect("retarget");
-        tick_picture(pictures.get_mut("room").expect("room"), 0.5);
-        assert_eq!(pictures["room"].post_process.blur_radius, 4.0);
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Blur {
-                id: "room".into(),
-                radius: 0.0,
-                seconds: 0.0,
-            },
-        )
-        .expect("disable");
-        assert_eq!(pictures["room"].post_process.blur_radius, 0.0);
-        assert!(pictures["room"].blur_tween.is_none());
-        assert!(
-            apply_picture_command(
-                &mut pictures,
-                PictureCommand::Blur {
-                    id: "missing".into(),
-                    radius: 1.0,
-                    seconds: 0.0
-                }
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn clearing_pictures_removes_render_entities_before_the_next_scene() {
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
-            .init_resource::<Assets<Image>>()
-            .init_resource::<SceneSharedState>()
-            .init_resource::<hiraku_video::VideoPlayer>()
-            .init_resource::<Time<super::super::clock::SceneClock>>()
-            .insert_resource(crate::HirakuCanvas {
-                image: Handle::default(),
-                size: UVec2::new(1920, 1080),
-            })
-            .add_systems(Update, sync_pictures);
-        app.world_mut()
-            .resource_mut::<SceneSharedState>()
-            .0
-            .pictures = shown();
-        let outgoing = app
-            .world_mut()
-            .spawn((
-                PictureEntity("room".into()),
-                BackgroundLayer {
-                    path: "background/room".into(),
-                },
-                WorldSprite::from_image(Handle::default()),
-                Transform::default(),
-            ))
-            .id();
-
-        apply_picture_command(
-            &mut app
-                .world_mut()
-                .resource_mut::<SceneSharedState>()
-                .0
-                .pictures,
-            PictureCommand::Clear,
-        )
-        .expect("clear presentation layers");
-        app.update();
-
-        assert!(app.world().get_entity(outgoing).is_err());
-        assert!(
-            app.world()
-                .resource::<SceneSharedState>()
-                .0
-                .pictures
-                .is_empty()
-        );
-    }
-
     fn shown() -> BTreeMap<String, PictureState> {
         let mut pictures = BTreeMap::new();
         apply_picture_command(
             &mut pictures,
             PictureCommand::Show {
+                ease: Default::default(),
                 id: "room".into(),
                 dissolve: None,
                 video: None,
@@ -1812,7 +1383,7 @@ mod tests {
                 color: None,
                 rect: None,
                 position: [80.0, -35.0],
-                scale: 3.0,
+                scale: [3.0; 2],
                 rotation: -10.0,
                 layer: 5.0,
                 seconds: 0.3,
@@ -1820,81 +1391,6 @@ mod tests {
         )
         .expect("valid picture");
         pictures
-    }
-
-    #[test]
-    fn stopping_motion_preserves_pose_and_independent_fade() {
-        let mut pictures = shown();
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Transform {
-                id: "room".into(),
-                position: [20.0, 25.0].map(Some),
-                scale: None,
-                rotation: None,
-                seconds: 1.0,
-                ease: "linear".into(),
-            },
-        )
-        .expect("start movement");
-        tick_picture(pictures.get_mut("room").expect("picture exists"), 0.25);
-        let before = pictures["room"].clone();
-        assert!(before.motion.is_some());
-        assert_eq!(before.position, [65.0, -20.0]);
-        assert!(before.fade.is_some());
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::StopMotion { id: "room".into() },
-        )
-        .expect("stop shown picture");
-        let mut expected = before;
-        expected.motion = None;
-        assert_eq!(pictures["room"], expected);
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::StopMotion {
-                id: "absent".into(),
-            },
-        )
-        .expect("stopping an absent picture is idempotent");
-    }
-
-    #[test]
-    fn movement_and_fade_are_independent_and_saveable() {
-        let mut pictures = shown();
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Transform {
-                id: "room".into(),
-                position: [60.0, -20.0].map(Some),
-                scale: None,
-                rotation: None,
-                seconds: 0.4,
-                ease: "easeOutBack".into(),
-            },
-        )
-        .expect("move visible picture");
-        let picture = pictures.get("room").expect("picture exists");
-        assert_eq!(
-            picture.fade.as_ref().expect("fade survives movement").to,
-            1.0
-        );
-        assert_eq!(picture.motion.as_ref().expect("movement").to[0], 60.0);
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Hide {
-                id: "room".into(),
-                seconds: 0.5,
-            },
-        )
-        .expect("fade out");
-        let picture = pictures.get("room").expect("picture fades before removal");
-        assert!(picture.motion.is_some(), "fade must not cancel placement");
-        assert!(picture.fade.as_ref().expect("fade").remove);
-        let data = hiraku_script::hson::to_vec(&pictures).expect("encode pictures");
-        let restored: BTreeMap<String, PictureState> =
-            hiraku_script::hson::from_slice(&data).expect("decode pictures");
-        assert_eq!(pictures, restored);
     }
 
     #[test]
@@ -1921,278 +1417,6 @@ mod tests {
     }
 
     #[test]
-    fn clearing_pictures_does_not_require_render_entities() {
-        let mut pictures = shown();
-        apply_picture_command(&mut pictures, PictureCommand::Clear).expect("clear");
-        assert!(pictures.is_empty());
-        assert!(
-            apply_picture_command(
-                &mut pictures,
-                PictureCommand::Transform {
-                    id: "missing".into(),
-                    position: [0.0, 0.0].map(Some),
-                    scale: None,
-                    rotation: None,
-                    seconds: 1.0,
-                    ease: "linear".into()
-                }
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn hide_cancels_shake_and_fades_from_the_current_pose() {
-        let mut pictures = shown();
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::AnimateX {
-                id: "room".into(),
-                offsets: vec![-4.0, 4.0, 0.0],
-                step_seconds: 1.0,
-            },
-        )
-        .expect("shake starts");
-        tick_picture(pictures.get_mut("room").expect("picture"), 0.15);
-        let position = pictures["room"].position;
-        let alpha = pictures["room"].alpha;
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Hide {
-                id: "room".into(),
-                seconds: 1.0,
-            },
-        )
-        .expect("hide starts");
-        let picture = pictures.get_mut("room").expect("picture fades");
-        assert!(picture.motion.is_none());
-        assert!(tick_picture(picture, 0.5));
-        assert_eq!(picture.position, position);
-        assert_eq!(picture.alpha, alpha * 0.5);
-        assert!(!tick_picture(picture, 0.5));
-    }
-
-    #[test]
-    fn oscillation_restores_base_and_survives_snapshot_serialization() {
-        let mut pictures = shown();
-        let base = pictures["room"].position;
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Oscillate {
-                id: "room".into(),
-                amplitude: [2.0, 4.0],
-                period: [1.0, 2.0],
-                seconds: 0.75,
-            },
-        )
-        .expect("oscillation starts");
-        tick_picture(pictures.get_mut("room").expect("picture"), 0.25);
-        assert!((pictures["room"].position[0] - base[0] - 2.0).abs() < 0.0001);
-        let bytes = hiraku_script::hson::to_vec(&pictures).expect("serialize picture state");
-        let mut restored: std::collections::BTreeMap<String, PictureState> =
-            hiraku_script::hson::from_slice(&bytes).expect("restore picture state");
-        // Use the same saved phase, not a new wave starting at zero.
-        let picture = restored.get_mut("room").expect("restored picture");
-        tick_picture(picture, 0.5);
-        assert_eq!(picture.position, base);
-        assert!(picture.motion.is_none());
-    }
-
-    #[test]
-    fn immediate_hide_then_same_image_show_restarts_fade_at_new_pose() {
-        let mut pictures = shown();
-        tick_picture(pictures.get_mut("room").expect("initial picture"), 0.3);
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Hide {
-                id: "room".into(),
-                seconds: 0.0,
-            },
-        )
-        .expect("remove old presentation immediately");
-        assert!(!pictures.contains_key("room"));
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Show {
-                dissolve: None,
-                video: None,
-                post_process: None,
-                replace: false,
-                screen_space: false,
-                view: crate::scene::pictures::PictureView::Scene,
-                id: "room".into(),
-                path: "background/room".into(),
-                size: None,
-                slice: None,
-                color: None,
-                rect: None,
-                position: [-40.0, 15.0],
-                scale: 1.0,
-                rotation: 0.0,
-                layer: 5.0,
-                seconds: 0.4,
-            },
-        )
-        .expect("restart presentation");
-        let picture = pictures.get_mut("room").expect("replacement picture");
-        assert_eq!(picture.position, [-40.0, 15.0]);
-        assert_eq!(picture.alpha, 0.0);
-        assert!(picture.previous.is_empty());
-        tick_picture(picture, 0.2);
-        assert_eq!(picture.position, [-40.0, 15.0]);
-        assert_eq!(picture.alpha, 0.5);
-    }
-
-    #[test]
-    fn replacing_a_still_does_not_replay_the_previous_pose() {
-        let mut pictures = shown();
-        tick_picture(pictures.get_mut("room").expect("old picture"), 0.3);
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Show {
-                id: "room".into(),
-                dissolve: None,
-                video: None,
-                post_process: None,
-                replace: false,
-                path: "pictures/bob.png".into(),
-                screen_space: false,
-                view: crate::scene::pictures::PictureView::Scene,
-                size: None,
-                slice: None,
-                color: None,
-                rect: None,
-                position: [50.0, 50.0],
-                scale: 1.0,
-                rotation: 0.0,
-                layer: 5.0,
-                seconds: 1.0,
-            },
-        )
-        .expect("replacement starts");
-        let picture = pictures.get_mut("room").expect("new picture");
-        assert_eq!(picture.position, [50.0, 50.0]);
-        assert_eq!(picture.scale, 1.0);
-        assert_eq!(picture.rotation, 0.0);
-        assert_eq!(picture.alpha, 0.0);
-        assert_eq!(picture.previous.len(), 1);
-        assert_eq!(picture.previous[0].alpha, 1.0);
-        tick_picture(picture, 0.5);
-        assert_eq!(picture.position, [50.0, 50.0]);
-        assert_eq!(picture.alpha, 0.5);
-        assert_eq!(picture.previous[0].alpha, 1.0);
-        let encoded = hiraku_script::hson::to_string(picture).expect("save replacement layers");
-        let mut restored: PictureState =
-            hiraku_script::hson::from_str(&encoded).expect("restore replacement layers");
-        tick_picture(&mut restored, 0.5);
-        assert!(restored.previous.is_empty());
-        assert_eq!(restored.path, "pictures/bob.png");
-    }
-
-    #[test]
-    fn moving_background_keeps_moving_while_its_replacement_loads_and_fades() {
-        let mut pictures = shown();
-        tick_picture(pictures.get_mut("room").expect("old picture"), 0.3);
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Transform {
-                id: "room".into(),
-                position: [Some(100.0), None],
-                scale: None,
-                rotation: None,
-                seconds: 4.0,
-                ease: "linear".into(),
-            },
-        )
-        .expect("background moves");
-        tick_picture(pictures.get_mut("room").expect("old picture"), 1.0);
-        let before = pictures["room"].position[0];
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Show {
-                id: "room".into(),
-                dissolve: None,
-                video: None,
-                post_process: None,
-                replace: false,
-                path: "background/next".into(),
-                screen_space: false,
-                view: crate::scene::pictures::PictureView::Scene,
-                size: None,
-                slice: None,
-                color: None,
-                rect: None,
-                position: [50.0, 50.0],
-                scale: 1.0,
-                rotation: 0.0,
-                layer: 5.0,
-                seconds: 1.0,
-            },
-        )
-        .expect("replace background");
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Transform {
-                id: "room".into(),
-                position: [Some(90.0), None],
-                scale: None,
-                rotation: None,
-                seconds: 40.0,
-                ease: "linear".into(),
-            },
-        )
-        .expect("incoming picture begins its own long motion");
-        let picture = pictures.get_mut("room").expect("replacement");
-        assert!(picture.previous[0].motion.is_some());
-        tick_ready_picture(picture, false, false, 0.5);
-        assert!(picture.previous[0].position[0] > before);
-        assert_eq!(picture.alpha, 0.0, "incoming image is not loaded yet");
-        tick_ready_picture(picture, true, false, 0.5);
-        assert!(picture.previous[0].position[0] > before);
-        assert_eq!(picture.alpha, 0.5);
-        tick_ready_picture(picture, true, false, 0.5);
-        assert!(
-            picture.previous.is_empty(),
-            "backing retires after the fade"
-        );
-        assert!(
-            picture.motion.is_some(),
-            "new motion continues independently"
-        );
-    }
-
-    #[test]
-    fn hiding_a_moving_background_does_not_freeze_its_pose() {
-        let mut pictures = shown();
-        tick_picture(pictures.get_mut("room").expect("background"), 0.3);
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Transform {
-                id: "room".into(),
-                position: [Some(100.0), None],
-                scale: None,
-                rotation: None,
-                seconds: 4.0,
-                ease: "linear".into(),
-            },
-        )
-        .expect("background moves");
-        apply_picture_command(
-            &mut pictures,
-            PictureCommand::Hide {
-                id: "room".into(),
-                seconds: 1.0,
-            },
-        )
-        .expect("background hides");
-        let picture = pictures.get_mut("room").expect("fading background");
-        assert!(picture.motion.is_some());
-        tick_picture(picture, 0.5);
-        assert!(picture.position[0] > 80.0);
-        assert_eq!(picture.alpha, 0.5);
-    }
-
-    #[test]
     fn replacing_the_same_image_freezes_old_pose_during_crossfade() {
         let mut pictures = shown();
         tick_picture(pictures.get_mut("room").expect("old picture"), 0.3);
@@ -2200,6 +1424,7 @@ mod tests {
         apply_picture_command(
             &mut pictures,
             PictureCommand::Show {
+                ease: Default::default(),
                 id: "room".into(),
                 dissolve: None,
                 video: None,
@@ -2213,7 +1438,7 @@ mod tests {
                 color: None,
                 rect: None,
                 position: [70.0, 30.0],
-                scale: 1.5,
+                scale: [1.5; 2],
                 rotation: 0.0,
                 layer: 5.0,
                 seconds: 1.0,

@@ -12,7 +12,7 @@ use bevy::{
 };
 use hiraku_sprite3d::sampling::ImageSampling;
 
-pub fn install(app: &mut App) {
+pub(crate) fn install(app: &mut App) {
     bevy::asset::embedded_asset!(app, "shaders/color_ui.wesl");
     bevy::asset::embedded_asset!(app, "shaders/color_ui_slice.wesl");
     if let Some(render) = app.get_sub_app_mut(RenderApp) {

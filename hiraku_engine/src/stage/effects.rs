@@ -198,7 +198,7 @@ impl Material for StageEffectMaterial {
 }
 
 #[derive(Component)]
-struct EffectQuad {
+pub(super) struct EffectQuad {
     name: String,
     particle: usize,
     emission: Option<StageEmission>,
@@ -261,6 +261,7 @@ pub(super) fn spawn(
 
 pub(super) fn sync(
     runtime: Res<super::runtime::StageRuntime>,
+    settings: Option<Res<crate::UserSettings>>,
     shared: Res<crate::state::SceneSharedState>,
     parents: Query<&ChildOf>,
     mut quads: Query<(
@@ -286,12 +287,12 @@ pub(super) fn sync(
         {
             continue;
         }
-        let playback = stage.effects.get(&quad.name);
+        let playback = stage.effects.get(&quad.name).filter(|p| p.enabled && settings.as_ref().is_none_or(|s| s.screen_effects));
         let elapsed = playback.map_or(0.0, |p| p.elapsed);
-        let age = quad.emission.as_ref().map_or(Some(0.0), |emission| {
+        let age = playback.and_then(|_| quad.emission.as_ref().map_or(Some(0.0), |emission| {
             emission.ages(elapsed).get(quad.particle).copied()
-        });
-        let enabled = playback.is_some_and(|p| p.enabled) && age.is_some();
+        }));
+        let enabled = age.is_some();
         let target = if enabled {
             Visibility::Inherited
         } else {
@@ -372,7 +373,7 @@ mod tests {
     #[test]
     fn effect_geometry_is_owned_by_the_stage_and_shares_its_mesh() {
         #[derive(Resource)]
-        struct Fixture(super::super::StageDefinition);
+        struct Fixture(crate::stage::definition::StageDefinition);
         fn create(
             mut commands: Commands,
             fixture: Res<Fixture>,
@@ -381,14 +382,14 @@ mod tests {
         ) {
             let root = commands
                 .spawn((
-                    super::super::StageRoot,
+                    crate::stage::StageRoot,
                     Transform::default(),
                     Visibility::Inherited,
                 ))
                 .id();
             spawn(&fixture.0, root, &mut commands, &mut meshes, &mut materials);
         }
-        let mut definition: super::super::StageDefinition = hiraku_script::hson::from_str(r#".{
+        let mut definition: crate::stage::definition::StageDefinition = hiraku_script::hson::from_str(r#".{
             defaultCamera: "wide", cameras: .{ wide: .{
                 pose: .{ position: (0, 0, 10) }, projection: .{ kind: "perspective", fov: 60, near: 0.1, far: 100 }
             } }, effects: .{ alice: .{ shader: "alice.wesl", textures: [], quads: [.{
@@ -410,7 +411,7 @@ mod tests {
         app.update();
         let world = app.world_mut();
         let roots = world
-            .query_filtered::<Entity, With<super::super::StageRoot>>()
+            .query_filtered::<Entity, With<crate::stage::StageRoot>>()
             .iter(world)
             .collect::<Vec<_>>();
         let rows = world
@@ -437,6 +438,7 @@ pub(super) fn register(app: &mut App) {
         .add_systems(
             PostUpdate,
             sync.after(super::runtime::prepare_surfaces)
+                .in_set(crate::RuntimePhase::Reconcile)
                 .run_if(crate::runtime_initialized),
         );
 }
