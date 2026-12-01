@@ -33,13 +33,14 @@ impl ByteStorage for PlatformStorage {
             .map_err(|error| StorageError::Browser(format!("cannot read `{key}`: {error:?}")))
     }
 
-    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+    fn read_with_limit(&self, key: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, StorageError> {
         let key = self.browser_key(key)?;
         let Some(payload) = browser_storage()?.get_item(&key).map_err(|error| {
             StorageError::Browser(format!("cannot read `{key}`: {error:?}"))
         })? else {
             return Ok(None);
         };
+        crate::check_read_length((payload.len() as u64).div_ceil(2), max_bytes)?;
         decode_hex(&payload).map(Some)
     }
 

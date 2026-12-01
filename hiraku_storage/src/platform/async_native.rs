@@ -17,10 +17,10 @@ impl AsyncPlatformStorage {
 }
 
 impl AsyncByteStorage for AsyncPlatformStorage {
-    async fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+    async fn read_with_limit(&self, key: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, StorageError> {
         let store = self.0.clone();
         let key = crate::validate_key(key)?.to_owned();
-        blocking::unblock(move || store.read(&key)).await
+        blocking::unblock(move || store.read_with_limit(&key, max_bytes)).await
     }
     async fn write(&self, key: &str, payload: &[u8]) -> Result<(), StorageError> {
         let store = self.0.clone();

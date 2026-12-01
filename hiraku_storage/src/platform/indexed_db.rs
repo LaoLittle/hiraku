@@ -59,6 +59,40 @@ impl AsyncPlatformStorage {
         }
         completion.wait().await
     }
+
+    pub(super) async fn rename_record(
+        &self, source: &str, destination: &crate::GenerationRecord,
+    ) -> Result<(), StorageError> {
+        let db = self.open().await?;
+        let factory = web_sys::window().ok_or_else(|| error("window unavailable"))?
+            .indexed_db().map_err(js_error)?.ok_or_else(|| error("IndexedDB unavailable"))?;
+        let tx = db.0.transaction_with_str_and_mode(STORE, IdbTransactionMode::Readwrite).map_err(js_error)?;
+        let completion = TransactionWait::new(tx.clone());
+        let store = tx.object_store(STORE).map_err(js_error)?;
+        let source = JsValue::from_str(source);
+        let target = JsValue::from_str(&destination.key);
+        let expected = Uint8Array::from(destination.payload.as_slice());
+        let request = store.get(&source).map_err(js_error)?;
+        let read = request.clone();
+        // Enqueue the writes inside the active request callback (not after a
+        // Rust future wake). A stale tab must never delete a newer source.
+        let apply = Closure::<dyn FnMut(Event)>::new(move |_| {
+            let result = read.result().and_then(|actual| {
+                if !actual.is_instance_of::<Uint8Array>() || factory.cmp(&actual, &expected)? != 0 {
+                    return Err(JsValue::from_str("source changed before rename"));
+                }
+                store.put_with_key(&actual, &target)?;
+                store.delete(&source)?;
+                Ok(())
+            });
+            if result.is_err() { let _ = tx.abort(); }
+        });
+        request.set_onsuccess(Some(apply.as_ref().unchecked_ref()));
+        let committed = completion.wait().await;
+        request.set_onsuccess(None);
+        committed
+    }
+
     /// Import legacy records once, without overwriting any IndexedDB record.
     /// Data and marker commit in the same transaction; localStorage is retained.
     pub(super) async fn initialize_legacy(
@@ -140,7 +174,9 @@ impl AsyncPlatformStorage {
             if !value.is_instance_of::<Uint8Array>() {
                 return Err(StorageError::Corrupt("non-binary storage record".into()));
             }
-            data.insert(key, Uint8Array::new(&value).to_vec());
+            let bytes = Uint8Array::new(&value);
+            crate::check_read_length(u64::from(bytes.length()), crate::MAX_READ_BYTES)?;
+            data.insert(key, bytes.to_vec());
         }
         Ok(data)
     }
@@ -206,7 +242,7 @@ impl AsyncPlatformStorage {
 }
 
 impl AsyncByteStorage for AsyncPlatformStorage {
-    async fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+    async fn read_with_limit(&self, key: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, StorageError> {
         validate_key(key)?;
         let db = self.open().await?;
         let tx =
@@ -230,7 +266,9 @@ impl AsyncByteStorage for AsyncPlatformStorage {
                 "IndexedDB value is not a byte array".into(),
             ));
         }
-        Ok(Some(Uint8Array::new(&value).to_vec()))
+        let bytes = Uint8Array::new(&value);
+        crate::check_read_length(u64::from(bytes.length()), max_bytes)?;
+        Ok(Some(bytes.to_vec()))
     }
     async fn write(&self, key: &str, payload: &[u8]) -> Result<(), StorageError> {
         validate_key(key)?;
