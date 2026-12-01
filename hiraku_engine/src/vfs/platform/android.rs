@@ -307,7 +307,7 @@ fn duplicate_descriptor(fd: i32) -> io::Result<OwnedFd> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_hiraku_app_HdpPicker_volumeCount(
+pub(crate) extern "system" fn Java_org_hiraku_app_HdpPicker_volumeCount(
     mut env: jni::EnvUnowned<'_>,
     _class: jni::objects::JClass<'_>,
     fd: jni::sys::jint,
@@ -329,7 +329,7 @@ pub extern "system" fn Java_org_hiraku_app_HdpPicker_volumeCount(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_hiraku_app_HdpPicker_install<'local>(
+pub(crate) extern "system" fn Java_org_hiraku_app_HdpPicker_install<'local>(
     mut env: jni::EnvUnowned<'local>,
     _class: jni::objects::JClass<'local>,
     descriptors: jni::objects::JIntArray<'local>,
@@ -365,7 +365,7 @@ pub extern "system" fn Java_org_hiraku_app_HdpPicker_install<'local>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_hiraku_app_HdpPicker_cancel(
+pub(crate) extern "system" fn Java_org_hiraku_app_HdpPicker_cancel(
     mut env: jni::EnvUnowned<'_>,
     _class: jni::objects::JClass<'_>,
 ) {

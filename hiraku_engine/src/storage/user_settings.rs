@@ -9,40 +9,120 @@ use crate::vfs::workspace_base_path;
 const USER_SETTINGS_PATH: &str = "hiraku.hson";
 const USER_SETTINGS_KEY: &str = "hiraku";
 
+#[path = "reading_preferences.rs"]
+mod reading;
+pub use reading::{AutoVoice, ReadingPreferences};
+
 /// User preferences are independent of story saves. Hosts consume display
 /// preferences; dialogue and audio systems consume their own fields.
-#[derive(Clone, Debug, Resource, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Resource, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UserSettings {
     /// Host capability, never persisted or controlled by a story save.
     #[serde(skip)]
     pub display_available: bool,
+    /// Hardware probe or an observed physical touch, not the user's layout choice.
+    #[serde(skip)]
+    pub touch_available: bool,
+    /// Runtime synthesizer availability is not a preference or part of a save.
+    #[serde(skip)]
+    pub speech_available: bool,
+    pub speak_unvoiced: bool,
     pub master_volume: f32,
     pub bgm_volume: f32,
     pub voice_volume: f32,
     pub sfx_volume: f32,
+    pub master_muted: bool,
+    pub bgm_muted: bool,
+    pub voice_muted: bool,
+    pub sfx_muted: bool,
+    /// Duration multiplier for the story clock. Zero finishes finite story delays immediately.
+    pub story_duration_scale: f32,
+    pub voice_speed: f32,
+    pub sync_voice_speed: bool,
+    pub cut_voice_on_advance: bool,
+    pub duck_bgm: bool,
+    /// Fraction of the ordinary BGM gain retained while a voice plays.
+    pub duck_bgm_level: f32,
+    pub movie_volume: f32,
+    pub movie_muted: bool,
+    pub guide_volume: f32,
+    pub guide_muted: bool,
     /// Multiplier on the script-authored characters-per-second.
     pub text_speed: f32,
+    /// Seconds per character at ordinary authored pacing; zero reveals instantly.
+    /// When absent, the existing script-relative `text_speed` preference applies.
+    pub text_interval: Option<f32>,
     /// Seconds after reveal and voice completion before automatic advancement.
     pub auto_delay: f32,
+    pub reading: ReadingPreferences,
     pub fullscreen: bool,
     pub window_width: u32,
     pub window_height: u32,
+    pub four_three: bool,
+    pub screen_effects: bool,
+    pub always_on_top: bool,
+    pub cursor_hide_seconds: u32,
+    pub pause_inactive: bool,
+    pub taskbar_preview: bool,
+    /// A declared `settings.hson` language id; `None` reads the scripts' own text.
+    pub language: Option<String>,
+    /// A second declared language shown beside `language`; `None` is off.
+    pub secondary_language: Option<String>,
+    #[serde(skip)]
+    pub host_display: HostDisplayCapabilities,
+}
+
+/// Advertised by the active presentation backend, never restored from disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostDisplayCapabilities {
+    pub window_level: bool,
+    pub cursor_visibility: bool,
+    pub taskbar_preview: bool,
+    pub focus: bool,
 }
 
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
             display_available: false,
+            touch_available: false,
+            speech_available: false,
+            speak_unvoiced: false,
             master_volume: 1.0,
             bgm_volume: 1.0,
             voice_volume: 1.0,
             sfx_volume: 1.0,
+            master_muted: false,
+            bgm_muted: false,
+            voice_muted: false,
+            sfx_muted: false,
+            story_duration_scale: 1.0,
+            voice_speed: 1.0,
+            sync_voice_speed: false,
+            cut_voice_on_advance: false,
+            duck_bgm: false,
+            duck_bgm_level: 1.0,
+            movie_volume: 1.0,
+            movie_muted: false,
+            guide_volume: 1.0,
+            guide_muted: false,
             text_speed: 1.0,
+            text_interval: None,
             auto_delay: 2.0,
+            reading: ReadingPreferences::default(),
             fullscreen: false,
             window_width: 1600,
             window_height: 900,
+            four_three: false,
+            screen_effects: true,
+            always_on_top: false,
+            cursor_hide_seconds: 0,
+            pause_inactive: false,
+            taskbar_preview: true,
+            language: None,
+            secondary_language: None,
+            host_display: Default::default(),
         }
     }
 }
@@ -51,18 +131,126 @@ impl Default for UserSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PreferenceChange {
     MasterVolume(f32),
+    MasterMuted(bool),
+    BgmMuted(bool),
+    VoiceMuted(bool),
+    SfxMuted(bool),
+    SpeakUnvoiced(bool),
+    StoryDurationScale(f32),
+    VoiceSpeed(f32),
+    SyncVoiceSpeed(bool),
+    CutVoiceOnAdvance(bool),
+    DuckBgm(bool),
+    DuckBgmLevel(f32),
+    MovieVolume(f32),
+    MovieMuted(bool),
+    GuideVolume(f32),
+    GuideMuted(bool),
     TextSpeed(f32),
+    TextInterval(f32),
     AutoDelay(f32),
+    HighlightRead(bool),
+    SkipUnread(bool),
+    ForceSkipUnread(bool),
+    SkipAfterChoice(bool),
+    AutoAfterChoice(bool),
+    AutoSkipRead(bool),
+    SkipTimeScale(f32),
+    TextOnlySkip(bool),
+    AutoVoice(AutoVoice),
+    Theater(bool),
     Fullscreen(bool),
     Resolution { width: u32, height: u32 },
+    FourThree(bool),
+    ScreenEffects(bool),
+    AlwaysOnTop(bool),
+    CursorHideSeconds(u32),
+    PauseInactive(bool),
+    TaskbarPreview(bool),
+    Language(String),
+    SecondaryLanguage(Option<String>),
 }
 
 impl UserSettings {
+    pub(crate) const DEFAULT_TEXT_CPS: f32 = 30.0;
+
+    pub(crate) fn text_interval_seconds(&self) -> f32 {
+        self.text_interval.unwrap_or_else(|| 1.0 / (Self::DEFAULT_TEXT_CPS * self.text_speed))
+    }
+
+    fn bus_gain(&self, volume: f32, muted: bool) -> f32 {
+        if muted || self.master_muted { 0.0 } else { volume * self.master_volume }
+    }
+
+    pub(crate) fn bgm_gain(&self, duck: f32) -> f32 {
+        self.bus_gain(self.bgm_volume * duck, self.bgm_muted)
+    }
+
+    pub(crate) fn voice_gain(&self) -> f32 { self.bus_gain(self.voice_volume, self.voice_muted) }
+    pub(crate) fn sfx_gain(&self) -> f32 { self.bus_gain(self.sfx_volume, self.sfx_muted) }
+    pub(crate) fn movie_gain(&self) -> f32 { self.bus_gain(self.movie_volume, self.movie_muted) }
+    pub(crate) fn guide_gain(&self) -> f32 { self.bus_gain(self.guide_volume, self.guide_muted) }
+
     pub fn apply(&mut self, change: &PreferenceChange) -> Result<(), String> {
         match *change {
+            PreferenceChange::FourThree(value) => self.four_three = value,
+            PreferenceChange::ScreenEffects(value) => self.screen_effects = value,
+            PreferenceChange::AlwaysOnTop(value) => self.always_on_top = value,
+            PreferenceChange::CursorHideSeconds(value) => self.cursor_hide_seconds = value,
+            PreferenceChange::PauseInactive(value) => self.pause_inactive = value,
+            PreferenceChange::TaskbarPreview(value) => self.taskbar_preview = value,
+            // Membership is checked against `settings.hson` by the caller.
+            PreferenceChange::Language(ref value) => self.language = Some(value.clone()),
+            PreferenceChange::SecondaryLanguage(ref value) => self.secondary_language = value.clone(),
             PreferenceChange::MasterVolume(value) => self.master_volume = bounded(value, 0.0, 1.0)?,
-            PreferenceChange::TextSpeed(value) => self.text_speed = bounded(value, 0.1, 3.0)?,
+            PreferenceChange::MasterMuted(value) => self.master_muted = value,
+            PreferenceChange::BgmMuted(value) => self.bgm_muted = value,
+            PreferenceChange::VoiceMuted(value) => self.voice_muted = value,
+            PreferenceChange::SfxMuted(value) => self.sfx_muted = value,
+            PreferenceChange::SpeakUnvoiced(value) => self.speak_unvoiced = value,
+            PreferenceChange::StoryDurationScale(value) => {
+                self.story_duration_scale = bounded(value, 0.0, 2.0)?;
+                if self.sync_voice_speed {
+                    self.voice_speed = value.recip().clamp(1.0, 3.0);
+                }
+            }
+            PreferenceChange::VoiceSpeed(value) => {
+                let speed = bounded(value, 1.0, 3.0)?;
+                if !self.sync_voice_speed {
+                    self.voice_speed = speed;
+                }
+            }
+            PreferenceChange::SyncVoiceSpeed(value) => {
+                self.sync_voice_speed = value;
+                if value {
+                    self.voice_speed = self.story_duration_scale.recip().clamp(1.0, 3.0);
+                }
+            }
+            PreferenceChange::CutVoiceOnAdvance(value) => self.cut_voice_on_advance = value,
+            PreferenceChange::DuckBgm(value) => self.duck_bgm = value,
+            PreferenceChange::DuckBgmLevel(value) => self.duck_bgm_level = bounded(value, 0.0, 1.0)?,
+            PreferenceChange::MovieVolume(value) => self.movie_volume = bounded(value, 0.0, 1.0)?,
+            PreferenceChange::MovieMuted(value) => self.movie_muted = value,
+            PreferenceChange::GuideVolume(value) => self.guide_volume = bounded(value, 0.0, 1.0)?,
+            PreferenceChange::GuideMuted(value) => self.guide_muted = value,
+            PreferenceChange::TextSpeed(value) => {
+                self.text_speed = bounded(value, 0.1, 3.0)?;
+                self.text_interval = None;
+            }
+            PreferenceChange::TextInterval(value) => {
+                self.text_interval = Some(bounded(value, 0.0, 10.0)?);
+            }
             PreferenceChange::AutoDelay(value) => self.auto_delay = bounded(value, 0.0, 10.0)?,
+            PreferenceChange::HighlightRead(v) => self.reading.highlight_read = v,
+            PreferenceChange::SkipUnread(v) => self.reading.skip_unread = v,
+            PreferenceChange::ForceSkipUnread(v) => self.reading.force_skip_unread = v,
+            PreferenceChange::SkipAfterChoice(v) => self.reading.skip_after_choice = v,
+            PreferenceChange::AutoAfterChoice(v) => self.reading.auto_after_choice = v,
+            PreferenceChange::AutoSkipRead(v) => self.reading.auto_skip_read = v,
+            PreferenceChange::SkipTimeScale(v) => self.reading.skip_time_scale = bounded(v, 0.0, 1.0)?,
+            PreferenceChange::TextOnlySkip(v) => self.reading.text_only_skip = v,
+            PreferenceChange::AutoVoice(v) => self.reading.auto_voice = v,
+            PreferenceChange::Theater(v) => self.reading.theater = v,
             PreferenceChange::Fullscreen(value) => self.fullscreen = value,
             PreferenceChange::Resolution { width, height } => {
                 if !(640..=7680).contains(&width) || !(360..=4320).contains(&height) {
@@ -76,15 +264,22 @@ impl UserSettings {
     }
 
     fn validate(&self) -> Result<(), String> {
+        bounded(self.reading.skip_time_scale, 0.0, 1.0)?;
         for value in [
             self.master_volume,
             self.bgm_volume,
             self.voice_volume,
             self.sfx_volume,
+            self.duck_bgm_level,
+            self.movie_volume,
+            self.guide_volume,
         ] {
             bounded(value, 0.0, 1.0)?;
         }
+        bounded(self.story_duration_scale, 0.0, 2.0)?;
+        bounded(self.voice_speed, 1.0, 3.0)?;
         bounded(self.text_speed, 0.1, 3.0)?;
+        if let Some(interval) = self.text_interval { bounded(interval, 0.0, 10.0)?; }
         bounded(self.auto_delay, 0.0, 10.0)?;
         let mut checked = self.clone();
         checked.apply(&PreferenceChange::Resolution {
@@ -104,24 +299,33 @@ fn bounded(value: f32, min: f32, max: f32) -> Result<f32, String> {
     }
 }
 
-pub fn read_user_settings() -> Result<UserSettings, StorageError> {
-    let Some(payload) = settings_storage().read(USER_SETTINGS_KEY)? else {
-        return Ok(UserSettings::default());
-    };
-    let payload = String::from_utf8(payload)
-        .map_err(|error| StorageError::HsonData(format!("settings are not UTF-8: {error}")))?;
-    let settings = hson::from_str::<UserSettings>(&payload).map_err(|error| {
-        StorageError::HsonData(error.render_with_options(
-            USER_SETTINGS_PATH,
-            &payload,
-            hiraku_script::RenderOptions::terminal(),
-        ))
-    })?;
+fn overlay_preferences(base: &mut hson::HsonMap, saved: hson::HsonMap) {
+    for (key, value) in saved {
+        match (base.get_mut(&key), value) {
+            (Some(hson::HsonValue::Map(old)), hson::HsonValue::Map(new)) => overlay_preferences(old, new),
+            (_, value) => { base.insert(key, value); }
+        }
+    }
+}
+
+pub(crate) fn read_user_settings(mut defaults: hson::HsonMap) -> Result<UserSettings, StorageError> {
+    if let Some(payload) = settings_storage().read(USER_SETTINGS_KEY)? {
+        let source = std::str::from_utf8(&payload)
+            .map_err(|error| StorageError::HsonData(format!("settings are not UTF-8: {error}")))?;
+        let saved = hson::from_str::<hson::HsonMap>(source).map_err(|error| {
+            StorageError::HsonData(error.render_with_options(
+                USER_SETTINGS_PATH, source, hiraku_script::RenderOptions::terminal(),
+            ))
+        })?;
+        overlay_preferences(&mut defaults, saved);
+    }
+    let settings = hson::from_value::<UserSettings>(hson::HsonValue::Map(defaults))
+        .map_err(|error| StorageError::HsonData(error.to_string()))?;
     settings.validate().map_err(StorageError::HsonData)?;
     Ok(settings)
 }
 
-pub fn write_user_settings(settings: &UserSettings) -> Result<(), StorageError> {
+pub(crate) fn write_user_settings(settings: &UserSettings) -> Result<(), StorageError> {
     settings.validate().map_err(StorageError::HsonData)?;
     let payload =
         hson::to_string(settings).map_err(|error| StorageError::HsonData(error.to_string()))?;
@@ -140,6 +344,31 @@ pub(super) fn settings_storage() -> PlatformStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_voice_speed_obeys_voice_limits_including_instant_story_speed() {
+        let mut settings = UserSettings::default();
+        settings.apply(&PreferenceChange::SyncVoiceSpeed(true)).unwrap();
+        for (duration, speed) in [(2.0, 1.0), (0.5, 2.0), (0.0, 3.0)] {
+            settings.apply(&PreferenceChange::StoryDurationScale(duration)).unwrap();
+            assert_eq!(settings.voice_speed, speed);
+        }
+        settings.apply(&PreferenceChange::SyncVoiceSpeed(false)).unwrap();
+        settings.apply(&PreferenceChange::VoiceSpeed(1.5)).unwrap();
+        assert_eq!(settings.story_duration_scale, 0.0);
+        assert_eq!(settings.voice_speed, 1.5);
+    }
+
+    #[test]
+    fn project_preferences_fill_fields_absent_from_older_user_files() {
+        let mut defaults = hson::from_str(".{ reading: .{ highlightRead: true }, bgmVolume: 0.4 }").unwrap();
+        let saved = hson::from_str(".{ reading: .{ autoAfterChoice: false }, bgmVolume: 0.75 }").unwrap();
+        overlay_preferences(&mut defaults, saved);
+        let settings: UserSettings = hson::from_value(hson::HsonValue::Map(defaults)).unwrap();
+        assert_eq!(settings.bgm_volume, 0.75);
+        assert!(settings.reading.highlight_read);
+        assert!(!settings.reading.auto_after_choice);
+    }
     #[test]
     fn preferences_roundtrip_without_a_filesystem() {
         let mut settings = UserSettings::default();

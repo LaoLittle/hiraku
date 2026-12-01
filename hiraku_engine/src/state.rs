@@ -1,17 +1,18 @@
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::script::StoryRuntimeSnapshot;
+pub use crate::{
+    input::policy::InputMode,
+    scene::{clipping::ClipState, pictures::PictureState, MovieSnapshot},
+    script::story::StoryRuntimeSnapshot,
+};
 
-pub const CURRENT_SAVE_VERSION: u32 = 41;
+pub(crate) const CURRENT_SAVE_VERSION: u32 = 51;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ScriptCallFrameSnapshot {
-    pub script: String,
-    pub snapshot: StoryRuntimeSnapshot,
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum StoredValue {
@@ -19,6 +20,7 @@ pub enum StoredValue {
     Int(i64),
     UInt(u64),
     Float(f64),
+    Duration(hiraku_script::ScriptDuration),
     String(String),
     Array(Vec<StoredValue>),
     Map(BTreeMap<String, StoredValue>),
@@ -27,7 +29,7 @@ pub enum StoredValue {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MountedUiOverlay {
     pub component: String,
-    pub arguments: Vec<StoredValue>,
+    pub arguments: Vec<crate::script::ui::UiPayload>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -60,7 +62,7 @@ pub struct RngState {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ChoiceOption {
+pub(crate) struct ChoiceOption {
     pub text: String,
     pub value: StoredValue,
 }
@@ -86,17 +88,59 @@ pub struct SpriteSnapshot {
     pub focused: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioSnapshot {
     pub path: String,
     pub volume: f32,
     pub looped: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AudioGainRamp {
+    pub(crate) from: f32,
+    pub(crate) to: f32,
+    pub(crate) duration: std::time::Duration,
+    pub(crate) elapsed: std::time::Duration,
+    pub(crate) owner: Option<crate::script::story::EffectInstanceId>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DialogueSnapshot {
     pub speaker: String,
     pub text: String,
+    /// Authored voice catalog key, independent of the active audio player.
+    #[serde(default)]
+    pub voice: String,
+    /// Authored rich-text caption for this utterance, not the accumulated page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl DialogueSnapshot {
+    pub(crate) fn clear(&mut self) {
+        self.speaker.clear();
+        self.text.clear();
+        self.voice.clear();
+        self.summary = None;
+    }
+
+    /// Install an independently attributed utterance. Returns its byte offset
+    /// in the visible page, after the separator (if any).
+    pub(crate) fn publish(&mut self, utterance: Self, new_line: bool) -> usize {
+        if new_line && !self.text.is_empty() {
+            self.text.reserve(1 + utterance.text.len());
+            self.text.push('\n');
+            let start = self.text.len();
+            self.text.push_str(&utterance.text);
+            self.speaker = utterance.speaker;
+            self.voice = utterance.voice;
+            self.summary = utterance.summary;
+            start
+        } else {
+            *self = utterance;
+            0
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -104,6 +148,10 @@ pub struct HistoryRecord {
     pub id: u64,
     pub checkpoint: Option<std::sync::Arc<SaveGameData>>,
     pub text: Vec<hiraku_text::template::LocalizableText>,
+    /// The translatable speaker, when it was marked text. Last, so older
+    /// saves without it still decode.
+    #[serde(default)]
+    pub speaker: Option<hiraku_text::template::LocalizableText>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -117,31 +165,92 @@ pub struct TextEffectSnapshot {
 pub struct CameraSnapshot {
     pub views: crate::render::camera::CameraState,
     pub timelines: crate::render::camera::CameraTweenState,
+    #[serde(default, deserialize_with = "crate::render::camera::CameraShake::deserialize_track")]
+    pub(crate) shake: Option<crate::render::camera::CameraShake>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadingPage {
+    pub previously_read: bool,
+    pub next_voiced: bool,
+    #[serde(default)]
+    pub voiced: bool,
+}
+
+/// Actor-space motion and group opacity share a checkpoint sample, not a
+/// deadline. Restarting either curve from the sampled value changes its path.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ActorPoseSnapshot {
+    pub position: [f32; 2],
+    pub scale: f32,
+    pub rotation: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ActorPlacementSegment {
+    pub from: ActorPoseSnapshot,
+    pub to: ActorPoseSnapshot,
+    pub elapsed: std::time::Duration,
+    pub duration: std::time::Duration,
+    pub animation: Option<crate::script::animation::AnimationSpec>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ActorPlacementSnapshot {
+    pub current: ActorPoseSnapshot,
+    pub trajectory: Option<ActorPlacementSegment>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ActorExitSnapshot {
+    pub from_alpha: f32,
+    pub duration: std::time::Duration,
+    pub elapsed: std::time::Duration,
+    pub easing: crate::script::animation::Easing,
+    pub placement: ActorPlacementSnapshot,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct SceneSnapshot {
+#[serde(rename = "SceneSnapshot")]
+pub struct SceneSnapshotData {
+    /// Authored alternatives, in the project's language order.
+    #[serde(default)]
+    pub scene_titles: Arc<[String]>,
     #[serde(default)]
     pub voice_paused: bool,
     #[serde(default)]
-    pub story_input_blocked: bool,
+    pub movies: Vec<MovieSnapshot>,
+    pub input_mode: InputMode,
+    pub printer_visible: bool,
     #[serde(default)]
-    pub input_permissions: crate::input::policy::InputPermissions,
+    pub reading: Option<ReadingPage>,
+    /// Saved page identity; an old slot must observe read progress made after saving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_identity: Option<(String, u32)>,
+    /// Latched (skip, auto) selections suspended for an unanswered story choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice_playback: Option<(bool, bool)>,
     #[serde(default)]
     pub post_process: crate::effect::post_process::PostProcessSettings,
     #[serde(default)]
     pub spatial_stage: Option<crate::stage::runtime::StageSnapshot>,
     pub actor_depths: BTreeMap<String, f32>,
-    pub clips: crate::scene::clipping::ClipState,
+    pub clips: ClipState,
     pub actor_motions: BTreeMap<String, crate::script::actor_motion::ActorMotion>,
     #[serde(default)]
     pub actor_blurs: BTreeMap<String, crate::script::actor_blur::ActorBlur>,
     #[serde(default)]
     pub actor_tints: BTreeMap<String, crate::script::actor_tint::ActorTint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) actor_exits: BTreeMap<String, ActorExitSnapshot>,
+    /// Outgoing expression parts are transient and cannot be reconstructed
+    /// from the committed part set. Never persist a compound frame without them.
+    #[serde(skip)]
+    pub(crate) exit_crossfade_pending: bool,
     #[serde(default)]
     pub curtain: Option<CurtainSnapshot>,
     #[serde(default)]
-    pub pictures: BTreeMap<String, crate::scene::pictures::PictureState>,
+    pub pictures: BTreeMap<String, PictureState>,
     pub background: Option<ImageLayerSnapshot>,
     #[serde(default)]
     pub sprites: Vec<SpriteSnapshot>,
@@ -151,13 +260,60 @@ pub struct SceneSnapshot {
     pub character_catalog_names: BTreeMap<String, String>,
     pub overlay_alpha: f32,
     pub bgm: Option<AudioSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bgm_gain: Option<AudioGainRamp>,
     #[serde(default)]
     pub music_channels: BTreeMap<String, AudioSnapshot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "crate::scene::story_loops::deserialize")]
+    pub(crate) story_loops: BTreeMap<String, crate::scene::story_loops::LoopSnapshot>,
     pub dialogue: Option<DialogueSnapshot>,
     #[serde(default)]
     pub text_effect: TextEffectSnapshot,
     #[serde(default)]
     pub camera: CameraSnapshot,
+}
+
+/// An immutable checkpoint revision, detached on the first subsequent scene write.
+/// Serialization deliberately retains the original scene payload, not the backing.
+#[derive(Clone, Debug, Default)]
+pub struct SceneSnapshot(Arc<SceneSnapshotData>);
+
+impl From<SceneSnapshotData> for SceneSnapshot {
+    fn from(data: SceneSnapshotData) -> Self {
+        Self(Arc::new(data))
+    }
+}
+
+impl SceneSnapshot {
+    pub fn into_data(self) -> SceneSnapshotData {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl Deref for SceneSnapshot {
+    type Target = SceneSnapshotData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for SceneSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl Serialize for SceneSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SceneSnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        SceneSnapshotData::deserialize(deserializer).map(Self::from)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -167,11 +323,36 @@ pub struct CurtainSnapshot {
     pub mask: Option<String>,
     pub softness: f32,
     pub target: f32,
-    pub remaining_ms: u64,
+    pub remaining: std::time::Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum SeekKind {
+    Scene,
+    Choice,
+}
+
+/// Identifies a prefix of the slot's navigation trail, never a process-local request ID.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct SeekCursor {
+    pub count: usize,
+    pub scene: bool,
+    pub choice: bool,
+    pub armed: bool,
+    pub history_end: u64,
+    #[serde(default)]
+    pub origin: bool,
+    #[serde(default)]
+    pub origin_armed: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SaveGameData {
+    #[serde(default)]
+    pub(crate) seek_cursor: SeekCursor,
+    /// Flat checkpoints: neither a point nor a dialogue history record embeds a trail.
+    #[serde(default)]
+    pub(crate) seek_points: Vec<Arc<SaveGameData>>,
     #[serde(default)]
     pub history_records: Vec<HistoryRecord>,
     #[serde(default)]
@@ -192,23 +373,15 @@ pub struct SaveGameData {
     #[serde(default)]
     pub checkpoint: Option<SaveCheckpoint>,
     #[serde(default)]
-    pub script_stack: Vec<String>,
-    #[serde(default)]
-    pub globals: BTreeMap<String, StoredValue>,
-    #[serde(default)]
-    pub scope: BTreeMap<String, StoredValue>,
-    #[serde(default)]
     pub input_log: Vec<SavedInput>,
     #[serde(default)]
     pub scene: SceneSnapshot,
     #[serde(default)]
     pub vm_snapshot: Option<StoryRuntimeSnapshot>,
     #[serde(default)]
-    pub script_call_stack: Vec<ScriptCallFrameSnapshot>,
-    #[serde(default)]
     pub pending_ui_screen: Option<String>,
     #[serde(default)]
-    pub pending_ui_arguments: Vec<StoredValue>,
+    pub pending_ui_arguments: Vec<crate::script::ui::UiPayload>,
     /// Runtime UI roles selected by scripts (for example `dialogue` or `title`).
     /// This is state, not part of the bytecode/native ABI manifest.
     #[serde(default)]
@@ -221,9 +394,39 @@ fn default_save_version() -> u32 {
     CURRENT_SAVE_VERSION
 }
 
+impl SaveGameData {
+    /// Clones presentation and metadata fields without duplicating heavy
+    /// execution tables (`vm_snapshot` and `replay`) that are interned separately.
+    pub(crate) fn clone_without_execution_tables(&self) -> Self {
+        Self {
+            seek_cursor: self.seek_cursor,
+            seek_points: self.seek_points.clone(),
+            history_records: self.history_records.clone(),
+            dialogue_history: self.dialogue_history.clone(),
+            replay: None,
+            thumbnail_png: self.thumbnail_png.clone(),
+            version: self.version,
+            resume_script: self.resume_script.clone(),
+            random_seed: self.random_seed,
+            rng_state: self.rng_state.clone(),
+            time_seed: self.time_seed,
+            checkpoint: self.checkpoint.clone(),
+            input_log: self.input_log.clone(),
+            scene: self.scene.clone(),
+            vm_snapshot: None,
+            pending_ui_screen: self.pending_ui_screen.clone(),
+            pending_ui_arguments: self.pending_ui_arguments.clone(),
+            ui_registry: self.ui_registry.clone(),
+            mounted_ui_overlays: self.mounted_ui_overlays.clone(),
+        }
+    }
+}
+
 impl Default for SaveGameData {
     fn default() -> Self {
         Self {
+            seek_cursor: SeekCursor::default(),
+            seek_points: Vec::new(),
             history_records: Vec::new(),
             dialogue_history: Vec::new(),
             thumbnail_png: Vec::new(),
@@ -234,13 +437,9 @@ impl Default for SaveGameData {
             rng_state: None,
             time_seed: 0,
             checkpoint: None,
-            script_stack: Vec::new(),
-            globals: BTreeMap::new(),
-            scope: BTreeMap::new(),
             input_log: Vec::new(),
             scene: SceneSnapshot::default(),
             vm_snapshot: None,
-            script_call_stack: Vec::new(),
             pending_ui_screen: None,
             pending_ui_arguments: Vec::new(),
             ui_registry: BTreeMap::new(),
@@ -250,4 +449,4 @@ impl Default for SaveGameData {
 }
 
 #[derive(Resource, Clone, Default)]
-pub struct SceneSharedState(pub SceneSnapshot);
+pub(crate) struct SceneSharedState(pub SceneSnapshot);

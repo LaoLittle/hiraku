@@ -18,28 +18,38 @@ use thiserror::Error;
 use crate::data::evaluate_hson_map;
 
 mod platform;
+mod localization;
 mod settings;
 #[cfg(target_os = "android")]
 pub(crate) use platform::android_archive;
 pub(crate) use platform::register_asset_source as register_platform_asset_source;
+pub(crate) use settings::LocalizationSettings;
 use settings::{SettingsFile, ensure_empty_data_map, settings_from_data, take_data_string};
 
-pub const DEFAULT_ASSET_ROOT: &str = "assets";
-pub const DEFAULT_SETTINGS_PATH: &str = "hdp://main.hdp/settings.hson";
-pub const DEFAULT_STARTUP_SCRIPT: &str = "hdp://main.hdp/startup.hks";
-pub const RESOURCE_ROOT_PREFIX: &str = "res:/";
-pub const DEFAULT_RESOURCE_ROOT: &str = "hdp://main.hdp/";
-pub const HDP_SOURCE_ID: &str = "hdp";
-pub const DEFAULT_BACKGROUNDS_DIR: &str = "backgrounds";
-pub const DEFAULT_BGM_DIR: &str = "bgm";
-pub const DEFAULT_SOUNDEFFECTS_DIR: &str = "soundeffects";
-pub const DEFAULT_VOICE_DIR: &str = "voice";
-pub const DEFAULT_MOVIES_DIR: &str = "movies";
-pub const DEFAULT_CHARACTERS_DIR: &str = "characters";
-pub const DEFAULT_FONTS_DIR: &str = "fonts";
-pub const DEFAULT_TEXTURES_DIR: &str = "textures";
+#[derive(Default)]
+pub(crate) struct PresentationSettings {
+    pub canvas_size: Option<[u32; 2]>,
+    pub keyboard_focus: bool,
+    pub gamepad_navigation: Option<crate::input::HirakuGamepadNavigation>,
+}
 
-pub fn workspace_base_path() -> PathBuf {
+pub(crate) const DEFAULT_ASSET_ROOT: &str = "assets";
+pub(crate) const DEFAULT_SETTINGS_PATH: &str = "hdp://main.hdp/settings.hson";
+pub(crate) const DEFAULT_STARTUP_SCRIPT: &str = "hdp://main.hdp/startup.hks";
+pub(crate) const RESOURCE_ROOT_PREFIX: &str = "res:/";
+pub(crate) const DEFAULT_RESOURCE_ROOT: &str = "hdp://main.hdp/";
+pub(crate) const HDP_SOURCE_ID: &str = "hdp";
+#[cfg(test)]
+pub(crate) const DEFAULT_BACKGROUNDS_DIR: &str = "backgrounds";
+pub(crate) const DEFAULT_BGM_DIR: &str = "bgm";
+pub(crate) const DEFAULT_SOUNDEFFECTS_DIR: &str = "soundeffects";
+pub(crate) const DEFAULT_VOICE_DIR: &str = "voice";
+pub(crate) const DEFAULT_MOVIES_DIR: &str = "movies";
+pub(crate) const DEFAULT_CHARACTERS_DIR: &str = "characters";
+pub(crate) const DEFAULT_FONTS_DIR: &str = "fonts";
+pub(crate) const DEFAULT_TEXTURES_DIR: &str = "textures";
+
+pub(crate) fn workspace_base_path() -> PathBuf {
     #[cfg(target_os = "android")]
     {
         bevy::android::ANDROID_APP
@@ -56,7 +66,7 @@ pub fn workspace_base_path() -> PathBuf {
 }
 
 #[derive(Resource, Clone)]
-pub struct VfsResource(pub Arc<HdpVfs>);
+pub(crate) struct VfsResource(pub(crate) Arc<HdpVfs>);
 
 /// Parsed archive published by Bevy's asynchronous `HdpArchiveLoader`.
 #[derive(Debug)]
@@ -69,15 +79,15 @@ struct HdpArchiveState {
 }
 
 #[derive(Resource, Clone, Debug, Default)]
-pub struct HdpArchiveStore(Arc<OnceLock<Arc<HdpArchiveState>>>);
+pub(crate) struct HdpArchiveStore(Arc<OnceLock<Arc<HdpArchiveState>>>);
 
 impl HdpArchiveStore {
-    pub fn resident_bytes(&self) -> usize {
+    pub(crate) fn resident_bytes(&self) -> usize {
         self.0
             .get()
             .map_or(0, |state| state.archive.resident_bytes())
     }
-    pub fn publish(
+    pub(crate) fn publish(
         &self,
         archive: Arc<Archive>,
         archive_path: PathBuf,
@@ -98,7 +108,7 @@ impl HdpArchiveStore {
         self.0.get().map(|state| state.archive.clone())
     }
 
-    pub fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.archive().is_some()
     }
 
@@ -182,15 +192,16 @@ impl HdpArchiveStore {
 }
 
 #[derive(Debug, Clone)]
-pub struct HdpVfs {
+pub(crate) struct HdpVfs {
     root: PathBuf,
     settings_path: String,
     default_startup_script: String,
     archive_store: HdpArchiveStore,
+    pub(crate) scripts: Arc<crate::script::project::ProjectCatalogs>,
 }
 
 #[derive(Debug, Error)]
-pub enum VfsError {
+pub(crate) enum VfsError {
     #[error("path not found: {0}")]
     NotFound(String),
     #[error("failed to read file: {0}")]
@@ -211,11 +222,12 @@ fn invalid_settings_data(path: &str, message: String) -> VfsError {
 }
 
 impl HdpVfs {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
         Self::new_with_config(root, DEFAULT_SETTINGS_PATH, DEFAULT_STARTUP_SCRIPT)
     }
 
-    pub fn new_with_config(
+    pub(crate) fn new_with_config(
         root: impl Into<PathBuf>,
         settings_path: impl Into<String>,
         default_startup_script: impl Into<String>,
@@ -225,10 +237,11 @@ impl HdpVfs {
             settings_path: settings_path.into(),
             default_startup_script: default_startup_script.into(),
             archive_store: HdpArchiveStore::default(),
+            scripts: Default::default(),
         }
     }
 
-    pub fn new_with_config_and_store(
+    pub(crate) fn new_with_config_and_store(
         root: impl Into<PathBuf>,
         settings_path: impl Into<String>,
         default_startup_script: impl Into<String>,
@@ -239,27 +252,42 @@ impl HdpVfs {
             settings_path: settings_path.into(),
             default_startup_script: default_startup_script.into(),
             archive_store,
+            scripts: Default::default(),
         }
     }
 
-    pub fn settings_path(&self) -> &str {
+    pub(crate) fn settings_path(&self) -> &str {
         &self.settings_path
     }
 
-    /// Logical project resolution, independent of the host window dimensions.
-    pub fn load_canvas_size(&self) -> Result<Option<[u32; 2]>, VfsError> {
+    /// Host presentation settings loaded together before the canvas is exposed.
+    pub(crate) fn presentation_settings(&self) -> Result<PresentationSettings, VfsError> {
         match self.load_settings_file() {
-            Ok(settings) => Ok(settings.canvas_size),
+            Ok(s) => Ok(PresentationSettings {
+                canvas_size: s.canvas_size, keyboard_focus: s.keyboard_focus, gamepad_navigation: s.gamepad_navigation,
+            }),
+            Err(VfsError::NotFound(_)) => Ok(PresentationSettings::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn user_preferences(&self) -> Result<hiraku_script::hson::HsonMap, VfsError> {
+        match self.load_settings_file() {
+            Ok(settings) => Ok(settings.user_preferences),
+            Err(VfsError::NotFound(_)) => Ok(Default::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn localization_settings(&self) -> Result<Option<LocalizationSettings>, VfsError> {
+        match self.load_settings_file() {
+            Ok(settings) => Ok(settings.localization),
             Err(VfsError::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    pub fn default_startup_script(&self) -> &str {
-        &self.default_startup_script
-    }
-
-    pub fn load_startup_script_path(&self) -> Result<String, VfsError> {
+    pub(crate) fn load_startup_script_path(&self) -> Result<String, VfsError> {
         match self.load_settings_file() {
             Ok(settings) => {
                 let startup = settings
@@ -274,7 +302,7 @@ impl HdpVfs {
         }
     }
 
-    pub fn load_fonts_dir_path(&self) -> Result<String, VfsError> {
+    pub(crate) fn load_fonts_dir_path(&self) -> Result<String, VfsError> {
         let settings = match self.load_settings_file() {
             Ok(settings) => settings,
             Err(VfsError::NotFound(_)) => SettingsFile::default(),
@@ -287,7 +315,7 @@ impl HdpVfs {
         Ok(self.resolve_path(Some(&self.settings_path), &path))
     }
 
-    pub fn load_font_paths(&self) -> Result<Vec<String>, VfsError> {
+    pub(crate) fn load_font_paths(&self) -> Result<Vec<String>, VfsError> {
         let directory = self.load_fonts_dir_path()?;
         let mut paths = self
             .list_files_recursive(&directory)?
@@ -326,7 +354,7 @@ impl HdpVfs {
         Ok(paths)
     }
 
-    pub fn load_characters_dir_path(&self) -> Result<Option<String>, VfsError> {
+    pub(crate) fn load_characters_dir_path(&self) -> Result<Option<String>, VfsError> {
         Ok(Some(self.load_directory_path(
             None,
             |settings| settings.characters_dir.clone(),
@@ -334,7 +362,7 @@ impl HdpVfs {
         )?))
     }
 
-    pub fn load_textures_dir_path(&self) -> Result<String, VfsError> {
+    pub(crate) fn load_textures_dir_path(&self) -> Result<String, VfsError> {
         self.load_directory_path(
             None,
             |settings| settings.textures_dir.clone(),
@@ -342,7 +370,8 @@ impl HdpVfs {
         )
     }
 
-    pub fn load_backgrounds_dir_path(&self, base: Option<&str>) -> Result<String, VfsError> {
+    #[cfg(test)]
+    pub(crate) fn load_backgrounds_dir_path(&self, base: Option<&str>) -> Result<String, VfsError> {
         self.load_directory_path(
             base,
             |settings| settings.backgrounds_dir.clone(),
@@ -350,11 +379,11 @@ impl HdpVfs {
         )
     }
 
-    pub fn load_bgm_dir_path(&self, base: Option<&str>) -> Result<String, VfsError> {
+    pub(crate) fn load_bgm_dir_path(&self, base: Option<&str>) -> Result<String, VfsError> {
         self.load_directory_path(base, |settings| settings.bgm_dir.clone(), DEFAULT_BGM_DIR)
     }
 
-    pub fn load_soundeffects_dir_path(&self, base: Option<&str>) -> Result<String, VfsError> {
+    pub(crate) fn load_soundeffects_dir_path(&self, base: Option<&str>) -> Result<String, VfsError> {
         self.load_directory_path(
             base,
             |settings| settings.soundeffects_dir.clone(),
@@ -362,7 +391,7 @@ impl HdpVfs {
         )
     }
 
-    pub fn load_voice_dir_path(&self, base: Option<&str>) -> Result<String, VfsError> {
+    pub(crate) fn load_voice_dir_path(&self, base: Option<&str>) -> Result<String, VfsError> {
         self.load_directory_path(
             base,
             |settings| settings.voice_dir.clone(),
@@ -370,7 +399,7 @@ impl HdpVfs {
         )
     }
 
-    pub fn load_movies_dir_path(&self, base: Option<&str>) -> Result<String, VfsError> {
+    pub(crate) fn load_movies_dir_path(&self, base: Option<&str>) -> Result<String, VfsError> {
         self.load_directory_path(
             base,
             |settings| settings.movies_dir.clone(),
@@ -378,7 +407,8 @@ impl HdpVfs {
         )
     }
 
-    pub fn resolve_background_path(
+    #[cfg(test)]
+    pub(crate) fn resolve_background_path(
         &self,
         base: Option<&str>,
         requested: &str,
@@ -388,15 +418,9 @@ impl HdpVfs {
         })
     }
 
-    pub fn resolve_bgm_path(
-        &self,
-        base: Option<&str>,
-        requested: &str,
-    ) -> Result<String, VfsError> {
-        self.resolve_content_path(base, requested, |vfs, base| vfs.load_bgm_dir_path(base))
-    }
 
-    pub fn resolve_soundeffect_path(
+    #[cfg(test)]
+    pub(crate) fn resolve_soundeffect_path(
         &self,
         base: Option<&str>,
         requested: &str,
@@ -406,15 +430,8 @@ impl HdpVfs {
         })
     }
 
-    pub fn resolve_voice_path(
-        &self,
-        base: Option<&str>,
-        requested: &str,
-    ) -> Result<String, VfsError> {
-        self.resolve_content_path(base, requested, |vfs, base| vfs.load_voice_dir_path(base))
-    }
 
-    pub fn load_resource_root_path(&self) -> Result<Option<String>, VfsError> {
+    pub(crate) fn load_resource_root_path(&self) -> Result<Option<String>, VfsError> {
         match self.load_settings_file() {
             Ok(settings) => Ok(settings
                 .res_root
@@ -473,6 +490,7 @@ impl HdpVfs {
         Ok(self.resolve_path(Some(&settings_path), &directory))
     }
 
+    #[cfg(test)]
     fn resolve_content_path(
         &self,
         base: Option<&str>,
@@ -487,7 +505,7 @@ impl HdpVfs {
         Ok(join_virtual_root(&root, requested))
     }
 
-    pub fn resolve_path(&self, base: Option<&str>, requested: &str) -> String {
+    pub(crate) fn resolve_path(&self, base: Option<&str>, requested: &str) -> String {
         if requested.starts_with("hdp://") {
             return normalize_virtual_asset_path(requested);
         }
@@ -549,15 +567,21 @@ impl HdpVfs {
         normalize_resource_root_path(&resolved)
     }
 
-    pub fn exists(&self, path: &str) -> bool {
-        self.read_bytes(path).is_ok()
+    pub(crate) fn exists(&self, path: &str) -> bool {
+        if let Some((_, entry)) = split_hdp_asset_path(path) {
+            return self
+                .archive_store
+                .archive()
+                .is_some_and(|archive| archive.contains(&entry));
+        }
+        platform::exists(&self.root, Path::new(path))
     }
 
-    pub fn read_text(&self, path: &str) -> Result<String, VfsError> {
+    pub(crate) fn read_text(&self, path: &str) -> Result<String, VfsError> {
         Ok(String::from_utf8(self.read_bytes(path)?)?)
     }
 
-    pub fn read_bytes(&self, path: &str) -> Result<Vec<u8>, VfsError> {
+    pub(crate) fn read_bytes(&self, path: &str) -> Result<Vec<u8>, VfsError> {
         if let Some((archive_name, entry)) = split_hdp_asset_path(path) {
             if let Some(archive) = self.archive_store.archive() {
                 return archive
@@ -592,33 +616,15 @@ impl HdpVfs {
         }
     }
 
-    pub fn list_directory(&self, path: &str) -> Result<Vec<String>, VfsError> {
-        if let Some((archive, entry)) = split_hdp_asset_path(path) {
-            return self
-                .list_virtual_directory(Path::new(&format!("{archive}/{entry}")))
-                .map(|paths| {
-                    paths
-                        .into_iter()
-                        .map(|path| format!("hdp://{}", path.to_string_lossy()))
-                        .collect()
-                })
-                .map_err(reader_to_vfs_error);
-        }
 
-        platform::list_files(&self.root, Path::new(path), false)
-            .map(|paths| {
-                paths
-                    .into_iter()
-                    .map(|path| path.to_string_lossy().replace('\\', "/"))
-                    .collect()
-            })
-            .map_err(|err| map_fs_not_found(err, self.root.join(path).display().to_string()))
+    pub(crate) fn list_files_recursive(&self, path: &str) -> Result<Vec<String>, VfsError> {
+        self.list_files_with_suffix(path, "")
     }
 
-    pub fn list_files_recursive(&self, path: &str) -> Result<Vec<String>, VfsError> {
+    pub(crate) fn list_files_with_suffix(&self, path: &str, suffix: &str) -> Result<Vec<String>, VfsError> {
         if let Some((archive_name, entry)) = split_hdp_asset_path(path) {
             if let Some(archive) = self.archive_store.archive() {
-                return Ok(list_archive_files(&archive, &archive_name, &entry));
+                return Ok(list_archive_files(&archive, &archive_name, &entry, suffix));
             }
             return Err(VfsError::NotFound(archive_name));
         }
@@ -627,6 +633,7 @@ impl HdpVfs {
             .map(|paths| {
                 paths
                     .into_iter()
+                    .filter(|path| path.as_os_str().as_encoded_bytes().ends_with(suffix.as_bytes()))
                     .map(|path| path.to_string_lossy().replace('\\', "/"))
                     .collect()
             })
@@ -659,11 +666,11 @@ impl HdpVfs {
     }
 }
 
-fn list_archive_files(package: &Archive, archive: &str, entry: &str) -> Vec<String> {
+fn list_archive_files(package: &Archive, archive: &str, entry: &str, suffix: &str) -> Vec<String> {
     let prefix = normalize_entry_prefix(entry);
     package
         .files()
-        .filter(|name| name.starts_with(&prefix))
+        .filter(|name| name.starts_with(&prefix) && name.ends_with(suffix))
         .map(|name| format!("hdp://{archive}/{name}"))
         .collect()
 }
@@ -701,7 +708,7 @@ fn list_archive_directory(package: &Archive, archive: &str, entry: &str) -> Vec<
     items
 }
 
-pub fn hdp_asset_source_builder(
+pub(crate) fn hdp_asset_source_builder(
     root: impl Into<String>,
     archive_store: HdpArchiveStore,
 ) -> AssetSourceBuilder {
@@ -711,12 +718,12 @@ pub fn hdp_asset_source_builder(
     })
 }
 
-pub struct HdpAssetReader {
+pub(crate) struct HdpAssetReader {
     vfs: HdpVfs,
 }
 
 impl HdpAssetReader {
-    pub fn new(root: impl Into<String>, archive_store: HdpArchiveStore) -> Self {
+    pub(crate) fn new(root: impl Into<String>, archive_store: HdpArchiveStore) -> Self {
         let root = root.into();
         Self {
             vfs: HdpVfs::new_with_config_and_store(
@@ -775,7 +782,7 @@ impl AssetReader for HdpAssetReader {
     }
 }
 
-pub fn split_hdp_asset_path(raw: &str) -> Option<(String, String)> {
+pub(crate) fn split_hdp_asset_path(raw: &str) -> Option<(String, String)> {
     let raw = raw.strip_prefix("hdp://").unwrap_or(raw);
     let marker = ".hdp/";
     let (archive, entry) = if let Some(index) = raw.find(marker) {
@@ -794,7 +801,7 @@ pub fn split_hdp_asset_path(raw: &str) -> Option<(String, String)> {
     Some((archive, entry))
 }
 
-fn normalize_virtual_asset_path(path: &str) -> String {
+pub(crate) fn normalize_virtual_asset_path(path: &str) -> String {
     if let Some((archive, entry)) = split_hdp_asset_path(path) {
         if entry.is_empty() {
             format!("hdp://{archive}/")
@@ -808,7 +815,7 @@ fn normalize_virtual_asset_path(path: &str) -> String {
     }
 }
 
-fn join_virtual_root(root: &str, requested: &str) -> String {
+pub(crate) fn join_virtual_root(root: &str, requested: &str) -> String {
     let requested_path = Path::new(requested);
 
     if let Some((archive, entry)) = split_hdp_asset_path(root) {
@@ -842,6 +849,7 @@ fn normalize_resource_root_path(path: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn is_explicit_asset_uri(path: &str) -> bool {
     path.starts_with("hdp://") || path.starts_with(RESOURCE_ROOT_PREFIX)
 }
@@ -860,7 +868,7 @@ fn normalize_entry_prefix(entry: &str) -> String {
     }
 }
 
-fn normalize_relative_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_relative_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
 
     for component in path.components() {
@@ -909,13 +917,6 @@ fn vfs_to_reader_error(error: VfsError) -> AssetReaderError {
     }
 }
 
-fn reader_to_vfs_error(error: AssetReaderError) -> VfsError {
-    match error {
-        AssetReaderError::NotFound(path) => VfsError::NotFound(path.to_string_lossy().to_string()),
-        AssetReaderError::Io(error) => VfsError::Io(std::io::Error::other(error.to_string())),
-        other => VfsError::Io(std::io::Error::other(other.to_string())),
-    }
-}
 
 #[cfg(test)]
 mod tests {

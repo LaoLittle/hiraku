@@ -10,8 +10,12 @@ pub(super) struct BootSection {
 #[derive(Debug, Default)]
 pub(super) struct SettingsFile {
     pub(super) canvas_size: Option<[u32; 2]>,
+    pub(super) keyboard_focus: bool,
+    pub(super) gamepad_navigation: Option<crate::input::HirakuGamepadNavigation>,
+    pub(super) user_preferences: HsonMap,
     pub(super) startup: Option<String>,
     pub(super) fonts: FontsSettings,
+    #[cfg(test)]
     pub(super) backgrounds_dir: Option<String>,
     pub(super) soundeffects_dir: Option<String>,
     pub(super) bgm_dir: Option<String>,
@@ -21,11 +25,74 @@ pub(super) struct SettingsFile {
     pub(super) textures_dir: Option<String>,
     pub(super) res_root: Option<String>,
     pub(super) boot: BootSection,
+    pub(super) localization: Option<LocalizationSettings>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct FontsSettings {
     pub(super) path: Option<String>,
+}
+
+/// `settings.hson` `localization`: the scripts' own language plus every
+/// selectable translation. Ids are author-chosen tags; the engine never
+/// interprets them beyond matching catalog columns.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LocalizationSettings {
+    pub(crate) original: String,
+    pub(crate) languages: Vec<LanguageSettings>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LanguageSettings {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) fallback: Option<String>,
+}
+
+impl LocalizationSettings {
+    fn validate(&self) -> Result<(), String> {
+        let mut ids = std::collections::BTreeSet::new();
+        for language in &self.languages {
+            if language.id.is_empty() || language.id.contains([',', '"', '\n', '\r']) {
+                return Err(format!("language id `{}` must be nonempty and contain no CSV separators", language.id));
+            }
+            if !ids.insert(language.id.as_str()) {
+                return Err(format!("language `{}` is declared twice", language.id));
+            }
+        }
+        if !ids.contains(self.original.as_str()) {
+            return Err(format!("original language `{}` must be listed in `languages`", self.original));
+        }
+        for language in &self.languages {
+            let mut seen = std::collections::BTreeSet::from([language.id.as_str()]);
+            let mut next = language.fallback.as_deref();
+            while let Some(id) = next {
+                if !ids.contains(id) {
+                    return Err(format!("language `{}` falls back to undeclared `{id}`", language.id));
+                }
+                if !seen.insert(id) {
+                    return Err(format!("language `{}` has a fallback cycle", language.id));
+                }
+                next = self.languages.iter().find(|candidate| candidate.id == id).and_then(|candidate| candidate.fallback.as_deref());
+            }
+        }
+        Ok(())
+    }
+
+    /// `language` followed by its declared fallbacks. Translations resolve
+    /// along this chain; the original language needs no catalog column.
+    pub(crate) fn chain<'a>(&'a self, language: &'a str) -> Vec<&'a str> {
+        let mut chain = Vec::new();
+        let mut next = Some(language);
+        while let Some(id) = next.filter(|id| *id != self.original && !chain.contains(id)) {
+            chain.push(id);
+            next = self.languages.iter().find(|candidate| candidate.id == id).and_then(|candidate| candidate.fallback.as_deref());
+        }
+        chain
+    }
 }
 
 pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<SettingsFile, VfsError> {
@@ -53,8 +120,27 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
             Ok([size.0, size.1])
         })
         .transpose()?;
+    let mut flag = |name: &str| -> Result<bool, VfsError> {
+        data.remove(name).map(|value| hiraku_script::hson::from_value::<bool>(value)
+            .map_err(|_| invalid_settings_data(path, format!("`{name}` must be a boolean"))))
+            .transpose().map(Option::unwrap_or_default)
+    };
+    let keyboard_focus = flag("keyboardFocus")?;
+    let gamepad_navigation = match data.remove("gamepadNavigation") {
+        None | Some(hiraku_script::hson::HsonValue::Bool(false)) => None,
+        Some(hiraku_script::hson::HsonValue::Bool(true)) => Some(Default::default()),
+        Some(value) => {
+            let settings: crate::input::HirakuGamepadNavigation = hiraku_script::hson::from_value(value)
+                .map_err(|e| invalid_settings_data(path, format!("invalid `gamepadNavigation`: {e}")))?;
+            if !(settings.stick_threshold > 0. && settings.stick_threshold <= 1.) || settings.repeat_interval_ms == 0 {
+                return Err(invalid_settings_data(path, "`gamepadNavigation` requires 0 < stickThreshold <= 1 and repeatIntervalMs > 0".into()));
+            }
+            Some(settings)
+        }
+    };
+    let user_preferences = take_data_map(&mut data, "userPreferences", path)?.unwrap_or_default();
     let startup = take_data_string(&mut data, "startup", path)?;
-    let backgrounds_dir = take_data_string(&mut data, "backgroundsDir", path)?;
+    let _backgrounds_dir = take_data_string(&mut data, "backgroundsDir", path)?;
     let soundeffects_dir = take_data_string(&mut data, "soundeffectsDir", path)?;
     let bgm_dir = take_data_string(&mut data, "bgmDir", path)?;
     let voice_dir = take_data_string(&mut data, "voiceDir", path)?;
@@ -78,13 +164,23 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
     } else {
         BootSection::default()
     };
+    let localization = data.remove("localization").map(|value| {
+        let settings: LocalizationSettings = hiraku_script::hson::from_value(value)
+            .map_err(|error| invalid_settings_data(path, format!("invalid `localization`: {error}")))?;
+        settings.validate().map_err(|error| invalid_settings_data(path, format!("invalid `localization`: {error}")))?;
+        Ok::<_, VfsError>(settings)
+    }).transpose()?;
 
     ensure_empty_data_map(data, path, "settings")?;
     Ok(SettingsFile {
         canvas_size,
+        keyboard_focus,
+        gamepad_navigation,
+        user_preferences,
         startup,
         fonts,
-        backgrounds_dir,
+        #[cfg(test)]
+        backgrounds_dir: _backgrounds_dir,
         soundeffects_dir,
         bgm_dir,
         voice_dir,
@@ -93,6 +189,7 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
         textures_dir,
         res_root,
         boot,
+        localization,
     })
 }
 
@@ -102,22 +199,18 @@ pub(super) fn take_data_string(
     path: &str,
 ) -> Result<Option<String>, VfsError> {
     data.remove(key)
-        .map(|value| {
-            value
-                .as_str()
-                .map(ToOwned::to_owned)
-                .ok_or_else(|| invalid_settings_data(path, format!("`{key}` must be a string")))
+        .map(|value| match value {
+            hiraku_script::hson::HsonValue::String(text) => Ok(text),
+            _ => Err(invalid_settings_data(path, format!("`{key}` must be a string"))),
         })
         .transpose()
 }
 
 fn take_data_map(data: &mut HsonMap, key: &str, path: &str) -> Result<Option<HsonMap>, VfsError> {
     data.remove(key)
-        .map(|value| {
-            value
-                .as_map()
-                .cloned()
-                .ok_or_else(|| invalid_settings_data(path, format!("`{key}` must be a map")))
+        .map(|value| match value {
+            hiraku_script::hson::HsonValue::Map(map) => Ok(map),
+            _ => Err(invalid_settings_data(path, format!("`{key}` must be a map"))),
         })
         .transpose()
 }
@@ -140,6 +233,20 @@ pub(super) fn ensure_empty_data_map(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gamepad_navigation_defaults_and_record_are_distinct() {
+        let parse = |source| settings_from_data(hiraku_script::hson::from_str(source).unwrap(), "settings.hson");
+        assert!(parse(".{}").unwrap().gamepad_navigation.is_none());
+        assert!(parse(".{gamepadNavigation: false}").unwrap().gamepad_navigation.is_none());
+        let old = parse(".{gamepadNavigation: true}").unwrap().gamepad_navigation.unwrap();
+        assert!(!old.nintendo_confirm_east && !old.left_trigger_confirms);
+        assert_eq!((old.stick_threshold, old.repeat_interval_ms), (0.95, 70));
+        let configured = parse(".{gamepadNavigation: .{nintendoConfirmEast: true, leftTriggerConfirms: true, stickThreshold: 0.5, repeatIntervalMs: 100}}").unwrap().gamepad_navigation.unwrap();
+        assert!(configured.nintendo_confirm_east && configured.left_trigger_confirms);
+        assert_eq!((configured.stick_threshold, configured.repeat_interval_ms), (0.5, 100));
+        assert!(parse(".{gamepadNavigation: .{stickThreshold: 0}}").is_err());
+        assert!(parse(".{gamepadNavigation: .{repeatIntervalMs: 0}}").is_err());
+    }
     #[test]
     fn canvas_size_is_optional_and_requires_two_positive_integer_dimensions() {
         let parse = |source: &str| {
@@ -168,6 +275,26 @@ mod tests {
                     .to_string()
                     .contains("canvasSize")
             );
+        }
+    }
+    #[test]
+    fn localization_declares_original_and_acyclic_declared_fallbacks() {
+        let parse = |source: &str| settings_from_data(hiraku_script::hson::from_str(source).unwrap(), "settings.hson");
+        let settings = parse(r#".{localization: .{original: "ja", languages: [
+            .{id: "ja", name: "日本語"}, .{id: "zh-CN", name: "简体中文"},
+            .{id: "zh-TW", name: "繁體中文", fallback: "zh-CN"}, .{id: "zh-HK", name: "香港", fallback: "zh-TW"},
+        ]}}"#).unwrap().localization.unwrap();
+        assert_eq!(settings.chain("zh-HK"), ["zh-HK", "zh-TW", "zh-CN"]);
+        assert!(settings.chain("ja").is_empty(), "the original language reads script text");
+        for invalid in [
+            r#".{localization: .{original: "en", languages: [.{id: "ja", name: "日本語"}]}}"#,
+            r#".{localization: .{original: "ja", languages: [.{id: "ja", name: "a"}, .{id: "ja", name: "b"}]}}"#,
+            r#".{localization: .{original: "ja", languages: [.{id: "ja", name: "a", fallback: "en"}]}}"#,
+            r#".{localization: .{original: "ja", languages: [.{id: "ja", name: "a"}, .{id: "a", name: "a", fallback: "b"}, .{id: "b", name: "b", fallback: "a"}]}}"#,
+            r#".{localization: .{original: "ja", languages: [.{id: "ja,x", name: "a"}]}}"#,
+            r#".{localization: .{original: "ja", languages: [.{id: "ja", name: "a"}], extra: 1}}"#,
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
         }
     }
 }

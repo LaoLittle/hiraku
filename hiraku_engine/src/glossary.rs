@@ -7,32 +7,38 @@ use crate::{
     vfs::{HdpVfs, VfsError},
 };
 
-pub const DEFAULT_GLOSSARY_PATH: &str = "glossary.hson";
+pub(crate) const DEFAULT_GLOSSARY_PATH: &str = "glossary.hson";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TermId(SymbolId);
+pub(crate) struct TermId(SymbolId);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TermDefinition {
-    pub id: String,
-    pub name: String,
-    pub description: String,
+pub(crate) struct TermDefinition {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) description: String,
 }
 
 #[derive(Clone, Debug, Default, Resource)]
-pub struct TermCatalog {
+pub(crate) struct TermCatalog(Option<std::sync::Arc<TermCatalogData>>);
+
+#[derive(Debug, Default)]
+struct TermCatalogData {
     interner: SymbolInterner,
     terms: Vec<TermDefinition>,
 }
 
 impl TermCatalog {
-    pub fn resolve(&self, id: &str) -> Option<TermId> {
-        self.interner.get(id).map(TermId)
+    pub(crate) fn resolve(&self, id: &str) -> Option<TermId> {
+        self.0.as_ref().and_then(|data| data.interner.get(id)).map(TermId)
     }
 
-    pub fn get(&self, id: TermId) -> Option<&TermDefinition> {
-        self.terms.get(id.0.0 as usize)
+    pub(crate) fn get(&self, id: TermId) -> Option<&TermDefinition> {
+        self.0.as_ref().and_then(|data| data.terms.get(id.0.0 as usize))
     }
+}
+
+impl TermCatalogData {
 
     fn insert(&mut self, term: TermDefinition) -> Result<TermId, GlossaryError> {
         if self.interner.get(&term.id).is_some() {
@@ -46,7 +52,7 @@ impl TermCatalog {
 }
 
 #[derive(Debug, Error)]
-pub enum GlossaryError {
+pub(crate) enum GlossaryError {
     #[error(transparent)]
     Vfs(#[from] VfsError),
     #[error("invalid glossary `{path}`: {message}")]
@@ -55,7 +61,7 @@ pub enum GlossaryError {
     DuplicateTerm(String),
 }
 
-pub fn load_term_catalog(vfs: &HdpVfs) -> Result<TermCatalog, GlossaryError> {
+pub(crate) fn load_term_catalog(vfs: &HdpVfs) -> Result<TermCatalog, GlossaryError> {
     let path = vfs.resolve_path(Some(vfs.settings_path()), DEFAULT_GLOSSARY_PATH);
     if !vfs.exists(&path) {
         return Ok(TermCatalog::default());
@@ -84,7 +90,7 @@ pub(crate) fn parse_term_catalog(path: &str, source: &str) -> Result<TermCatalog
     let HsonValue::Array(terms) = terms else {
         return Err(invalid(path, "`terms` must be a list"));
     };
-    let mut catalog = TermCatalog::default();
+    let mut catalog = TermCatalogData::default();
     for (index, value) in terms.into_iter().enumerate() {
         let HsonValue::Map(mut term) = value else {
             return Err(invalid(
@@ -110,7 +116,8 @@ pub(crate) fn parse_term_catalog(path: &str, source: &str) -> Result<TermCatalog
             description,
         })?;
     }
-    Ok(catalog)
+    Ok(if catalog.terms.is_empty() { TermCatalog::default() }
+        else { TermCatalog(Some(std::sync::Arc::new(catalog))) })
 }
 
 fn take_string(

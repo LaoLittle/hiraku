@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const DOCUMENT_KEY: &str = "profile";
+const DOCUMENT_LIMITS: hiraku_script::bhson::Limits = hiraku_script::bhson::Limits {
+    max_bytes: 16 * 1024 * 1024,
+    max_depth: hiraku_script::bhson::Limits::DEFAULT.max_depth,
+    max_values: 262_144,
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,102 +21,224 @@ struct ProfileDocument {
 }
 
 impl ProfileDocument {
-    fn decode(bytes: Option<&[u8]>) -> Result<Self, StorageError> {
+    fn decode(bytes: Option<&[u8]>) -> Result<Self, String> {
         let Some(bytes) = bytes else {
             return Ok(Self {
                 version: 1,
                 entries: BTreeMap::new(),
             });
         };
-        let document: Self = hiraku_script::bhson::from_slice(bytes)
-            .map_err(|error| StorageError::Corrupt(error.to_string()))?;
+        let document: Self = hiraku_script::bhson::from_slice_with_limits(bytes, DOCUMENT_LIMITS)
+            .map_err(|error| error.to_string())?;
         if document.version != 1 {
-            return Err(StorageError::Corrupt(
-                "unsupported profile document version".into(),
-            ));
+            return Err("unsupported profile document version".into());
         }
         Ok(document)
     }
 
     fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        hiraku_script::bhson::to_vec(self).map_err(|error| StorageError::Corrupt(error.to_string()))
+        hiraku_script::bhson::to_vec_with_limits(self, DOCUMENT_LIMITS)
+            .map_err(|error| StorageError::Corrupt(error.to_string()))
     }
 
+    #[cfg(test)]
     fn insert(&mut self, id: &str, value: HsonValue) -> Result<bool, StorageError> {
         let key = key(id)?;
-        if self.entries.get(&key) == Some(&value) {
+        if self.entries.get(key) == Some(&value) {
             return Ok(false);
         }
-        self.entries.insert(key, value);
+        self.entries.insert(key.to_owned(), value);
         Ok(true)
     }
 }
 
+struct ProfileCache {
+    store: PlatformStorage,
+    stamp: hiraku_storage::CacheStamp,
+    document: Result<ProfileDocument, String>,
+}
+
+static CACHE: std::sync::LazyLock<std::sync::Mutex<Option<ProfileCache>>> =
+    std::sync::LazyLock::new(Default::default);
+static LOAD_GATE: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn with_document<T>(
+    store: PlatformStorage,
+    apply: impl FnOnce(&mut ProfileDocument, &PlatformStorage, &mut hiraku_storage::CacheStamp) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    store.check_available()?;
+    let mut cache = loop {
+        let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+        if cache.as_ref().is_some_and(|cache| cache.stamp == store.cache_stamp()) {
+            break cache;
+        }
+        drop(cache);
+        // Serialize cold loads without making hot readers wait for filesystem
+        // IO or decoding. Recheck after admission and before installation.
+        let _loading = LOAD_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+        let stamp = store.cache_stamp();
+        if cache.as_ref().is_some_and(|cache| cache.stamp == stamp) {
+            break cache;
+        }
+        drop(cache);
+        let document = ProfileDocument::decode(
+            store.read_with_limit(DOCUMENT_KEY, DOCUMENT_LIMITS.max_bytes)?.as_deref(),
+        );
+        let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+        if store.cache_stamp() != stamp { continue; }
+        *cache = Some(ProfileCache { store, stamp, document });
+        break cache;
+    };
+    let cache = cache.as_mut().expect("decoded profile cache");
+    let document = cache.document.as_mut().map_err(|error| StorageError::Corrupt(error.clone()))?;
+    apply(document, &cache.store, &mut cache.stamp)
+}
+
+pub(crate) fn warm() -> Result<(), StorageError> {
+    with_document(backend(), |_, _, _| Ok(()))
+}
+
+/// A UI frame never waits for a writer, a cold read, or document decoding.
+pub(super) fn cached_record(
+    store: &PlatformStorage,
+    id: &str,
+) -> Option<Result<Option<HsonValue>, StorageError>> {
+    let key = match key(id) {
+        Ok(key) => key,
+        Err(error) => return Some(Err(error)),
+    };
+    if let Err(error) = store.check_available() { return Some(Err(error)); }
+    let cache = match CACHE.try_lock() {
+        Ok(cache) => cache,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let cache = cache.as_ref().filter(|cache| cache.stamp == store.cache_stamp())?;
+    Some(cache.document.as_ref()
+        .map(|document| document.entries.get(key).cloned())
+        .map_err(|error| StorageError::Corrupt(error.clone())))
+}
+
+pub(super) fn warm_backend(store: PlatformStorage) -> Result<(), StorageError> {
+    with_document(store, |_, _, _| Ok(()))
+}
+
+/// Observers compare the backend's visible revision, not individual callback
+/// names. Both Story and UI writes pass through the same decoded document.
+pub(crate) fn revision() -> hiraku_storage::CacheStamp {
+    backend().cache_stamp()
+}
+
 fn read_record(id: &str) -> Result<Option<HsonValue>, StorageError> {
     let key = key(id)?;
-    let mut document = ProfileDocument::decode(backend().read(DOCUMENT_KEY)?.as_deref())?;
-    Ok(document.entries.remove(&key))
+    with_document(backend(), |document, _, _| Ok(document.entries.get(key).cloned()))
+}
+
+fn write_cached(
+    document: &mut ProfileDocument,
+    store: &PlatformStorage,
+    stamp: &mut hiraku_storage::CacheStamp,
+    id: &str,
+    value: HsonValue,
+) -> Result<(), StorageError> {
+    let key = key(id)?;
+    if document.entries.get(key) == Some(&value) { return Ok(()); }
+    let previous = document.entries.insert(key.to_owned(), value);
+    let result = document.encode().and_then(|payload| {
+        store.enqueue_generation(vec![hiraku_storage::GenerationRecord {
+            key: DOCUMENT_KEY.into(), extension: "bhson".into(), payload,
+        }]).map(|receipt| receipt.cache_stamp())
+    });
+    match result {
+        Ok(accepted_stamp) => {
+            *stamp = accepted_stamp;
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(previous) = previous { document.entries.insert(key.to_owned(), previous); }
+            else { document.entries.remove(key); }
+            // Keep the prior stamp: uncertain publication must reload the
+            // actual backend, never bless the speculative decoded document.
+            Err(error)
+        }
+    }
 }
 
 fn write_record(id: &str, value: HsonValue) -> Result<(), StorageError> {
     key(id)?;
-    let store = backend();
-    let mut document = ProfileDocument::decode(store.read(DOCUMENT_KEY)?.as_deref())?;
-    if document.insert(id, value)? {
-        // Browser cache publishes this write immediately, so subsequent updates
-        // include pending changes even before the IndexedDB transaction finishes.
-        store.enqueue_generation(vec![hiraku_storage::GenerationRecord {
-            key: DOCUMENT_KEY.into(),
-            extension: "bhson".into(),
-            payload: document.encode()?,
-        }])?;
-    }
-    Ok(())
+    with_document(backend(), |document, store, stamp| write_cached(document, store, stamp, id, value))
 }
 
 pub(super) fn backend() -> PlatformStorage {
-    PlatformStorage::new(
-        super::workspace_base_path().join("profile"),
-        "hiraku.profile.bhson",
-        "bhson",
-    )
+    static BACKEND: std::sync::LazyLock<std::sync::Mutex<Option<(std::path::PathBuf, PlatformStorage)>>> =
+        std::sync::LazyLock::new(Default::default);
+    let root = super::workspace_base_path().join("profile");
+    let mut backend = BACKEND.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((cached_root, store)) = backend.as_ref()
+        && cached_root == &root
+    {
+        return store.clone();
+    }
+    let store = PlatformStorage::new(&root, "hiraku.profile.bhson", "bhson");
+    *backend = Some((root, store.clone()));
+    store
 }
 
-fn key(id: &str) -> Result<String, StorageError> {
+fn key(id: &str) -> Result<&str, StorageError> {
     if id.trim().is_empty() {
         return Err(StorageError::InvalidKey);
     }
-    Ok(id.to_owned())
+    Ok(id)
 }
 
-pub fn read_object(id: &str, symbols: &SymbolManifest) -> Result<Option<Value>, String> {
+pub(crate) fn read_object(id: &str, symbols: &SymbolManifest) -> Result<Option<Value>, String> {
     read_record(id)
         .map_err(|error| error.to_string())?
         .map(|value| hiraku_script::persistence::from_value(value, symbols))
         .transpose()
 }
 
-pub fn write_object(id: &str, value: &Value, symbols: &SymbolManifest) -> Result<(), String> {
+pub(crate) fn write_object(id: &str, value: &Value, symbols: &SymbolManifest) -> Result<(), String> {
     // Fully validate before touching the existing record.
     let value = hiraku_script::persistence::to_value(value, symbols)?;
     write_record(id, value).map_err(|error| error.to_string())
 }
 
-pub fn read_bool(id: &str) -> Result<bool, StorageError> {
+pub(crate) fn read_bool(id: &str) -> Result<bool, StorageError> {
     decode_bool(read_record(id)?)
 }
 
-pub fn write_bool(id: &str, value: bool) -> Result<(), StorageError> {
+pub(crate) fn write_bool(id: &str, value: bool) -> Result<(), StorageError> {
     write_record(id, scalar_record(&Value::Bool(value))?)
 }
 
 /// Missing project-owned counters start at zero, independently of save slots.
-pub fn read_int(id: &str) -> Result<i64, StorageError> {
+pub(crate) fn read_int(id: &str) -> Result<i64, StorageError> {
     decode_int(read_record(id)?)
 }
 
-pub fn write_int(id: &str, value: i64) -> Result<(), StorageError> {
+pub(crate) fn write_int(id: &str, value: i64) -> Result<(), StorageError> {
     write_record(id, scalar_record(&Value::Int(value))?)
+}
+
+/// Sample before presentation; commit only when the conductor leaves the page.
+/// One integer holds 64 flags. Replaying a page does not enqueue another write.
+pub(crate) fn reading_progress(section: &str, index: u32, complete: bool) -> Result<bool, StorageError> {
+    reading_progress_in(backend(), section, index, complete)
+}
+
+fn reading_progress_in(store: PlatformStorage, section: &str, index: u32, complete: bool) -> Result<bool, StorageError> {
+    let index = index.checked_sub(1).ok_or(StorageError::InvalidKey)?;
+    let id = format!("hiraku/read/{section}/{}", index / 64);
+    let mask = 1_i64 << (index % 64);
+    with_document(store, |doc, store, stamp| {
+        let bits = decode_int(doc.entries.get(&id).cloned())?;
+        if bits & mask != 0 { return Ok(true); }
+        if complete { write_cached(doc, store, stamp, &id, scalar_record(&Value::Int(bits | mask))?)?; }
+        Ok(false)
+    })
 }
 
 fn scalar_record(value: &Value) -> Result<HsonValue, StorageError> {
@@ -119,7 +246,7 @@ fn scalar_record(value: &Value) -> Result<HsonValue, StorageError> {
         .map_err(StorageError::Corrupt)
 }
 
-fn decode_int(payload: Option<HsonValue>) -> Result<i64, StorageError> {
+pub(super) fn decode_int(payload: Option<HsonValue>) -> Result<i64, StorageError> {
     let Some(payload) = payload else {
         return Ok(0);
     };
@@ -133,11 +260,11 @@ fn decode_int(payload: Option<HsonValue>) -> Result<i64, StorageError> {
 
 #[cfg(test)]
 fn read_from(store: &impl ByteStorage, id: &str) -> Result<bool, StorageError> {
-    let mut document = ProfileDocument::decode(store.read(DOCUMENT_KEY)?.as_deref())?;
-    decode_bool(document.entries.remove(&key(id)?))
+    let mut document = ProfileDocument::decode(store.read(DOCUMENT_KEY)?.as_deref()).map_err(StorageError::Corrupt)?;
+    decode_bool(document.entries.remove(key(id)?))
 }
 
-fn decode_bool(payload: Option<HsonValue>) -> Result<bool, StorageError> {
+pub(super) fn decode_bool(payload: Option<HsonValue>) -> Result<bool, StorageError> {
     let Some(payload) = payload else {
         return Ok(false);
     };
@@ -154,10 +281,18 @@ fn write_to(store: &impl ByteStorage, id: &str, value: bool) -> Result<(), Stora
     if read_from(store, id)? == value {
         return Ok(());
     }
-    let mut document = ProfileDocument::decode(store.read(DOCUMENT_KEY)?.as_deref())?;
+    let mut document = ProfileDocument::decode(store.read(DOCUMENT_KEY)?.as_deref()).map_err(StorageError::Corrupt)?;
     document.insert(id, scalar_record(&Value::Bool(value))?)?;
     store.write(DOCUMENT_KEY, &document.encode()?)
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "profile_cache_tests.rs"]
+mod cache_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "profile_budget_tests.rs"]
+mod budget_tests;
 
 #[cfg(test)]
 mod tests {
@@ -175,8 +310,9 @@ mod tests {
         }
         let mut registry = NativeRegistry::<Context>::new();
         registry
-            .register_fn(
-                "profile.write",
+            .register_selector_fn(
+                "profile", "write",
+                hiraku_script::NativeEffect::Effect,
                 |context: &mut Context, key: String, value: Value| {
                     let value = hiraku_script::persistence::to_value(&value, &context.symbols)
                         .map_err(NativeError::message)?;
@@ -195,8 +331,9 @@ mod tests {
             )
             .expect("register write");
         registry
-            .register_fn(
-                "profile.read_any",
+            .register_selector_fn(
+                "profile", "read_any",
+                hiraku_script::NativeEffect::Query,
                 |context: &mut Context, key: String, fallback: Value| {
                     let mut document = ProfileDocument::decode(context.bytes.as_deref())
                         .map_err(|error| NativeError::message(error.to_string()))?;
@@ -211,7 +348,7 @@ mod tests {
             )
             .expect("register read");
         registry
-            .register_fn("verify", |_: &mut Context, value: bool| {
+            .register_fn("verify", hiraku_script::NativeEffect::Pure, |_: &mut Context, value: bool| {
                 if value {
                     Ok(())
                 } else {
@@ -264,12 +401,13 @@ mod tests {
     fn object_profile_is_typed_and_independent_of_live_mutations() {
         run_objects(
             r#"
+            import profile.*
             struct Alice { name: String, scores: List<Int>, nickname: String? }
             enum Mood { happy(Int), sad }
             let alice = Alice.{ name: "alice", scores: [1, 2], nickname: null }
-            profile.write("alice", alice)
+            write("alice", alice)
             alice.name = "bob"
-            let restored = profile.read("alice", alice)
+            let restored = read("alice", alice)
             verify(restored.name == "alice")
             verify(restored.scores == [1, 2])
             verify(restored.nickname == null)
@@ -278,6 +416,12 @@ mod tests {
             profile.write("mood", mood)
             let loaded = profile.read("mood", mood)
             verify(when loaded { .happy(n) -> n == 7, .sad -> false })
+            profile.write("duration", 9007199.254740993s)
+            let duration: Duration = profile.read("duration", 0s)
+            verify(duration == 9007199.254740993s)
+            profile.write("durations", .{ values: [-0.000000001s, 0s, 1ms] })
+            let durations = profile.read("durations", .{ values: [0s] })
+            verify(durations.values == [-0.000000001s, 0s, 1ms])
         "#,
         )
         .expect("typed object round trip");
@@ -287,6 +431,7 @@ mod tests {
     fn object_profile_rejects_wrong_schema_and_callbacks() {
         let error = run_objects(
             r#"
+            import profile
             profile.write("alice", "alice")
             let value: Int = profile.read("alice", 0)
         "#,
@@ -301,12 +446,25 @@ mod tests {
         )
         .expect_err("a closure cannot be persisted");
         assert!(error.contains("$.callback"), "{error}");
+        for source in [
+            "import profile\nprofile.write(\"duration\", 1ms)\nlet value: Int = profile.read(\"duration\", 0)",
+            "import profile\nprofile.write(\"duration\", 1ms)\nlet value: Float = profile.read(\"duration\", 0.0)",
+            "import profile\nprofile.write(\"number\", 1)\nlet value: Duration = profile.read(\"number\", 0s)",
+        ] {
+            let error = run_objects(source).expect_err("Duration is not a numeric alias");
+            assert!(error.contains("cast"), "{error}");
+        }
     }
     #[derive(Clone, Default)]
     struct Memory(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>);
     impl ByteStorage for Memory {
-        fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
-            Ok(self.0.lock().expect("test store").get(key).cloned())
+        fn read_with_limit(&self, key: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, StorageError> {
+            self.0.lock().expect("test store").get(key).map(|bytes| {
+                if bytes.len() > max_bytes {
+                    return Err(StorageError::BudgetExceeded { actual_bytes: bytes.len() as u64, max_bytes });
+                }
+                Ok(bytes.clone())
+            }).transpose()
         }
         fn write(&self, key: &str, bytes: &[u8]) -> Result<(), StorageError> {
             self.0
@@ -348,6 +506,7 @@ mod tests {
             Value::String("42".into()),
             Value::Number(42.0),
             Value::UInt(42),
+            Value::Duration(hiraku_script::ScriptDuration::from_nanos(42)),
             Value::Unit,
         ] {
             assert!(decode_int(Some(scalar_record(&value).expect("record"))).is_err());
@@ -403,7 +562,13 @@ mod tests {
             )
             .expect("counter");
         let symbols = hiraku_script::symbol::SymbolManifest::default();
-        let object = Value::Map([("name".into(), Value::String("bob".into()))].into());
+        let durations = [i64::MIN, -1, 0, 1, i64::MAX].map(|nanos| {
+            Value::Duration(hiraku_script::ScriptDuration::from_nanos(nanos))
+        });
+        let object = Value::Map([
+            ("name".into(), Value::String("bob".into())),
+            ("durations".into(), Value::List(durations.to_vec())),
+        ].into());
         let payload =
             hiraku_script::persistence::to_value(&object, &symbols).expect("object payload");
         document
@@ -428,6 +593,14 @@ mod tests {
                 .expect("object"),
             object
         );
+        for value in durations {
+            let payload = scalar_record(&value).expect("portable duration");
+            let bytes = hiraku_script::bhson::to_vec(&payload).expect("duration BHSON");
+            let payload: HsonValue = hiraku_script::bhson::from_slice(&bytes).expect("duration BHSON decode");
+            assert_eq!(hiraku_script::persistence::from_value(payload.clone(), &symbols).unwrap(), value);
+            assert!(decode_int(Some(payload.clone())).is_err());
+            assert!(decode_bool(Some(payload)).is_err());
+        }
         assert!(ProfileDocument::decode(Some(b"bad profile")).is_err());
         assert!(ProfileDocument::decode(Some(b".{ version: 1, entries: .{} }")).is_err());
         assert!(ProfileDocument::decode(Some(b"true")).is_err());

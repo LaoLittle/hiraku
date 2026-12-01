@@ -21,18 +21,18 @@ pub(crate) fn poll_runtime_storage(
     mut previous: Local<Option<RuntimeStorageStatus>>,
     frontend: Option<ResMut<crate::scene::FrontendState>>,
 ) {
+    let preparing_queries = super::ui_queries::poll();
     let status = hiraku_storage::runtime_status();
-    if !matches!(
-        status,
-        RuntimeStorageStatus::Ready | RuntimeStorageStatus::Failed(_)
-    ) {
+    if (preparing_queries || !matches!(status, RuntimeStorageStatus::Ready | RuntimeStorageStatus::Failed(_)))
+        && !hiraku_storage::has_runtime_waker()
+    {
         redraw.request();
     }
     if previous.as_ref() == Some(&status) {
         return;
     }
     if let RuntimeStorageStatus::Failed(error) = &status {
-        error!("persistent storage failed; runtime is paused: {error}");
+        crate::script::emit_script_diagnostic("Persistent storage failed; runtime input is paused", error);
         if let Some(mut frontend) = frontend {
             frontend.notice = Some(format!("Storage failed: {error}"));
         }
