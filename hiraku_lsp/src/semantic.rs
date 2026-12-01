@@ -136,13 +136,16 @@ impl HirPass for TypedCalls {
                         pending.extend(arms.iter().map(|arm| Node::Block(arm.body)));
                     }
                     E::Intrinsic { argument, .. } => pending.push(Node::Expr(argument)),
+                    E::TextTemplate { captures, .. } => {
+                        pending.extend(captures.iter().map(|(_, value)| Node::Expr(value)));
+                    }
                     E::GuardNever(value)
                     | E::UnaryMinus(value)
                     | E::NonNull(value)
                     | E::OptionalSome(value)
                     | E::Cast { value, .. }
                     | E::Member { object: value, .. } => pending.push(Node::Expr(value)),
-                    E::Tuple(values) | E::List(values) | E::Variant { values, .. } => {
+                    E::Tuple(values) | E::List(values) | E::JoinStrings(values) | E::Variant { values, .. } => {
                         pending.extend(values.iter().map(|value| Node::Expr(value)))
                     }
                     E::Map { fields, .. } => {
@@ -212,6 +215,7 @@ pub fn type_name(ty: &T, symbols: &SymbolManifest) -> String {
             .collect::<Vec<_>>()
             .join(" | "),
         T::Record(_) => "record".into(),
+        T::PartialRecord(_) => "partial record".into(),
         T::Binding(ty) => format!("Binding<{}>", type_name(ty, symbols)),
         other => format!("{other:?}"),
     }
@@ -251,6 +255,22 @@ mod tests {
                 .argument("bob.hks", Span::new_with_end(offset, offset + 1))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn string_concatenation_preserves_nested_call_hints() {
+        let source = "fn greet(name: String) -> String { return name }\nlet message = \"Hi \" + greet(\"Alice\") + \"!\"";
+        let mut calls = TypedCalls::default();
+        let manifest = BuiltinManifest::new(std::iter::empty::<(&str, hiraku_script::BuiltinId)>());
+        compile_project_with_policy_and_hir_pass(
+            vec![ScriptSource { path: "greeting.hks".into(), namespace: None, source: source.into() }],
+            &manifest, &ProjectLinkPolicy::default(), &mut calls,
+        ).expect("compile concatenation");
+        let start = source.find("\"Alice\"").unwrap();
+        let hint = calls.argument("greeting.hks", Span::new_with_end(start, start + 7))
+            .expect("nested greeting argument");
+        assert_eq!(hint.parameter.as_deref(), Some("name"));
+        assert_eq!(hint.type_name, "String");
     }
 
     #[test]

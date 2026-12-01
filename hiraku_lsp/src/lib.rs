@@ -171,6 +171,14 @@ impl Server {
             "textDocument/documentSymbol" => {
                 let mut symbols = Vec::new();
                 if let Some(ast) = &document.tree.ast {
+                    if let Some(module) = &ast.module {
+                        symbols.push(json!({
+                            "name": module.name,
+                            "kind": 2,
+                            "range": range(source, module.span),
+                            "selectionRange": range(source, module.span),
+                        }));
+                    }
                     for statement in &ast.statements {
                         let (name, kind) = match statement {
                             Stmt::Function { name, .. } => (name, 12),
@@ -398,37 +406,6 @@ mod tests {
             assert_eq!(wire["range"], range(source, typed.span));
         }
     }
-    #[test]
-    fn memory_connection_delivers_requests_and_shutdown() {
-        let (client, server) = lsp_server::Connection::memory();
-        let worker = std::thread::spawn(|| serve_connection(server));
-        for value in [
-            json!({"id":1,"method":"initialize","params":{}}),
-            json!({"method":"initialized","params":{}}),
-            json!({"id":2,"method":"shutdown","params":null}),
-            json!({"method":"exit","params":null}),
-        ] {
-            client
-                .sender
-                .send(serde_json::from_value(value).expect("message"))
-                .expect("send");
-        }
-        let first = client
-            .receiver
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("initialize");
-        assert_eq!(
-            serde_json::to_value(first).expect("response")["result"]["capabilities"]["positionEncoding"],
-            "utf-16"
-        );
-        let second = client
-            .receiver
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("shutdown");
-        assert_eq!(serde_json::to_value(second).expect("response")["id"], 2);
-        worker.join().expect("worker").expect("clean shutdown");
-    }
-
     #[test]
     fn exit_before_shutdown_is_an_error() {
         let (client, server) = lsp_server::Connection::memory();

@@ -87,11 +87,15 @@ pub fn pack_directory(
     for (script, expressions) in &manifest.conservative {
         eprintln!("[HDP dependencies] {script}: unresolved references {expressions:?} (on-demand)");
     }
-    let encoded = hiraku_script::hson::to_string(&manifest)?;
+    let encoded = hiraku_script::bhson::to_vec_with_limits(&manifest, hiraku_script::bhson::Limits {
+        max_bytes: hiraku_hdp::dependencies::DEPENDENCY_MAX_BYTES,
+        max_values: hiraku_hdp::dependencies::DEPENDENCY_MAX_VALUES,
+        max_depth: hiraku_hdp::dependencies::DEPENDENCY_MAX_DEPTH,
+    })?;
     let mut builder = StreamPackageBuilder::new(options)?;
     builder.add_reader(
         DEPENDENCY_MANIFEST,
-        encoded.as_bytes(),
+        encoded.as_slice(),
         FileOptions {
             bootstrap: true,
             ..Default::default()
@@ -100,7 +104,8 @@ pub fn pack_directory(
     for path in paths {
         builder.add_reader(
             &path,
-            fs::File::open(source.join(&path))?,
+            fs::File::open(source.join(&path))
+                .map_err(|error| format!("opening package input `{path}`: {error}"))?,
             FileOptions {
                 bootstrap: path.ends_with(".hks") || path.ends_with(".hson"),
                 ..Default::default()
@@ -196,12 +201,12 @@ mod tests {
         assert_eq!(
             archive
                 .files()
-                .filter(|p| p.ends_with(".manifest.hson"))
+                .filter(|p| p.ends_with(".manifest.bhson"))
                 .count(),
             1
         );
         let manifest: hiraku_hdp::dependencies::DependencyManifest =
-            hiraku_script::hson::from_slice(
+            hiraku_script::bhson::from_slice(
                 &archive
                     .read_file(DEPENDENCY_MANIFEST)
                     .expect("bootstrap manifest"),

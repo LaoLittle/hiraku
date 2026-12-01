@@ -12,3 +12,5 @@ csv = "1.4.0"
 hiraku-hdp.workspace = true
 hiraku-script.workspace = true
 serde.workspace = true
+hiraku-engine.workspace = true
+hiraku-text.workspace = true
