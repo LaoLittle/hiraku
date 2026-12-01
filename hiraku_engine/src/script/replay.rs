@@ -6,16 +6,15 @@ use crate::state::StoredValue;
 use serde::{Deserialize, Serialize};
 
 mod events;
-pub use events::ReplayEvents;
+pub(crate) use events::ReplayEvents;
 
-pub const JOURNAL_VERSION: u32 = 1;
+pub(crate) const JOURNAL_VERSION: u32 = 6;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum InputKind {
     Native,
     Choice,
     UiResult,
-    UiUnit,
     Navigation,
     Random,
     Time,
@@ -91,19 +90,7 @@ impl ReplayJournal {
     /// Deterministic draw from the saved seed and recorded draw ordinal. Bounds
     /// are half-open. Rejection sampling avoids modulo bias.
     pub fn random_int(&mut self, min: i64, max: i64) -> i64 {
-        let ordinal = self
-            .events
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    ReplayEvent::Input {
-                        kind: InputKind::Random,
-                        ..
-                    }
-                )
-            })
-            .count() as u64;
+        let ordinal = self.events.random_count() as u64;
         let mut attempt = 0u64;
         let width = (max - min) as u64;
         let threshold = width.wrapping_neg() % width;
@@ -145,7 +132,7 @@ impl ReplayJournal {
     }
 
     pub fn dialogue(&mut self, point: &ReplayPoint) -> Result<(), ReplayError> {
-        if let Some(ReplayEvent::Dialogue { count, digest }) = self.events.last_mut() {
+        if let Some((count, digest)) = self.events.last_dialogue_mut() {
             let next = count.checked_add(1).ok_or(ReplayError::Overflow)?;
             let next_digest = extend_digest(digest, point)?;
             *count = next;
@@ -199,7 +186,7 @@ impl ReplayCursor<'_> {
         self.event == self.journal.events.len() && self.dialogue_count == 0
     }
 
-    pub(crate) fn native_inputs(&self, script: &str) -> Vec<(String, StoredValue)> {
+    pub(crate) fn native_inputs(&self) -> Vec<(ReplayPoint, StoredValue)> {
         self.journal
             .events
             .iter()
@@ -209,7 +196,7 @@ impl ReplayCursor<'_> {
                     kind: InputKind::Native,
                     point,
                     value,
-                } if point.script == script => Some((point.signature.clone(), value.clone())),
+                } => Some((point.clone(), value.clone())),
                 _ => None,
             })
             .collect()
@@ -279,20 +266,17 @@ impl ReplayCursor<'_> {
 pub(crate) fn boundary(
     script: &str,
     dialogue: &mut String,
-    event: &super::StoryRuntimeEvent,
+    event: &crate::script::story::StoryRuntimeEvent,
 ) -> Result<Option<ReplayPoint>, String> {
-    use super::{
-        StoryRuntimeEvent as Event,
-        capabilities::{StoryEffect, StoryWait},
-    };
+    use super::{story::StoryRuntimeEvent as Event, capabilities::{StoryEffect, StoryWait}};
     fn encode<T: Serialize>(kind: &str, value: &T) -> Result<String, String> {
         hiraku_script::hson::to_string(value)
             .map(|value| format!("{kind}:{value}"))
             .map_err(|e| e.to_string())
     }
     let value = match event {
-        Event::Effect(StoryEffect::Say { speaker, text }) => {
-            *dialogue = encode("say", &(speaker, text))?;
+        Event::Effect(StoryEffect::Say { speaker, text, new_line, .. }) => {
+            *dialogue = encode(if *new_line { "sayLine" } else { "say" }, &(speaker, text))?;
             None
         }
         Event::Effect(StoryEffect::ContinueDialogue { text }) => {
@@ -306,7 +290,7 @@ pub(crate) fn boundary(
             enabled,
             parameters,
         } => Some(encode("choice", &(prompt, options, enabled, parameters))?),
-        Event::OpenUi { path, arguments } => Some(encode("ui", &(path, arguments))?),
+        Event::OpenUi { target, origin, arguments } => Some(encode("ui", &(target, origin, arguments))?),
         Event::RandomInt { min, max } => Some(encode("random", &(min, max))?),
         _ => None,
     };
@@ -317,99 +301,4 @@ pub(crate) fn boundary(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    fn point(signature: &str) -> ReplayPoint {
-        ReplayPoint {
-            script: "memory://scene.hks".into(),
-            signature: signature.into(),
-        }
-    }
-    #[test]
-    fn ordered_inputs_and_compressed_dialogues_roundtrip() {
-        let mut journal = ReplayJournal::new("memory://entry.hks".into(), 123);
-        journal.input(InputKind::Random, point("rand(0,10)"), StoredValue::Int(3));
-        journal.input(
-            InputKind::Choice,
-            point("alice|bob"),
-            StoredValue::String("bob".into()),
-        );
-        for line in ["a", "b", "c", "d"] {
-            journal.dialogue(&point(line)).expect("record dialogue");
-        }
-        journal.input(InputKind::Time, point("time()"), StoredValue::Float(12.5));
-        journal.complete = true;
-        journal.destination = Some(point("pending choice"));
-        assert_eq!(journal.events.len(), 4);
-        let data = hiraku_script::hson::to_vec(&journal).expect("encode journal");
-        let restored: ReplayJournal =
-            hiraku_script::hson::from_slice(&data).expect("decode journal");
-        assert_eq!(journal, restored);
-        let mut replay = restored.playback().expect("complete history");
-        assert_eq!(
-            replay
-                .input(InputKind::Random, &point("rand(0,10)"))
-                .expect("random"),
-            StoredValue::Int(3)
-        );
-        assert!(replay.input(InputKind::Time, &point("time()")).is_err());
-        assert_eq!(
-            replay
-                .input(InputKind::Choice, &point("alice|bob"))
-                .expect("choice"),
-            StoredValue::String("bob".into())
-        );
-        for line in ["a", "b", "c", "d"] {
-            replay.dialogue(&point(line)).expect("same dialogue");
-        }
-        assert!(replay.finish(&point("pending choice")).is_err());
-        replay
-            .input(InputKind::Time, &point("time()"))
-            .expect("time");
-        replay
-            .finish(&point("pending choice"))
-            .expect("exact destination");
-    }
-
-    #[test]
-    fn random_draws_restore_from_seed_and_recorded_ordinal() {
-        let mut journal = ReplayJournal::new("memory://alice.hks".into(), 42);
-        let mut seen = std::collections::BTreeSet::new();
-        for _ in 0..32 {
-            journal.destination = Some(point("random:2,4"));
-            seen.insert(journal.random_int(2, 4));
-        }
-        assert_eq!(seen, std::collections::BTreeSet::from([2, 3]));
-        let bytes = hiraku_script::hson::to_vec(&journal).expect("journal serializes");
-        let mut restored: ReplayJournal =
-            hiraku_script::hson::from_slice(&bytes).expect("journal restores");
-        for _ in 0..32 {
-            journal.destination = Some(point("random:2,4"));
-            restored.destination = journal.destination.clone();
-            assert_eq!(journal.random_int(2, 4), restored.random_int(2, 4));
-        }
-        assert!(journal.events.iter().all(|event| matches!(
-            event,
-            ReplayEvent::Input {
-                kind: InputKind::Random,
-                ..
-            }
-        )));
-    }
-    #[test]
-    fn changed_dialogue_and_partial_histories_are_not_silently_accepted() {
-        let mut journal = ReplayJournal::new("memory://entry.hks".into(), 0);
-        assert!(matches!(journal.playback(), Err(ReplayError::Incomplete)));
-        journal.dialogue(&point("alice")).expect("record");
-        journal.complete = true;
-        assert!(
-            journal
-                .playback()
-                .expect("history")
-                .dialogue(&point("bob"))
-                .is_err()
-        );
-        journal.version += 1;
-        assert!(matches!(journal.playback(), Err(ReplayError::Version(_))));
-    }
-}
+mod tests ;

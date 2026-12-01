@@ -9,15 +9,20 @@ use crate::state::StoredValue;
 pub struct UiContext {
     story: BTreeMap<String, StoredValue>,
     preferences: crate::storage::UserSettings,
+    pub(crate) current_music: String,
+    fixed_pitch_families: crate::fonts::FamilyCatalog,
+    pub(crate) localization: crate::localization::Localization,
     service_revisions: BTreeMap<&'static str, u64>,
     countdowns: BTreeMap<String, std::time::Duration>,
 }
 
 impl UiContext {
-    pub(crate) fn countdown_remaining(&self, name: &str) -> Option<f64> {
-        self.countdowns
-            .get(name)
-            .map(std::time::Duration::as_secs_f64)
+    pub(crate) fn countdown_remaining(&self, name: &str) -> Result<Option<hiraku_script::ScriptDuration>, hiraku_script::native::NativeError> {
+        self.countdowns.get(name).map(|duration| {
+            i64::try_from(duration.as_nanos())
+                .map(hiraku_script::ScriptDuration::from_nanos)
+                .map_err(|_| hiraku_script::native::NativeError::message("countdown exceeds Duration range"))
+        }).transpose()
     }
 
     pub(crate) fn with_countdowns(
@@ -51,16 +56,26 @@ impl UiContext {
         &self.preferences
     }
 
-    pub fn story_value(&self, key: &str) -> Option<&StoredValue> {
-        let mut segments = key.split('.');
-        let mut value = self.story.get(segments.next()?)?;
-        for segment in segments {
-            let StoredValue::Map(fields) = value else {
-                return None;
-            };
-            value = fields.get(segment)?;
+    pub(crate) fn with_music(mut self, models: &crate::ui::UiModels) -> Self {
+        self.current_music.clone_from(&models.current_music);
+        if let Some(&revision) = models.service_revisions.get("music") { self.service_revisions.insert("music", revision); }
+        self
+    }
+
+    pub(crate) fn with_fonts(mut self, models: &crate::ui::UiModels) -> Self {
+        self.fixed_pitch_families = models.fixed_pitch_families.clone();
+        if let Some(&revision) = models.service_revisions.get("fonts") {
+            self.service_revisions.insert("fonts", revision);
         }
-        Some(value)
+        self
+    }
+
+    pub(crate) fn fixed_pitch_families(&self, sample: &str) -> Vec<String> {
+        crate::fonts::matching(&self.fixed_pitch_families, sample)
+    }
+
+    pub fn story_value(&self, key: &str) -> Option<&StoredValue> {
+        crate::ui::model_value(&self.story, key)
     }
 
     pub(crate) fn story_values(&self) -> &BTreeMap<String, StoredValue> {
@@ -69,7 +84,11 @@ impl UiContext {
 
     pub(crate) fn update_models(&mut self, models: &crate::ui::UiModels) {
         self.service_revisions.clone_from(&models.service_revisions);
+        self.current_music.clone_from(&models.current_music);
+        self.fixed_pitch_families.clone_from(&models.fixed_pitch_families);
+        self.localization.clone_from(&models.localization);
         self.countdowns.clone_from(&models.countdowns);
+        self.preferences.clone_from(&models.preferences);
         self.story.extend(
             models
                 .roots()
@@ -77,6 +96,7 @@ impl UiContext {
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn expand(&self, input: &str) -> Result<String, UiContextError> {
         let mut output = String::new();
         let mut rest = input;
@@ -129,6 +149,7 @@ fn display_value(value: &StoredValue) -> Result<String, UiContextError> {
         StoredValue::Int(value) => Ok(value.to_string()),
         StoredValue::UInt(value) => Ok(value.to_string()),
         StoredValue::Float(value) => Ok(value.to_string()),
+        StoredValue::Duration(value) => Ok(value.to_string()),
         StoredValue::String(value) => Ok(value.clone()),
         StoredValue::Array(_) | StoredValue::Map(_) => Err(UiContextError::Template(
             "array and map story values cannot be interpolated into UI text".to_string(),
@@ -150,19 +171,4 @@ pub struct UiIntent {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn expands_read_only_story_values() {
-        let context = UiContext::new(BTreeMap::from([(
-            "playerName".to_string(),
-            StoredValue::String("alice".to_string()),
-        )]));
-
-        assert_eq!(
-            context.expand("Hello ${playerName}").expect("value exists"),
-            "Hello alice"
-        );
-    }
-}
+mod tests ;

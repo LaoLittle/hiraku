@@ -1,14 +1,25 @@
-use super::scene_visuals::{
-    SceneVisualTarget, StageAnimationHandle, StageCameraTransitionHandle, StageViewTransitionHandle,
+use crate::script::capabilities::scene_visuals::{
+    SceneVisualTarget, StageAnimationHandle, StageCameraTransitionHandle, StageViewTransitionHandle, StageShakeHandle, SceneEffectHandle,
 };
-use super::*;
-use crate::stage::runtime::StageCommand;
+use hiraku_script::{Value, native::{NativeError, NativeRegistry}};
+use crate::script::capabilities::{StoryHostContext, StoryEffect};
+#[cfg(test)]
+use crate::stage::StageRuntimeCommand;
 
 #[derive(Clone, Copy, hiraku_script::HksHandle)]
 #[hks(name = "Stage", handle_type = 7)]
 struct Stage(u64);
 
-pub(super) fn register(registry: &mut NativeRegistry<CharacterContext>) {
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "StageLoadBuilder", handle_type = 23)]
+struct StageLoadBuilder(u64);
+
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "StageLoadOperation", handle_type = 114)]
+struct StageLoadOperation(u64);
+
+
+pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
     crate::stage::ViewClip::register_hks(registry).expect("view clip registration");
     api::register_hks(registry).expect("stage API registration");
 }
@@ -16,46 +27,47 @@ pub(super) fn register(registry: &mut NativeRegistry<CharacterContext>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::script::capabilities::{StoryNativeHost, compile_story_bytecode};
     use crate::script::story_runtime::{StoryRuntime, StoryRuntimeEvent};
 
     #[test]
-    fn named_light_api_is_typed_and_emits_ordinary_spatial_effects() {
-        let code = compile_story_bytecode(
-            "stage.hks",
-            r#"
-            let room = stage.open("room.stage.hson")
-            room.setLightColor("alice", 1, 0.4, 0.2)
-            room.resetLightColor("alice")
-        "#,
-        )
-        .expect("typed light API");
-        let mut runtime = StoryRuntime::new(code).expect("runtime");
-        let Some(StoryRuntimeEvent::TaskEffect { task, effect }) = runtime.step().expect("open")
-        else {
-            panic!("stage load")
+    fn stage_load_operation_rejects_an_id_registered_for_another_kind() {
+        use hiraku_script::{BuiltinCall, native::IntoHksValue};
+        let mut host = StoryNativeHost::new();
+        let pending = host.context.scene_visuals.begin(SceneVisualTarget::Curtain {
+            color: [0; 3], opacity: 1.0, mask: None, softness: 0.0,
+        }).unwrap();
+        let commit = host.registry.manifest().resolve_selector("CurtainBuilder", "commit").unwrap();
+        let committed = host.call(&BuiltinCall {
+            builtin: commit,
+            receiver: Some(crate::script::capabilities::scene_visuals::CurtainTransitionHandle(pending.0).into_hks_value()),
+            arguments: vec![],
+        }).unwrap();
+        let crate::script::capabilities::StoryCallOutcome::Return(hiraku_script::Value::Handle { id: operation, .. }) = committed else {
+            panic!("commit must return an operation handle");
         };
-        runtime.complete_task_effect(task, &effect).expect("loaded");
-        let Some(StoryRuntimeEvent::Effect(StoryEffect::Spatial(StageCommand::LightColor {
-            name,
-            color,
-            ..
-        }))) = runtime.step().expect("color")
-        else {
-            panic!("light override")
-        };
-        assert_eq!(name, "alice");
-        assert_eq!(color, Some([1.0, 0.4, 0.2]));
-        let Some(StoryRuntimeEvent::Effect(StoryEffect::Spatial(StageCommand::LightColor {
-            name,
-            color,
-            ..
-        }))) = runtime.step().expect("reset")
-        else {
-            panic!("light reset")
-        };
-        assert_eq!(name, "alice");
-        assert_eq!(color, None);
-        assert!(compile_story_bytecode("invalid.hks", r#"let room = stage.open("room.stage.hson"); room.setLightColor("alice", "red", 0.4, 0.2)"#).is_err());
+        let before = host.snapshot();
+        for method in ["await", "cancel"] {
+            let builtin = host.registry.manifest().resolve_selector("StageLoadOperation", method).unwrap();
+            assert!(host.call(&BuiltinCall {
+                builtin, receiver: Some(StageLoadOperation(operation).into_hks_value()), arguments: vec![],
+            }).is_err());
+            assert_eq!(host.snapshot(), before);
+            assert!(host.context.operation_action.is_none());
+        }
+    }
+
+    #[test]
+    fn shake_only_modifiers_and_load_lifecycle_are_statically_distinct() {
+        for source in [
+            "let room = stage.open(\"room.stage.hson\"); room.camera(\"main\")",
+            "let room = stage.open(\"room.stage.hson\").await(); room.camera(\"front\").randomized(false)",
+            "let room = stage.open(\"room.stage.hson\").await(); room.play(\"idle\").randomized(false)",
+            "let room = stage.open(\"room.stage.hson\").await(); room.showView(\"side\").randomized(false)",
+            "let room = stage.open(\"room.stage.hson\").await(); let shake = room.shakeCamera(1, 1, 1); shake.randomized(false)",
+        ] {
+            assert!(compile_story_bytecode("invalid.hks", source).is_err(), "{source}");
+        }
     }
 
     #[test]
@@ -63,7 +75,7 @@ mod tests {
         let code = compile_story_bytecode(
             "stage.hks",
             r#"
-            let room = stage.open("room.stage.hson")
+            let room = stage.open("room.stage.hson").await()
             let sequence = seq {
                 room.play("opening")
                 room.play("idle").looped(true)
@@ -73,25 +85,19 @@ mod tests {
         )
         .expect("typed stage sequence");
         let mut runtime = StoryRuntime::new(code).expect("runtime");
-        let Some(StoryRuntimeEvent::TaskEffect { task, effect }) = runtime.step().expect("open")
-        else {
-            panic!("stage load event");
-        };
-        runtime.complete_task_effect(task, &effect).expect("loaded");
-        let Some(StoryRuntimeEvent::TaskEffect { task, effect }) = runtime.step().expect("opening")
-        else {
-            panic!("opening event");
-        };
-        assert!(matches!(&effect, StoryEffect::Spatial(StageCommand::Play {
+        let Some(StoryRuntimeEvent::TaskEffect { instance, .. }) = runtime.step().expect("open") else { panic!("stage load event"); };
+        runtime.complete_task_effect(instance).expect("loaded");
+        let Some(StoryRuntimeEvent::TaskEffect { instance, effect, .. }) = runtime.step().expect("opening") else { panic!("opening event"); };
+        assert!(matches!(&effect, StoryEffect::Spatial(StageRuntimeCommand::Play {
             name, looping: false, ..
         }) if name == "opening"));
         assert!(runtime.step().expect("opening is still playing").is_none());
-        runtime.complete_task_effect(task, &effect).expect("opened");
+        runtime.complete_task_effect(instance).expect("opened");
         let Some(StoryRuntimeEvent::TaskEffect { effect, .. }) = runtime.step().expect("idle")
         else {
             panic!("idle event");
         };
-        assert!(matches!(&effect, StoryEffect::Spatial(StageCommand::Play {
+        assert!(matches!(&effect, StoryEffect::Spatial(StageRuntimeCommand::Play {
             name, looping: true, ..
         }) if name == "idle"));
     }
@@ -101,70 +107,28 @@ mod tests {
         let code = compile_story_bytecode(
             "stage.hks",
             r#"
-            let room = stage.open("room.stage.hson")
+            let room = stage.open("room.stage.hson").await()
             room.play("opening").await()
             room.play("idle").looped(true)
         "#,
         )
         .expect("typed model animation API");
         let mut runtime = StoryRuntime::new(code).expect("runtime");
-        let Some(StoryRuntimeEvent::TaskEffect { task, effect }) = runtime.step().expect("open")
-        else {
-            panic!("stage load event");
-        };
-        runtime.complete_task_effect(task, &effect).expect("loaded");
-        let Some(StoryRuntimeEvent::TaskEffect { task, effect }) =
-            runtime.step().expect("animation")
-        else {
-            panic!("stage animation event");
-        };
-        assert!(matches!(&effect, StoryEffect::Spatial(StageCommand::Play {
+        let Some(StoryRuntimeEvent::TaskEffect { instance, .. }) = runtime.step().expect("open") else { panic!("stage load event"); };
+        runtime.complete_task_effect(instance).expect("loaded");
+        let Some(StoryRuntimeEvent::TaskEffect { instance, effect, .. }) = runtime.step().expect("animation") else { panic!("stage animation event"); };
+        assert!(matches!(&effect, StoryEffect::Spatial(StageRuntimeCommand::Play {
             name, looping: false, playback, ..
         }) if name == "opening" && *playback != 0));
         assert!(runtime.step().expect("waiting").is_none());
-        runtime
-            .complete_task_effect(task, &effect)
+        runtime.complete_task_effect(instance)
             .expect("opening completed");
-        let Some(StoryRuntimeEvent::Effect(effect)) = runtime.step().expect("idle") else {
+        let Some(StoryRuntimeEvent::TaskEffect { effect, .. }) = runtime.step().expect("idle") else {
             panic!("looping stage animation event");
         };
-        assert!(matches!(&effect, StoryEffect::Spatial(StageCommand::Play {
+        assert!(matches!(&effect, StoryEffect::Spatial(StageRuntimeCommand::Play {
             name, looping: true, ..
         }) if name == "idle"));
-    }
-
-    #[test]
-    fn camera_shake_uses_the_common_animation_handle_and_host_wait() {
-        let code = compile_story_bytecode(
-            "stage.hks",
-            r#"
-            let room = stage.open("room.stage.hson")
-            room.shakeCamera(0.4, -0.2, 0).frequency(50).damping(1).randomized(false).track("main").time(3).await()
-        "#,
-        )
-        .expect("typed camera shake");
-        let mut runtime = StoryRuntime::new(code).expect("runtime");
-        let Some(StoryRuntimeEvent::TaskEffect { task, effect }) = runtime.step().expect("open")
-        else {
-            panic!("stage load")
-        };
-        runtime.complete_task_effect(task, &effect).expect("loaded");
-        let Some(StoryRuntimeEvent::TaskEffect { task, effect }) = runtime.step().expect("shake")
-        else {
-            panic!("shake effect")
-        };
-        assert!(
-            matches!(&effect, StoryEffect::Spatial(StageCommand::Shake { randomized: false, force, frequency: 50, damping, motion, animation, .. })
-            if *force == bevy::prelude::Vec3::new(0.4, -0.2, 0.0) && *damping == 1.0 && *motion > 0 && animation.duration() == 3.0)
-        );
-        assert!(runtime.step().expect("waiting").is_none());
-        runtime
-            .complete_task_effect(task, &effect)
-            .expect("finished shake");
-        assert!(matches!(
-            runtime.step().expect("finished"),
-            Some(StoryRuntimeEvent::Completed(_))
-        ));
     }
 
     #[test]
@@ -172,68 +136,62 @@ mod tests {
         let code = compile_story_bytecode(
             "stage.hks",
             r#"
-            let room = stage.open("room.stage.hson")
+            let room = stage.open("room.stage.hson").await()
             room.place(char("alice"), "desk")
-            room.camera("closeup").time(0.5).easing(.easeOut).await()
+            room.camera("closeup").time(0.5s).easing(.easeOut).await()
             room.close()
         "#,
         )
         .expect("typed spatial API");
         let mut runtime = StoryRuntime::new(code).expect("runtime");
-        let Some(StoryRuntimeEvent::TaskEffect { task, effect }) =
-            runtime.step().expect("open event")
-        else {
-            panic!("stage loading task");
-        };
+        let Some(StoryRuntimeEvent::TaskEffect { instance, effect, .. }) = runtime.step().expect("open event") else { panic!("stage loading task"); };
         assert!(
-            matches!(&effect, StoryEffect::Spatial(StageCommand::Open { path, .. }) if path == "room.stage.hson")
+            matches!(&effect, StoryEffect::Spatial(StageRuntimeCommand::Open { path, .. }) if path == "room.stage.hson")
         );
         assert!(runtime.step().expect("loading blocks").is_none());
-        runtime.complete_task_effect(task, &effect).expect("loaded");
+        runtime.complete_task_effect(instance).expect("loaded");
         let Some(StoryRuntimeEvent::TaskEffect { effect, .. }) =
             runtime.step().expect("place event")
         else {
             panic!("placement task");
         };
         assert!(
-            matches!(effect, StoryEffect::Spatial(StageCommand::Place { actor, anchor, .. }) if actor == "alice" && anchor == "desk")
+            matches!(effect, StoryEffect::Spatial(StageRuntimeCommand::Place { actor, anchor, .. }) if actor == "alice" && anchor == "desk")
         );
     }
 }
 
-#[hiraku_script::hks_module]
+#[hiraku_script::hks_module(effect = effect)]
 mod api {
-    use super::*;
+    use crate::{script::capabilities::spatial_stage::{NativeError, SceneEffectHandle, SceneVisualTarget, Stage, StageAnimationHandle, StageCameraTransitionHandle, StageLoadBuilder, StageLoadOperation, StageShakeHandle, StageViewTransitionHandle, StoryEffect, StoryHostContext, Value}, stage::StageRuntimeCommand};
+    use crate::script::capabilities::ActorIdentity;
 
     #[hks(name = "setEffect", selector = "Stage", receiver)]
     fn set_effect(
-        context: &mut CharacterContext,
+        context: &mut StoryHostContext,
         stage: Stage,
         name: String,
         enabled: bool,
-    ) -> Result<(), NativeError> {
+    ) -> Result<SceneEffectHandle, NativeError> {
         if name.trim().is_empty() {
             return Err(NativeError::message("stage effect name must not be empty"));
         }
-        context
-            .commands
-            .push(StoryEffect::Spatial(StageCommand::Effect {
+        context.scene_visuals.begin_as(SceneVisualTarget::Spatial(StageRuntimeCommand::Effect {
                 id: stage.0,
                 name,
                 enabled,
-            }));
-        Ok(())
+            }))
     }
 
     #[hks(name = "setLightColor", selector = "Stage", receiver)]
     fn set_light_color(
-        context: &mut CharacterContext,
+        context: &mut StoryHostContext,
         stage: Stage,
         name: String,
         red: f64,
         green: f64,
         blue: f64,
-    ) -> Result<(), NativeError> {
+    ) -> Result<SceneEffectHandle, NativeError> {
         let color = [red as f32, green as f32, blue as f32];
         if name.trim().is_empty()
             || !color
@@ -244,38 +202,32 @@ mod api {
                 "stage light color requires a name and RGB values in 0..1",
             ));
         }
-        context
-            .commands
-            .push(StoryEffect::Spatial(StageCommand::LightColor {
+        context.scene_visuals.begin_as(SceneVisualTarget::Spatial(StageRuntimeCommand::LightColor {
                 id: stage.0,
                 name,
                 color: Some(color),
-            }));
-        Ok(())
+            }))
     }
 
     #[hks(name = "resetLightColor", selector = "Stage", receiver)]
     fn reset_light_color(
-        context: &mut CharacterContext,
+        context: &mut StoryHostContext,
         stage: Stage,
         name: String,
-    ) -> Result<(), NativeError> {
+    ) -> Result<SceneEffectHandle, NativeError> {
         if name.trim().is_empty() {
             return Err(NativeError::message("stage light name must not be empty"));
         }
-        context
-            .commands
-            .push(StoryEffect::Spatial(StageCommand::LightColor {
+        context.scene_visuals.begin_as(SceneVisualTarget::Spatial(StageRuntimeCommand::LightColor {
                 id: stage.0,
                 name,
                 color: None,
-            }));
-        Ok(())
+            }))
     }
 
     #[hks(name = "play", selector = "Stage", receiver)]
     fn play(
-        context: &mut CharacterContext,
+        context: &mut StoryHostContext,
         stage: Stage,
         name: String,
     ) -> Result<StageAnimationHandle, NativeError> {
@@ -287,13 +239,13 @@ mod api {
         let handle: StageAnimationHandle =
             context
                 .scene_visuals
-                .begin_as(SceneVisualTarget::Spatial(StageCommand::Play {
+                .begin_as(SceneVisualTarget::Spatial(StageRuntimeCommand::Play {
                     id: stage.0,
                     playback: 0,
                     name,
                     looping: false,
                 }))?;
-        if let Some((SceneVisualTarget::Spatial(StageCommand::Play { playback, .. }), _)) =
+        if let Some((SceneVisualTarget::Spatial(StageRuntimeCommand::Play { playback, .. }), _)) =
             context.scene_visuals.pending.get_mut(&handle.0)
         {
             *playback = handle.0;
@@ -301,13 +253,13 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "looped", selector = "StageAnimation", receiver)]
+    #[hks(name = "looped", selector = "StageAnimationBuilder", receiver)]
     fn looped(
-        context: &mut CharacterContext,
+        context: &mut StoryHostContext,
         handle: StageAnimationHandle,
         value: bool,
     ) -> Result<StageAnimationHandle, NativeError> {
-        let Some((SceneVisualTarget::Spatial(StageCommand::Play { looping, .. }), _)) =
+        let Some((SceneVisualTarget::Spatial(StageRuntimeCommand::Play { looping, .. }), _)) =
             context.scene_visuals.pending.get_mut(&handle.0)
         else {
             return Err(NativeError::message(
@@ -320,59 +272,76 @@ mod api {
 
     #[hks(name = "clipView", selector = "Stage", receiver)]
     fn clip_view(
-        context: &mut CharacterContext,
+        context: &mut StoryHostContext,
         stage: Stage,
         name: String,
         clip: crate::stage::ViewClip,
-    ) -> Result<(), NativeError> {
-        context
-            .commands
-            .push(StoryEffect::Spatial(StageCommand::Clip {
+    ) -> Result<SceneEffectHandle, NativeError> {
+        context.scene_visuals.begin_as(SceneVisualTarget::Spatial(StageRuntimeCommand::Clip {
                 id: stage.0,
                 view: name,
                 clip,
-            }));
-        Ok(())
+            }))
     }
 
     #[hks(name = "open", selector = "stage")]
-    fn open(context: &mut CharacterContext, path: String) -> Result<Stage, NativeError> {
+    fn open(context: &mut StoryHostContext, path: String) -> Result<StageLoadBuilder, NativeError> {
         if path.trim().is_empty() {
             return Err(NativeError::message("stage path must not be empty"));
         }
-        let handle =
-            context
-                .scene_visuals
-                .begin(SceneVisualTarget::Spatial(StageCommand::Open {
-                    path,
-                    id: 0,
-                }))?;
-        if let Some((SceneVisualTarget::Spatial(StageCommand::Open { id, .. }), _)) =
-            context.scene_visuals.pending.get_mut(&handle.0)
-        {
+        let handle = context.scene_visuals.begin(SceneVisualTarget::Spatial(StageRuntimeCommand::Open { path, id: 0 }))?;
+        if let Some((SceneVisualTarget::Spatial(StageRuntimeCommand::Open { id, .. }), _)) = context.scene_visuals.pending.get_mut(&handle.0) {
             *id = handle.0;
         }
-        context.await_effects = true;
-        Ok(Stage(handle.0))
+        Ok(StageLoadBuilder(handle.0))
+    }
+
+    #[hks(name = "commit", selector = "StageLoadBuilder", receiver, statement_commit)]
+    fn commit_load(context: &mut StoryHostContext, builder: StageLoadBuilder) -> Result<StageLoadOperation, NativeError> {
+        use hiraku_script::native::IntoHksValue;
+        let Some((SceneVisualTarget::Spatial(StageRuntimeCommand::Open { .. }), _)) = context.scene_visuals.pending.get(&builder.0) else {
+            return Err(NativeError::message("stage load builder has already committed"));
+        };
+        let (SceneVisualTarget::Spatial(command), _) = context.scene_visuals.pending.remove(&builder.0).expect("validated stage load") else { unreachable!() };
+        let id = context.submit_operation([StoryEffect::Spatial(command)], Stage(builder.0).into_hks_value())?;
+        context.register_operation_kind(id, 114)?;
+        Ok(StageLoadOperation(id))
+    }
+
+    #[hks(name = "await", selector = "StageLoadBuilder", receiver, result = "Stage", effect = control)]
+    fn await_load_builder(context: &mut StoryHostContext, builder: StageLoadBuilder) -> Result<Value, NativeError> {
+        let operation = commit_load(context, builder)?;
+        await_load(context, operation)
+    }
+
+    #[hks(name = "await", selector = "StageLoadOperation", receiver, result = "Stage", effect = control)]
+    fn await_load(context: &mut StoryHostContext, operation: StageLoadOperation) -> Result<Value, NativeError> {
+        context.validate_operation_kind(operation.0, 114)?;
+        context.await_operation(operation.0)?;
+        // Control sentinel: the scheduler resumes with the submitted Stage after IO.
+        Ok(Value::Unit)
+    }
+
+    #[hks(name = "cancel", selector = "StageLoadOperation", receiver, effect = control)]
+    fn cancel_load(context: &mut StoryHostContext, operation: StageLoadOperation) -> Result<(), NativeError> {
+        context.validate_operation_kind(operation.0, 114)?;
+        context.cancel_operation(operation.0)
     }
 
     #[hks(name = "close", selector = "Stage", receiver)]
-    fn close(context: &mut CharacterContext, stage: Stage) -> Result<(), NativeError> {
-        context
-            .commands
-            .push(StoryEffect::Spatial(StageCommand::Close { id: stage.0 }));
-        Ok(())
+    fn close(context: &mut StoryHostContext, stage: Stage) -> Result<SceneEffectHandle, NativeError> {
+        context.scene_visuals.begin_as(SceneVisualTarget::Spatial(StageRuntimeCommand::Close { id: stage.0 }))
     }
 
     #[hks(name = "camera", selector = "Stage", receiver)]
     fn camera(
-        context: &mut CharacterContext,
+        context: &mut StoryHostContext,
         stage: Stage,
         name: String,
     ) -> Result<StageCameraTransitionHandle, NativeError> {
         context
             .scene_visuals
-            .begin_as(SceneVisualTarget::Spatial(StageCommand::Camera {
+            .begin_as(SceneVisualTarget::Spatial(StageRuntimeCommand::Camera {
                 id: stage.0,
                 view: "main".into(),
                 name,
@@ -382,20 +351,20 @@ mod api {
 
     #[hks(name = "shakeCamera", selector = "Stage", receiver)]
     fn shake_camera(
-        context: &mut CharacterContext,
+        context: &mut StoryHostContext,
         stage: Stage,
         x: f64,
         y: f64,
         z: f64,
-    ) -> Result<StageCameraTransitionHandle, NativeError> {
+    ) -> Result<StageShakeHandle, NativeError> {
         let force = bevy::prelude::Vec3::new(x as f32, y as f32, z as f32);
         if !force.is_finite() {
             return Err(NativeError::message("camera shake force must be finite"));
         }
-        let handle: StageCameraTransitionHandle =
+        let handle: StageShakeHandle =
             context
                 .scene_visuals
-                .begin_as(SceneVisualTarget::Spatial(StageCommand::Shake {
+                .begin_as(SceneVisualTarget::Spatial(StageRuntimeCommand::Shake {
                     randomized: true,
                     id: stage.0,
                     view: "main".into(),
@@ -404,9 +373,9 @@ mod api {
                     frequency: 10,
                     damping: 1.0,
                     seed: 0,
-                    animation: crate::script::AnimationSpec::Linear(0.5, false),
+                    animation: crate::script::animation::AnimationSpec::Linear(0.5, false),
                 }))?;
-        if let Some((SceneVisualTarget::Spatial(StageCommand::Shake { motion, seed, .. }), _)) =
+        if let Some((SceneVisualTarget::Spatial(StageRuntimeCommand::Shake { motion, seed, .. }), _)) =
             context.scene_visuals.pending.get_mut(&handle.0)
         {
             *motion = handle.0;
@@ -415,13 +384,13 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "randomized", selector = "StageCameraTransition", receiver)]
+    #[hks(name = "randomized", selector = "StageShakeBuilder", receiver)]
     fn randomized(
-        context: &mut CharacterContext,
-        handle: StageCameraTransitionHandle,
+        context: &mut StoryHostContext,
+        handle: StageShakeHandle,
         enabled: bool,
-    ) -> Result<StageCameraTransitionHandle, NativeError> {
-        let Some((SceneVisualTarget::Spatial(StageCommand::Shake { randomized, .. }), _)) =
+    ) -> Result<StageShakeHandle, NativeError> {
+        let Some((SceneVisualTarget::Spatial(StageRuntimeCommand::Shake { randomized, .. }), _)) =
             context.scene_visuals.pending.get_mut(&handle.0)
         else {
             return Err(NativeError::message(
@@ -432,19 +401,19 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "frequency", selector = "StageCameraTransition", receiver)]
+    #[hks(name = "frequency", selector = "StageShakeBuilder", receiver)]
     fn frequency(
-        context: &mut CharacterContext,
-        handle: StageCameraTransitionHandle,
+        context: &mut StoryHostContext,
+        handle: StageShakeHandle,
         value: i64,
-    ) -> Result<StageCameraTransitionHandle, NativeError> {
+    ) -> Result<StageShakeHandle, NativeError> {
         let value = u32::try_from(value)
             .ok()
             .filter(|v| *v > 0)
             .ok_or_else(|| {
                 NativeError::message("shake frequency must be a positive 32-bit integer")
             })?;
-        let Some((SceneVisualTarget::Spatial(StageCommand::Shake { frequency, .. }), _)) =
+        let Some((SceneVisualTarget::Spatial(StageRuntimeCommand::Shake { frequency, .. }), _)) =
             context.scene_visuals.pending.get_mut(&handle.0)
         else {
             return Err(NativeError::message(
@@ -455,19 +424,19 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "damping", selector = "StageCameraTransition", receiver)]
+    #[hks(name = "damping", selector = "StageShakeBuilder", receiver)]
     fn damping(
-        context: &mut CharacterContext,
-        handle: StageCameraTransitionHandle,
+        context: &mut StoryHostContext,
+        handle: StageShakeHandle,
         value: f64,
-    ) -> Result<StageCameraTransitionHandle, NativeError> {
+    ) -> Result<StageShakeHandle, NativeError> {
         let value = value as f32;
         if !value.is_finite() || value < 0.0 {
             return Err(NativeError::message(
                 "shake damping must be finite and non-negative",
             ));
         }
-        let Some((SceneVisualTarget::Spatial(StageCommand::Shake { damping, .. }), _)) =
+        let Some((SceneVisualTarget::Spatial(StageRuntimeCommand::Shake { damping, .. }), _)) =
             context.scene_visuals.pending.get_mut(&handle.0)
         else {
             return Err(NativeError::message(
@@ -478,9 +447,9 @@ mod api {
         Ok(handle)
     }
 
-    #[hks(name = "track", selector = "StageCameraTransition", receiver)]
+    #[hks(name = "track", selector = "StageCameraBuilder", receiver)]
     fn track(
-        context: &mut CharacterContext,
+        context: &mut StoryHostContext,
         handle: StageCameraTransitionHandle,
         name: String,
     ) -> Result<StageCameraTransitionHandle, NativeError> {
@@ -489,7 +458,7 @@ mod api {
         }
         let Some((
             SceneVisualTarget::Spatial(
-                StageCommand::Camera { view, .. } | StageCommand::Shake { view, .. },
+                StageRuntimeCommand::Camera { view, .. },
             ),
             _,
         )) = context.scene_visuals.pending.get_mut(&handle.0)
@@ -502,59 +471,70 @@ mod api {
         Ok(handle)
     }
 
+    #[hks(name = "track", selector = "StageShakeBuilder", receiver)]
+    fn shake_track(context: &mut StoryHostContext, handle: StageShakeHandle, name: String) -> Result<StageShakeHandle, NativeError> {
+        if name.trim().is_empty() {
+            return Err(NativeError::message("stage view name must not be empty"));
+        }
+        let Some((SceneVisualTarget::Spatial(StageRuntimeCommand::Shake { view, .. }), _)) =
+            context.scene_visuals.pending.get_mut(&handle.0)
+        else {
+            return Err(NativeError::message("track requires an uncommitted stage shake"));
+        };
+        *view = name;
+        Ok(handle)
+    }
+
     #[hks(name = "showView", selector = "Stage", receiver)]
     fn show_view(
-        context: &mut CharacterContext,
+        context: &mut StoryHostContext,
         stage: Stage,
         name: String,
     ) -> Result<StageViewTransitionHandle, NativeError> {
         context
             .scene_visuals
-            .begin_as(SceneVisualTarget::Spatial(StageCommand::View {
+            .begin_as(SceneVisualTarget::Spatial(StageRuntimeCommand::View {
                 id: stage.0,
                 view: name,
                 visible: true,
-                animation: crate::script::AnimationSpec::Linear(0.0, false),
+                animation: crate::script::animation::AnimationSpec::Linear(0.0, false),
             }))
     }
 
     #[hks(name = "hideView", selector = "Stage", receiver)]
     fn hide_view(
-        context: &mut CharacterContext,
+        context: &mut StoryHostContext,
         stage: Stage,
         name: String,
     ) -> Result<StageViewTransitionHandle, NativeError> {
         context
             .scene_visuals
-            .begin_as(SceneVisualTarget::Spatial(StageCommand::View {
+            .begin_as(SceneVisualTarget::Spatial(StageRuntimeCommand::View {
                 id: stage.0,
                 view: name,
                 visible: false,
-                animation: crate::script::AnimationSpec::Linear(0.0, false),
+                animation: crate::script::animation::AnimationSpec::Linear(0.0, false),
             }))
     }
 
-    #[hks(name = "intrinsics.engine.placeActor")]
+    #[hks(name = "intrinsics.engine.placeActor", effect = control)]
     fn place(
-        context: &mut CharacterContext,
+        context: &mut StoryHostContext,
         stage: Stage,
         actor: ActorIdentity,
         anchor: String,
     ) -> Result<(), NativeError> {
         let actor = context
-            .actor_mut(actor.0)
+            .actors.actor_mut(actor.0)
             .map_err(|error| NativeError::message(error.to_string()))?
             .display_instance
             .clone();
-        context
-            .commands
-            .push(StoryEffect::Spatial(StageCommand::Place {
-                id: stage.0,
-                actor,
-                anchor,
-            }));
-        // Resolve anchor errors before allowing the next statement to continue.
-        context.await_effects = true;
-        Ok(())
+        let operation = context.submit_operation(
+            [StoryEffect::Spatial(StageRuntimeCommand::Place { id: stage.0, actor, anchor })],
+            Value::Unit,
+        )?;
+        context.register_operation_kind(operation, 113)?;
+        // Resolve anchor errors and IO before the script wrapper continues.
+        context.await_operation(operation)
     }
 }

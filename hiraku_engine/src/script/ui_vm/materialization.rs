@@ -1,0 +1,1127 @@
+use crate::script::ui_vm::evaluation::{
+    closure_children, closure_children_with_args, context_globals_matching, evaluate_binding_value,
+    reactive_binding, stored_to_hks,
+};
+use crate::script::ui_vm::registration::{assign_ui_position, assign_ui_size, finite_f32};
+use crate::script::ui_vm::{
+    UiDraft, UiDraftKind, UiNodeHandle, UiPosition, UiSize, UiVmContext, UiVmError, UiVoidCallable,
+    resolve_ui_text,
+};
+use crate::state::StoredValue;
+use crate::texture::TextureCatalog;
+use crate::ui::{
+    BarNode, ButtonNode, ContainerNode, PropertyComputation, ScreenImageButtonNode,
+    ScreenImageNode, ScreenLayout, ScreenNode, ScreenSpec, ScreenTexture, ScrollableNode,
+    SpacerNode, TextNode, ToggleNode, UiCallback,
+};
+use hiraku_script::native::{FromHksValue, HksBindable, HksCallable, IntoHksValue, NativeRegistry};
+use hiraku_script::{ScriptType, TextTemplate, Value};
+use std::collections::BTreeMap;
+
+pub(crate) fn materialize_screen(
+    root: UiNodeHandle,
+    program: &hiraku_script::LinkedProgram,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+    textures: &TextureCatalog,
+) -> Result<ScreenSpec, UiVmError> {
+    let mut draft = context
+        .nodes
+        .get(&root.0)
+        .cloned()
+        .ok_or_else(|| UiVmError::Invalid("UI root handle no longer exists".into()))?;
+    if !matches!(draft.kind, UiDraftKind::Screen) {
+        return Err(UiVmError::Invalid(
+            "a UI document root must be screen { ... } or canvas { ... }".into(),
+        ));
+    }
+    resolve_draft_layout(&mut draft, program, registry, context)?;
+    let child_handles = closure_children(draft.content, program, registry, context)?;
+    let children = child_handles
+        .into_iter()
+        .map(|child| materialize_node(child, program, registry, context, textures))
+        .collect::<Result<Vec<_>, _>>()?;
+    let background_texture = draft
+        .background_texture
+        .as_deref()
+        .map(|name| resolve_texture(textures, name))
+        .transpose()?;
+    if let Some(handler) = &draft.on_update {
+        validate_input_handler(handler, &ScriptType::Duration, program)?;
+    }
+    Ok(ScreenSpec {
+        overlay_order: draft.overlay_order,
+        horizontal_focus: draft.horizontal_focus,
+        confirm_on_faces: draft.confirm_on_faces,
+        on_update: draft
+            .on_update
+            .map(|handler| ui_callback(handler, program, context)),
+        on_advance: draft
+            .on_advance
+            .map(|handler| ui_callback(handler, program, context)),
+        shortcuts: (!draft.shortcuts.is_empty()).then(|| crate::input::shortcut::Bindings::new(
+            draft.shortcuts.into_iter().map(|(key, handler)| (key, ui_callback(handler, program, context))),
+        )),
+        on_back: draft
+            .on_back
+            .map(|handler| ui_callback(handler, program, context)),
+        on_two_finger_tap: draft.on_two_finger_tap.map(|handler| ui_callback(handler, program, context)),
+        on_three_finger_press: draft.on_three_finger_press.map(|handler| ui_callback(handler, program, context)),
+        on_swipe: draft.on_swipe.map(|handlers| Box::new((*handlers).map(|handler| {
+            handler.map(|handler| ui_callback(handler, program, context))
+        }))),
+        allowed_overlays: draft.allowed_overlays,
+        timers_paused: draft.timers_paused,
+        fade_duration: draft.fade_duration,
+        content_fade_duration: draft.content_fade_duration,
+        pauses_scene: draft.pauses_scene,
+        timers: draft
+            .timers
+            .into_iter()
+            .map(|(seconds, handler)| (seconds, ui_callback(handler, program, context)))
+            .collect(),
+        composition: None,
+        layout: draft.layout.clone(),
+        title: None,
+        panel: draft.panel,
+        width: draft.layout.width,
+        background_texture,
+        xalign: if draft.panel || draft.centered {
+            0.5
+        } else {
+            0.0
+        },
+        yalign: if draft.panel || draft.centered {
+            0.5
+        } else {
+            0.0
+        },
+        padding: draft.padding,
+        gap: draft.gap,
+        overlay: draft.overlay,
+        background: draft.surface,
+        border: None,
+        children,
+    })
+}
+
+fn disable_choice_buttons(node: &mut ScreenNode) {
+    match node {
+        ScreenNode::Button(button) => {
+            button.enabled = false;
+            button.enabled_binding = None;
+            button.reactive_enabled = None;
+        }
+        ScreenNode::ImageButton(button) => {
+            button.enabled = false;
+            button.enabled_binding = None;
+            button.reactive_enabled = None;
+        }
+        ScreenNode::Column(container) | ScreenNode::Row(container) => {
+            for child in &mut container.children {
+                disable_choice_buttons(child);
+            }
+        }
+        ScreenNode::Scrollable(container) => {
+            for child in &mut container.children {
+                disable_choice_buttons(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ui_callback(
+    handler: HksCallable,
+    program: &hiraku_script::LinkedProgram,
+    context: &UiVmContext,
+) -> UiCallback {
+    let mut required_globals: std::collections::BTreeSet<_> = context
+        .owned_globals
+        .union(&context.library_names)
+        .cloned()
+        .collect();
+    let owner = match handler.value() {
+        Value::Function { module, .. } | Value::Closure { module, .. } => module.unwrap_or(0),
+        _ => 0,
+    };
+    let dependencies = program
+        .modules
+        .get(owner as usize)
+        .map(|module| module.initialization_order.as_ref())
+        .unwrap_or(&[]);
+    for module in program
+        .modules
+        .iter()
+        .filter(|module| module.id.0 == owner || dependencies.contains(&module.id))
+    {
+        for instruction in module
+            .bytecode
+            .instructions
+            .iter()
+            .chain(
+                module
+                    .bytecode
+                    .functions()
+                    .iter()
+                    .flat_map(|function| &function.instructions),
+            )
+            .chain(
+                module
+                    .bytecode
+                    .regions
+                    .iter()
+                    .flat_map(|region| &region.instructions),
+            )
+        {
+            let global = match instruction {
+                hiraku_script::Instruction::LoadGlobal { global, .. }
+                | hiraku_script::Instruction::StoreGlobal { global, .. }
+                | hiraku_script::Instruction::GlobalInitialized { global, .. } => *global,
+                _ => continue,
+            };
+            if let Some(name) = module.bytecode.global_name(global) {
+                required_globals.insert(name.to_owned());
+            }
+        }
+    }
+    UiCallback {
+        modifiers: Default::default(),
+        dispatch_time: hiraku_script::ScriptDuration::ZERO,
+        owned_globals: context
+            .owned_globals
+            .union(&context.library_names)
+            .cloned()
+            .collect(),
+        initialized_modules: context.initialized_modules.clone(),
+        program: program.clone(),
+        callable: std::sync::Arc::new(handler.into_value()),
+        globals: std::sync::Arc::new(context_globals_matching(context, |name| {
+            required_globals.contains(name)
+        })),
+        required_globals: std::sync::Arc::new(required_globals),
+        origin: context.navigation_origin.clone(),
+        role_codec: context.role_codec,
+    }
+}
+
+fn input_value<T: IntoHksValue + hiraku_script::native::HksScriptType>(
+    value: HksBindable<T>,
+    program: &hiraku_script::LinkedProgram,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+) -> Result<(Value, Option<PropertyComputation>), UiVmError> {
+    match value {
+        HksBindable::Value(value) => Ok((value.into_hks_value(), None)),
+        HksBindable::Binding(binding) => {
+            let reactive = reactive_binding(&binding, program, context, registry);
+            let value = evaluate_binding_value(&reactive, registry, context)?;
+            Ok((value, Some(reactive)))
+        }
+    }
+}
+
+fn input_node(
+    draft: &UiDraft,
+    kind: crate::ui::InputKind,
+    value: Value,
+    reactive_value: Option<PropertyComputation>,
+    program: &hiraku_script::LinkedProgram,
+    context: &UiVmContext,
+    registry: &NativeRegistry<UiVmContext>,
+) -> Result<ScreenNode, UiVmError> {
+    let expected = match kind {
+        crate::ui::InputKind::Checkbox => ScriptType::Bool,
+        crate::ui::InputKind::Slider { .. } => ScriptType::Float,
+        crate::ui::InputKind::TextInput { .. } => ScriptType::String,
+    };
+    for handler in [&draft.on_change, &draft.on_commit].into_iter().flatten() {
+        validate_input_handler(handler, &expected, program)?;
+    }
+    let value = match (&kind, value) {
+        (crate::ui::InputKind::Checkbox, Value::Bool(value)) => StoredValue::Bool(value),
+        (crate::ui::InputKind::Slider { min, max, .. }, Value::Number(value)) if value.is_finite() => {
+            StoredValue::Float(value.clamp(*min, *max))
+        }
+        (crate::ui::InputKind::TextInput { .. }, Value::String(value)) => {
+            StoredValue::String(value)
+        }
+        _ => {
+            return Err(UiVmError::Invalid(format!(
+                "input value requires {expected:?}; numeric values must be finite"
+            )));
+        }
+    };
+    Ok(ScreenNode::Input(crate::ui::InputNode {
+        slider_skin: None,
+        kind,
+        value,
+        enabled: draft.enabled,
+        reactive_enabled: draft
+            .enabled_binding
+            .as_ref()
+            .map(|binding| reactive_binding(binding, program, context, registry)),
+        layout: draft.layout.clone(),
+        text_size: draft.text_size,
+        text_color: draft.text_color,
+        background: draft.surface,
+        reactive_value,
+        on_change: draft
+            .on_change
+            .clone()
+            .map(|handler| ui_callback(handler, program, context)),
+        on_commit: draft
+            .on_commit
+            .clone()
+            .map(|handler| ui_callback(handler, program, context)),
+    }))
+}
+
+fn validate_input_handler(
+    handler: &HksCallable,
+    expected: &ScriptType,
+    program: &hiraku_script::LinkedProgram,
+) -> Result<(), UiVmError> {
+    let signature = callable_signature(handler, program);
+    if signature.is_some_and(|signature| {
+        signature.parameters == [expected.clone()]
+            && matches!(signature.result, ScriptType::Unit | ScriptType::Never)
+    }) {
+        return Ok(());
+    }
+    Err(UiVmError::Invalid(format!(
+        "input handler requires ({expected:?}) -> Unit; annotate the callback parameter, for example {{ value: {expected:?} -> ... }}"
+    )))
+}
+
+fn callable_signature<'a>(
+    handler: &HksCallable,
+    program: &'a hiraku_script::LinkedProgram,
+) -> Option<&'a hiraku_script::FunctionSignature> {
+    match handler.value() {
+        Value::Closure {
+            module: Some(module),
+            region,
+            ..
+        } => program
+            .modules
+            .get(*module as usize)
+            .and_then(|module| module.execution_bytecode().regions.get(*region as usize))
+            .map(|region| &region.signature),
+        Value::Function {
+            module: Some(module),
+            symbol,
+        } => program
+            .modules
+            .get(*module as usize)
+            .and_then(|module| {
+                let code = module.execution_bytecode();
+                code.function_index(*symbol)
+                    .map(|index| &code.functions()[index])
+            })
+            .map(|function| &function.signature),
+        _ => None,
+    }
+}
+
+fn resolve_draft_layout(
+    draft: &mut UiDraft,
+    program: &hiraku_script::LinkedProgram,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+) -> Result<(), UiVmError> {
+    for (size, binding) in [
+        (
+            true,
+            draft
+                .size_binding
+                .as_ref()
+                .map(|binding| reactive_binding(binding, program, context, registry)),
+        ),
+        (
+            false,
+            draft
+                .position_binding
+                .as_ref()
+                .map(|binding| reactive_binding(binding, program, context, registry)),
+        ),
+    ] {
+        if let Some(binding) = binding {
+            let value = evaluate_binding_value(&binding, registry, context)?;
+            if size {
+                let width = (draft.layout.width, draft.layout.width_percent);
+                assign_ui_size(
+                    &mut draft.layout,
+                    UiSize::from_hks_value(&value)
+                        .map_err(|e| UiVmError::Invalid(e.to_string()))?,
+                )
+                .map_err(|e| UiVmError::Invalid(e.to_string()))?;
+                if draft.size_width_override {
+                    draft.layout.width = width.0;
+                    draft.layout.width_percent = width.1;
+                }
+                draft.layout.size_width_override = draft.size_width_override;
+                draft.layout.reactive_size = Some(Box::new(binding));
+            } else {
+                assign_ui_position(
+                    &mut draft.layout,
+                    UiPosition::from_hks_value(&value)
+                        .map_err(|e| UiVmError::Invalid(e.to_string()))?,
+                )
+                .map_err(|e| UiVmError::Invalid(e.to_string()))?;
+                draft.layout.reactive_position = Some(Box::new(binding));
+            }
+        }
+    }
+    draft.layout.hidden = !draft.visible;
+    draft.layout.animation = draft.animation;
+    draft.layout.phase_animation = draft.phase_animation.clone();
+    if draft.layout.hover_offset.is_some() && draft.phase_animation.is_some() {
+        return Err(UiVmError::Invalid(
+            "hoverOffset and a phase animation require separate nested nodes".into(),
+        ));
+    }
+    if draft.layout.hover_offset.is_some()
+        && draft.animation.is_some_and(|animation| animation.repeats())
+    {
+        return Err(UiVmError::Invalid(
+            "hoverOffset requires a non-repeating transition".into(),
+        ));
+    }
+    if let Some(binding) = &draft.hover_active {
+        let reactive = reactive_binding(binding, program, context, registry);
+        let value = evaluate_binding_value(&reactive, registry, context)?;
+        draft.layout.hover_active =
+            bool::from_hks_value(&value).map_err(|error| UiVmError::Invalid(error.to_string()))?;
+        draft.layout.reactive_hover_active = Some(reactive);
+    }
+    if let Some(binding) = &draft.text_reveal {
+        let reactive = reactive_binding(binding, program, context, registry);
+        let value = evaluate_binding_value(&reactive, registry, context)?;
+        draft.layout.text_reveal = Some(
+            u32::try_from(
+                i64::from_hks_value(&value)
+                    .map_err(|error| UiVmError::Invalid(error.to_string()))?,
+            )
+            .map_err(|_| {
+                UiVmError::Invalid("reveal count must fit a nonnegative 32-bit integer".into())
+            })?,
+        );
+        draft.layout.reactive_text_reveal = Some(reactive);
+    }
+    draft.layout.visible_binding = None;
+    let control = matches!(draft.kind, UiDraftKind::Button(_) | UiDraftKind::Toggle(_)
+        | UiDraftKind::Checkbox(_) | UiDraftKind::TextInput(_) | UiDraftKind::Slider(..));
+    let mut hover_enabled = None;
+    if let Some(binding) = &draft.enabled_binding {
+        let reactive = reactive_binding(binding, program, context, registry);
+        let value = evaluate_binding_value(&reactive, registry, context)?;
+        draft.enabled =
+            bool::from_hks_value(&value).map_err(|error| UiVmError::Invalid(error.to_string()))?;
+        // Controls already have a live enabled model. Decorative hit regions
+        // need their own predicate without becoming a clickable control.
+        if draft.on_hover_change.is_some() && !control {
+            hover_enabled = Some(Box::new(reactive));
+        }
+    }
+    if let Some(handler) = draft.on_hover_change.take() {
+        validate_input_handler(&handler, &ScriptType::Bool, program)?;
+        let site = crate::ui::UiNodeOrigin::of(handler.value())
+            .ok_or_else(|| UiVmError::Invalid("hover handler requires a linked callable".into()))?;
+        let count = context.hover_sites.entry(site).or_default();
+        let occurrence = *count;
+        *count += 1;
+        draft.layout.on_hover_change = Some(Box::new(crate::ui::HoverHandler {
+            site, occurrence, callback: ui_callback(handler, program, context),
+            mask: draft.hover_mask.take(),
+            enabled: control || draft.enabled, reactive_enabled: hover_enabled,
+        }));
+    }
+    if let Some(binding) = &draft.visible_binding {
+        let reactive = reactive_binding(binding, program, context, registry);
+        let value = evaluate_binding_value(&reactive, registry, context)?;
+        draft.layout.hidden =
+            !bool::from_hks_value(&value).map_err(|error| UiVmError::Invalid(error.to_string()))?;
+        draft.layout.reactive_visibility = Some(reactive);
+    }
+    Ok(())
+}
+
+fn materialize_node(
+    handle: UiNodeHandle,
+    program: &hiraku_script::LinkedProgram,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+    textures: &TextureCatalog,
+) -> Result<ScreenNode, UiVmError> {
+    let mut draft = context
+        .nodes
+        .get(&handle.0)
+        .cloned()
+        .ok_or_else(|| UiVmError::Invalid(format!("unknown UiNode handle {}", handle.0)))?;
+    resolve_draft_layout(&mut draft, program, registry, context)?;
+    match draft.kind {
+        UiDraftKind::Checkbox(ref value) => {
+            let (value, reactive_value) = input_value(value.clone(), program, registry, context)?;
+            input_node(
+                &draft,
+                crate::ui::InputKind::Checkbox,
+                value,
+                reactive_value,
+                program,
+                context,
+                registry,
+            )
+        }
+        UiDraftKind::Slider(ref value, min, max, vertical) => {
+            let (value, reactive_value) = input_value(value.clone(), program, registry, context)?;
+            let mut node = input_node(
+                &draft,
+                crate::ui::InputKind::Slider { min, max, vertical },
+                value,
+                reactive_value,
+                program,
+                context,
+                registry,
+            )?;
+            if let ScreenNode::Input(input) = &mut node {
+                input.slider_skin = draft
+                    .slider_skin
+                    .as_ref()
+                    .map(|(track, fill, thumb)| {
+                        let resolve = |name: &str| resolve_texture(textures, name);
+                        Ok::<_, UiVmError>((
+                            track.as_deref().map(resolve).transpose()?,
+                            fill.as_deref().map(resolve).transpose()?,
+                            resolve(thumb)?,
+                        ))
+                    })
+                    .transpose()?;
+            }
+            Ok(node)
+        }
+        UiDraftKind::TextInput(ref value) => {
+            let (value, reactive_value) = input_value(value.clone(), program, registry, context)?;
+            input_node(
+                &draft,
+                crate::ui::InputKind::TextInput {
+                    placeholder: draft.placeholder.clone().unwrap_or_default(),
+                },
+                value,
+                reactive_value,
+                program,
+                context,
+                registry,
+            )
+        }
+        UiDraftKind::Screen => Err(UiVmError::Invalid(
+            "screen nodes may only appear at the document root".into(),
+        )),
+        UiDraftKind::Image(path) => {
+            let mut layout = draft.layout;
+            if let Some(shader) = &mut layout.shader {
+                if layout.keyframes.is_empty() && layout.track.is_none() {
+                    return Err(UiVmError::Invalid(
+                        "shader images require a keyframe timeline".into(),
+                    ));
+                }
+                for key in &mut shader.textures {
+                    let texture = resolve_texture(textures, key)?;
+                    if texture.rect.is_some() {
+                        return Err(UiVmError::Invalid(
+                            "shader auxiliary textures must be whole textures".into(),
+                        ));
+                    }
+                    *key = texture.path;
+                }
+            }
+            let texture = resolve_texture(textures, &path)?;
+            if (layout.shader.is_some()
+                || layout.track.is_some()
+                || layout.keyframes.iter().any(|key| {
+                    matches!(
+                        key,
+                        crate::ui::UiKeyframe::Quad(..) | crate::ui::UiKeyframe::QuadStepAlpha(..)
+                    )
+                }))
+                && layout.flip_x
+            {
+                return Err(UiVmError::Invalid("projected shader tracks require unflipped images; encode reflection in quad axes".into()));
+            }
+            let placeholder = draft.placeholder.as_deref()
+                .map(|name| resolve_texture(textures, name))
+                .transpose()?;
+            Ok(ScreenNode::Image(ScreenImageNode { texture, placeholder, layout }))
+        }
+        UiDraftKind::Text(binding) => {
+            let mut layout = draft.layout.clone();
+            if let Some(underline) = &mut layout.text_underline {
+                underline.texture = resolve_texture(textures, &underline.texture.path)?;
+            }
+            let (text, reactive) = match binding {
+                HksBindable::Value(value) => (resolve_ui_text(value, context)?, None),
+                HksBindable::Binding(binding) => {
+                    let reactive = reactive_binding(&binding, program, context, registry);
+                    let value = evaluate_binding_value(&reactive, registry, context)?;
+                    let value = TextTemplate::from_hks_value(&value)
+                        .map_err(|error| UiVmError::Invalid(error.to_string()))?;
+                    (resolve_ui_text(value, context)?, Some(reactive))
+                }
+            };
+            let is_template = reactive.is_none() && text.contains("${");
+            let text = if is_template {
+                context
+                    .values
+                    .expand_binding(&text)
+                    .map_err(|error| UiVmError::Invalid(error.to_string()))?
+            } else {
+                text
+            };
+            hiraku_text::parse(&text).map_err(|error| UiVmError::Invalid(error.to_string()))?;
+            Ok(ScreenNode::Text(TextNode {
+                binding: is_template.then(|| text.clone()),
+                reactive_text: if is_template { None } else { reactive },
+                text,
+                size: draft.text_size.unwrap_or(28.0),
+                color: draft.text_color,
+                align: draft.text_align,
+                layout,
+            }))
+        }
+        UiDraftKind::Term(term) => {
+            let definition = context
+                .terms
+                .get(term)
+                .ok_or_else(|| UiVmError::Invalid("interned term no longer exists".into()))?;
+            Ok(ScreenNode::Text(TextNode {
+                text: definition.name.clone(),
+                binding: None,
+                reactive_text: None,
+                size: 28.0,
+                color: None,
+                align: None,
+                layout: draft.layout,
+            }))
+        }
+        UiDraftKind::Spacer => Ok(ScreenNode::Spacer(SpacerNode {
+            width: draft.layout.width.unwrap_or(0.0),
+            height: draft.layout.height.unwrap_or(0.0),
+            layout: draft.layout,
+        })),
+        UiDraftKind::Progress { value, min, max } => {
+            let (value, reactive) = match value {
+                HksBindable::Value(value) => (value, None),
+                HksBindable::Binding(binding) => {
+                    let reactive = reactive_binding(&binding, program, context, registry);
+                    let value = evaluate_binding_value(&reactive, registry, context)?;
+                    let value = f64::from_hks_value(&value)
+                        .map_err(|error| UiVmError::Invalid(error.to_string()))?;
+                    (value, Some(reactive))
+                }
+            };
+            Ok(ScreenNode::Bar(BarNode {
+                value: finite_f32(value, "progress value")
+                    .map_err(|error| UiVmError::Invalid(error.to_string()))?,
+                binding: None,
+                reactive_value: reactive,
+                min,
+                max,
+                width: draft.layout.width.unwrap_or(320.0),
+                height: draft.layout.height.unwrap_or(18.0),
+                background: None,
+                fill: None,
+                border: None,
+                layout: draft.layout,
+            }))
+        }
+        UiDraftKind::Scrollable => {
+            let origin = draft
+                .content
+                .as_ref()
+                .and_then(|content| crate::ui::UiNodeOrigin::of(content.0.value()));
+            let child_handles = closure_children(draft.content, program, registry, context)?;
+            let children = child_handles
+                .into_iter()
+                .map(|child| materialize_node(child, program, registry, context, textures))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ScreenNode::Scrollable(ScrollableNode {
+                origin,
+                children,
+                speed: draft.scroll_speed,
+                default_scroll_anchor: draft.default_scroll_anchor,
+                layout: draft.layout,
+            }))
+        }
+        UiDraftKind::Toggle(value) => {
+            let reactive_enabled = draft
+                .enabled_binding
+                .as_ref()
+                .map(|binding| reactive_binding(binding, program, context, registry));
+            let enabled = if let Some(binding) = &reactive_enabled {
+                bool::from_hks_value(&evaluate_binding_value(binding, registry, context)?)
+                    .map_err(|error| UiVmError::Invalid(error.to_string()))?
+            } else {
+                draft.enabled
+            };
+            if let Some(handler) = &draft.on_change {
+                validate_input_handler(handler, &ScriptType::Bool, program)?;
+            }
+            let (value, reactive_value) = input_value(value, program, registry, context)?;
+            let value = bool::from_hks_value(&value)
+                .map_err(|error| UiVmError::Invalid(error.to_string()))?;
+            let normal_handles = closure_children(draft.content, program, registry, context)?;
+            let checked_handles = closure_children(draft.checked, program, registry, context)?;
+            let [normal_handle] = normal_handles.as_slice() else {
+                return Err(UiVmError::Invalid(
+                    "toggle content must produce exactly one image node".into(),
+                ));
+            };
+            let normal = materialize_node(*normal_handle, program, registry, context, textures)?;
+            let ScreenNode::Image(mut unchecked) = normal else {
+                return Err(UiVmError::Invalid(
+                    "toggle content must produce image(...)".into(),
+                ));
+            };
+            let mut checked = match checked_handles.as_slice() {
+                [] => unchecked.clone(),
+                [handle] => {
+                    let checked = materialize_node(*handle, program, registry, context, textures)?;
+                    let ScreenNode::Image(checked) = checked else {
+                        return Err(UiVmError::Invalid(
+                            "checked content must produce image(...)".into(),
+                        ));
+                    };
+                    checked
+                }
+                _ => {
+                    return Err(UiVmError::Invalid(
+                        "checked content must produce at most one image node".into(),
+                    ));
+                }
+            };
+            let visual_hover = [unchecked.layout.on_hover_change.take(), checked.layout.on_hover_change.take()];
+            unchecked.layout.on_hover_change = draft.layout.on_hover_change;
+            Ok(ScreenNode::Toggle(ToggleNode {
+                enabled,
+                reactive_enabled,
+                unchecked,
+                checked,
+                visual_hover,
+                value,
+                reactive_value,
+                on_change: draft
+                    .on_change
+                    .map(|handler| ui_callback(handler, program, context)),
+            }))
+        }
+        UiDraftKind::ChoiceOptions(renderer) => {
+            let arity =
+                callable_signature(&renderer, program).map(|signature| signature.parameters.len());
+            if !matches!(arity, Some(2 | 3)) {
+                return Err(UiVmError::Invalid("choiceOptions requires (index: Int, label: String) or (index: Int, label: String, parameters: T)".into()));
+            }
+            let parameters = context
+                .values
+                .story_values()
+                .get("choice")
+                .and_then(|choice| match choice {
+                    StoredValue::Map(fields) => fields.get("parameters"),
+                    _ => None,
+                })
+                .and_then(|value| match value {
+                    StoredValue::Map(values) => Some(values.clone()),
+                    _ => None,
+                });
+            let enabled = context
+                .values
+                .story_values()
+                .get("choice")
+                .and_then(|choice| match choice {
+                    StoredValue::Map(fields) => fields.get("enabled"),
+                    _ => None,
+                })
+                .and_then(|value| match value {
+                    StoredValue::Array(values) => Some(values.clone()),
+                    _ => None,
+                });
+            let options = context
+                .values
+                .story_values()
+                .get("choice")
+                .and_then(|choice| match choice {
+                    StoredValue::Map(fields) => fields.get("options"),
+                    _ => None,
+                })
+                .and_then(|options| match options {
+                    StoredValue::Array(options) => Some(options.clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    UiVmError::Invalid(
+                        "choiceOptions requires the engine-owned choice.options model".into(),
+                    )
+                })?;
+            let mut children = Vec::with_capacity(options.len());
+            for (index, option) in options.into_iter().enumerate() {
+                let StoredValue::String(label) = option else {
+                    return Err(UiVmError::Invalid(
+                        "choice.options entries must be strings".into(),
+                    ));
+                };
+                let mut arguments = vec![Value::Int(index as i64), Value::String(label)];
+                if arity == Some(3) {
+                    let value = parameters.as_ref().and_then(|values| values.get(&index.to_string()))
+                        .ok_or_else(|| UiVmError::Invalid(format!("choice option {index} is missing .params(value), required by its three-parameter UI renderer")))?;
+                    arguments.push(stored_to_hks(value));
+                }
+                let rendered = closure_children_with_args(
+                    renderer.clone(),
+                    arguments,
+                    program,
+                    registry,
+                    context,
+                )?;
+                if rendered.len() != 1 {
+                    return Err(UiVmError::Invalid(
+                        "choice option renderer must return exactly one UiNode".into(),
+                    ));
+                }
+                let mut node = materialize_node(rendered[0], program, registry, context, textures)?;
+                if enabled.as_ref().and_then(|values| values.get(index))
+                    == Some(&StoredValue::Bool(false))
+                {
+                    disable_choice_buttons(&mut node);
+                }
+                children.push(node);
+            }
+            Ok(ScreenNode::Column(ContainerNode {
+                gap: draft.gap,
+                padding: draft.padding,
+                background: draft.surface,
+                border: None,
+                justify: draft.centered.then(|| "center".into()),
+                align_items: Some(if draft.centered { "center" } else { "stretch" }.into()),
+                layout: draft.layout,
+                children,
+            }))
+        }
+        UiDraftKind::Column | UiDraftKind::Row => {
+            let row = matches!(draft.kind, UiDraftKind::Row);
+            let child_handles = closure_children(draft.content, program, registry, context)?;
+            let children = child_handles
+                .into_iter()
+                .map(|child| materialize_node(child, program, registry, context, textures))
+                .collect::<Result<Vec<_>, _>>()?;
+            let container = ContainerNode {
+                gap: draft.gap,
+                padding: draft.padding,
+                background: draft.surface,
+                border: None,
+                justify: draft.centered.then(|| "center".into()),
+                align_items: draft.centered.then(|| "center".into()),
+                layout: draft.layout,
+                children,
+            };
+            Ok(if row {
+                ScreenNode::Row(container)
+            } else {
+                ScreenNode::Column(container)
+            })
+        }
+        UiDraftKind::Button(_) => materialize_button(draft, program, registry, context, textures),
+    }
+}
+
+fn materialize_button_state(
+    content: Option<UiVoidCallable>,
+    state: &str,
+    program: &hiraku_script::LinkedProgram,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+    textures: &TextureCatalog,
+) -> Result<Option<ScreenNode>, UiVmError> {
+    let Some(content) = content else {
+        return Ok(None);
+    };
+    let handles = closure_children(Some(content), program, registry, context)?;
+    if handles.is_empty() && state == "hovered" {
+        return Ok(None);
+    }
+    let [handle] = handles.as_slice() else {
+        return Err(UiVmError::Invalid(format!(
+            "{state} content must produce exactly one node"
+        )));
+    };
+    materialize_node(*handle, program, registry, context, textures).map(Some)
+}
+
+// Keep the large button variants out of every recursive container stack frame.
+#[inline(never)]
+fn materialize_button(
+    mut draft: UiDraft,
+    program: &hiraku_script::LinkedProgram,
+    registry: &NativeRegistry<UiVmContext>,
+    context: &mut UiVmContext,
+    textures: &TextureCatalog,
+) -> Result<ScreenNode, UiVmError> {
+    let UiDraftKind::Button(value) = draft.kind else {
+        unreachable!("button materializer requires a button draft");
+    };
+    if let Some(handler) = &draft.on_pressed_change {
+        validate_input_handler(handler, &ScriptType::Bool, program)?;
+        draft.layout.on_pressed_change =
+            Some(Box::new(ui_callback(handler.clone(), program, context)));
+    }
+    let on_click = draft
+        .on_click
+        .map(|closure| ui_callback(closure.0, program, context));
+    let (enabled, reactive_enabled) = if let Some(binding) = &draft.enabled_binding {
+        let reactive = reactive_binding(binding, program, context, registry);
+        let value = evaluate_binding_value(&reactive, registry, context)?;
+        let enabled =
+            bool::from_hks_value(&value).map_err(|error| UiVmError::Invalid(error.to_string()))?;
+        (enabled, Some(reactive))
+    } else {
+        (draft.enabled, None)
+    };
+    let normal_handles = closure_children(draft.content, program, registry, context)?;
+    if normal_handles.len() != 1 {
+        return Err(UiVmError::Invalid(format!(
+            "button content must produce exactly one text, image, row, column, or spacer node, got {}",
+            normal_handles.len()
+        )));
+    }
+    let normal = materialize_node(normal_handles[0], program, registry, context, textures)?;
+    let hovered = materialize_button_state(
+        draft.hovered,
+        "hovered",
+        program,
+        registry,
+        context,
+        textures,
+    )?;
+    let pressed = materialize_button_state(
+        draft.pressed,
+        "pressed",
+        program,
+        registry,
+        context,
+        textures,
+    )?;
+    let compact_image = |node: &ScreenNode| {
+        matches!(node, ScreenNode::Image(image) if image.layout.on_hover_change.is_none()
+            && (image.placeholder.is_none() || (image.layout.shader.is_none() && image.layout.track.is_none() && image.layout.keyframes.is_empty())))
+    };
+    let image_states = compact_image(&normal)
+        && hovered.as_ref().is_none_or(compact_image)
+        && pressed.as_ref().is_none_or(compact_image);
+    let has_states = hovered.is_some() || pressed.is_some();
+    let value = if matches!(&value, Value::Unit) {
+        None
+    } else {
+        Some(stored_value(value)?)
+    };
+    match normal {
+        normal @ (ScreenNode::Text(_)
+        | ScreenNode::Column(_)
+        | ScreenNode::Row(_)
+        | ScreenNode::Spacer(_)
+        | ScreenNode::Image(_))
+            if !image_states =>
+        {
+            let mut layout = draft.layout;
+            let (text, size, align, children, text_color) = match normal {
+                content if has_states => (String::new(), 16.0, None, vec![content], None),
+                ScreenNode::Text(mut text)
+                    if text.reactive_text.is_some()
+                        || text.binding.is_some()
+                        || text.layout.on_hover_change.is_some()
+                        || text.layout.text_reveal.is_some()
+                        || text.layout.reactive_text_reveal.is_some() =>
+                {
+                    text.align = Some(text.align.or(draft.text_align).unwrap_or(0.5));
+                    (
+                        text.text.clone(),
+                        text.size,
+                        text.align,
+                        vec![ScreenNode::Text(text)],
+                        None,
+                    )
+                }
+                ScreenNode::Text(text) => {
+                    layout.line_height = text.layout.line_height;
+                    layout.text_shadow = layout.text_shadow.or(text.layout.text_shadow);
+                    layout.font_family = layout.font_family.or(text.layout.font_family);
+                    (text.text, text.size, text.align, Vec::new(), text.color)
+                }
+                content => (String::new(), 16.0, None, vec![content], None),
+            };
+            let custom_content =
+                !children.is_empty() && !matches!(children.first(), Some(ScreenNode::Text(_)));
+            Ok(ScreenNode::Button(ButtonNode {
+                hovered_when_disabled: draft.hovered_when_disabled,
+                children,
+                hovered_content: hovered.map(Box::new),
+                pressed_content: pressed.map(Box::new),
+                text,
+                value,
+                on_click,
+                enabled,
+                enabled_binding: None,
+                reactive_enabled,
+                size,
+                color: text_color,
+                hovered_color: None,
+                pressed_color: None,
+                insensitive_color: None,
+                background: draft.surface.or(custom_content.then_some([0.0; 4])),
+                border: custom_content.then_some([0.0; 4]),
+                hovered_background: draft
+                    .hovered_surface
+                    .or(draft.surface)
+                    .or(custom_content.then_some([0.0; 4])),
+                pressed_background: draft
+                    .hovered_surface
+                    .or(draft.surface)
+                    .or(custom_content.then_some([0.0; 4])),
+                background_texture: draft
+                    .button_background_texture
+                    .as_deref()
+                    .map(|name| resolve_texture(textures, name))
+                    .transpose()?,
+                hovered_background_texture: draft
+                    .button_hovered_background_texture
+                    .as_deref()
+                    .map(|name| resolve_texture(textures, name))
+                    .transpose()?,
+                hover_scale: draft.hover_scale,
+                press_scale: draft.press_scale,
+                align,
+                padding_x: custom_content.then_some(0.0),
+                padding_y: custom_content.then_some(0.0),
+                border_width: custom_content.then_some(0.0),
+                radius: custom_content.then_some(0.0),
+                layout,
+            }))
+        }
+        ScreenNode::Image(image) => {
+            let mut pressed = pressed.and_then(|node| match node {
+                ScreenNode::Image(image) => Some(image),
+                _ => None,
+            });
+            let (hovered_texture, hovered_layout, hovered_placeholder) = match hovered {
+                Some(ScreenNode::Image(image)) => (Some(image.texture), Some(image.layout), image.placeholder),
+                _ => (None, None, None),
+            };
+            let placeholders = [image.placeholder, hovered_placeholder, pressed.as_mut().and_then(|image| image.placeholder.take())];
+            let mut layout = image_button_layout(image.layout, &draft.layout);
+            layout.on_hover_change = draft.layout.on_hover_change.take();
+            layout.on_pressed_change = draft.layout.on_pressed_change.take();
+            Ok(ScreenNode::ImageButton(ScreenImageButtonNode {
+                placeholders: placeholders.iter().any(Option::is_some).then(|| Box::new(placeholders)),
+                pressed_texture: pressed.as_ref().map(|image| image.texture.clone()),
+                pressed_layout: pressed
+                    .map(|image| image_button_layout(image.layout, &draft.layout)),
+                texture: image.texture,
+                hovered_texture,
+                hovered_layout: hovered_layout
+                    .map(|layout| image_button_layout(layout, &draft.layout)),
+                hover_scale: draft.hover_scale,
+                press_scale: draft.press_scale,
+                value,
+                on_click,
+                enabled,
+                enabled_binding: None,
+                reactive_enabled,
+                hovered_when_disabled: draft.hovered_when_disabled,
+                layout,
+            }))
+        }
+        _ => Err(UiVmError::Invalid(
+            "button content must be text(...), image(...), row {...}, column {...}, or spacer(...)"
+                .into(),
+        )),
+    }
+}
+
+/// The compact image-button representation must retain the outer button's
+/// placement. Explicit button dimensions/insets override the image defaults.
+fn image_button_layout(mut image: ScreenLayout, button: &ScreenLayout) -> ScreenLayout {
+    if button.reactive_size.is_some() {
+        image.reactive_size = button.reactive_size.clone();
+        image.size_width_override = button.size_width_override;
+    }
+    if button.reactive_position.is_some() {
+        image.reactive_position = button.reactive_position.clone();
+    }
+    if button.fit_content {
+        image.fit_content = true;
+        image.width = None;
+        image.width_percent = None;
+        image.height = None;
+        image.height_percent = None;
+    }
+    macro_rules! dimension {
+        ($px:ident, $percent:ident) => {
+            if button.$px.is_some() || button.$percent.is_some() {
+                image.$px = button.$px;
+                image.$percent = button.$percent;
+            }
+        };
+    }
+    dimension!(width, width_percent);
+    dimension!(height, height_percent);
+    dimension!(left, left_percent);
+    dimension!(right, right_percent);
+    dimension!(top, top_percent);
+    dimension!(bottom, bottom_percent);
+    image.min_width = button.min_width.or(image.min_width);
+    image.hover_brightness = button.hover_brightness.or(image.hover_brightness);
+    image.hidden |= button.hidden;
+    image.clip |= button.clip;
+    image
+}
+
+fn stored_value(value: Value) -> Result<StoredValue, UiVmError> {
+    match value {
+        Value::Bool(value) => Ok(StoredValue::Bool(value)),
+        Value::Int(value) => Ok(StoredValue::Int(value)),
+        Value::UInt(value) => Ok(StoredValue::UInt(value)),
+        Value::Number(value) => Ok(StoredValue::Float(value)),
+        Value::Duration(value) => Ok(StoredValue::Duration(value)),
+        Value::String(value) | Value::Symbol(value) => Ok(StoredValue::String(value)),
+        Value::List(values) | Value::Tuple(values) => values
+            .into_iter()
+            .map(stored_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map(StoredValue::Array),
+        Value::Map(values) => values
+            .into_iter()
+            .map(|(key, value)| Ok((key, stored_value(value)?)))
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .map(StoredValue::Map),
+        _ => Err(UiVmError::Invalid(
+            "button values must be persistable HKS values".into(),
+        )),
+    }
+}
+
+pub(crate) fn resolve_texture(
+    textures: &TextureCatalog,
+    name: &str,
+) -> Result<ScreenTexture, UiVmError> {
+    if let Some(slot) = name.strip_prefix("save-thumbnail://") {
+        hiraku_storage::validate_key(slot).map_err(|e| UiVmError::Invalid(e.to_string()))?;
+        return Ok(ScreenTexture {
+            path: name.into(),
+            rect: None,
+        });
+    }
+    let texture = textures
+        .resolve(name)
+        .ok_or_else(|| UiVmError::Invalid(format!("texture `{name}` is not defined")))?;
+    Ok(ScreenTexture {
+        path: texture.path.clone(),
+        rect: texture.rect,
+    })
+}

@@ -1,44 +1,98 @@
-use hiraku_script::{TemplateError, Value, Vm, runtime::TemplateValue};
-use hiraku_text::template::{Template, TextSnapshot, TextValue};
+use hiraku_script::{Value, runtime::TemplateValue};
+use hiraku_text::{TextError, template::{LocalizableText, Template, TextSnapshot, TextValue}};
 use std::sync::Arc;
 
+pub(super) fn register_markup<C: 'static>(registry: &mut hiraku_script::native::NativeRegistry<C>) {
+    use hiraku_script::{FunctionSignature, NativeEffect, ScriptType, native::NativeError};
+    let id = registry.register_selector_raw_fn("richText", "literal", NativeEffect::Pure, |_, call| {
+        let [text] = call.arguments.as_slice() else {
+            return Err(NativeError::Arity { expected: 1, actual: call.arguments.len() });
+        };
+        let Value::String(text) = &text.value else {
+            return Err(NativeError::TypeMismatch("string"));
+        };
+        Ok(Value::String(hiraku_text::literal(text)))
+    }).expect("rich text literal constructor");
+    registry.set_signature(id, FunctionSignature {
+        receiver: None, parameters: vec![ScriptType::String], variadic: None, result: ScriptType::String,
+    }).expect("rich text literal signature");
+    let id = registry.register_selector_raw_fn("richText", "withFamily", NativeEffect::Pure, |_, call| {
+        let [family, body] = call.arguments.as_slice() else {
+            return Err(NativeError::Arity { expected: 2, actual: call.arguments.len() });
+        };
+        let (Value::String(family), Value::String(body)) = (&family.value, &body.value) else {
+            return Err(NativeError::TypeMismatch("two strings"));
+        };
+        Ok(Value::String(hiraku_text::with_family(family, body)))
+    }).expect("rich text family constructor");
+    registry.set_signature(id, FunctionSignature {
+        receiver: None, parameters: vec![ScriptType::String, ScriptType::String], variadic: None, result: ScriptType::String,
+    }).expect("rich text family signature");
+}
+
 pub(crate) struct RecordedText {
-    pub text: hiraku_text::template::LocalizableText,
+    pub text: LocalizableText,
     pub rendered: String,
 }
 
-pub(super) fn evaluate_recorded(
-    vm: &Vm,
+/// Freeze a template's captured `#env` values and render it in the active
+/// language. The frozen record can be rendered again after a language switch.
+pub(crate) fn render(
     value: &TemplateValue,
-    records: &mut Vec<RecordedText>,
-) -> Result<String, TemplateError> {
-    let source = vm.eval_template_value_with(value, |source| Ok(source.to_owned()))?;
-    let mut context = TextSnapshot::default();
-    let mut bindings = vm.lexical_bindings();
-    bindings.extend(
-        value
+    localization: &crate::localization::Localization,
+) -> Result<(LocalizableText, String), TextError> {
+    let context = TextSnapshot {
+        values: value
             .captures
             .iter()
-            .map(|(name, value)| (name.clone(), value.clone())),
-    );
-    for (name, value) in bindings {
-        let value = vm
-            .export_value(&value)
-            .map_or(TextValue::Opaque, |value| text_value(&value));
-        context.values.insert(name, Arc::new(value));
-    }
-    let text = hiraku_text::template::LocalizableText {
-        key: None,
-        source,
+            .map(|(path, value)| (path.clone(), Arc::new(text_value(value))))
+            .collect(),
+    };
+    let text = LocalizableText {
+        key: value.id.clone(),
+        source: value.source.clone(),
         context: Arc::new(context),
     };
-    let rendered = evaluate_with(&text.source, |root| {
-        match value.captures.get(root) {
-            Some(value) => vm.export_value(value).map(Some),
-            None => vm.lexical_value(root),
+    let rendered = render_text(&text, localization)?;
+    Ok((text, rendered))
+}
+
+/// A broken translation falls back to the compiler-checked original text
+/// instead of stopping the story; `hiraku i18n check` reports it ahead of time.
+pub(crate) fn render_text(
+    text: &LocalizableText,
+    localization: &crate::localization::Localization,
+) -> Result<String, TextError> {
+    let translated = localization.translate(text.key.as_deref(), &text.source);
+    if !std::ptr::eq(translated, text.source.as_str()) {
+        match render_source(translated, &text.context) {
+            Ok(rendered) => return Ok(rendered),
+            Err(error) => crate::script::emit_script_diagnostic(
+                &format!("translation `{}` ({}) is invalid", text.key.as_deref().unwrap_or_default(), localization.language()),
+                &error.to_string(),
+            ),
         }
-        .map_err(|error| TemplateError::InvalidExpression(error.to_string()))
-    })?;
+    }
+    render_source(&text.source, &text.context)
+}
+
+fn render_source(source: &str, context: &TextSnapshot) -> Result<String, TextError> {
+    let template = Template::parse(source)?;
+    Ok(if template.env_paths().next().is_none() {
+        source.to_owned()
+    } else {
+        template.render(context)?.to_markup()
+    })
+}
+
+/// Story text is rendered in the scripts' own language: effects, replay
+/// journals and saves stay language-independent. Presentation translates the
+/// recorded text (see `DialogueHistoryState::present`).
+pub(super) fn evaluate_recorded(
+    value: &TemplateValue,
+    records: &mut Vec<RecordedText>,
+) -> Result<String, TextError> {
+    let (text, rendered) = render(value, &crate::localization::Localization::default())?;
     if records.len() >= 64 {
         records.remove(0);
     }
@@ -49,104 +103,18 @@ pub(super) fn evaluate_recorded(
     Ok(rendered)
 }
 
-pub(super) fn evaluate_with(
-    source: &str,
-    mut binding: impl FnMut(&str) -> Result<Option<Value>, TemplateError>,
-) -> Result<String, TemplateError> {
-    let template = Template::parse(&source)
-        .map_err(|error| TemplateError::InvalidExpression(error.to_string()))?;
-    if template.selectors().next().is_none() {
-        return Ok(source.to_owned());
-    }
-    let mut snapshot = TextSnapshot::default();
-    for root in template.selectors().flat_map(|selector| selector.roots()) {
-        if !snapshot.values.contains_key(root) {
-            let data = binding(root)?.ok_or_else(|| TemplateError::UnknownPath(root.to_owned()))?;
-            snapshot
-                .values
-                .insert(root.to_owned(), Arc::new(text_value(&data)));
-        }
-    }
-    template
-        .render(&snapshot)
-        .map(|document| document.to_markup())
-        .map_err(|error| TemplateError::InvalidExpression(error.to_string()))
-}
-
 fn text_value(value: &Value) -> TextValue {
     match value {
         Value::Bool(value) => TextValue::Bool(*value),
         Value::Int(value) => TextValue::Int(*value),
         Value::UInt(value) => TextValue::UInt(*value),
-        Value::Number(value) | Value::Percent(value) => TextValue::Float(*value),
+        Value::Number(value) => TextValue::Float(*value),
         Value::String(value) => TextValue::String(value.clone()),
         Value::Optional(None) => TextValue::Null,
         Value::Optional(Some(value)) | Value::Typed { value, .. } => text_value(value),
-        Value::List(values) | Value::Tuple(values) => TextValue::List(
-            values
-                .iter()
-                .map(|value| Arc::new(text_value(value)))
-                .collect(),
-        ),
-        Value::Map(values) => TextValue::Object(
-            values
-                .iter()
-                .map(|(name, value)| (name.clone(), Arc::new(text_value(value))))
-                .collect(),
-        ),
         _ => TextValue::Opaque,
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::script::execution_runtime::{ExecutionEvent, ExecutionRuntime};
-
-    #[test]
-    fn story_templates_capture_local_values_before_host_dispatch() {
-        let program = crate::script::compile_story_bytecode(
-            "memory://alice.hks",
-            r##"fn line(a: Int) { narrate("#let b = {a};It's #b") }
-line(1)
-"##,
-        )
-        .expect("story compiles");
-        let mut runtime = ExecutionRuntime::new(program).expect("runtime");
-        for _ in 0..500 {
-            if let Some(ExecutionEvent::Call { call, .. }) =
-                runtime.step().expect("story evaluates")
-            {
-                let source = call
-                    .arguments
-                    .iter()
-                    .find_map(|argument| match &argument.value {
-                        Value::String(value) => Some(value),
-                        Value::TextTemplate(value) => Some(&value.source),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("expected text argument in {call:?}"));
-                assert_eq!(hiraku_text::parse(source).expect("render").text, "It's 1");
-                let records = runtime.take_text_records();
-                let captured = records
-                    .iter()
-                    .find(|record| record.text.source.contains("{a}"))
-                    .expect("original source survives wrapper evaluation");
-                assert_eq!(
-                    captured.text.context.values["a"].as_ref(),
-                    &TextValue::Int(1)
-                );
-                assert_eq!(
-                    captured
-                        .text
-                        .render_with(|_, _| Ok("Translated {a}".into()))
-                        .expect("translation uses captured local")
-                        .text,
-                    "Translated 1"
-                );
-                return;
-            }
-        }
-        panic!("expected narration");
-    }
-}
+mod tests ;

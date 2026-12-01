@@ -1,4 +1,4 @@
-use super::*;
+use crate::{script::capabilities::StoryEffect, vfs::VfsResource};
 
 /// A reconstruction batch, dispatched through the normal ECS effect boundary.
 /// It is deliberately not the saved presentation: current scripts define it.
@@ -6,9 +6,12 @@ use super::*;
 pub(crate) struct Presentation {
     pub effects: Vec<StoryEffect>,
     pub dialogue: Option<crate::state::DialogueSnapshot>,
+    pub printer_visible: Option<bool>,
     pub actor_blurs: std::collections::BTreeMap<String, crate::script::actor_blur::ActorBlur>,
     pub actor_tints: std::collections::BTreeMap<String, crate::script::actor_tint::ActorTint>,
+    pub story_loops: std::collections::BTreeMap<String, crate::scene::story_loops::LoopSnapshot>,
     pictures: std::collections::BTreeMap<String, crate::scene::pictures::PictureState>,
+    camera_shake: Option<crate::render::camera::CameraShakeSpec>,
 }
 
 impl Presentation {
@@ -19,33 +22,42 @@ impl Presentation {
         vfs: &VfsResource,
     ) -> Result<(), String> {
         use crate::scene::pictures::PictureCommand as Picture;
-        use crate::stage::runtime::StageCommand as Spatial;
+        use crate::stage::StageRuntimeCommand as Spatial;
         use StoryEffect::*;
-        let instant = super::super::animation::AnimationSpec::Linear(0.0, false);
+        let instant = crate::script::animation::AnimationSpec::Linear(0.0, false);
+        let new_line = matches!(effect, Say { new_line: true, .. });
         match &mut effect {
-            Say { speaker, text } | PresentDialogue { speaker, text } => {
-                self.dialogue = Some(crate::state::DialogueSnapshot {
-                    speaker: speaker.clone(),
-                    text: text.clone(),
-                });
+            Say { speaker, text, voice, summary, .. } | PresentDialogue { speaker, text, voice, summary, .. } => {
+                self.printer_visible = Some(true);
+                self.dialogue.get_or_insert_with(Default::default).publish(crate::state::DialogueSnapshot {
+                    speaker: std::mem::take(speaker),
+                    text: std::mem::take(text),
+                    voice: std::mem::take(voice),
+                    summary: summary.take(),
+                }, new_line);
                 return Ok(());
             }
             ContinueDialogue { text } => {
+                self.printer_visible = Some(true);
                 self.dialogue
                     .get_or_insert_with(Default::default)
                     .text
                     .push_str(text);
                 return Ok(());
             }
-            ClearDialogue | ClearDialogueText => {
-                self.dialogue = None;
+            ShowPrinter | HidePrinter { .. } => {
+                self.printer_visible = Some(matches!(effect, ShowPrinter));
+                return Ok(());
+            }
+            ClearDialogueText => {
+                if let Some(page) = &mut self.dialogue { page.clear(); }
                 return Ok(());
             }
             ShowCharacter {
                 placement_animation,
                 ..
             } => *placement_animation = Some(instant),
-            HideCharacter { fade_ms, .. } | StopBgm { fade_ms } => *fade_ms = 0,
+            HideCharacter { duration, .. } | StopBgm { duration } => *duration = std::time::Duration::ZERO,
             ActorMotion { transition, .. } => {
                 transition.animation = instant;
                 transition.oscillation = None;
@@ -68,9 +80,36 @@ impl Presentation {
                 self.actor_tints.insert(actor_id.clone(), tint);
                 return Ok(());
             }
-            SetBackground { fade_in_ms, .. } | PlayBgm { fade_in_ms, .. } => *fade_in_ms = None,
-            SetCurtain { fade_ms, .. } => *fade_ms = None,
-            SetCamera { duration_ms, .. } => *duration_ms = 0,
+            SetBackground { fade_in, .. } | PlayBgm { fade_in, .. } => *fade_in = None,
+            StopSfxChannel { channel, .. } => {
+                self.effects.retain(|e| !matches!(e, PlayBgm { channel: Some(name), .. } if name == channel));
+                return Ok(());
+            }
+            SetSfxChannelVolume { channel, volume, .. } => {
+                if let Some(PlayBgm { volume: gain, .. }) = self.effects.iter_mut()
+                    .find(|e| matches!(e, PlayBgm { channel: Some(name), .. } if name == channel)) {
+                    *gain = *volume;
+                }
+                return Ok(());
+            }
+            SetBgmVolume { volume, .. } => {
+                if let Some(PlayBgm { volume: gain, .. }) = self.effects.iter_mut()
+                    .find(|e| matches!(e, PlayBgm { channel: None, .. })) {
+                    *gain = *volume;
+                }
+                return Ok(());
+            }
+            SetCurtain { duration, .. } => *duration = None,
+            SetCamera { duration, .. } => *duration = std::time::Duration::ZERO,
+            SetPersistentCameraShake(spec) => {
+                self.camera_shake = *spec;
+                return Ok(());
+            }
+            ShakeCamera { .. } => {
+                // Finite motion is transient, but it still replaced the previous shake.
+                self.camera_shake = None;
+                return Ok(());
+            }
             Spatial(command) => match command {
                 Spatial::Open { path: target, .. } => {
                     *target = vfs.0.resolve_path(Some(path), target)
@@ -96,33 +135,46 @@ impl Presentation {
                 Picture::Oscillate { .. } | Picture::AnimateX { .. } => return Ok(()),
                 Picture::Pivot { .. }
                 | Picture::PostProcess { .. }
+                | Picture::StartJitter { .. }
                 | Picture::Noise { .. }
                 | Picture::Clear
                 | Picture::StopMotion { .. } => (),
             },
-            InputEnabled(_)
-            | InputPermissions(_)
-            | PostProcess { .. }
+            WaitPictureReady(id) => {
+                // Historical waits have no GPU surface in the replay fold. Validate
+                // the named subject; a live, restored wait reacquires its own assets.
+                return if self.pictures.contains_key(id) { Ok(()) } else {
+                    Err(format!("picture `{id}` does not exist"))
+                };
+            }
+            PostProcess { .. }
+            | SceneTitles(_)
             | Clip(_)
             | SetActorDepth { .. }
+            | StartActorJitter { .. }
             | StopActorMotion { .. }
             | DialogueSpeed(_)
             | VoicePaused(_) => (),
             // Input, persistence, transient audio and notifications must not be replayed into ECS.
-            ShakeCamera { .. }
-            | FastForward(_)
+            InputMode(_)
+            | Composition(_)
+            | MarkScene { .. }
+            | ReadingPage { .. }
+            | FinishReadingPage { .. }
             | MovieBackground { .. }
-            | StopMovie
+            | StopMovie { .. }
             | Log(_)
             | SaveSlot(_)
+            | LoadSlot(_)
+            | DeleteSlot(_)
             | StopVoice
-            | StopSfxChannel { .. }
-            | SetSfxChannelVolume { .. }
+            | PlayGuide(_)
             | PlaySfxChannel { .. }
             | PlayVoice { .. }
             | PlaySfx { .. }
             | Exit
             | Delay { .. }
+            | WaitForReveal { .. }
             | Navigate(_)
             | SetUiRole { .. }
             | MountUiOverlay { .. }
@@ -133,9 +185,14 @@ impl Presentation {
             return crate::scene::pictures::apply_picture_command(&mut self.pictures, command);
         }
         // Only the final music selection is relevant. Never start all earlier tracks.
-        if matches!(effect, PlayBgm { .. } | StopBgm { .. }) {
-            self.effects
-                .retain(|effect| !matches!(effect, PlayBgm { .. } | StopBgm { .. }));
+        if let PlayBgm { channel, .. } = &effect {
+            self.effects.retain(|previous| !match previous {
+                PlayBgm { channel: old, .. } => old == channel,
+                StopBgm { .. } => channel.is_none(),
+                _ => false,
+            });
+        } else if matches!(effect, StopBgm { .. }) {
+            self.effects.retain(|previous| !matches!(previous, PlayBgm { channel: None, .. } | StopBgm { .. }));
         }
         self.effects.push(effect);
         Ok(())
@@ -143,6 +200,9 @@ impl Presentation {
 
     pub(super) fn finish(mut self) -> Self {
         use crate::scene::pictures::PictureCommand;
+        if let Some(spec) = self.camera_shake {
+            self.effects.push(StoryEffect::SetPersistentCameraShake(Some(spec)));
+        }
         // Materialize only pictures which still exist at the destination. This
         // avoids loading every historical background while rebuilding the scene.
         for (_, picture) in std::mem::take(&mut self.pictures) {
@@ -166,12 +226,18 @@ impl Presentation {
                     rotation: picture.rotation,
                     layer: picture.layer,
                     seconds: 0.0,
+                    ease: Default::default(),
                 }));
             self.effects
                 .push(StoryEffect::Picture(PictureCommand::Pivot {
                     id: id.clone(),
                     pivot: picture.pivot,
                 }));
+            if let Some(jitter) = picture.jitter {
+                self.effects.push(StoryEffect::Picture(PictureCommand::StartJitter {
+                    id: id.clone(), spec: jitter.spec,
+                }));
+            }
             if let Some(noise) = picture.noise {
                 self.effects
                     .push(StoryEffect::Picture(PictureCommand::Noise {
