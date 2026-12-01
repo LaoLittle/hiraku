@@ -226,6 +226,7 @@ pub(crate) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
                     name: format!("{stem}::get#{name}"),
                     type_parameters: Vec::new(),
                     bounds: Vec::new(),
+                    auto_bounds: Vec::new(),
                     witnesses: Vec::new(),
                     parameters: Vec::new(),
                     return_type: type_annotation.clone(),
@@ -271,6 +272,7 @@ pub(crate) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
                     name: format!("{stem}::get#{name}"),
                     type_parameters: Vec::new(),
                     bounds: Vec::new(),
+                    auto_bounds: Vec::new(),
                     witnesses: Vec::new(),
                     parameters: if *instance {
                         vec![receiver.clone()]
@@ -289,6 +291,7 @@ pub(crate) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
                         name: format!("{stem}::set#{name}"),
                         type_parameters: Vec::new(),
                         bounds: Vec::new(),
+                        auto_bounds: Vec::new(),
                         witnesses: Vec::new(),
                         parameters: {
                             let mut parameters = if *instance {

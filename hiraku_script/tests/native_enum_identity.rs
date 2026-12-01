@@ -12,7 +12,7 @@ fn source(path: &str, text: &str) -> ScriptSource {
 }
 
 fn signature(parameters: Vec<T>, result: T) -> FunctionSignature {
-    FunctionSignature { receiver: None, parameters, variadic: None, result }
+    FunctionSignature { receiver: None, parameters, variadic: None, result, auto_bounds: Vec::new() }
 }
 
 fn registry() -> NativeRegistry<Vec<Value>> {

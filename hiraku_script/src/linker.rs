@@ -295,7 +295,12 @@ pub fn link_named_modules_with_policy(
             let (function, call_site) = match instruction {
                 Instruction::Call(call) => (
                     &call.function,
-                    Some((&call.arguments, &call.receiver, &call.argument_types)),
+                    Some((
+                        &call.arguments,
+                        &call.receiver,
+                        &call.argument_types,
+                        &call.type_bindings,
+                    )),
                 ),
                 Instruction::Constant {
                     value: crate::vm::Constant::Function(function),
@@ -303,7 +308,7 @@ pub fn link_named_modules_with_policy(
                 } => (function, None),
                 _ => continue,
             };
-            if call_site.is_some_and(|(arguments, receiver, argument_types)| {
+            if call_site.is_some_and(|(arguments, receiver, argument_types, _)| {
                 argument_types.len() != arguments.count as usize + usize::from(receiver.is_some())
             }) {
                 errors.push(LinkError {
@@ -347,7 +352,8 @@ pub fn link_named_modules_with_policy(
                         module,
                         function: index,
                     } = target
-                        && let Some((arguments, receiver, argument_types)) = call_site
+                        && let Some((arguments, receiver, argument_types, call_type_bindings)) =
+                            call_site
                     {
                         let signature = &signatures[module.0 as usize][index as usize];
                         let expected =
@@ -390,6 +396,41 @@ pub fn link_named_modules_with_policy(
                             }
                             if !parameter_accepts(&expected, &actual, &mut substitutions) {
                                 errors.push(LinkError { module: module_id, symbol: Some(*function), message: format!("argument {} of `{name}` expects {expected:?}, got {actual:?}", index + 1) });
+                            }
+                        }
+                        for (bound_param, bound_protocol) in &signature.auto_bounds {
+                            let param_name = manifests[module.0 as usize]
+                                .resolve(*bound_param)
+                                .unwrap_or_default();
+                            let canonical_param = type_symbols
+                                .intern(format!("{}::{param_name}", module.0));
+                            let resolved = substitutions.get(&canonical_param).cloned().or_else(|| {
+                                call_type_bindings
+                                    .iter()
+                                    .find(|(id, _)| bytecode.symbols.resolve(**id) == Some(param_name))
+                                    .map(|(_, ty)| {
+                                        canonical_type(
+                                            ty,
+                                            &bytecode.symbols,
+                                            module_id,
+                                            &mut type_symbols,
+                                            &bytecode.global_types,
+                                        )
+                                    })
+                            });
+                            if let Some(actual) = resolved
+                                && !matches!(actual, crate::ScriptType::TypeParameter(_))
+                                && let Err(reason) = crate::hir::satisfies_auto_protocol(
+                                    &actual,
+                                    bound_protocol,
+                                    &[],
+                                )
+                            {
+                                errors.push(LinkError {
+                                    module: module_id,
+                                    symbol: Some(*function),
+                                    message: format!("call to `{name}` violates auto protocol `{bound_protocol}`: {reason}"),
+                                });
                             }
                         }
                     }

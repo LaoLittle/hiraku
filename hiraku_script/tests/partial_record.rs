@@ -166,6 +166,7 @@ fn portable_contracts_and_linked_helpers_retain_presence_and_nominal_schemas() {
     });
     let signature = FunctionSignature {
         receiver: None, parameters: vec![T::PartialRecord(fields)], variadic: None, result: T::Unit,
+        auto_bounds: Vec::new(),
     };
     let contract = FunctionContract::new(&signature, &symbols.manifest(), &BTreeMap::from([
         ("Mode".into(), "contracts.hks".into()),

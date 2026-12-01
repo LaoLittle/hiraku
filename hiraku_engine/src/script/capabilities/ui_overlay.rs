@@ -250,6 +250,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
         receiver: None,
         parameters: vec![ScriptType::Union(vec![ScriptType::String, role]), ScriptType::Record(BTreeMap::new())],
         variadic: None, result,
+        auto_bounds: Vec::new(),
     }).expect("overlay entry takes one record");
     registry.removed_function("ui.mountFor", "use ui.mount(component, arguments).time(duration)")
         .expect("removed mountFor diagnostic registers once");

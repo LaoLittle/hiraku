@@ -13,6 +13,9 @@ use super::VmEvent;
 use super::VmStatus;
 use super::argument_matches;
 use super::cast_value_with_heap;
+use super::default_value;
+use super::deserialize_value_with_heap;
+use super::serialize_value_with_heap;
 use super::duration_error;
 use super::get_member;
 use super::set_member;
@@ -570,6 +573,33 @@ impl Vm {
                         (_, Err(error)) => return Err(error),
                     };
                     self.write(dst, value)?;
+                }
+                Instruction::AutoOp(ref auto_op) => {
+                    let super::AutoOpInstruction {
+                        dst,
+                        op,
+                        value,
+                        ref target,
+                    } = *auto_op.as_ref();
+                    let target = crate::hir::substitute_type(target, &self.type_bindings)?;
+                    let result = match op {
+                        crate::AutoOp::Default => default_value(&target)?,
+                        crate::AutoOp::Deserialize => {
+                            let reg = value.ok_or(VmError::TypeMismatch(
+                                "deserialize instruction missing source register",
+                            ))?;
+                            let source = self.read(reg)?;
+                            deserialize_value_with_heap(&source, &target, &self.objects)?
+                        }
+                        crate::AutoOp::Serialize => {
+                            let reg = value.ok_or(VmError::TypeMismatch(
+                                "serialize instruction missing source register",
+                            ))?;
+                            let source = self.read(reg)?;
+                            serialize_value_with_heap(&source, &target, &self.objects)?
+                        }
+                    };
+                    self.write(dst, result)?;
                 }
                 Instruction::MakeOptional { dst, value } => {
                     let value = self.read(value)?;

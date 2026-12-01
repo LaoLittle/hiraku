@@ -42,6 +42,7 @@ fn native_enum_helpers_link_and_execute_with_independent_caller_symbol_orders() 
                 variadic: None,
                 result: outer_schema.clone(),
                 parameters: vec![outer_schema],
+                auto_bounds: Vec::new(),
             },
         )
         .unwrap();
@@ -90,6 +91,7 @@ fn native_enum_helpers_link_and_execute_with_independent_caller_symbol_orders() 
             .as_ref()
             .map(|ty| crate::contract::map_type_symbols(ty, &mut map)),
         result: crate::contract::map_type_symbols(&declaration.signature.result, &mut map),
+        auto_bounds: Vec::new(),
     };
     let mut interface = ProjectInterface::with_symbols(caller_symbols.manifest());
     std::sync::Arc::make_mut(&mut interface.functions)

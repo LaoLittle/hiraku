@@ -94,6 +94,12 @@ pub enum MirInstruction {
         target: crate::ScriptType,
         mode: crate::CastMode,
     },
+    AutoOp {
+        dst: VirtualRegister,
+        op: crate::AutoOp,
+        value: Option<VirtualRegister>,
+        target: crate::ScriptType,
+    },
     ToString {
         dst: VirtualRegister,
         value: VirtualRegister,
@@ -188,6 +194,7 @@ impl MirInstruction {
             | Self::SetMember { dst, .. }
             | Self::UnaryMinus { dst, .. }
             | Self::Cast { dst, .. }
+            | Self::AutoOp { dst, .. }
             | Self::ToString { dst, .. }
             | Self::MakeOptional { dst, .. }
             | Self::Binary { dst, .. }
@@ -231,6 +238,7 @@ impl MirInstruction {
             | Self::VariantField { value, .. }
             | Self::MakeOptional { value, .. }
             | Self::AssertNonNull { value, .. } => vec![*value],
+            Self::AutoOp { value, .. } => value.into_iter().copied().collect(),
             Self::Binary { left, right, .. } => vec![*left, *right],
             Self::MakeVariant { values, .. }
             | Self::MakeTuple { values, .. }
@@ -366,6 +374,11 @@ pub fn lower_hir_to_mir(hir: &HirProgram<'_>) -> Result<MirProgram, Vec<MirLower
                     .get(function.result)
                     .expect("return type is interned")
                     .clone(),
+                auto_bounds: function
+                    .auto_bounds
+                    .iter()
+                    .map(|(param, proto)| (*param, (*proto).to_owned()))
+                    .collect(),
             };
             lowered
         })
@@ -460,6 +473,7 @@ impl<'types> MirBuilder<'types> {
                 parameters: vec![crate::ScriptType::Any; parameters.len()],
                 variadic: None,
                 result: crate::ScriptType::Any,
+                auto_bounds: Vec::new(),
             },
             blocks: builder.blocks,
             regions: builder.regions,
@@ -484,6 +498,7 @@ impl<'types> MirBuilder<'types> {
             parameters,
             variadic: None,
             result,
+            auto_bounds: Vec::new(),
         }
     }
 
@@ -846,6 +861,20 @@ impl<'types> MirBuilder<'types> {
                     value,
                     target: target.clone(),
                     mode,
+                });
+                Some(dst)
+            }
+            HirExprKind::AutoOp { op, value, target } => {
+                let value = match value {
+                    Some(value) => Some(self.lower_expression(value, errors)?),
+                    None => None,
+                };
+                let dst = self.register();
+                self.push(MirInstruction::AutoOp {
+                    dst,
+                    op,
+                    value,
+                    target: target.clone(),
                 });
                 Some(dst)
             }

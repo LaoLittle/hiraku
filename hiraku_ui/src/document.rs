@@ -205,6 +205,7 @@ impl UiDocument {
                             parameters: vec![hiraku_script::ScriptType::Record(Default::default())],
                             variadic: None,
                             result: result.clone(),
+                            auto_bounds: Vec::new(),
                         },
                         metadata.symbols(path).expect("resolved UI symbols"),
                         metadata.type_origins(path).expect("resolved UI provenance"),

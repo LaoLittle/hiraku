@@ -460,6 +460,7 @@ fn register_module_function(
             parameters: vec![ #( #parameters ),* ],
             variadic: None,
             result: #result,
+            auto_bounds: Vec::new(),
         };
         registry.set_signature(builtin, signature)?;
         #replay
@@ -784,6 +785,7 @@ fn register_method(
             parameters: vec![ #( #parameter_types ),* ],
             variadic: None,
             result: ::hiraku_script::ScriptType::Named(type_id),
+            auto_bounds: Vec::new(),
         };
         let builtin = registry.register_static_raw_fn(
             type_id,

@@ -424,6 +424,17 @@ fn emit_function(
                     target: target.clone(),
                     mode: *mode,
                 })),
+                MirInstruction::AutoOp {
+                    dst,
+                    op,
+                    value,
+                    target,
+                } => Instruction::AutoOp(Box::new(super::AutoOpInstruction {
+                    dst: register(*dst),
+                    op: *op,
+                    value: value.map(&register),
+                    target: target.clone(),
+                })),
                 MirInstruction::MakeOptional { dst, value } => Instruction::MakeOptional {
                     dst: register(*dst),
                     value: register(*value),

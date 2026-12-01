@@ -146,6 +146,7 @@ pub(crate) fn register<C: 'static>(registry: &mut NativeRegistry<C>) {
     for (name, constructor) in [("pos", Point::pos as fn(f64, f64) -> Result<Point, NativeError>), ("rel", Point::rel)] {
         registry.register_static_raw_fn(point_id, name, FunctionSignature {
             receiver: None, parameters: vec![ScriptType::Float, ScriptType::Float], variadic: None, result: point_schema.clone(),
+            auto_bounds: Vec::new(),
         }, StaticMemberKind::Method, NativeEffect::Pure, move |_, call| {
             let [x, y] = call.arguments.as_slice() else { return Err(NativeError::Arity { expected: 2, actual: call.arguments.len() }); };
             constructor(f64::from_hks_value(&x.value)?, f64::from_hks_value(&y.value)?).map(|point| point.into_hks_typed(point_id))
@@ -156,6 +157,7 @@ pub(crate) fn register<C: 'static>(registry: &mut NativeRegistry<C>) {
     for (name, slot) in [("left", ActorSlot::Left), ("center", ActorSlot::Center), ("right", ActorSlot::Right)] {
         registry.register_static_raw_fn(slot_id, name, FunctionSignature {
             receiver: None, parameters: Vec::new(), variadic: None, result: slot_schema.clone(),
+            auto_bounds: Vec::new(),
         }, StaticMemberKind::Getter, NativeEffect::Pure, move |_, call| {
             if !call.arguments.is_empty() { return Err(NativeError::Arity { expected: 0, actual: call.arguments.len() }); }
             Ok(slot.into_hks_typed(slot_id))

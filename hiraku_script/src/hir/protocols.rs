@@ -8,6 +8,7 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
     let mut errors = Vec::new();
     for statement in core.statements.iter().chain(&source.statements) {
         if let Stmt::Protocol {
+            auto,
             name,
             type_parameters,
             associated_types,
@@ -20,6 +21,19 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
                     message: format!("protocol `{name}` is defined more than once"),
                     span: *span,
                 });
+            }
+            if *auto
+                && (!type_parameters.is_empty()
+                    || !associated_types.is_empty()
+                    || !methods.is_empty())
+            {
+                errors.push(LoweringError {
+                    message: format!(
+                        "auto protocol `{name}` cannot declare type parameters, associated types, or methods"
+                    ),
+                    span: *span,
+                });
+                continue;
             }
             let mut names = BTreeSet::new();
             for name in type_parameters.iter().chain(associated_types) {
@@ -71,6 +85,7 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
     }) {
         let Stmt::Function {
             bounds,
+            auto_bounds,
             witnesses,
             span,
             ..
@@ -78,6 +93,7 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
         else {
             continue;
         };
+        auto_bounds.clear();
         witnesses.clear();
         let mut seen_bounds = BTreeSet::new();
         for bound in bounds {
@@ -93,6 +109,7 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
                 }
             };
             let Some(Stmt::Protocol {
+                auto,
                 type_parameters,
                 associated_types,
                 methods,
@@ -116,6 +133,13 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
                         type_parameters.len()
                     ),
                     span: bound.protocol.span,
+                });
+                continue;
+            }
+            if *auto {
+                auto_bounds.push(crate::ast::AutoProtocolBound {
+                    parameter: bound.parameter.clone(),
+                    protocol: name.clone(),
                 });
                 continue;
             }
@@ -203,6 +227,7 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
             }
         };
         let Some(Stmt::Protocol {
+            auto,
             type_parameters,
             associated_types,
             methods: requirements,
@@ -215,6 +240,15 @@ pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<u
             });
             continue;
         };
+        if *auto {
+            errors.push(LoweringError {
+                message: format!(
+                    "auto protocol `{name}` is implemented automatically and cannot be extended manually"
+                ),
+                span: *span,
+            });
+            continue;
+        }
         if type_parameters.len() != arguments.len() {
             errors.push(LoweringError {
                 message: format!(

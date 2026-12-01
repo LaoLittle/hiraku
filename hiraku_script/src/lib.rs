@@ -113,7 +113,7 @@ pub mod template;
 pub mod vm;
 
 pub use ast::{
-    Argument, BinaryOp, Block, CastMode, EnvReference, Expr, ExprKind, FunctionParameter,
+    Argument, AutoOp, BinaryOp, Block, CastMode, EnvReference, Expr, ExprKind, FunctionParameter,
     MapField, ModuleDeclaration, NumberUnit, Program, Stmt, SyntaxWarning, TextId, TypeExpr,
     TypeExprKind, TypeField,
 };

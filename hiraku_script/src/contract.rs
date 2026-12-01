@@ -102,6 +102,16 @@ impl FunctionContract {
                 .map(|ty| canonical.ty(ty))
                 .transpose()?,
             result: canonical.ty(&signature.result)?,
+            auto_bounds: signature
+                .auto_bounds
+                .iter()
+                .map(|(param, protocol)| {
+                    let name = symbols
+                        .resolve(*param)
+                        .ok_or(ContractError::MissingSymbol(*param))?;
+                    Ok((canonical.output.intern(name), protocol.clone()))
+                })
+                .collect::<Result<_, ContractError>>()?,
         };
         Ok(Self {
             signature,
@@ -142,6 +152,12 @@ impl FunctionContract {
                 .as_ref()
                 .map(|ty| map_type_symbols(ty, &mut remap)),
             result: map_type_symbols(&self.signature.result, &mut remap),
+            auto_bounds: self
+                .signature
+                .auto_bounds
+                .iter()
+                .map(|(param, protocol)| (remap(*param), protocol.clone()))
+                .collect(),
         }
     }
 }
@@ -419,6 +435,7 @@ mod tests {
             ))))],
             variadic: Some(reply.clone()),
             result: reply,
+            auto_bounds: Vec::new(),
         };
         FunctionContract::new(
             &signature,
@@ -450,6 +467,7 @@ mod tests {
             parameters: vec![ty],
             variadic: None,
             result: ScriptType::Unit,
+            auto_bounds: Vec::new(),
         };
         assert!(matches!(
             FunctionContract::new(

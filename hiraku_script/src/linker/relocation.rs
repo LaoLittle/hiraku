@@ -139,6 +139,7 @@ pub(super) fn relocate_execution_symbols(
                     }
                 }
                 Instruction::Cast(cast) => nominal_ids(&cast.target, &mut ids),
+                Instruction::AutoOp(op) => nominal_ids(&op.target, &mut ids),
                 Instruction::Call(call) => {
                     for ty in call
                         .argument_types
@@ -340,6 +341,9 @@ fn relocate_bytecode_symbols(
             }
             Instruction::Cast(cast) => {
                 cast.target = crate::contract::map_type_symbols_with(&cast.target, map);
+            }
+            Instruction::AutoOp(op) => {
+                op.target = crate::contract::map_type_symbols_with(&op.target, map);
             }
             Instruction::MakeVariant {
                 type_name, variant, ..
