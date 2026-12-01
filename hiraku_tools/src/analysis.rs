@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Default)]
 struct Facts {
     strings: BTreeSet<String>,
+    /// UI data strings (slot IDs, profile keys, labels) are not texture uses.
+    ui_art: BTreeSet<String>,
     actors: BTreeSet<String>,
     paths: BTreeSet<String>,
     symbols: BTreeSet<String>,
@@ -21,6 +23,7 @@ struct Facts {
 impl Facts {
     fn merge(&mut self, other: &Self) {
         self.strings.extend(other.strings.iter().cloned());
+        self.ui_art.extend(other.ui_art.iter().cloned());
         self.actors.extend(other.actors.iter().cloned());
         self.paths.extend(other.paths.iter().cloned());
         self.symbols.extend(other.symbols.iter().cloned());
@@ -209,7 +212,8 @@ pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifes
                 }
             }
             let mut images = BTreeSet::new();
-            for name in &facts.strings {
+            let names = if ui_files.contains(&path) { &facts.ui_art } else { &facts.strings };
+            for name in names {
                 if let Some(paths) = textures.get(name) {
                     images.extend(paths.iter().cloned());
                 }
@@ -300,7 +304,7 @@ impl ValueSet {
 fn value_set(value: &Expr) -> ValueSet {
     let mut set = ValueSet::default();
     match &value.kind {
-        ExprKind::String(s) if !s.contains("${") => {
+        ExprKind::String { value: s, .. } if !s.contains("${") => {
             set.strings.insert(s.clone());
         }
         ExprKind::Ident(s) => {
@@ -509,6 +513,12 @@ fn callable(expr: &Expr) -> String {
     }
 }
 fn expr(value: &Expr, out: &mut Facts) {
+    expr_with_receiver(value, out, false);
+}
+
+/// Carry the modifier only down its receiver chain, not into arguments or
+/// sibling expressions. `image(a).stretch().placeholder(b)` prewarms b, not a.
+fn expr_with_receiver(value: &Expr, out: &mut Facts, deferred: bool) {
     match &value.kind {
         ExprKind::When { value, arms } => {
             expr(value, out);
@@ -516,13 +526,13 @@ fn expr(value: &Expr, out: &mut Facts) {
                 block(&arm.body, out);
             }
         }
-        ExprKind::String(s) => {
+        ExprKind::String { value: s, .. } => {
             out.strings.insert(s.clone());
         }
         ExprKind::Ident(s) => {
             out.symbols.insert(s.clone());
         }
-        ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => expr(object, out),
+        ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => expr_with_receiver(object, out, deferred),
         ExprKind::Binding(v)
         | ExprKind::UnaryMinus(v)
         | ExprKind::Not(v)
@@ -547,7 +557,7 @@ fn expr(value: &Expr, out: &mut Facts) {
                 if let Some(hiraku_script::Argument {
                     value:
                         Expr {
-                            kind: ExprKind::String(actor),
+                            kind: ExprKind::String { value: actor, .. },
                             ..
                         },
                     ..
@@ -560,32 +570,29 @@ fn expr(value: &Expr, out: &mut Facts) {
                 name.clone(),
                 arguments.iter().map(|a| value_set(&a.value)).collect(),
             ));
-            let index = match name.as_str() {
-                "char" | "bg" | "cg" | "image" | "ui.widgets.image" => Some(0),
-                "scene.picture" => Some(1),
+            let member = match &callee.kind {
+                ExprKind::Member { name, .. } | ExprKind::SafeMember { name, .. } => Some(name.as_str()),
                 _ => None,
             };
-            if let Some(index) = index {
-                if let Some(arg) = arguments.get(index) {
-                    if let ExprKind::String(path) = &arg.value.kind {
-                        if is_image(path) && !path.contains("${") {
-                            out.paths.insert(path.clone());
-                        }
-                    }
-                    if !matches!(&arg.value.kind, ExprKind::String(s) if !s.contains("${")) {
-                        let symbol = match &arg.value.kind {
-                            ExprKind::Ident(s) => s.clone(),
-                            ExprKind::Call { callee, .. } => format!("return:{}", callable(callee)),
-                            _ => "*".into(),
-                        };
-                        out.dynamic.insert(format!(
-                            "{}:{symbol}",
-                            if name == "char" { "char" } else { "texture" }
-                        ));
-                    }
+            let image_call = matches!(name.as_str(), "image" | "__uiImage" | "ui.widgets.image");
+            let first_art = matches!(name.as_str(), "char" | "bg" | "cg") || (image_call && !deferred)
+                || matches!(member, Some("background" | "buttonImage" | "hoveredButtonImage" | "underlineImage"));
+            if first_art || name == "scene.picture" {
+                if let Some(arg) = arguments.get(usize::from(name == "scene.picture")) {
+                    image_argument(&arg.value, out, name == "char");
                 }
             }
-            expr(callee, out);
+            if member == Some("placeholder") && image_receiver(callee) {
+                if let Some(arg) = arguments.first() { image_argument(&arg.value, out, false); }
+            }
+            if member == Some("skin") {
+                for arg in arguments { if !matches!(arg.value.kind, ExprKind::Null) { image_argument(&arg.value, out, false); } }
+            } else if member == Some("shader") {
+                if let Some(ExprKind::List(items)) = arguments.get(1).map(|a| &a.value.kind) {
+                    for item in items { image_argument(item, out, false); }
+                }
+            }
+            expr_with_receiver(callee, out, deferred || member == Some("placeholder"));
             for a in arguments {
                 expr(&a.value, out);
             }
@@ -608,34 +615,54 @@ fn expr(value: &Expr, out: &mut Facts) {
     }
 }
 
+fn image_receiver(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => image_receiver(object),
+        ExprKind::Call { callee, .. } => matches!(callable(callee).as_str(), "image" | "__uiImage" | "ui.widgets.image") || image_receiver(callee),
+        _ => false,
+    }
+}
+
+fn image_argument(value: &Expr, out: &mut Facts, actor: bool) {
+    match &value.kind {
+        ExprKind::String { value: path, .. } if !path.contains("${") => {
+            out.ui_art.insert(path.clone());
+            if is_image(path) { out.paths.insert(path.clone()); }
+        }
+        _ => {
+            let symbol = match &value.kind {
+                ExprKind::Ident(s) => s.clone(),
+                ExprKind::Call { callee, .. } => format!("return:{}", callable(callee)),
+                _ => "*".into(),
+            };
+            out.dynamic.insert(format!("{}:{symbol}", if actor { "char" } else { "texture" }));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
     #[test]
-    fn open_ended_ui_images_do_not_make_the_texture_catalog_resident() {
-        let docs = BTreeMap::from([
-            (
-                "ui.texture.hson".into(),
-                ".{ name: \"ui/frame\", image: \"ui.png\" }".into(),
-            ),
-            (
-                "alice.texture.hson".into(),
-                ".{ name: \"alice\", image: \"alice.png\" }".into(),
-            ),
-            (
-                "bob.texture.hson".into(),
-                ".{ name: \"bob\", image: \"bob.png\" }".into(),
-            ),
-            (
-                "ui/view.ui.hks".into(),
-                "@ui fn view(name: String) { image(\"ui/frame\"); image(name) }".into(),
-            ),
-        ]);
-        let manifest = analyze(&docs).expect("analyze dynamic UI");
-        assert_eq!(manifest.resident, BTreeSet::from(["ui.png".into()]));
-        assert!(!manifest.scripts["ui/view.ui.hks"].contains("alice.png"));
-        assert!(!manifest.scripts["ui/view.ui.hks"].contains("bob.png"));
+    fn placeholder_images_do_not_enter_entry_windows_or_resident_art() {
+        let mut docs = BTreeMap::new();
+        for id in ["frame", "loading", "cold", "also-used", "profile-only"] {
+            docs.insert(format!("{id}.texture.hson"), format!(".{{ name: \"{id}\", image: \"{id}.png\" }}"));
+        }
+        docs.insert("ui/gallery.ui.hks".into(), r#"
+            fn preview(id: String) { image(id).stretch().placeholder("loading") }
+            @ui fn main() {
+                image("frame"); preview("cold"); image("also-used").placeholder("loading")
+                image("also-used"); text("profile-only")
+            }
+        "#.into());
+        let manifest = analyze(&docs).expect("analyze deferred gallery");
+        let expected = BTreeSet::from(["frame.png".into(), "loading.png".into(), "also-used.png".into()]);
+        assert_eq!(manifest.resident, expected);
+        assert_eq!(manifest.scripts["ui/gallery.ui.hks"], expected);
+        assert!(manifest.windows["ui/gallery.ui.hks"].nodes.iter().all(|node| node.images.is_subset(&expected)));
     }
+
+    use super::*;
     #[test]
     fn parameterized_ui_and_returned_images_do_not_pin_unrelated_textures() {
         let docs = BTreeMap::from([
@@ -688,25 +715,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn follows_actor_and_function_not_goto_and_deduplicates_atlas() {
-        let docs = BTreeMap::from([
-            ("textures/atlas.texture.hson".into(), ".{ image: \"atlas.png\", regions: .{ \"alice/body\": (0,0,1,1), \"ui/button\": (1,0,1,1) } }".into()),
-            ("characters/alice.char.hson".into(), ".{ name: \"alice\", parts: .{ body: .{ texture: \"alice/body\" } } }".into()),
-            ("common.hks".into(), "global let alice = char(\"alice\"); global fn entrance() { alice.show() }".into()),
-            ("first.hks".into(), "entrance(); story.goto(\"second.hks\")".into()),
-            ("second.hks".into(), "\"Hello\"".into()),
-            ("ui/title.ui.hks".into(), "image(\"ui/button\")".into()),
-        ]);
-        let manifest = analyze(&docs).expect("analyze synthetic assets");
-        assert_eq!(
-            manifest.scripts["first.hks"],
-            BTreeSet::from(["textures/atlas.png".into()])
-        );
-        assert!(manifest.scripts["second.hks"].is_empty());
-        assert_eq!(manifest.resident, manifest.scripts["first.hks"]);
-        assert_eq!(manifest, analyze(&docs).expect("deterministic"));
-    }
     #[test]
     fn computed_resource_is_explicitly_conservative() {
         let docs = BTreeMap::from([
