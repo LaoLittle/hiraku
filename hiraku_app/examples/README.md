@@ -60,3 +60,22 @@ Image arguments are texture catalog names, not GPU handles. Input transport
 currently supports strings, booleans, numbers, lists, and anonymous records.
 Unsupported optional/tuple/nominal values and live handles produce an error
 instead of lossy conversion.
+
+For independently loading artwork, use `image(textureId).placeholder("ui/loading")`.
+This also works with `storage.thumbnail` image URIs. The image keeps its layout,
+visibility, tint and hit area; the placeholder is replaced, not layered behind
+transparent artwork. A GPU-resident image appears immediately. Otherwise only
+that image waits for upload, keeping its placeholder if the target fails.
+Neither image delays navigation or the rest of the screen. Use small, shared
+catalog artwork for the placeholder; on a fully cold load its own area can be
+blank until that artwork arrives. Ordinary `image(textureId)` keeps its normal
+screen-readiness behavior.
+
+For a save grid, use `let slot = storage.peekSlot(key)` in UI composition.
+It returns `{ indexed: Bool, occupied: Bool, thumbnail: String?, problem: String? }`
+without waiting for other slots. Before the index arrives, `indexed` and
+`occupied` are false. A known empty slot has `indexed == true` and no thumbnail.
+When `thumbnail` is non-null, pass it to `image(...).placeholder(...)`; snapshot
+validation can publish `problem` later without delaying that image. Treat this
+record as display state only. Recheck `storage.exists(key)` in the action that
+decides whether to create, overwrite or delete a save.
