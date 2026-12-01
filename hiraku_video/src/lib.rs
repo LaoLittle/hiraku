@@ -19,6 +19,7 @@ pub use asset::{
     VideoMetadata,
 };
 pub use player::{
-    HirakuVideoPlugin, VideoDecodeSettings, VideoEvent, VideoPlaybackId, VideoPlaybackState,
-    VideoPlaybackSystems, VideoPlayer, VideoWorldView,
+    HirakuVideoPlugin, MovieAudioTrack, VideoDecodeSettings, VideoEvent, VideoPlaybackId, VideoPlaybackState,
+    VideoPlaybackSystems, VideoPlayer, VideoWorldView, VideoHeldFrameState,
 };
+pub use upload::VideoFirstFrame;

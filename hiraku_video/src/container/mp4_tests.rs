@@ -56,10 +56,10 @@ fn fixture() -> Vec<u8> {
 
 #[test]
 fn mp4_inspection_and_packet_reading_use_symphonia() {
-    let bytes = fixture();
-    let metadata = inspect_media(&bytes, "mp4").expect("MP4 inspection");
+    let bytes = super::MediaBytes::new(fixture());
+    let metadata = inspect_media(bytes.clone(), "mp4").expect("MP4 inspection");
     assert_eq!((metadata.width, metadata.height), (64, 32));
-    let mut demux = MediaDemuxer::new(bytes.into(), "mp4").expect("MP4 demux");
+    let mut demux = MediaDemuxer::new(bytes, "mp4").expect("MP4 demux");
     assert_eq!(demux.video_config.codec.to_string(), "avc1.42001E");
     assert!(demux.audio_config.is_none());
     let Some(DemuxedChunk::Video(packet)) = demux.next_chunk().expect("packet") else {

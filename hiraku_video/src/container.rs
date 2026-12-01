@@ -1,4 +1,16 @@
 use std::{io::Cursor, sync::Arc};
+
+/// A whole encoded media file, shared by the asset and every demuxer that
+/// plays it. `Arc<Vec<u8>>` adopts the loader's buffer without copying it.
+pub type MediaBytes = Arc<Vec<u8>>;
+
+struct SharedBytes(MediaBytes);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
 mod codec;
 #[cfg(test)]
 mod mp4_tests;
@@ -36,7 +48,13 @@ pub enum DemuxedChunk {
 }
 
 impl MediaDemuxer {
-    pub fn new(bytes: Arc<[u8]>, extension: &str) -> Result<Self, MediaError> {
+    pub(crate) fn duration(&self) -> Option<std::time::Duration> {
+        let info = self.format.media_info();
+        let time = info.time_base?.calc_duration(info.duration?)?;
+        std::time::Duration::try_from_secs_f64(time.as_secs_f64()).ok().filter(|d| !d.is_zero())
+    }
+
+    pub fn new(bytes: MediaBytes, extension: &str) -> Result<Self, MediaError> {
         let format = open_container(bytes, extension)?;
         let video = format
             .tracks()
@@ -190,10 +208,10 @@ pub enum MediaError {
 }
 
 pub(crate) fn open_container(
-    bytes: Arc<[u8]>,
+    bytes: MediaBytes,
     extension: &str,
 ) -> Result<Box<dyn symphonia::core::formats::FormatReader>, MediaError> {
-    let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+    let source = MediaSourceStream::new(Box::new(Cursor::new(SharedBytes(bytes))), Default::default());
     let mut hint = Hint::new();
     hint.with_extension(extension);
     symphonia::default::get_probe()
@@ -206,8 +224,8 @@ pub(crate) fn open_container(
         .map_err(|error| MediaError::Container(error.to_string()))
 }
 
-pub fn inspect_media(bytes: &[u8], extension: &str) -> Result<MediaMetadata, MediaError> {
-    let demuxer = MediaDemuxer::new(Arc::from(bytes), extension)?;
+pub fn inspect_media(bytes: MediaBytes, extension: &str) -> Result<MediaMetadata, MediaError> {
+    let demuxer = MediaDemuxer::new(bytes, extension)?;
     Ok(MediaMetadata {
         width: demuxer.video_config.coded_width,
         height: demuxer.video_config.coded_height,
@@ -262,9 +280,10 @@ mod tests {
         segment.extend(element(&[0x1f, 0x43, 0xb6, 0x75], &cluster));
         let mut bytes = header;
         bytes.extend(element(&[0x18, 0x53, 0x80, 0x67], &segment));
-        let metadata = inspect_media(&bytes, "mkv").expect("AVC asset inspection");
+        let bytes = MediaBytes::new(bytes);
+        let metadata = inspect_media(bytes.clone(), "mkv").expect("AVC asset inspection");
         assert_eq!((metadata.width, metadata.height), (64, 32));
-        let mut demux = MediaDemuxer::new(bytes.into(), "mkv").expect("AVC demux");
+        let mut demux = MediaDemuxer::new(bytes, "mkv").expect("AVC demux");
         assert_eq!(demux.video_config.codec.to_string(), "avc1.42001E");
         let Some(DemuxedChunk::Video(chunk)) = demux.next_chunk().expect("chunk") else {
             panic!("expected video");

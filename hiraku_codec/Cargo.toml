@@ -46,10 +46,14 @@ features = [
 default = ["software", "hardware"]
 software = ["dep:hiraku-rav1d"]
 hardware = ["video-toolbox" ,"media-foundation", "media-codec", "vaapi"]
-video-toolbox = []
+video-toolbox = ["dep:scuffle-av1"]
 vaapi = ["dep:cros-codecs", "dep:cros-libva"]
 media-foundation = ["dep:windows"]
 media-codec = ["dep:ndk"]
+
+[target.'cfg(target_vendor = "apple")'.dependencies.scuffle-av1]
+version = "0.1.4"
+optional = true
 
 [target.'cfg(target_os = "android")'.dependencies.ndk]
 version = "0.9"
