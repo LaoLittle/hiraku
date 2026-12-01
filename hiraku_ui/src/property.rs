@@ -1,5 +1,5 @@
 use hiraku_script::native::{NativeError, NativeRegistry};
-use hiraku_script::{LinkedProgram, LinkedVm, LinkedVmEvent, Value};
+use hiraku_script::{BuiltinId, LinkedProgram, LinkedVm, LinkedVmEvent, NativeEffect, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One-way property computation. Not a script-visible value and not serialized:
@@ -11,6 +11,9 @@ pub struct PropertyComputation {
     pub globals: BTreeMap<String, Value>,
     /// Conservative transitive reads of this callable, not the whole document.
     pub dependencies: BTreeSet<String>,
+    /// Completed library initializers accompanying the captured global values.
+    /// Hosts preserve this set when reusing a mounted document's session.
+    pub initialized_modules: BTreeSet<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -19,6 +22,11 @@ pub enum PropertyError {
     Vm(hiraku_script::linked_vm::LinkedVmError),
     #[error("property native call failed: {0}")]
     Native(#[from] NativeError),
+    #[error("UI property cannot invoke native {builtin:?} with effect {effect:?}")]
+    DisallowedNativeEffect {
+        builtin: BuiltinId,
+        effect: Option<NativeEffect>,
+    },
     #[error("UI property exceeded its instruction budget")]
     BudgetExceeded,
     #[error("UI property stopped without returning a value")]
@@ -33,17 +41,19 @@ impl From<hiraku_script::linked_vm::LinkedVmError> for PropertyError {
 
 impl PropertyComputation {
     pub fn new(program: LinkedProgram, getter: Value, globals: BTreeMap<String, Value>) -> Self {
-        Self::with_native_reads(program, getter, globals, |_| None)
+        Self::with_native_reads(program, getter, globals, |_| None, std::iter::empty())
     }
 
-    /// Host-declared implicit reads for native functions. An empty set means
-    /// the function depends only on its arguments, not on the host context.
+    /// Host-declared implicit reads, keyed by the resolved native identity.
+    /// An empty set means the native depends only on its arguments.
     /// Unknown functions remain conservative; script calls are scanned normally.
+    /// Opaque callees also subscribe to the host's conservative implicit inputs.
     pub fn with_native_reads(
         program: LinkedProgram,
         getter: Value,
         mut globals: BTreeMap<String, Value>,
-        native_reads: impl Fn(&str) -> Option<BTreeSet<String>>,
+        native_reads: impl Fn(BuiltinId) -> Option<BTreeSet<String>>,
+        opaque_reads: impl IntoIterator<Item = String>,
     ) -> Self {
         let mut reads = BTreeSet::new();
         let mut visited = BTreeSet::new();
@@ -63,30 +73,19 @@ impl PropertyComputation {
                     };
                     // A local function used only as a first-class value need
                     // not have an entry in the direct-call linker table.
-                    let function = owner.resolve(symbol).or_else(|| {
-                        owner
-                            .bytecode
-                            .functions
-                            .iter()
-                            .position(|f| f.name == symbol)
-                            .and_then(|index| u32::try_from(index).ok())
-                            .map(|function| LinkedFunction::Script {
-                                module: owner.id,
-                                function,
-                            })
-                    });
+                    let function = owner.execution_bytecode().function_index(symbol)
+                        .map(|function| LinkedFunction::Script {
+                            module: owner.id,
+                            function: function as u32,
+                        })
+                        .or_else(|| owner.resolve_execution(symbol));
                     match function {
                         Some(LinkedFunction::Script {
                             module: ModuleId(module),
                             function,
                         }) => (module, false, function),
-                        Some(LinkedFunction::Native(_)) => {
-                            if let Some(dependencies) = owner
-                                .bytecode
-                                .symbols
-                                .resolve(symbol)
-                                .and_then(&native_reads)
-                            {
+                        Some(LinkedFunction::Native(builtin)) => {
+                            if let Some(dependencies) = native_reads(builtin) {
                                 reads.extend(dependencies);
                             } else {
                                 opaque = true;
@@ -111,11 +110,11 @@ impl PropertyComputation {
                 opaque = true;
                 continue;
             };
-            let code = &owner.bytecode;
+            let code = owner.execution_bytecode();
             let instructions = if region {
                 code.regions.get(index as usize).map(|r| &r.instructions)
             } else {
-                code.functions.get(index as usize).map(|f| &f.instructions)
+                code.functions().get(index as usize).map(|f| &f.instructions)
             };
             let Some(instructions) = instructions else {
                 opaque = true;
@@ -125,16 +124,17 @@ impl PropertyComputation {
                 match instruction {
                     Instruction::LoadGlobal { global, .. }
                     | Instruction::GlobalInitialized { global, .. } => {
-                        if let Some(name) = code
-                            .globals
-                            .get(*global as usize)
-                            .and_then(|s| code.symbols.resolve(*s))
-                        {
+                        if let Some(name) = code.global_name(*global) {
                             reads.insert(name.to_owned());
                         }
                     }
-                    Instruction::Call { function, .. }
-                    | Instruction::Constant {
+                    Instruction::Call(call) => {
+                        pending.push(Value::Function {
+                            module: Some(module),
+                            symbol: call.function,
+                        });
+                    }
+                    Instruction::Constant {
                         value: Constant::Function(function),
                         ..
                     } => {
@@ -151,13 +151,14 @@ impl PropertyComputation {
                         type_bindings: vec![],
                     }),
                     // A dynamic callee or native host may read inputs not visible in bytecode.
-                    Instruction::CallValue { .. } => opaque = true,
+                    Instruction::CallValue(_) => opaque = true,
                     _ => {}
                 }
             }
         }
         if opaque {
             reads.extend(globals.keys().cloned());
+            reads.extend(opaque_reads);
         }
         globals.retain(|name, _| reads.contains(name));
         Self {
@@ -165,11 +166,12 @@ impl PropertyComputation {
             getter,
             globals,
             dependencies: reads,
+            initialized_modules: BTreeSet::new(),
         }
     }
 
-    /// Runs the ordinary script VM with read-only captured inputs. The host
-    /// controls which native capabilities are available during evaluation.
+    /// Runs the ordinary script VM with read-only captured inputs. Only natives
+    /// explicitly declared Pure or Query may execute; callbacks own effects.
     pub fn evaluate<C>(
         &self,
         registry: &NativeRegistry<C>,
@@ -178,12 +180,20 @@ impl PropertyComputation {
     ) -> Result<Value, PropertyError> {
         let mut vm = LinkedVm::from_callable(self.program.clone(), &self.getter, Vec::new())?;
         vm.set_current_globals(&self.globals)?;
+        vm.set_initialized_modules(self.initialized_modules.clone());
         vm.set_read_only_globals(self.globals.keys().cloned().collect());
         vm.freeze_invocation_inputs()?;
         loop {
             match vm.step_with_budget(&mut budget)? {
                 Some(LinkedVmEvent::BudgetExhausted) => return Err(PropertyError::BudgetExceeded),
                 Some(LinkedVmEvent::Call(call)) => {
+                    let effect = registry.effect(call.builtin);
+                    if !matches!(effect, Some(NativeEffect::Pure | NativeEffect::Query)) {
+                        return Err(PropertyError::DisallowedNativeEffect {
+                            builtin: call.builtin,
+                            effect,
+                        });
+                    }
                     vm.resume(registry.call(context, &call)?)?;
                 }
                 Some(LinkedVmEvent::Completed(value)) => return Ok(value),

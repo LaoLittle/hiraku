@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use hiraku_script::{
     BuiltinManifest, LinkedProgram, LinkedVm, LinkedVmError, ModuleId, RenderOptions, ScriptSource,
@@ -7,6 +7,13 @@ use hiraku_script::{
 
 use crate::{CompositionPlan, UiCompiler};
 
+/// UI-exclusive sources follow the same path convention as UI entrypoints.
+/// Other script sources can be shared with UI only when their modules are neutral.
+pub fn is_ui_source_path(path: &str) -> bool {
+    path.ends_with(".hks")
+        && (path.ends_with(".ui.hks") || path.starts_with("ui/") || path.contains("/ui/"))
+}
+
 /// A reusable compiled UI document. Widget schemas and library sources belong
 /// to the embedding application; this crate does not prescribe a widget set.
 #[derive(Clone, Debug)]
@@ -14,91 +21,59 @@ pub struct UiDocument {
     pub program: LinkedProgram,
     pub entry: ModuleId,
     pub entry_symbol: Option<SymbolId>,
+    execution_entry_symbol: Option<SymbolId>,
     pub owned_globals: BTreeSet<String>,
+    /// Canonical declarations of reachable libraries, persisted separately from
+    /// writable UI-owned state together with completed initializer names.
+    pub library_globals: BTreeSet<String>,
     pub plan: CompositionPlan,
-    entry_type_origins: BTreeMap<String, String>,
+    call_contract: Result<hiraku_script::contract::FunctionContract, UiCompileError>,
+    wire_symbols: hiraku_script::SymbolManifest,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct UiCompileError(pub String);
 
 impl UiDocument {
-    /// Derive the caller-facing `(inputs...) -> Reply` contract from an entry
-    /// ending in `reply: (Reply) -> Unit`. Rendering itself returns Unit.
-    /// This checks metadata only; the embedding must install a scoped reply
-    /// capability and validate transported values before using this contract.
-    pub fn modal_contract(
+    /// The caller-facing one-record input and source-declared `Result`.
+    /// Rendering return types are independent of the boundary result.
+    pub fn call_contract(
         &self,
     ) -> Result<hiraku_script::contract::FunctionContract, UiCompileError> {
-        use hiraku_script::ScriptType;
-        let entry = self.entry_signature().ok_or_else(|| {
-            UiCompileError("a typed modal UI requires an `@ui global fn` entrypoint".into())
-        })?;
-        if entry.receiver.is_some() || entry.variadic.is_some() || entry.result != ScriptType::Unit
-        {
-            return Err(UiCompileError("a typed modal UI entry must be a non-variadic function returning Unit; send the result through its reply callback".into()));
-        }
-        let Some((ScriptType::Callable { parameters, result }, inputs)) =
-            entry.parameters.split_last()
-        else {
-            return Err(UiCompileError(
-                "a typed modal UI entry must end with `reply: (ResultType) -> Unit`".into(),
-            ));
-        };
-        if parameters.len() != 1 || result.as_ref() != &ScriptType::Unit {
-            return Err(UiCompileError(
-                "the modal reply callback must accept exactly one result and return Unit".into(),
-            ));
-        }
-        hiraku_script::contract::FunctionContract::new(
-            &hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: inputs.to_vec(),
-                variadic: None,
-                result: parameters[0].clone(),
-            },
-            &self.program.modules[self.entry.0 as usize].bytecode.symbols,
-            &self.entry_type_origins,
-        )
-        .map_err(|error| UiCompileError(format!("invalid modal UI contract: {error}")))
+        self.call_contract.clone()
     }
 
-    /// Compare rendering entries across independently compiled programs without
-    /// comparing their local SymbolIds. This is not a modal reply contract.
-    pub fn entry_contract(
-        &self,
-    ) -> Result<
-        Option<hiraku_script::contract::FunctionContract>,
-        hiraku_script::contract::ContractError,
-    > {
-        self.entry_signature()
-            .map(|signature| {
-                hiraku_script::contract::FunctionContract::new(
-                    signature,
-                    &self.program.modules[self.entry.0 as usize].bytecode.symbols,
-                    &self.entry_type_origins,
-                )
-            })
-            .transpose()
+    /// Canonical wire names retaining the compiled entry's local symbol indices.
+    /// The manifest is Arc-backed and cached once per compiled document.
+    pub fn wire_symbols(&self) -> &hiraku_script::SymbolManifest {
+        &self.wire_symbols
     }
     /// The compiled rendering-entry contract. Its result is the rendering
     /// function's result, not the eventual value returned by a modal UI.
     /// Nominal symbols belong to `program`; unrelated programs must not reuse them.
     pub fn entry_signature(&self) -> Option<&hiraku_script::FunctionSignature> {
         let name = self.entry_symbol?;
-        self.program.modules[self.entry.0 as usize]
-            .bytecode
-            .functions
-            .iter()
-            .find(|function| function.name == name)
-            .map(|function| &function.signature)
+        let code = &self.program.modules[self.entry.0 as usize].bytecode;
+        code.function_index(name).map(|index| &code.functions()[index].signature)
     }
     pub fn compile(
         path: &str,
         sources: Vec<ScriptSource>,
         manifest: &BuiltinManifest,
         options: RenderOptions,
+    ) -> Result<Self, UiCompileError> {
+        Self::compile_with_policy(path, sources, manifest, options, &Default::default())
+    }
+
+    /// Compile with host-owned, exact-source grants. The document never stores
+    /// or derives native authority from source declarations or serialized data.
+    pub fn compile_with_policy(
+        path: &str,
+        sources: Vec<ScriptSource>,
+        manifest: &BuiltinManifest,
+        options: RenderOptions,
+        policy: &hiraku_script::ProjectLinkPolicy,
     ) -> Result<Self, UiCompileError> {
         let mut source_map = SourceMap::new();
         for source in &sources {
@@ -110,7 +85,7 @@ impl UiDocument {
         {
             source_map.insert(path, "");
         }
-        Self::compile_checked(path, sources, manifest)
+        Self::compile_checked_with_policy(path, sources, manifest, policy)
             .map_err(|errors| UiCompileError(render_diagnostics(&errors, &source_map, options)))
     }
 
@@ -118,6 +93,16 @@ impl UiDocument {
         path: &str,
         sources: Vec<ScriptSource>,
         manifest: &BuiltinManifest,
+    ) -> Result<Self, Vec<hiraku_script::Diagnostic>> {
+        Self::compile_checked_with_policy(path, sources, manifest, &Default::default())
+    }
+
+    /// Structured diagnostics with the embedding's explicit source policy.
+    pub fn compile_checked_with_policy(
+        path: &str,
+        sources: Vec<ScriptSource>,
+        manifest: &BuiltinManifest,
+        policy: &hiraku_script::ProjectLinkPolicy,
     ) -> Result<Self, Vec<hiraku_script::Diagnostic>> {
         use hiraku_script::{Diagnostic, DiagnosticLabel, SourceId};
         let entry_error = |message: String, span: Option<hiraku_script::Span>| {
@@ -143,6 +128,21 @@ impl UiDocument {
                 .map(|error| error.diagnostic(SourceId::new(path)))
                 .collect::<Vec<_>>()
         })?;
+        if source.namespace.is_some() || parsed.module.is_some() {
+            return Err(entry_error(
+                "a named library cannot be used as a UI entrypoint".into(),
+                parsed.module.as_ref().map(|module| module.span),
+            ));
+        }
+        let owned_globals = parsed
+            .statements
+            .iter()
+            .filter_map(|statement| match statement {
+                hiraku_script::Stmt::Global { name, .. }
+                    if !manifest.globals().contains_key(name) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
         let entries = parsed
             .statements
             .iter()
@@ -174,9 +174,47 @@ impl UiDocument {
                 Some(entries[0].2),
             ));
         }
+        let metadata = hiraku_script::project::resolve_project_metadata(&sources, manifest)
+            .map_err(|errors| {
+                errors
+                    .into_iter()
+                    .map(|error| error.error.diagnostic(SourceId::new(error.path)))
+                    .collect::<Vec<_>>()
+            })?;
+        let call_contract = if let Some((_, name, span)) = entries.first() {
+            let signature = metadata.function_signature(path, name).ok_or_else(|| {
+                entry_error(format!("UI entrypoint `{name}` has no declaration signature"), Some(*span))
+            })?;
+            if signature.receiver.is_some()
+                || signature.variadic.is_some()
+                || !matches!(signature.parameters.as_slice(), [hiraku_script::ScriptType::Record(_)])
+            {
+                return Err(entry_error(
+                    "the `@ui` entrypoint must accept exactly one structural record parameter".into(),
+                    Some(*span),
+                ));
+            }
+            metadata.function_contract_with_result(path, name, "Result")
+        } else {
+            metadata.type_signature(path, "Result")
+                .ok_or_else(|| hiraku_script::contract::ContractError::MissingDeclaration("Result".into()))
+                .and_then(|result| {
+                    hiraku_script::contract::FunctionContract::new(
+                        &hiraku_script::FunctionSignature {
+                            receiver: None,
+                            parameters: vec![hiraku_script::ScriptType::Record(Default::default())],
+                            variadic: None,
+                            result: result.clone(),
+                        },
+                        metadata.symbols(path).expect("resolved UI symbols"),
+                        metadata.type_origins(path).expect("resolved UI provenance"),
+                    )
+                })
+        }
+        .map_err(|error| UiCompileError(format!("invalid UI call contract: {error}")));
         let mut compiler = UiCompiler::default();
         let project =
-            hiraku_script::project::compile_project_with_hir_pass(sources, manifest, &mut compiler)
+            hiraku_script::project::compile_project_with_policy_and_hir_pass(sources, manifest, policy, &mut compiler)
                 .map_err(|errors| {
                     let diagnostics = errors
                         .into_iter()
@@ -185,14 +223,11 @@ impl UiDocument {
                     diagnostics
                 })?;
         let entry = project.paths[path];
+        let ui_modules = project.paths.iter()
+            .filter(|(path, _)| is_ui_source_path(path))
+            .map(|(_, id)| *id)
+            .collect::<BTreeSet<_>>();
         let bytecode = &project.program.modules[entry.0 as usize].bytecode;
-        let owned_globals = bytecode
-            .globals
-            .iter()
-            .filter_map(|symbol| bytecode.symbols.resolve(*symbol))
-            .filter(|name| !manifest.globals().contains_key(*name))
-            .map(str::to_owned)
-            .collect();
         let entry_symbol = entries
             .first()
             .map(|(_, name, _)| {
@@ -201,12 +236,61 @@ impl UiDocument {
                 })
             })
             .transpose()?;
-        // Imported helpers may read structural state too. Until call-graph
-        // dependency tracking exists, conservatively include their reads.
+        let execution_entry_symbol = entry_symbol.map(|symbol| {
+            bytecode.function_index(symbol)
+                .and_then(|index| project.program.modules[entry.0 as usize].execution_bytecode().functions().get(index))
+                .map(|function| function.name)
+                .ok_or_else(|| entry_error("UI execution entrypoint could not be mapped from its source function".into(), None))
+        }).transpose()?;
+        // Imports include constants and type-only libraries, while linked calls
+        // also cover implicit host prelude helpers. Ignore unrelated sources.
+        let mut reachable = BTreeSet::new();
+        let mut pending = vec![entry];
+        while let Some(id) = pending.pop() {
+            if !reachable.insert(id) {
+                continue;
+            }
+            let module = &project.program.modules[id.0 as usize];
+            if let Some(name) = &module.name
+                && !module.neutral
+                && !ui_modules.contains(&id)
+            {
+                let span = parsed.statements.iter().find_map(|statement| {
+                    let hiraku_script::Stmt::Import { path, span, .. } = statement else {
+                        return None;
+                    };
+                    let imported = path.join(".");
+                    (imported == *name || imported.starts_with(&format!("{name}.")))
+                        .then_some(*span)
+                });
+                return Err(entry_error(
+                    format!("UI imports require a neutral story library; `{name}` is not neutral"),
+                    span,
+                ));
+            }
+            pending.extend(module.initialization_order.iter().copied());
+            pending.extend(module.calls().values().filter_map(|target| match target {
+                hiraku_script::LinkedFunction::Script { module, .. } => Some(*module),
+                hiraku_script::LinkedFunction::Native(_) => None,
+            }));
+        }
         let mut plan = compiler.plans.remove(path).unwrap_or_default();
-        for dependency in compiler.plans.values() {
+        let mut library_globals = BTreeSet::new();
+        for (dependency_path, id) in &project.paths {
+            if *id == entry || !reachable.contains(id) {
+                continue;
+            }
+            if project.program.modules[id.0 as usize].name.is_some()
+                && let Some(globals) = compiler.declared_globals.get(dependency_path)
+            {
+                library_globals.extend(globals.iter().cloned());
+            }
+            let Some(dependency) = compiler.plans.get(dependency_path) else {
+                continue;
+            };
             plan.native_calls
                 .extend(dependency.native_calls.iter().cloned());
+            plan.composition_native_calls.extend(dependency.composition_native_calls.iter().cloned());
             plan.read_globals
                 .extend(dependency.read_globals.iter().cloned());
             plan.structural_globals
@@ -214,17 +298,20 @@ impl UiDocument {
             plan.structural_paths
                 .extend(dependency.structural_paths.iter().cloned());
         }
+        let origins = project.type_origins.get(&entry).ok_or_else(|| {
+            entry_error("compiled UI entry is missing its type provenance".into(), None)
+        })?;
+        let wire_symbols = hiraku_script::contract::wire_symbols(&bytecode.symbols, origins)
+            .map_err(|error| entry_error(format!("invalid UI wire symbols: {error}"), None))?;
         Ok(Self {
-            entry_type_origins: project.type_origins.get(&entry).cloned().ok_or_else(|| {
-                entry_error(
-                    "compiled UI entry is missing its type provenance".into(),
-                    None,
-                )
-            })?,
+            call_contract,
+            wire_symbols,
             program: project.program,
             entry,
             entry_symbol,
+            execution_entry_symbol,
             owned_globals,
+            library_globals,
             plan,
         })
     }
@@ -236,7 +323,7 @@ impl UiDocument {
     }
 
     pub fn invocation(&self, arguments: Vec<Value>) -> Result<LinkedVm, UiInvocationError> {
-        let mut vm = if let Some(symbol) = self.entry_symbol {
+        let mut vm = if let Some(symbol) = self.execution_entry_symbol {
             LinkedVm::from_callable(
                 self.program.clone(),
                 &Value::Function {
@@ -245,10 +332,10 @@ impl UiDocument {
                 },
                 arguments,
             )
-        } else if arguments.is_empty() {
+        } else if matches!(arguments.as_slice(), [Value::Map(fields)] if fields.is_empty()) {
             LinkedVm::new(self.program.clone(), self.entry)
         } else {
-            return Err(UiInvocationError::MissingEntry);
+            return Err(UiInvocationError::InvalidRootInput);
         }
         .map_err(UiInvocationError::Vm)?;
         vm.validate_invocation().map_err(UiInvocationError::Vm)?;
@@ -260,8 +347,8 @@ impl UiDocument {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UiInvocationError {
-    #[error("parameterized UI modules require an `@ui global fn` entrypoint")]
-    MissingEntry,
+    #[error("a shorthand UI root requires exactly one empty record argument")]
+    InvalidRootInput,
     #[error("{0}")]
     Vm(LinkedVmError),
 }

@@ -21,8 +21,10 @@ pub enum CompositionError {
 /// The host owns node drafts and seals them at statement boundaries. Return
 /// values are not implicitly emitted as nodes. Only mount-owned globals can
 /// be written; the resulting state is published after successful completion.
+/// The caller retains the VM to persist initialized library names and their
+/// global values alongside mount-owned state at explicit session boundaries.
 pub fn compose<C>(
-    mut vm: LinkedVm,
+    vm: &mut LinkedVm,
     registry: &NativeRegistry<C>,
     context: &mut C,
     globals: &BTreeMap<String, Value>,

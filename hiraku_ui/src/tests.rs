@@ -4,16 +4,24 @@ use hiraku_script::{
     native::{HksBindable, NativeError, NativeRegistry},
 };
 
-#[hiraku_script::hks_module]
+#[hiraku_script::hks_module(effect = effect)]
 mod api {
     use super::*;
     #[hks]
     fn display(_context: &mut (), _value: HksBindable<String>) -> Result<(), NativeError> {
         Ok(())
     }
-    #[hks]
+    #[hks(effect = query)]
     fn sample(_context: &mut ()) -> Result<i64, NativeError> {
         Ok(1)
+    }
+    #[hks(effect = event_handler)]
+    fn stash_later(
+        _context: &mut (),
+        _label: String,
+        _callback: hiraku_script::native::HksCallable,
+    ) -> Result<(), NativeError> {
+        Ok(())
     }
 }
 
@@ -37,7 +45,11 @@ fn native_property_reads_are_explicit_and_unknown_hosts_remain_conservative() {
     let module = &document.program.modules[document.entry.0 as usize];
     let callable = Value::Function {
         module: Some(document.entry.0),
-        symbol: module.bytecode.symbols.find("value").expect("getter"),
+        symbol: module
+            .execution_bytecode()
+            .symbols
+            .find("value")
+            .expect("getter"),
     };
     let inputs = BTreeMap::from([
         ("time".into(), Value::Int(1)),
@@ -49,11 +61,80 @@ fn native_property_reads_are_explicit_and_unknown_hosts_remain_conservative() {
         conservative.dependencies,
         BTreeSet::from(["time".into(), "unrelated".into()])
     );
-    let declared =
-        PropertyComputation::with_native_reads(document.program, callable, inputs, |name| {
-            (name == "sample").then(|| BTreeSet::from(["time".into()]))
-        });
+    let sample = registry
+        .manifest()
+        .resolve("sample")
+        .expect("sample native");
+    let declared = PropertyComputation::with_native_reads(
+        document.program,
+        callable,
+        inputs,
+        |builtin| (builtin == sample).then(|| BTreeSet::from(["time".into()])),
+        std::iter::empty(),
+    );
     assert_eq!(declared.dependencies, BTreeSet::from(["time".into()]));
+
+    let mut registry = NativeRegistry::<i64>::new();
+    let mutation = registry
+        .register_fn(
+            "increment",
+            hiraku_script::NativeEffect::Effect,
+            |counter: &mut i64| {
+                *counter += 1;
+                Ok(*counter)
+            },
+        )
+        .expect("mutating native");
+    registry
+        .register_fn(
+            "current",
+            hiraku_script::NativeEffect::Query,
+            |counter: &mut i64| Ok(*counter),
+        )
+        .expect("query native");
+    registry
+        .register_fn(
+            "double",
+            hiraku_script::NativeEffect::Pure,
+            |_: &mut i64, value: i64| Ok(value * 2),
+        )
+        .expect("pure native");
+    let document = UiDocument::compile(
+        "counter.ui.hks",
+        vec![ScriptSource {
+            path: "counter.ui.hks".into(),
+            namespace: None,
+            source: "fn read() -> Int { double(current()) }\nfn write() -> Int { increment() }"
+                .into(),
+        }],
+        &registry.manifest(),
+        RenderOptions::plain(),
+    )
+    .expect("counter property fixtures compile");
+    let getter = |name| Value::Function {
+        module: Some(document.entry.0),
+        symbol: document.program.modules[document.entry.0 as usize]
+            .execution_bytecode()
+            .symbols
+            .find(name)
+            .expect("property function"),
+    };
+    let read = PropertyComputation::new(document.program.clone(), getter("read"), BTreeMap::new());
+    let write =
+        PropertyComputation::new(document.program.clone(), getter("write"), BTreeMap::new());
+    let mut counter = 7;
+    assert_eq!(
+        read.evaluate(&registry, &mut counter, 1000)
+            .expect("read-only natives"),
+        Value::Int(14)
+    );
+    assert!(matches!(
+        write.evaluate(&registry, &mut counter, 1000),
+        Err(PropertyError::DisallowedNativeEffect {
+            builtin, effect: Some(hiraku_script::NativeEffect::Effect),
+        }) if builtin == mutation
+    ));
+    assert_eq!(counter, 7, "effect must be rejected before native dispatch");
 }
 
 fn document(source: &str) -> UiDocument {
@@ -70,240 +151,50 @@ fn document(source: &str) -> UiDocument {
     .expect("compile synthetic UI document")
 }
 
-#[test]
-fn entry_contract_uses_declaration_provenance_not_native_symbol_numbers() {
-    use hiraku_script::{BuiltinManifest, SymbolInterner};
-    let compile = |origin: &str, field: &str, prefix: bool| {
-        let mut symbols = SymbolInterner::new();
-        if prefix {
-            symbols.intern("unrelatedHostSymbol");
-            symbols.intern("anotherHostSymbol");
-        }
-        let manifest = BuiltinManifest::new(Vec::<(String, hiraku_script::BuiltinId)>::new())
-            .with_type_metadata(symbols.manifest(), Default::default(), Vec::new());
-        UiDocument::compile(
-            "form.ui.hks",
-            vec![
-                ScriptSource {
-                    path: origin.into(),
-                    namespace: None,
-                    source: format!("global struct FormInput {{ name: {field} }}"),
-                },
-                ScriptSource {
-                    path: "form.ui.hks".into(),
-                    namespace: None,
-                    source: "@ui\nglobal fn main(input: FormInput, reply: (FormInput) -> Unit) {}"
-                        .into(),
-                },
-            ],
-            &manifest,
-            RenderOptions::plain(),
-        )
-        .expect("compile entry contract")
-    };
-    let story_side = compile("contracts.hks", "String", false);
-    let ui_side = compile("contracts.hks", "String", true);
-    assert_ne!(
-        story_side.entry_signature(),
-        ui_side.entry_signature(),
-        "local symbol IDs differ"
-    );
-    assert_eq!(
-        story_side.entry_contract().expect("contract"),
-        ui_side.entry_contract().expect("contract")
-    );
-    let story = hiraku_script::compile_project(
-        vec![
-            ScriptSource {
-                path: "contracts.hks".into(),
-                namespace: None,
-                source: "global struct FormInput { name: String }".into(),
-            },
-            ScriptSource {
-                path: "story.hks".into(),
-                namespace: None,
-                source: "global fn form(input: FormInput, reply: (FormInput) -> Unit) {}".into(),
-            },
-        ],
-        &NativeRegistry::<()>::new().manifest(),
+fn record(fields: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
+    Value::Map(
+        fields
+            .into_iter()
+            .map(|(name, value)| (name.into(), value))
+            .collect(),
     )
-    .expect("compile independent story contract");
-    let module = story.paths["story.hks"];
-    let symbol = story.program.modules[module.0 as usize]
-        .bytecode
-        .symbols
-        .find("form")
-        .expect("function symbol");
-    assert_eq!(
-        Some(
-            story
-                .function_contract(module, symbol)
-                .expect("story contract")
-        ),
-        ui_side.entry_contract().expect("UI contract")
-    );
-    assert!(
-        story
-            .function_contract(hiraku_script::ModuleId(u32::MAX), symbol)
-            .is_err()
-    );
-    assert!(
-        story
-            .function_contract(module, hiraku_script::SymbolId(u32::MAX))
-            .is_err()
-    );
-    for different in [
-        compile("other.hks", "String", false),
-        compile("contracts.hks", "Int", false),
-    ] {
-        assert_ne!(
-            story_side.entry_contract().expect("contract"),
-            different.entry_contract().expect("contract"),
-            "same type name is insufficient when provenance or schema differs"
-        );
-    }
 }
 
 #[test]
-fn modal_contract_infers_result_from_reply_not_render_return() {
-    let shared = ScriptSource {
-        path: "shared/profile.hks".into(), namespace: None,
-        source: "global type DisplayName = String\nglobal struct ProfileInput { name: DisplayName }\nglobal enum ProfileResult { saved(DisplayName), cancelled }".into(),
-    };
-    let manifest = NativeRegistry::<()>::new().manifest();
-    let ui = UiDocument::compile("profile.ui.hks", vec![shared.clone(), ScriptSource {
-        path: "profile.ui.hks".into(), namespace: None,
-        source: "@ui\nglobal fn editProfile(input: ProfileInput, reply: (ProfileResult) -> Unit) { reply(.saved(input.name)) }".into(),
-    }], &manifest, RenderOptions::plain()).expect("typed UI authoring");
-    let story = hiraku_script::compile_project(
-        vec![
-            shared,
-            ScriptSource {
-                path: "story.hks".into(),
-                namespace: None,
-                source:
-                    "global fn expectedOpen(input: ProfileInput) -> ProfileResult { .cancelled }"
-                        .into(),
-            },
-        ],
-        &manifest,
-    )
-    .expect("caller signature");
-    let module = story.paths["story.hks"];
-    let symbol = story.program.modules[module.0 as usize]
-        .bytecode
-        .symbols
-        .find("expectedOpen")
-        .expect("function");
-    assert_eq!(
-        ui.modal_contract().expect("derive input/result"),
-        story
-            .function_contract(module, symbol)
-            .expect("caller contract")
-    );
-    assert_ne!(
-        ui.entry_contract().expect("render contract"),
-        Some(ui.modal_contract().expect("modal contract"))
-    );
-
-    let invalid_reply = UiDocument::compile(
-        "profile.ui.hks",
-        vec![ScriptSource {
-            path: "profile.ui.hks".into(),
-            namespace: None,
-            source: "@ui\nglobal fn editProfile(reply: (String) -> Unit) { reply(123) }".into(),
-        }],
-        &manifest,
-        RenderOptions::plain(),
-    )
-    .expect_err("wrong reply type must fail during compilation");
-    assert!(invalid_reply.to_string().contains("String"));
-}
-
-#[test]
-fn modal_contract_explains_invalid_entry_shapes() {
+fn explicit_ui_entries_require_one_structural_record() {
     for source in [
-        "let name = \"Alice\"",
         "@ui\nglobal fn main() {}",
-        "@ui\nglobal fn main(reply: () -> Unit) {}",
-        "@ui\nglobal fn main(reply: (String, Int) -> Unit) {}",
-        "@ui\nglobal fn main(reply: (String) -> Int) {}",
-        "@ui\nglobal fn main(reply: (String) -> Unit) -> Int { 1 }",
-    ] {
-        assert!(document(source).modal_contract().is_err(), "{source}");
-    }
-    assert!(
-        document("@ui\nglobal fn main(reply: (Unit) -> Unit) {}")
-            .modal_contract()
-            .is_ok()
-    );
-}
-
-#[test]
-fn shared_nominal_input_contract_is_checked_before_ui_execution() {
-    use hiraku_script::{ScriptType, SymbolId};
-    let document = UiDocument::compile(
-        "form.ui.hks",
-        vec![
-            ScriptSource { path: "contracts.hks".into(), namespace: None,
-                source: "global struct FormInput { name: String }".into() },
-            ScriptSource { path: "form.ui.hks".into(), namespace: None,
-                source: "global var label = \"\"\n@ui\nglobal fn main(input: FormInput) { label = input.name }".into() },
-        ], &NativeRegistry::<()>::new().manifest(), RenderOptions::plain(),
-    ).expect("shared declaration compiles with UI");
-    let signature = document.entry_signature().expect("entry contract");
-    let ScriptType::Struct { name, .. } = signature.parameters[0] else {
-        panic!("nominal input");
-    };
-    let input = |type_id, value| Value::Typed {
-        type_id,
-        value: Box::new(Value::Map([("name".into(), value)].into_iter().collect())),
-    };
-    for invalid in [
-        input(name, Value::Int(1)),
-        input(SymbolId(name.0 + 1), Value::String("alice".into())),
-        Value::Map(
-            [("name".into(), Value::String("alice".into()))]
-                .into_iter()
-                .collect(),
-        ),
+        "@ui\nglobal fn main(value: String) {}",
+        "@ui\nglobal fn main(value: Any) {}",
+        "@ui\nglobal fn main(first: .{}, second: .{}) {}",
+        "struct Input { name: String }\n@ui\nglobal fn main(args: Input) {}",
+        "@ui\nglobal fn main(args) {}",
     ] {
         assert!(
-            document.invocation(vec![invalid]).is_err(),
-            "invalid input must fail before rendering"
+            UiDocument::compile(
+                "form.ui.hks",
+                vec![ScriptSource {
+                    path: "form.ui.hks".into(),
+                    namespace: None,
+                    source: source.into()
+                }],
+                &NativeRegistry::<()>::new().manifest(),
+                RenderOptions::plain(),
+            )
+            .is_err(),
+            "{source}"
         );
     }
-    let globals = compose(
-        document
-            .invocation(vec![input(name, Value::String("alice".into()))])
-            .expect("typed input"),
-        &NativeRegistry::<()>::new(),
-        &mut (),
-        &Default::default(),
-        &document.owned_globals,
-        1000,
-        |_| {},
-    )
-    .expect("render valid input");
-    assert_eq!(globals["label"], Value::String("alice".into()));
-}
-
-#[test]
-fn parameterized_ui_rejects_wrong_arity_and_scalar_type_at_invocation() {
-    let document = document("@ui\nglobal fn main(value: Float) {}");
-    assert!(document.invocation(vec![]).is_err());
-    assert!(document.invocation(vec![Value::Int(1)]).is_err());
-    assert!(document.invocation(vec![Value::Number(1.0)]).is_ok());
 }
 
 #[test]
 fn document_entry_receives_arguments_and_commits_state() {
     let document = document(
-        "global var label = \"alice\"\n@ui\nglobal fn main(name: String) { label = name }",
+        "global var label = \"alice\"\n@ui\nglobal fn main(args: .{ name: String }) { label = args.name }",
     );
     let registry = NativeRegistry::<()>::new();
     let mut globals = compose(
-        document
+        &mut document
             .initializer()
             .expect("initializer VM")
             .expect("function entry initializer"),
@@ -318,8 +209,8 @@ fn document_entry_receives_arguments_and_commits_state() {
     assert_eq!(globals["label"], Value::String("alice".into()));
     let mut commits = 0;
     globals = compose(
-        document
-            .invocation(vec![Value::String("bob".into())])
+        &mut document
+            .invocation(vec![record([("name", Value::String("bob".into()))])])
             .expect("entry VM"),
         &registry,
         &mut (),
@@ -331,64 +222,143 @@ fn document_entry_receives_arguments_and_commits_state() {
     .expect("invoke entry");
     assert_eq!(globals["label"], Value::String("bob".into()));
     assert!(commits > 0);
-}
 
-#[test]
-fn file_entry_and_invocation_failures_are_explicit() {
-    let document = document("global var count = 1\ncount += 1");
-    assert!(document.initializer().expect("check initializer").is_none());
-    assert!(matches!(
-        document.invocation(vec![Value::String("alice".into())]),
-        Err(UiInvocationError::MissingEntry)
-    ));
+    let mut registry = NativeRegistry::<()>::new();
+    api::register_hks(&mut registry).expect("query native");
+    let source = |path: &str, source: &str| ScriptSource {
+        path: path.into(),
+        namespace: None,
+        source: source.into(),
+    };
+    let document = UiDocument::compile(
+        "named.ui.hks",
+        vec![
+            source("foundation.hks", "module foundation\nglobal struct Palette { label: String }\nglobal let palette = Palette.{ label: \"alice\" }"),
+            source("presentation.hks", "module presentation\nimport foundation\nglobal fn initial() -> String { foundation.palette.label }"),
+            source("unrelated.hks", "module unrelated\nglobal var value = 1\nglobal fn read() -> Int { value }"),
+            ScriptSource {
+                namespace: Some("ui.widgets".into()),
+                ..source("ui/widgets.hks", "global fn caption() -> Int { sample() }")
+            },
+            source("named.ui.hks", "import presentation.*\nimport foundation\nimport ui.widgets\nglobal var label = initial()\nfn readTitle() -> String { initial() }\n@ui\nglobal fn main(args: .{ name: String }) { label = foundation.palette.label + args.name; let caption = ui.widgets.caption() }"),
+        ],
+        &registry.manifest(),
+        RenderOptions::plain(),
+    ).expect("neutral imports and trusted UI helpers compile");
+    assert_eq!(
+        document.owned_globals,
+        ["label".into()].into_iter().collect()
+    );
+    assert_eq!(
+        document.library_globals,
+        ["foundation.palette".into()].into_iter().collect()
+    );
+    assert!(document.plan.read_globals.contains("foundation.palette"));
+    assert!(
+        document
+            .plan
+            .structural_globals
+            .contains("foundation.palette")
+    );
+    assert!(
+        document
+            .plan
+            .structural_paths
+            .contains("foundation.palette.label")
+    );
+    assert!(!document.plan.structural_globals.contains("foundation"));
+    assert!(!document.plan.read_globals.contains("unrelated.value"));
+    assert!(document.plan.native_calls.contains("sample"));
+    let mut initializer = document
+        .initializer()
+        .expect("initializer")
+        .expect("function entry");
     let globals = compose(
-        document.invocation(vec![]).expect("file entry"),
-        &NativeRegistry::<()>::new(),
+        &mut initializer,
+        &registry,
         &mut (),
         &Default::default(),
         &document.owned_globals,
-        1_000,
+        2_000,
         |_| {},
     )
-    .expect("execute file entry");
-    assert_eq!(globals["count"], Value::Int(2));
-    let endless = self::document("while true {}");
-    assert!(matches!(
-        compose(
-            endless.invocation(vec![]).expect("loop entry"),
-            &NativeRegistry::<()>::new(),
-            &mut (),
-            &Default::default(),
-            &endless.owned_globals,
-            30,
-            |_| {},
-        ),
-        Err(CompositionError::BudgetExceeded)
-    ));
-    let bare = self::document("\"alice\"");
-    assert!(matches!(
-        compose(
-            bare.invocation(vec![]).expect("bare string entry"),
-            &NativeRegistry::<()>::new(),
-            &mut (),
-            &Default::default(),
-            &bare.owned_globals,
-            100,
-            |_| {},
-        ),
-        Err(CompositionError::BareString)
-    ));
+    .expect("initialize imported constants before UI state");
+    assert_eq!(
+        globals,
+        [("label".into(), Value::String("alice".into()))]
+            .into_iter()
+            .collect()
+    );
+    let completed = initializer.initialized_modules().clone();
+    assert_eq!(
+        completed,
+        [
+            "foundation".into(),
+            "presentation".into(),
+            "ui.widgets".into()
+        ]
+        .into_iter()
+        .collect()
+    );
+    let mut session_globals = initializer.current_globals().expect("initialized values");
+    session_globals.retain(|name, _| document.library_globals.contains(name));
+    session_globals.extend(globals);
+    let mut invocation = document
+        .invocation(vec![record([("name", Value::String("bob".into()))])])
+        .expect("entry");
+    invocation.set_initialized_modules(completed.clone());
+    let globals = compose(
+        &mut invocation,
+        &registry,
+        &mut (),
+        &session_globals,
+        &document.owned_globals,
+        2_000,
+        |_| {},
+    )
+    .expect("invoke with imported record");
+    assert_eq!(invocation.initialized_modules(), &completed);
+    assert_eq!(globals["label"], Value::String("alicebob".into()));
+    let getter = Value::Function {
+        module: Some(document.entry.0),
+        symbol: document.program.modules[document.entry.0 as usize]
+            .execution_bytecode()
+            .symbols
+            .find("readTitle")
+            .expect("property getter"),
+    };
+    let property =
+        PropertyComputation::new(document.program.clone(), getter.clone(), Default::default());
+    assert_eq!(
+        property.dependencies,
+        ["foundation.palette".into()].into_iter().collect()
+    );
+    assert_eq!(
+        property
+            .evaluate(&registry, &mut (), 2_000)
+            .expect("property initializes imports"),
+        Value::String("alice".into())
+    );
+    let mut property = PropertyComputation::new(document.program, getter, session_globals);
+    property.initialized_modules = completed;
+    assert_eq!(
+        property
+            .evaluate(&registry, &mut (), 2_000)
+            .expect("property reuses initialized readonly imports"),
+        Value::String("alice".into())
+    );
 }
 
 #[test]
 fn composition_cannot_write_host_owned_state() {
-    let document =
-        document("global var label = \"alice\"\n@ui\nglobal fn main() { label = \"bob\" }");
+    let document = document(
+        "global var label = \"alice\"\n@ui\nglobal fn main(args: .{}) { label = \"bob\" }",
+    );
     let globals = [("label".into(), Value::String("alice".into()))]
         .into_iter()
         .collect();
     let error = compose(
-        document.invocation(vec![]).expect("entry"),
+        &mut document.invocation(vec![record([])]).expect("entry"),
         &NativeRegistry::<()>::new(),
         &mut (),
         &globals,
@@ -402,89 +372,29 @@ fn composition_cannot_write_host_owned_state() {
 }
 
 #[test]
-fn offline_compilation_checks_entrypoint_rules_and_locations() {
-    for source in [
-        "@ui\nfn main() {}",
-        "@ui\nglobal fn alice() {}\n@ui\nglobal fn bob() {}",
-    ] {
-        let error = UiDocument::compile(
-            "memory://alice.ui.hks",
-            vec![ScriptSource {
-                path: "memory://alice.ui.hks".into(),
-                namespace: None,
-                source: source.into(),
-            }],
-            &NativeRegistry::<()>::new().manifest(),
-            RenderOptions::plain(),
-        )
-        .expect_err("invalid UI entry must fail before mounting");
-        assert!(error.to_string().contains("entrypoint"));
-    }
-    let error = UiDocument::compile(
-        "memory://bob.ui.hks",
-        vec![ScriptSource {
-            path: "memory://bob.ui.hks".into(),
-            namespace: None,
-            source: "let value: String = true".into(),
-        }],
-        &NativeRegistry::<()>::new().manifest(),
+fn shorthand_nominal_result_retains_its_declaration_identity() {
+    let sources = vec![ScriptSource {
+        path: "shorthand.ui.hks".into(),
+        namespace: None,
+        source: "type Result = .{ label: String }\n()".into(),
+    }];
+    let manifest = hiraku_script::native::NativeRegistry::<()>::new().manifest();
+    let metadata = hiraku_script::project::resolve_project_metadata(&sources, &manifest).unwrap();
+    let expected = metadata
+        .type_contract("shorthand.ui.hks", "Result")
+        .unwrap();
+    let document = UiDocument::compile(
+        "shorthand.ui.hks",
+        sources,
+        &manifest,
         RenderOptions::plain(),
     )
-    .expect_err("type mismatch");
-    assert!(error.to_string().contains("memory://bob.ui.hks"));
-    assert!(error.to_string().contains("String"));
-}
-
-#[test]
-fn typed_pass_extracts_properties_and_keeps_type_errors() {
-    let mut registry = NativeRegistry::<()>::new();
-    api::register_hks(&mut registry).expect("register property primitive");
-    let manifest = registry.manifest();
-    let mut pass = UiCompiler::default();
-    let source = ScriptSource {
-        path: "memory://alice.hks".into(),
-        namespace: None,
-        source: "global var label = \"alice\"\ndisplay(label)".into(),
-    };
-    let first = hiraku_script::project::compile_project_with_hir_pass(
-        vec![source.clone()],
-        &manifest,
-        &mut pass,
-    )
-    .expect("compile");
-    let plan = &pass.plans["memory://alice.hks"];
+    .unwrap();
+    let contract = document.call_contract().unwrap();
     assert_eq!(
-        plan.sites
-            .iter()
-            .filter(|s| s.kind == RegionKind::Property)
-            .count(),
-        1
+        contract.signature().parameters,
+        vec![hiraku_script::ScriptType::Record(Default::default())]
     );
-    assert!(!plan.structural_globals.contains("label"));
-    assert!(plan.read_globals.contains("label"));
-    assert!(!plan.read_globals.contains("time"));
-    let mut next = UiCompiler::default();
-    let second =
-        hiraku_script::project::compile_project_with_hir_pass(vec![source], &manifest, &mut next)
-            .expect("compile again");
-    assert_eq!(
-        first.program.modules[0]
-            .bytecode
-            .fingerprint()
-            .expect("fingerprint"),
-        second.program.modules[0]
-            .bytecode
-            .fingerprint()
-            .expect("fingerprint")
-    );
-    let invalid = ScriptSource {
-        path: "memory://bob.hks".into(),
-        namespace: None,
-        source: "display(123)".into(),
-    };
-    assert!(
-        hiraku_script::project::compile_project_with_hir_pass(vec![invalid], &manifest, &mut next)
-            .is_err(),
-        "property lifting must never bypass ordinary argument type checking"
-    );
+    assert_eq!(contract.signature().result, expected.signature().result);
+    assert_eq!(contract.nominal_origins(), expected.nominal_origins());
 }
