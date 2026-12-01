@@ -50,13 +50,13 @@ impl FromHksValue for NavigationOptions {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum NavigationKind {
+pub(crate) enum NavigationKind {
     Goto,
     Call,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum NavigationReset {
+pub(crate) enum NavigationReset {
     #[default]
     None,
     Presentation,
@@ -64,7 +64,7 @@ pub enum NavigationReset {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NavigationRequest {
+pub(crate) struct NavigationRequest {
     pub path: String,
     pub kind: NavigationKind,
     pub reset: NavigationReset,
@@ -76,7 +76,7 @@ pub struct NavigationRequest {
 }
 
 impl NavigationRequest {
-    pub(crate) fn should_preload(&self, caller: Option<&super::StoryRuntime>) -> bool {
+    pub(crate) fn should_preload(&self, caller: Option<&crate::script::story::StoryRuntime>) -> bool {
         self.preload.unwrap_or_else(|| {
             self.kind != NavigationKind::Call || caller.is_none_or(|story| story.preload_calls)
         })
@@ -103,7 +103,7 @@ impl NavigationRequest {
         Ok(request)
     }
 
-    pub fn goto(path: String) -> Result<Self, NativeError> {
+    pub(crate) fn goto(path: String) -> Result<Self, NativeError> {
         validate_path(&path)?;
         Ok(Self {
             path,
@@ -114,7 +114,7 @@ impl NavigationRequest {
         })
     }
 
-    pub fn call(path: String) -> Result<Self, NativeError> {
+    pub(crate) fn call(path: String) -> Result<Self, NativeError> {
         validate_path(&path)?;
         Ok(Self {
             path,
@@ -125,7 +125,7 @@ impl NavigationRequest {
         })
     }
 
-    pub fn with_origin(mut self, origin: Option<String>) -> Self {
+    pub(crate) fn with_origin(mut self, origin: Option<String>) -> Self {
         self.origin = origin;
         self
     }
@@ -139,8 +139,9 @@ fn validate_path(path: &str) -> Result<(), NativeError> {
 }
 
 hiraku_script::hks_define! {
+#[hks(effect = pure)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NavigationResetValue {
+pub(crate) enum NavigationResetValue {
     None,
     Presentation,
     Session,

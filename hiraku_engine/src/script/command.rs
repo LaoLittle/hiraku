@@ -5,7 +5,39 @@ use bevy::math::{Vec2, Vec3};
 use crate::script::navigation::NavigationRequest;
 use crate::ui::ScreenSpec;
 
-use super::{CameraEffectScope, CameraProjectionMode, ScriptRequestId};
+use super::{story::{CameraEffectScope, CameraProjectionMode, ScriptRequestId}};
+
+/// A transient animation track owned by one story request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AnimationId {
+    request: ScriptRequestId,
+    track: AnimationTrack,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AnimationTrack {
+    Primary,
+    Placement,
+    AudioSource(bevy::prelude::Entity),
+}
+
+impl AnimationId {
+    pub(crate) fn new(request: ScriptRequestId) -> Self {
+        Self { request, track: AnimationTrack::Primary }
+    }
+
+    pub(crate) fn placement(self) -> Self {
+        Self { track: AnimationTrack::Placement, ..self }
+    }
+
+    pub(crate) fn audio_source(self, entity: bevy::prelude::Entity) -> Self {
+        Self { track: AnimationTrack::AudioSource(entity), ..self }
+    }
+
+    pub(crate) fn request(self) -> ScriptRequestId {
+        self.request
+    }
+}
 
 /// An ordered, engine-facing command produced by the story runtime.
 ///
@@ -13,7 +45,7 @@ use super::{CameraEffectScope, CameraProjectionMode, ScriptRequestId};
 /// domains retain their source order. Each payload is domain-specific, keeping
 /// audio, UI, dialogue, and scene APIs from growing into one flat protocol.
 #[derive(Debug)]
-pub enum ScriptCommand {
+pub(crate) enum ScriptCommand {
     Runtime(RuntimeCommand),
     Stage(StageCommand),
     Dialogue(DialogueCommand),
@@ -27,32 +59,42 @@ pub enum ScriptCommand {
 }
 
 #[derive(Debug)]
-pub enum RuntimeCommand {
-    InputEnabled(bool),
-    InputPermissions(crate::input::policy::InputPermissions),
-    SaveSlot(String),
+pub(crate) enum RuntimeCommand {
+    InputMode(crate::input::policy::InputMode),
+    MarkScene { origin: bool },
+    SceneTitles(Vec<String>),
+    ReadingPage { section: String, index: u32, voiced: bool, next_voiced: bool },
+    FinishReadingPage { section: String, index: u32 },
+    SaveSlot { slot: String, done: ScriptRequestId },
+    LoadSlot { slot: String, done: ScriptRequestId },
+    DeleteSlot { slot: String, done: ScriptRequestId },
     Log(String),
     Navigate {
         request: NavigationRequest,
         /// Host reloads carry freshly compiled code; ordinary story navigation
         /// can reuse the current linked project.
-        program: Option<Box<super::StoryProgram>>,
+        program: Option<Box<crate::script::story::StoryProgram>>,
     },
     Exit,
 }
 
 #[derive(Debug)]
-pub enum StageCommand {
-    Spatial(crate::stage::runtime::StageCommand),
+pub(crate) enum StageCommand {
+    Spatial(crate::stage::StageRuntimeCommand),
     SetActorDepth {
         id: String,
         depth: f32,
     },
     Clip(crate::scene::clipping::ClipCommand),
+    Composition {
+        transition: crate::scene::composition::CompositionCommand,
+        done: Option<ScriptRequestId>,
+    },
     AwaitCurtain {
         done: ScriptRequestId,
     },
     Picture(crate::scene::pictures::PictureCommand),
+    WaitPictureReady { id: String, done: ScriptRequestId },
     SetCurtain {
         color: [u8; 3],
         opacity: f32,
@@ -63,35 +105,42 @@ pub enum StageCommand {
     SetBackground {
         path: String,
         fade: Option<Duration>,
-        animation_id: Option<String>,
+        animation_id: Option<crate::script::story::AnimationId>,
     },
 }
 
 #[derive(Debug)]
-pub enum DialogueCommand {
+pub(crate) enum DialogueCommand {
     ClearText,
     Speed(f32),
     Present {
         speaker: String,
         text: String,
+        voice: String,
+        reading: Option<crate::scene::speech::Reading>,
+        summary: Option<String>,
     },
     Say {
+        new_line: bool,
         speaker: String,
         text: String,
-        animation_id: Option<String>,
+        voice: String,
+        animation_id: Option<crate::script::story::AnimationId>,
+        reading: Option<crate::scene::speech::Reading>,
+        summary: Option<String>,
     },
     Continue {
         text: String,
-        animation_id: Option<String>,
+        animation_id: Option<crate::script::story::AnimationId>,
     },
+    AwaitReveal { count: u64, done: ScriptRequestId },
     AwaitAdvance {
         done: ScriptRequestId,
     },
-    Clear,
 }
 
 #[derive(Debug)]
-pub enum CameraCommand {
+pub(crate) enum CameraCommand {
     PostProcess {
         scope: CameraEffectScope,
         parameters: crate::effect::post_process::EffectParameters,
@@ -100,8 +149,11 @@ pub enum CameraCommand {
         amplitude: Vec2,
         interval: f32,
         duration: Duration,
-        animation_id: Option<String>,
+        animation_id: Option<crate::script::story::AnimationId>,
+        instance: Option<crate::script::story::EffectInstanceId>,
+        reconnect: bool,
     },
+    SetPersistentShake(Option<crate::render::camera::CameraShakeSpec>),
     Set {
         blur_intensity: Option<f32>,
         zoom: Option<f32>,
@@ -113,21 +165,28 @@ pub enum CameraCommand {
         scope: CameraEffectScope,
         duration: Duration,
         ease: CharacterEase,
-        animation_id: Option<String>,
+        animation_id: Option<crate::script::story::AnimationId>,
     },
 }
 
 #[derive(Debug)]
-pub enum SettingsCommand {
+pub(crate) enum SettingsCommand {
     Preference(crate::storage::PreferenceChange),
-    AutoDialogue(bool),
-    FastForward(bool),
     Adjust { name: String, delta: f32 },
     Set { name: String, value: f32 },
 }
 
 #[derive(Debug)]
-pub enum UiCommand {
+pub(crate) enum UiCommand {
+    SetPrinterVisible {
+        visible: bool,
+        duration: Duration,
+        done: Option<ScriptRequestId>,
+    },
+    AwaitOverlay {
+        name: String,
+        done: ScriptRequestId,
+    },
     ShowScreen {
         screen: ScreenSpec,
         done: Option<ScriptRequestId>,
@@ -136,27 +195,33 @@ pub enum UiCommand {
     ShowOverlay {
         name: String,
         screen: ScreenSpec,
-        lifetime: Option<f32>,
+        lifetime: Option<Duration>,
+        done: Option<ScriptRequestId>,
     },
     HideOverlay {
         name: String,
-        fade_seconds: f32,
+        duration: Duration,
+        done: Option<ScriptRequestId>,
     },
 }
 
 #[derive(Debug)]
-pub enum CharacterCommand {
+pub(crate) enum CharacterCommand {
     Tint {
         actor_id: String,
         color: [f32; 4],
-        animation: super::AnimationSpec,
-        animation_id: Option<String>,
+        animation: crate::script::animation::AnimationSpec,
+        animation_id: Option<crate::script::story::AnimationId>,
     },
     Blur {
         actor_id: String,
         radius: f32,
-        animation: super::AnimationSpec,
-        animation_id: Option<String>,
+        animation: crate::script::animation::AnimationSpec,
+        animation_id: Option<crate::script::story::AnimationId>,
+    },
+    StartJitter {
+        actor_id: String,
+        spec: super::actor_motion::JitterSpec,
     },
     StopMotion {
         actor_id: String,
@@ -165,11 +230,12 @@ pub enum CharacterCommand {
         actor_id: String,
         revision: u64,
         transition: super::actor_motion::ActorOffset,
-        animation_id: Option<String>,
+        animation_id: Option<crate::script::story::AnimationId>,
     },
     Hide {
         actor_id: Option<String>,
-        fade_ms: u64,
+        duration: Duration,
+        easing: super::animation::Easing,
     },
     Show {
         rotation: f32,
@@ -182,13 +248,20 @@ pub enum CharacterCommand {
         focused: bool,
         dissolve: Option<(String, f32)>,
         fade: Option<Duration>,
-        animation_id: Option<String>,
-        placement_animation_id: Option<String>,
+        animation_id: Option<crate::script::story::AnimationId>,
+        placement_animation_id: Option<crate::script::story::AnimationId>,
     },
 }
 
 #[derive(Debug)]
-pub enum AnimationCommand {
+pub(crate) enum AnimationCommand {
+    Complete {
+        done: ScriptRequestId,
+    },
+    CancelEffect {
+        request: ScriptRequestId,
+        effect: crate::script::capabilities::StoryEffect,
+    },
     Scene {
         effect: crate::scene::effect_wait::SceneEffect,
         done: ScriptRequestId,
@@ -197,31 +270,51 @@ pub enum AnimationCommand {
         duration: Duration,
         done: ScriptRequestId,
         interruptible: bool,
+        unscaled: bool,
     },
     Wait {
-        ids: Vec<String>,
+        ids: Vec<crate::script::story::AnimationId>,
         done: ScriptRequestId,
     },
 }
 
 #[derive(Debug)]
-pub enum AudioCommand {
+pub(crate) enum AudioCommand {
+    SetBgmVolume {
+        volume: f32,
+        duration: Duration,
+        owner: Option<super::story::EffectInstanceId>,
+        reconnect: bool,
+        animation_id: Option<crate::script::story::AnimationId>,
+    },
     SetSfxChannelVolume {
+        owner: Option<super::story::EffectInstanceId>,
+        reconnect: bool,
         channel: String,
         volume: f32,
         duration: Duration,
+        animation_id: Option<crate::script::story::AnimationId>,
     },
     StopSfxChannel {
+        owner: Option<super::story::EffectInstanceId>,
+        reconnect: bool,
         channel: String,
         fade: Duration,
+        animation_id: Option<crate::script::story::AnimationId>,
     },
     PlaySfx {
+        story_loop: Option<(super::story::EffectInstanceId, String)>,
         channel: Option<String>,
         looped: bool,
+        voices: Option<std::num::NonZeroU8>,
         path: String,
         volume: f32,
         fade_in: Option<Duration>,
-        animation_id: Option<String>,
+        animation_id: Option<crate::script::story::AnimationId>,
+    },
+    ReconnectSfxLoop {
+        owner: super::story::EffectInstanceId,
+        token: super::story::AnimationId,
     },
     PlayBgm {
         channel: Option<String>,
@@ -230,44 +323,54 @@ pub enum AudioCommand {
         volume: f32,
         looped: bool,
         fade_in: Option<Duration>,
-        animation_id: Option<String>,
+        animation_id: Option<crate::script::story::AnimationId>,
     },
     StopBgm {
         fade: Duration,
-        animation_id: Option<String>,
+        animation_id: Option<crate::script::story::AnimationId>,
     },
     StopVoice,
     VoicePaused(bool),
+    PlayGuide { path: String },
     PlayVoice {
         path: String,
         volume: f32,
         mode: VoicePlaybackMode,
-        animation_id: Option<String>,
+        animation_id: Option<crate::script::story::AnimationId>,
     },
 }
 
 #[derive(Debug)]
-pub enum VideoCommand {
+pub(crate) enum VideoCommand {
     Play {
         path: String,
         layout: hiraku_video::AlphaLayout,
         done: Option<ScriptRequestId>,
-        fade_out: Duration,
+        hold_frame: bool,
+        instance: Option<crate::script::story::EffectInstanceId>,
+        operation: u64,
     },
-    Stop,
+    Stop {
+        duration: Duration,
+        done: Option<ScriptRequestId>,
+        instance: Option<crate::script::story::EffectInstanceId>,
+        target: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VoicePlaybackMode {
+pub(crate) enum VoicePlaybackMode {
     Exclusive,
+    /// UI-requested exclusive playback continues while a modal pauses scene time.
+    Replay,
     Concurrent,
 }
 
 #[derive(Debug, Clone)]
-pub struct ResolvedCharacterKeyframe {
-    pub time: f32,
-    pub position: Vec2,
-    pub ease: CharacterEase,
+pub(crate) struct ResolvedCharacterKeyframe {
+    pub(crate) time: f32,
+    pub(crate) position: Vec2,
+    pub(crate) ease: CharacterEase,
 }
 
-pub type CharacterEase = crate::script::animation::Easing;
+pub(crate) type CharacterEase = crate::script::animation::Easing;

@@ -2,13 +2,20 @@ use super::ReplayEvent;
 use serde::{Deserialize, Serialize};
 use std::{ops::Index, sync::Arc};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(transparent)]
-pub struct ReplayEvents(Arc<Vec<Arc<ReplayEvent>>>);
+pub struct ReplayEvents(Arc<Vec<Arc<ReplayEvent>>>, #[serde(skip)] usize);
+
+impl<'de> Deserialize<'de> for ReplayEvents {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<Arc<ReplayEvent>>::deserialize(deserializer).map(Self::from_shared)
+    }
+}
 
 impl ReplayEvents {
     pub(crate) fn from_shared(events: Vec<Arc<ReplayEvent>>) -> Self {
-        Self(Arc::new(events))
+        let random_count = events.iter().filter(|event| is_random(event)).count();
+        Self(Arc::new(events), random_count)
     }
 
     pub fn len(&self) -> usize {
@@ -31,13 +38,29 @@ impl ReplayEvents {
         self.0.iter()
     }
 
-    pub fn push(&mut self, event: ReplayEvent) {
-        Arc::make_mut(&mut self.0).push(Arc::new(event));
+    pub(crate) fn random_count(&self) -> usize {
+        self.1
     }
 
-    pub(super) fn last_mut(&mut self) -> Option<&mut ReplayEvent> {
-        Arc::make_mut(&mut self.0).last_mut().map(Arc::make_mut)
+    pub fn push(&mut self, event: ReplayEvent) {
+        let random = usize::from(is_random(&event));
+        Arc::make_mut(&mut self.0).push(Arc::new(event));
+        self.1 += random; // Bounded by the vector's length.
     }
+
+    pub(super) fn last_dialogue_mut(&mut self) -> Option<(&mut u64, &mut String)> {
+        if !matches!(self.0.last()?.as_ref(), ReplayEvent::Dialogue { .. }) {
+            return None;
+        }
+        match Arc::make_mut(&mut self.0).last_mut().map(Arc::make_mut)? {
+            ReplayEvent::Dialogue { count, digest } => Some((count, digest)),
+            ReplayEvent::Input { .. } => None,
+        }
+    }
+}
+
+fn is_random(event: &ReplayEvent) -> bool {
+    matches!(event, ReplayEvent::Input { kind: super::InputKind::Random, .. })
 }
 
 impl Index<usize> for ReplayEvents {
@@ -68,7 +91,7 @@ mod tests {
         assert_eq!(snapshot.len(), 1);
         assert!(Arc::ptr_eq(&events.0[0], &snapshot.0[0]));
         let before = events.clone();
-        let Some(ReplayEvent::Dialogue { count, .. }) = events.last_mut() else {
+        let Some((count, _)) = events.last_dialogue_mut() else {
             panic!("dialogue");
         };
         *count = 2;

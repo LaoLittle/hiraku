@@ -1,6 +1,16 @@
 // Hiraku's declarative UI surface is ordinary HKS. The underscored functions
 // are embedding primitives; projects build and replace components using these
 // public wrappers without depending on Bevy or Rust UI types.
+//
+// UiNode identities remain reusable. Timing only configures their declarations:
+// canvas {}.after { ui.close(()) }.time(1s)
+// canvas {}.transition(.fade).time(200ms).contentTransition(.fade).time(300ms)
+// text("Spinner").spin().time(1s)
+// onUpdate receives Duration; divide dt / 1s explicitly for scalar geometry/math.
+// UI audio produces synchronous queued commands, not story playback futures.
+// Configure sfx(...).volume(...).channel(...).looped(true) before binding.
+// Binding commits once to an immutable UiAudioCommand receipt; it has no
+// await/cancel API. Music/voice playback belongs to the story capability domain.
 
 global fn screen(content: () -> Unit) -> UiNode {
     __uiScreen(content)

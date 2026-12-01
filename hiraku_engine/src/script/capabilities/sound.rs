@@ -1,545 +1,584 @@
-//! Common statement-scoped audio settings, with explicit playback semantics at
-//! the factory: bgm loops/exclusively replaces music; sfx is one-shot/concurrent.
-use super::{CharacterContext, StoryEffect};
-use hiraku_script::native::{NativeError, NativeRegistry};
+//! Capability-specific audio builders and committed playback operations.
+use super::{StoryHostContext, StoryEffect};
+use hiraku_script::{ScriptDuration, ScriptType, SymbolId, Value};
+use hiraku_script::native::{FromHksValue, HksScriptType, IntoHksValue, NativeError, NativeRegistry};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 
 #[derive(Clone, Copy, hiraku_script::HksHandle)]
-#[hks(name = "AudioPlayback", handle_type = 2)]
-struct AudioHandle(u64);
+#[hks(name = "MusicBuilder", handle_type = 40)]
+struct MusicBuilder(u64);
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "SfxBuilder", handle_type = 41)]
+struct SfxBuilder(u64);
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "NamedSfxBuilder", handle_type = 42)]
+struct NamedSfxBuilder(u64);
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "VoiceBuilder", handle_type = 43)]
+struct VoiceBuilder(u64);
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "AudioStopBuilder", handle_type = 44)]
+struct AudioStopBuilder(u64);
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "AudioVolumeBuilder", handle_type = 45)]
+struct AudioVolumeBuilder(u64);
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "MusicOperation", handle_type = 140)]
+struct MusicOperation(u64);
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "SfxOperation", handle_type = 141)]
+struct SfxOperation(u64);
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "VoiceOperation", handle_type = 142)]
+struct VoiceOperation(u64);
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "AudioStopOperation", handle_type = 143)]
+struct AudioStopOperation(u64);
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "AudioVolumeOperation", handle_type = 144)]
+struct AudioVolumeOperation(u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-enum Channel {
-    Music,
-    Sfx,
-    Voice,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AudioStopTarget { Bgm, Named(String) }
+
+impl HksScriptType for AudioStopTarget {
+    fn hks_script_type<C>(registry: &mut NativeRegistry<C>) -> ScriptType {
+        ScriptType::Enum {
+            name: registry.define_type("AudioStopTarget"),
+            arguments: Vec::new(),
+            variants: [
+                ("bgm".into(), Vec::new()),
+                ("named".into(), vec![ScriptType::String]),
+            ].into_iter().collect(),
+        }
+    }
 }
 
+impl AudioStopTarget {
+    fn decode(value: &Value, expected: SymbolId) -> Result<Self, NativeError> {
+        let Value::Typed { type_id, value } = value else {
+            return Err(NativeError::TypeMismatch("AudioStopTarget"));
+        };
+        if *type_id != expected { return Err(NativeError::TypeMismatch("AudioStopTarget")); }
+        let Value::Tuple(fields) = value.as_ref() else {
+            return Err(NativeError::TypeMismatch("AudioStopTarget"));
+        };
+        match fields.as_slice() {
+            [Value::Symbol(variant)] if variant == "bgm" => Ok(Self::Bgm),
+            [Value::Symbol(variant), Value::String(channel)] if variant == "named" => {
+                nonempty(channel)?;
+                Ok(Self::Named(channel.clone()))
+            }
+            _ => Err(NativeError::TypeMismatch("AudioStopTarget")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+enum Channel { Music, Sfx, Voice }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct PendingSound {
     channel: Channel,
     path: String,
     volume: f32,
-    fade_in_ms: Option<u64>,
+    #[serde(default)]
+    suppressed: bool,
+    fade_in: Option<Duration>,
     channel_name: Option<String>,
     looped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voices: Option<std::num::NonZeroU8>,
 }
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum PendingAudio {
     Playback(PendingSound),
-    StopMusic { fade_ms: u64 },
+    Stop { channel: Option<String>, duration: Duration },
+    Volume { channel: Option<String>, volume: f32, duration: Duration },
 }
-
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct SoundState {
+pub(crate) struct SoundState {
     next: u64,
     pending: BTreeMap<u64, PendingAudio>,
 }
-
 impl SoundState {
-    fn begin(&mut self, channel: Channel, path: String) -> Result<AudioHandle, NativeError> {
-        if path.trim().is_empty() {
-            return Err(NativeError::message("audio key must not be empty"));
-        }
-        self.next = self
-            .next
-            .checked_add(1)
-            .ok_or_else(|| NativeError::message("audio handles exhausted"))?;
-        self.pending.insert(
-            self.next,
-            PendingAudio::Playback(PendingSound {
-                channel,
-                path,
-                volume: 1.0,
-                fade_in_ms: None,
-                channel_name: None,
-                looped: channel == Channel::Music,
-            }),
-        );
-        Ok(AudioHandle(self.next))
+    pub(crate) fn discard_builders(&mut self) { self.pending.clear(); }
+    fn insert(&mut self, pending: PendingAudio) -> Result<u64, NativeError> {
+        let id = self.next.checked_add(1).ok_or_else(|| NativeError::message("audio handles exhausted"))?;
+        self.next = id;
+        self.pending.insert(id, pending);
+        Ok(id)
     }
-
-    fn pending(&mut self, id: u64) -> Result<&mut PendingSound, NativeError> {
-        let pending = self.pending.get_mut(&id).ok_or_else(|| {
-            NativeError::message("audio builder was committed; start a new bgm()/sfx() statement")
-        })?;
-        match pending {
-            PendingAudio::Playback(sound) => Ok(sound),
-            PendingAudio::StopMusic { .. } => Err(NativeError::message(
-                "playback modifiers cannot modify stopBgm",
-            )),
-        }
+    fn begin(&mut self, channel: Channel, path: String) -> Result<u64, NativeError> {
+        nonempty(&path)?;
+        self.insert(PendingAudio::Playback(PendingSound {
+            channel, path, volume: 1.0, suppressed: false, fade_in: None, channel_name: None,
+            looped: channel == Channel::Music,
+            voices: None,
+        }))
     }
-
-    pub(super) fn commit(&mut self, effects: &mut Vec<StoryEffect>) {
-        for (_, sound) in std::mem::take(&mut self.pending) {
-            let sound = match sound {
-                PendingAudio::Playback(sound) => sound,
-                PendingAudio::StopMusic { fade_ms } => {
-                    effects.push(StoryEffect::StopBgm { fade_ms });
-                    continue;
-                }
-            };
-            let PendingSound {
-                channel,
-                path,
-                volume,
-                fade_in_ms,
-                channel_name,
-                looped,
-            } = sound;
-            effects.push(match channel {
-                Channel::Music => StoryEffect::PlayBgm {
-                    channel: channel_name,
-                    path,
-                    volume,
-                    fade_in_ms,
-                    looped,
-                },
-                Channel::Sfx if channel_name.is_some() => StoryEffect::PlaySfxChannel {
-                    channel: channel_name.expect("named channel matched"),
-                    path,
-                    volume,
-                    fade_in_ms,
-                    looped,
-                },
-                Channel::Sfx => StoryEffect::PlaySfx {
-                    path,
-                    volume,
-                    fade_in_ms,
-                },
-                Channel::Voice => StoryEffect::PlayVoice { path, volume },
-            });
+    fn sound(&mut self, id: u64, channel: Channel, named: bool) -> Result<&mut PendingSound, NativeError> {
+        match self.pending.get_mut(&id) {
+            Some(PendingAudio::Playback(sound)) if sound.channel == channel
+                && (channel != Channel::Sfx || sound.channel_name.is_some() == named) => Ok(sound),
+            _ => Err(NativeError::message("invalid or already committed audio builder")),
         }
     }
 }
-
-pub(super) fn register(registry: &mut NativeRegistry<CharacterContext>) {
-    api::register_hks(registry).expect("audio API registration must be internally consistent");
+fn nonempty(value: &str) -> Result<(), NativeError> {
+    if value.trim().is_empty() { Err(NativeError::message("audio key or channel must not be empty")) } else { Ok(()) }
+}
+fn gain(value: f64) -> Result<f32, NativeError> {
+    if (0.0..=1.0).contains(&value) { Ok(value as f32) } else { Err(NativeError::message("audio volume must be between 0 and 1")) }
+}
+fn commit_sound(context: &mut StoryHostContext, id: u64, channel: Channel, named: bool) -> Result<u64, NativeError> {
+    let sound = context.sound.sound(id, channel, named)?;
+    if sound.voices.is_some() && sound.looped {
+        return Err(NativeError::message("a looping sound cannot use a rotating voice pool"));
+    }
+    let Some(PendingAudio::Playback(sound)) = context.sound.pending.remove(&id) else { unreachable!() };
+    let PendingSound { channel, path, volume, fade_in, channel_name, looped, voices, suppressed } = sound;
+    let effect = match channel {
+        Channel::Music => StoryEffect::PlayBgm { channel: channel_name, path, volume, fade_in, looped },
+        Channel::Sfx => match channel_name {
+            Some(channel) => StoryEffect::PlaySfxChannel { channel, path, volume, fade_in, looped, voices },
+            None => StoryEffect::PlaySfx { path, volume, fade_in },
+        },
+        Channel::Voice => StoryEffect::PlayVoice { path, volume, suppressed },
+    };
+    let operation = context.submit_operation([effect], Value::Unit)?;
+    let kind = match channel { Channel::Music => 140, Channel::Sfx => 141, Channel::Voice => 142 };
+    context.register_operation_kind(operation, kind)?;
+    Ok(operation)
+}
+pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
+    api::register_hks(registry).expect("audio API registration must be consistent");
     channel_api::register_hks(registry).expect("audio channel API registration must be consistent");
+    guide_api::register_hks(registry).expect("guide channel API registration must be consistent");
+    let target_id = registry.define_type("AudioStopTarget");
+    let target = AudioStopTarget::hks_script_type(registry);
+    let result = AudioStopBuilder::hks_script_type(registry);
+    let stop = registry.register_selector_raw_fn("audio", "stop", hiraku_script::NativeEffect::Effect,
+        move |context, call| {
+            let [target] = call.arguments.as_slice() else {
+                return Err(NativeError::Arity { expected: 1, actual: call.arguments.len() });
+            };
+            let channel = match AudioStopTarget::decode(&target.value, target_id)? {
+                AudioStopTarget::Bgm => None,
+                AudioStopTarget::Named(channel) => Some(channel),
+            };
+            context.sound.insert(PendingAudio::Stop { channel, duration: Duration::ZERO })
+                .map(|id| AudioStopBuilder(id).into_hks_value())
+        }).expect("typed audio stop registers once");
+    registry.set_signature(stop, hiraku_script::FunctionSignature {
+        receiver: None, parameters: vec![target.clone()], variadic: None, result,
+    }).expect("audio stop exposes its target enum schema");
+    let volume = registry.register_selector_raw_fn("audio", "volume", hiraku_script::NativeEffect::Effect,
+        move |context, call| {
+            let [target, volume] = call.arguments.as_slice() else {
+                return Err(NativeError::Arity { expected: 2, actual: call.arguments.len() });
+            };
+            let volume = gain(f64::from_hks_value(&volume.value)?)?;
+            let channel = match &target.value {
+                Value::String(name) => { nonempty(name)?; Some(name.clone()) }
+                value => match AudioStopTarget::decode(value, target_id)? {
+                    AudioStopTarget::Bgm => None,
+                    AudioStopTarget::Named(name) => Some(name),
+                },
+            };
+            context.sound.insert(PendingAudio::Volume { channel, volume, duration: Duration::ZERO })
+                .map(|id| AudioVolumeBuilder(id).into_hks_value())
+        }).expect("typed audio volume registers once");
+    let result = AudioVolumeBuilder::hks_script_type(registry);
+    registry.set_signature(volume, hiraku_script::FunctionSignature {
+        receiver: None, parameters: vec![ScriptType::Union(vec![ScriptType::String, target]), ScriptType::Float],
+        variadic: None, result,
+    }).expect("audio volume exposes named channels and the main score");
+    registry.removed_function("stopBgm", "use audio.stop(.bgm).time(duration)").expect("removed music stop diagnostic");
+    registry.removed_function("stopVoice", "use audio.stopVoice()").expect("removed voice stop diagnostic");
+    for owner in ["MusicBuilder", "NamedSfxBuilder"] {
+        registry.removed_selector(owner, "looping", "use .looped()").expect("removed audio loop modifier");
+    }
+    for owner in ["MusicBuilder", "SfxBuilder", "NamedSfxBuilder"] {
+        registry.removed_selector(owner, "fadeIn", "use .time(duration)").expect("removed audio fade");
+        registry.removed_selector(owner, "fade", "use .time(duration)").expect("removed audio fade");
+    }
+    for (name, help) in [
+        ("audio.stop", "use audio.stop(.bgm) or audio.stop(.named(channel)), then .time(duration)"),
+        ("audio.volume", "use audio.volume(channel, volume).time(duration)"),
+        ("MusicBuilder.time", "time requires Duration; use .time(200ms)"),
+        ("SfxBuilder.time", "time requires Duration; use .time(200ms)"),
+        ("NamedSfxBuilder.time", "time requires Duration; use .time(200ms)"),
+        ("AudioStopBuilder.time", "time requires Duration; use .time(200ms)"),
+        ("AudioVolumeBuilder.time", "time requires Duration; use .time(200ms)"),
+    ] {
+        registry.set_migration_hint(hiraku_script::native::stable_builtin_id(name), help).expect("audio migration hint");
+    }
+}
+#[hiraku_script::hks_module("playback", effect = effect)]
+mod guide_api {
+    use super::{NativeError, StoryEffect, StoryHostContext, nonempty};
+    #[hks(name = "playGuide")]
+    fn play_guide(context: &mut StoryHostContext, name: String) -> Result<(), NativeError> {
+        nonempty(&name)?;
+        context.push_effect(StoryEffect::PlayGuide(name));
+        Ok(())
+    }
 }
 
-#[hiraku_script::hks_module("audio")]
+#[hiraku_script::hks_module("audio", effect = effect)]
 mod channel_api {
-    use super::*;
+    use crate::script::capabilities::sound::{NativeError, StoryEffect, StoryHostContext};
+    #[hks(name = "stopVoice")]
+    fn stop_voice(context: &mut StoryHostContext) -> Result<(), NativeError> {
+        context.push_effect(StoryEffect::StopVoice); Ok(())
+    }
     #[hks(name = "pauseVoice")]
-    fn pause_voice(context: &mut CharacterContext) -> Result<(), NativeError> {
-        context.commands.push(StoryEffect::VoicePaused(true));
-        Ok(())
+    fn pause_voice(context: &mut StoryHostContext) -> Result<(), NativeError> {
+        context.push_effect(StoryEffect::VoicePaused(true)); Ok(())
     }
-
     #[hks(name = "resumeVoice")]
-    fn resume_voice(context: &mut CharacterContext) -> Result<(), NativeError> {
-        context.commands.push(StoryEffect::VoicePaused(false));
-        Ok(())
+    fn resume_voice(context: &mut StoryHostContext) -> Result<(), NativeError> {
+        context.push_effect(StoryEffect::VoicePaused(false)); Ok(())
     }
-
-    #[hks(name = "volume")]
-    fn volume(
-        context: &mut CharacterContext,
-        channel: String,
-        volume: f64,
-        seconds: f64,
-    ) -> Result<(), NativeError> {
-        if channel.trim().is_empty()
-            || !(0.0..=1.0).contains(&volume)
-            || Duration::try_from_secs_f64(seconds).is_err()
-        {
-            return Err(NativeError::message(
-                "audio.volume requires a channel, volume in 0..1 and non-negative finite seconds",
-            ));
-        }
-        context.commands.push(StoryEffect::SetSfxChannelVolume {
-            channel,
-            volume: volume as f32,
-            seconds,
-        });
-        Ok(())
+}
+#[hiraku_script::hks_module(effect = effect)]
+mod api {
+    use crate::script::capabilities::sound::{AudioStopBuilder, AudioStopOperation, AudioVolumeBuilder, AudioVolumeOperation, Channel, MusicBuilder, MusicOperation, NamedSfxBuilder, NativeError, PendingAudio, ScriptDuration, SfxBuilder, SfxOperation, StoryEffect, StoryHostContext, Value, VoiceBuilder, VoiceOperation, commit_sound, gain, nonempty};
+    #[hks(name = "bgm")]
+    pub(crate) fn bgm(context: &mut StoryHostContext, path: String) -> Result<MusicBuilder, NativeError> {
+        context.sound.begin(Channel::Music, path).map(MusicBuilder)
     }
-    #[hks(name = "stop")]
-    fn stop(
-        context: &mut CharacterContext,
-        channel: String,
-        milliseconds: Option<f64>,
-    ) -> Result<(), NativeError> {
-        if channel.trim().is_empty() {
-            return Err(NativeError::message("audio channel must not be empty"));
+    #[hks(name = "sfx")]
+    fn sfx(context: &mut StoryHostContext, path: String) -> Result<SfxBuilder, NativeError> {
+        context.sound.begin(Channel::Sfx, path).map(SfxBuilder)
+    }
+    #[hks(name = "voice")]
+    fn voice(context: &mut StoryHostContext, path: String) -> Result<VoiceBuilder, NativeError> {
+        context.sound.begin(Channel::Voice, path).map(VoiceBuilder)
+    }
+    #[hks(name = "channel", selector = "MusicBuilder", receiver)]
+    fn music_channel(context: &mut StoryHostContext, builder: MusicBuilder, name: String) -> Result<MusicBuilder, NativeError> {
+        nonempty(&name)?; context.sound.sound(builder.0, Channel::Music, false)?.channel_name = Some(name); Ok(builder)
+    }
+    #[hks(name = "channel", selector = "SfxBuilder", receiver)]
+    fn sfx_channel(context: &mut StoryHostContext, builder: SfxBuilder, name: String) -> Result<NamedSfxBuilder, NativeError> {
+        nonempty(&name)?; context.sound.sound(builder.0, Channel::Sfx, false)?.channel_name = Some(name); Ok(NamedSfxBuilder(builder.0))
+    }
+    #[hks(name = "channel", selector = "NamedSfxBuilder", receiver)]
+    fn named_sfx_channel(context: &mut StoryHostContext, builder: NamedSfxBuilder, name: String) -> Result<NamedSfxBuilder, NativeError> {
+        nonempty(&name)?; context.sound.sound(builder.0, Channel::Sfx, true)?.channel_name = Some(name); Ok(builder)
+    }
+    #[hks(name = "looped", selector = "MusicBuilder", receiver)]
+    fn music_looped(context: &mut StoryHostContext, builder: MusicBuilder, enabled: Option<bool>) -> Result<MusicBuilder, NativeError> {
+        context.sound.sound(builder.0, Channel::Music, false)?.looped = enabled.unwrap_or(true); Ok(builder)
+    }
+    #[hks(name = "looped", selector = "NamedSfxBuilder", receiver)]
+    fn sfx_looped(context: &mut StoryHostContext, builder: NamedSfxBuilder, enabled: Option<bool>) -> Result<NamedSfxBuilder, NativeError> {
+        context.sound.sound(builder.0, Channel::Sfx, true)?.looped = enabled.unwrap_or(true); Ok(builder)
+    }
+    #[hks(name = "voices", selector = "NamedSfxBuilder", receiver)]
+    fn sfx_voices(context: &mut StoryHostContext, builder: NamedSfxBuilder, count: i64) -> Result<NamedSfxBuilder, NativeError> {
+        let count = u8::try_from(count).ok().and_then(std::num::NonZeroU8::new)
+            .ok_or_else(|| NativeError::message("sound voices must be between 1 and 255"))?;
+        context.sound.sound(builder.0, Channel::Sfx, true)?.voices = (count.get() > 1).then_some(count);
+        Ok(builder)
+    }
+    #[hks(name = "time", selector = "AudioStopBuilder", receiver)]
+    fn stop_time(context: &mut StoryHostContext, builder: AudioStopBuilder, value: ScriptDuration) -> Result<AudioStopBuilder, NativeError> {
+        let value = crate::script::capabilities::duration(value)?;
+        match context.sound.pending.get_mut(&builder.0) {
+            Some(PendingAudio::Stop { duration, .. }) => *duration = value,
+            _ => return Err(NativeError::message("invalid or committed audio stop builder")),
+        } Ok(builder)
+    }
+    #[hks(name = "time", selector = "AudioVolumeBuilder", receiver)]
+    fn volume_time(context: &mut StoryHostContext, builder: AudioVolumeBuilder, value: ScriptDuration) -> Result<AudioVolumeBuilder, NativeError> {
+        let value = crate::script::capabilities::duration(value)?;
+        match context.sound.pending.get_mut(&builder.0) {
+            Some(PendingAudio::Volume { duration, .. }) => *duration = value,
+            _ => return Err(NativeError::message("invalid or committed audio volume builder")),
+        } Ok(builder)
+    }
+    #[hks(name = "commit", selector = "AudioStopBuilder", receiver, statement_commit)]
+    fn stop_commit(context: &mut StoryHostContext, builder: AudioStopBuilder) -> Result<AudioStopOperation, NativeError> {
+        if !matches!(context.sound.pending.get(&builder.0), Some(PendingAudio::Stop { .. })) {
+            return Err(NativeError::message("invalid or committed audio stop builder"));
         }
-        let duration =
-            Duration::try_from_secs_f64(milliseconds.unwrap_or(0.0) / 1000.0).map_err(|_| {
-                NativeError::message("audio stop duration must be finite and non-negative")
-            })?;
-        let fade_ms = u64::try_from(duration.as_millis())
-            .map_err(|_| NativeError::message("audio stop duration is too large"))?;
-        context
-            .commands
-            .push(StoryEffect::StopSfxChannel { channel, fade_ms });
-        Ok(())
+        let Some(PendingAudio::Stop { channel, duration }) = context.sound.pending.remove(&builder.0) else { unreachable!() };
+        let effect = match channel {
+            Some(channel) => StoryEffect::StopSfxChannel { channel, duration },
+            None => StoryEffect::StopBgm { duration },
+        };
+        let operation = context.submit_operation([effect], Value::Unit)?;
+        context.register_operation_kind(operation, 143)?;
+        Ok(AudioStopOperation(operation))
+    }
+    #[hks(name = "commit", selector = "AudioVolumeBuilder", receiver, statement_commit)]
+    fn volume_commit(context: &mut StoryHostContext, builder: AudioVolumeBuilder) -> Result<AudioVolumeOperation, NativeError> {
+        if !matches!(context.sound.pending.get(&builder.0), Some(PendingAudio::Volume { .. })) {
+            return Err(NativeError::message("invalid or committed audio volume builder"));
+        }
+        let Some(PendingAudio::Volume { channel, volume, duration }) = context.sound.pending.remove(&builder.0) else { unreachable!() };
+        let effect = match channel {
+            Some(channel) => StoryEffect::SetSfxChannelVolume { channel, volume, seconds: duration.as_secs_f64() },
+            None => StoryEffect::SetBgmVolume { volume, duration },
+        };
+        let operation = context.submit_operation([effect], Value::Unit)?;
+        context.register_operation_kind(operation, 144)?;
+        Ok(AudioVolumeOperation(operation))
+    }
+    #[hks(name = "volume", selector = "MusicBuilder", receiver)]
+    fn music_volume(context: &mut StoryHostContext, builder: MusicBuilder, volume: f64) -> Result<MusicBuilder, NativeError> {
+        let volume = gain(volume)?;
+        context.sound.sound(builder.0, Channel::Music, false)?.volume = volume; Ok(builder)
+    }
+    #[hks(name = "time", selector = "MusicBuilder", receiver)]
+    pub(crate) fn music_time(context: &mut StoryHostContext, builder: MusicBuilder, value: ScriptDuration) -> Result<MusicBuilder, NativeError> {
+        let value = crate::script::capabilities::duration(value)?;
+        context.sound.sound(builder.0, Channel::Music, false)?.fade_in = (!value.is_zero()).then_some(value); Ok(builder)
+    }
+    #[hks(name = "commit", selector = "MusicBuilder", receiver, statement_commit)]
+    pub(crate) fn music_commit(context: &mut StoryHostContext, builder: MusicBuilder) -> Result<MusicOperation, NativeError> {
+        commit_sound(context, builder.0, Channel::Music, false).map(MusicOperation)
+    }
+    #[hks(name = "await", selector = "MusicBuilder", receiver, effect = control)]
+    fn music_await(context: &mut StoryHostContext, builder: MusicBuilder) -> Result<(), NativeError> {
+        let operation = music_commit(context, builder)?;
+        context.validate_operation_kind(operation.0, 140)?;
+        context.await_operation(operation.0)
+    }
+    #[hks(name = "volume", selector = "SfxBuilder", receiver)]
+    fn sfx_volume(context: &mut StoryHostContext, builder: SfxBuilder, volume: f64) -> Result<SfxBuilder, NativeError> {
+        let volume = gain(volume)?;
+        context.sound.sound(builder.0, Channel::Sfx, false)?.volume = volume; Ok(builder)
+    }
+    #[hks(name = "time", selector = "SfxBuilder", receiver)]
+    fn sfx_time(context: &mut StoryHostContext, builder: SfxBuilder, value: ScriptDuration) -> Result<SfxBuilder, NativeError> {
+        let value = crate::script::capabilities::duration(value)?;
+        context.sound.sound(builder.0, Channel::Sfx, false)?.fade_in = (!value.is_zero()).then_some(value); Ok(builder)
+    }
+    #[hks(name = "commit", selector = "SfxBuilder", receiver, statement_commit)]
+    fn sfx_commit(context: &mut StoryHostContext, builder: SfxBuilder) -> Result<SfxOperation, NativeError> {
+        commit_sound(context, builder.0, Channel::Sfx, false).map(SfxOperation)
+    }
+    #[hks(name = "await", selector = "SfxBuilder", receiver, effect = control)]
+    fn sfx_await(context: &mut StoryHostContext, builder: SfxBuilder) -> Result<(), NativeError> {
+        let operation = sfx_commit(context, builder)?;
+        context.validate_operation_kind(operation.0, 141)?;
+        context.await_operation(operation.0)
+    }
+    #[hks(name = "volume", selector = "NamedSfxBuilder", receiver)]
+    fn named_sfx_volume(context: &mut StoryHostContext, builder: NamedSfxBuilder, volume: f64) -> Result<NamedSfxBuilder, NativeError> {
+        let volume = gain(volume)?;
+        context.sound.sound(builder.0, Channel::Sfx, true)?.volume = volume; Ok(builder)
+    }
+    #[hks(name = "time", selector = "NamedSfxBuilder", receiver)]
+    fn named_sfx_time(context: &mut StoryHostContext, builder: NamedSfxBuilder, value: ScriptDuration) -> Result<NamedSfxBuilder, NativeError> {
+        let value = crate::script::capabilities::duration(value)?;
+        context.sound.sound(builder.0, Channel::Sfx, true)?.fade_in = (!value.is_zero()).then_some(value); Ok(builder)
+    }
+    #[hks(name = "commit", selector = "NamedSfxBuilder", receiver, statement_commit)]
+    fn named_sfx_commit(context: &mut StoryHostContext, builder: NamedSfxBuilder) -> Result<SfxOperation, NativeError> {
+        commit_sound(context, builder.0, Channel::Sfx, true).map(SfxOperation)
+    }
+    #[hks(name = "await", selector = "NamedSfxBuilder", receiver, effect = control)]
+    fn named_sfx_await(context: &mut StoryHostContext, builder: NamedSfxBuilder) -> Result<(), NativeError> {
+        let operation = named_sfx_commit(context, builder)?;
+        context.validate_operation_kind(operation.0, 141)?;
+        context.await_operation(operation.0)
+    }
+    /// Retain the recording for dialogue history without starting a playback operation.
+    #[hks(name = "enabled", selector = "VoiceBuilder", receiver)]
+    fn voice_enabled(context: &mut StoryHostContext, builder: VoiceBuilder, enabled: bool) -> Result<VoiceBuilder, NativeError> {
+        context.sound.sound(builder.0, Channel::Voice, false)?.suppressed = !enabled; Ok(builder)
+    }
+    #[hks(name = "volume", selector = "VoiceBuilder", receiver)]
+    fn voice_volume(context: &mut StoryHostContext, builder: VoiceBuilder, volume: f64) -> Result<VoiceBuilder, NativeError> {
+        let volume = gain(volume)?;
+        context.sound.sound(builder.0, Channel::Voice, false)?.volume = volume; Ok(builder)
+    }
+    #[hks(name = "commit", selector = "VoiceBuilder", receiver, statement_commit)]
+    fn voice_commit(context: &mut StoryHostContext, builder: VoiceBuilder) -> Result<VoiceOperation, NativeError> {
+        commit_sound(context, builder.0, Channel::Voice, false).map(VoiceOperation)
+    }
+    #[hks(name = "await", selector = "VoiceBuilder", receiver, effect = control)]
+    fn voice_await(context: &mut StoryHostContext, builder: VoiceBuilder) -> Result<(), NativeError> {
+        let operation = voice_commit(context, builder)?;
+        context.validate_operation_kind(operation.0, 142)?;
+        context.await_operation(operation.0)
+    }
+    #[hks(name = "await", selector = "AudioStopBuilder", receiver, effect = control)]
+    fn stop_await(context: &mut StoryHostContext, builder: AudioStopBuilder) -> Result<(), NativeError> {
+        let operation = stop_commit(context, builder)?;
+        context.validate_operation_kind(operation.0, 143)?;
+        context.await_operation(operation.0)
+    }
+    #[hks(name = "await", selector = "AudioVolumeBuilder", receiver, effect = control)]
+    fn volume_await(context: &mut StoryHostContext, builder: AudioVolumeBuilder) -> Result<(), NativeError> {
+        let operation = volume_commit(context, builder)?;
+        context.validate_operation_kind(operation.0, 144)?;
+        context.await_operation(operation.0)
+    }
+    #[hks(name = "await", selector = "MusicOperation", receiver, effect = control)]
+    fn music_operation_await(context: &mut StoryHostContext, operation: MusicOperation) -> Result<(), NativeError> {
+        context.validate_operation_kind(operation.0, 140)?;
+        context.await_operation(operation.0)
+    }
+    #[hks(name = "cancel", selector = "MusicOperation", receiver, effect = control)]
+    fn music_operation_cancel(context: &mut StoryHostContext, operation: MusicOperation) -> Result<(), NativeError> {
+        context.validate_operation_kind(operation.0, 140)?;
+        context.cancel_operation(operation.0)
+    }
+    #[hks(name = "await", selector = "SfxOperation", receiver, effect = control)]
+    pub(crate) fn sfx_operation_await(context: &mut StoryHostContext, operation: SfxOperation) -> Result<(), NativeError> {
+        context.validate_operation_kind(operation.0, 141)?;
+        context.await_operation(operation.0)
+    }
+    #[hks(name = "cancel", selector = "SfxOperation", receiver, effect = control)]
+    fn sfx_operation_cancel(context: &mut StoryHostContext, operation: SfxOperation) -> Result<(), NativeError> {
+        context.validate_operation_kind(operation.0, 141)?;
+        context.cancel_operation(operation.0)
+    }
+    #[hks(name = "await", selector = "VoiceOperation", receiver, effect = control)]
+    fn voice_operation_await(context: &mut StoryHostContext, operation: VoiceOperation) -> Result<(), NativeError> {
+        context.validate_operation_kind(operation.0, 142)?;
+        context.await_operation(operation.0)
+    }
+    #[hks(name = "cancel", selector = "VoiceOperation", receiver, effect = control)]
+    pub(crate) fn voice_operation_cancel(context: &mut StoryHostContext, operation: VoiceOperation) -> Result<(), NativeError> {
+        context.validate_operation_kind(operation.0, 142)?;
+        context.cancel_operation(operation.0)
+    }
+    #[hks(name = "await", selector = "AudioStopOperation", receiver, effect = control)]
+    fn audiostop_operation_await(context: &mut StoryHostContext, operation: AudioStopOperation) -> Result<(), NativeError> {
+        context.validate_operation_kind(operation.0, 143)?;
+        context.await_operation(operation.0)
+    }
+    #[hks(name = "cancel", selector = "AudioStopOperation", receiver, effect = control)]
+    fn audiostop_operation_cancel(context: &mut StoryHostContext, operation: AudioStopOperation) -> Result<(), NativeError> {
+        context.validate_operation_kind(operation.0, 143)?;
+        context.cancel_operation(operation.0)
+    }
+    #[hks(name = "await", selector = "AudioVolumeOperation", receiver, effect = control)]
+    fn audiovolume_operation_await(context: &mut StoryHostContext, operation: AudioVolumeOperation) -> Result<(), NativeError> {
+        context.validate_operation_kind(operation.0, 144)?;
+        context.await_operation(operation.0)
+    }
+    #[hks(name = "cancel", selector = "AudioVolumeOperation", receiver, effect = control)]
+    fn audiovolume_operation_cancel(context: &mut StoryHostContext, operation: AudioVolumeOperation) -> Result<(), NativeError> {
+        context.validate_operation_kind(operation.0, 144)?;
+        context.cancel_operation(operation.0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::script::capabilities::{StoryWait, compile_story_bytecode};
-    use crate::script::{StoryRuntime, StoryRuntimeEvent};
+    use crate::script::capabilities::compile_story_bytecode;
+    
 
     #[test]
-    fn voice_pause_and_resume_are_ordered_typed_effects() {
-        let code = compile_story_bytecode("alice.hks", "audio.pauseVoice()\naudio.resumeVoice()")
-            .expect("voice controls compile");
-        let mut runtime = StoryRuntime::new(code).expect("story runtime");
-        for expected in [true, false] {
-            assert!(matches!(runtime.step().expect("voice control"),
-                Some(StoryRuntimeEvent::Effect(StoryEffect::VoicePaused(paused))) if paused == expected));
+    fn capabilities_reject_unsupported_modifiers_before_submission() {
+        for source in [
+            "voice(\"voice/alice\").time(1s)",
+            "voice(\"voice/alice\").looped()",
+            "voice(\"voice/alice\").channel(\"alice\")",
+            "sfx(\"sound/bell\").looped()",
+            "audio.stop(.bgm).volume(0.5)",
+            "audio.stop(.named(\"alice\")).looped()",
+            "audio.stop(\"alice\")",
+            "stopBgm()",
+            "stopVoice()",
+            "audio.stopVoice().await()",
+            "audio.stopVoice().time(1s)",
+            "audio.stop(.voice)",
+            "audio.stop(.named(1))",
+            "bgm(\"theme\").looping()",
+            "sfx(\"wind\").channel(\"ambient\").looping()",
+            "bgm(\"theme\").fadeIn(200)",
+            "audio.stop(.named(\"alice\"), 200)",
+            "audio.volume(\"alice\", 0.5, 2)",
+            "let op = bgm(\"theme\")\nop.time(1s)",
+        ] {
+            assert!(compile_story_bytecode("audio.hks", source).is_err(), "{source}");
+        }
+        compile_story_bytecode("audio.hks",
+            "bgm(\"theme\").channel(\"music\").looped(false).volume(0.5).time(1ms)\nsfx(\"wind\").channel(\"ambient\").looped().time(1s)\nvoice(\"alice\").volume(0.5)\naudio.volume(\"ambient\", 0.2).time(1s)\naudio.stop(.named(\"ambient\")).time(1ms)\naudio.stop(.bgm).time(1ms)\naudio.stopVoice()").unwrap();
+    }
+
+    #[test]
+    fn pending_audio_is_detached_once_and_duration_is_exact() {
+        let mut context = StoryHostContext::default();
+        let builder = api::bgm(&mut context, "theme".into()).unwrap();
+        let builder = api::music_time(&mut context, builder, ScriptDuration::from_nanos(1)).unwrap();
+        let snapshot = context.sound.clone();
+        assert!(api::music_time(&mut context, builder, ScriptDuration::from_nanos(-1)).is_err());
+        assert_eq!(context.sound, snapshot);
+        let _operation = api::music_commit(&mut context, builder).unwrap();
+        assert!(api::music_commit(&mut context, builder).is_err());
+        assert!(context.sound.pending.is_empty());
+    }
+
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use crate::script::capabilities::compile_story_bytecode;
+    use crate::script::{story::{StoryRuntime, StoryRuntimeEvent}};
+
+    #[test]
+    fn music_and_named_sound_stop_futures_survive_snapshot_during_the_fade() {
+        for (source, expected) in [
+            ("audio.stop(.bgm).time(3s).await()\nlog(\"finished\")",
+                StoryEffect::StopBgm { duration: Duration::from_secs(3) }),
+            ("audio.stop(.named(\"ambient\")).time(0.000000001s).await()\nlog(\"finished\")",
+                StoryEffect::StopSfxChannel { channel: "ambient".into(), duration: Duration::from_nanos(1) }),
+            ("audio.volume(.bgm, 0.35).time(250ms).await()\nlog(\"finished\")",
+                StoryEffect::SetBgmVolume { volume: 0.35, duration: Duration::from_millis(250) }),
+        ] {
+            let code = compile_story_bytecode("audio.hks", source).unwrap();
+            let mut runtime = StoryRuntime::new(code.clone()).unwrap();
+            let Some(StoryRuntimeEvent::TaskEffect { effect, .. }) = runtime.step().unwrap() else { panic!("stop operation") };
+            assert_eq!(effect, expected);
+            assert!(runtime.step().unwrap().is_none());
+            let bytes = hiraku_script::bhson::to_vec(&runtime.snapshot().unwrap()).unwrap();
+            let mut restored = StoryRuntime::restore(code, hiraku_script::bhson::from_slice(&bytes).unwrap()).unwrap();
+            let Some(StoryRuntimeEvent::TaskEffect { instance, effect, .. }) = restored.step().unwrap() else { panic!("restored stop operation") };
+            assert_eq!(effect, expected);
+            restored.complete_task_effect(instance).unwrap();
+            assert!(matches!(restored.step().unwrap(), Some(StoryRuntimeEvent::Effect(StoryEffect::Log(message))) if message == "finished"));
         }
     }
 
     #[test]
-    fn named_music_remains_music_through_runtime_restore() {
-        let code = compile_story_bytecode("audio.hks",
-            "bgm(\"music/alice\").channel(\"alice\")\nbgm(\"music/bob\").channel(\"bob\")\naudio.stop(\"alice\", 1000)\n\"Bob\"")
-            .expect("named music compiles");
-        let mut runtime = StoryRuntime::new(code.clone()).expect("runtime");
-        let snapshot = runtime.snapshot().expect("snapshot");
-        let mut restored = StoryRuntime::restore(code, snapshot).expect("restore");
-        for runtime in [&mut runtime, &mut restored] {
-            for name in ["alice", "bob"] {
-                assert!(matches!(runtime.step().expect("music effect"),
-                    Some(StoryRuntimeEvent::Effect(StoryEffect::PlayBgm { channel: Some(channel), .. }))
-                    if channel == name));
-            }
-            assert!(matches!(runtime.step().expect("stop"),
-                Some(StoryRuntimeEvent::Effect(StoryEffect::StopSfxChannel { channel, fade_ms: 1000 }))
-                if channel == "alice"));
-        }
-    }
-
-    #[test]
-    fn story_can_stop_an_active_voice() {
-        let code = compile_story_bytecode("story.hks", "stopVoice()\n\"Alice\"")
-            .expect("typed voice stop");
-        let mut runtime = StoryRuntime::new(code).expect("runtime");
-        assert!(matches!(
-            runtime.step().expect("voice stop"),
-            Some(StoryRuntimeEvent::Effect(StoryEffect::StopVoice))
-        ));
-        assert!(matches!(
-            runtime.step().expect("following dialogue"),
-            Some(StoryRuntimeEvent::Effect(StoryEffect::Say { .. }))
-        ));
-    }
-
-    #[test]
-    fn music_stop_can_be_awaited_and_restored() {
-        let code = compile_story_bytecode("music.hks", "stopBgm(3000).await()\n\"Alice\"")
-            .expect("typed stop builder");
-        let mut runtime = StoryRuntime::new(code.clone()).expect("runtime");
-        let Some(StoryRuntimeEvent::TaskEffect { effect, .. }) =
-            runtime.step().expect("stop effect")
-        else {
-            panic!("expected awaitable music stop")
-        };
-        assert_eq!(effect, StoryEffect::StopBgm { fade_ms: 3000 });
-        assert!(runtime.step().expect("fade still active").is_none());
-        let snapshot = runtime.snapshot().expect("save during fade");
-        let mut restored = StoryRuntime::restore(code, snapshot).expect("restore");
-        let Some(StoryRuntimeEvent::TaskEffect { task, effect }) =
-            restored.step().expect("restored stop")
-        else {
-            panic!("expected restored stop wait")
-        };
-        restored
-            .complete_task_effect(task, &effect)
-            .expect("fade completes");
-        assert!(matches!(
-            restored.step().expect("dialogue"),
-            Some(StoryRuntimeEvent::Effect(StoryEffect::Say { .. }))
-        ));
-    }
-
-    #[test]
-    fn pending_audio_commits_once_in_source_order() {
-        let mut state = SoundState::default();
-        state
-            .begin(Channel::Music, "music/theme".into())
-            .expect("valid music key");
-        let sound = state
-            .begin(Channel::Sfx, "sound/bell".into())
-            .expect("valid sound key");
-        state.pending(sound.0).expect("pending sound").volume = 0.5;
-        let mut effects = Vec::new();
-        state.commit(&mut effects);
-        state.commit(&mut effects);
-        assert_eq!(
-            effects,
-            vec![
-                StoryEffect::PlayBgm {
-                    channel: None,
-                    path: "music/theme".into(),
-                    volume: 1.0,
-                    fade_in_ms: None,
-                    looped: true
-                },
-                StoryEffect::PlaySfx {
-                    path: "sound/bell".into(),
-                    volume: 0.5,
-                    fade_in_ms: None
-                },
-            ]
-        );
-        assert!(state.pending(sound.0).is_err());
-        assert!(state.begin(Channel::Sfx, " ".into()).is_err());
-    }
-
-    #[test]
-    fn named_loop_and_stop_are_nonblocking_ordered_effects() {
-        let bytecode = compile_story_bytecode(
-            "audio.hks",
-            r#"
-            sfx("sound/wind").channel("ambient").looped().fadeIn(200)
-            audio.stop("ambient", 1000)
-            "Alice hears silence."
-        "#,
-        )
-        .expect("named channel API must compile");
-        let mut runtime = StoryRuntime::new(bytecode).expect("valid runtime");
-        assert!(matches!(runtime.step().expect("start sound"),
-            Some(StoryRuntimeEvent::Effect(StoryEffect::PlaySfxChannel {
-                channel, looped: true, fade_in_ms: Some(200), ..
-            })) if channel == "ambient"));
-        assert!(matches!(runtime.step().expect("stop sound"),
-            Some(StoryRuntimeEvent::Effect(StoryEffect::StopSfxChannel {
-                channel, fade_ms: 1000,
-            })) if channel == "ambient"));
-        assert!(matches!(
-            runtime.step().expect("next dialogue"),
-            Some(StoryRuntimeEvent::Effect(StoryEffect::Say { .. }))
-        ));
-    }
-
-    #[test]
-    fn fluent_sound_does_not_block_dialogue() {
-        let bytecode = compile_story_bytecode(
-            "audio.hks",
-            r#"
-            sfx("sound/bell").volume(0.5).fadeIn(200)
-            "Alice heard a bell."
-        "#,
-        )
-        .expect("audio builders must type-check");
-        let mut runtime = StoryRuntime::new(bytecode).expect("valid runtime");
-        assert_eq!(
-            runtime.step().expect("sound event"),
-            Some(StoryRuntimeEvent::Effect(StoryEffect::PlaySfx {
-                path: "sound/bell".into(),
-                volume: 0.5,
-                fade_in_ms: Some(200)
-            }))
-        );
-        assert!(matches!(
-            runtime.step().expect("dialogue event"),
-            Some(StoryRuntimeEvent::Effect(StoryEffect::Say { .. }))
-        ));
-        assert_eq!(
-            runtime.step().expect("dialogue wait"),
-            Some(StoryRuntimeEvent::Wait(StoryWait::DialogueAdvance))
-        );
-    }
-
-    #[test]
-    fn one_shot_music_keeps_loop_policy_through_runtime_snapshot() {
-        let code =
-            compile_story_bytecode("music.hks", "bgm(\"music/alice\").looped(false)\n\"Bob\"")
-                .expect("one-shot music must type-check");
-        let mut runtime = StoryRuntime::new(code.clone()).expect("runtime");
-        let saved = runtime.snapshot().expect("save before playback");
-        let mut restored = StoryRuntime::restore(code, saved).expect("restore");
-        for runtime in [&mut runtime, &mut restored] {
-            assert!(matches!(
-                runtime.step().expect("music"),
-                Some(StoryRuntimeEvent::Effect(StoryEffect::PlayBgm {
-                    looped: false,
-                    ..
-                }))
-            ));
-            assert!(matches!(
-                runtime.step().expect("dialogue"),
-                Some(StoryRuntimeEvent::Effect(StoryEffect::Say { .. }))
-            ));
-        }
-        let scene = crate::state::AudioSnapshot {
-            path: "music/alice".into(),
-            volume: 0.5,
-            looped: false,
-        };
-        let encoded = crate::proto::AudioSnapshot::from(&scene);
-        let decoded = crate::state::AudioSnapshot::from(encoded);
-        assert!(!decoded.looped);
-    }
-
-    #[test]
-    fn parallel_sounds_start_before_either_completes() {
-        let bytecode = compile_story_bytecode(
-            "audio.hks",
-            r#"
-            par { sfx("sound/first"); sfx("sound/second") }
-            "Bob is listening."
-        "#,
-        )
-        .expect("parallel sounds must compile");
-        let mut runtime = StoryRuntime::new(bytecode).expect("valid runtime");
-        let mut tasks = Vec::new();
-        for expected in ["sound/first", "sound/second"] {
-            match runtime.step().expect("concurrent sound event") {
-                Some(StoryRuntimeEvent::TaskEffect {
-                    task,
-                    effect: StoryEffect::PlaySfx { path, .. },
-                }) => {
-                    assert_eq!(path, expected);
-                    tasks.push(task);
-                }
-                event => panic!("expected sound, got {event:?}"),
-            }
-        }
-        assert_eq!(tasks[0], tasks[1]);
-        runtime
-            .step()
-            .expect("dialogue event after plan submission");
-        runtime.step().expect("dialogue wait");
-        for task in tasks {
-            runtime.resume_task(task).expect("sound completion");
-        }
-        assert_eq!(runtime.step().expect("idle while dialogue waits"), None);
+    fn voice_stop_is_immediate_unit_and_does_not_create_an_operation() {
+        let code = compile_story_bytecode("audio.hks", "audio.stopVoice()\nlog(\"finished\")").unwrap();
+        let mut runtime = StoryRuntime::new(code).unwrap();
+        assert!(matches!(runtime.step().unwrap(), Some(StoryRuntimeEvent::Effect(StoryEffect::StopVoice))));
+        assert!(matches!(runtime.step().unwrap(), Some(StoryRuntimeEvent::Effect(StoryEffect::Log(message))) if message == "finished"));
     }
 }
 
-#[hiraku_script::hks_module]
-mod api {
+#[cfg(test)]
+mod opaque_kind_tests {
+    
+
+}
+
+#[cfg(test)]
+mod operation_kind_tests {
     use super::*;
 
-    #[hks(name = "stopVoice")]
-    fn stop_voice(context: &mut CharacterContext) -> Result<(), NativeError> {
-        context.commands.push(StoryEffect::StopVoice);
-        Ok(())
-    }
-
-    #[hks(name = "stopBgm")]
-    fn stop_bgm(
-        context: &mut CharacterContext,
-        milliseconds: Option<f64>,
-    ) -> Result<AudioHandle, NativeError> {
-        let duration =
-            Duration::try_from_secs_f64(milliseconds.unwrap_or(0.0) / 1000.0).map_err(|_| {
-                NativeError::message("music fade duration must be finite and non-negative")
-            })?;
-        let fade_ms = u64::try_from(duration.as_millis())
-            .map_err(|_| NativeError::message("music fade duration exceeds supported range"))?;
-        let state = &mut context.sound;
-        state.next = state
-            .next
-            .checked_add(1)
-            .ok_or_else(|| NativeError::message("audio handles exhausted"))?;
-        state
-            .pending
-            .insert(state.next, PendingAudio::StopMusic { fade_ms });
-        Ok(AudioHandle(state.next))
-    }
-
-    #[hks(name = "bgm")]
-    fn bgm(context: &mut CharacterContext, path: String) -> Result<AudioHandle, NativeError> {
-        context.sound.begin(Channel::Music, path)
-    }
-
-    #[hks(name = "sfx")]
-    fn sfx(context: &mut CharacterContext, path: String) -> Result<AudioHandle, NativeError> {
-        context.sound.begin(Channel::Sfx, path)
-    }
-
-    /// Assign an independent, replaceable sound channel. Looping requires a
-    /// named owner so a later statement can stop it without affecting others.
-    #[hks(name = "channel", receiver)]
-    fn channel(
-        context: &mut CharacterContext,
-        AudioHandle(id): AudioHandle,
-        name: String,
-    ) -> Result<AudioHandle, NativeError> {
-        if name.trim().is_empty() {
-            return Err(NativeError::message("audio channel must not be empty"));
-        }
-        let sound = context.sound.pending(id)?;
-        if sound.channel == Channel::Voice {
-            return Err(NativeError::message(
-                "named channels require bgm or sfx playback",
-            ));
-        }
-        sound.channel_name = Some(name);
-        Ok(AudioHandle(id))
-    }
-
-    #[hks(name = "looped", receiver)]
-    fn looped(
-        context: &mut CharacterContext,
-        AudioHandle(id): AudioHandle,
-        enabled: Option<bool>,
-    ) -> Result<AudioHandle, NativeError> {
-        let sound = context.sound.pending(id)?;
-        if sound.channel != Channel::Music && sound.channel_name.is_none() {
-            return Err(NativeError::message(
-                "looped requires bgm(...) or sfx(...).channel(name)",
-            ));
-        }
-        sound.looped = enabled.unwrap_or(true);
-        Ok(AudioHandle(id))
-    }
-
-    #[hks(name = "voice")]
-    fn voice(context: &mut CharacterContext, path: String) -> Result<AudioHandle, NativeError> {
-        context.sound.begin(Channel::Voice, path)
-    }
-
-    #[hks(name = "await", selector = "AudioPlayback", receiver)]
-    fn await_audio(
-        context: &mut CharacterContext,
-        AudioHandle(id): AudioHandle,
-    ) -> Result<(), NativeError> {
-        if !context.sound.pending.contains_key(&id) {
-            return Err(NativeError::message("audio builder has already committed"));
-        }
-        context.await_effects = true;
-        Ok(())
-    }
-
-    #[hks(name = "volume", receiver)]
-    fn volume(
-        context: &mut CharacterContext,
-        AudioHandle(id): AudioHandle,
-        volume: f64,
-    ) -> Result<AudioHandle, NativeError> {
-        if !(0.0..=1.0).contains(&volume) {
-            return Err(NativeError::message("audio volume must be between 0 and 1"));
-        }
-        context.sound.pending(id)?.volume = volume as f32;
-        Ok(AudioHandle(id))
-    }
-
-    #[hks(name = "fadeIn", receiver)]
-    fn fade_in(
-        context: &mut CharacterContext,
-        AudioHandle(id): AudioHandle,
-        milliseconds: f64,
-    ) -> Result<AudioHandle, NativeError> {
-        if context.sound.pending(id)?.channel == Channel::Voice {
-            return Err(NativeError::message("voice does not support fadeIn"));
-        }
-        let duration = Duration::try_from_secs_f64(milliseconds / 1000.0).map_err(|_| {
-            NativeError::message("audio fade duration must be finite and non-negative")
-        })?;
-        let millis = u64::try_from(duration.as_millis())
-            .map_err(|_| NativeError::message("audio fade duration exceeds supported range"))?;
-        context.sound.pending(id)?.fade_in_ms = (millis > 0).then_some(millis);
-        Ok(AudioHandle(id))
+    #[test]
+    fn forged_operation_kind_does_not_publish_control_actions() {
+        let mut context = StoryHostContext::default();
+        let builder = api::bgm(&mut context, "theme".into()).unwrap();
+        let operation = api::music_commit(&mut context, builder).unwrap();
+        assert!(api::sfx_operation_await(&mut context, SfxOperation(operation.0)).is_err());
+        assert!(api::voice_operation_cancel(&mut context, VoiceOperation(operation.0)).is_err());
+        assert!(context.operation_action.is_none());
+        assert!(context.validate_operation_kind(operation.0, 140).is_ok());
     }
 }

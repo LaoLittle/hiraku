@@ -1,449 +1,360 @@
-use super::super::navigation::NavigationRequest;
-use super::{CharacterContext, StoryNativeHost};
+use crate::script::navigation::NavigationRequest;
+use super::{StoryHostContext, StoryNativeHost};
+use hiraku_script::{ScriptDuration, Value};
 use hiraku_script::native::{NativeError, NativeRegistry};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
 
 #[derive(Clone, Copy, hiraku_script::HksHandle)]
-#[hks(name = "Countdown", handle_type = 22)]
+#[hks(name = "Countdown", handle_type = 57)]
 struct Countdown(u64);
-
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "CountdownBuilder", handle_type = 55)]
+struct CountdownBuilder(u64);
+#[derive(Clone, Copy, hiraku_script::HksHandle)]
+#[hks(name = "CountdownResetBuilder", handle_type = 56)]
+struct CountdownResetBuilder(u64);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct TimerState {
     remaining: Duration,
+    elapsed: Duration,
     running: bool,
-    #[serde(default)]
     navigation: Option<NavigationRequest>,
-    #[serde(default)]
     name: Option<String>,
 }
-
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+enum PendingTimer {
+    Create { duration: Duration, running: bool, navigation: Option<NavigationRequest>, name: Option<String> },
+    Reset { timer: u64, duration: Duration },
+}
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct ClockState {
+pub(crate) struct ClockState {
     next: u64,
     timers: BTreeMap<u64, TimerState>,
+    pending: BTreeMap<u64, PendingTimer>,
 }
-
 impl ClockState {
-    pub(super) fn advance(&mut self, delta: Duration) -> bool {
-        let active = !delta.is_zero()
-            && self
-                .timers
-                .values()
-                .any(|timer| timer.running && !timer.remaining.is_zero());
+    pub(crate) fn discard_builders(&mut self) { self.pending.clear(); }
+    pub(crate) fn advance(&mut self, delta: Duration) -> bool {
+        let mut active = false;
         for timer in self.timers.values_mut().filter(|timer| timer.running) {
-            timer.remaining = timer.remaining.saturating_sub(delta);
+            let elapsed = delta.min(timer.remaining);
+            active |= !elapsed.is_zero();
+            timer.remaining -= elapsed;
+            timer.elapsed += elapsed;
         }
         active
     }
-
     fn get_mut(&mut self, timer: Countdown) -> Result<&mut TimerState, NativeError> {
-        self.timers.get_mut(&timer.0).ok_or_else(|| {
-            NativeError::message(
-                "countdown has been disposed or does not belong to this story session",
-            )
-        })
+        self.timers.get_mut(&timer.0).ok_or_else(|| NativeError::message("countdown has been disposed or does not belong to this story session"))
+    }
+    fn insert(&mut self, pending: PendingTimer) -> Result<u64, NativeError> {
+        let id = self.next.checked_add(1).ok_or_else(|| NativeError::message("countdown handles exhausted"))?;
+        self.next = id;
+        self.pending.insert(id, pending);
+        Ok(id)
+    }
+    fn create(&mut self, id: u64) -> Result<&mut PendingTimer, NativeError> {
+        match self.pending.get_mut(&id) {
+            Some(pending @ PendingTimer::Create { .. }) => Ok(pending),
+            _ => Err(NativeError::message("invalid or committed countdown builder")),
+        }
+    }
+    fn validate_name(&self, id: u64, name: &str) -> Result<(), NativeError> {
+        if name.trim().is_empty() { return Err(NativeError::message("countdown name must not be empty")); }
+        if self.timers.iter().any(|(&other, timer)| other != id && timer.name.as_deref() == Some(name)) {
+            return Err(NativeError::message(format!("countdown `{name}` already exists")));
+        }
+        Ok(())
     }
 }
-
-fn duration(seconds: f64) -> Result<Duration, NativeError> {
-    Duration::try_from_secs_f64(seconds).map_err(|_| {
-        NativeError::message("countdown duration must be finite, nonnegative and representable")
-    })
+fn script_duration(value: Duration) -> Result<ScriptDuration, NativeError> {
+    i64::try_from(value.as_nanos()).map(ScriptDuration::from_nanos)
+        .map_err(|_| NativeError::message("countdown observation exceeds Duration range"))
 }
-
-pub(super) fn register(registry: &mut NativeRegistry<CharacterContext>) {
-    factory::register_hks(registry).expect("clock API registration must be consistent");
-    methods::register_hks(registry).expect("countdown API registration must be consistent");
+pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
+    factory::register_hks(registry).expect("clock factory registration must be consistent");
+    methods::register_hks(registry).expect("clock methods registration must be consistent");
+    #[cfg(test)]
+    registry.register_fn("test.remaining", hiraku_script::NativeEffect::Query, methods::remaining)
+        .expect("test query registers before the native schema is frozen");
+    registry.removed_selector("Countdown", "gotoOnExpire", "use timer.onExpire(path)").expect("clock migration metadata");
+    registry.removed_selector("CountdownBuilder", "gotoOnExpire", "use .onExpire(path)").expect("clock builder migration metadata");
+    for (name, help) in [
+        ("clock.countdown", "use clock.countdown().time(duration).onExpire(path)"),
+        ("Countdown.reset", "use timer.reset().time(duration)"),
+        ("CountdownBuilder.time", "time requires Duration; use .time(5s)"),
+        ("CountdownResetBuilder.time", "time requires Duration; use .time(5s)"),
+    ] {
+        registry.set_migration_hint(hiraku_script::native::stable_builtin_id(name), help).expect("clock migration hint");
+    }
 }
-
-#[hiraku_script::hks_module("clock")]
+#[hiraku_script::hks_module("clock", effect = effect)]
 mod factory {
-    use super::*;
-
+    use crate::script::capabilities::clock::{CountdownBuilder, Duration, NativeError, PendingTimer, StoryHostContext};
     #[hks]
-    pub(super) fn countdown(
-        context: &mut CharacterContext,
-        seconds: f64,
-    ) -> Result<Countdown, NativeError> {
-        let remaining = duration(seconds)?;
-        let next = context
-            .clock
-            .next
-            .checked_add(1)
-            .ok_or_else(|| NativeError::message("countdown handles exhausted"))?;
-        context.clock.next = next;
-        context.clock.timers.insert(
-            next,
-            TimerState {
-                remaining,
-                running: true,
-                navigation: None,
-                name: None,
-            },
-        );
-        Ok(Countdown(next))
+    pub(crate) fn countdown(context: &mut StoryHostContext) -> Result<CountdownBuilder, NativeError> {
+        context.clock.insert(PendingTimer::Create { duration: Duration::ZERO, running: true, navigation: None, name: None }).map(CountdownBuilder)
     }
 }
-
-#[hiraku_script::hks_module]
+#[hiraku_script::hks_module(effect = effect)]
 mod methods {
-    use super::*;
-
-    #[hks(selector = "Countdown", receiver)]
-    pub(super) fn named(
-        context: &mut CharacterContext,
-        timer: Countdown,
-        name: String,
-    ) -> Result<Countdown, NativeError> {
-        context.clock.get_mut(timer)?;
-        if name.trim().is_empty() {
-            return Err(NativeError::message("countdown name must not be empty"));
-        }
-        if context
-            .clock
-            .timers
-            .iter()
-            .any(|(&id, state)| id != timer.0 && state.name.as_deref() == Some(name.as_str()))
-        {
-            return Err(NativeError::message(format!(
-                "countdown `{name}` already exists"
-            )));
-        }
-        context.clock.get_mut(timer)?.name = Some(name);
-        Ok(timer)
+    use crate::script::capabilities::clock::{Countdown, CountdownBuilder, CountdownResetBuilder, Duration, NativeError, NavigationRequest, PendingTimer, ScriptDuration, StoryHostContext, TimerState, script_duration};
+    #[hks(name = "time", selector = "CountdownBuilder", receiver)]
+    pub(crate) fn time(context: &mut StoryHostContext, builder: CountdownBuilder, value: ScriptDuration) -> Result<CountdownBuilder, NativeError> {
+        let value = crate::script::capabilities::duration(value)?;
+        let PendingTimer::Create { duration, .. } = context.clock.create(builder.0)? else { unreachable!() };
+        *duration = value; Ok(builder)
     }
-
-    #[hks(name = "gotoOnExpire", selector = "Countdown", receiver)]
-    pub(super) fn goto_on_expire(
-        context: &mut CharacterContext,
-        timer: Countdown,
-        path: String,
-    ) -> Result<Countdown, NativeError> {
+    #[hks(name = "pause", selector = "CountdownBuilder", receiver)]
+    pub(crate) fn builder_pause(context: &mut StoryHostContext, builder: CountdownBuilder) -> Result<CountdownBuilder, NativeError> {
+        let PendingTimer::Create { running, .. } = context.clock.create(builder.0)? else { unreachable!() };
+        *running = false; Ok(builder)
+    }
+    #[hks(name = "resume", selector = "CountdownBuilder", receiver)]
+    pub(crate) fn builder_resume(context: &mut StoryHostContext, builder: CountdownBuilder) -> Result<CountdownBuilder, NativeError> {
+        let PendingTimer::Create { running, .. } = context.clock.create(builder.0)? else { unreachable!() };
+        *running = true; Ok(builder)
+    }
+    #[hks(name = "named", selector = "CountdownBuilder", receiver)]
+    fn builder_named(context: &mut StoryHostContext, builder: CountdownBuilder, name: String) -> Result<CountdownBuilder, NativeError> {
+        context.clock.validate_name(builder.0, &name)?;
+        let PendingTimer::Create { name: target, .. } = context.clock.create(builder.0)? else { unreachable!() };
+        *target = Some(name); Ok(builder)
+    }
+    #[hks(name = "onExpire", selector = "CountdownBuilder", receiver)]
+    fn on_expire(context: &mut StoryHostContext, builder: CountdownBuilder, path: String) -> Result<CountdownBuilder, NativeError> {
+        let mut request = NavigationRequest::goto(path)?.with_origin(context.origin.clone());
+        request.preload = Some(false);
+        let PendingTimer::Create { navigation, .. } = context.clock.create(builder.0)? else { unreachable!() };
+        *navigation = Some(request); Ok(builder)
+    }
+    #[hks(name = "commit", selector = "CountdownBuilder", receiver, statement_commit)]
+    pub(crate) fn commit(context: &mut StoryHostContext, builder: CountdownBuilder) -> Result<Countdown, NativeError> {
+        context.clock.create(builder.0)?;
+        if let Some(PendingTimer::Create { name: Some(name), .. }) = context.clock.pending.get(&builder.0) {
+            context.clock.validate_name(builder.0, name)?;
+        }
+        let Some(PendingTimer::Create { duration, running, navigation, name }) = context.clock.pending.remove(&builder.0) else { unreachable!() };
+        context.clock.timers.insert(builder.0, TimerState { remaining: duration, elapsed: Duration::ZERO, running, navigation, name });
+        Ok(Countdown(builder.0))
+    }
+    #[hks(selector = "Countdown", receiver)]
+    pub(crate) fn named(context: &mut StoryHostContext, timer: Countdown, name: String) -> Result<Countdown, NativeError> {
+        context.clock.validate_name(timer.0, &name)?;
+        context.clock.get_mut(timer)?.name = Some(name); Ok(timer)
+    }
+    #[hks(name = "onExpire", selector = "Countdown", receiver)]
+    pub(crate) fn identity_on_expire(context: &mut StoryHostContext, timer: Countdown, path: String) -> Result<Countdown, NativeError> {
         let mut request = NavigationRequest::goto(path)?.with_origin(context.origin.clone());
         request.preload = Some(false);
         context.clock.get_mut(timer)?.navigation = Some(request);
         Ok(timer)
     }
-
-    #[hks(selector = "Countdown", receiver)]
-    pub(super) fn remaining(
-        context: &mut CharacterContext,
-        timer: Countdown,
-    ) -> Result<f64, NativeError> {
-        Ok(context.clock.get_mut(timer)?.remaining.as_secs_f64())
+    #[hks(selector = "Countdown", receiver, effect = query)]
+    pub(crate) fn remaining(context: &mut StoryHostContext, timer: Countdown) -> Result<ScriptDuration, NativeError> {
+        script_duration(context.clock.get_mut(timer)?.remaining)
     }
-
-    #[hks(selector = "Countdown", receiver)]
-    pub(super) fn pause(
-        context: &mut CharacterContext,
-        timer: Countdown,
-    ) -> Result<Countdown, NativeError> {
-        context.clock.get_mut(timer)?.running = false;
-        Ok(timer)
+    #[hks(selector = "Countdown", receiver, effect = query)]
+    pub(crate) fn elapsed(context: &mut StoryHostContext, timer: Countdown) -> Result<ScriptDuration, NativeError> {
+        script_duration(context.clock.get_mut(timer)?.elapsed)
     }
-
     #[hks(selector = "Countdown", receiver)]
-    pub(super) fn resume(
-        context: &mut CharacterContext,
-        timer: Countdown,
-    ) -> Result<Countdown, NativeError> {
-        context.clock.get_mut(timer)?.running = true;
-        Ok(timer)
+    pub(crate) fn pause(context: &mut StoryHostContext, timer: Countdown) -> Result<Countdown, NativeError> {
+        context.clock.get_mut(timer)?.running = false; Ok(timer)
     }
-
     #[hks(selector = "Countdown", receiver)]
-    pub(super) fn reset(
-        context: &mut CharacterContext,
-        timer: Countdown,
-        seconds: f64,
-    ) -> Result<Countdown, NativeError> {
-        let remaining = duration(seconds)?;
-        context.clock.get_mut(timer)?.remaining = remaining;
-        Ok(timer)
+    pub(crate) fn resume(context: &mut StoryHostContext, timer: Countdown) -> Result<Countdown, NativeError> {
+        context.clock.get_mut(timer)?.running = true; Ok(timer)
     }
-
     #[hks(selector = "Countdown", receiver)]
-    pub(super) fn dispose(
-        context: &mut CharacterContext,
-        timer: Countdown,
-    ) -> Result<(), NativeError> {
+    pub(crate) fn reset(context: &mut StoryHostContext, timer: Countdown) -> Result<CountdownResetBuilder, NativeError> {
         context.clock.get_mut(timer)?;
-        context.clock.timers.remove(&timer.0);
-        Ok(())
+        context.clock.insert(PendingTimer::Reset { timer: timer.0, duration: Duration::ZERO }).map(CountdownResetBuilder)
+    }
+    #[hks(name = "time", selector = "CountdownResetBuilder", receiver)]
+    pub(crate) fn reset_time(context: &mut StoryHostContext, builder: CountdownResetBuilder, value: ScriptDuration) -> Result<CountdownResetBuilder, NativeError> {
+        let value = crate::script::capabilities::duration(value)?;
+        match context.clock.pending.get_mut(&builder.0) {
+            Some(PendingTimer::Reset { duration, .. }) => *duration = value,
+            _ => return Err(NativeError::message("invalid or committed countdown reset builder")),
+        } Ok(builder)
+    }
+    #[hks(name = "commit", selector = "CountdownResetBuilder", receiver, statement_commit)]
+    pub(crate) fn reset_commit(context: &mut StoryHostContext, builder: CountdownResetBuilder) -> Result<Countdown, NativeError> {
+        let Some(PendingTimer::Reset { timer, duration }) = context.clock.pending.get(&builder.0) else {
+            return Err(NativeError::message("invalid or committed countdown reset builder"));
+        };
+        let (timer, duration) = (Countdown(*timer), *duration);
+        let state = context.clock.get_mut(timer)?;
+        state.remaining = duration;
+        state.elapsed = Duration::ZERO;
+        context.clock.pending.remove(&builder.0);
+        Ok(timer)
+    }
+    #[hks(selector = "Countdown", receiver)]
+    pub(crate) fn dispose(context: &mut StoryHostContext, timer: Countdown) -> Result<(), NativeError> {
+        context.clock.get_mut(timer)?;
+        context.clock.timers.remove(&timer.0); Ok(())
     }
 }
-
 impl StoryNativeHost {
     pub(crate) fn named_countdowns(&self) -> BTreeMap<String, Duration> {
-        self.context
-            .clock
-            .timers
-            .values()
-            .filter_map(|timer| {
-                timer
-                    .name
-                    .as_ref()
-                    .map(|name| (name.clone(), timer.remaining))
-            })
-            .collect()
+        self.context.clock.timers.values().filter_map(|timer| timer.name.as_ref().map(|name| (name.clone(), timer.remaining))).collect()
     }
     pub(crate) fn due_navigation(&self) -> Option<u64> {
-        self.context.clock.timers.iter().find_map(|(&id, timer)| {
-            (timer.running && timer.remaining.is_zero() && timer.navigation.is_some()).then_some(id)
-        })
+        self.context.clock.timers.iter().find_map(|(&id, timer)| (timer.running && timer.remaining.is_zero() && timer.navigation.is_some()).then_some(id))
     }
-
     pub(crate) fn deadline_navigation(&self, id: u64) -> Option<&NavigationRequest> {
-        self.context
-            .clock
-            .timers
-            .get(&id)
-            .filter(|timer| timer.running)?
-            .navigation
-            .as_ref()
+        self.context.clock.timers.get(&id).filter(|timer| timer.running)?.navigation.as_ref()
     }
-
     pub(crate) fn expire_navigation(&mut self, id: u64) -> Option<NavigationRequest> {
         let timer = self.context.clock.timers.get_mut(&id)?;
-        if !timer.running {
-            return None;
-        }
+        if !timer.running { return None; }
+        timer.elapsed += timer.remaining;
         timer.remaining = Duration::ZERO;
         timer.running = false;
         timer.navigation.take()
     }
-
-    pub(crate) fn advance_time(&mut self, delta: Duration) -> bool {
-        self.context.clock.advance(delta)
-    }
-
-    pub(crate) fn restore_clock_observation(
-        &mut self,
-        call: &hiraku_script::BuiltinCall,
-        value: &hiraku_script::Value,
-    ) -> Result<(), NativeError> {
-        let Some(receiver) = &call.receiver else {
-            return Err(NativeError::message(
-                "recorded countdown observation has no receiver",
-            ));
-        };
-        let hiraku_script::Value::Handle { type_id: 22, id } = receiver else {
-            return Err(NativeError::message(
-                "recorded countdown observation has an invalid receiver",
-            ));
-        };
-        let hiraku_script::Value::Number(seconds) = value else {
-            return Err(NativeError::message(
-                "recorded countdown observation must be Float",
-            ));
-        };
-        let remaining = duration(*seconds)?;
-        self.context.clock.get_mut(Countdown(*id))?.remaining = remaining;
+    pub(crate) fn advance_time(&mut self, delta: Duration) -> bool { self.context.clock.advance(delta) }
+    pub(crate) fn restore_clock_observation(&mut self, call: &hiraku_script::BuiltinCall, value: &Value) -> Result<(), NativeError> {
+        let Some(Value::Handle { type_id: 57, id }) = &call.receiver else { return Err(NativeError::message("recorded countdown observation has an invalid receiver")); };
+        let Value::Duration(value) = value else { return Err(NativeError::message("recorded countdown observation must be Duration")); };
+        let value = super::duration(*value)?;
+        let elapsed = self.registry.name(call.builtin) == Some("Countdown.elapsed");
+        let timer = self.context.clock.get_mut(Countdown(*id))?;
+        let total = timer.remaining + timer.elapsed;
+        if value > total { return Err(NativeError::message("recorded countdown observation exceeds timer budget")); }
+        if elapsed { timer.elapsed = value; timer.remaining = total - value; }
+        else { timer.remaining = value; timer.elapsed = total - value; }
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn timer(context: &mut StoryHostContext, nanos: i64) -> Countdown {
+        let builder = factory::countdown(context).unwrap();
+        let builder = methods::time(context, builder, ScriptDuration::from_nanos(nanos)).unwrap();
+        methods::commit(context, builder).unwrap()
+    }
+    #[test]
+    fn nanosecond_countdown_pause_reset_and_restore_preserve_identity() {
+        let mut host = StoryNativeHost::new();
+        let timer = timer(&mut host.context, 5);
+        methods::named(&mut host.context, timer, "alice".into()).unwrap();
+        host.advance_time(Duration::from_nanos(1));
+        assert_eq!(methods::remaining(&mut host.context, timer).unwrap().as_nanos(), 4);
+        assert_eq!(methods::elapsed(&mut host.context, timer).unwrap().as_nanos(), 1);
+        methods::pause(&mut host.context, timer).unwrap();
+        host.advance_time(Duration::from_secs(60));
+        let mut host = StoryNativeHost::restore(host.snapshot());
+        assert_eq!(methods::remaining(&mut host.context, timer).unwrap().as_nanos(), 4);
+        let reset = methods::reset(&mut host.context, timer).unwrap();
+        let snapshot = host.snapshot();
+        assert!(methods::reset_time(&mut host.context, reset, ScriptDuration::from_nanos(-1)).is_err());
+        assert_eq!(host.snapshot(), snapshot);
+        let reset = methods::reset_time(&mut host.context, reset, ScriptDuration::from_nanos(9)).unwrap();
+        assert_eq!(methods::reset_commit(&mut host.context, reset).unwrap().0, timer.0);
+        assert_eq!(methods::elapsed(&mut host.context, timer).unwrap(), ScriptDuration::ZERO);
+        assert!(methods::reset_commit(&mut host.context, reset).is_err());
+        methods::dispose(&mut host.context, timer).unwrap();
+        assert!(methods::remaining(&mut host.context, timer).is_err());
+    }
+    #[test]
+    fn countdown_surface_is_typed_and_legacy_units_are_rejected() {
+        crate::script::capabilities::compile_story_bytecode("clock.hks", "fn arm(timer: Countdown) -> Countdown { timer.named(\"alice\").onExpire(\"next.hks\") }\nlet timer = clock.countdown().time(5s).pause().resume().pause()\narm(timer)\nlet left: Duration = timer.remaining()\nlet used: Duration = timer.elapsed()\ntimer.reset().time(1ms)\ntimer.pause()\ntimer.resume()\ntimer.dispose()").unwrap();
+        for source in ["clock.countdown(5)", "clock.countdown().time(5)", "let timer = clock.countdown().time(1s)\ntimer.reset(5)"] {
+            assert!(super::super::compile_story_bytecode("clock.hks", source).is_err());
+        }
+    }
+    #[test]
+    fn draft_running_policy_commits_atomically_and_identity_can_arm_expiration_later() {
+        let mut host = StoryNativeHost::new();
+        let builder = factory::countdown(&mut host.context).unwrap();
+        let builder = methods::time(&mut host.context, builder, ScriptDuration::from_nanos(2)).unwrap();
+        let builder = methods::builder_pause(&mut host.context, builder).unwrap();
+        assert!(host.context.clock.timers.is_empty());
+        assert!(!host.advance_time(Duration::from_secs(60)));
+        let builder = methods::builder_resume(&mut host.context, builder).unwrap();
+        let builder = methods::builder_pause(&mut host.context, builder).unwrap();
+        let timer = methods::commit(&mut host.context, builder).unwrap();
+        assert!(!host.context.clock.timers[&timer.0].running);
+        methods::identity_on_expire(&mut host.context, timer, "next.hks".into()).unwrap();
+        let snapshot = host.snapshot();
+        assert!(methods::identity_on_expire(&mut host.context, timer, "".into()).is_err());
+        assert_eq!(host.snapshot(), snapshot);
+        let mut host = StoryNativeHost::restore(snapshot);
+        assert!(!host.advance_time(Duration::from_secs(60)));
+        assert!(host.due_navigation().is_none());
+        assert_eq!(methods::remaining(&mut host.context, timer).unwrap().as_nanos(), 2);
+        methods::resume(&mut host.context, timer).unwrap();
+        assert!(host.advance_time(Duration::from_nanos(2)));
+        assert_eq!(host.due_navigation(), Some(timer.0));
+        assert!(host.expire_navigation(timer.0).is_some());
+        assert!(host.due_navigation().is_none());
+        assert!(methods::identity_on_expire(&mut host.context, Countdown(u64::MAX), "missing.hks".into()).is_err());
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod replay_tests {
     use super::*;
+    use crate::script::{story::{StoryRuntime, StoryRuntimeEvent}};
 
-    #[test]
-    fn named_countdowns_reject_collisions_and_preserve_identity_on_restore() {
-        let mut context = CharacterContext::default();
-        let alice = factory::countdown(&mut context, 5.0).expect("alice timer");
-        let bob = factory::countdown(&mut context, 2.0).expect("bob timer");
-        methods::named(&mut context, alice, "alice".into()).expect("publish alice");
-        methods::named(&mut context, alice, "alice".into()).expect("same identity");
-        assert!(methods::named(&mut context, bob, "alice".into()).is_err());
-        assert!(methods::named(&mut context, bob, "  ".into()).is_err());
-        let bytes = hiraku_script::bhson::to_vec(&context.clock).expect("clock encoding");
-        context.clock = hiraku_script::bhson::from_slice(&bytes).expect("clock decoding");
-        context.clock.advance(Duration::from_secs(1));
-        assert_eq!(
-            methods::remaining(&mut context, alice).expect("remaining"),
-            4.0
-        );
-        methods::dispose(&mut context, alice).expect("dispose alice");
-        methods::named(&mut context, bob, "alice".into()).expect("name is reusable");
+    fn wait(runtime: &mut StoryRuntime) {
+        loop {
+            match runtime.step().unwrap() {
+                Some(StoryRuntimeEvent::Wait(_)) => return,
+                Some(_) => (),
+                None => panic!("expected dialogue boundary"),
+            }
+        }
     }
-
-    #[test]
-    fn expiration_at_a_host_wait_boundary_survives_restore_and_replay() {
-        use crate::script::{StoryRuntime, StoryRuntimeEvent};
-        use hiraku_script::Value;
-
-        fn waiting(runtime: &mut StoryRuntime) {
-            loop {
-                match runtime.step().expect("step to host wait") {
-                    Some(StoryRuntimeEvent::Wait(_)) => break,
-                    Some(_) => (),
-                    None => panic!("expected host wait"),
-                }
+    fn logged(runtime: &mut StoryRuntime) -> String {
+        loop {
+            match runtime.step().unwrap() {
+                Some(StoryRuntimeEvent::Effect(crate::script::capabilities::StoryEffect::Log(value))) => return value,
+                Some(_) => (),
+                None => panic!("expected countdown observation"),
             }
         }
-        fn expired(runtime: &mut StoryRuntime) {
-            runtime.resume(Value::Unit).expect("finish host wait");
-            loop {
-                match runtime.step().expect("check deadline") {
-                    Some(StoryRuntimeEvent::Effect(super::super::StoryEffect::Log(value))) => {
-                        assert_eq!(value, "expired");
-                        break;
-                    }
-                    Some(_) => (),
-                    None => panic!("expected expiration branch"),
-                }
-            }
-            assert!(!runtime.advance_time(Duration::from_secs(1)));
-        }
-
-        let code = super::super::compile_story_bytecode(
-            "alice.hks",
-            r#"
-            let timer = clock.countdown(1)
-            sleep(2)
-            if timer.remaining() <= 0 {
-                timer.dispose()
-                log("expired")
-            } else {
-                log("active")
-            }
-            "#,
-        )
-        .expect("deadline story");
-        let mut live = StoryRuntime::new(code.clone()).expect("live runtime");
-        waiting(&mut live);
-        live.advance_time(Duration::from_secs(2));
-        let bytes = hiraku_script::bhson::to_vec(&live.snapshot().expect("snapshot"))
-            .expect("encode suspended deadline");
-        let mut restored = StoryRuntime::restore(
-            code.clone(),
-            hiraku_script::bhson::from_slice(&bytes).expect("decode suspended deadline"),
-        )
-        .expect("restore deadline");
-        expired(&mut live);
-        expired(&mut restored);
-        let (trace, unrecordable) = live.take_native_trace();
-        assert!(!unrecordable);
-        assert_eq!(trace.len(), 1);
-        let mut replay = StoryRuntime::new(code).expect("replay runtime");
-        replay.replay_inputs(trace);
-        waiting(&mut replay);
-        // Replay has no real-time advancement; the recorded observation decides the branch.
-        expired(&mut replay);
     }
-
     #[test]
-    fn countdown_observations_replay_and_restore_the_live_remaining_budget() {
-        use crate::script::{StoryRuntime, StoryRuntimeEvent};
-        use hiraku_script::Value;
-
-        fn wait(runtime: &mut StoryRuntime) {
-            loop {
-                match runtime.step().expect("step") {
-                    Some(StoryRuntimeEvent::Wait(_)) => return,
-                    Some(_) => (),
-                    None => panic!("expected dialogue wait"),
-                }
-            }
-        }
-        fn log(runtime: &mut StoryRuntime) -> f64 {
-            loop {
-                match runtime.step().expect("step") {
-                    Some(StoryRuntimeEvent::Effect(super::super::StoryEffect::Log(value))) => {
-                        return value.parse().expect("numeric timer value");
-                    }
-                    Some(_) => (),
-                    None => panic!("expected timer observation"),
-                }
-            }
-        }
-        let code = super::super::compile_story_bytecode(
-            "alice.hks",
-            r#"
-            let timer = clock.countdown(10)
-            narrate("Alice")
-            log(timer.remaining().toString())
-            narrate("Bob")
-            log(timer.remaining().toString())
-        "#,
-        )
-        .expect("timer story");
-        let mut live = StoryRuntime::new(code.clone()).expect("live");
+    fn duration_observations_restore_both_remaining_and_elapsed_when_replaying() {
+        let code = crate::script::capabilities::compile_story_bytecode("clock.hks",
+            "let timer = clock.countdown().time(10s)\nnarrate(\"Alice\")\nlog((timer.elapsed() / 1s).toString())\nnarrate(\"Bob\")\nlog((timer.remaining() / 1s).toString())").unwrap();
+        let mut live = StoryRuntime::new(code.clone()).unwrap();
         wait(&mut live);
-        assert!(live.advance_time(Duration::from_secs(2)));
-        live.resume(Value::Unit).expect("advance Alice");
-        assert_eq!(log(&mut live), 8.0);
+        live.advance_time(Duration::from_secs(2));
+        live.resume(Value::Unit).unwrap();
+        assert_eq!(logged(&mut live), "2");
         let (trace, unrecordable) = live.take_native_trace();
         assert!(!unrecordable);
         assert_eq!(trace.len(), 1);
-        let snapshot = live.snapshot().expect("snapshot");
-        let mut restored = StoryRuntime::restore(code.clone(), snapshot).expect("restore");
-        let mut replay = StoryRuntime::new(code).expect("replay");
+        let mut restored = StoryRuntime::restore(code.clone(), live.snapshot().unwrap()).unwrap();
+        let mut replay = StoryRuntime::new(code).unwrap();
         replay.replay_inputs(trace);
         wait(&mut replay);
-        replay.resume(Value::Unit).expect("replay advance");
-        assert_eq!(log(&mut replay), 8.0);
+        replay.resume(Value::Unit).unwrap();
+        assert_eq!(logged(&mut replay), "2");
         replay.finish_replay();
         for runtime in [&mut restored, &mut replay] {
             wait(runtime);
-            assert!(runtime.advance_time(Duration::from_secs(1)));
-            runtime.resume(Value::Unit).expect("advance Bob");
-            assert_eq!(log(runtime), 7.0);
+            runtime.advance_time(Duration::from_secs(1));
+            runtime.resume(Value::Unit).unwrap();
+            assert_eq!(logged(runtime), "7");
         }
     }
-
     #[test]
-    fn pause_restore_resume_has_no_wall_time_catch_up() {
-        let mut host = StoryNativeHost::new();
-        let timer = factory::countdown(&mut host.context, 10.0).expect("countdown");
-        host.advance_time(Duration::from_secs(2));
-        methods::pause(&mut host.context, timer).expect("pause");
-        host.advance_time(Duration::from_secs(60));
-        let snapshot = host.snapshot();
-        let encoded = hiraku_script::bhson::to_vec(&snapshot).expect("encode timer state");
-        let decoded = hiraku_script::bhson::from_slice(&encoded).expect("decode timer state");
-        assert_eq!(snapshot, decoded);
-        let mut restored = StoryNativeHost::restore(decoded);
-        assert_eq!(
-            methods::remaining(&mut restored.context, timer).expect("remaining"),
-            8.0
-        );
-        methods::resume(&mut restored.context, timer).expect("resume");
-        restored.advance_time(Duration::from_secs(3));
-        assert_eq!(
-            methods::remaining(&mut restored.context, timer).expect("remaining"),
-            5.0
-        );
-        restored.advance_time(Duration::from_secs(100));
-        assert_eq!(
-            methods::remaining(&mut restored.context, timer).expect("expired"),
-            0.0
-        );
-    }
-
-    #[test]
-    fn reset_validation_is_atomic_and_disposal_invalidates_the_handle() {
-        let mut host = StoryNativeHost::new();
-        let timer = factory::countdown(&mut host.context, 5.0).expect("countdown");
-        let snapshot = host.snapshot();
-        for seconds in [-1.0, f64::NAN, f64::INFINITY, f64::MAX] {
-            assert!(methods::reset(&mut host.context, timer, seconds).is_err());
-            assert!(factory::countdown(&mut host.context, seconds).is_err());
-            assert_eq!(host.snapshot(), snapshot);
-        }
-        methods::dispose(&mut host.context, timer).expect("dispose");
-        assert!(methods::remaining(&mut host.context, timer).is_err());
-        assert!(methods::resume(&mut host.context, timer).is_err());
-    }
-
-    #[test]
-    fn countdown_api_is_statically_typed() {
-        super::super::compile_story_bytecode("alice.hks",
-            "let timer = clock.countdown(5).pause()\ntimer.resume()\nlet left: Float = timer.remaining()\ntimer.dispose()")
-            .expect("typed timer API");
-        assert!(
-            super::super::compile_story_bytecode("bob.hks", "clock.countdown(\"five\")").is_err()
-        );
+    fn committed_expiration_navigation_and_names_survive_restore() {
+        let code = crate::script::capabilities::compile_story_bytecode("clock.hks",
+            "let timer = clock.countdown().time(0.000000001s).named(\"alice\").onExpire(\"next.hks\")\nnarrate(\"Alice\")").unwrap();
+        let mut runtime = StoryRuntime::new(code.clone()).unwrap();
+        wait(&mut runtime);
+        assert_eq!(runtime.named_countdowns()["alice"], Duration::from_nanos(1));
+        let mut runtime = StoryRuntime::restore(code, runtime.snapshot().unwrap()).unwrap();
+        assert!(runtime.advance_time(Duration::from_nanos(1)));
+        assert_eq!(runtime.named_countdowns()["alice"], Duration::ZERO);
     }
 }

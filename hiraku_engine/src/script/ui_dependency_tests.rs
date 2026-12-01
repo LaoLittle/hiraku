@@ -1,0 +1,161 @@
+use super::*;
+
+fn mount(source: &str) -> ScreenSpec {
+    evaluate_ui_component_named_with_args(
+        "memory://cache.ui.hks", source, UiContext::default(),
+        &TextureCatalog::default(), &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    ).unwrap()
+}
+
+#[test]
+fn mount_state_remains_private_when_sources_change() {
+    let source = "import ui.widgets.*; global var name = \"alice\"; canvas { textInput(${name}).onChange { value: String -> name = value } }";
+    let first = mount(source);
+    let second = mount(source);
+    let left = first.composition.as_ref().unwrap();
+    let ScreenNode::Input(input) = &first.children[0] else { panic!("input") };
+    let (_, local) = evaluate_ui_callback_with_args(
+        input.on_change.as_ref().unwrap(), &BTreeMap::new(), &crate::ui::UiModels::default(),
+        vec![Value::String("bob".into())],
+    ).unwrap();
+    let updated = left.render(&local, &TextureCatalog::default(), &TermCatalog::default()).unwrap();
+    let ScreenNode::Input(updated) = &updated.children[0] else { panic!("updated input") };
+    assert_eq!(updated.value, StoredValue::String("bob".into()));
+    let ScreenNode::Input(untouched) = &second.children[0] else { panic!("second input") };
+    assert_eq!(untouched.value, StoredValue::String("alice".into()));
+    let third = mount(source);
+    let ScreenNode::Input(fresh) = &third.children[0] else { panic!("fresh input") };
+    assert_eq!(fresh.value, StoredValue::String("alice".into()));
+    let changed = mount(&source.replace("alice", "carol"));
+    let ScreenNode::Input(changed) = &changed.children[0] else { panic!("changed input") };
+    assert_eq!(changed.value, StoredValue::String("carol".into()));
+}
+
+#[test]
+fn font_query_only_exposes_families_from_the_captured_renderer() {
+    let screen = mount(r#"import ui.widgets.*
+        canvas {
+            let families = fonts.fixedPitchFamilies("preview")
+            if count(families) > 0 { text("preview").fontFamily(item(families, 0)) }
+        }"#);
+    assert!(screen.children.is_empty());
+    let composition = screen.composition.unwrap();
+    let mut models = crate::ui::UiModels::default();
+    const FAMILY: &str = "Printer's \"Mono\"";
+    models.fixed_pitch_families = crate::fonts::embedded_test_family(FAMILY);
+    models.invalidate_service("fonts");
+    assert!(composition.models_changed(&models));
+    let composition = composition.with_models(&models);
+    assert!(!composition.models_changed(&models));
+    let rendered = composition.render(&Default::default(), &TextureCatalog::default(), &TermCatalog::default()).unwrap();
+    assert!(matches!(&rendered.children[..], [ScreenNode::Text(text)] if text.layout.font_family.as_deref() == Some(FAMILY)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rendered_profile_subscriptions_follow_values_and_branch_keys() {
+    // Profile storage is process-wide. Never read/write the developer's
+    // profile or change the working directory of other tests.
+    const CHILD: &str = "HIRAKU_UI_PROFILE_SUBSCRIPTIONS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = std::env::temp_dir().join(format!("hiraku-ui-profile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let test = format!("{}::rendered_profile_subscriptions_follow_values_and_branch_keys",
+            module_path!().split_once("::").unwrap().1);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"]).current_dir(&root).env(CHILD, "1").status();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(status.unwrap().success());
+        return;
+    }
+    use crate::storage::profile;
+    let mut current = mount(r#"import ui.widgets.*; import profile
+        canvas {
+            if profile.readBool("alternate") {
+                if profile.readInt("count") > 0 { text("Counted") }
+            } else {
+                let language = profile.read("language", "en")
+                let opacity = profile.read("opacity", 0.5)
+                let visible = profile.read("visible", true)
+                if language == "en" && opacity == 0.5 && visible { text("Visible") }
+            }
+        }"#).composition.unwrap();
+    let mut models = crate::ui::UiModels::default();
+    let mut publish = |key: &str, value: Value, changed: bool| {
+        profile::write_object(key, &value, &Default::default()).unwrap();
+        models.invalidate_service("profile");
+        assert_eq!(current.models_changed(&models), changed, "{key}");
+        if changed {
+            current = current.with_models(&models)
+                .render(&BTreeMap::new(), &TextureCatalog::default(), &TermCatalog::default())
+                .unwrap().composition.unwrap();
+        }
+    };
+    publish("hiraku/read/story/0", Value::Int(1), false);
+    publish("count", Value::Int(3), false);
+    publish("language", Value::String("en".into()), false); // identical to missing-key fallback
+    publish("language", Value::String("jp".into()), true);
+    publish("opacity", Value::Number(0.0), true);
+    publish("visible", Value::Bool(false), true);
+    publish("alternate", Value::Bool(true), true);
+    publish("language", Value::String("cn".into()), false);
+    publish("count", Value::Int(0), true);
+
+    let initial = mount(r#"import ui.widgets.*
+        global var alternate = false
+        canvas { if alternate { if profile.readInt("visible") > 0 { text("Counted") } } }
+    "#).composition.unwrap();
+    let local = BTreeMap::from([("alternate".into(), Value::Bool(true))]);
+    let attempted = std::sync::Arc::new(initial.with_models(&models));
+    assert!(attempted.render(&local, &TextureCatalog::default(), &TermCatalog::default()).is_err());
+    let failed = attempted.failed_render();
+    assert!(!failed.models_changed(&models));
+    profile::write_int("visible", 2).unwrap();
+    models.invalidate_service("profile");
+    assert!(failed.models_changed(&models), "a failed branch can recover when its new key is fixed");
+    assert!(failed.with_models(&models).render(&local, &TextureCatalog::default(), &TermCatalog::default()).is_ok());
+}
+
+#[test]
+fn profile_probe_combines_fallbacks_and_memoizes_even_cache_misses() {
+    use super::evaluation::{ProfileReads, ProfileSubscription};
+    let mut reads = ProfileReads::default();
+    for default in [0, 1] {
+        reads.record("shared".into(), &Value::Int(default), &Value::Int(default));
+    }
+    let ProfileSubscription::Observed(snapshot) = reads.into() else { panic!("observed key") };
+    assert!(!snapshot.changed(1, |key| { assert_eq!(key, "shared"); Ok(None) }));
+    assert!(!snapshot.changed(1, |_| panic!("same clean revision probed twice")));
+    assert!(snapshot.changed(2, |_| Ok(Some(Value::Int(0)))), "only one fallback matches");
+    assert!(snapshot.changed(3, |_| Err(NativeError::WouldBlock)));
+    assert!(snapshot.changed(3, |_| panic!("same cold revision probed twice")));
+}
+
+#[test]
+fn entries_select_only_their_dependencies_and_reuse_preparation() {
+    let source = |path: &str, text: &str| hiraku_script::ScriptSource {
+        path: path.into(), namespace: None, source: text.into(),
+    };
+    let menu = "import ui.widgets.*; import labels.*; canvas { text(label()) }";
+    let title = "import ui.widgets.*; canvas { text(\"title\") }";
+    let sources = vec![
+        source("ui/shared-menu.ui.hks", menu),
+        source("ui/shared-title.ui.hks", title),
+        source("ui/labels.hks", "module labels; global fn label() -> String { \"shared\" }"),
+    ];
+    let mut index = crate::script::ui_contracts::RuntimeUiContracts::from_sources(&sources);
+    let first = index.ui_project_sources(&sources, "ui/shared-menu.ui.hks").unwrap();
+    let second = index.ui_project_sources(&sources, "ui/shared-title.ui.hks").unwrap();
+    let reopened = index.ui_project_sources(&sources, "ui/shared-menu.ui.hks").unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &reopened));
+    for (project, entry, other) in [
+        (&first, "ui/shared-menu.ui.hks", "ui/shared-title.ui.hks"),
+        (&second, "ui/shared-title.ui.hks", "ui/shared-menu.ui.hks"),
+    ] {
+        let paths = project.sources.iter().map(|source| source.path.as_str()).collect::<Vec<_>>();
+        assert!(paths.contains(&entry), "{paths:?}");
+        assert_eq!(paths.contains(&"ui/labels.hks"), entry == "ui/shared-menu.ui.hks");
+        assert!(!paths.contains(&other), "{paths:?}");
+    }
+}

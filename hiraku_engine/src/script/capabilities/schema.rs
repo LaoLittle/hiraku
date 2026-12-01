@@ -1,0 +1,458 @@
+//! Registration, compilation, and immutable native host schema.
+use crate::script::animation::register_animation_api;
+use crate::script::capabilities::ui_roles::{UiRole, UiRoleCodec};
+use crate::script::capabilities::{
+    CameraProjection, CameraScope, StoryHostContext, actor_patch, async_capability_placeholder,
+    clock, geometry, movie, native_api, post_process, profile_api, random_api, scene_visuals,
+    scoped_api, sound, spatial_stage, storage, story_api, ui_api, ui_overlay, ui_roles,
+};
+use crate::script::navigation::NavigationResetValue;
+use crate::storage::UserSettings;
+use hiraku_script::native::{HksScriptType, NativeRegistry};
+use hiraku_script::{
+    BuiltinId, BuiltinManifest, Bytecode, RenderOptions, ScriptType, SourceMap, Value,
+    parse_program, render_diagnostics,
+};
+use std::collections::BTreeMap;
+/// Manifest used by the direct whole-story HKS runtime. Async capabilities are
+/// registered here so the generic compiler can resolve them without engine AST lowering.
+pub(crate) fn story_manifest() -> BuiltinManifest {
+    let mut manifest = story_registry().manifest();
+    for (name, argument) in [
+        ("ui.open", 0),
+        ("ui.mount", 0),
+        ("ui.set", 1),
+        ("ui.withRole", 1),
+    ] {
+        let builtin = hiraku_script::native::stable_builtin_id(name);
+        if manifest.signature(builtin).is_some() {
+            manifest.require_literal_contract(builtin, argument);
+        }
+    }
+    manifest.require_literal_argument(hiraku_script::native::stable_builtin_id("ui.set"), 0);
+    manifest.require_literal_argument(hiraku_script::native::stable_builtin_id("ui.withRole"), 0);
+    manifest
+}
+
+#[cfg(test)]
+pub(crate) fn compile_story_bytecode(path: &str, source: &str) -> Result<Bytecode, String> {
+    compile_story_bytecode_with_options(path, source, RenderOptions::plain())
+}
+
+pub(crate) fn compile_story_bytecode_with_options(
+    path: &str,
+    source: &str,
+    render_options: RenderOptions,
+) -> Result<Bytecode, String> {
+    let mut sources = SourceMap::new();
+    let source_id = sources.insert(path, source);
+    let program = parse_program(source).map_err(|errors| {
+        let diagnostics = errors
+            .into_iter()
+            .map(|error| error.diagnostic(source_id.clone()))
+            .collect::<Vec<_>>();
+        render_diagnostics(&diagnostics, &sources, render_options)
+    })?;
+    if program.module.is_some() {
+        return Err("a library module cannot be compiled as a standalone story entry".into());
+    }
+    if !program.warnings.is_empty() {
+        let diagnostics = program
+            .warnings
+            .iter()
+            .map(|warning| warning.diagnostic(source_id.clone()))
+            .collect::<Vec<_>>();
+        let rendered = render_diagnostics(&diagnostics, &sources, render_options);
+        crate::script::emit_script_diagnostic("HKS compiler warning:", &rendered);
+    }
+    let project = crate::script::project::compile_library_project(
+        vec![hiraku_script::ScriptSource {
+            path: path.into(),
+            source: source.into(),
+            namespace: None,
+        }],
+        render_options,
+    )?;
+    Ok((*project.program.modules[project.paths[path].0 as usize].bytecode).clone())
+}
+
+pub(crate) fn engine_globals(settings: &UserSettings) -> BTreeMap<String, Value> {
+    BTreeMap::from([(
+        "settings".to_string(),
+        Value::Map(BTreeMap::from([
+            (
+                "bgmVolume".to_string(),
+                Value::Number(f64::from(settings.bgm_volume)),
+            ),
+            (
+                "voiceVolume".to_string(),
+                Value::Number(f64::from(settings.voice_volume)),
+            ),
+            (
+                "sfxVolume".to_string(),
+                Value::Number(f64::from(settings.sfx_volume)),
+            ),
+        ])),
+    )])
+}
+
+#[cfg(test)]
+pub(crate) fn apply_engine_globals(
+    globals: &BTreeMap<String, Value>,
+    settings: &mut UserSettings,
+) -> Result<(), String> {
+    let Some(Value::Map(fields)) = globals.get("settings") else {
+        return Err("engine global `settings` is missing or not a record".to_string());
+    };
+    settings.bgm_volume = setting_number(fields, "bgmVolume")?;
+    settings.voice_volume = setting_number(fields, "voiceVolume")?;
+    settings.sfx_volume = setting_number(fields, "sfxVolume")?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn setting_number(fields: &BTreeMap<String, Value>, name: &str) -> Result<f32, String> {
+    let Some(Value::Number(value)) = fields.get(name) else {
+        return Err(format!("settings.{name} is missing or not a Number"));
+    };
+    if !value.is_finite() || !(0.0..=1.0).contains(value) {
+        return Err(format!("settings.{name} must be between 0 and 1"));
+    }
+    Ok(*value as f32)
+}
+
+#[hiraku_script::hks_module("display", effect = query)]
+mod display_query {
+    use crate::script::capabilities::StoryHostContext;
+    use hiraku_script::native::NativeError;
+    #[hks(name = "screenEffects")]
+    fn screen_effects(context: &mut StoryHostContext) -> Result<bool, NativeError> {
+        Ok(!context.suppress_screen_effects)
+    }
+}
+
+fn registry() -> NativeRegistry<StoryHostContext> {
+    let mut registry = NativeRegistry::new();
+    crate::script::text::register_markup(&mut registry);
+    display_query::register_hks(&mut registry).expect("display query registers once");
+    clock::register(&mut registry);
+    scene_visuals::register(&mut registry);
+    post_process::register(&mut registry);
+    spatial_stage::register(&mut registry);
+    sound::register(&mut registry);
+    movie::register(&mut registry);
+    storage::register(&mut registry);
+    actor_patch::register(&mut registry);
+    geometry::register(&mut registry);
+    CameraScope::register_hks(&mut registry)
+        .expect("CameraScope API registration must be internally consistent");
+    CameraProjection::register_hks(&mut registry)
+        .expect("CameraProjection API registration must be internally consistent");
+    register_animation_api(&mut registry)
+        .expect("animation API registration must be internally consistent");
+    NavigationResetValue::register_hks(&mut registry)
+        .expect("navigation reset API registration must be internally consistent");
+    registry
+        .define_global(
+            "settings",
+            ScriptType::Record(BTreeMap::from([
+                ("bgmVolume".to_string(), ScriptType::Float),
+                ("voiceVolume".to_string(), ScriptType::Float),
+                ("sfxVolume".to_string(), ScriptType::Float),
+            ])),
+        )
+        .expect("engine settings schema must be defined once");
+    native_api::register_hks(&mut registry)
+        .expect("story native API registration must be internally consistent");
+    for (owner, method, help) in [
+        (
+            "CameraBuilder",
+            "time",
+            "time accepts Duration; use .time(500ms) or .time(1s * seconds)",
+        ),
+        (
+            "scene",
+            "hideCharacters",
+            "remove positional fade time; use scene.hideCharacters().time(duration)",
+        ),
+    ] {
+        let id = registry
+            .manifest()
+            .resolve_selector(owner, method)
+            .expect("engine timing method is registered");
+        registry
+            .set_migration_hint(id, help)
+            .expect("engine timing migration hint");
+    }
+    for (selector, help) in [
+        (
+            "hide",
+            "old positional duration was removed; use .hide().time(duration), for example .hide().time(200ms)",
+        ),
+        (
+            "time",
+            "time accepts Duration; use .time(300ms) or .time(1s * seconds)",
+        ),
+        (
+            "oscillate",
+            "wave periods accept Duration; use .oscillate(amplitude, 100ms, 200ms)",
+        ),
+        (
+            "jitter",
+            "wave interval accepts Duration; use .jitter(amplitude, 40ms)",
+        ),
+    ] {
+        registry
+            .set_selector_migration_hint("Actor", selector, help)
+            .expect("Actor wrapper migration hint");
+    }
+    for name in [
+        "intrinsics.engine.say",
+        "intrinsics.engine.presentDialogue",
+        "intrinsics.engine.writeDialogue",
+        "intrinsics.engine.continueDialogue",
+        "intrinsics.engine.actorBuilderSay",
+    ] {
+        let id = registry
+            .manifest()
+            .resolve(name)
+            .expect("dialogue primitive is registered");
+        registry
+            .require_capability(id, crate::script::stdlib::DIALOGUE_CAPABILITY)
+            .expect("dialogue primitive capability is valid");
+    }
+    for name in [
+        "intrinsics.engine.actorIdentity",
+        "intrinsics.engine.aliasActor",
+        "intrinsics.engine.cloneActor",
+        "intrinsics.engine.placeActor",
+    ] {
+        let id = registry
+            .manifest()
+            .resolve(name)
+            .expect("actor primitive is registered");
+        registry
+            .require_capability(id, crate::script::stdlib::ACTOR_CAPABILITY)
+            .expect("actor capability");
+    }
+    story_api::register_hks(&mut registry)
+        .expect("story navigation API registration must be internally consistent");
+    registry
+}
+
+fn story_registry() -> NativeRegistry<StoryHostContext> {
+    let mut registry = registry();
+    random_api::register_hks(&mut registry).expect("random API registration");
+    profile_api::register_hks(&mut registry).expect("profile API must register once");
+    ui_roles::register(&mut registry);
+    scoped_api::register(&mut registry);
+    ui_api::register_hks(&mut registry)
+        .expect("story UI API registration must be internally consistent");
+    ui_overlay::register(&mut registry);
+    let role = UiRole::hks_script_type(&mut registry);
+    registry
+        .set_signature(
+            hiraku_script::native::stable_builtin_id("ui.open"),
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![
+                    ScriptType::Union(vec![ScriptType::String, role]),
+                    ScriptType::Record(BTreeMap::new()),
+                ],
+                variadic: None,
+                result: ScriptType::Any,
+            },
+        )
+        .expect("ui.open signature must target its registered builtin");
+    registry.removed_function("ui.open_any", "use ui.open(component, .{ namedArguments }); the component declares Result, so no result cast is needed")
+        .expect("removed raw UI diagnostic");
+    for (old, help) in [
+        ("clearText", "use printer.clear()"),
+        (
+            "story.inputEnabled",
+            "use story.input(.{ enabled: value }) or story.withInput(mode) { ... }",
+        ),
+        (
+            "story.inputPermissions",
+            "use story.input(.{ permissions: value })",
+        ),
+        (
+            "story.setFastForward",
+            "use story.input(.{ fastForward: value })",
+        ),
+    ] {
+        registry
+            .removed_function(old, help)
+            .expect("removed author API has one migration hint");
+    }
+    registry
+        .removed_function("wait", "task.await()")
+        .expect("removed task wait diagnostic");
+    let await_task = registry
+        .register_raw_fn(
+            "await",
+            hiraku_script::NativeEffect::Control,
+            async_capability_placeholder,
+        )
+        .expect("await registration must be unique");
+    registry
+        .set_signature(
+            await_task,
+            hiraku_script::FunctionSignature {
+                receiver: Some(ScriptType::Task),
+                parameters: vec![],
+                variadic: None,
+                result: ScriptType::Unit,
+            },
+        )
+        .expect("await has a typed task receiver");
+    for name in ["seq", "par"] {
+        let builtin = registry
+            .register_raw_fn(
+                name,
+                hiraku_script::NativeEffect::Control,
+                async_capability_placeholder,
+            )
+            .expect("task closure builtin registration must be unique");
+        registry
+            .set_signature(
+                builtin,
+                hiraku_script::FunctionSignature {
+                    receiver: None,
+                    parameters: vec![ScriptType::Function],
+                    variadic: None,
+                    result: ScriptType::Task,
+                },
+            )
+            .expect("task closure signature must target its registered builtin");
+    }
+    let choice = registry
+        .register_raw_fn(
+            "choice",
+            hiraku_script::NativeEffect::Control,
+            async_capability_placeholder,
+        )
+        .expect("built-in `choice` registration must be unique");
+    registry
+        .set_signature(
+            choice,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                // Both choice { ... } and choice(@id("...") "prompt") { ... } are
+                // accepted; the prompt is translatable text. The host validates
+                // their shapes before collecting options.
+                parameters: vec![],
+                variadic: Some(ScriptType::Union(vec![ScriptType::TextTemplate, ScriptType::Function])),
+                result: ScriptType::Int,
+            },
+        )
+        .expect("choice has a typed selection result");
+    let option = registry
+        .register_raw_fn(
+            "option",
+            hiraku_script::NativeEffect::Control,
+            async_capability_placeholder,
+        )
+        .expect("built-in `option` registration must be unique");
+    let option_type = registry
+        .manifest()
+        .symbols()
+        .find("ChoiceOption")
+        .expect("choice option type is registered");
+    registry
+        .set_signature(
+            option,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![ScriptType::TextTemplate, ScriptType::Function],
+                variadic: None,
+                result: ScriptType::Named(option_type),
+            },
+        )
+        .expect("option signature must target its registered builtin");
+    registry
+}
+
+pub(crate) struct StoryControlBuiltins {
+    pub(crate) random_int: BuiltinId,
+    pub(crate) enable_option: BuiltinId,
+    pub(crate) option_parameters: BuiltinId,
+    pub(crate) goto: BuiltinId,
+    pub(crate) sequence: BuiltinId,
+    pub(crate) parallel: BuiltinId,
+    pub(crate) choice: BuiltinId,
+    pub(crate) option: BuiltinId,
+    pub(crate) open_ui: BuiltinId,
+    pub(crate) mount_ui: BuiltinId,
+    pub(crate) set_ui: BuiltinId,
+    pub(crate) with_input: BuiltinId,
+    pub(crate) with_click_skip: BuiltinId,
+    pub(crate) with_role: BuiltinId,
+    // Task await is distinct from nominal operation receivers.
+    pub(crate) await_task: BuiltinId,
+}
+
+impl StoryControlBuiltins {
+    fn new(manifest: &BuiltinManifest) -> Self {
+        Self {
+            random_int: manifest
+                .resolve("randomInt")
+                .expect("random API is registered"),
+            enable_option: manifest
+                .resolve("enable")
+                .expect("option enable is registered"),
+            option_parameters: manifest
+                .resolve("params")
+                .expect("option params is registered"),
+            goto: manifest
+                .resolve_selector("story", "goto")
+                .expect("story.goto is registered"),
+            sequence: manifest.resolve("seq").expect("seq builtin is registered"),
+            parallel: manifest.resolve("par").expect("par builtin is registered"),
+            choice: manifest
+                .resolve("choice")
+                .expect("choice builtin is registered"),
+            option: manifest
+                .resolve("option")
+                .expect("option builtin is registered"),
+            open_ui: manifest
+                .resolve_selector("ui", "open")
+                .expect("ui.open builtin is registered"),
+            mount_ui: manifest
+                .resolve_selector("ui", "mount")
+                .expect("UI mount is registered"),
+            set_ui: manifest
+                .resolve_selector("ui", "set")
+                .expect("UI binding is registered"),
+            with_input: manifest
+                .resolve_selector("story", "withInput")
+                .expect("input scope is registered"),
+            with_click_skip: manifest.resolve_selector("story", "withClickSkip").expect("click skip scope is registered"),
+            with_role: manifest
+                .resolve_selector("ui", "withRole")
+                .expect("role scope is registered"),
+            await_task: manifest
+                .resolve("await")
+                .expect("await builtin is registered"),
+        }
+    }
+}
+
+pub(crate) struct StoryHostSchema {
+    pub(crate) registry: NativeRegistry<StoryHostContext>,
+    pub(crate) controls: StoryControlBuiltins,
+    pub(crate) role_codec: UiRoleCodec,
+}
+
+pub(crate) fn story_host_schema() -> &'static StoryHostSchema {
+    static SCHEMA: std::sync::LazyLock<StoryHostSchema> = std::sync::LazyLock::new(|| {
+        let registry = story_registry();
+        let manifest = registry.manifest();
+        StoryHostSchema {
+            controls: StoryControlBuiltins::new(&manifest),
+            role_codec: UiRoleCodec::from_manifest(&manifest).expect("UiRole native is registered"),
+            registry,
+        }
+    });
+    &SCHEMA
+}

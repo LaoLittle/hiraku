@@ -6,9 +6,13 @@ pub(super) const DIALOGUE_CAPABILITY: &str = "dialogue.write";
 pub(super) const ACTOR_CAPABILITY: &str = "scene.actor";
 const DIALOGUE_SOURCE: &str = include_str!("std/dialogue.hks");
 
-pub(crate) fn profile_source() -> ScriptSource {
+pub(crate) fn profile_source(domain: crate::authoring::ScriptDomain) -> ScriptSource {
+    let path = match domain {
+        crate::authoring::ScriptDomain::Story => "embedded://hiraku_engine/std/profile.hks",
+        crate::authoring::ScriptDomain::Ui => "embedded://hiraku_engine/std/ui/profile.hks",
+    };
     ScriptSource {
-        path: "embedded://hiraku_engine/std/profile.hks".into(),
+        path: path.into(),
         namespace: Some("profile".into()),
         source: include_str!("std/profile.hks").into(),
     }
@@ -41,6 +45,6 @@ pub(super) fn dialogue_bytecode(symbols: &hiraku_script::SymbolManifest) -> Byte
         &hiraku_script::project::ProjectInterface::with_symbols(symbols.clone()),
     )
     .expect("embedded library compiles with caller symbols");
-    aligned.debug.source = code.debug.source.clone();
+    std::sync::Arc::make_mut(&mut aligned.debug).source = code.debug.source.clone();
     aligned
 }

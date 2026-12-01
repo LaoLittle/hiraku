@@ -3,7 +3,7 @@ use hiraku_script::hson::{self, HsonMap, HsonValue};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum HsonDataError {
+pub(crate) enum HsonDataError {
     #[error("{message}")]
     Parse { path: String, message: String },
     #[error("{message}")]
@@ -12,7 +12,7 @@ pub enum HsonDataError {
 
 /// Parses a declarative `.hson` document using the engine-independent HSON
 /// implementation from `hiraku_script`.
-pub fn evaluate_hson_map(path: &str, source: &str) -> Result<HsonMap, HsonDataError> {
+pub(crate) fn evaluate_hson_map(path: &str, source: &str) -> Result<HsonMap, HsonDataError> {
     match hson::parse(source).map_err(|error| HsonDataError::Parse {
         path: path.to_string(),
         message: error.render_with_options(path, source, RenderOptions::terminal()),

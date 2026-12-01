@@ -1,5 +1,5 @@
 //! Actor-local appearance timeline, independent of placement and group opacity.
-use super::AnimationSpec;
+use crate::script::animation::AnimationSpec;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -9,7 +9,8 @@ pub struct ActorBlur {
     pub from: f32,
     pub elapsed: f32,
     pub animation: AnimationSpec,
-    pub animation_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) animation_id: Option<crate::script::story::AnimationId>,
 }
 
 impl ActorBlur {
@@ -29,11 +30,11 @@ impl ActorBlur {
         }
         Ok(())
     }
-    pub fn new(
+    pub(crate) fn new(
         from: f32,
         target: f32,
         animation: AnimationSpec,
-        animation_id: Option<String>,
+        animation_id: Option<crate::script::story::AnimationId>,
     ) -> Self {
         Self {
             radius: from,
@@ -63,17 +64,4 @@ impl ActorBlur {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn blur_interpolates_and_restores_without_restarting() {
-        let mut blur = ActorBlur::new(0.0, 12.0, AnimationSpec::Linear(1.0, false), None);
-        assert!(!blur.advance(0.5));
-        assert_eq!(blur.radius, 6.0);
-        let bytes = hiraku_script::hson::to_vec(&blur).expect("encode timeline");
-        let mut restored: ActorBlur =
-            hiraku_script::hson::from_slice(&bytes).expect("restore timeline");
-        assert!(restored.advance(0.5));
-        assert_eq!(restored.radius, 12.0);
-    }
-}
+mod tests ;
