@@ -363,7 +363,7 @@ mod tests {
             .expect("instantiate spatial stage");
         world.flush();
         let anchor = world
-            .query::<(Entity, &super::super::StageAnchor)>()
+            .query::<(Entity, &crate::stage::StageAnchor)>()
             .iter(&world)
             .find(|(_, name)| name.0 == "alice")
             .map(|(entity, _)| entity)

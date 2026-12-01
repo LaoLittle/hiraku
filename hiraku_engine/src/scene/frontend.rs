@@ -1,0 +1,153 @@
+use crate::scene::{AppExit, AudioCatalog, CharacterCatalog, FrontendState, MovieCatalog, TermCatalog, TextureCatalog, UiFonts, UiStyle, UserSettings, VfsResource, load_audio_catalog, load_character_catalog, load_movie_catalog, load_term_catalog, read_user_settings};
+use bevy::prelude::*;
+use crate::storage::StorageTask;
+
+#[derive(Resource, Default)]
+pub(crate) enum FrontendPreparation {
+    #[default]
+    Idle,
+    Loading(StorageTask<PreparedFrontend>),
+    Ready(PreparedFrontend),
+    Consumed,
+    Failed,
+}
+
+pub(crate) struct PreparedFrontend {
+    textures: TextureCatalog,
+    audio: AudioCatalog,
+    movies: MovieCatalog,
+    terms: TermCatalog,
+    characters: CharacterCatalog,
+    fonts: Vec<String>,
+    startup: String,
+    settings: UserSettings,
+    localization: crate::localization::Localization,
+    diagnostics: Vec<(&'static str, String)>,
+}
+
+fn recover<T: Default>(
+    result: Result<T, impl std::fmt::Display>,
+    label: &'static str,
+    diagnostics: &mut Vec<(&'static str, String)>,
+) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            diagnostics.push((label, error.to_string()));
+            T::default()
+        }
+    }
+}
+
+fn prepare(vfs: VfsResource) -> PreparedFrontend {
+    let mut diagnostics = Vec::new();
+    let textures = recover(crate::texture::load_texture_catalog(&vfs.0), "failed to load texture catalog", &mut diagnostics);
+    let audio = recover(load_audio_catalog(&vfs.0), "failed to load audio catalog", &mut diagnostics);
+    let movies = recover(load_movie_catalog(&vfs.0), "failed to load movie catalog", &mut diagnostics);
+    let terms = recover(load_term_catalog(&vfs.0), "failed to load glossary", &mut diagnostics);
+    let startup = recover(vfs.0.load_startup_script_path(), "failed to resolve startup script", &mut diagnostics);
+    let defaults = recover(vfs.0.user_preferences(), "failed to read project preferences", &mut diagnostics);
+    let settings = recover(read_user_settings(defaults), "failed to read user settings", &mut diagnostics);
+    let fonts = recover(vfs.0.load_font_paths(), "failed to enumerate fonts directory:", &mut diagnostics);
+    let characters = recover(load_character_catalog(&vfs.0), "failed to load character catalog", &mut diagnostics);
+    if let Err(error) = crate::storage::profile::warm() {
+        diagnostics.push(("failed to prepare profile document", error.to_string()));
+    }
+    let localization = recover(crate::localization::Localization::load(&vfs.0, settings.language.as_deref(), settings.secondary_language.as_deref()), "failed to load localization", &mut diagnostics);
+    PreparedFrontend { textures, audio, movies, terms, characters, fonts, startup, settings, localization, diagnostics }
+}
+
+pub(crate) fn install(app: &mut App) {
+    app.init_resource::<FrontendPreparation>().add_systems(Update,
+        prepare_frontend.before(setup_frontend)
+            .run_if(crate::runtime_content_ready)
+            .run_if(crate::project_canvas_ready)
+            .run_if(crate::storage::storage_ready)
+            .run_if(crate::runtime_not_initialized),
+    );
+}
+
+pub(crate) fn ready(preparation: Res<FrontendPreparation>) -> bool {
+    matches!(*preparation, FrontendPreparation::Ready(_))
+}
+
+fn prepare_frontend(
+    mut preparation: ResMut<FrontendPreparation>,
+    vfs: Res<VfsResource>,
+    exit: Option<Res<crate::runtime_control::ExitDrain>>,
+    mut exits: MessageWriter<AppExit>,
+    mut redraw: crate::redraw::Redraw,
+) {
+    if exit.is_some_and(|exit| exit.is_pending()) {
+        *preparation = FrontendPreparation::Failed;
+        return;
+    }
+    match &mut *preparation {
+        FrontendPreparation::Idle => {
+            let vfs = vfs.clone();
+            *preparation = FrontendPreparation::Loading(StorageTask::spawn(async move {
+                // Web volumes holding the catalog arrive once; later switches stay synchronous.
+                let fetched = vfs.0.await_catalog_volumes().await;
+                let mut prepared = prepare(vfs);
+                if let Err(error) = fetched {
+                    prepared.diagnostics.push(("failed to fetch localization catalog", error));
+                }
+                Ok(prepared)
+            }));
+            if !hiraku_storage::has_runtime_waker() { redraw.request(); }
+        }
+        FrontendPreparation::Loading(task) => {
+            if let Some(result) = task.take() {
+                *preparation = match result {
+                    Ok(prepared) => FrontendPreparation::Ready(prepared),
+                    Err(error) => {
+                        crate::script::emit_script_diagnostic("frontend preparation failed", &error);
+                        exits.write(AppExit::error());
+                        FrontendPreparation::Failed
+                    }
+                };
+            } else if !hiraku_storage::has_runtime_waker() {
+                redraw.request();
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn setup_frontend(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut models: ResMut<crate::ui::UiModels>,
+    mut preparation: ResMut<FrontendPreparation>,
+) {
+    let FrontendPreparation::Ready(prepared) = std::mem::replace(&mut *preparation, FrontendPreparation::Consumed) else {
+        unreachable!("frontend setup requires completed preparation");
+    };
+    for (label, message) in prepared.diagnostics {
+        crate::script::emit_script_diagnostic(label, &message);
+    }
+    let mut frontend = FrontendState { startup_script: prepared.startup, runtime_started: true, ..default() };
+    if frontend.startup_script.is_empty() {
+        frontend.notice = Some("startup.hks not found. Fix settings.hson before starting.".to_string());
+    }
+    models.set_localization(prepared.localization.clone());
+    commands.insert_resource(prepared.localization);
+    commands.insert_resource(UiFonts {
+        regular: prepared.fonts.first().map(|path| asset_server.load(path.clone())).unwrap_or_default(),
+        _fonts: prepared.fonts.into_iter().map(|path| asset_server.load(path)).collect(),
+    });
+    commands.insert_resource(UiStyle::default());
+    let cpu_sources = prepared.characters.characters.values().flat_map(|character| &character.parts)
+        .filter(|part| part.pack_source).map(|part| part.path.clone()).collect();
+    commands.queue(move |world: &mut World| {
+        world.resource_mut::<crate::dependencies::ScriptDependencies>().set_cpu_sources(cpu_sources);
+    });
+    commands.insert_resource(prepared.textures);
+    commands.insert_resource(prepared.audio);
+    commands.insert_resource(prepared.movies);
+    commands.insert_resource(prepared.terms);
+    commands.insert_resource(prepared.characters);
+    commands.insert_resource(prepared.settings);
+    commands.insert_resource(frontend);
+}
+

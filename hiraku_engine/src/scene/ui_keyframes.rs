@@ -25,6 +25,10 @@ pub(crate) fn validate(frames: &[UiKeyframe]) -> bool {
             .windows(2)
             .all(|pair| pair[0].values()[0] < pair[1].values()[0])
 }
+
+pub(crate) fn end_time(frames: &[UiKeyframe]) -> f64 {
+    frames.last().map_or(0.0, |frame| frame.values()[0])
+}
 fn sample(frames: &[UiKeyframe], elapsed: f64) -> [f64; 8] {
     let index = frames.partition_point(|frame| frame.values()[0] <= elapsed);
     if index == 0 {
@@ -46,15 +50,19 @@ fn sample(frames: &[UiKeyframe], elapsed: f64) -> [f64; 8] {
 pub(crate) struct UiKeyframes {
     frames: Vec<UiKeyframe>,
     elapsed: f64,
+    end: f64,
+    repeat: bool,
     projected: bool,
 }
 #[derive(Component)]
-pub(crate) struct Opacity(pub f32);
+pub(crate) struct Opacity(pub(crate) f32);
 impl UiKeyframes {
-    pub fn new(frames: &[UiKeyframe]) -> Self {
+    pub(crate) fn new(frames: &[UiKeyframe], repeat: bool) -> Self {
         Self {
             frames: frames.to_vec(),
             elapsed: 0.0,
+            end: end_time(frames),
+            repeat,
             projected: frames
                 .iter()
                 .any(|frame| matches!(frame, UiKeyframe::Quad(..) | UiKeyframe::QuadStepAlpha(..))),
@@ -72,18 +80,24 @@ pub(crate) fn tick(
         Option<&ImageNode>,
         Option<&MaterialNode<UiQuadMaterial>>,
         Option<&UiShaderSource>,
+        Has<super::screen_ui::deferred_image::PendingImages>,
     )>,
     mut materials: Option<ResMut<Assets<UiQuadMaterial>>>,
     images: Option<Res<Assets<Image>>>,
     mut redraw: crate::redraw::Redraw,
 ) {
-    for (entity, mut track, mut node, mut opacity, image, material, source) in &mut tracks {
+    for (entity, mut track, mut node, mut opacity, image, material, source, pending) in &mut tracks {
         let delta = clock.delta(entity).as_secs_f64();
         if delta == 0.0 && track.elapsed > 0.0 {
             continue;
         }
         track.elapsed += delta;
-        let [_, x, y, ux, uy, vx, vy, a] = sample(&track.frames, track.elapsed);
+        let phase = if track.repeat && track.elapsed >= track.end {
+            track.elapsed % track.end
+        } else {
+            track.elapsed
+        };
+        let [_, x, y, ux, uy, vx, vy, a] = sample(&track.frames, phase);
         let (bounds, u, v) = projection(
             Vec2::new(x as f32, y as f32),
             Vec2::new(ux as f32, uy as f32),
@@ -94,22 +108,16 @@ pub(crate) fn tick(
         node.width = px(bounds.width());
         node.height = px(bounds.height());
         if source.is_some() || track.projected {
+            // Draw the placeholder with the built-in quad shader. An unprepared
+            // authored shader or auxiliary image must not hide local loading art.
+            let source = source.filter(|_| !pending);
             if let Some(materials) = materials.as_mut() {
                 if let Some(mut material) = material.and_then(|m| materials.get_mut(&m.0)) {
-                    material.image_uv_rect = images
-                        .as_ref()
-                        .and_then(|images| images.get(&material.image))
-                        .map_or(Vec4::ZERO, |image| {
-                            crate::render::ui_quad::image_uv_rect(
-                                material.image_pixel_rect,
-                                image.size_f32(),
-                            )
-                        });
                     material.uv_u = u;
                     material.uv_v = v;
-                    material.clock = Vec4::new(track.elapsed as f32, 0., 0., 0.);
+                    material.clock = Vec4::new(phase as f32, track.elapsed as f32, 0., 0.);
                     if let Some(source) = source {
-                        material.parameters = shader_parameters(&source.keys, track.elapsed);
+                        material.parameters = shader_parameters(&source.keys, phase);
                     }
                 } else if let Some(image) = image {
                     let aux = |i| {
@@ -135,8 +143,8 @@ pub(crate) fn tick(
                         alpha_blend: source
                             .map_or(crate::ui::UiShaderAlphaBlend::Inherit, |s| s.alpha_blend),
                         parameters: source
-                            .map_or(Vec4::ZERO, |s| shader_parameters(&s.keys, track.elapsed)),
-                        clock: Vec4::new(track.elapsed as f32, 0., 0., 0.),
+                            .map_or(Vec4::ZERO, |s| shader_parameters(&s.keys, phase)),
+                        clock: Vec4::new(phase as f32, track.elapsed as f32, 0., 0.),
                         texture1: aux(0),
                         texture2: aux(1),
                         texture3: aux(2),
@@ -153,13 +161,7 @@ pub(crate) fn tick(
         if delta > 0.0 {
             redraw.request();
         }
-        if track.elapsed
-            >= track
-                .frames
-                .last()
-                .expect("validated nonempty keyframes")
-                .values()[0]
-        {
+        if !track.repeat && track.elapsed >= track.end {
             commands.entity(entity).try_remove::<UiKeyframes>();
         }
     }
@@ -167,6 +169,28 @@ pub(crate) fn tick(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeating_tracks_keep_sampling_after_skipped_cycles_but_one_shots_stop() {
+        let mut app = App::new();
+        app.init_resource::<Time>().add_systems(Update, tick);
+        let keys = [
+            UiKeyframe::Rect(0., 0., 0., 10., 10., 0.),
+            UiKeyframe::Rect(1., 100., 0., 10., 10., 1.),
+        ];
+        let repeating = app.world_mut().spawn((UiKeyframes::new(&keys, true), Node::default(), Opacity(0.))).id();
+        let once = app.world_mut().spawn((UiKeyframes::new(&keys, false), Node::default(), Opacity(0.))).id();
+        for (advance, left, opacity) in [(750, 75., 0.75), (1500, 25., 0.25), (750, 0., 0.)] {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(advance));
+            app.update();
+            assert_eq!(app.world().get::<Node>(repeating).unwrap().left, px(left));
+            assert_eq!(app.world().get::<Opacity>(repeating).unwrap().0, opacity);
+        }
+        assert_eq!(app.world().get::<Node>(once).unwrap().left, px(100.));
+        assert_eq!(app.world().get::<Opacity>(once).unwrap().0, 1.);
+        assert!(app.world().get::<UiKeyframes>(once).is_none());
+    }
+
     #[test]
     fn discrete_layer_handoff_never_exposes_the_background() {
         use UiKeyframe::QuadStepAlpha as Key;
@@ -179,7 +203,7 @@ mod tests {
             Key(1., 20., 0., 10., 0., 0., 10., 1.),
         ];
         assert!(validate(&outgoing));
-        assert!(UiKeyframes::new(&outgoing).projected);
+        assert!(UiKeyframes::new(&outgoing, false).projected);
         for t in [0., 0.25, 0.5, 0.999999, 1., 1.000001, 2.] {
             let a = sample(&outgoing, t);
             let b = sample(&incoming, t);

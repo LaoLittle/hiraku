@@ -188,6 +188,10 @@ fn embedded_wesl_modules_link_for_material_variants() {
             include_str!("../effect/shaders/composition_crossfade.wesl"),
         ),
         (
+            "stage_composition",
+            include_str!("../effect/shaders/stage_composition.wesl"),
+        ),
+        (
             "sprite3d",
             include_str!("../../../hiraku_sprite3d/src/sprite3d.wesl"),
         ),

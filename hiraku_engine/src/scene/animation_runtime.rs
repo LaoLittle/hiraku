@@ -1,8 +1,17 @@
-use super::*;
+use crate::scene::{AlphaMaskMaterial, AudioFade, BackgroundLayer, CameraShakeState, CharacterJumpEffect, CharacterPartVisual, CharacterShakeEffect, CharacterTimelineEffect, CustomScreenEffectMaterial, CustomScreenEffectPlayer, DialogueState, HashSet, HideAfterTween, MultiplyMaterial, PendingCharacterShows, RuleTransitionMaterial, RuleTransitionPlayer, STAGE_Z_BACKGROUND, SceneSharedState, ScriptRequestId, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, SpriteActor, StageState, VoiceState, WorldCamera, WorldSprite, WorldSpriteMaterial, complete_dialogue_wait, finish_active_voice, world_sprite_render_components};
+use bevy::prelude::*;
 
 #[cfg(test)]
 mod redraw_tests {
     use super::*;
+
+    #[test]
+    fn one_nanosecond_tween_does_not_complete_before_its_tick() {
+        let mut timer = Timer::new(std::time::Duration::from_nanos(1), TimerMode::Once);
+        assert_eq!(tween_fraction(&timer), 0.0);
+        timer.tick(std::time::Duration::from_nanos(1));
+        assert_eq!(tween_fraction(&timer), 1.0);
+    }
 
     #[test]
     fn advance_only_removes_the_matching_interruptible_wait_once() {
@@ -11,6 +20,7 @@ mod redraw_tests {
             animation_id: None,
             done: ScriptRequestId(request),
             interruptible,
+            unscaled: false,
         };
         let mut waits = PendingWaits {
             items: vec![make_wait(1, false), make_wait(2, true), make_wait(3, true)],
@@ -35,6 +45,7 @@ mod redraw_tests {
     fn timed_wait_requests_its_completion_frame_then_becomes_idle() {
         let mut app = App::new();
         app.init_resource::<Time>()
+            .init_resource::<Time<Real>>()
             .init_resource::<PendingWaits>()
             .init_resource::<AnimationState>()
             .add_message::<ScriptResponseMessage>()
@@ -47,6 +58,7 @@ mod redraw_tests {
                 timer: Timer::new(std::time::Duration::from_millis(200), TimerMode::Once),
                 animation_id: None,
                 interruptible: false,
+                unscaled: false,
                 done: ScriptRequestId(1),
             });
         let mut redraws =
@@ -74,15 +86,55 @@ mod redraw_tests {
             );
         }
     }
+
+    #[test]
+    fn unscaled_wait_uses_active_wall_time_even_at_instant_story_speed() {
+        use crate::scene::clock::SceneClock;
+        use std::time::Duration;
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Time<Real>>()
+            .init_resource::<Time<SceneClock>>()
+            .init_resource::<AnimationState>()
+            .init_resource::<PendingWaits>()
+            .add_message::<ScriptResponseMessage>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .add_systems(Update, tick_pending_waits);
+        let frame = Duration::from_millis(100);
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(frame);
+        for (id, unscaled) in [(1, false), (2, true)] {
+            app.world_mut().resource_mut::<PendingWaits>().items.push(PendingWait {
+                timer: Timer::new(frame * 2, TimerMode::Once),
+                animation_id: None,
+                done: ScriptRequestId(id),
+                interruptible: false,
+                unscaled,
+            });
+        }
+        // A modal pause advances the host clock but neither story wait.
+        app.update();
+        assert!(app.world().resource::<PendingWaits>().items.iter().all(|w| w.timer.elapsed().is_zero()));
+        let mut clock = app.world_mut().resource_mut::<Time<SceneClock>>();
+        clock.context_mut().instant = true;
+        clock.advance_by(frame);
+        app.update();
+        let waits = &app.world().resource::<PendingWaits>().items;
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits[0].done, ScriptRequestId(2));
+        assert_eq!(waits[0].timer.elapsed(), frame);
+        app.update();
+        assert!(app.world().resource::<PendingWaits>().items.is_empty());
+    }
 }
 
 #[derive(Resource, Default)]
-pub struct PendingWaits {
-    pub items: Vec<PendingWait>,
+pub(crate) struct PendingWaits {
+    pub(crate) items: Vec<PendingWait>,
 }
 
 impl PendingWaits {
-    pub fn interrupt(&mut self, request: ScriptRequestId) -> Option<PendingWait> {
+    pub(crate) fn interrupt(&mut self, request: ScriptRequestId) -> Option<PendingWait> {
         let index = self
             .items
             .iter()
@@ -92,73 +144,82 @@ impl PendingWaits {
 }
 
 #[derive(Resource, Default)]
-pub struct AnimationState {
-    pub completed: HashSet<String>,
-    pub waits: Vec<PendingAnimationWait>,
+pub(crate) struct AnimationState {
+    pub(crate) completed: HashSet<crate::script::story::AnimationId>,
+    pub(crate) waits: Vec<PendingAnimationWait>,
 }
 
 #[derive(Resource, Default)]
-pub struct PendingAnimationCancels {
-    pub ids: Vec<String>,
+pub(crate) struct PendingAnimationCancels {
+    pub(crate) ids: Vec<crate::script::story::AnimationId>,
 }
 
-pub struct PendingWait {
-    pub timer: Timer,
-    pub animation_id: Option<String>,
-    pub done: ScriptRequestId,
-    pub interruptible: bool,
+pub(crate) struct PendingWait {
+    pub(crate) timer: Timer,
+    pub(crate) animation_id: Option<crate::script::story::AnimationId>,
+    pub(crate) done: ScriptRequestId,
+    pub(crate) interruptible: bool,
+    pub(crate) unscaled: bool,
 }
 
-pub struct PendingAnimationWait {
-    pub ids: Vec<String>,
-    pub done: ScriptRequestId,
+pub(crate) struct PendingAnimationWait {
+    pub(crate) ids: Vec<crate::script::story::AnimationId>,
+    pub(crate) done: ScriptRequestId,
 }
 
 #[derive(Component)]
-pub struct VisualTween {
-    pub from_alpha: Option<f32>,
-    pub to_alpha: Option<f32>,
-    pub from_translation: Option<Vec3>,
-    pub to_translation: Option<Vec3>,
-    pub from_scale: Option<Vec3>,
-    pub to_scale: Option<Vec3>,
-    pub timer: Timer,
-    pub animation_id: Option<String>,
-    pub despawn_on_finish: bool,
+pub(crate) struct VisualTween {
+    pub(crate) from_alpha: Option<f32>,
+    pub(crate) to_alpha: Option<f32>,
+    pub(crate) from_translation: Option<Vec3>,
+    pub(crate) to_translation: Option<Vec3>,
+    pub(crate) from_scale: Option<Vec3>,
+    pub(crate) to_scale: Option<Vec3>,
+    pub(crate) timer: Timer,
+    pub(crate) animation_id: Option<crate::script::story::AnimationId>,
+    pub(crate) despawn_on_finish: bool,
 }
 
-pub fn tick_pending_waits(
+pub(crate) fn tick_pending_waits(
     mut redraw: crate::redraw::Redraw,
     time: crate::scene::playback::StoryTime,
+    real: Res<Time<Real>>,
+    runtime: Option<Res<ScriptRuntimeState>>,
     mut waits: ResMut<PendingWaits>,
     mut animations: ResMut<AnimationState>,
     mut responses: MessageWriter<ScriptResponseMessage>,
 ) {
-    if !waits.items.is_empty() {
-        redraw.request();
+    if waits.items.is_empty() {
+        return;
     }
-    for wait in waits.items.iter_mut() {
-        wait.timer.tick(time.delta());
+    redraw.request();
+    let story_delta = time.delta();
+    // A zero scene delta also covers the first frame after regaining focus:
+    // never charge a suspended frame to the wall-clock wait.
+    let wall_delta = if time.scene_delta().is_zero() { std::time::Duration::ZERO } else { real.delta() };
+    for wait in &mut waits.items {
+        if runtime.as_deref().and_then(ScriptRuntimeState::story)
+            .is_some_and(|story| story.click_finish_requested(wait.done)) {
+            wait.timer.finish();
+        } else {
+            wait.timer.tick(if wait.unscaled { wall_delta } else { story_delta });
+        }
     }
-    let mut completed = Vec::new();
     waits.items.retain(|wait| {
         if wait.timer.is_finished() {
-            completed.push((wait.animation_id.clone(), wait.done.clone()));
+            complete_missing_animation(&mut animations, wait.animation_id);
+            responses.write(ScriptResponseMessage {
+                request: wait.done,
+                response: ScriptResponse::Continue,
+            });
             false
         } else {
             true
         }
     });
-    for (animation_id, done) in completed {
-        complete_missing_animation(&mut animations, animation_id);
-        responses.write(ScriptResponseMessage {
-            request: done,
-            response: ScriptResponse::Continue,
-        });
-    }
 }
 
-pub fn animate_visual_tweens(
+pub(crate) fn animate_visual_tweens(
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
     time: crate::scene::playback::StoryTime,
@@ -194,7 +255,7 @@ pub fn animate_visual_tweens(
         visibility,
     ) in &mut visuals
     {
-        tween.timer.tick(time.delta());
+        tween.timer.tick(time.transition_delta());
         let fraction = tween_fraction(&tween.timer);
         // Replacement progress is consumed by the compositor as a linear mix,
         // not as an additional easing curve or an alpha-over operation.
@@ -283,7 +344,7 @@ fn set_visual_alpha(
     }
 }
 
-pub fn animate_rule_transitions(
+pub(crate) fn animate_rule_transitions(
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
     time: crate::scene::playback::StoryTime,
@@ -298,7 +359,7 @@ pub fn animate_rule_transitions(
         redraw.request();
     }
     for (entity, mut transition) in &mut transitions {
-        transition.timer.tick(time.delta());
+        transition.timer.tick(time.transition_delta());
         if let Some(mut material) = rule_materials.get_mut(&transition.material) {
             material.progress = tween_fraction(&transition.timer);
         }
@@ -329,7 +390,7 @@ pub fn animate_rule_transitions(
     }
 }
 
-pub fn animate_custom_effects(
+pub(crate) fn animate_custom_effects(
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
     time: crate::scene::playback::StoryTime,
@@ -344,7 +405,7 @@ pub fn animate_custom_effects(
         redraw.request();
     }
     for (entity, mut effect) in &mut effects {
-        effect.timer.tick(time.delta());
+        effect.timer.tick(time.transition_delta());
         if let Some(mut material) = materials.get_mut(&effect.material) {
             material.progress = tween_fraction(&effect.timer);
             material.time = effect.timer.elapsed_secs();
@@ -383,31 +444,36 @@ pub fn animate_custom_effects(
     }
 }
 
-pub fn tick_animation_waits(
+pub(crate) fn tick_animation_waits(
     mut animations: ResMut<AnimationState>,
     mut responses: MessageWriter<ScriptResponseMessage>,
 ) {
-    let completed = animations.completed.clone();
-    let mut resolved = Vec::new();
-    animations.waits.retain(|wait| {
+    let AnimationState { completed, waits } = &mut *animations;
+    waits.retain(|wait| {
         if wait.ids.iter().all(|id| completed.contains(id)) {
-            resolved.push(wait.done.clone());
+            responses.write(ScriptResponseMessage {
+                request: wait.done,
+                response: ScriptResponse::Continue,
+            });
             false
         } else {
             true
         }
     });
-    for done in resolved {
-        responses.write(ScriptResponseMessage {
-            request: done,
-            response: ScriptResponse::Continue,
-        });
-    }
+}
+
+/// Run after animation consumers and story response delivery. Group children
+/// share their parent's request and remain available until that owner retires.
+pub(crate) fn prune_completed_animations(
+    runtime: Res<ScriptRuntimeState>,
+    mut animations: ResMut<AnimationState>,
+) {
+    animations.completed.retain(|id| runtime.owns_request(id.request()));
 }
 
 pub(crate) fn complete_missing_animation(
     animations: &mut AnimationState,
-    animation_id: Option<String>,
+    animation_id: Option<crate::script::story::AnimationId>,
 ) {
     if let Some(animation_id) = animation_id {
         animations.completed.insert(animation_id);
@@ -415,16 +481,16 @@ pub(crate) fn complete_missing_animation(
 }
 
 pub(crate) fn tween_fraction(timer: &Timer) -> f32 {
-    let duration = timer.duration().as_secs_f32();
-    if duration <= f32::EPSILON {
+    let duration = timer.duration();
+    if duration.is_zero() {
         1.0
     } else {
-        (timer.elapsed_secs() / duration).clamp(0.0, 1.0)
+        (timer.elapsed().as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0) as f32
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn apply_animation_cancellations(
+pub(crate) fn apply_animation_cancellations(
     mut commands: Commands,
     mut shared: ResMut<SceneSharedState>,
     mut stage: ResMut<StageState>,
@@ -437,21 +503,13 @@ pub fn apply_animation_cancellations(
     mut pending_characters: ResMut<PendingCharacterShows>,
     mut tweens: Query<(Entity, Option<&SpriteActor>, &mut VisualTween)>,
     mut bgm_fades: Query<(Entity, &mut AudioFade)>,
-    mut motion_queries: ParamSet<(
-        Query<'_, '_, &'static mut Transform, With<WorldCamera>>,
-        Query<
-            '_,
-            '_,
-            (
-                Entity,
-                &'static mut Transform,
-                Option<&'static mut CharacterJumpEffect>,
-                Option<&'static mut CharacterShakeEffect>,
-                Option<&'static mut CharacterTimelineEffect>,
-            ),
-            Without<WorldCamera>,
-        >,
-    )>,
+    mut movers: Query<(
+        Entity,
+        &mut Transform,
+        Option<&mut CharacterJumpEffect>,
+        Option<&mut CharacterShakeEffect>,
+        Option<&mut CharacterTimelineEffect>,
+    ), Without<WorldCamera>>,
     mut transitions: Query<(Entity, &mut RuleTransitionPlayer)>,
     mut effects: Query<(Entity, &mut CustomScreenEffectPlayer)>,
 ) {
@@ -460,18 +518,18 @@ pub fn apply_animation_cancellations(
     }
 
     let cancelled = pending_cancels.ids.drain(..).collect::<HashSet<_>>();
-    for motion in shared.0.actor_motions.values_mut() {
-        if motion
-            .animation_id
-            .as_ref()
-            .is_some_and(|id| cancelled.contains(id))
-        {
-            motion.advance(f32::MAX);
-            complete_missing_animation(&mut animations, motion.animation_id.take());
+    if shared.0.actor_motions.values().any(|motion|
+        motion.animation_id.is_some_and(|id| cancelled.contains(&id)))
+    {
+        for motion in shared.0.actor_motions.values_mut() {
+            if motion.animation_id.is_some_and(|id| cancelled.contains(&id)) {
+                motion.advance(f32::MAX);
+                complete_missing_animation(&mut animations, motion.animation_id.take());
+            }
         }
     }
     for id in &cancelled {
-        animations.completed.insert(id.clone());
+        animations.completed.insert(*id);
     }
 
     waits.items.retain(|wait| {
@@ -501,18 +559,8 @@ pub fn apply_animation_cancellations(
         }
     }
 
-    if let Some(shake) = shake_state.active.as_mut()
-        && shake
-            .animation_id
-            .as_ref()
-            .is_some_and(|animation_id| cancelled.contains(animation_id))
-    {
-        for mut camera in &mut motion_queries.p0() {
-            camera.translation.x = 0.0;
-            camera.translation.y = 0.0;
-        }
-        complete_missing_animation(&mut animations, shake.animation_id.take());
-        shake_state.active = None;
+    if shake_state.animation_id.is_some_and(|id| cancelled.contains(&id)) {
+        shake_state.set_persistent(&mut shared.0.camera.shake, None, 0, &mut animations);
     }
 
     if voice_state
@@ -579,7 +627,7 @@ pub fn apply_animation_cancellations(
         }
     }
 
-    for (entity, mut transform, jump, shake, timeline) in &mut motion_queries.p1() {
+    for (entity, mut transform, jump, shake, timeline) in &mut movers {
         let mut reset_translation = false;
         let origin = timeline
             .as_ref()

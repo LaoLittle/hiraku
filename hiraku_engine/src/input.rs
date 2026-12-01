@@ -10,6 +10,11 @@ use bevy::{
 use uuid::Uuid;
 
 use crate::{HirakuCanvas, HirakuInputTarget};
+pub mod shortcut;
+pub mod stroke;
+pub(crate) mod multi_touch;
+#[cfg(test)]
+mod multi_touch_tests;
 pub(crate) mod policy;
 pub(crate) mod touch_hold;
 pub use policy::InputPermissions;
@@ -61,6 +66,8 @@ impl HirakuPointerId {
 
 /// A host-provided pointer sample. UV uses a top-left origin and is independent
 /// of the engine canvas resolution.
+/// Forward real touch samples from the presenting window in device order;
+/// cancel its active contacts before switching windows or losing focus.
 #[derive(Clone, Copy, Debug, Message)]
 pub struct HirakuPointerInput {
     pub pointer: HirakuPointerId,
@@ -84,13 +91,57 @@ pub struct HirakuScrollInput {
     pub unit: HirakuScrollUnit,
 }
 
+/// Hosts forward ordered canvas pointer samples in this `First` set before picking,
+/// and keyboard/controller actions in `PreUpdate` before pacing and story timers.
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HirakuHostInput;
+
+/// Present only for projects which opt into physical keyboard UI navigation.
+#[derive(Resource, Default)]
+pub struct HirakuKeyboardFocus;
+
+/// `gamepadNavigation: true` keeps the original positional host mapping.
+/// A settings record can instead opt into device-specific faces and repeat timing.
+#[derive(Resource, Clone, Copy, Debug, serde::Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct HirakuGamepadNavigation {
+    pub nintendo_confirm_east: bool,
+    pub left_trigger_confirms: bool,
+    pub right_trigger_skips: bool,
+    pub cardinal_navigation: bool,
+    pub stick_threshold: f32,
+    pub repeat_interval_ms: u32,
+}
+
+impl Default for HirakuGamepadNavigation {
+    fn default() -> Self {
+        Self { nintendo_confirm_east: false, left_trigger_confirms: false, right_trigger_skips: false, cardinal_navigation: false,
+            stick_threshold: 0.95, repeat_interval_ms: 70 }
+    }
+}
+
+/// Canvas-relative navigation. Headless/embedded hosts can submit these
+/// directly without installing a physical keyboard plugin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusCommand {
+    Next, Previous, Left, Right, Up, Down,
+    /// Activate the selection, or request ordinary advance if none exists.
+    Confirm,
+    /// Ends confirm's held appearance and press callbacks, including on focus loss.
+    Release,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HirakuAction {
     /// Hosts send both press and release, including release on focus loss.
     FastForwardHeld(bool),
     ToggleFastForward,
+    /// A player press without another story action (e.g. an unmapped key).
+    InterruptFastForward,
     NextDialogue,
+    RestoreInterface,
     Choice(usize),
+    Focus(FocusCommand),
     Back,
 }
 
@@ -124,6 +175,7 @@ pub(crate) struct TouchScrollGesture {
     last: Vec2,
     target: Option<(Entity, bevy::picking::backend::HitData)>,
     dragging: bool,
+    stroke: multi_touch::Stroke,
 }
 
 #[derive(Component)]
@@ -149,6 +201,19 @@ pub(crate) fn cleanup_touch_pointers(
             retired.0 = true;
             redraw.request();
         }
+    }
+}
+
+fn cancel_touch_pick(
+    pointer: HirakuPointerId,
+    pointers: &HashMap<HirakuPointerId, (Vec2, Entity)>,
+    target: &bevy::camera::NormalizedRenderTarget,
+    output: &mut MessageWriter<PointerInput>,
+) {
+    if let Some(&(position, _)) = pointers.get(&pointer) {
+        output.write(PointerInput::new(
+            pointer.picking_id(), Location { target: target.clone(), position }, PointerAction::Cancel,
+        ));
     }
 }
 
@@ -518,28 +583,62 @@ pub(crate) fn bridge_virtual_pointers(
     scroll_nodes: Query<&Node, With<ScrollPosition>>,
     mut gestures: Local<HashMap<HirakuPointerId, TouchScrollGesture>>,
     mut drag_scrolls: MessageWriter<PointerScroll>,
-    holds: Option<Res<touch_hold::TouchHold>>,
+    touch: (Option<Res<touch_hold::TouchHold>>, multi_touch::MultiTouch),
 ) {
+    let (holds, mut multi_touch) = touch;
     let (Some(canvas), Some(target)) = (canvas, target) else {
+        multi_touch.reset(|finger| {
+            let pointer = HirakuPointerId::Touch(finger);
+            retire_touch_pointer(pointer, &mut pointers, &mut commands);
+            gestures.remove(&pointer);
+        });
+        input.clear();
+        scrolls.clear();
         return;
     };
     let Some(target) = RenderTarget::Image(target.0.clone().into()).normalize(None) else {
         return;
     };
+    multi_touch.synchronize(|finger| {
+        let pointer = HirakuPointerId::Touch(finger);
+        cancel_touch_pick(pointer, &pointers, &target, &mut output);
+        retire_touch_pointer(pointer, &mut pointers, &mut commands);
+        gestures.remove(&pointer);
+    });
     for sample in input.read() {
         if !sample.uv.is_finite() {
             continue;
         }
         redraw.request();
-        if matches!(sample.pointer, HirakuPointerId::Touch(_))
-            && matches!(
-                sample.phase,
-                HirakuPointerPhase::Release | HirakuPointerPhase::Cancel
-            )
-            && !pointers.contains_key(&sample.pointer)
-        {
-            gestures.remove(&sample.pointer);
+        let decision = multi_touch.sample(sample, &mut commands);
+        if sample.phase == HirakuPointerPhase::Press && multi_touch.active_ids().len() > 1 {
+            for gesture in gestures.values_mut() { gesture.stroke.cancel(); }
+        }
+        if decision.capture_started {
+            for &finger in multi_touch.active_ids() {
+                let pointer = HirakuPointerId::Touch(finger);
+                cancel_touch_pick(pointer, &pointers, &target, &mut output);
+                gestures.remove(&pointer);
+            }
+        }
+        if decision.consume {
+            if matches!(sample.phase, HirakuPointerPhase::Release | HirakuPointerPhase::Cancel) {
+                retire_touch_pointer(sample.pointer, &mut pointers, &mut commands);
+            }
             continue;
+        }
+        if matches!(sample.pointer, HirakuPointerId::Touch(_)) {
+            if sample.phase != HirakuPointerPhase::Press && !pointers.contains_key(&sample.pointer) {
+                continue;
+            }
+            // Keep tracking the physical sequence, but leaving the canvas cancels
+            // picking rather than dragging or clicking a clamped edge widget.
+            if !sample.uv.cmpge(Vec2::ZERO).all() || !sample.uv.cmple(Vec2::ONE).all() {
+                cancel_touch_pick(sample.pointer, &pointers, &target, &mut output);
+                retire_touch_pointer(sample.pointer, &mut pointers, &mut commands);
+                gestures.remove(&sample.pointer);
+                continue;
+            }
         }
         let uv = sample.uv.clamp(Vec2::ZERO, Vec2::ONE);
         let position = camera_views
@@ -574,10 +673,11 @@ pub(crate) fn bridge_virtual_pointers(
                         last: position,
                         target: None,
                         dragging: false,
+                        stroke: multi_touch.begin_stroke(),
                     },
                 );
             } else if let Some(gesture) = gestures.get_mut(&sample.pointer) {
-                if gesture.target.is_none() && !gesture.dragging {
+                if gesture.target.is_none() && !gesture.dragging && !gesture.stroke.captured {
                     if let Some(hits) = hover.as_ref().and_then(|hover| hover.0.get(&id)) {
                         let mut hits = hits.iter().collect::<Vec<_>>();
                         hits.sort_by(|a, b| a.1.depth.total_cmp(&b.1.depth));
@@ -600,6 +700,24 @@ pub(crate) fn bridge_virtual_pointers(
                                 break;
                             }
                         }
+                    }
+                }
+                if gesture.target.is_none() {
+                    let was_captured = gesture.stroke.captured;
+                    gesture.stroke.update(position - gesture.last, canvas.size.y);
+                    if !was_captured && gesture.stroke.captured {
+                        output.write(PointerInput::new(id, location.clone(), PointerAction::Cancel));
+                    }
+                    if gesture.stroke.captured {
+                        gesture.last = position;
+                        if matches!(sample.phase, HirakuPointerPhase::Release | HirakuPointerPhase::Cancel) {
+                            if sample.phase == HirakuPointerPhase::Release {
+                                multi_touch.end_stroke(&gesture.stroke, &mut commands);
+                            }
+                            gestures.remove(&sample.pointer);
+                            retire_touch_pointer(sample.pointer, &mut pointers, &mut commands);
+                        }
+                        continue;
                     }
                 }
                 if sample.phase == HirakuPointerPhase::Move {

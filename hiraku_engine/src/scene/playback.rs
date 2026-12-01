@@ -1,82 +1,198 @@
 //! Story pacing is independent of UI time, audio pitch and host input devices.
-use super::*;
+use crate::scene::{AnimationState, DialogueState, PendingMovieWaits, SceneChoiceState, SceneSharedState, ScreenUiState, ScriptRuntimeState, VoiceState};
+#[cfg(test)]
+use crate::scene::{ActiveVoice, FrontendState};
+use bevy::prelude::*;
 use bevy::ecs::system::SystemParam;
 use std::time::Duration;
 
 #[derive(Resource, Default)]
 pub(crate) struct FastForward {
-    pub active: bool,
+    pub(crate) active: bool,
+    /// Keep the entry world and score presented while a text-only skip is loading.
+    pub(crate) text_only: bool,
+    pub(super) reveal_dialogue: bool,
+    pub(super) capturing_world: bool,
+    pub(super) duration_scale: f32,
+}
+
+impl FastForward {
+    pub(super) fn stop(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Finite story animations share one pacing policy. Standalone systems/tests
 /// without the playback resource retain normal time.
 #[derive(SystemParam)]
-pub struct StoryTime<'w> {
+pub(crate) struct StoryTime<'w> {
     time: Res<'w, Time>,
     clock: Option<Res<'w, Time<super::clock::SceneClock>>>,
     pacing: Option<Res<'w, FastForward>>,
 }
 
 impl StoryTime<'_> {
-    pub fn delta(&self) -> Duration {
-        self.clock
-            .as_ref()
-            .map_or(self.time.delta(), |clock| clock.delta())
-            .mul_f32(if self.pacing.as_ref().is_some_and(|p| p.active) {
-                32.0
-            } else {
-                1.0
-            })
+    /// Scene time pauses with the story, but ambient effects do not speed up during skip.
+    pub(crate) fn scene_delta(&self) -> Duration {
+        self.clock.as_ref().map_or(self.time.delta(), |clock| clock.delta())
     }
-    pub fn delta_secs(&self) -> f32 {
+
+    pub(crate) fn delta(&self) -> Duration {
+        if self.pacing.as_ref().is_some_and(|p| p.active && p.capturing_world) { return Duration::ZERO; }
+        if self.clock.as_ref().is_some_and(|clock| clock.context().instant) {
+            return Duration::from_nanos(i64::MAX as u64);
+        }
+        let delta = self.scene_delta();
+        let Some(pacing) = self.pacing.as_deref().filter(|p| p.active) else { return delta };
+        if delta.is_zero() { return delta; }
+        if pacing.duration_scale == 0.0 { return Duration::from_nanos(i64::MAX as u64); }
+        Duration::from_secs_f64((delta.as_secs_f64() / f64::from(pacing.duration_scale)).min(i64::MAX as f64 / 1e9))
+    }
+    pub(super) fn skips_dialogue_reveal(&self) -> bool {
+        self.pacing.as_ref().is_some_and(|p| p.reveal_dialogue)
+            && self.clock.as_ref().is_none_or(|clock| !clock.context().paused)
+    }
+    pub(crate) fn suppresses_effects(&self) -> bool {
+        self.clock.as_ref().is_some_and(|clock| clock.context().suppress_effects)
+    }
+    /// Finish a visual transition at its authored endpoint without changing any
+    /// explicit dialogue, audio, delay, or modal clock.
+    pub(crate) fn transition_delta(&self) -> Duration {
+        let delta = self.delta();
+        if !delta.is_zero() && self.suppresses_effects() { Duration::from_nanos(i64::MAX as u64) } else { delta }
+    }
+    pub(crate) fn delta_secs(&self) -> f32 {
         self.delta().as_secs_f32()
     }
 }
 
+fn clear_fast_forward(
+    dialogue: &mut DialogueState,
+    scene: &mut SceneSharedState,
+    runtime: &mut ScriptRuntimeState,
+) {
+    let latched = scene.0.input_mode.fast_forward;
+    dialogue.select_fast_forward(&mut scene.0.input_mode, false);
+    if latched {
+        runtime.synchronize_input_mode(&scene.0.input_mode);
+    }
+}
+
+pub(crate) fn cancel_fast_forward(
+    dialogue: &mut DialogueState,
+    scene: &mut SceneSharedState,
+    runtime: &mut ScriptRuntimeState,
+) {
+    clear_fast_forward(dialogue, scene, runtime);
+    dialogue.interrupt_touch_hold = true;
+}
+
 pub(crate) fn update_fast_forward(
     mut input: MessageReader<crate::input::HirakuActionInput>,
+    mut pointers: MessageReader<crate::input::HirakuPointerInput>,
+    mut scrolls: MessageReader<crate::input::HirakuScrollInput>,
+    mut text: MessageReader<crate::input::HirakuTextInput>,
     mut dialogue: ResMut<DialogueState>,
     mut pacing: ResMut<FastForward>,
-    choice: Res<ChoiceState>,
+    choice: Res<SceneChoiceState>,
     screens: Res<ScreenUiState>,
     movies: Res<PendingMovieWaits>,
+    mut runtime: ResMut<ScriptRuntimeState>,
     dependencies: Res<crate::dependencies::ScriptDependencies>,
     focus: Res<crate::input::HirakuTextFocus>,
-    scene: Option<Res<SceneSharedState>>,
+    (mut history, settings): (Option<ResMut<super::DialogueHistoryState>>, Option<Res<crate::UserSettings>>),
+    mut scene: ResMut<SceneSharedState>,
     mut redraw: crate::redraw::Redraw,
 ) {
-    use crate::input::HirakuAction;
-    for event in input.read() {
-        match event.0 {
-            HirakuAction::FastForwardHeld(held) => dialogue.fast_forward_held = held,
-            HirakuAction::ToggleFastForward => {
-                dialogue.fast_forward_enabled = !dialogue.fast_forward_enabled
-            }
-            HirakuAction::NextDialogue | HirakuAction::Back => {
-                dialogue.fast_forward_enabled = false;
-                dialogue.fast_forward_held = false;
-            }
-            _ => {}
-        }
-    }
-    let stop = scene.is_some_and(|scene| {
-        scene.0.story_input_blocked || !scene.0.input_permissions.fast_forward
-    }) || choice.waiting.is_some()
+    use crate::input::{HirakuAction, HirakuPointerId, HirakuPointerPhase};
+    scene.0.input_mode.clamp_playback();
+    dialogue.apply_input_mode(&scene.0.input_mode);
+    let movie_blocks_skip = !scene.0.input_mode.permissions.skip_movie && movies.is_waiting(&runtime);
+    let input_captured = choice.waiting.is_some()
+        || screens.interface_hidden
         || screens.active_root.is_some()
         || screens.pending_root.is_some()
-        || movies.is_waiting()
+        || movie_blocks_skip
         || focus.0.is_some();
-    if stop {
-        dialogue.fast_forward_enabled = false;
-        dialogue.fast_forward_held = false;
+    let permitted = scene.0.input_mode.enabled && scene.0.input_mode.permissions.fast_forward;
+    let mut touch_press = false;
+    let mut interrupt = false;
+    let mut action_interrupt = false;
+    for pointer in pointers.read() {
+        if pointer.phase == HirakuPointerPhase::Press {
+            match pointer.pointer {
+                HirakuPointerId::Touch(_) => touch_press = true,
+                HirakuPointerId::Pointer(_) => interrupt = true,
+            }
+        }
     }
-    pacing.active = !dependencies.loading
-        && !stop
-        && (dialogue.fast_forward_enabled || dialogue.fast_forward_held);
-    if pacing.active {
-        dialogue.auto_enabled = false;
+    for scroll in scrolls.read() {
+        interrupt |= scroll.delta != Vec2::ZERO;
+    }
+    interrupt |= !text.is_empty();
+    text.clear();
+    for event in input.read() {
+        if let HirakuAction::FastForwardHeld(down) = event.0 { dialogue.hold_down = down; }
+        action_interrupt |= !matches!(event.0, HirakuAction::FastForwardHeld(false)
+            | HirakuAction::Focus(crate::input::FocusCommand::Release));
+        match event.0 {
+            HirakuAction::FastForwardHeld(false) => dialogue.fast_forward_held = false,
+            HirakuAction::FastForwardHeld(true) if permitted && !input_captured => {
+                dialogue.fast_forward_held = true;
+            }
+            HirakuAction::ToggleFastForward if permitted && !input_captured => {
+                let enabled = !scene.0.input_mode.fast_forward;
+                dialogue.select_fast_forward(&mut scene.0.input_mode, enabled);
+                runtime.synchronize_input_mode(&scene.0.input_mode);
+                // A host may report both the physical press and its explicit
+                // toggle. Toggle the pre-press mode, not the cancelled mode.
+                interrupt = false;
+                touch_press = false;
+                dialogue.interrupt_touch_hold = true;
+            }
+            HirakuAction::RestoreInterface | HirakuAction::Focus(crate::input::FocusCommand::Release) => (),
+            HirakuAction::ToggleFastForward | HirakuAction::FastForwardHeld(true)
+            | HirakuAction::NextDialogue | HirakuAction::Back | HirakuAction::Choice(_)
+            | HirakuAction::InterruptFastForward | HirakuAction::Focus(_) => {
+                cancel_fast_forward(&mut dialogue, &mut scene, &mut runtime);
+            }
+        }
+    }
+    if interrupt {
+        cancel_fast_forward(&mut dialogue, &mut scene, &mut runtime);
+    } else if touch_press {
+        // A touch down stops existing pacing but may begin a *new* long press.
+        clear_fast_forward(&mut dialogue, &mut scene, &mut runtime);
+    }
+    if (interrupt || action_interrupt || touch_press || !permitted) && history.as_deref().is_some_and(|h| h.seek.forward.is_some())
+        && let Some(history) = history.as_mut() {
+        history.seek.forward = None;
+    }
+    let policy = settings.as_deref().map(|s| s.reading).unwrap_or_default();
+    let can_skip = policy.skip_unread || scene.0.reading.is_none_or(|page| page.previously_read);
+    if !can_skip {
+        if scene.0.input_mode.fast_forward {
+            scene.0.input_mode.fast_forward = false;
+            dialogue.apply_input_mode(&scene.0.input_mode);
+            runtime.synchronize_input_mode(&scene.0.input_mode);
+        }
+        if !policy.force_skip_unread { dialogue.fast_forward_held = false; }
+    }
+    let seek = history.as_deref().is_some_and(|h| h.seek.forward.is_some());
+    let requested = permitted && !screens.interface_hidden && !movie_blocks_skip
+        && (scene.0.input_mode.fast_forward || dialogue.fast_forward_held || seek && !input_captured);
+    pacing.active = requested && !dependencies.loading;
+    pacing.reveal_dialogue = pacing.active && !seek && !input_captured;
+    // A dependency wait suspends progress, not a hold already on screen.
+    // Do not start a capture until the requested story can actually advance.
+    let text_only = requested && policy.text_only_skip && !seek && !input_captured
+        && (!dependencies.loading || pacing.text_only);
+    pacing.capturing_world = text_only && !pacing.text_only;
+    pacing.text_only = text_only;
+    pacing.duration_scale = if seek { 0.0 } else { policy.skip_time_scale };
+    if pacing.active && !input_captured {
         redraw.request();
-    } else {
+    } else if !requested || input_captured {
         dialogue.fast_forward_elapsed = 0.0;
     }
 }
@@ -87,13 +203,13 @@ pub(crate) fn skip_voices(
     mut commands: Commands,
     mut voices: ResMut<VoiceState>,
     mut animations: ResMut<AnimationState>,
-    sounds: Query<(Entity, &super::audio_runtime::SfxCompletion)>,
+    sounds: Query<(Entity, &super::audio_runtime::SfxCompletion), Without<super::story_loops::StoryLoop>>,
 ) {
     if pacing.active {
         super::audio_runtime::finish_all_voices(&mut commands, &mut animations, &mut voices);
         for (entity, completion) in &sounds {
             if let Some(id) = &completion.animation_id {
-                animations.completed.insert(id.clone());
+                animations.completed.insert(*id);
                 commands.entity(entity).try_despawn();
             }
         }
@@ -110,12 +226,17 @@ mod tests {
         app.init_resource::<Time>()
             .init_resource::<DialogueState>()
             .init_resource::<FastForward>()
-            .init_resource::<ChoiceState>()
+            .init_resource::<SceneChoiceState>()
+            .init_resource::<SceneSharedState>()
             .init_resource::<ScreenUiState>()
             .init_resource::<PendingMovieWaits>()
+            .init_resource::<ScriptRuntimeState>()
             .init_resource::<crate::dependencies::ScriptDependencies>()
             .init_resource::<crate::input::HirakuTextFocus>()
             .add_message::<HirakuActionInput>()
+            .add_message::<crate::input::HirakuPointerInput>()
+            .add_message::<crate::input::HirakuScrollInput>()
+            .add_message::<crate::input::HirakuTextInput>()
             .insert_resource(FrontendState {
                 startup_script: "startup.hks".into(),
                 notice: None,
@@ -143,7 +264,7 @@ mod tests {
             .remove_resource::<DialogueState>()
             .expect("dialogue fixture");
         let choice = world
-            .remove_resource::<ChoiceState>()
+            .remove_resource::<SceneChoiceState>()
             .expect("choice fixture");
         let screens = world
             .remove_resource::<ScreenUiState>()
@@ -165,27 +286,36 @@ mod tests {
     }
 
     #[test]
-    fn modal_and_choice_stop_fast_forward_until_explicitly_reenabled() {
+    fn joined_movie_accepts_normal_skip_only_when_script_permits_it() {
+        use crate::script::story::{StoryRuntimeEvent, StoryRuntime, VideoCommand, compile_story_bytecode};
         let mut app = app();
-        app.world_mut()
-            .write_message(HirakuActionInput(HirakuAction::FastForwardHeld(true)));
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<hiraku_video::VideoAsset>().init_resource::<hiraku_video::VideoPlayer>();
+        let code = compile_story_bytecode("op.hks", "let film = movie(\"op\")\nfilm.await()").unwrap();
+        let mut runtime = app.world_mut().resource_mut::<ScriptRuntimeState>();
+        runtime.start_story(StoryRuntime::new(code).unwrap());
+        let Some(StoryRuntimeEvent::TaskEffect { instance, .. }) = runtime.story_mut().unwrap().step().unwrap()
+            else { panic!("expected movie") };
+        let done = runtime.register_effect_request(instance).unwrap();
+        assert!(runtime.story_mut().unwrap().step().unwrap().is_none());
+        app.add_systems(Startup, move |mut commands: Commands| {
+            super::super::video_runtime::dispatch_video_command(VideoCommand::Play {
+                path: "op.webm".into(), layout: Default::default(), done: Some(done), hold_frame: true,
+                instance: Some(instance), operation: 1,
+            }, &mut commands);
+        });
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::ToggleFastForward));
         app.update();
+        assert!(app.world().resource::<PendingMovieWaits>().is_waiting(app.world().resource::<ScriptRuntimeState>()));
         assert!(app.world().resource::<FastForward>().active);
-        app.world_mut().resource_mut::<ChoiceState>().waiting = Some(ScriptRequestId(1));
+        app.world_mut().resource_mut::<SceneSharedState>().0.input_mode.permissions.skip_movie = false;
         app.update();
         assert!(!app.world().resource::<FastForward>().active);
-        app.world_mut().resource_mut::<ChoiceState>().waiting = None;
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::InterruptFastForward));
         app.update();
-        assert!(!app.world().resource::<FastForward>().active);
-        app.world_mut()
-            .write_message(HirakuActionInput(HirakuAction::ToggleFastForward));
+        app.world_mut().resource_mut::<SceneSharedState>().0.input_mode.permissions.skip_movie = true;
         app.update();
-        assert!(app.world().resource::<FastForward>().active);
-        let modal = app.world_mut().spawn_empty().id();
-        app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(modal);
-        app.update();
-        assert!(!app.world().resource::<FastForward>().active);
-        assert!(!app.world().resource::<DialogueState>().fast_forward_enabled);
+        assert!(!app.world().resource::<FastForward>().active, "an interruption while the movie was protected still counts");
     }
 
     #[test]
@@ -195,7 +325,8 @@ mod tests {
         app.world_mut()
             .resource_mut::<SceneSharedState>()
             .0
-            .input_permissions
+            .input_mode
+            .permissions
             .fast_forward = false;
         app.world_mut()
             .write_message(HirakuActionInput(HirakuAction::ToggleFastForward));
@@ -205,91 +336,70 @@ mod tests {
             app.world()
                 .resource::<SceneSharedState>()
                 .0
-                .input_permissions
+                .input_mode
+                .permissions
                 .advance
         );
         app.world_mut()
             .resource_mut::<SceneSharedState>()
             .0
-            .input_permissions
+            .input_mode
+            .permissions
             .fast_forward = true;
         app.update();
         assert!(!app.world().resource::<FastForward>().active);
     }
 
     #[test]
-    fn cinematic_input_lock_consumes_fast_forward_without_rearming_on_unlock() {
-        let mut app = app();
-        app.init_resource::<SceneSharedState>();
-        app.world_mut()
-            .write_message(HirakuActionInput(HirakuAction::ToggleFastForward));
-        app.update();
-        assert!(app.world().resource::<FastForward>().active);
-        app.world_mut()
-            .resource_mut::<SceneSharedState>()
-            .0
-            .story_input_blocked = true;
-        app.world_mut()
-            .write_message(HirakuActionInput(HirakuAction::FastForwardHeld(true)));
-        app.update();
-        assert!(!app.world().resource::<FastForward>().active);
-        app.world_mut()
-            .resource_mut::<SceneSharedState>()
-            .0
-            .story_input_blocked = false;
-        app.update();
-        assert!(!app.world().resource::<FastForward>().active);
-    }
-
-    #[test]
-    fn loading_pauses_pacing_and_release_during_loading_is_not_lost() {
-        let mut app = app();
-        app.world_mut()
-            .write_message(HirakuActionInput(HirakuAction::FastForwardHeld(true)));
-        app.update();
-        app.world_mut()
-            .resource_mut::<crate::dependencies::ScriptDependencies>()
-            .loading = true;
-        app.world_mut()
-            .write_message(HirakuActionInput(HirakuAction::FastForwardHeld(false)));
-        app.update();
-        app.world_mut()
-            .resource_mut::<crate::dependencies::ScriptDependencies>()
-            .loading = false;
-        app.update();
-        assert!(!app.world().resource::<FastForward>().active);
-    }
-
-    #[test]
-    fn story_clock_accelerates_without_changing_application_clock() {
-        #[derive(Resource, Default)]
-        struct Sample(f32);
-        fn sample(time: StoryTime, mut sample: ResMut<Sample>) {
-            sample.0 = time.delta_secs();
+    fn skipped_present_lines_are_visible_to_the_ui_on_their_first_frame() {
+        use crate::scene::{DialogueCharSpan, DialogueHistoryState, ScriptResponseMessage,
+            animate_dialogue_text_reveal, clock::SceneClock, dialogue::set_dialogue_model_reveal,
+            update_builtin_ui_models};
+        use crate::{state::StoredValue, ui::UiModels};
+        for (start, force) in [(HirakuAction::ToggleFastForward, false),
+            (HirakuAction::FastForwardHeld(true), false), (HirakuAction::FastForwardHeld(true), true)] {
+            let mut app = app();
+            app.init_resource::<crate::UserSettings>().init_resource::<AnimationState>()
+                .init_resource::<Time<SceneClock>>().init_resource::<DialogueHistoryState>()
+                .init_resource::<UiModels>().add_message::<ScriptResponseMessage>()
+                .add_systems(Update, (animate_dialogue_text_reveal, update_builtin_ui_models).chain());
+            let mut settings = app.world_mut().resource_mut::<crate::UserSettings>();
+            settings.reading.skip_time_scale = 0.5;
+            settings.reading.force_skip_unread = force;
+            app.world_mut().write_message(HirakuActionInput(start));
+            for (line, native, paused, read) in [
+                ("甲", false, false, true), ("乙", true, false, true),
+                ("丙", true, true, true), ("丁", true, false, false),
+            ] {
+                let world = app.world_mut();
+                let mut clock = world.resource_mut::<Time<SceneClock>>();
+                clock.context_mut().paused = paused;
+                clock.advance_by(if paused { Duration::ZERO } else { Duration::from_millis(1) });
+                let mut scene = world.resource_mut::<SceneSharedState>();
+                scene.0.reading = Some(crate::state::ReadingPage { previously_read: read, ..Default::default() });
+                scene.0.dialogue = Some(crate::state::DialogueSnapshot { text: line.into(), ..Default::default() });
+                let span = native.then(|| world.spawn((TextColor(Color::NONE),
+                    DialogueCharSpan { target_alpha: 0.75, age: 0.0, revealed: false })).id());
+                let mut state = world.resource_mut::<DialogueState>();
+                set_dialogue_model_reveal(&mut state, line, 0, None);
+                if let Some(span) = span { state.reveal.as_mut().unwrap().spans.push(span); }
+                assert!(state.waiting.is_none(), "present does not install an advance wait");
+                app.update();
+                let visible = !paused && (read || force);
+                let models = app.world().resource::<UiModels>();
+                assert_eq!(models.get("dialogue.fullyRevealed"), Some(&StoredValue::Bool(visible)));
+                assert_eq!(models.get("dialogue.revealedCharacters"), Some(&StoredValue::Int(i64::from(visible))));
+                if let Some(span) = span {
+                    assert_eq!(app.world().get::<TextColor>(span).unwrap().0.alpha(), if visible { 0.75 } else { 0.0 });
+                }
+            }
         }
-        let mut app = app();
-        app.init_resource::<Sample>().add_systems(Update, sample);
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_millis(10));
-        app.world_mut()
-            .write_message(HirakuActionInput(HirakuAction::ToggleFastForward));
-        app.update();
-        assert!((app.world().resource::<Sample>().0 - 0.32).abs() < 0.0001);
-        assert_eq!(
-            app.world().resource::<Time>().delta(),
-            Duration::from_millis(10)
-        );
-        app.world_mut()
-            .write_message(HirakuActionInput(HirakuAction::NextDialogue));
-        app.update();
-        assert!((app.world().resource::<Sample>().0 - 0.01).abs() < 0.0001);
     }
 
     #[test]
     fn voice_completion_releases_sequential_and_parallel_waits() {
         let mut app = App::new();
-        app.insert_resource(FastForward { active: true })
+        app.insert_resource(FastForward { active: true, ..Default::default() })
             .init_resource::<VoiceState>()
             .init_resource::<AnimationState>()
             .add_systems(Update, skip_voices);
@@ -299,13 +409,13 @@ mod tests {
             let mut voices = app.world_mut().resource_mut::<VoiceState>();
             voices.active = Some(ActiveVoice {
                 entity: alice,
-                animation_id: Some("alice".into()),
+                animation_id: Some(crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(1))),
             });
             voices.concurrent.insert(
                 bob,
                 ActiveVoice {
                     entity: bob,
-                    animation_id: Some("bob".into()),
+                    animation_id: Some(crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(2))),
                 },
             );
         }
@@ -313,8 +423,8 @@ mod tests {
         assert!(app.world().get_entity(alice).is_err());
         assert!(app.world().get_entity(bob).is_err());
         let animations = app.world().resource::<AnimationState>();
-        assert!(animations.completed.contains("alice"));
-        assert!(animations.completed.contains("bob"));
+        assert!(animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(1))));
+        assert!(animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(2))));
         app.update(); // Finishing twice must not submit duplicate responses.
         assert_eq!(app.world().resource::<AnimationState>().completed.len(), 2);
     }

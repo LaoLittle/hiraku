@@ -1,40 +1,40 @@
-use bevy::ui_widgets::Button;
-
-use super::*;
+use crate::scene::{ChoiceOption, PickingInteraction, PointerButton, SceneSharedState, ScriptRequestId, ScriptResponse, ScriptResponseMessage, UiStyle};
+use bevy::prelude::*;
 
 #[derive(Resource, Default)]
-pub struct ChoiceState {
-    pub waiting: Option<ScriptRequestId>,
-    pub options: Vec<ChoiceOption>,
+pub(crate) struct SceneChoiceState {
+    pub(crate) waiting: Option<ScriptRequestId>,
+    pub(crate) options: Vec<ChoiceOption>,
 }
 
 #[derive(Component)]
-pub struct ChoiceUi;
+pub(crate) struct ChoiceUi;
 
 #[derive(Component)]
-pub struct ChoiceButton {
-    pub index: usize,
+pub(crate) struct ChoiceButton {
+    pub(crate) index: usize,
 }
 
-pub fn handle_choice_buttons(
+pub(crate) fn handle_choice_buttons(
     mut commands: Commands,
-    mut choice_state: ResMut<ChoiceState>,
+    mut choice_state: ResMut<SceneChoiceState>,
     ui_style: Res<UiStyle>,
+    focus: Option<Res<super::focus::Selection>>,
     mut clicks: MessageReader<PointerClick>,
     mut interaction_query: Query<
-        (&PickingInteraction, &mut BackgroundColor, &ChoiceButton),
+        (Entity, &PickingInteraction, &mut BackgroundColor, &ChoiceButton),
         Changed<PickingInteraction>,
     >,
     button_query: Query<&ChoiceButton>,
     choice_ui: Query<Entity, (With<ChoiceUi>, Without<ChildOf>)>,
     scene: Option<Res<SceneSharedState>>,
 ) {
-    if scene.is_some_and(|scene| scene.0.story_input_blocked) {
+    if scene.is_some_and(|scene| !scene.0.input_mode.enabled) {
         clicks.clear();
         return;
     }
-    for (interaction, mut color, _) in &mut interaction_query {
-        match *interaction {
+    for (entity, interaction, mut color, _) in &mut interaction_query {
+        match super::focus::interaction(focus.as_deref(), entity, *interaction) {
             PickingInteraction::Pressed => *color = ui_style.choice_button_pressed.into(),
             PickingInteraction::Hovered => *color = ui_style.choice_button_hovered.into(),
             PickingInteraction::None => *color = ui_style.choice_button_bg.into(),
@@ -51,10 +51,10 @@ pub fn handle_choice_buttons(
     }
 }
 
-pub fn handle_choice_action_input(
+pub(crate) fn handle_choice_action_input(
     mut actions: MessageReader<crate::input::HirakuActionInput>,
     mut commands: Commands,
-    mut choice_state: ResMut<ChoiceState>,
+    mut choice_state: ResMut<SceneChoiceState>,
     choice_ui: Query<Entity, (With<ChoiceUi>, Without<ChildOf>)>,
     text_focus: Option<Res<crate::input::HirakuTextFocus>>,
     scene: Option<Res<SceneSharedState>>,
@@ -65,7 +65,7 @@ pub fn handle_choice_action_input(
             _ => None,
         })
     });
-    if scene.is_some_and(|scene| scene.0.story_input_blocked)
+    if scene.is_some_and(|scene| !scene.0.input_mode.enabled)
         || !crate::storage::storage_ready()
         || choice_state.waiting.is_none()
         || text_focus.is_some_and(|focus| focus.0.is_some())
@@ -77,94 +77,6 @@ pub fn handle_choice_action_input(
     }
 }
 
-pub(super) fn spawn_choice_ui(
-    commands: &mut Commands,
-    ui_fonts: &UiFonts,
-    ui_style: &UiStyle,
-    prompt: &str,
-    options: &[ChoiceOption],
-) {
-    let root = commands
-        .spawn((
-            ChoiceUi,
-            Node {
-                position_type: PositionType::Absolute,
-                left: if ui_style.choice_panel_width > 0.0 {
-                    Val::Auto
-                } else {
-                    px(24.0)
-                },
-                right: if ui_style.choice_panel_width > 0.0 {
-                    Val::Auto
-                } else {
-                    px(24.0)
-                },
-                bottom: px(ui_style.choice_bottom),
-                width: if ui_style.choice_panel_width > 0.0 {
-                    px(ui_style.choice_panel_width)
-                } else {
-                    percent(100.0)
-                },
-                max_width: percent(92.0),
-                padding: UiRect::all(px(ui_style.choice_padding)),
-                flex_direction: FlexDirection::Column,
-                row_gap: px(ui_style.choice_gap),
-                justify_self: JustifySelf::Center,
-                align_self: AlignSelf::Center,
-                ..default()
-            },
-            BackgroundColor(ui_style.choice_panel_bg),
-        ))
-        .id();
-
-    commands.entity(root).with_children(|parent| {
-        if !prompt.is_empty() {
-            parent.spawn((
-                ChoiceUi,
-                Text::new(prompt),
-                ui_text_font(ui_fonts, ui_style.choice_prompt_size),
-                TextColor(ui_style.choice_prompt_color),
-            ));
-        }
-
-        for (index, option) in options.iter().enumerate() {
-            parent
-                .spawn((
-                    ChoiceUi,
-                    ChoiceButton { index },
-                    Button,
-                    Node {
-                        width: percent(100.0),
-                        border: UiRect::all(px(1.0)),
-                        padding: UiRect::axes(px(18.0), px(14.0)),
-                        justify_content: if ui_style.choice_center_text {
-                            JustifyContent::Center
-                        } else {
-                            JustifyContent::FlexStart
-                        },
-                        align_items: AlignItems::Center,
-                        border_radius: BorderRadius::all(px(12.0)),
-                        ..default()
-                    },
-                    BackgroundColor(ui_style.choice_button_bg),
-                    BorderColor::all(ui_style.choice_button_border),
-                ))
-                .with_children(|button| {
-                    let label = if ui_style.choice_show_indices {
-                        format!("{}. {}", index + 1, option.text)
-                    } else {
-                        option.text.clone()
-                    };
-                    button.spawn((
-                        ChoiceUi,
-                        Text::new(label),
-                        ui_text_font(ui_fonts, ui_style.choice_button_size),
-                        TextColor(ui_style.choice_text_color),
-                    ));
-                });
-        }
-    });
-}
 
 pub(super) fn clear_choice_ui(
     commands: &mut Commands,
@@ -177,7 +89,7 @@ pub(super) fn clear_choice_ui(
 
 fn resolve_choice(
     commands: &mut Commands,
-    choice_state: &mut ChoiceState,
+    choice_state: &mut SceneChoiceState,
     choice_ui: &Query<Entity, (With<ChoiceUi>, Without<ChildOf>)>,
     index: usize,
 ) {

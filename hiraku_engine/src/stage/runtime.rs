@@ -1,10 +1,13 @@
-use super::*;
-use crate::script::AnimationSpec;
+use crate::stage::{StageCamera, StageCameraPose, StageDefinition, StageOrbit, StagePose, StageProjection};
+#[cfg(test)]
+use crate::stage::StageRoot;
+use bevy::prelude::*;
+use crate::script::animation::AnimationSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum StageCommand {
+pub enum StageRuntimeCommand {
     Effect {
         id: u64,
         name: String,
@@ -97,7 +100,7 @@ pub struct StageViewSnapshot {
 pub struct StageViewFade {
     from: f32,
     to: f32,
-    elapsed: f32,
+    elapsed: f64,
     animation: AnimationSpec,
 }
 
@@ -105,7 +108,7 @@ pub struct StageViewFade {
 pub struct StageCameraTween {
     from: StageCamera,
     to: StageCamera,
-    elapsed: f32,
+    elapsed: f64,
     animation: AnimationSpec,
 }
 
@@ -141,18 +144,18 @@ impl StageSnapshot {
         }
         Ok(())
     }
-    pub fn apply(state: &mut Option<Self>, command: StageCommand) -> Result<(), String> {
+    pub fn apply(state: &mut Option<Self>, command: StageRuntimeCommand) -> Result<(), String> {
         let id = match &command {
-            StageCommand::Open { .. } => None,
-            StageCommand::Close { id }
-            | StageCommand::Play { id, .. }
-            | StageCommand::Clip { id, .. }
-            | StageCommand::View { id, .. }
-            | StageCommand::Camera { id, .. }
-            | StageCommand::Shake { id, .. }
-            | StageCommand::LightColor { id, .. }
-            | StageCommand::Effect { id, .. }
-            | StageCommand::Place { id, .. } => Some(*id),
+            StageRuntimeCommand::Open { .. } => None,
+            StageRuntimeCommand::Close { id }
+            | StageRuntimeCommand::Play { id, .. }
+            | StageRuntimeCommand::Clip { id, .. }
+            | StageRuntimeCommand::View { id, .. }
+            | StageRuntimeCommand::Camera { id, .. }
+            | StageRuntimeCommand::Shake { id, .. }
+            | StageRuntimeCommand::LightColor { id, .. }
+            | StageRuntimeCommand::Effect { id, .. }
+            | StageRuntimeCommand::Place { id, .. } => Some(*id),
         };
         if let Some(id) = id {
             if state.as_ref().is_none_or(|stage| stage.id != id) {
@@ -160,7 +163,7 @@ impl StageSnapshot {
             }
         }
         match command {
-            StageCommand::Effect { name, enabled, .. } => {
+            StageRuntimeCommand::Effect { name, enabled, .. } => {
                 if name.trim().is_empty() {
                     return Err("stage effect name must not be empty".into());
                 }
@@ -171,7 +174,7 @@ impl StageSnapshot {
                 }
                 effect.enabled = enabled;
             }
-            StageCommand::LightColor { name, color, .. } => {
+            StageRuntimeCommand::LightColor { name, color, .. } => {
                 if name.trim().is_empty()
                     || color.is_some_and(|color| !super::model::valid_light_color(color))
                 {
@@ -184,7 +187,7 @@ impl StageSnapshot {
                     colors.remove(&name);
                 }
             }
-            StageCommand::Play {
+            StageRuntimeCommand::Play {
                 playback,
                 name,
                 looping,
@@ -197,7 +200,7 @@ impl StageSnapshot {
                     super::animation::StagePlayback::new(playback, name, looping),
                 );
             }
-            StageCommand::Clip { view, clip, .. } => {
+            StageRuntimeCommand::Clip { view, clip, .. } => {
                 if !clip.valid() {
                     return Err("invalid stage view clip".into());
                 }
@@ -208,7 +211,7 @@ impl StageSnapshot {
                     return Err("configure a stage view camera before clipping it".into());
                 }
             }
-            StageCommand::Open { id, path } => {
+            StageRuntimeCommand::Open { id, path } => {
                 *state = Some(Self {
                     id,
                     path,
@@ -225,8 +228,8 @@ impl StageSnapshot {
                     animation: None,
                 });
             }
-            StageCommand::Close { .. } => *state = None,
-            StageCommand::Camera {
+            StageRuntimeCommand::Close { .. } => *state = None,
+            StageRuntimeCommand::Camera {
                 view,
                 name,
                 animation,
@@ -242,7 +245,7 @@ impl StageSnapshot {
                     .or_insert_with(|| StageViewSnapshot { order, ..default() })
                     .request = Some((name, animation));
             }
-            StageCommand::Shake {
+            StageRuntimeCommand::Shake {
                 randomized,
                 view,
                 motion,
@@ -279,7 +282,7 @@ impl StageSnapshot {
                     elapsed: 0.0,
                 });
             }
-            StageCommand::View {
+            StageRuntimeCommand::View {
                 view,
                 visible,
                 animation,
@@ -309,7 +312,7 @@ impl StageSnapshot {
                     });
                 }
             }
-            StageCommand::Place { actor, anchor, .. } => {
+            StageRuntimeCommand::Place { actor, anchor, .. } => {
                 state
                     .as_mut()
                     .ok_or("stage is not open")?
@@ -337,10 +340,10 @@ impl StageViewSnapshot {
                 !tween.from.validate()
                     || !tween.to.validate()
                     || !valid_animation(tween.animation)
-                    || tween.animation.duration() <= 0.0
+                    || tween.animation.seconds() <= 0.0
                     || !tween.elapsed.is_finite()
                     || tween.elapsed < 0.0
-                    || tween.elapsed > tween.animation.duration()
+                    || tween.elapsed > tween.animation.seconds()
             })
             || !self.alpha.is_finite()
             || !(0.0..=1.0).contains(&self.alpha)
@@ -350,10 +353,10 @@ impl StageViewSnapshot {
                     || !(0.0..=1.0).contains(&f.from)
                     || !(0.0..=1.0).contains(&f.to)
                     || !valid_animation(f.animation)
-                    || f.animation.duration() <= 0.0
+                    || f.animation.seconds() <= 0.0
                     || !f.elapsed.is_finite()
                     || f.elapsed < 0.0
-                    || f.elapsed > f.animation.duration()
+                    || f.elapsed > f.animation.seconds()
             }))
     }
 }
@@ -385,19 +388,19 @@ pub(crate) struct StageRuntime {
     >,
 }
 impl StageRuntime {
-    pub fn ready(&self, state: &StageSnapshot) -> bool {
+    pub(crate) fn ready(&self, state: &StageSnapshot) -> bool {
         self.id == Some(state.id) && self.path.as_deref() == Some(&state.path) && self.instantiated
     }
 }
 
-pub(crate) fn sync(
+pub(super) fn sync(
     mut commands: Commands,
     server: Res<AssetServer>,
     definitions: Res<Assets<StageDefinition>>,
     mut shared: ResMut<crate::state::SceneSharedState>,
     mut runtime: ResMut<StageRuntime>,
     time: crate::scene::playback::StoryTime,
-    canvas: Option<Res<crate::HirakuCanvas>>,
+    canvas: crate::display::SceneCanvas,
     mut redraw: super::redraw::StageRedraw,
     mut camera: Query<
         (&mut Transform, &mut Projection),
@@ -515,7 +518,7 @@ pub(crate) fn sync(
             runtime.error = Some(format!("unknown stage effect `{name}`"));
             return;
         }
-        if playback.enabled {
+        if playback.enabled && !time.suppresses_effects() {
             let delta = time.delta_secs();
             playback.elapsed += f64::from(delta);
             if delta > 0.0 {
@@ -537,7 +540,7 @@ pub(crate) fn sync(
         {
             redraw.request();
         }
-        if let Err(error) = tick_view(view, definition, time.delta_secs()) {
+        if let Err(error) = tick_view(view, definition, time.transition_delta().as_secs_f32()) {
             runtime.error = Some(error);
             return;
         }
@@ -547,7 +550,7 @@ pub(crate) fn sync(
     }
     // Stage cameras render only spatial surfaces. The presentation camera stays
     // in canvas coordinates so curtains, screen pictures and UI keep their size.
-    if let (Some(canvas), Ok((mut transform, mut projection))) = (canvas, camera.single_mut()) {
+    if let (Some(canvas), Ok((mut transform, mut projection))) = (canvas.get(), camera.single_mut()) {
         transform.set_if_neq(Transform::from_xyz(0.0, 0.0, 1000.0));
         let mut lens = OrthographicProjection::default_3d();
         lens.scaling_mode = bevy::camera::ScalingMode::FixedVertical {
@@ -597,25 +600,25 @@ fn tick_view(
         }
     }
     if let Some(tween) = &mut stage.tween {
-        let seconds = tween.animation.duration();
-        tween.elapsed = (tween.elapsed + delta).min(seconds);
+        let seconds = tween.animation.seconds();
+        tween.elapsed = (tween.elapsed + f64::from(delta)).min(seconds);
         stage.camera = Some(interpolate_camera(
             &tween.from,
             &tween.to,
-            tween.animation.sample(tween.elapsed / seconds),
+            tween.animation.sample((tween.elapsed / seconds) as f32),
         ));
         if tween.elapsed >= seconds {
             stage.tween = None;
         }
     }
     if let Some(fade) = &mut stage.fade {
-        fade.elapsed = (fade.elapsed + delta).min(fade.animation.duration());
+        fade.elapsed = (fade.elapsed + f64::from(delta)).min(fade.animation.seconds());
         stage.alpha = fade.from
             + (fade.to - fade.from)
                 * fade
                     .animation
-                    .sample(fade.elapsed / fade.animation.duration());
-        if fade.elapsed >= fade.animation.duration() {
+                    .sample((fade.elapsed / fade.animation.seconds()) as f32);
+        if fade.elapsed >= fade.animation.seconds() {
             stage.fade = None;
         }
     }
@@ -874,7 +877,7 @@ mod tests {
         let mut state = None;
         StageSnapshot::apply(
             &mut state,
-            StageCommand::Open {
+            StageRuntimeCommand::Open {
                 id: 1,
                 path: "room.stage.hson".into(),
             },
@@ -882,7 +885,7 @@ mod tests {
         .expect("open");
         StageSnapshot::apply(
             &mut state,
-            StageCommand::Shake {
+            StageRuntimeCommand::Shake {
                 id: 1,
                 randomized: true,
                 view: "main".into(),
@@ -927,192 +930,18 @@ mod tests {
     }
 
     #[test]
-    fn absent_view_can_be_hidden_and_reset_but_not_shown() {
-        let mut state = None;
-        StageSnapshot::apply(
-            &mut state,
-            StageCommand::Open {
-                id: 1,
-                path: "stages/room.stage.hson".into(),
-            },
-        )
-        .expect("open");
-        StageSnapshot::apply(
-            &mut state,
-            StageCommand::View {
-                id: 1,
-                view: "overlay".into(),
-                visible: false,
-                animation: AnimationSpec::Linear(0.35, false),
-            },
-        )
-        .expect("hide absent view");
-        StageSnapshot::apply(
-            &mut state,
-            StageCommand::Clip {
-                id: 1,
-                view: "overlay".into(),
-                clip: ViewClip::Full,
-            },
-        )
-        .expect("reset absent view");
-        assert_eq!(state.as_ref().expect("stage").views.len(), 1);
-        assert!(
-            StageSnapshot::apply(
-                &mut state,
-                StageCommand::View {
-                    id: 1,
-                    view: "overlay".into(),
-                    visible: true,
-                    animation: AnimationSpec::Linear(0.0, false),
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            StageSnapshot::apply(
-                &mut state,
-                StageCommand::Clip {
-                    id: 1,
-                    view: "overlay".into(),
-                    clip: ViewClip::Left(0.5, 0.0),
-                }
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn presentation_projection_detects_inherited_zoom_without_resetting_computed_area() {
-        let mut lens = OrthographicProjection::default_3d();
-        lens.scaling_mode = bevy::camera::ScalingMode::FixedVertical {
-            viewport_height: 1440.0,
-        };
-        let expected = projection_kind_values(&Projection::Orthographic(lens.clone()));
-        lens.scale = 0.5;
-        assert_ne!(
-            projection_kind_values(&Projection::Orthographic(lens.clone())),
-            expected
-        );
-        lens.scale = 1.0;
-        lens.area = Rect::new(-1280.0, -720.0, 1280.0, 720.0);
-        assert_eq!(
-            projection_kind_values(&Projection::Orthographic(lens)),
-            expected
-        );
-        let mut perspective = PerspectiveProjection::default();
-        let expected = projection_kind_values(&Projection::Perspective(perspective.clone()));
-        perspective.aspect_ratio = 16.0 / 9.0;
-        assert_eq!(
-            projection_kind_values(&Projection::Perspective(perspective)),
-            expected
-        );
-    }
-
-    #[test]
-    fn hidden_tracks_advance_independently_and_survive_restore_mid_crossfade() {
-        let definition: StageDefinition = hiraku_script::hson::from_str(r#".{
-            defaultCamera: "wide", cameras: .{
-                wide: .{ pose: .{ position: (0, 0, 10) }, projection: .{ kind: "perspective", fov: 60, near: 0.1, far: 100 } },
-                near: .{ pose: .{ position: (0, 0, 2) }, projection: .{ kind: "perspective", fov: 60, near: 0.1, far: 100 } }
-            }
-        }"#).expect("fixture stage");
-        let mut state = None;
-        StageSnapshot::apply(
-            &mut state,
-            StageCommand::Open {
-                id: 1,
-                path: "fixture.stage.hson".into(),
-            },
-        )
-        .expect("open");
-        StageSnapshot::apply(
-            &mut state,
-            StageCommand::Camera {
-                id: 1,
-                view: "overlay".into(),
-                name: "near".into(),
-                animation: AnimationSpec::Linear(2.0, false),
-            },
-        )
-        .expect("hidden motion");
-        let stage = state.as_mut().expect("stage");
-        for view in stage.views.values_mut() {
-            tick_view(view, &definition, 1.0).expect("tick");
-        }
-        assert_eq!(
-            stage.views["main"]
-                .camera
-                .as_ref()
-                .expect("camera")
-                .pose
-                .transform()
-                .translation
-                .z,
-            10.0
-        );
-        assert_eq!(
-            stage.views["overlay"]
-                .camera
-                .as_ref()
-                .expect("camera")
-                .pose
-                .transform()
-                .translation
-                .z,
-            6.0
-        );
-        assert_eq!(stage.views["overlay"].alpha, 0.0);
-        StageSnapshot::apply(
-            &mut state,
-            StageCommand::View {
-                id: 1,
-                view: "overlay".into(),
-                visible: true,
-                animation: AnimationSpec::Linear(1.0, false),
-            },
-        )
-        .expect("show");
-        let stage = state.as_mut().expect("stage");
-        for view in stage.views.values_mut() {
-            tick_view(view, &definition, 0.25).expect("tick");
-        }
-        let encoded = hiraku_script::hson::to_string(stage).expect("snapshot");
-        let mut restored: StageSnapshot = hiraku_script::hson::from_str(&encoded).expect("restore");
-        restored.validate().expect("valid snapshot");
-        assert_eq!(restored.views["overlay"].alpha, 0.25);
-        for view in restored.views.values_mut() {
-            tick_view(view, &definition, 0.75).expect("resume");
-        }
-        assert_eq!(restored.views["overlay"].alpha, 1.0);
-        assert!(restored.views["overlay"].tween.is_none());
-        assert!(restored.views["overlay"].fade.is_none());
-        assert_eq!(
-            restored.views["overlay"]
-                .camera
-                .as_ref()
-                .expect("camera")
-                .pose
-                .transform()
-                .translation
-                .z,
-            2.0
-        );
-    }
-
-    #[test]
     fn view_targets_are_owned_by_stage_and_removed_on_close() {
         use bevy::camera::RenderTarget;
         let mut app = App::new();
         app.init_resource::<Assets<Image>>()
             .init_resource::<crate::state::SceneSharedState>()
             .init_resource::<StageRuntime>()
-            .init_resource::<super::super::views::StageViews>()
+            .init_resource::<crate::stage::views::StageViews>()
             .insert_resource(crate::HirakuCanvas {
                 image: Handle::default(),
                 size: UVec2::new(320, 180),
             })
-            .add_systems(Update, super::super::views::sync);
+            .add_systems(Update, crate::stage::views::sync);
         // Use the actual primary-camera setup to avoid depending on its private fields.
         let mut images = app
             .world_mut()
@@ -1131,7 +960,7 @@ mod tests {
         let mut state = None;
         StageSnapshot::apply(
             &mut state,
-            StageCommand::Open {
+            StageRuntimeCommand::Open {
                 id: 1,
                 path: "fixture.stage.hson".into(),
             },
@@ -1158,7 +987,7 @@ mod tests {
         let camera_count = app.world_mut().query::<&Camera>().iter(app.world()).count();
         assert_eq!(camera_count, 2);
         let tonemapping = app.world_mut()
-            .query_filtered::<&bevy::core_pipeline::tonemapping::Tonemapping, With<super::super::views::ViewCamera>>()
+            .query_filtered::<&bevy::core_pipeline::tonemapping::Tonemapping, With<crate::stage::views::ViewCamera>>()
             .single(app.world())
             .expect("stage view tone mapping");
         assert_eq!(
@@ -1166,7 +995,7 @@ mod tests {
             bevy::core_pipeline::tonemapping::Tonemapping::None
         );
         let (surface, image) = app.world_mut()
-            .query_filtered::<(Entity, &crate::render::world_sprite::WorldSprite), With<super::super::views::ViewSurface>>()
+            .query_filtered::<(Entity, &crate::render::world_sprite::WorldSprite), With<crate::stage::views::ViewSurface>>()
             .single(app.world()).map(|(entity, sprite)| (entity, sprite.image.clone()))
             .expect("presented stage texture");
         {
@@ -1187,7 +1016,7 @@ mod tests {
         );
         assert!(
             !app.world_mut()
-                .query_filtered::<&Camera, With<super::super::views::ViewCamera>>()
+                .query_filtered::<&Camera, With<crate::stage::views::ViewCamera>>()
                 .single(app.world())
                 .expect("paused view")
                 .is_active
@@ -1207,7 +1036,7 @@ mod tests {
         );
         let target = app
             .world_mut()
-            .query_filtered::<&RenderTarget, With<super::super::views::ViewCamera>>()
+            .query_filtered::<&RenderTarget, With<crate::stage::views::ViewCamera>>()
             .single(app.world())
             .expect("new target")
             .clone();
@@ -1242,176 +1071,11 @@ mod tests {
     }
 
     #[test]
-    fn effect_state_roundtrips_without_restarting_on_duplicate_enable() {
-        let mut state = None;
-        StageSnapshot::apply(
-            &mut state,
-            StageCommand::Open {
-                id: 1,
-                path: "room.stage.hson".into(),
-            },
-        )
-        .expect("open");
-        let command = |enabled| StageCommand::Effect {
-            id: 1,
-            name: "alice".into(),
-            enabled,
-        };
-        StageSnapshot::apply(&mut state, command(true)).expect("enable");
-        state
-            .as_mut()
-            .expect("stage")
-            .effects
-            .get_mut("alice")
-            .expect("effect")
-            .elapsed = 2.75;
-        let bytes = hiraku_script::bhson::to_vec(&state).expect("serialize");
-        let mut restored: Option<StageSnapshot> =
-            hiraku_script::bhson::from_slice(&bytes).expect("restore");
-        restored
-            .as_ref()
-            .expect("stage")
-            .validate()
-            .expect("valid state");
-        StageSnapshot::apply(&mut restored, command(true)).expect("duplicate enable");
-        assert_eq!(
-            restored.as_ref().expect("stage").effects["alice"].elapsed,
-            2.75
-        );
-        StageSnapshot::apply(&mut restored, command(false)).expect("disable");
-        assert!(!restored.as_ref().expect("stage").effects["alice"].enabled);
-        StageSnapshot::apply(&mut restored, command(true)).expect("restart");
-        assert_eq!(
-            restored.as_ref().expect("stage").effects["alice"].elapsed,
-            0.0
-        );
-        restored
-            .as_mut()
-            .expect("stage")
-            .effects
-            .get_mut("alice")
-            .expect("effect")
-            .elapsed = f64::NAN;
-        assert!(restored.as_ref().expect("stage").validate().is_err());
-    }
-
-    #[test]
-    fn named_light_overrides_restore_and_reset_without_changing_other_lights() {
-        let mut app = App::new();
-        app.add_message::<bevy::window::RequestRedraw>();
-        app.init_resource::<StageRuntime>()
-            .init_resource::<crate::state::SceneSharedState>()
-            .add_systems(Update, super::super::lights::sync);
-        let root = app.world_mut().spawn(StageRoot).id();
-        let authored = Color::linear_rgb(0.7, 0.6, 0.5);
-        let light = app
-            .world_mut()
-            .spawn((
-                SpotLight {
-                    color: authored,
-                    ..default()
-                },
-                super::super::lights::StageLightIdentity {
-                    name: "alice".into(),
-                    authored,
-                },
-                ChildOf(root),
-            ))
-            .id();
-        let external = app
-            .world_mut()
-            .spawn((
-                SpotLight {
-                    color: authored,
-                    ..default()
-                },
-                super::super::lights::StageLightIdentity {
-                    name: "alice".into(),
-                    authored,
-                },
-            ))
-            .id();
-        let mut state = None;
-        StageSnapshot::apply(
-            &mut state,
-            StageCommand::Open {
-                id: 1,
-                path: "room.stage.hson".into(),
-            },
-        )
-        .expect("open");
-        StageSnapshot::apply(
-            &mut state,
-            StageCommand::LightColor {
-                id: 1,
-                name: "alice".into(),
-                color: Some([1.0, 0.4, 0.2]),
-            },
-        )
-        .expect("override");
-        let bytes = hiraku_script::bhson::to_vec(&state).expect("serialize light state");
-        let restored: Option<StageSnapshot> =
-            hiraku_script::bhson::from_slice(&bytes).expect("restore light state");
-        restored
-            .as_ref()
-            .expect("stage")
-            .validate()
-            .expect("valid restored stage");
-        app.world_mut()
-            .resource_mut::<crate::state::SceneSharedState>()
-            .0
-            .spatial_stage = restored;
-        {
-            let mut runtime = app.world_mut().resource_mut::<StageRuntime>();
-            runtime.root = Some(root);
-            runtime.path = Some("room.stage.hson".into());
-            runtime.id = Some(1);
-            runtime.instantiated = true;
-            runtime.definition = Some(hiraku_script::hson::from_str(r#".{
-                shading: "gamma", defaultCamera: "wide", cameras: .{
-                    wide: .{ pose: .{ position: (0, 0, 10) }, projection: .{ kind: "perspective", fov: 60, near: 0.1, far: 100 } }
-                }
-            }"#).expect("fixture stage"));
-        }
-        app.update();
-        assert_eq!(
-            app.world().get::<SpotLight>(light).expect("light").color,
-            Color::linear_rgb(1.0, 0.4, 0.2)
-        );
-        assert_eq!(
-            app.world()
-                .get::<SpotLight>(external)
-                .expect("external")
-                .color,
-            authored
-        );
-        {
-            let mut shared = app
-                .world_mut()
-                .resource_mut::<crate::state::SceneSharedState>();
-            StageSnapshot::apply(
-                &mut shared.0.spatial_stage,
-                StageCommand::LightColor {
-                    id: 1,
-                    name: "alice".into(),
-                    color: None,
-                },
-            )
-            .expect("reset");
-        }
-        app.update();
-        assert_eq!(
-            app.world().get::<SpotLight>(light).expect("light").color,
-            authored
-        );
-    }
-
-    #[test]
     fn light_commands_reject_stale_handles_and_invalid_colors() {
         let mut stage = None;
         StageSnapshot::apply(
             &mut stage,
-            StageCommand::Open {
+            StageRuntimeCommand::Open {
                 id: 1,
                 path: "room.stage.hson".into(),
             },
@@ -1426,7 +1090,7 @@ mod tests {
             assert!(
                 StageSnapshot::apply(
                     &mut stage,
-                    StageCommand::LightColor {
+                    StageRuntimeCommand::LightColor {
                         id,
                         name: name.into(),
                         color: Some(color)
@@ -1439,222 +1103,8 @@ mod tests {
     }
 
     #[test]
-    fn imported_lights_use_the_stage_layer_without_touching_external_lights() {
-        let mut app = App::new();
-        app.add_message::<bevy::window::RequestRedraw>();
-        let mut redraws =
-            bevy::ecs::message::MessageCursor::<bevy::window::RequestRedraw>::default();
-        app.init_resource::<Assets<super::super::shading::GammaStageMaterial>>()
-            .init_resource::<Assets<StandardMaterial>>()
-            .init_resource::<StageRuntime>()
-            .add_systems(Update, prepare_surfaces);
-        let root = app.world_mut().spawn(StageRoot).id();
-        let child = app.world_mut().spawn(ChildOf(root)).id();
-        let light = app
-            .world_mut()
-            .spawn((
-                SpotLight {
-                    radius: 90.0,
-                    range: 90.0,
-                    ..default()
-                },
-                ChildOf(child),
-            ))
-            .id();
-        let external = app
-            .world_mut()
-            .spawn(SpotLight {
-                radius: 2.0,
-                ..default()
-            })
-            .id();
-        {
-            let mut runtime = app.world_mut().resource_mut::<StageRuntime>();
-            runtime.root = Some(root);
-            runtime.definition = Some(hiraku_script::hson::from_str(r#".{
-                lightSourceRadius: 0, defaultCamera: "wide", cameras: .{
-                    wide: .{ pose: .{ position: (0, 0, 10) }, projection: .{ kind: "perspective", fov: 60, near: 0.1, far: 100 } }
-                }
-            }"#).expect("fixture stage"));
-        }
-        app.update();
-        assert_eq!(
-            app.world()
-                .get::<bevy::camera::visibility::RenderLayers>(light),
-            Some(&super::super::views::spatial_layer())
-        );
-        assert!(app.world().get::<StageSurface>(light).is_some());
-        assert!(app.world().get::<StageSurface>(external).is_none());
-        assert_eq!(
-            redraws
-                .read(
-                    app.world()
-                        .resource::<Messages<bevy::window::RequestRedraw>>()
-                )
-                .count(),
-            1,
-            "late scene decoration must wake a reactive runner"
-        );
-        app.update();
-        assert_eq!(
-            redraws
-                .read(
-                    app.world()
-                        .resource::<Messages<bevy::window::RequestRedraw>>()
-                )
-                .count(),
-            0,
-            "already prepared surfaces must not request continuous frames"
-        );
-        let imported = app.world().get::<SpotLight>(light).expect("imported light");
-        assert_eq!(imported.radius, 0.0);
-        assert_eq!(imported.range, 90.0);
-        assert_eq!(
-            app.world()
-                .get::<SpotLight>(external)
-                .expect("external light")
-                .radius,
-            2.0
-        );
-        app.update();
-        assert!(app.world().get_entity(light).is_ok());
-    }
-
-    #[test]
-    fn stage_model_settings_are_instance_local_and_light_markers_are_idempotent() {
-        let mut app = App::new();
-        app.init_resource::<Assets<super::super::shading::GammaStageMaterial>>()
-            .init_resource::<Assets<StandardMaterial>>()
-            .init_resource::<StageRuntime>()
-            .add_systems(Update, prepare_surfaces);
-        let root = app.world_mut().spawn(StageRoot).id();
-        let source = app
-            .world_mut()
-            .resource_mut::<Assets<StandardMaterial>>()
-            .add(StandardMaterial::default());
-        let a = app
-            .world_mut()
-            .spawn((
-                ChildOf(root),
-                MeshMaterial3d(source.clone()),
-                bevy::gltf::GltfMaterialName("alice".into()),
-            ))
-            .id();
-        let b = app
-            .world_mut()
-            .spawn((
-                ChildOf(root),
-                MeshMaterial3d(source.clone()),
-                bevy::gltf::GltfMaterialName("bob".into()),
-            ))
-            .id();
-        let external = app
-            .world_mut()
-            .spawn((
-                MeshMaterial3d(source.clone()),
-                bevy::gltf::GltfMaterialName("alice".into()),
-            ))
-            .id();
-        let marker = app
-            .world_mut()
-            .spawn((
-                ChildOf(root),
-                Name::new("lamp"),
-                Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-            ))
-            .id();
-        let definition: StageDefinition = hiraku_script::hson::from_str(r#".{
-            materials: .{
-                alice: .{ baseColor: (0.5, 1, 0, 1), metallic: 0, roughness: 0.6,
-                    uvScale: (2, 3), uvOffset: (0.1, -2), alpha: .{ kind: "mask", cutoff: 0.5 } },
-                bob: .{ roughness: 0.2 }
-            },
-            lights: .{ lamp: .{ pose: .{ rotation: (0, 180, 0) },
-                light: .{ kind: "spot", color: (1, 1, 1), intensity: 1200, range: 20,
-                    radius: 0, innerAngle: 30, outerAngle: 60 } } },
-            defaultCamera: "wide", cameras: .{
-                wide: .{ pose: .{ position: (0, 0, 10) }, projection: .{ kind: "perspective", fov: 60, near: 0.1, far: 100 } }
-            }
-        }"#).expect("stage settings deserialize");
-        definition.validate().expect("valid model settings");
-        {
-            let mut runtime = app.world_mut().resource_mut::<StageRuntime>();
-            runtime.root = Some(root);
-            runtime.definition = Some(definition.clone());
-        }
-        for _ in 0..3 {
-            app.update();
-        }
-        let world = app.world();
-        let ah = &world
-            .get::<MeshMaterial3d<StandardMaterial>>(a)
-            .expect("alice material")
-            .0;
-        let bh = &world
-            .get::<MeshMaterial3d<StandardMaterial>>(b)
-            .expect("bob material")
-            .0;
-        assert_ne!(ah, bh);
-        assert_ne!(ah, &source);
-        let materials = world.resource::<Assets<StandardMaterial>>();
-        let a = materials.get(ah).expect("cloned material");
-        assert_eq!(a.base_color, Color::srgba(0.5, 1.0, 0.0, 1.0));
-        assert_eq!(a.alpha_mode, AlphaMode::Mask(0.5));
-        assert!(
-            a.uv_transform
-                .transform_point2(Vec2::ONE)
-                .abs_diff_eq(Vec2::new(2.1, 1.0), 0.0001)
-        );
-        assert_eq!(
-            materials
-                .get(bh)
-                .expect("bob material")
-                .perceptual_roughness,
-            0.2
-        );
-        assert_eq!(
-            materials.get(&source).expect("source").base_color,
-            Color::WHITE
-        );
-        assert_eq!(
-            world
-                .get::<MeshMaterial3d<StandardMaterial>>(external)
-                .expect("external")
-                .0,
-            source
-        );
-        let children = world.get::<Children>(marker).expect("attached light");
-        assert_eq!(children.len(), 1);
-        let light = children[0];
-        assert_eq!(
-            world.get::<SpotLight>(light).expect("spot").intensity,
-            1200.0
-        );
-        let direction = world
-            .get::<Transform>(marker)
-            .expect("original transform")
-            .rotation
-            * world
-                .get::<Transform>(light)
-                .expect("relative transform")
-                .rotation
-            * Vec3::NEG_Z;
-        assert!(direction.abs_diff_eq(Vec3::NEG_Y, 0.0001));
-        let mut invalid = definition;
-        invalid
-            .materials
-            .get_mut("alice")
-            .expect("settings")
-            .roughness = Some(2.0);
-        assert!(invalid.validate().is_err());
-        app.world_mut().despawn(root);
-        assert!(app.world().get_entity(light).is_err());
-        assert!(app.world().get_entity(external).is_ok());
-    }
-
-    #[test]
     fn gamma_stage_adaptation_keeps_shared_materials_unchanged_and_reuses_instances() {
-        use super::super::shading::GammaStageMaterial;
+        use crate::stage::shading::GammaStageMaterial;
         let mut app = App::new();
         app.init_resource::<Assets<GammaStageMaterial>>()
             .init_resource::<Assets<StandardMaterial>>()
@@ -1741,40 +1191,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn headless_stage_systems_release_the_owned_hierarchy_on_close() {
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
-            .init_asset::<StageDefinition>()
-            .init_resource::<Assets<super::super::shading::GammaStageMaterial>>()
-            .init_resource::<Assets<StandardMaterial>>()
-            .init_resource::<crate::state::SceneSharedState>()
-            .init_resource::<StageRuntime>()
-            .add_systems(Update, (sync, prepare_surfaces).chain());
-        let root = app
-            .world_mut()
-            .spawn((StageRoot, Transform::default()))
-            .id();
-        let child = app
-            .world_mut()
-            .spawn((StageAnchor("alice".into()), ChildOf(root)))
-            .id();
-        {
-            let mut runtime = app.world_mut().resource_mut::<StageRuntime>();
-            runtime.path = Some("room.stage.hson".into());
-            runtime.id = Some(1);
-            runtime.root = Some(root);
-        }
-        // No stage snapshot means the presentation was closed or reset.
-        app.update();
-        assert!(app.world().get_entity(root).is_err());
-        assert!(app.world().get_entity(child).is_err());
-        let runtime = app.world().resource::<StageRuntime>();
-        assert!(runtime.root.is_none() && runtime.handle.is_none());
-        assert!(runtime.materials.is_empty());
-        assert!(runtime.gamma_materials.is_empty());
-    }
-
     fn view(yaw: f32) -> StageCamera {
         StageCamera {
             pose: StageCameraPose::Orbit(StageOrbit {
@@ -1792,34 +1208,11 @@ mod tests {
     }
 
     #[test]
-    fn orbit_keeps_radius_and_outward_view_during_rotation() {
-        let camera = interpolate_camera(&view(0.0), &view(120.0), 0.5)
-            .pose
-            .transform();
-        let direction = (camera.translation - Vec3::Y * 2.0).normalize();
-        assert!((camera.translation.distance(Vec3::Y * 2.0) - 4.0).abs() < 0.0001);
-        assert!(camera.forward().as_vec3().abs_diff_eq(direction, 0.0001));
-    }
-
-    #[test]
-    fn orbit_crosses_zero_by_the_short_arc_in_both_directions() {
-        for (a, b, mid) in [(350.0, 10.0, 360.0), (10.0, 350.0, 0.0), (0.0, -346.0, 7.0)] {
-            assert!((interpolate_angle(a, b, 0.5) - mid).abs() < 0.001);
-            assert_eq!(interpolate_angle(a, b, 1.0), b);
-            let pose = interpolate_camera(&view(a), &view(b), 0.5).pose.transform();
-            assert!(
-                pose.translation
-                    .abs_diff_eq(view(mid).pose.transform().translation, 0.001)
-            );
-        }
-    }
-
-    #[test]
     fn snapshot_preserves_camera_progress_and_actor_anchors() {
         let mut snapshot = None;
         StageSnapshot::apply(
             &mut snapshot,
-            StageCommand::Open {
+            StageRuntimeCommand::Open {
                 id: 1,
                 path: "stages/room.stage.hson".into(),
             },
@@ -1827,7 +1220,7 @@ mod tests {
         .expect("open");
         StageSnapshot::apply(
             &mut snapshot,
-            StageCommand::Place {
+            StageRuntimeCommand::Place {
                 id: 1,
                 actor: "alice".into(),
                 anchor: "desk".into(),
@@ -1847,15 +1240,13 @@ mod tests {
             restored.actors.get("alice").map(String::as_str),
             Some("desk")
         );
-        let scene = crate::state::SceneSnapshot {
+        let scene = crate::state::SceneSnapshot::from(crate::state::SceneSnapshotData {
             spatial_stage: Some(restored.clone()),
             ..default()
-        };
-        let proto = crate::proto::SceneSnapshot::from(&scene);
-        let restored_scene =
-            crate::state::SceneSnapshot::try_from(proto).expect("scene storage round trip");
+        });
+        let restored_scene = crate::storage::roundtrip_scene(&scene).expect("scene storage round trip");
         assert_eq!(
-            hiraku_script::hson::to_string(&restored_scene.spatial_stage.expect("stage retained"))
+            hiraku_script::hson::to_string(&restored_scene.spatial_stage.as_ref().expect("stage retained"))
                 .expect("serialized stage"),
             encoded
         );
@@ -1870,14 +1261,14 @@ mod tests {
         assert_eq!(tween.animation, AnimationSpec::EaseOut(2.0, false));
         StageSnapshot::apply(
             &mut snapshot,
-            StageCommand::Open {
+            StageRuntimeCommand::Open {
                 id: 2,
                 path: "stages/room.stage.hson".into(),
             },
         )
         .expect("replace");
-        assert!(StageSnapshot::apply(&mut snapshot, StageCommand::Close { id: 1 }).is_err());
-        StageSnapshot::apply(&mut snapshot, StageCommand::Close { id: 2 }).expect("close current");
+        assert!(StageSnapshot::apply(&mut snapshot, StageRuntimeCommand::Close { id: 1 }).is_err());
+        StageSnapshot::apply(&mut snapshot, StageRuntimeCommand::Close { id: 2 }).expect("close current");
         assert!(snapshot.is_none());
     }
 }

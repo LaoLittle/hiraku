@@ -46,7 +46,7 @@ impl StageRedraw<'_, '_> {
             .is_none_or(|pending| pending.completed.load(Ordering::Acquire) >= generation)
     }
 
-    pub fn request(&mut self) {
+    pub(crate) fn request(&mut self) {
         self.redraw.request();
         if let Some(pending) = self.pending.as_mut() {
             pending.request();

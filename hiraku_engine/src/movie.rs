@@ -8,19 +8,34 @@ use thiserror::Error;
 use crate::vfs::{HdpVfs, VfsError};
 
 #[derive(Clone, Debug, Default, Resource)]
-pub struct MovieCatalog {
+pub(crate) struct MovieCatalog {
     movies: BTreeMap<String, MovieDefinition>,
+    /// base name → language → variant name (`variantOf` + `language`).
+    variants: std::sync::Arc<BTreeMap<String, BTreeMap<String, String>>>,
+    /// The active language's fallback chain, without the original language.
+    languages: std::sync::Arc<[Box<str>]>,
 }
 
 #[derive(Clone, Debug)]
-pub struct MovieDefinition {
-    pub path: String,
-    pub layout: hiraku_video::AlphaLayout,
+pub(crate) struct MovieDefinition {
+    pub(crate) path: String,
+    pub(crate) layout: hiraku_video::AlphaLayout,
 }
 
 impl MovieCatalog {
-    pub fn resolve(&self, name: &str) -> Option<&MovieDefinition> {
-        self.movies.get(name)
+    pub(crate) fn resolve(&self, name: &str) -> Option<&MovieDefinition> {
+        crate::localization::variant(&self.variants, &self.languages, name)
+            .and_then(|variant| self.movies.get(variant))
+            .or_else(|| self.movies.get(name))
+    }
+
+    /// Follow the active language; true when it changed.
+    pub(crate) fn set_languages(&mut self, chain: &[&str]) -> bool {
+        if self.languages.iter().map(|id| &**id).eq(chain.iter().copied()) {
+            return false;
+        }
+        self.languages = chain.iter().map(|id| Box::from(*id)).collect();
+        true
     }
 }
 
@@ -30,17 +45,22 @@ struct MovieFile {
     video: String,
     #[serde(default)]
     layout: hiraku_video::AlphaLayout,
+    /// This movie replaces `variant_of` while `language` is active.
+    #[serde(default, rename = "variantOf")]
+    variant_of: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
 }
 
 #[derive(Debug, Error)]
-pub enum MovieCatalogError {
+pub(crate) enum MovieCatalogError {
     #[error("failed to read movie data: {0}")]
     Read(#[from] VfsError),
     #[error("failed to load movie data `{path}`: {message}")]
     Data { path: String, message: String },
 }
 
-pub fn load_movie_catalog(vfs: &HdpVfs) -> Result<MovieCatalog, MovieCatalogError> {
+pub(crate) fn load_movie_catalog(vfs: &HdpVfs) -> Result<MovieCatalog, MovieCatalogError> {
     let directory = vfs.load_movies_dir_path(None)?;
     let mut descriptor_paths = match vfs.list_files_recursive(&directory) {
         Ok(paths) => paths,
@@ -51,6 +71,7 @@ pub fn load_movie_catalog(vfs: &HdpVfs) -> Result<MovieCatalog, MovieCatalogErro
     descriptor_paths.sort();
 
     let mut movies = BTreeMap::new();
+    let mut variants = BTreeMap::new();
     for descriptor_path in descriptor_paths {
         let source = vfs.read_text(&descriptor_path)?;
         let file: MovieFile = hson::from_str(&source).map_err(|error| MovieCatalogError::Data {
@@ -77,6 +98,15 @@ pub fn load_movie_catalog(vfs: &HdpVfs) -> Result<MovieCatalog, MovieCatalogErro
                 message: "movie video must be a `.mkv`, `.webm`, `.mkva`, `.webma` or `.mp4` asset with a supported video codec and optional Opus audio".into(),
             });
         }
+        match (file.variant_of, file.language) {
+            (Some(base), Some(language)) => crate::localization::declare_variant(&mut variants, base, language, file.name.clone())
+                .map_err(|message| MovieCatalogError::Data { path: descriptor_path.clone(), message })?,
+            (None, None) => {}
+            _ => return Err(MovieCatalogError::Data {
+                path: descriptor_path,
+                message: "a language variant needs both `variantOf` and `language`".into(),
+            }),
+        }
         let definition = MovieDefinition {
             path: vfs.resolve_path(Some(&descriptor_path), &file.video),
             layout: file.layout,
@@ -88,7 +118,10 @@ pub fn load_movie_catalog(vfs: &HdpVfs) -> Result<MovieCatalog, MovieCatalogErro
             });
         }
     }
-    Ok(MovieCatalog { movies })
+    if let Some(base) = variants.keys().find(|base| !movies.contains_key(*base)) {
+        return Err(MovieCatalogError::Data { path: directory, message: format!("language variants replace undefined movie `{base}`") });
+    }
+    Ok(MovieCatalog { movies, variants: std::sync::Arc::new(variants), languages: Default::default() })
 }
 
 #[cfg(test)]

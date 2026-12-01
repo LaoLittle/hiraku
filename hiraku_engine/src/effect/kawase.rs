@@ -72,7 +72,7 @@ const CACHE_BYTES: u64 = 128 * 1024 * 1024;
 pub struct BlurPipeline {
     layout: BindGroupLayoutDescriptor,
     sampler: Sampler,
-    passes: [CachedRenderPipelineId; 3],
+    pub(super) passes: [CachedRenderPipelineId; 3],
 }
 
 #[derive(Clone, Copy, ShaderType)]

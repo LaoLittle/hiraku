@@ -9,13 +9,13 @@ use bevy::{
 
 #[derive(SystemParam)]
 pub(super) struct AtlasSources<'w, 's> {
-    pub assets: Option<Res<'w, Assets<AtlasSource>>>,
+    pub(crate) assets: Option<Res<'w, Assets<AtlasSource>>>,
     events: Option<Res<'w, Messages<AssetEvent<AtlasSource>>>>,
     cursor: Local<'s, MessageCursor<AssetEvent<AtlasSource>>>,
 }
 
 impl AtlasSources<'_, '_> {
-    pub fn changed(&mut self) -> Vec<AssetId<AtlasSource>> {
+    pub(crate) fn changed(&mut self) -> Vec<AssetId<AtlasSource>> {
         let Some(events) = &self.events else {
             return Vec::new();
         };
@@ -32,7 +32,7 @@ impl AtlasSources<'_, '_> {
 }
 
 #[derive(Asset, TypePath)]
-pub(crate) struct AtlasSource(pub Image);
+pub(crate) struct AtlasSource(pub(crate) Image);
 
 #[derive(Default, TypePath)]
 pub(super) struct AtlasSourceLoader;

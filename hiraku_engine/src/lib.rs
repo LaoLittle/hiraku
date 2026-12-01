@@ -1,3 +1,6 @@
+#![warn(unreachable_pub)]
+#![cfg_attr(not(test), warn(clippy::expect_used))]
+
 mod assets;
 mod audio;
 pub mod authoring;
@@ -8,35 +11,46 @@ mod effect;
 pub use effect::composition::{CompositionBlend, CompositionCrossfadeMaterial};
 pub use effect::post_process::{EffectParameters, PostProcessSettings};
 pub use effect::program::{EffectInstance, EffectShader, EffectUniform, LayerEffectShaders};
+mod fonts;
 mod glossary;
 pub mod input;
+mod localization;
 pub mod memory;
 mod movie;
 mod proto;
 mod redraw;
+pub use redraw::RuntimeRedrawDeadline;
 pub mod render;
 pub mod runtime_control;
+
+#[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android")))]
+mod runtime_benchmarks;
+#[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android")))]
+mod playthrough;
 mod scene;
+pub mod display;
 pub use scene::DialogueHistoryState;
 pub use scene::clock::SceneClock;
 mod script;
 pub mod stage;
 mod state;
 mod storage;
-pub use storage::{PreferenceChange, UserSettings};
+pub use storage::{AutoVoice, PreferenceChange, ReadingPreferences, StorageError, UserSettings};
+#[cfg(target_arch = "wasm32")]
+pub mod storage_worker;
 mod texture;
 mod ui;
 mod vfs;
 
 pub use audio::{EngineAudioLoader, EngineAudioSource};
-pub use script::{UiContext, UiIntent};
-pub use state::StoredValue;
+pub use script::{ui::{UiContext, UiIntent, UiPayload}};
+pub use state::{ClipState, InputMode, MovieSnapshot, PictureState, StoredValue, StoryRuntimeSnapshot};
 pub use ui::UiModels;
 
 /// Type-check a standalone story source against the engine capability schema.
 /// This does not launch Bevy, access assets, or execute script/native functions.
 pub fn validate_story_source(path: &str, source: &str) -> Result<(), String> {
-    script::compile_story_bytecode(path, source).map(|_| ())
+    crate::script::story::compile_story_bytecode(path, source).map(|_| ())
 }
 
 /// Compile and link the project's story modules without starting the game.
@@ -46,8 +60,81 @@ pub fn validate_story_project(
     entry: &str,
 ) -> Result<(), String> {
     let vfs = vfs::HdpVfs::new_with_config(root, settings, entry);
-    let source = vfs.read_text(entry).map_err(|error| error.to_string())?;
-    script::compile_story_program(&vfs, entry, &source).map(|_| ())
+    crate::script::project::validate_full_story_project(&vfs, entry)
+}
+
+/// Validate the entry the desktop runtime would actually start. The fallback
+/// is consulted only when the project settings do not select a startup script.
+pub fn validate_configured_story_project(
+    root: &std::path::Path,
+    settings: &str,
+    fallback: &str,
+) -> Result<(), String> {
+    let vfs = vfs::HdpVfs::new_with_config(root, settings, fallback);
+    let entry = vfs.load_startup_script_path().map_err(|error| error.to_string())?;
+    crate::script::project::validate_full_story_project(&vfs, &entry)
+}
+
+/// A translatable text literal, typed exactly as the story or UI runtime types it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectText {
+    /// Project-relative script path.
+    pub path: String,
+    /// Byte offset of the literal's opening quote.
+    pub start: usize,
+    pub id: Option<String>,
+    /// Decoded template text in the original language.
+    pub source: String,
+    /// `#env` paths the text may reference, e.g. `player.name`.
+    pub env_paths: Vec<String>,
+}
+
+/// The project's declared languages and every translatable text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectLocalization {
+    /// The scripts' own language; `None` when `settings.hson` declares no `localization`.
+    pub original: Option<String>,
+    /// Catalog columns: every declared language except the original.
+    pub translations: Vec<String>,
+    /// Texts ordered by path, then position.
+    pub texts: Vec<ProjectText>,
+}
+
+/// Lists translatable texts of all story and UI scripts without starting the game.
+pub fn project_localization(
+    root: &std::path::Path,
+    settings: &str,
+    fallback: &str,
+) -> Result<ProjectLocalization, String> {
+    let vfs = vfs::HdpVfs::new_with_config(root, settings, fallback);
+    let declared = vfs.localization_settings().map_err(|error| error.to_string())?;
+    let entry = vfs.load_startup_script_path().map_err(|error| error.to_string())?;
+    let sources = crate::script::project::project_sources(&vfs, &entry)?;
+    let mut collector = hiraku_script::TranslatableTextCollector::default();
+    crate::script::project::compile_library_project_with_pass(sources.clone(), Some(&mut collector))
+        .map_err(crate::script::ui::project_error_text)?;
+    crate::script::ui::collect_ui_texts(sources, &mut collector)?;
+    let mut texts = std::collections::BTreeMap::new();
+    for (path, literals) in collector.modules {
+        // Embedded engine libraries are not project text.
+        if path.contains("://") { continue; }
+        for text in literals {
+            texts.entry((path.clone(), text.span.start)).or_insert_with(|| ProjectText {
+                path: path.clone(),
+                start: text.span.start,
+                id: text.id,
+                source: text.source,
+                env_paths: text.env_paths,
+            });
+        }
+    }
+    Ok(ProjectLocalization {
+        translations: declared.iter().flat_map(|settings| settings.languages.iter()
+            .filter(|language| language.id != settings.original)
+            .map(|language| language.id.clone())).collect(),
+        original: declared.map(|settings| settings.original),
+        texts: texts.into_values().collect(),
+    })
 }
 
 /// Parse project audio descriptors using the runtime catalog loader, without
@@ -70,7 +157,7 @@ pub fn validate_character_catalog(root: &std::path::Path, settings: &str) -> Res
 
 /// Type-check a UI source with the standard widget module, without rendering.
 pub fn validate_ui_source(path: &str, source: &str) -> Result<(), String> {
-    script::validate_ui_source(path, source)
+    crate::script::ui::validate_ui_source(path, source)
 }
 
 /// Build a declarative UI document against loose project descriptors, without
@@ -82,27 +169,22 @@ pub fn validate_ui_document(
     settings: &str,
     path: &str,
 ) -> Result<(), String> {
+    validate_ui_documents(root, settings, [(path, StoredValue::Map(Default::default()))])
+}
+
+/// Construct multiple typed UI entries using a single VFS, texture and term catalog.
+pub fn validate_ui_documents<'a>(
+    root: &std::path::Path,
+    settings: &str,
+    documents: impl IntoIterator<Item = (&'a str, StoredValue)>,
+) -> Result<(), String> {
     use state::StoredValue as V;
     use std::collections::BTreeMap;
     let context = UiContext::new(BTreeMap::from([
-        (
-            "dialogue".into(),
-            V::Map(BTreeMap::from([
-                ("speaker".into(), V::String(String::new())),
-                ("text".into(), V::String(String::new())),
-                ("visible".into(), V::Bool(false)),
-                ("revealedCharacters".into(), V::Int(0)),
-                ("canAdvance".into(), V::Bool(false)),
-                ("autoEnabled".into(), V::Bool(false)),
-                ("fastForwardEnabled".into(), V::Bool(false)),
-            ])),
-        ),
+        ("dialogue".into(), scene::initial_dialogue_model(None)),
         (
             "history".into(),
-            V::Map(BTreeMap::from([
-                ("text".into(), V::String(String::new())),
-                ("entries".into(), V::Array(Vec::new())),
-            ])),
+            scene::initial_history_model(None),
         ),
         (
             "choice".into(),
@@ -113,7 +195,16 @@ pub fn validate_ui_document(
             ])),
         ),
     ]));
-    validate_ui_document_with_context(root, settings, path, context)
+    let vfs = vfs::HdpVfs::new_with_config(root, settings, "startup.hks");
+    let textures = texture::load_texture_catalog(&vfs).map_err(|error| error.to_string())?;
+    let terms = glossary::load_term_catalog(&vfs).map_err(|error| error.to_string())?;
+    let mut errors = Vec::new();
+    for (path, arguments) in documents {
+        if let Err(error) = check_ui_entry(&vfs, path, context.clone(), &textures, &terms, &arguments) {
+            errors.push(format!("{path}: {error}"));
+        }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
 /// Offline UI validation with explicitly supplied model data.
@@ -123,26 +214,39 @@ pub fn validate_ui_document_with_context(
     path: &str,
     context: UiContext,
 ) -> Result<(), String> {
-    validate_ui_document_with_arguments(root, settings, path, context, &[])
+    validate_ui_document_with_arguments(
+        root, settings, path, context, &state::StoredValue::Map(Default::default()),
+    )
 }
 
-/// Offline construction of a typed UI entry, without mounting a scene/window.
+/// Offline construction of a typed UI entry from one named input record, without mounting a scene/window.
 pub fn validate_ui_document_with_arguments(
     root: &std::path::Path,
     settings: &str,
     path: &str,
     context: UiContext,
-    arguments: &[state::StoredValue],
+    arguments: &state::StoredValue,
 ) -> Result<(), String> {
     let vfs = vfs::HdpVfs::new_with_config(root, settings, "startup.hks");
-    let source = vfs.read_text(path).map_err(|error| error.to_string())?;
     let textures = texture::load_texture_catalog(&vfs).map_err(|error| error.to_string())?;
     let terms = glossary::load_term_catalog(&vfs).map_err(|error| error.to_string())?;
-    let screen = script::evaluate_ui_component_named_with_args(
-        path, &source, context, &textures, &terms, arguments,
+    check_ui_entry(&vfs, path, context, &textures, &terms, arguments)
+}
+
+fn check_ui_entry(
+    vfs: &vfs::HdpVfs,
+    path: &str,
+    context: UiContext,
+    textures: &texture::TextureCatalog,
+    terms: &glossary::TermCatalog,
+    arguments: &StoredValue,
+) -> Result<(), String> {
+    let arguments = [crate::script::ui::UiPayload::from_stored(arguments)?];
+    let screen = crate::script::ui::evaluate_ui_project_with_args(
+        vfs, path, context, textures, terms, &arguments,
     )
     .map_err(|error| error.to_string())?;
-    scene::ui_tracks::validate_document(&vfs, &screen.children)
+    scene::ui_tracks::validate_document(vfs, &screen.children)
 }
 
 use std::sync::Arc;
@@ -172,11 +276,11 @@ use scene::{
     handle_screen_buttons, handle_screen_image_buttons, handle_screen_scroll,
     handle_screen_toggles, poll_pending_character_shows, poll_voice_playback, prepare_bgm_preludes,
     process_script_commands, process_ui_effects, reconcile_restored_bgm,
-    reconcile_restored_characters, setup_frontend, setup_stage, sync_scene_snapshot,
+    reconcile_restored_characters, poll_story_completions, setup_stage, sync_scene_snapshot,
     tick_animation_waits, tick_pending_waits, update_builtin_ui_models,
     update_runtime_menu_button_visuals, update_ui_reactive_bindings, update_ui_text_bindings,
 };
-use script::{ScriptResponseMessage, ScriptRuntimeState, StoryRuntime};
+use script::{story::{ScriptResponseMessage, ScriptRuntimeState, StoryRuntime}};
 use state::SceneSharedState;
 use vfs::{HDP_SOURCE_ID, HdpArchiveStore, VfsResource, hdp_asset_source_builder};
 
@@ -278,13 +382,41 @@ pub struct HirakuPlugin;
 )]
 struct HdpArchiveHandle(Handle<HdpArchive>);
 
+/// Host synchronization points. Input through Reconcile run in Update;
+/// layout-dependent Reconcile, Snapshot and Capture run in PostUpdate.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuntimePhase {
+    Input,
+    Completions,
+    StoryStep,
+    Dispatch,
+    Animate,
+    Reconcile,
+    Snapshot,
+    Capture,
+}
+
+fn configure_runtime_phases(app: &mut App) {
+    use RuntimePhase::*;
+    app.configure_sets(Update, (Input, Completions, StoryStep, Dispatch, Animate, Reconcile).chain())
+        .configure_sets(PostUpdate, (Reconcile, Snapshot, Capture).chain())
+        .configure_sets(Update, hiraku_video::VideoPlaybackSystems.in_set(Animate))
+        .configure_sets(PostUpdate, Snapshot
+            .after(bevy::app::AnimationSystems)
+            .after(bevy::transform::TransformSystems::Propagate)
+            .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility));
+}
+
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 struct HirakuRuntimeSystems;
 
 impl Plugin for HirakuPlugin {
     fn build(&self, app: &mut App) {
+        configure_runtime_phases(app);
         runtime_control::install(app);
         scene::screen_ui::configure_screen_ui_phases(app);
+        scene::screen_ui::deferred_image::install(app);
+        scene::frontend::install(app);
         app.add_plugins(stage::StagePlugin);
         render::ui_quad::register(app);
         render::text_wipe::register(app);
@@ -304,6 +436,8 @@ impl Plugin for HirakuPlugin {
             PostProcessPlugin,
         ));
         render::world_sprite::install(app);
+        effect::reading_hold::install(app);
+        scene::picture_ready::install(app);
         scene::character_composite::install(app);
 
         let archive_path = archive_path_from_config(app.world().resource::<RuntimeLaunchConfig>());
@@ -312,381 +446,73 @@ impl Plugin for HirakuPlugin {
             std::path::PathBuf::from(&app.world().resource::<RuntimeLaunchConfig>().asset_root);
 
         app.init_asset::<HdpArchive>()
+            .init_resource::<RuntimeRedrawDeadline>()
             .init_asset::<scene::ui_tracks::UiTracks>()
             .init_asset_loader::<scene::ui_tracks::UiTracksLoader>()
             .init_asset::<BytesAsset>()
             .init_asset::<TextureAtlasLayout>()
             .add_audio_source::<audio::PreludeLoopAudio>()
             .add_audio_source::<audio::EngineAudioSource>()
+            .add_audio_source::<audio::tempo::VoiceAudio>()
             .init_asset_loader::<audio::EngineAudioLoader>()
             .init_resource::<HdpVolumeLoads>()
             .add_message::<input::HirakuPointerInput>()
             .add_message::<input::HirakuScrollInput>()
             .add_message::<input::HirakuActionInput>()
-            .init_resource::<input::touch_hold::TouchHold>()
-            .init_resource::<input::touch_hold::HoldVisual>()
-            .add_systems(
-                First,
-                input::touch_hold::update
-                    .run_if(runtime_initialized)
-                    .after(bevy::time::TimeSystems)
-                    .before(input::bridge_virtual_pointers),
-            )
-            .add_systems(
-                Update,
-                input::touch_hold::render.run_if(runtime_initialized),
-            )
-            .add_systems(
-                First,
-                input::bridge_virtual_pointers.before(bevy::picking::PickingSystems::Input),
-            )
-            .add_systems(Last, input::cleanup_touch_pointers)
-            .add_systems(Last, input::request_input_redraw)
-            .add_systems(PreStartup, storage::initialize_runtime_storage)
-            .add_systems(First, storage::poll_runtime_storage)
-            .init_resource::<ScriptRuntimeState>()
-            .init_resource::<dependencies::ScriptDependencies>()
-            .add_systems(PostUpdate, dependencies::update_resource_window)
-            .init_resource::<memory::MemoryDiagnostics>()
-            .add_systems(PostUpdate, memory::sample)
-            .init_resource::<dependencies::LoadingScreen>()
-            .add_systems(PostUpdate, dependencies::loading_screen)
-            .add_systems(PostUpdate, scene::loading::sync)
-            .init_resource::<UiModels>()
-            .init_resource::<scene::PendingMovieWaits>()
-            .init_resource::<scene::playback::FastForward>()
-            .add_systems(
-                PreUpdate,
-                scene::playback::update_fast_forward.in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                scene::playback::skip_voices
-                    .after(scene::process_script_commands)
-                    .in_set(HirakuRuntimeSystems),
-            )
+            .add_message::<input::HirakuTextInput>()
             .add_message::<ScriptResponseMessage>()
             .add_message::<scene::UiEffectMessage>()
+            .add_message::<scene::widgets::UiCallbackRequest>()
+            .init_resource::<input::touch_hold::TouchHold>()
+            .init_resource::<input::touch_hold::HoldVisual>()
+            .init_resource::<input::HirakuTextFocus>()
+            .init_resource::<ScriptRuntimeState>()
+            .init_resource::<dependencies::ScriptDependencies>()
+            .init_resource::<memory::MemoryDiagnostics>()
+            .init_resource::<dependencies::LoadingScreen>()
+            .init_resource::<UiModels>()
+            .init_resource::<localization::Localization>()
+            .add_systems(PostUpdate, fonts::publish
+                .after(bevy::asset::AssetEventSystems)
+                .after(bevy::text::load_font_assets_into_font_collection)
+                .run_if(resource_exists::<bevy::text::FontCx>))
+            .init_resource::<scene::PendingMovieWaits>()
+            .init_resource::<scene::effect_wait::SceneEffectOwners>()
+            .init_resource::<scene::playback::FastForward>()
+            .init_resource::<Time<scene::clock::SceneClock>>()
+            .init_resource::<scene::save_preview::SavePreview>()
+            .init_resource::<scene::save_preview::SlotMutationQueue>()
             .register_asset_loader(HdpArchiveLoader::new(archive_store, archive_root))
             .init_asset_loader::<BytesAssetLoader>()
-            .add_systems(Update, stream_requested_hdp_volumes)
             .init_resource::<ProjectCanvasStatus>()
+            .add_systems(First, input::touch_hold::update
+                .run_if(runtime_initialized)
+                .after(bevy::time::TimeSystems)
+                .after(input::HirakuHostInput)
+                .before(input::bridge_virtual_pointers))
+            .add_systems(First, input::bridge_virtual_pointers
+                .after(input::HirakuHostInput)
+                .before(bevy::picking::PickingSystems::Input))
+            .add_systems(First, storage::poll_runtime_storage)
+            .add_systems(PreStartup, storage::initialize_runtime_storage)
+            .add_systems(Last, (input::cleanup_touch_pointers, input::request_input_redraw))
+            .add_systems(Update, stream_requested_hdp_volumes
+                .before(prepare_project_canvas)
+                .before(RuntimePhase::Input))
             .add_systems(Update, prepare_project_canvas.run_if(runtime_content_ready))
-            .add_systems(
-                Update,
-                (setup_frontend, setup_stage)
-                    .chain()
-                    .after(prepare_project_canvas)
-                    .run_if(project_canvas_ready)
-                    .run_if(runtime_content_ready)
-                    .run_if(storage::storage_ready)
-                    .run_if(runtime_not_initialized),
-            )
-            .add_systems(Update, assign_render_layers.after(process_script_commands))
+            .add_systems(Update, (scene::frontend::setup_frontend, setup_stage)
+                .chain()
+                .after(prepare_project_canvas)
+                .before(RuntimePhase::Input)
+                .run_if(project_canvas_ready)
+                .run_if(runtime_content_ready)
+                .run_if(scene::frontend::ready)
+                .run_if(storage::storage_ready)
+                .run_if(runtime_not_initialized))
             .configure_sets(PreUpdate, HirakuRuntimeSystems.run_if(runtime_initialized))
             .configure_sets(Update, HirakuRuntimeSystems.run_if(runtime_initialized))
-            .configure_sets(PostUpdate, HirakuRuntimeSystems.run_if(runtime_initialized))
-            .add_systems(
-                Update,
-                boot_runtime
-                    .run_if(runtime_initialized)
-                    .run_if(storage::storage_ready),
-            )
-            .add_systems(
-                Update,
-                reconcile_restored_characters
-                    .before(drive_story_runtime)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                reconcile_restored_bgm
-                    .before(drive_story_runtime)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_message::<scene::widgets::UiCallbackRequest>()
-            .init_resource::<Time<scene::clock::SceneClock>>()
-            .add_systems(
-                PostUpdate,
-                (scene::ui_visuals::tick, scene::ui_visuals::apply)
-                    .chain()
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                PreUpdate,
-                (scene::clock::advance, scene::clock::advance_story_timers)
-                    .chain()
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                scene::clock::pause_voices
-                    .after(process_script_commands)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_message::<input::HirakuTextInput>()
-            .init_resource::<input::HirakuTextFocus>()
-            .init_resource::<scene::save_preview::SavePreview>()
-            .add_systems(
-                Update,
-                scene::save_preview::tick_captures
-                    .before(drive_story_runtime)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                scene::widgets::input_events
-                    .after(cleanup_stale_screen_ui)
-                    .before(handle_runtime_menu_buttons)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                (
-                    scene::ui_tracks::attach,
-                    scene::screen_ui::cleanup_ui_sounds,
-                    scene::ui_timers::pressed_changes,
-                    scene::ui_timers::actions,
-                    scene::ui_timers::update,
-                    scene::ui_timers::tick,
-                )
-                    .chain()
-                    .after(cleanup_stale_screen_ui)
-                    .before(handle_runtime_menu_buttons)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                (
-                    scene::widgets::sync_inputs,
-                    scene::widgets::sync_toggles,
-                    scene::recompose_screen_ui,
-                )
-                    .chain()
-                    .after(handle_runtime_menu_buttons)
-                    .after(update_builtin_ui_models)
-                    .in_set(scene::screen_ui::ScreenUiPhase::Structure)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(Update, drive_story_runtime.in_set(HirakuRuntimeSystems))
-            .add_systems(
-                Update,
-                scene::sync_movie_clock
-                    .after(scene::clock::advance)
-                    .after(process_script_commands)
-                    .before(hiraku_video::VideoPlaybackSystems)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                complete_movie_waits
-                    .before(drive_story_runtime)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                process_script_commands
-                    .after(drive_story_runtime)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                update_builtin_ui_models
-                    .after(process_script_commands)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                (
-                    update_ui_text_bindings,
-                    scene::screen_ui::update_ui_geometry,
-                    update_ui_reactive_bindings,
-                    scene::rich_text::update,
-                    animate_screen_ui,
-                    scene::screen_ui::sync_allowed_overlays,
-                    scene::ui_keyframes::tick,
-                    scene::ui_hover::animate_hover,
-                )
-                    .chain()
-                    .after(process_script_commands)
-                    .in_set(scene::screen_ui::ScreenUiPhase::Content)
-                    .after(scene::recompose_screen_ui)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                animate_camera_transition
-                    .after(process_script_commands)
-                    .before(animate_camera_shake)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                apply_live_audio_settings
-                    .after(process_script_commands)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                prepare_bgm_preludes
-                    .after(process_script_commands)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                cleanup_stale_screen_ui
-                    .after(process_script_commands)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                handle_screen_buttons
-                    .after(cleanup_stale_screen_ui)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                handle_screen_image_buttons
-                    .after(cleanup_stale_screen_ui)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                process_ui_effects
-                    .after(handle_screen_buttons)
-                    .after(handle_screen_image_buttons)
-                    .after(handle_runtime_menu_buttons)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                (handle_screen_scroll, handle_screen_toggles)
-                    .after(cleanup_stale_screen_ui)
-                    .before(handle_runtime_menu_buttons)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                PostUpdate,
-                (
-                    scene::screen_ui::clamp_scroll_bounds,
-                    scene::screen_ui::initialize_scroll_anchors,
-                )
-                    .chain()
-                    .after(bevy::ui::UiSystems::Layout),
-            )
-            .add_systems(
-                PostUpdate,
-                scene::expire_overlays.in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                PostUpdate,
-                (
-                    scene::fit_screen_text,
-                    scene::screen_ui::update_text_underlines,
-                    scene::rich_text::reveal_glyphs,
-                    scene::rich_text::position_ruby,
-                    scene::text_visibility::sync,
-                )
-                    .chain()
-                    .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
-                    .after(bevy::ui::widget::text_system)
-                    .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
-            )
-            .add_systems(
-                Update,
-                handle_choice_buttons
-                    .after(cleanup_stale_screen_ui)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                update_runtime_menu_button_visuals
-                    .after(cleanup_stale_screen_ui)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                handle_runtime_menu_buttons
-                    .after(cleanup_stale_screen_ui)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                handle_choice_action_input.in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                animate_dialogue_text_reveal
-                    .after(process_script_commands)
-                    .before(update_builtin_ui_models)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(
-                Update,
-                advance_dialogue_on_input
-                    .after(cleanup_stale_screen_ui)
-                    .after(handle_runtime_menu_buttons)
-                    .in_set(HirakuRuntimeSystems),
-            )
-            .add_systems(Update, tick_pending_waits.in_set(HirakuRuntimeSystems))
-            .add_systems(
-                Update,
-                (
-                    apply_animation_cancellations.in_set(HirakuRuntimeSystems),
-                    animate_visual_tweens
-                        .after(poll_pending_character_shows)
-                        .in_set(HirakuRuntimeSystems),
-                    scene::curtain::update_curtains
-                        .after(process_script_commands)
-                        .before(animate_visual_tweens)
-                        .in_set(HirakuRuntimeSystems),
-                    scene::curtain::complete_curtain_waits
-                        .after(animate_visual_tweens)
-                        .after(scene::curtain::update_curtains)
-                        .in_set(HirakuRuntimeSystems),
-                    animate_audio_fades.in_set(HirakuRuntimeSystems),
-                    scene::poll_sfx_playback.in_set(HirakuRuntimeSystems),
-                    scene::poll_bgm_playback
-                        .before(sync_scene_snapshot)
-                        .in_set(HirakuRuntimeSystems),
-                    animate_custom_effects.in_set(HirakuRuntimeSystems),
-                    scene::pictures::sync_pictures
-                        .before(hiraku_video::VideoPlaybackSystems)
-                        .after(animate_camera_transition)
-                        .after(animate_camera_shake)
-                        .after(scene::process_script_commands)
-                        .in_set(HirakuRuntimeSystems),
-                    animate_rule_transitions.in_set(HirakuRuntimeSystems),
-                    animate_camera_shake.in_set(HirakuRuntimeSystems),
-                    animate_character_motion_effects
-                        .after(poll_pending_character_shows)
-                        .in_set(HirakuRuntimeSystems),
-                    scene::actor_motion::animate
-                        .after(animate_character_motion_effects)
-                        .in_set(HirakuRuntimeSystems),
-                    scene::effect_wait::complete
-                        .after(process_script_commands)
-                        .after(poll_pending_character_shows)
-                        .after(scene::pictures::sync_pictures)
-                        .in_set(HirakuRuntimeSystems),
-                    poll_voice_playback.in_set(HirakuRuntimeSystems),
-                    poll_pending_character_shows
-                        .after(reconcile_restored_characters)
-                        .after(process_script_commands)
-                        .in_set(HirakuRuntimeSystems),
-                    tick_animation_waits.in_set(HirakuRuntimeSystems),
-                    sync_scene_snapshot
-                        .after(scene::actor_motion::animate)
-                        .after(poll_pending_character_shows)
-                        .after(animate_character_motion_effects)
-                        .after(animate_visual_tweens)
-                        .after(reconcile_restored_bgm)
-                        .in_set(HirakuRuntimeSystems),
-                    scene::history::capture_checkpoint
-                        .after(sync_scene_snapshot)
-                        .in_set(HirakuRuntimeSystems),
-                ),
-            );
+            .configure_sets(PostUpdate, HirakuRuntimeSystems.run_if(runtime_initialized));
+        register_runtime_frame(app);
 
         if app.world().resource::<RuntimeLaunchConfig>().asset_mode == RuntimeAssetMode::Hdp {
             let archive = app.world().resource::<AssetServer>().load(archive_path);
@@ -694,6 +520,169 @@ impl Plugin for HirakuPlugin {
         }
     }
 }
+
+fn register_runtime_frame(app: &mut App) {
+    display::install(app);
+    app.configure_sets(Update, HirakuRuntimeSystems.run_if(scene::clock::foreground));
+    app.add_systems(Update, (
+        scene::clock::pause_voices.before(poll_voice_playback),
+        scene::clock::pause_background_audio,
+        scene::sync_movie_clock.before(hiraku_video::VideoPlaybackSystems),
+    ).in_set(RuntimePhase::Animate).run_if(runtime_initialized));
+    app.init_resource::<scene::focus::Selection>();
+    app.add_systems(PreUpdate, (
+        scene::focus::route
+            .after(input::HirakuHostInput)
+            .after(bevy::picking::PickingSystems::Last),
+        scene::focus::invalidate_visuals,
+        scene::playback::update_fast_forward
+            .after(input::HirakuHostInput)
+            .after(bevy::picking::PickingSystems::Last),
+        scene::clock::advance,
+        scene::clock::advance_story_timers,
+    ).chain().in_set(HirakuRuntimeSystems));
+
+    app.add_systems(Update, (
+        cleanup_stale_screen_ui,
+        scene::ui_tracks::attach,
+        scene::widgets::input_events,
+        scene::ui_timers::pressed_changes,
+        scene::ui_hover::changes::dispatch,
+        scene::ui_timers::actions,
+        handle_screen_buttons,
+        handle_screen_image_buttons,
+        handle_screen_scroll,
+        handle_screen_toggles,
+        handle_choice_buttons,
+        handle_choice_action_input,
+        scene::ui_timers::tick,
+        scene::ui_timers::update,
+    ).chain().in_set(RuntimePhase::Input).in_set(HirakuRuntimeSystems));
+
+    app.add_systems(Update, (
+        (
+            boot_runtime.run_if(storage::storage_ready),
+            reconcile_restored_characters,
+            reconcile_restored_bgm,
+        ).chain().run_if(scene::clock::foreground),
+        // Keep admitted IO, media receipts and exit durability moving even when
+        // focus pauses presentation. Only story execution and interaction stop.
+        scene::save_preview::tick_captures,
+        tick_pending_waits,
+        tick_animation_waits,
+        complete_movie_waits,
+        (
+            handle_runtime_menu_buttons,
+            advance_dialogue_on_input,
+            process_ui_effects,
+        ).chain().run_if(scene::clock::foreground),
+        poll_story_completions,
+    ).chain().in_set(RuntimePhase::Completions).run_if(runtime_initialized));
+
+    app.add_systems(Update, drive_story_runtime
+        .in_set(RuntimePhase::StoryStep).in_set(HirakuRuntimeSystems));
+    app.add_systems(Update, (process_script_commands, apply_animation_cancellations,
+            localization::Localization::follow_preference.run_if(resource_exists::<storage::UserSettings>))
+        .chain().in_set(RuntimePhase::Dispatch).in_set(HirakuRuntimeSystems));
+
+    app.add_systems(Update, (
+        (
+            poll_pending_character_shows,
+            scene::composition::update,
+            scene::curtain::update_curtains.before(animate_visual_tweens),
+            animate_visual_tweens.after(poll_pending_character_shows),
+            scene::curtain::complete_curtain_waits
+                .after(animate_visual_tweens).after(scene::curtain::update_curtains),
+            animate_custom_effects,
+            animate_rule_transitions,
+            animate_character_motion_effects.after(poll_pending_character_shows),
+            scene::actor_motion::animate.after(animate_character_motion_effects),
+            animate_camera_transition.before(animate_camera_shake),
+            animate_camera_shake,
+            scene::effect_wait::finish_clicked_pictures.before(scene::pictures::sync_pictures),
+            scene::pictures::sync_pictures.after(animate_camera_shake),
+            scene::effect_wait::complete.after(scene::pictures::sync_pictures)
+                .after(poll_pending_character_shows),
+        ),
+        (
+            scene::prepare_voices.before(poll_voice_playback),
+            scene::update_bgm_duck.after(poll_voice_playback).before(apply_live_audio_settings),
+            // Resolve cached music preludes before applying this frame's bus/fade level.
+            apply_live_audio_settings.after(poll_voice_playback).after(prepare_bgm_preludes).before(animate_audio_fades)
+                .before(hiraku_video::VideoPlaybackSystems),
+            prepare_bgm_preludes.before(scene::poll_bgm_playback),
+            animate_audio_fades,
+            scene::poll_sfx_playback,
+            scene::poll_bgm_playback,
+            scene::playback::skip_voices.before(poll_voice_playback),
+            poll_voice_playback,
+            animate_dialogue_text_reveal,
+        ),
+    ).in_set(RuntimePhase::Animate).in_set(HirakuRuntimeSystems));
+
+    app.add_systems(Update, (
+        scene::screen_ui::cleanup_ui_sounds,
+        update_builtin_ui_models,
+        (
+            scene::widgets::sync_inputs,
+            scene::widgets::sync_toggles,
+            scene::recompose_screen_ui,
+        ).chain().in_set(scene::screen_ui::ScreenUiPhase::Structure),
+        (
+            update_ui_text_bindings,
+            scene::screen_ui::update_ui_geometry,
+            update_ui_reactive_bindings,
+            scene::rich_text::update,
+            animate_screen_ui,
+            scene::screen_ui::sync_allowed_overlays,
+            scene::screen_ui::deferred_image::promote,
+            scene::ui_keyframes::tick,
+            scene::ui_hover::animate_hover,
+            update_runtime_menu_button_visuals,
+            input::touch_hold::render,
+            assign_render_layers,
+        ).chain().in_set(scene::screen_ui::ScreenUiPhase::Content),
+    ).chain().in_set(RuntimePhase::Reconcile).in_set(HirakuRuntimeSystems));
+
+    app.add_systems(PostUpdate, (
+        dependencies::update_resource_window,
+        dependencies::loading_screen,
+        scene::loading::sync,
+    ).chain().in_set(RuntimePhase::Reconcile));
+    app.add_systems(PostUpdate, (
+        (scene::ui_visuals::tick, scene::ui_visuals::apply).chain(),
+        scene::expire_overlays,
+        scene::screen_ui::printer_visibility::tick,
+        scene::prune_completed_animations,
+    ).in_set(RuntimePhase::Reconcile).in_set(HirakuRuntimeSystems).run_if(scene::clock::foreground));
+    app.add_systems(PostUpdate, (
+        scene::screen_ui::clamp_scroll_bounds,
+        scene::screen_ui::initialize_scroll_anchors,
+    ).chain().after(bevy::ui::UiSystems::Layout).in_set(RuntimePhase::Reconcile));
+    app.add_systems(PostUpdate, (
+        scene::fit_screen_text,
+        scene::screen_ui::update_text_underlines,
+        scene::rich_text::reveal_glyphs,
+        scene::rich_text::position_ruby,
+        scene::text_visibility::sync,
+    ).chain()
+        .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
+        .after(bevy::ui::widget::text_system)
+        .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
+        .in_set(RuntimePhase::Reconcile));
+    scene::speech::install(app);
+    register_runtime_capture(app);
+    app.add_systems(PostUpdate, memory::sample
+        .after(scene::save_preview::capture_snapshots).in_set(RuntimePhase::Capture));
+}
+
+fn register_runtime_capture(app: &mut App) {
+    app.add_systems(PostUpdate, (sync_scene_snapshot, scene::story_loops::capture, scene::history::capture_checkpoint)
+        .chain().in_set(RuntimePhase::Snapshot).in_set(HirakuRuntimeSystems));
+    app.add_systems(PostUpdate, scene::save_preview::capture_snapshots
+        .in_set(RuntimePhase::Capture).in_set(HirakuRuntimeSystems));
+}
+
 
 /// Prepare an app for Hiraku before adding Bevy's `DefaultPlugins`.
 ///
@@ -753,28 +742,52 @@ fn project_canvas_ready(status: Res<ProjectCanvasStatus>) -> bool {
 }
 
 fn prepare_project_canvas(
+    mut commands: Commands,
     vfs: Res<VfsResource>,
     archives: Res<HdpArchiveStore>,
     mut config: ResMut<RuntimeLaunchConfig>,
     mut status: ResMut<ProjectCanvasStatus>,
+    mut task: Local<Option<storage::StorageTask<vfs::PresentationSettings>>>,
+    mut redraw: redraw::Redraw,
+    exit: Option<Res<runtime_control::ExitDrain>>,
 ) {
+    if exit.is_some_and(|exit| exit.is_pending()) {
+        *task = None;
+        status.0 = Some(false);
+        return;
+    }
     if status.0.is_some() {
         return;
     }
     if config.asset_mode == RuntimeAssetMode::Hdp && !archives.is_ready() {
         return;
     }
-    match vfs.0.load_canvas_size() {
-        Ok(size) => {
-            if let Some([width, height]) = size {
+    if task.is_none() {
+        let vfs = vfs.clone();
+        *task = Some(storage::StorageTask::spawn(async move {
+            vfs.0.presentation_settings().map_err(|error| error.to_string())
+        }));
+        if !hiraku_storage::has_runtime_waker() { redraw.request(); }
+        return;
+    }
+    let Some(result) = task.as_mut().and_then(storage::StorageTask::take) else {
+        if !hiraku_storage::has_runtime_waker() { redraw.request(); }
+        return;
+    };
+    *task = None;
+    match result {
+        Ok(settings) => {
+            if settings.keyboard_focus { commands.insert_resource(input::HirakuKeyboardFocus); }
+            if let Some(navigation) = settings.gamepad_navigation { commands.insert_resource(navigation); }
+            if let Some([width, height]) = settings.canvas_size {
                 config.canvas_size = UVec2::new(width, height);
             }
             status.0 = Some(true);
         }
         Err(error) => {
-            script::emit_script_diagnostic(
+            crate::script::emit_script_diagnostic(
                 "failed to configure project canvas",
-                &error.to_string(),
+                &error,
             );
             status.0 = Some(false);
         }
@@ -802,7 +815,7 @@ mod project_canvas_tests {
                 store.clone(),
             );
             let mut app = App::new();
-            app.insert_resource(VfsResource(Arc::new(vfs)))
+            app.add_plugins(MinimalPlugins).insert_resource(VfsResource(Arc::new(vfs)))
                 .insert_resource(store.clone())
                 .insert_resource(RuntimeLaunchConfig {
                     canvas_size: UVec2::new(640, 480),
@@ -837,6 +850,14 @@ mod project_canvas_tests {
                 .publish(Arc::new(archive), "fixture.hdp".into())
                 .expect("publish");
             app.update();
+            assert!(!app.world().contains_resource::<Observed>(),
+                "consumers must also wait for asynchronous settings decoding");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.world().resource::<ProjectCanvasStatus>().0.is_none() {
+                assert!(std::time::Instant::now() < deadline, "canvas preparation did not complete");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                app.update();
+            }
             assert_eq!(
                 app.world().resource::<RuntimeLaunchConfig>().canvas_size,
                 expected
@@ -857,6 +878,8 @@ fn runtime_initialized(frontend: Option<Res<scene::FrontendState>>) -> bool {
     frontend.is_some()
 }
 
+/// Index the source snapshot and compile the startup entry off the frame thread.
+#[allow(clippy::too_many_arguments)]
 fn boot_runtime(
     vfs: Res<VfsResource>,
     assets: Res<AssetServer>,
@@ -864,49 +887,62 @@ fn boot_runtime(
     user_settings: Res<storage::UserSettings>,
     mut script_runtime: ResMut<ScriptRuntimeState>,
     mut booted: Local<bool>,
+    mut compiling: Local<Option<(String, storage::StorageTask<script::story::StoryProgram>)>>,
+    mut redraw: redraw::Redraw,
 ) {
     if *booted {
         return;
     }
-    match vfs.0.load_startup_script_path() {
-        Ok(startup_script) => {
-            match dependencies.prepare(&vfs.0, &assets, std::slice::from_ref(&startup_script)) {
-                Ok(false) => return,
-                Err(error) => {
-                    script::emit_script_diagnostic("failed to preload startup:", &error);
-                    *booted = true;
-                    return;
-                }
-                Ok(true) => (),
+    if compiling.is_none() {
+        let startup_script = match vfs.0.load_startup_script_path() {
+            Ok(startup_script) => startup_script,
+            Err(error) => {
+                crate::script::emit_script_diagnostic("failed to resolve startup script:", &error.to_string());
+                return;
             }
-            info!("startup script: {startup_script}");
-            let result = vfs
-                .0
-                .read_text(&startup_script)
-                .map_err(|error| error.to_string())
-                .and_then(|source| script::compile_story_program(&vfs.0, &startup_script, &source))
-                .and_then(|bytecode| {
-                    StoryRuntime::new(bytecode).map_err(|error| error.to_string())
-                });
-            match result {
-                Ok(mut story) => {
-                    story.set_globals(script::capabilities::engine_globals(&user_settings));
-                    script_runtime.story = Some(story);
-                    script_runtime.replay = Some(script::replay::ReplayJournal::recording(
-                        startup_script.clone(),
-                    ));
-                    script_runtime.current_script = Some(startup_script);
-                }
-                Err(error) => script::emit_script_diagnostic(
-                    &format!("failed to start HKS script `{startup_script}`:"),
-                    &error,
-                ),
+        };
+        match dependencies.prepare(&vfs.0, &assets, &startup_script) {
+            Ok(false) => return,
+            Err(error) => {
+                crate::script::emit_script_diagnostic("failed to preload startup:", &error);
+                *booted = true;
+                return;
             }
-            *booted = true;
+            Ok(true) => (),
         }
-        Err(err) => {
-            script::emit_script_diagnostic("failed to resolve startup script:", &err.to_string());
+        info!("startup script: {startup_script}");
+        let (vfs, path) = (vfs.0.clone(), startup_script.clone());
+        *compiling = Some((startup_script, storage::StorageTask::spawn(async move {
+            crate::script::story::compile_story_program(&vfs, &path)
+        })));
+    }
+    let Some(result) = compiling.as_mut().and_then(|(_, task)| task.take()) else {
+        if !hiraku_storage::has_runtime_waker() {
+            redraw.request();
         }
+        return;
+    };
+    let (startup_script, _) = compiling.take().expect("boot compile was polled");
+    *booted = true;
+    let story = result.and_then(|program| {
+        let mut story = StoryRuntime::new(program).map_err(|error| error.to_string())?;
+        story
+            .set_globals(crate::script::capabilities::engine_globals(&user_settings))
+            .map_err(|error| error.to_string())?;
+        Ok(story)
+    });
+    match story {
+        Ok(story) => {
+            script_runtime.start_story(story);
+            script_runtime.replay = Some(crate::script::replay::ReplayJournal::recording(
+                startup_script.clone(),
+            ));
+            script_runtime.current_script = Some(startup_script);
+        }
+        Err(error) => crate::script::emit_script_diagnostic(
+            &format!("failed to start HKS script `{startup_script}`:"),
+            &error,
+        ),
     }
 }
 
@@ -922,4 +958,71 @@ mod tests {
         assert_eq!(config.settings_path, "settings.hson");
         assert_eq!(config.default_startup_script, "startup.hks");
     }
+
+    #[test]
+    fn plugin_text_input_wakes_the_host_without_consuming_edit_commands() {
+        use bevy::{ecs::message::MessageCursor, window::RequestRedraw};
+        use input::HirakuTextInput;
+
+        let mut app = App::new();
+        configure_runtime_app(&mut app, RuntimeLaunchConfig::directory("unused-input-fixture"));
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::image::ImagePlugin::default(),
+            bevy::mesh::MeshPlugin,
+        ))
+        .init_asset::<bevy::shader::Shader>()
+        .add_plugins(HirakuPlugin)
+        .add_message::<RequestRedraw>();
+        let mut schedule = Schedule::default();
+        schedule.add_systems(input::request_input_redraw);
+        let mut redraws = MessageCursor::<RequestRedraw>::default();
+        let mut edits = MessageCursor::<HirakuTextInput>::default();
+
+        // The host writes through the queue installed by the actual plugin.
+        app.world_mut().write_message(HirakuTextInput::Insert("入力".into()));
+        schedule.run(app.world_mut());
+        assert_eq!(redraws.read(app.world().resource::<Messages<RequestRedraw>>()).count(), 1);
+        let commands = edits.read(app.world().resource::<Messages<HirakuTextInput>>())
+            .collect::<Vec<_>>();
+        assert!(matches!(commands.as_slice(), [HirakuTextInput::Insert(text)] if text == "入力"));
+
+        schedule.run(app.world_mut());
+        assert_eq!(redraws.read(app.world().resource::<Messages<RequestRedraw>>()).count(), 0);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn boot_starts_the_startup_story_while_frames_keep_running() {
+        let root = std::env::temp_dir().join(format!("hiraku-boot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("startup.hks"), "log(\"booted\")\n").unwrap();
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .insert_resource(VfsResource(Arc::new(vfs::HdpVfs::new_with_config(
+                root.clone(),
+                "settings.hson",
+                "startup.hks",
+            ))))
+            .init_resource::<dependencies::ScriptDependencies>()
+            .init_resource::<storage::UserSettings>()
+            .init_resource::<ScriptRuntimeState>()
+            .add_systems(Update, boot_runtime);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.world().resource::<ScriptRuntimeState>().story().is_none() {
+            assert!(std::time::Instant::now() < deadline, "boot never started the story");
+            app.update();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let runtime = app.world().resource::<ScriptRuntimeState>();
+        assert_eq!(runtime.current_script.as_deref(), Some("startup.hks"));
+        assert!(runtime.replay.is_some(), "a booted session records its replay journal");
+        // Booting is one-shot: later frames must not replace the running story.
+        let generation = runtime.generation();
+        app.update();
+        assert_eq!(app.world().resource::<ScriptRuntimeState>().generation(), generation);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
+

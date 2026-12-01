@@ -1,16 +1,23 @@
 //! Actor-space motion is projected once onto every cached expression part.
-use super::*;
+use crate::scene::{AnimationState, BTreeMap, SceneSharedState, StageState, character, character_composite, complete_missing_animation};
+use bevy::prelude::*;
 use crate::script::actor_motion::{ActorMotion, ActorOffset};
 
+pub(super) fn has_owner(stage: &StageState, actor: &str) -> bool {
+    stage.character_active_parts.contains_key(actor) || stage.pending_character_restore.iter()
+        .any(|part| character::restored_character_actor_id(&part.id) == Some(actor))
+}
+
+// A persistent jitter does not own or interrupt the revision of a finite offset.
 pub(super) fn start(
     motions: &mut BTreeMap<String, ActorMotion>,
     animations: &mut AnimationState,
     actor: String,
     revision: u64,
     transition: ActorOffset,
-    completion: Option<String>,
+    completion: Option<crate::script::story::AnimationId>,
 ) {
-    if let Some(previous) = motions.get_mut(&actor) {
+    let (origin, jitter) = if let Some(previous) = motions.get_mut(&actor) {
         // Restored task effects reattach, rather than restarting at frame zero.
         if previous.revision == revision {
             if previous.finished {
@@ -21,20 +28,23 @@ pub(super) fn start(
             return;
         }
         complete_missing_animation(animations, previous.animation_id.take());
-    }
-    let origin = motions.get(&actor).map_or([0.0; 2], |motion| {
-        if motion.transition.oscillation.is_some() {
-            motion.origin
+        let origin = if previous.transition.oscillation.is_some() {
+            previous.origin
         } else {
-            motion.offset
-        }
-    });
+            previous.offset
+        };
+        (origin, previous.jitter)
+    } else {
+        ([0.0; 2], None)
+    };
     let mut motion = ActorMotion::new(revision, transition, origin);
+    motion.jitter = jitter;
     motion.animation_id = completion;
     motions.insert(actor, motion);
 }
 
 pub(super) fn finish(motion: &mut ActorMotion, animations: &mut AnimationState) {
+    motion.jitter = None;
     motion.finish();
     complete_missing_animation(animations, motion.animation_id.take());
 }
@@ -42,39 +52,60 @@ pub(super) fn finish(motion: &mut ActorMotion, animations: &mut AnimationState) 
 pub(crate) fn animate(
     mut redraw: crate::redraw::Redraw,
     time: crate::scene::playback::StoryTime,
+    settings: Option<Res<crate::UserSettings>>,
     mut shared: ResMut<SceneSharedState>,
     stage: Res<StageState>,
     mut animations: ResMut<AnimationState>,
+    loading: Query<(), With<character::checkpoint::LoadingExit>>,
     roots: Query<(&character::ActorPlacement, &Children)>,
     mut parts: Query<(&character_composite::LogicalCharacterPart, &mut Transform)>,
 ) {
-    for (actor, motion) in &mut shared.0.actor_motions {
-        if !motion.finished {
-            redraw.request();
+    if shared.0.actor_motions.values().any(|motion| !motion.finished || motion.animation_id.is_some() || motion.jitter.is_some()) {
+        let suppress = settings.as_deref().is_some_and(|s| !s.screen_effects);
+        let scene_delta = time.scene_delta();
+        let animation_delta = time.delta_secs();
+        for (actor, motion) in &mut shared.0.actor_motions {
+            if stage.character_roots.get(actor).is_some_and(|root| loading.contains(*root)) {
+                continue;
+            }
+            if motion.finished && motion.animation_id.is_none() && motion.jitter.is_none() {
+                continue;
+            }
+            if !motion.finished || motion.jitter.is_some() {
+                redraw.request();
+            }
+            if suppress || !has_owner(&stage, actor) {
+                finish(motion, &mut animations);
+            }
+            if let Some(jitter) = &mut motion.jitter {
+                jitter.advance(scene_delta);
+            }
+            let Some(root) = stage.character_roots.get(actor) else {
+                continue;
+            };
+            if !roots.contains(*root) {
+                continue;
+            }
+            if !motion.finished && stage.character_active_parts.contains_key(actor) {
+                motion.advance(animation_delta);
+            }
+            if motion.finished {
+                complete_missing_animation(&mut animations, motion.animation_id.take());
+            }
         }
-        if !stage.character_active_parts.contains_key(actor)
-            && !stage
-                .pending_character_restore
-                .iter()
-                .any(|part| part.id.starts_with(&format!("character::{actor}::")))
-        {
-            finish(motion, &mut animations);
-        }
+    }
+    // Finished offsets still follow changing placement/expression roots without
+    // mutating the immutable scene revision.
+    for (actor, motion) in &shared.0.actor_motions {
         let Some(root) = stage.character_roots.get(actor) else {
             continue;
         };
         let Ok((placement, children)) = roots.get(*root) else {
             continue;
         };
-        if stage.character_active_parts.contains_key(actor) {
-            motion.advance(time.delta_secs());
-        }
-        if motion.finished {
-            complete_missing_animation(&mut animations, motion.animation_id.take());
-        }
         // Recompute from the authoritative base, never add onto last frame's
         // transform. Incoming, outgoing and cached parts share the same sample.
-        let offset = Vec2::from_array(motion.offset);
+        let offset = Vec2::from_array(motion.displayed_offset());
         for child in children.iter() {
             let Ok((part, mut transform)) = parts.get_mut(child) else {
                 continue;
@@ -93,9 +124,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn persistent_jitter_survives_retarget_without_owning_placement_or_its_wait() {
+        use crate::script::actor_motion::{JitterSpec, JitterState};
+        use std::time::Duration;
+        let mut motions = BTreeMap::new();
+        let mut animations = AnimationState::default();
+        let mut idle = ActorMotion::stationary();
+        JitterState::install(&mut idle.jitter, JitterSpec::new(4.0, 4.0, Duration::ZERO).unwrap(), 7);
+        idle.jitter.as_mut().unwrap().advance(Duration::from_millis(16));
+        let displacement = idle.displayed_offset();
+        motions.insert("a".into(), idle);
+        let transition = ActorOffset {
+            oscillation: None, target: [60.0, 8.0],
+            animation: crate::script::animation::AnimationSpec::Linear(1.0, false),
+        };
+        start(&mut motions, &mut animations, "a".into(), 1, transition, None);
+        let motion = motions.get_mut("a").unwrap();
+        motion.advance(0.5);
+        assert_eq!(motion.displayed_offset(), [30.0 + displacement[0], 4.0 + displacement[1]]);
+        motion.stop();
+        assert_eq!(motion.displayed_offset(), [30.0, 4.0]);
+        JitterState::install(&mut motion.jitter, JitterSpec::new(4.0, 4.0, Duration::ZERO).unwrap(), 7);
+        finish(motion, &mut animations); // hide/removal path
+        assert!(motion.jitter.is_none());
+    }
+
+    #[test]
     fn concurrent_recorded_jump_sequences_play_every_step_and_restore_mid_jump() {
         use crate::script::capabilities::StoryEffect;
-        use crate::script::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode};
+        use crate::script::{story::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode}};
 
         let code = compile_story_bytecode(
             "jumps.hks",
@@ -105,18 +162,18 @@ mod tests {
             alice.show()
             bob.show()
             let first = seq {
-                alice.offset(.pos(0, 86.4)).time(0.15).easing(.easeOut)
-                alice.offset(.pos(0, -28.8)).time(0.15).easing(.easeIn)
-                alice.offset(.pos(0, 86.4)).time(0.15).easing(.easeOut)
-                alice.offset(.pos(0, -28.8)).time(0.15).easing(.easeIn)
-                alice.offset(.pos(0, 0)).time(0.1).easing(.easeOut)
+                alice.offset(.pos(0, 86.4)).time(0.15s).easing(.easeOut)
+                alice.offset(.pos(0, -28.8)).time(0.15s).easing(.easeIn)
+                alice.offset(.pos(0, 86.4)).time(0.15s).easing(.easeOut)
+                alice.offset(.pos(0, -28.8)).time(0.15s).easing(.easeIn)
+                alice.offset(.pos(0, 0)).time(0.1s).easing(.easeOut)
             }
             let second = seq {
-                bob.offset(.pos(0, 86.4)).time(0.15).easing(.easeOut)
-                bob.offset(.pos(0, -28.8)).time(0.15).easing(.easeIn)
-                bob.offset(.pos(0, 86.4)).time(0.15).easing(.easeOut)
-                bob.offset(.pos(0, -28.8)).time(0.15).easing(.easeIn)
-                bob.offset(.pos(0, 0)).time(0.1).easing(.easeOut)
+                bob.offset(.pos(0, 86.4)).time(0.15s).easing(.easeOut)
+                bob.offset(.pos(0, -28.8)).time(0.15s).easing(.easeIn)
+                bob.offset(.pos(0, 86.4)).time(0.15s).easing(.easeOut)
+                bob.offset(.pos(0, -28.8)).time(0.15s).easing(.easeIn)
+                bob.offset(.pos(0, 0)).time(0.1s).easing(.easeOut)
             }
             first.await()
             second.await()
@@ -131,11 +188,16 @@ mod tests {
             let mut animations = AnimationState::default();
             let mut active = BTreeMap::new();
             let mut targets = BTreeMap::<String, Vec<f32>>::new();
+            let mut next_animation = 0u64;
             let mut done = false;
             for tick in 0..30 {
                 while let Some(event) = runtime.step().expect("advance script") {
                     match event {
-                        StoryRuntimeEvent::TaskEffect { task, effect } => {
+                        StoryRuntimeEvent::TaskEffect { instance, effect, .. } => {
+                            if matches!(&effect, StoryEffect::ShowCharacter { .. }) {
+                                runtime.complete_task_effect(instance).expect("apply initial actor show");
+                                continue;
+                            }
                             let StoryEffect::ActorMotion {
                                 actor_id,
                                 revision,
@@ -150,13 +212,14 @@ mod tests {
                             let previous_offset = motions
                                 .get(actor_id)
                                 .map_or([0.0; 2], |motion| motion.offset);
+                            next_animation += 1;
                             start(
                                 &mut motions,
                                 &mut animations,
                                 actor_id.clone(),
                                 *revision,
                                 *transition,
-                                Some(format!("{actor_id}:{revision}")),
+                                Some(crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(next_animation))),
                             );
                             if !reattach {
                                 assert!(
@@ -169,7 +232,7 @@ mod tests {
                                     .or_default()
                                     .push(transition.target[1]);
                             }
-                            active.insert(task, effect);
+                            active.insert(instance, effect);
                         }
                         StoryRuntimeEvent::Effect(StoryEffect::Log(message)) => {
                             assert_eq!(message, "done");
@@ -217,14 +280,14 @@ mod tests {
                         };
                         motions[actor_id]
                             .finished
-                            .then_some((*task, effect.clone()))
+                            .then_some(*task)
                     })
                     .collect::<Vec<_>>();
-                for (task, effect) in completed {
+                for instance in completed {
                     runtime
-                        .complete_task_effect(task, &effect)
+                        .complete_task_effect(instance)
                         .expect("complete ECS motion");
-                    active.remove(&task);
+                    active.remove(&instance);
                 }
             }
             assert!(done, "both sequences must complete");
@@ -248,11 +311,11 @@ mod tests {
             ActorOffset {
                 oscillation: None,
                 target: [4.0, 8.0],
-                animation: crate::script::AnimationSpec::Linear(1.0, false),
+                animation: crate::script::animation::AnimationSpec::Linear(1.0, false),
             },
             [0.0; 2],
         );
-        motion.animation_id = Some("alice-motion".into());
+        motion.animation_id = Some(crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(1)));
         app.world_mut()
             .resource_mut::<SceneSharedState>()
             .0
@@ -266,7 +329,7 @@ mod tests {
             app.world()
                 .resource::<AnimationState>()
                 .completed
-                .contains("alice-motion")
+                .contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(1)))
         );
     }
 
@@ -277,7 +340,7 @@ mod tests {
         let transition = ActorOffset {
             oscillation: None,
             target: [0.0, 8.0],
-            animation: crate::script::AnimationSpec::Linear(1.0, false),
+            animation: crate::script::animation::AnimationSpec::Linear(1.0, false),
         };
         start(
             &mut motions,
@@ -285,7 +348,7 @@ mod tests {
             "alice".into(),
             1,
             transition,
-            Some("old".into()),
+            Some(crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(2))),
         );
         motions
             .get_mut("alice")
@@ -297,7 +360,7 @@ mod tests {
             "alice".into(),
             1,
             transition,
-            Some("restored".into()),
+            Some(crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(3))),
         );
         assert_eq!(motions["alice"].elapsed, 0.5);
         start(
@@ -308,7 +371,7 @@ mod tests {
             transition,
             None,
         );
-        assert!(animations.completed.contains("restored"));
+        assert!(animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(3))));
         assert_eq!(motions["alice"].origin, [0.0, 4.0]);
     }
 }

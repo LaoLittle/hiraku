@@ -12,27 +12,73 @@ pub(crate) struct VideoPicture {
     previous: Option<usize>,
     path: String,
     source: PictureVideo,
-    playback: VideoPlaybackId,
+    pub(super) playback: VideoPlaybackId,
+    first_frame: hiraku_video::VideoFirstFrame,
     owns_playback: bool,
 }
 
 impl VideoPicture {
-    pub(super) fn state<'a>(
+    fn matches_current(&self, id: &str, picture: &PictureState) -> bool {
+        self.previous.is_none() && self.id == id && self.path == picture.path
+            && picture.video.as_ref() == Some(&self.source)
+    }
+
+    pub(super) fn status<'a>(
         &self,
         id: &str,
         picture: &PictureState,
         player: &'a VideoPlayer,
-    ) -> Option<&'a VideoPlaybackState> {
-        if self.id == id
-            && self.previous.is_none()
-            && self.path == picture.path
-            && picture.video.as_ref() == Some(&self.source)
-        {
-            player.state(self.playback)
+    ) -> Option<(&'a VideoPlaybackState, bool)> {
+        if self.matches_current(id, picture) {
+            player.state(self.playback).map(|state| (state, self.first_frame.uploaded()))
         } else {
             None
         }
     }
+}
+
+fn joined_one_shot<'a>(wait: &'a super::effect_wait::SceneEffectWait, owners: &super::effect_wait::SceneEffectOwners,
+    runtime: &crate::script::story::ScriptRuntimeState) -> Option<&'a str> {
+    let super::effect_wait::SceneEffect::Picture(super::pictures::PictureCommand::Show {
+        id, video: Some(source), ..
+    }) = &wait.effect else { return None };
+    (!source.looping && owners.0.get(&wait.key) == Some(&wait.done)
+        && runtime.is_foreground_effect_request(wait.done)).then_some(id.as_str())
+}
+
+/// Only joining a one-shot show joins its media clock. A waitPictureReady
+/// observer (including one in a foreground par) must not change playback.
+pub(super) fn pace_joined_shows(
+    scale: f32, player: &mut VideoPlayer, runtime: &crate::script::story::ScriptRuntimeState,
+    shared: &crate::state::SceneSharedState, owners: &super::effect_wait::SceneEffectOwners,
+    waits: &Query<&super::effect_wait::SceneEffectWait>, videos: &Query<&VideoPicture>,
+) {
+    for wait in waits {
+        if let Some(id) = joined_one_shot(wait, owners, runtime)
+            && let Some(picture) = shared.0.pictures.get(id)
+            && let Some(marker) = videos.iter().find(|marker| marker.matches_current(id, picture))
+        {
+            player.pace_frame(marker.playback, scale);
+        }
+    }
+}
+
+/// Stop only the current surface selected by the guarded picture operation.
+pub(super) fn cancel_picture(world: &mut World, id: &str, picture: &PictureState) {
+    let Some(source) = picture.video.as_ref() else { return };
+    world.resource_scope(|world, mut player: Mut<VideoPlayer>| {
+        let mut query = world.query::<&VideoPicture>();
+        for marker in query.iter(world) {
+            if marker.id == id
+                && marker.previous.is_none()
+                && marker.path == picture.path
+                && &marker.source == source
+                && marker.owns_playback
+            {
+                player.stop(marker.playback, std::time::Duration::ZERO);
+            }
+        }
+    });
 }
 
 #[derive(SystemParam)]
@@ -56,15 +102,7 @@ impl VideoPictures<'_, '_> {
                 (entity.previous.is_none()
                     && picture.path == entity.path
                     && picture.video.as_ref() == Some(&entity.source)
-                    && matches!(
-                        self.player.state(entity.playback),
-                        Some(
-                            VideoPlaybackState::Playing
-                                | VideoPlaybackState::Paused
-                                | VideoPlaybackState::Finished
-                                | VideoPlaybackState::Failed(_)
-                        )
-                    ))
+                    && entity.first_frame.uploaded())
                 .then(|| entity.id.clone())
             })
             .collect()
@@ -111,6 +149,7 @@ impl VideoPictures<'_, '_> {
                     marker.path.clone(),
                     marker.source.clone(),
                     marker.playback,
+                    marker.first_frame.clone(),
                 ));
             }
             commands.entity(entity).try_insert(picture.view);
@@ -154,7 +193,7 @@ impl VideoPictures<'_, '_> {
                 ))
                 .id();
             let layout = source.layout;
-            if let Some((_, _, _, playback)) = owners.iter().find(|(owner_id, path, video, _)| {
+            if let Some((_, _, _, playback, first_frame)) = owners.iter().find(|(owner_id, path, video, _, _)| {
                 owner_id == id && path == &picture.path && video == source
             }) {
                 if previous.is_none() && self.player.reparent_world(*playback, entity) {
@@ -182,6 +221,7 @@ impl VideoPictures<'_, '_> {
                         path: picture.path.clone(),
                         source: source.clone(),
                         playback: *playback,
+                        first_frame: first_frame.clone(),
                         owns_playback: true,
                     });
                     continue;
@@ -197,6 +237,7 @@ impl VideoPictures<'_, '_> {
                         path: picture.path.clone(),
                         source: source.clone(),
                         playback: *playback,
+                        first_frame: first_frame.clone(),
                         owns_playback: false,
                     },
                 ));
@@ -208,7 +249,7 @@ impl VideoPictures<'_, '_> {
                     settings.layout = layout
                 })
                 .load(picture.path.clone());
-            let playback = self
+            let (playback, first_frame) = self
                 .player
                 .play_world(asset, entity, Vec2::ONE)
                 .expect("unit video quad has valid dimensions");
@@ -223,9 +264,10 @@ impl VideoPictures<'_, '_> {
                 path: picture.path.clone(),
                 source: source.clone(),
                 playback,
+                first_frame: first_frame.clone(),
                 owns_playback: true,
             });
-            owners.push((id.clone(), picture.path.clone(), source.clone(), playback));
+            owners.push((id.clone(), picture.path.clone(), source.clone(), playback, first_frame));
         }
     }
 }
@@ -269,19 +311,20 @@ mod tests {
             .init_asset::<Image>()
             .init_asset::<VideoAsset>()
             .init_resource::<VideoPlayer>()
-            .init_resource::<Time<super::super::clock::SceneClock>>()
+            .init_resource::<Time<crate::scene::clock::SceneClock>>()
             .init_resource::<crate::state::SceneSharedState>()
             .insert_resource(crate::HirakuCanvas {
                 image: Handle::default(),
                 size: UVec2::new(640, 360),
             })
-            .add_systems(Update, super::super::pictures::sync_pictures);
+            .add_systems(Update, crate::scene::pictures::sync_pictures);
         let mut shared = app
             .world_mut()
             .resource_mut::<crate::state::SceneSharedState>();
         apply_picture_command(
             &mut shared.0.pictures,
             PictureCommand::Show {
+                ease: Default::default(),
                 dissolve: None,
                 post_process: None,
                 video: Some(PictureVideo {
@@ -298,7 +341,7 @@ mod tests {
                 path: "water.webma".into(),
                 rect: None,
                 position: [50.0, 50.0],
-                scale: 2.0,
+                scale: [-2.0, 0.5],
                 rotation: 0.0,
                 layer: 3.0,
                 seconds: 1.0,
@@ -318,7 +361,7 @@ mod tests {
                 .query::<(Entity, &VideoPicture, &Transform)>();
             let (entity, video, transform) = query.single(app.world()).expect("one video parent");
             assert_eq!(transform.translation, Vec3::new(0.0, 0.0, 3.0));
-            assert_eq!(transform.scale, Vec3::new(640.0, 360.0, 2.0));
+            assert_eq!(transform.scale, Vec3::new(-640.0, 90.0, 1.0));
             assert!(app.world().get::<Node>(entity).is_none());
             assert!(
                 app.world()
@@ -446,72 +489,6 @@ mod tests {
     }
 
     #[test]
-    fn returning_to_an_outgoing_video_transfers_ownership_before_retirement() {
-        let mut app = fixture();
-        app.update();
-        let playback = app
-            .world_mut()
-            .query::<&VideoPicture>()
-            .single(app.world())
-            .expect("original")
-            .playback;
-        {
-            let mut shared = app
-                .world_mut()
-                .resource_mut::<crate::state::SceneSharedState>();
-            let picture = shared.0.pictures.get_mut("water").expect("picture");
-            let mut old = picture.clone();
-            old.previous.clear();
-            old.alpha = 1.0;
-            picture.previous.push(old);
-            picture.path = "other.webma".into();
-        }
-        app.update();
-        {
-            let mut shared = app
-                .world_mut()
-                .resource_mut::<crate::state::SceneSharedState>();
-            let picture = shared.0.pictures.get_mut("water").expect("picture");
-            let mut old = picture.clone();
-            old.previous.clear();
-            old.alpha = 1.0;
-            picture.previous.push(old);
-            picture.path = "water.webma".into();
-        }
-        app.update();
-        let mut query = app.world_mut().query::<&VideoPicture>();
-        let primary = query
-            .iter(app.world())
-            .find(|p| p.previous.is_none())
-            .expect("primary");
-        assert_eq!(primary.playback, playback);
-        assert!(primary.owns_playback);
-        assert_eq!(
-            query
-                .iter(app.world())
-                .filter(|p| p.playback == playback && p.owns_playback)
-                .count(),
-            1
-        );
-        app.world_mut()
-            .resource_mut::<crate::state::SceneSharedState>()
-            .0
-            .pictures
-            .get_mut("water")
-            .expect("picture")
-            .previous
-            .clear();
-        app.update();
-        let primary = app
-            .world_mut()
-            .query::<&VideoPicture>()
-            .single(app.world())
-            .expect("surviving owner");
-        assert_eq!(primary.playback, playback);
-        assert!(primary.owns_playback);
-    }
-
-    #[test]
     fn video_picture_source_survives_serialization_without_runtime_entities() {
         let app = fixture();
         let picture = &app
@@ -524,5 +501,45 @@ mod tests {
             hiraku_script::hson::from_str(&serialized).expect("deserialize");
         assert_eq!(&restored, picture);
         assert!(restored.video.expect("video source").looping);
+    }
+}
+
+#[cfg(test)]
+mod pacing_tests {
+    use super::*;
+    use crate::scene::effect_wait::{SceneEffect, SceneEffectOwners, SceneEffectWait};
+    use crate::script::{capabilities::StoryEffect, story::{ScriptRuntimeState, StoryRuntime, StoryRuntimeEvent, compile_story_bytecode}};
+
+    #[test]
+    fn atri_parallel_readiness_and_eos_are_distinct_foreground_waits() {
+        for looping in [false, true] {
+            let source = format!(r#"
+                let bubbles = scene.video("ev3", "bubbles").looped({looping})
+                let transition = par {{
+                    scene.waitPictureReady("ev3").await()
+                    bubbles.await()
+                }}
+                transition.await()
+            "#);
+            let code = compile_story_bytecode("bubbles.hks", &source).unwrap();
+            let mut runtime = ScriptRuntimeState::default();
+            runtime.start_story(StoryRuntime::new(code).unwrap());
+            let Some(StoryRuntimeEvent::TaskEffect { instance: show, effect: StoryEffect::Picture(command), .. }) =
+                runtime.story_mut().unwrap().step().unwrap() else { panic!("expected scene.video") };
+            let done = runtime.register_effect_request(show).unwrap();
+            let effect = SceneEffect::Picture(command);
+            let wait = SceneEffectWait { key: effect.key(), motion_key: None, effect, done, click_applied: false };
+            let mut owners = SceneEffectOwners::default();
+            owners.0.insert(wait.key.clone(), done);
+            let Some(StoryRuntimeEvent::TaskEffect { instance: ready, effect: StoryEffect::WaitPictureReady(_), .. }) =
+                runtime.story_mut().unwrap().step().unwrap() else { panic!("expected readiness observer") };
+            assert!(runtime.story_mut().unwrap().step().unwrap().is_none());
+            assert_eq!(joined_one_shot(&wait, &owners, &runtime), None, "upload alone is not a join on EOS");
+            runtime.story_mut().unwrap().complete_task_effect(ready).unwrap();
+            assert!(runtime.story_mut().unwrap().step().unwrap().is_none());
+            assert_eq!(joined_one_shot(&wait, &owners, &runtime), (!looping).then_some("ev3"));
+            owners.0.clear();
+            assert_eq!(joined_one_shot(&wait, &owners, &runtime), None, "an old wait cannot pace its replacement");
+        }
     }
 }

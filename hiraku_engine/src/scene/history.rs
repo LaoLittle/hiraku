@@ -1,38 +1,64 @@
-use super::*;
+use crate::scene::{DialogueHistoryState, DialogueState, SceneSharedState, ScriptRuntimeState, warn};
+#[cfg(test)]
+use crate::scene::{DialogueSnapshot, PendingDialogueAdvance, ScriptRequestId};
+use bevy::prelude::*;
 
 pub(crate) fn capture_checkpoint(
     runtime: Res<ScriptRuntimeState>,
     scene: Res<SceneSharedState>,
     dialogue: Res<DialogueState>,
+    screens: Option<Res<super::ScreenUiState>>,
+    commands: Option<Res<super::PendingScriptCommands>>,
+    settings: Option<Res<super::UserSettings>>,
     mut history: ResMut<DialogueHistoryState>,
     mut redraw: crate::redraw::Redraw,
 ) {
-    let Some(request) = dialogue.waiting.as_ref().and_then(|wait| wait.request) else {
-        return;
+    let Some(request) = runtime.pending_request() else { return };
+    let Some(story) = runtime.story() else { return };
+    let choice = story.awaits_choice(request);
+    let presented = if choice {
+        screens.is_some_and(|screen| screen.waiting == Some(request))
+    } else {
+        dialogue.waiting.as_ref().and_then(|wait| wait.request) == Some(request)
     };
-    if runtime.story.is_none()
-        || runtime.wait_request != Some(request)
-        || history.captured_request == Some(request)
-        || history.records.is_empty()
+    // Effects queued behind this line (a superseded animation's cancellation, a
+    // parallel task) are drained by the next story step; capture after that
+    // instead of giving up on this line's rollback point.
+    if !presented || !story.at_snapshot_boundary() || runtime.restore_pending
+        || commands.is_some_and(|pending| !pending.is_settled())
+        || runtime.composition.active()
+        || scene.0.exit_crossfade_pending
+        || history.seek.settled == Some(request)
     {
         return;
     }
-    history.captured_request = Some(request);
-    match crate::script::capture_runtime_save(&runtime, &scene) {
-        Ok(mut checkpoint) => {
-            if checkpoint.vm_snapshot.is_some() {
-                // The VM snapshot owns the authoritative globals, including
-                // object identity. Do not duplicate flattened copies per line.
-                checkpoint.globals.clear();
-                checkpoint.scope.clear();
-            }
-            if let Some(record) = history.records.last_mut() {
-                record.checkpoint = Some(std::sync::Arc::new(checkpoint));
-                redraw.request();
+    let history_end = history.records.last().map_or(0, |r| r.id);
+    // Even projects without a backlog can mark scenes and revisit decisions.
+    // A plain, unlogged line needs no VM/scene allocation.
+    let capture = choice || history.seek.armed || history.seek.origin_armed || !history.records.is_empty();
+    let checkpoint = if capture {
+        match crate::script::story::capture_runtime_save(&runtime, &scene) {
+            Ok(save) => Some(save),
+            Err(error) => {
+                warn!("could not capture settled input checkpoint: {error}");
+                return;
             }
         }
-        Err(error) => warn!("could not capture dialogue history checkpoint: {error}"),
+    } else { None };
+    let point = history.seek.settle(request, choice, history_end);
+    if history.seek.forward.is_some() && settings.is_some_and(|settings|
+        !super::seek::SeekState::read_permits(&scene.0, &settings)) {
+        history.seek.forward = None;
     }
+    if let Some(mut save) = checkpoint {
+        save.seek_cursor = history.seek.capture_cursor();
+        let save = std::sync::Arc::new(save);
+        if point { history.seek.points.push(save.clone()); }
+        if !choice && let Some(record) = history.records.last_mut() {
+            record.checkpoint = Some(save);
+        }
+    }
+    redraw.request();
 }
 
 #[cfg(test)]
@@ -41,23 +67,24 @@ mod tests {
 
     #[test]
     fn waiting_dialogue_captures_once_without_invalidating_ui_each_frame() {
-        let code = crate::script::compile_story_bytecode("alice.hks", "\"Ready\"\n\"Next\"")
+        let code = crate::script::story::compile_story_bytecode("alice.hks", "\"Ready\"\n\"Next\"")
             .expect("compile story");
-        let mut story = crate::script::StoryRuntime::new(code).expect("story");
+        let mut story = crate::script::story::StoryRuntime::new(code).expect("story");
         while let Some(event) = story.step().expect("step") {
-            if matches!(event, crate::script::StoryRuntimeEvent::Wait(_)) {
+            if matches!(event, crate::script::story::StoryRuntimeEvent::Wait(_)) {
                 break;
             }
         }
         let request = ScriptRequestId(1);
         let mut runtime = ScriptRuntimeState::default();
-        runtime.story = Some(story);
+        runtime.start_story(story);
         runtime.current_script = Some("alice.hks".into());
-        runtime.wait_request = Some(request);
+        runtime.story_mut().unwrap().bind_boundary_request(request).unwrap();
         let mut history = DialogueHistoryState::default();
         history.push(DialogueSnapshot {
             speaker: "alice".into(),
             text: "Ready".into(),
+            ..Default::default()
         });
         let mut app = App::new();
         app.insert_resource(runtime)
@@ -89,42 +116,160 @@ mod tests {
     }
 
     #[test]
+    fn seek_stops_at_choice_and_slot_restores_the_unanswered_branch_with_its_scene() {
+        use crate::script::story::{StoryRuntime, StoryRuntimeEvent, ScriptResponse, capture_runtime_save_with_history};
+        use crate::state::{SeekKind, StoredValue};
+        let code = crate::script::story::compile_story_bytecode("route.hks", r#"
+            global var route: Int = -1
+            let answer = choice {
+                option("Left") {}
+                option("Right") {}
+            }
+            route = answer
+            "After the decision"
+        "#).unwrap();
+        let mut story = StoryRuntime::new(code.clone()).unwrap();
+        assert!(matches!(story.step().unwrap(), Some(StoryRuntimeEvent::Choice { .. })));
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(story);
+        runtime.current_script = Some("route.hks".into());
+        let request = runtime.register_boundary_request().unwrap();
+        let mut history = DialogueHistoryState::default();
+        history.seek.forward = Some(SeekKind::Scene);
+        let mut screens = crate::scene::ScreenUiState::default();
+        screens.waiting = Some(request);
+        let mut scene = SceneSharedState::default();
+        scene.0.overlay_alpha = 0.625;
+        scene.0.scene_titles = vec!["分岐".into(), "Turn".into()].into();
+        let mut app = App::new();
+        app.insert_resource(runtime).insert_resource(history).insert_resource(screens)
+            .insert_resource(scene).init_resource::<DialogueState>().add_systems(Update, capture_checkpoint);
+        app.update();
+        let history = app.world().resource::<DialogueHistoryState>();
+        assert!(history.seek.forward.is_none(), "scene seek cannot cross an unanswered choice");
+        assert_eq!(history.seek.points.len(), 1);
+        assert!(history.seek.previous(SeekKind::Choice).is_none());
+        let slot = crate::storage::encode_save_data(&capture_runtime_save_with_history(
+            app.world().resource(), app.world().resource(), history).unwrap());
+
+        let mut runtime = app.world_mut().resource_mut::<ScriptRuntimeState>();
+        runtime.consume_response(request, &ScriptResponse::Choice(StoredValue::Int(0))).unwrap();
+        while !matches!(runtime.story_mut().unwrap().step().unwrap().unwrap(), StoryRuntimeEvent::Wait(_)) {}
+        assert_eq!(runtime.story().unwrap().export_global("route").unwrap(), Some(hiraku_script::Value::Int(0)));
+        let next = runtime.register_boundary_request().unwrap();
+        app.world_mut().resource_mut::<SceneSharedState>().0.overlay_alpha = 0.0;
+        app.world_mut().resource_mut::<DialogueHistoryState>().seek.answered(request);
+        app.world_mut().resource_mut::<DialogueState>().waiting = Some(PendingDialogueAdvance {
+            animation_id: None, request: Some(next),
+        });
+        app.update();
+        let history = app.world().resource::<DialogueHistoryState>();
+        let back = history.previous_save(SeekKind::Choice).unwrap();
+        assert_eq!(back.scene.overlay_alpha, 0.625);
+        assert_eq!(&back.scene.scene_titles[1], "Turn");
+        assert!(history.listed_save(1).is_some());
+        // Loading an older slot replaces (rather than merges with) the live branch.
+        let early = crate::storage::decode_save_data(&slot).unwrap();
+        let mut history = DialogueHistoryState::default();
+        history.seek.restore(early.seek_points, early.seek_cursor);
+        assert!(!history.seek.settle(ScriptRequestId(900), true, 0));
+        assert_eq!(history.seek.points.len(), 1, "rebound choice isn't recorded twice");
+        assert!(history.listed_save(1).is_none(), "discarded answer must disappear");
+        for checkpoint in [back.vm_snapshot.unwrap(), early.vm_snapshot.unwrap()] {
+            let mut restored = StoryRuntime::restore(code.clone(), checkpoint).unwrap();
+            assert_eq!(restored.export_global("route").unwrap(), Some(hiraku_script::Value::Int(-1)));
+            restored.resume(hiraku_script::Value::Int(1)).unwrap();
+            while !matches!(restored.step().unwrap().unwrap(), StoryRuntimeEvent::Wait(_)) {}
+            assert_eq!(restored.export_global("route").unwrap(), Some(hiraku_script::Value::Int(1)));
+        }
+    }
+
+    #[test]
+    fn checkpoint_waits_for_queued_effects_instead_of_dropping_the_rollback_point() {
+        let code = crate::script::story::compile_story_bytecode("alice.hks", "\"Ready\"\n\"Next\"")
+            .expect("compile story");
+        let mut story = crate::script::story::StoryRuntime::new(code).expect("story");
+        while let Some(event) = story.step().expect("step") {
+            if matches!(event, crate::script::story::StoryRuntimeEvent::Wait(_)) {
+                break;
+            }
+        }
+        let request = ScriptRequestId(1);
+        story.bind_boundary_request(request).unwrap();
+        story.prepend_effects(vec![crate::script::capabilities::StoryEffect::Log("late".into())]);
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(story);
+        runtime.current_script = Some("alice.hks".into());
+        let mut history = DialogueHistoryState::default();
+        history.push(DialogueSnapshot {
+            speaker: "alice".into(),
+            text: "Ready".into(),
+            ..Default::default()
+        });
+        let mut app = App::new();
+        app.insert_resource(runtime)
+            .insert_resource(history)
+            .init_resource::<SceneSharedState>()
+            .insert_resource(DialogueState {
+                waiting: Some(PendingDialogueAdvance {
+                    animation_id: None,
+                    request: Some(request),
+                }),
+                ..default()
+            })
+            .add_systems(Update, capture_checkpoint);
+        app.update();
+        assert!(app.world().resource::<DialogueHistoryState>().records[0].checkpoint.is_none());
+        let drained = app
+            .world_mut()
+            .resource_mut::<ScriptRuntimeState>()
+            .story_mut()
+            .unwrap()
+            .step()
+            .expect("queued effect drains");
+        assert!(drained.is_some());
+        app.update();
+        let history = app.world().resource::<DialogueHistoryState>();
+        assert!(history.records[0].checkpoint.is_some(), "the settled line must stay rollbackable");
+    }
+
+    #[test]
     fn checkpoint_resumes_after_the_retained_line_with_its_original_variables() {
-        let code = crate::script::compile_story_bytecode(
+        let code = crate::script::story::compile_story_bytecode(
             "alice.hks",
             "global var score: Int = 1\n\"Ready\"\nscore += 1\n\"Next\"",
         )
         .expect("story");
-        let mut story = crate::script::StoryRuntime::new(code.clone()).expect("runtime");
+        let mut story = crate::script::story::StoryRuntime::new(code.clone()).expect("runtime");
         while let Some(event) = story.step().expect("step") {
-            if matches!(event, crate::script::StoryRuntimeEvent::Wait(_)) {
+            if matches!(event, crate::script::story::StoryRuntimeEvent::Wait(_)) {
                 break;
             }
         }
         let snapshot = story.snapshot().expect("dialogue boundary");
-        let mut restored = crate::script::StoryRuntime::restore(code, snapshot).expect("restore");
+        let mut restored = crate::script::story::StoryRuntime::restore(code, snapshot).expect("restore");
         assert_eq!(
-            restored.globals().get("score"),
-            Some(&hiraku_script::Value::Int(1))
+            restored.export_global("score").expect("export score"),
+            Some(hiraku_script::Value::Int(1))
         );
         restored
             .resume(hiraku_script::Value::Unit)
             .expect("advance retained line");
         let mut next = None;
         while let Some(event) = restored.step().expect("next line") {
-            if let crate::script::StoryRuntimeEvent::Effect(
+            if let crate::script::story::StoryRuntimeEvent::Effect(
                 crate::script::capabilities::StoryEffect::Say { text, .. },
             ) = event
             {
                 next = Some(text);
-            } else if matches!(event, crate::script::StoryRuntimeEvent::Wait(_)) {
+            } else if matches!(event, crate::script::story::StoryRuntimeEvent::Wait(_)) {
                 break;
             }
         }
         assert_eq!(next.as_deref(), Some("Next"));
         assert_eq!(
-            restored.globals().get("score"),
-            Some(&hiraku_script::Value::Int(2))
+            restored.export_global("score").expect("export score"),
+            Some(hiraku_script::Value::Int(2))
         );
     }
 }

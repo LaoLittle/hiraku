@@ -29,7 +29,7 @@ impl StageShading {
 }
 
 #[derive(Asset, AsBindGroup, TypePath, Clone, Debug)]
-pub struct GammaLighting {
+pub(crate) struct GammaLighting {
     /// Authored sRGB factor, applied after decoding the texture sample back
     /// into the lighting space. Alpha remains on StandardMaterial.
     #[uniform(100)]
@@ -44,7 +44,7 @@ impl Default for GammaLighting {
     }
 }
 
-pub type GammaStageMaterial = ExtendedMaterial<StandardMaterial, GammaLighting>;
+pub(super) type GammaStageMaterial = ExtendedMaterial<StandardMaterial, GammaLighting>;
 
 impl MaterialExtension for GammaLighting {
     fn fragment_shader() -> ShaderRef {

@@ -1,4 +1,4 @@
-//! Construct a UI offline using caller-supplied HSON model data and arguments.
+//! Construct a UI offline using caller-supplied HSON model data and one HSON map input record.
 use hiraku_engine::{StoredValue, UiContext};
 use hiraku_script::hson::{self, HsonValue};
 
@@ -24,13 +24,14 @@ fn stored(value: HsonValue) -> Result<StoredValue, String> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [root, settings, path, context, arguments] = args.as_slice() else {
-        return Err("usage: check_ui <asset-root> <settings-path> <ui-path> <context-hson-map> <arguments-hson-list>".into());
+        return Err("usage: check_ui <asset-root> <settings-path> <ui-path> <context-hson-map> <arguments-hson-map>".into());
     };
     let StoredValue::Map(context) = stored(hson::parse(context)?)? else {
         return Err("context must be an HSON map".into());
     };
-    let StoredValue::Array(arguments) = stored(hson::parse(arguments)?)? else {
-        return Err("arguments must be an HSON list".into());
+    let arguments = stored(hson::parse(arguments)?)?;
+    let StoredValue::Map(_) = &arguments else {
+        return Err("arguments must be an HSON map record".into());
     };
     hiraku_engine::validate_ui_document_with_arguments(
         std::path::Path::new(root),

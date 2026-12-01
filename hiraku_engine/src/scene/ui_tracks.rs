@@ -8,18 +8,18 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct UiTrack {
-    pub frames: Vec<UiKeyframe>,
+    pub(crate) frames: Vec<UiKeyframe>,
     #[serde(default)]
-    pub uniforms: Vec<UiShaderKeyframe>,
+    pub(crate) uniforms: Vec<UiShaderKeyframe>,
 }
 
 #[derive(Asset, TypePath, Debug, Deserialize)]
 pub(crate) struct UiTracks {
-    pub tracks: BTreeMap<String, UiTrack>,
+    pub(crate) tracks: BTreeMap<String, UiTrack>,
 }
 
 impl UiTracks {
-    pub fn parse(source: &[u8]) -> Result<Self, String> {
+    pub(crate) fn parse(source: &[u8]) -> Result<Self, String> {
         let data: Self =
             hiraku_script::hson::from_slice(source).map_err(|error| error.to_string())?;
         for (name, track) in &data.tracks {
@@ -67,6 +67,9 @@ pub(crate) fn validate_document(
                                     reference.path, reference.name
                                 )
                             })?;
+                        if image.layout.repeat_keyframes && super::ui_keyframes::end_time(&track.frames) == 0.0 {
+                            return Err(format!("{}: repeating track `{}` needs a positive end time", reference.path, reference.name));
+                        }
                         if !track.uniforms.is_empty() && image.layout.shader.is_none() {
                             return Err(format!(
                                 "{}: track `{}` requires a shader",
@@ -111,32 +114,45 @@ impl AssetLoader for UiTracksLoader {
 
 #[derive(Component, Default)]
 pub(crate) struct UiTrackAssets {
-    pub handles: Vec<Handle<UiTracks>>,
-    pub pending: usize,
+    pub(crate) handles: Vec<Handle<UiTracks>>,
+    pub(crate) pending: usize,
 }
 #[derive(Component)]
 pub(crate) struct PendingTrack {
-    root: Entity,
+    blocking_root: Option<Entity>,
     handle: Handle<UiTracks>,
     name: String,
+    repeat: bool,
+}
+
+impl PendingTrack {
+    fn report_error(&self, error: &str) {
+        let path = self.handle.path().map(ToString::to_string);
+        crate::script::emit_ui_diagnostic(
+            &format!("UI animation track `{}` failed", self.name), path.as_deref(), error,
+        );
+    }
 }
 
 pub(crate) fn mount(
     commands: &mut Commands,
     assets: &AssetServer,
-    root: Entity,
+    blocking_root: Option<Entity>,
     entity: Entity,
     reference: &UiTrackReference,
+    repeat: bool,
 ) {
     let handle = assets.load::<UiTracks>(reference.path.clone());
     commands.entity(entity).insert((
         PendingTrack {
-            root,
+            blocking_root,
             handle: handle.clone(),
             name: reference.name.clone(),
+            repeat,
         },
-        super::ui_keyframes::Opacity(0.0),
+        super::ui_keyframes::Opacity(if blocking_root.is_some() { 0.0 } else { 1.0 }),
     ));
+    let Some(root) = blocking_root else { return; };
     commands.queue(move |world: &mut World| {
         if let Ok(mut root) = world.get_entity_mut(root) {
             if let Some(mut deps) = root.get_mut::<UiTrackAssets>() {
@@ -172,7 +188,7 @@ pub(crate) fn attach(
     for (root, mut deps) in &mut roots {
         deps.pending = pending
             .iter()
-            .filter(|(_, track, _)| track.root == root)
+            .filter(|(_, track, _)| track.blocking_root == Some(root))
             .count();
     }
     for (entity, pending, shader) in &pending {
@@ -182,12 +198,11 @@ pub(crate) fn attach(
         match track {
             Some(Some(track)) => {
                 if !track.uniforms.is_empty() && shader.is_none() {
-                    eprintln!(
-                        "UI track `{}` has shader uniforms but its image has no shader",
-                        pending.name
-                    );
+                    pending.report_error("track has shader uniforms but its image has no shader");
+                } else if pending.repeat && super::ui_keyframes::end_time(&track.frames) == 0.0 {
+                    pending.report_error("repeating track needs a positive end time");
                 } else {
-                    let frames = super::ui_keyframes::UiKeyframes::new(&track.frames);
+                    let frames = super::ui_keyframes::UiKeyframes::new(&track.frames, pending.repeat);
                     let shader = shader.filter(|_| !track.uniforms.is_empty()).map(|shader| {
                         crate::render::ui_quad::UiShaderSource {
                             shader: shader.shader.clone(),
@@ -207,25 +222,18 @@ pub(crate) fn attach(
                     });
                 }
             }
-            Some(None) => eprintln!(
-                "UI track `{}` does not exist in its animation asset",
-                pending.name
-            ),
-            None if matches!(
-                server.get_load_state(pending.handle.id()),
-                Some(LoadState::Failed(_))
-            ) =>
-            {
-                eprintln!("failed to load UI animation track `{}`", pending.name);
-            }
-            None => continue,
+            Some(None) => pending.report_error("track is not defined in this asset"),
+            None => match server.get_load_state(pending.handle.id()) {
+                Some(LoadState::Failed(error)) => pending.report_error(&error.to_string()),
+                _ => continue,
+            },
         }
-        let root = pending.root;
+        let blocking_root = pending.blocking_root;
         commands.queue(move |world: &mut World| {
             if let Ok(mut entity) = world.get_entity_mut(entity) {
                 entity.remove::<PendingTrack>();
             }
-            if let Some(mut deps) = world.get_mut::<UiTrackAssets>(root) {
+            if let Some(mut deps) = blocking_root.and_then(|root| world.get_mut::<UiTrackAssets>(root)) {
                 deps.pending = deps.pending.saturating_sub(1);
             }
         });

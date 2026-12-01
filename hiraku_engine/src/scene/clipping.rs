@@ -6,16 +6,16 @@ use hiraku_sprite3d::ClipRect;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ClipRegion {
+pub(crate) struct ClipRegion {
     /// Optional catalog texture whose alpha clips pictures within this region.
-    pub mask: Option<String>,
-    pub center: [f32; 2],
-    pub size: [f32; 2],
-    pub rotation: f32,
+    pub(crate) mask: Option<String>,
+    pub(crate) center: [f32; 2],
+    pub(crate) size: [f32; 2],
+    pub(crate) rotation: f32,
 }
 
 impl ClipRegion {
-    pub fn rect(&self) -> Result<ClipRect, &'static str> {
+    pub(crate) fn rect(&self) -> Result<ClipRect, &'static str> {
         ClipRect::new(
             Vec2::from(self.center),
             Vec2::from(self.size),
@@ -25,7 +25,7 @@ impl ClipRegion {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum ClipCommand {
+pub(crate) enum ClipCommand {
     Define { name: String, region: ClipRegion },
     Remove { name: String },
     Actor { id: String, region: Option<String> },
@@ -40,7 +40,7 @@ pub struct ClipState {
 }
 
 impl ClipState {
-    pub fn apply(&mut self, command: ClipCommand) -> Result<(), String> {
+    pub(crate) fn apply(&mut self, command: ClipCommand) -> Result<(), String> {
         match command {
             ClipCommand::Define { name, region } => {
                 if name.trim().is_empty() {
@@ -106,18 +106,19 @@ impl ClipState {
     fn resolve(&self, region: Option<&String>) -> Option<ClipRect> {
         self.regions.get(region?)?.rect().ok()
     }
-    pub fn actor(&self, id: &str) -> Option<ClipRect> {
+    pub(crate) fn actor(&self, id: &str) -> Option<ClipRect> {
         self.resolve(self.actors.get(id))
     }
-    pub fn picture(&self, id: &str) -> Option<ClipRect> {
+    #[cfg(test)]
+    pub(crate) fn picture(&self, id: &str) -> Option<ClipRect> {
         self.resolve(self.pictures.get(id))
     }
 
-    pub fn picture_mask(&self, id: &str) -> Option<&str> {
+    pub(crate) fn picture_mask(&self, id: &str) -> Option<&str> {
         self.regions.get(self.pictures.get(id)?)?.mask.as_deref()
     }
 
-    pub fn picture_region(&self, id: &str) -> Option<&ClipRegion> {
+    pub(crate) fn picture_region(&self, id: &str) -> Option<&ClipRegion> {
         self.regions.get(self.pictures.get(id)?)
     }
 }

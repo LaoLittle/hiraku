@@ -2,17 +2,9 @@ use crate::{
     HirakuCanvas, RuntimeLaunchConfig,
     effect::post_process::PostProcessSettings,
     scene::{AnimationState, apply_character_ease, complete_missing_animation, tween_fraction},
-    script::{CameraEffectScope, CameraProjectionMode},
+    script::{story::{CameraEffectScope, CameraProjectionMode}},
 };
-use crate::{
-    effect::{custom::CustomScreenEffectPlayer, transition::RuleTransitionPlayer},
-    scene::{
-        BackgroundLayer, ChoiceUi, DialogueRoot, FocusedActorPart, OverlayMarker, PauseMenuRoot,
-        SpriteActor,
-    },
-    script::CharacterEase,
-    ui::ScreenUiRoot,
-};
+use crate::{effect::{custom::CustomScreenEffectPlayer, transition::RuleTransitionPlayer}, scene::{BackgroundLayer, ChoiceUi, DialogueRoot, FocusedActorPart, OverlayMarker, PauseMenuRoot, SpriteActor}, script::story::CharacterEase, ui::ScreenUiRoot};
 use bevy::{
     camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
     prelude::*,
@@ -58,7 +50,8 @@ pub fn ui_layer() -> RenderLayers {
 }
 
 /// Cameras transformed together by story-level zoom, pan and shake.
-#[derive(Component)]
+#[derive(Component, Clone, Copy, bevy::render::extract_component::ExtractComponent)]
+#[extract_app(bevy::render::RenderApp)]
 pub struct WorldCamera;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,10 +73,10 @@ pub struct WorldCamera3d {
     orthographic_height: f32,
 }
 
-#[derive(Resource, Default)]
-pub struct CameraShakeState {
-    pub active: Option<CameraShake>,
-}
+#[path = "camera_shake.rs"]
+mod shake;
+pub use shake::{CameraShakeSpec, CameraShakeState};
+pub(crate) use shake::{CameraShake, animate_camera_shake};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraView {
@@ -192,14 +185,16 @@ impl CameraState {
 }
 
 mod camera_timer {
-    use super::*;
-    pub fn serialize<S: serde::Serializer>(
+    use bevy::prelude::{Timer, TimerMode};
+    use serde::{Deserialize, Serialize};
+    
+    pub(super) fn serialize<S: serde::Serializer>(
         timer: &Timer,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         (timer.duration(), timer.elapsed()).serialize(serializer)
     }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Timer, D::Error> {
         let (duration, elapsed) =
@@ -271,14 +266,16 @@ fn valid_ease(ease: CharacterEase) -> bool {
 }
 
 mod view_entries {
-    use super::*;
-    pub fn serialize<T: Serialize, S: serde::Serializer>(
+    use std::collections::BTreeMap;
+    use crate::script::story::CameraEffectScope;
+    use serde::{Deserialize, Serialize};
+    pub(super) fn serialize<T: Serialize, S: serde::Serializer>(
         values: &BTreeMap<CameraEffectScope, T>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         values.iter().collect::<Vec<_>>().serialize(serializer)
     }
-    pub fn deserialize<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<BTreeMap<CameraEffectScope, T>, D::Error> {
         let entries = Vec::<(CameraEffectScope, T)>::deserialize(deserializer)?;
@@ -313,7 +310,8 @@ pub struct CameraTweenCompletion {
     pub zoom: bool,
     pub offset: bool,
     pub rotation: bool,
-    pub animation_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) animation_id: Option<crate::script::story::AnimationId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -334,36 +332,6 @@ pub struct CameraVectorTween {
     pub ease: CharacterEase,
 }
 
-pub struct CameraShake {
-    pub timer: Timer,
-    pub amplitude: Vec2,
-    pub interval: f32,
-    pub seed: u64,
-    pub animation_id: Option<String>,
-}
-
-impl CameraShake {
-    fn displacement(&self) -> Vec2 {
-        let elapsed = self.timer.elapsed_secs();
-        if self.timer.is_finished() || elapsed < self.interval {
-            return Vec2::ZERO;
-        }
-        let step = (elapsed / self.interval).floor() as u64;
-        // Counter-based noise: independent of frame rate and never consumes the
-        // story's random stream. Sampling is stable throughout one interval.
-        let sample = |axis: u64| {
-            let mut bits = self
-                .seed
-                .wrapping_add(step.wrapping_mul(0x9e3779b97f4a7c15))
-                .wrapping_add(axis);
-            bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-            bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb);
-            bits ^= bits >> 31;
-            (bits >> 40) as f32 / 16777216.0 * 2.0 - 1.0
-        };
-        Vec2::new(sample(0), sample(1)) * self.amplitude
-    }
-}
 
 pub fn setup_stage_cameras(
     commands: &mut Commands,
@@ -395,6 +363,10 @@ pub fn setup_stage_cameras(
         Projection::Orthographic(projection),
         Transform::from_xyz(0.0, 0.0, 1000.0),
         PostProcessSettings::default(),
+        // A frozen stage is restored with a GPU copy, even while the reveal
+        // shader or its mask is still loading. No extra neutral-frame texture.
+        bevy::camera::CameraMainTextureUsages::default()
+            .with(bevy::render::render_resource::TextureUsages::COPY_DST),
         Camera {
             order: config.camera_order,
             clear_color: config.camera_clear_color.clone(),
@@ -413,7 +385,7 @@ pub fn setup_stage_cameras(
 ///
 /// Centralizing this rule keeps command handlers and snapshot restoration from
 /// having to remember camera implementation details on every spawn path.
-pub fn assign_render_layers(
+pub(crate) fn assign_render_layers(
     mut commands: Commands,
     backgrounds: Query<
         Entity,
@@ -462,42 +434,6 @@ pub fn assign_render_layers(
     }
 }
 
-pub(crate) fn animate_camera_shake(
-    mut redraw: crate::redraw::Redraw,
-    time: crate::scene::playback::StoryTime,
-    mut animations: ResMut<AnimationState>,
-    mut shake_state: ResMut<CameraShakeState>,
-    camera_state: Res<CameraState>,
-    mut cameras: Query<&mut Transform, With<WorldCamera>>,
-) {
-    let camera_state = camera_state.view(CameraEffectScope::World);
-    let Some(shake) = shake_state.active.as_mut() else {
-        for mut camera in &mut cameras {
-            camera.translation.x = camera_state.offset.x;
-            camera.translation.y = camera_state.offset.y;
-        }
-        return;
-    };
-
-    redraw.request();
-    shake.timer.tick(time.delta());
-    let displacement = shake.displacement();
-    for mut camera in &mut cameras {
-        camera.translation.x = camera_state.offset.x + displacement.x;
-        camera.translation.y = camera_state.offset.y + displacement.y;
-    }
-
-    if shake.timer.is_finished() {
-        for mut camera in &mut cameras {
-            camera.translation.x = camera_state.offset.x;
-            camera.translation.y = camera_state.offset.y;
-        }
-        if let Some(animation_id) = shake.animation_id.take() {
-            animations.completed.insert(animation_id);
-        }
-        shake_state.active = None;
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_camera_tween(
@@ -512,7 +448,7 @@ pub(crate) fn start_camera_tween(
     scope: CameraEffectScope,
     duration: std::time::Duration,
     ease: CharacterEase,
-    animation_id: Option<String>,
+    animation_id: Option<crate::script::story::AnimationId>,
     animations: &mut AnimationState,
 ) {
     let camera = camera.view_mut(scope);
@@ -567,6 +503,32 @@ pub(crate) fn start_camera_tween(
         rotation: None,
         completions: Vec::new(),
     });
+    // Restored tracks retain their elapsed timers, but not transport handles.
+    // Rebind the matching orphaned completion instead of restarting its motion.
+    let scalar_matches = |track: &Option<CameraScalarTween>, target: Option<f32>| {
+        target.is_none_or(|target| track.as_ref().is_some_and(|track|
+            track.to == target && track.timer.duration() == duration && track.ease == ease))
+    };
+    let vector_matches = |track: &Option<CameraVectorTween>, target: Option<Vec3>| {
+        target.is_none_or(|target| track.as_ref().is_some_and(|track|
+            track.to == target && track.timer.duration() == duration && track.ease == ease))
+    };
+    if animation_id.is_some()
+        && scalar_matches(&tween.blur, blur_intensity)
+        && scalar_matches(&tween.zoom, zoom)
+        && vector_matches(&tween.offset, offset)
+        && vector_matches(&tween.rotation, rotation)
+        && (zoom.is_none() || tween.zoom_view_space == zoom_view_space)
+        && let Some(completion) = tween.completions.iter_mut().find(|completion|
+            completion.animation_id.is_none()
+                && completion.blur == blur_intensity.is_some()
+                && completion.zoom == zoom.is_some()
+                && completion.offset == offset.is_some()
+                && completion.rotation == rotation.is_some())
+    {
+        completion.animation_id = animation_id;
+        return;
+    }
     cancel_camera_completions(
         tween,
         blur_intensity.is_some(),
@@ -650,7 +612,7 @@ fn interpolate_zoom(from: f32, to: f32, progress: f32, view_space: bool) -> f32 
 
 pub(crate) fn animate_camera_transition(
     mut shared: Option<ResMut<crate::state::SceneSharedState>>,
-    canvas: Option<Res<HirakuCanvas>>,
+    canvas: crate::display::SceneCanvas,
     mut redraw: crate::redraw::Redraw,
     time: crate::scene::playback::StoryTime,
     mut animations: ResMut<AnimationState>,
@@ -685,16 +647,14 @@ pub(crate) fn animate_camera_transition(
         tick_camera_view(
             camera_state.view_mut(scope),
             timeline,
-            time.delta(),
+            time.transition_delta(),
             &mut animations,
         );
     }
 
     if changed && let Some(shared) = shared.as_mut() {
-        shared.0.camera = crate::state::CameraSnapshot {
-            views: camera_state.clone(),
-            timelines: tweens.clone(),
-        };
+        shared.0.camera.views = camera_state.clone();
+        shared.0.camera.timelines = tweens.clone();
     }
 
     // Each view contributes only to its own composition boundary. Changing a
@@ -710,8 +670,8 @@ pub(crate) fn animate_camera_transition(
             if matches!(scope, CameraEffectScope::Ui | CameraEffectScope::Canvas) {
                 layer.zoom *= view.zoom.max(0.01);
                 let size = canvas
-                    .as_ref()
-                    .map_or(Vec2::new(1920.0, 1080.0), |c| c.size.as_vec2())
+                    .output_size()
+                    .map_or(Vec2::new(1920.0, 1080.0), |size| size.as_vec2())
                     .max(Vec2::ONE);
                 if view.offset != Vec3::ZERO || view.rotation != Vec3::ZERO || view.zoom != 1.0 {
                     layer.view_transform = Vec4::new(
@@ -887,26 +847,6 @@ fn apply_scene_camera(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn stepped_shake_is_frame_rate_independent_and_returns_to_origin() {
-        let mut shake = super::CameraShake {
-            timer: Timer::from_seconds(0.4, TimerMode::Once),
-            amplitude: Vec2::new(15.0, 15.0),
-            interval: 0.05,
-            seed: 42,
-            animation_id: None,
-        };
-        assert_eq!(shake.displacement(), Vec2::ZERO);
-        shake.timer.tick(std::time::Duration::from_millis(60));
-        let a = shake.displacement();
-        shake.timer.tick(std::time::Duration::from_millis(20));
-        assert_eq!(a, shake.displacement());
-        assert!(a.abs().cmple(shake.amplitude).all());
-        shake.timer.tick(std::time::Duration::from_millis(30));
-        assert_ne!(a, shake.displacement());
-        shake.timer.tick(std::time::Duration::from_secs(1));
-        assert_eq!(shake.displacement(), Vec2::ZERO);
-    }
     #[test]
     fn view_scale_interpolates_visible_extent_not_magnification() {
         assert!((super::interpolate_zoom(1.0, 2.5, 0.5, true) - 1.0 / 0.7).abs() < 0.00001);

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 use bevy::{math::Vec2, prelude::Resource};
 use hiraku_script::hson;
@@ -11,61 +11,56 @@ use crate::{
 };
 
 #[derive(Clone, Debug, Default, Resource)]
-pub struct CharacterCatalog {
-    pub directory: Option<String>,
-    pub characters: BTreeMap<String, CharacterDefinition>,
+pub(crate) struct CharacterCatalog {
+    pub(crate) characters: BTreeMap<String, CharacterDefinition>,
 }
 
 #[derive(Clone, Debug)]
-pub struct CharacterDefinition {
-    pub name: String,
-    pub directory: String,
-    pub config_path: String,
+pub(crate) struct CharacterDefinition {
+    pub(crate) name: String,
     /// Named slots are assigned in declaration order so authored state changes
     /// have stable internal identities instead of relying on part names.
-    pub slots: BTreeMap<String, usize>,
-    pub parts: Vec<CharacterPartDefinition>,
-    pub expressions: BTreeMap<String, CharacterExpressionDefinition>,
-    pub basis: Vec<String>,
-    pub default_expression: Option<String>,
+    #[cfg(test)]
+    pub(crate) slots: BTreeMap<String, usize>,
+    pub(crate) parts: Vec<CharacterPartDefinition>,
+    pub(crate) expressions: BTreeMap<String, CharacterExpressionDefinition>,
+    pub(crate) basis: Vec<String>,
+    pub(crate) default_expression: Option<String>,
 }
 
 #[derive(Clone, Debug)]
-pub struct CharacterPartDefinition {
-    pub id: String,
-    pub slot: Option<usize>,
-    pub path: String,
+pub(crate) struct CharacterPartDefinition {
+    pub(crate) id: String,
+    pub(crate) slot: Option<usize>,
+    pub(crate) path: String,
     /// Loose multi-image characters are decoded only for CPU atlas assembly.
     pub(crate) pack_source: bool,
-    /// Catalog rectangle in `[left, top, width, height]` form, retained so
-    /// rendering can select the generated/declared atlas section.
-    pub atlas_rect: Option<[f32; 4]>,
-    pub offset: Vec2,
-    pub layer: f32,
-    pub rect: Option<[f32; 4]>,
-    pub mask: Option<CharacterMaskDefinition>,
-    pub blend: CharacterBlendMode,
-    pub color: [u8; 4],
+    pub(crate) offset: Vec2,
+    pub(crate) layer: f32,
+    pub(crate) rect: Option<[f32; 4]>,
+    pub(crate) mask: Option<CharacterMaskDefinition>,
+    pub(crate) blend: CharacterBlendMode,
+    pub(crate) color: [u8; 4],
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub enum CharacterMaskKind {
+pub(crate) enum CharacterMaskKind {
     Read,
     Write,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-pub struct CharacterMaskDefinition {
-    pub kind: CharacterMaskKind,
+pub(crate) struct CharacterMaskDefinition {
+    pub(crate) kind: CharacterMaskKind,
     #[serde(rename = "ref")]
-    pub reference: u8,
+    pub(crate) reference: u8,
     #[serde(default = "mask_visible")]
     /// Whether a writer also contributes its own color to the composition.
-    pub visible: bool,
+    pub(crate) visible: bool,
     #[serde(default)]
     /// Stencil tests source alpha; alpha coverage preserves soft mask edges.
-    pub coverage: CharacterMaskCoverage,
+    pub(crate) coverage: CharacterMaskCoverage,
 }
 
 fn mask_visible() -> bool {
@@ -74,7 +69,7 @@ fn mask_visible() -> bool {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub enum CharacterMaskCoverage {
+pub(crate) enum CharacterMaskCoverage {
     #[default]
     Stencil,
     Alpha,
@@ -93,21 +88,21 @@ impl Default for CharacterMaskDefinition {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub enum CharacterBlendMode {
+pub(crate) enum CharacterBlendMode {
     #[default]
     Normal,
     Multiply,
 }
 
 #[derive(Clone, Debug)]
-pub struct CharacterExpressionDefinition {
-    pub slot: Option<usize>,
-    pub parts: Vec<String>,
-    pub expressions: Vec<String>,
+pub(crate) struct CharacterExpressionDefinition {
+    pub(crate) slot: Option<usize>,
+    pub(crate) parts: Vec<String>,
+    pub(crate) expressions: Vec<String>,
 }
 
 impl CharacterDefinition {
-    pub fn parts_for_expressions(
+    pub(crate) fn parts_for_expressions(
         &self,
         expressions: &[String],
     ) -> Result<Vec<CharacterPartDefinition>, String> {
@@ -212,7 +207,7 @@ enum SelectionKey {
 }
 
 #[derive(Debug, Error)]
-pub enum CharacterCatalogError {
+pub(crate) enum CharacterCatalogError {
     #[error("failed to read character data: {0}")]
     Read(#[from] VfsError),
     #[error("failed to load texture data: {0}")]
@@ -296,7 +291,7 @@ enum CharacterExpressionFile {
     },
 }
 
-pub fn load_character_catalog(vfs: &HdpVfs) -> Result<CharacterCatalog, CharacterCatalogError> {
+pub(crate) fn load_character_catalog(vfs: &HdpVfs) -> Result<CharacterCatalog, CharacterCatalogError> {
     let Some(directory) = vfs.load_characters_dir_path()? else {
         return Ok(CharacterCatalog::default());
     };
@@ -330,7 +325,6 @@ pub fn load_character_catalog(vfs: &HdpVfs) -> Result<CharacterCatalog, Characte
             vfs,
             &textures,
             entry.name.clone(),
-            character_directory,
             config_path,
             config,
         )?;
@@ -338,7 +332,6 @@ pub fn load_character_catalog(vfs: &HdpVfs) -> Result<CharacterCatalog, Characte
     }
 
     Ok(CharacterCatalog {
-        directory: Some(directory),
         characters,
     })
 }
@@ -352,7 +345,6 @@ fn load_character_data_files(
         Ok(paths) => paths,
         Err(VfsError::NotFound(_)) => {
             return Ok(CharacterCatalog {
-                directory: Some(directory),
                 characters: BTreeMap::new(),
             });
         }
@@ -365,15 +357,10 @@ fn load_character_data_files(
     for path in paths {
         let source = vfs.read_text(&path)?;
         let data: CharacterDataFile = parse_hks_data(&path, &source)?;
-        let directory_path = Path::new(&path)
-            .parent()
-            .and_then(|path| path.to_str())
-            .unwrap_or_default();
         let definition = character_definition_from_config(
             vfs,
             textures,
             data.name.clone(),
-            directory_path.to_string(),
             path,
             data.config,
         )?;
@@ -386,7 +373,6 @@ fn load_character_data_files(
     }
 
     Ok(CharacterCatalog {
-        directory: Some(directory),
         characters,
     })
 }
@@ -395,7 +381,6 @@ fn character_definition_from_config(
     vfs: &HdpVfs,
     textures: &TextureCatalog,
     name: String,
-    directory: String,
     config_path: String,
     config: CharacterConfigFile,
 ) -> Result<CharacterDefinition, CharacterCatalogError> {
@@ -444,7 +429,6 @@ fn character_definition_from_config(
                     .and_then(|name| slots.get(name).copied()),
                 path,
                 pack_source: false,
-                atlas_rect: texture_rect,
                 offset: part
                     .offset
                     .map(|offset| Vec2::new(offset[0] as f32, offset[1] as f32))
@@ -502,8 +486,7 @@ fn character_definition_from_config(
 
     Ok(CharacterDefinition {
         name,
-        directory,
-        config_path,
+        #[cfg(test)]
         slots,
         parts,
         expressions,
@@ -641,7 +624,6 @@ mod tests {
             &vfs,
             &TextureCatalog::default(),
             "alice".into(),
-            "characters".into(),
             "characters/alice.char.hson".into(),
             config,
         )
@@ -675,7 +657,6 @@ mod tests {
             &vfs,
             &TextureCatalog::default(),
             "alice".into(),
-            "characters".into(),
             "characters/alice.char.hson".into(),
             config,
         )
@@ -752,8 +733,6 @@ mod tests {
     fn slot_expressions_preserve_the_other_basis_slots() {
         let definition = CharacterDefinition {
             name: "alice".to_string(),
-            directory: String::new(),
-            config_path: String::new(),
             slots: BTreeMap::from([("mouth".to_string(), 0), ("face".to_string(), 1)]),
             parts: [
                 "body",
@@ -768,7 +747,6 @@ mod tests {
                 slot: (id == "face_happy").then_some(1),
                 path: format!("{id}.png"),
                 pack_source: false,
-                atlas_rect: None,
                 offset: Vec2::ZERO,
                 layer: 0.0,
                 rect: None,

@@ -37,6 +37,7 @@ fn invalid(error: impl std::fmt::Display) -> io::Error {
 }
 
 impl EngineAudioSource {
+    /// Opens an in-memory container with the same decoder used by the Bevy loader.
     pub fn from_bytes(bytes: Vec<u8>) -> io::Result<Self> {
         if bytes.starts_with(b"OggS") {
             let mut reader = ogg::PacketReader::new(Cursor::new(&bytes));

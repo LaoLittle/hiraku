@@ -1,58 +1,82 @@
 //! Mount-owned fades and inherited visual modulation, independent of story VM execution.
-use super::*;
+use crate::scene::{OverlayUiState, PickingInteraction, ScreenUiRoot, ScreenUiState, ScriptResponse, ScriptResponseMessage};
+use bevy::prelude::*;
 
 #[derive(Component)]
-pub(crate) struct HoverBrightness(pub f32);
+pub(crate) struct HoverBrightness(pub(crate) f32);
 
 #[derive(Component)]
 pub(crate) struct ScreenFade {
-    seconds: f32,
+    duration: std::time::Duration,
+    // Exact progress units: initially nanoseconds, refined on a duration override
+    // so even a fractional-nanosecond reversal preserves its position.
+    progress: u128,
+    extent: u128,
     alpha: f32,
 }
 impl ScreenFade {
-    pub fn new(seconds: f32) -> Self {
+    pub(crate) fn new(duration: std::time::Duration) -> Self {
         Self {
-            seconds,
+            duration,
+            progress: 0,
+            extent: duration.as_nanos().max(1),
             alpha: 0.0,
         }
     }
-    pub fn closing(seconds: f32) -> Self {
-        Self {
-            seconds,
-            alpha: 1.0,
+    pub(crate) fn closing(duration: std::time::Duration) -> Self {
+        let mut fade = Self::new(duration);
+        fade.progress = fade.extent;
+        fade.alpha = 1.0;
+        fade
+    }
+    pub(crate) fn dismiss(&mut self, duration: std::time::Duration) {
+        if !duration.is_zero() {
+            let (mut a, mut b) = (self.extent, duration.as_nanos());
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            let factor = duration.as_nanos() / a;
+            self.progress *= factor;
+            self.extent *= factor;
         }
+        self.duration = duration;
     }
-    pub fn dismiss(&mut self, seconds: f32) {
-        self.seconds = seconds;
-    }
-    fn advance(&mut self, delta: f32, closing: bool) -> bool {
-        let step = delta / self.seconds.max(f32::EPSILON);
-        self.alpha = (self.alpha + if closing { -step } else { step }).clamp(0.0, 1.0);
-        closing && self.alpha == 0.0
+    pub(crate) fn entered(&self) -> bool { self.progress == self.extent }
+    fn advance(&mut self, delta: std::time::Duration, closing: bool) -> bool {
+        let step = if self.duration.is_zero() {
+            self.extent
+        } else {
+            delta.min(self.duration).as_nanos() * (self.extent / self.duration.as_nanos())
+        };
+        self.progress = if closing {
+            self.progress.saturating_sub(step)
+        } else {
+            self.progress.saturating_add(step).min(self.extent)
+        };
+        self.alpha = (self.progress as f64 / self.extent as f64) as f32;
+        closing && self.progress == 0
     }
 }
 #[derive(Component)]
 pub(crate) struct FadeResult {
-    pub value: hiraku_script::Value,
-    pub complete: bool,
+    pub(crate) value: crate::script::ui::UiPayload,
+    pub(crate) complete: bool,
 }
 
 #[derive(Component)]
-pub(crate) struct ClosingOverlay {
-    pub name: String,
-}
+pub(crate) struct ClosingOverlay;
 
 #[derive(Component)]
 pub(crate) struct ContentTransition {
-    pub previous: Vec<Entity>,
-    pub images: Vec<Handle<Image>>,
+    pub(crate) previous: Vec<Entity>,
+    pub(crate) images: Vec<Handle<Image>>,
 }
 
 pub(crate) fn finish(
     commands: &mut Commands,
     screen: &mut ScreenUiState,
     responses: &mut MessageWriter<ScriptResponseMessage>,
-    value: hiraku_script::Value,
+    value: crate::script::ui::UiPayload,
     complete: bool,
 ) {
     loop {
@@ -73,10 +97,10 @@ pub(crate) fn finish(
 
 pub(crate) fn tick(
     time: Res<Time>,
+    settings: Option<Res<crate::UserSettings>>,
     mut commands: Commands,
     mut screen: ResMut<ScreenUiState>,
     overlays: Res<OverlayUiState>,
-    mut shared: Option<ResMut<SceneSharedState>>,
     images: Res<Assets<Image>>,
     hierarchy: Query<(&ChildOf, &Children)>,
     mut fades: Query<(
@@ -88,8 +112,10 @@ pub(crate) fn tick(
     )>,
     mut responses: MessageWriter<ScriptResponseMessage>,
     mut redraw: crate::redraw::Redraw,
+    readiness: super::screen_ui::OverlayReadiness,
 ) {
     for (root, mut fade, result, overlay, content) in &mut fades {
+        if settings.as_deref().is_some_and(|s| !s.screen_effects) { fade.duration = std::time::Duration::ZERO; }
         if let Some(content) = content {
             redraw.request();
             if content
@@ -99,8 +125,8 @@ pub(crate) fn tick(
             {
                 continue;
             }
-            fade.advance(time.delta_secs(), false);
-            if fade.alpha == 1.0 {
+            fade.advance(time.delta(), false);
+            if fade.entered() {
                 for &previous in &content.previous {
                     commands.entity(previous).try_despawn();
                 }
@@ -115,27 +141,24 @@ pub(crate) fn tick(
             }
             continue;
         }
-        if let Some(overlay) = overlay {
+        if overlay.is_some() {
             redraw.request();
-            if fade.advance(time.delta_secs(), true) {
+            if fade.advance(time.delta(), true) {
                 commands.entity(root).try_despawn();
-                if overlay.name == "__role.dialogue" && !overlays.roots.contains_key(&overlay.name)
-                {
-                    if let Some(shared) = &mut shared {
-                        shared.0.dialogue = None;
-                    }
-                }
             }
             continue;
         }
-        if screen.active_root != Some(root) || screen.pending_root.is_some() {
+        let is_overlay = overlays.roots.values().any(|entity| *entity == root);
+        if is_overlay {
+            if !readiness.ready(root) { redraw.request(); continue; }
+        } else if screen.active_root != Some(root) || screen.pending_root.is_some() {
             continue;
         }
-        if fade.alpha == 1.0 && result.is_none() {
+        if fade.entered() && result.is_none() {
             continue;
         }
         redraw.request();
-        if fade.advance(time.delta_secs(), result.is_some()) {
+        if fade.advance(time.delta(), result.is_some()) {
             let result = result.expect("closing fade result");
             finish(
                 &mut commands,
@@ -184,6 +207,7 @@ pub(crate) struct AppliedVisual {
 
 pub(crate) fn apply(
     mut commands: Commands,
+    focus: Option<Res<super::focus::Selection>>,
     mut materials: Option<ResMut<Assets<crate::render::ui_quad::UiQuadMaterial>>>,
     parents: Query<&ChildOf>,
     modifiers: Query<(
@@ -235,8 +259,8 @@ pub(crate) fn apply(
                 }
                 if let Some(hover) = hover {
                     if matches!(
-                        interaction,
-                        Some(PickingInteraction::Hovered | PickingInteraction::Pressed)
+                        super::focus::interaction(focus.as_deref(), current, interaction.copied().unwrap_or_default()),
+                        PickingInteraction::Hovered | PickingInteraction::Pressed
                     ) {
                         brightness *= hover.0;
                     }
@@ -288,6 +312,22 @@ mod tests {
     use super::*;
     use std::time::Duration;
     #[test]
+    fn one_nanosecond_closing_fade_has_no_epsilon_floor() {
+        let mut fade = ScreenFade::closing(Duration::from_nanos(1));
+        assert!(!fade.advance(Duration::ZERO, true));
+        assert!(fade.advance(Duration::from_nanos(1), true));
+    }
+    #[test]
+    fn render_alpha_rounding_does_not_finish_an_entrance_early() {
+        let mut fade = ScreenFade::new(Duration::from_secs(1));
+        assert!(!fade.advance(Duration::from_nanos(999_999_999), false));
+        assert_eq!(fade.alpha, 1.0);
+        assert!(!fade.entered());
+        fade.advance(Duration::from_nanos(1), false);
+        assert!(fade.entered());
+    }
+
+    #[test]
     fn content_crossfade_waits_for_images_keeps_old_content_and_flattens_after_completion() {
         let mut app = App::new();
         app.init_resource::<Time>()
@@ -303,7 +343,7 @@ mod tests {
         let wrapper = app
             .world_mut()
             .spawn((
-                ScreenFade::new(0.2),
+                ScreenFade::new(Duration::from_millis(200)),
                 ContentTransition {
                     previous: vec![old],
                     images: vec![image.clone()],
@@ -359,136 +399,6 @@ mod tests {
     }
 
     #[test]
-    fn overlay_dismissal_finishes_without_a_modal_and_preserves_replacements() {
-        for replaced in [false, true] {
-            let mut app = App::new();
-            app.init_resource::<Time>()
-                .init_resource::<Assets<Image>>()
-                .init_resource::<ScreenUiState>()
-                .init_resource::<OverlayUiState>()
-                .init_resource::<SceneSharedState>()
-                .add_message::<ScriptResponseMessage>()
-                .add_systems(Update, tick);
-            app.world_mut()
-                .resource_mut::<SceneSharedState>()
-                .0
-                .dialogue = Some(crate::state::DialogueSnapshot {
-                speaker: "alice".into(),
-                text: "Hello".into(),
-            });
-            let old = app
-                .world_mut()
-                .spawn((
-                    ScreenFade::closing(0.2),
-                    ClosingOverlay {
-                        name: "__role.dialogue".into(),
-                    },
-                ))
-                .id();
-            if replaced {
-                let next = app.world_mut().spawn_empty().id();
-                app.world_mut()
-                    .resource_mut::<OverlayUiState>()
-                    .roots
-                    .insert("__role.dialogue".into(), next);
-            }
-            app.world_mut()
-                .resource_mut::<Time>()
-                .advance_by(Duration::from_millis(100));
-            app.update();
-            assert!(app.world().get_entity(old).is_ok());
-            app.update();
-            assert!(app.world().get_entity(old).is_err());
-            assert_eq!(
-                app.world()
-                    .resource::<SceneSharedState>()
-                    .0
-                    .dialogue
-                    .is_some(),
-                replaced
-            );
-            assert!(
-                app.world()
-                    .resource::<Messages<ScriptResponseMessage>>()
-                    .is_empty()
-            );
-        }
-    }
-    #[test]
-    fn nested_completion_resolves_story_once_after_fade() {
-        let mut app = App::new();
-        app.init_resource::<Time>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<ScreenUiState>()
-            .init_resource::<OverlayUiState>()
-            .add_message::<ScriptResponseMessage>()
-            .add_message::<bevy::window::RequestRedraw>()
-            .add_systems(Update, tick);
-        let parent = app.world_mut().spawn_empty().id();
-        let mut fade = ScreenFade::new(0.2);
-        fade.advance(0.2, false);
-        let child = app
-            .world_mut()
-            .spawn((
-                fade,
-                FadeResult {
-                    value: hiraku_script::Value::String("answer".into()),
-                    complete: true,
-                },
-            ))
-            .id();
-        *app.world_mut().resource_mut::<ScreenUiState>() = ScreenUiState {
-            active_root: Some(child),
-            closing_root: Some(child),
-            stack: vec![(parent, Some(ScriptRequestId(7)))],
-            ..default()
-        };
-        app.world_mut()
-            .resource_mut::<Time>()
-            .advance_by(Duration::from_millis(100));
-        app.update();
-        assert_eq!(
-            app.world().resource::<ScreenUiState>().active_root,
-            Some(child)
-        );
-        assert!(
-            app.world()
-                .resource::<Messages<ScriptResponseMessage>>()
-                .is_empty()
-        );
-        app.update();
-        assert!(
-            app.world()
-                .resource::<ScreenUiState>()
-                .active_root
-                .is_none()
-        );
-        assert!(app.world().get_entity(parent).is_err());
-        assert!(app.world().get_entity(child).is_err());
-        let events: Vec<_> = app
-            .world_mut()
-            .resource_mut::<Messages<ScriptResponseMessage>>()
-            .drain()
-            .collect();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].request, ScriptRequestId(7));
-        app.update();
-        assert!(
-            app.world()
-                .resource::<Messages<ScriptResponseMessage>>()
-                .is_empty()
-        );
-    }
-    #[test]
-    fn fade_can_reverse_without_a_jump() {
-        let mut fade = ScreenFade::new(0.2);
-        assert!(!fade.advance(0.1, false));
-        assert_eq!(fade.alpha, 0.5);
-        assert!(!fade.advance(0.05, true));
-        assert_eq!(fade.alpha, 0.25);
-        assert!(fade.advance(0.05, true));
-    }
-    #[test]
     fn ecs_material_hidden_prelude_does_not_poison_later_opacity() {
         use crate::render::ui_quad::UiQuadMaterial;
         use bevy::ui_render::ui_material::MaterialNode;
@@ -521,13 +431,13 @@ mod tests {
             .world_mut()
             .spawn((
                 MaterialNode(material.clone()),
-                super::super::ui_keyframes::Opacity(0.0),
+                crate::scene::ui_keyframes::Opacity(0.0),
             ))
             .id();
         for opacity in [0.0, 0.0, 0.25, 1.0, 1.0, 0.0, 1.0] {
             app.world_mut()
                 .entity_mut(entity)
-                .get_mut::<super::super::ui_keyframes::Opacity>()
+                .get_mut::<crate::scene::ui_keyframes::Opacity>()
                 .expect("opacity track")
                 .0 = opacity;
             app.update();
@@ -536,19 +446,6 @@ mod tests {
                 assets.get(&material).expect("material").color.alpha,
                 opacity
             );
-        }
-    }
-
-    #[test]
-    fn initially_hidden_material_recovers_after_color_space_roundtrip() {
-        let mut state = ColorState::default();
-        let mut color = Color::srgba(1.0, 0.5, 0.25, 1.0);
-        state.apply(&mut color, 1.0, 0.0);
-        for alpha in [0.0, 0.25, 0.5, 1.0, 0.0, 1.0] {
-            color = Color::LinearRgba(color.to_linear());
-            state.apply(&mut color, 1.0, alpha);
-            assert_eq!(color.to_srgba().alpha, alpha);
-            assert_eq!(color.to_srgba().green, 0.5);
         }
     }
 

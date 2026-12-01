@@ -47,7 +47,7 @@ pub(super) fn sync(
     mut commands: Commands,
     shared: Res<crate::state::SceneSharedState>,
     stage: Res<super::runtime::StageRuntime>,
-    canvas: Res<crate::HirakuCanvas>,
+    canvas: crate::display::SceneCanvas,
     mut images: ResMut<Assets<Image>>,
     mut rendered: ResMut<StageViews>,
     primary: Query<
@@ -139,7 +139,7 @@ pub(super) fn sync(
             preset,
             camera_state
                 .as_ref()
-                .map(|state| state.view(crate::script::CameraEffectScope::World)),
+                .map(|state| state.view(crate::script::story::CameraEffectScope::World)),
         );
         if let Some(shake) = &view.shake {
             pose.translation += pose.rotation * shake.offset();
@@ -319,13 +319,13 @@ mod tests {
 
     #[test]
     fn stage_zoom_uses_authored_lens_without_accumulation() {
-        let mut preset = super::super::StageCamera {
-            pose: super::super::StageCameraPose::Fixed(super::super::StagePose {
+        let mut preset = crate::stage::definition::StageCamera {
+            pose: crate::stage::definition::StageCameraPose::Fixed(crate::stage::definition::StagePose {
                 position: (0.0, 0.0, 10.0),
                 rotation: (0.0, 0.0, 0.0),
                 scale: (1.0, 1.0, 1.0),
             }),
-            projection: super::super::StageProjection::Perspective {
+            projection: crate::stage::definition::StageProjection::Perspective {
                 fov: 48.0,
                 near: 0.1,
                 far: 1000.0,
@@ -341,7 +341,7 @@ mod tests {
             };
             assert!((lens.fov.to_degrees() - 24.0).abs() < 0.0001);
         }
-        preset.projection = super::super::StageProjection::Orthographic {
+        preset.projection = crate::stage::definition::StageProjection::Orthographic {
             height: 12.0,
             near: 0.1,
             far: 1000.0,
