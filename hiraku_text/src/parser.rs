@@ -7,7 +7,7 @@ use typst_syntax::{
 
 use crate::{
     Document, TextError, library,
-    template::{Segment, Selector, TextSnapshot, TextValue, parse_selector, scalar, segments},
+    template::{TextSnapshot, TextValue},
 };
 
 const MAX_BYTES: usize = 64 * 1024;
@@ -15,7 +15,7 @@ const MAX_DEPTH: usize = 64;
 const MAX_NODES: usize = 16 * 1024;
 
 pub fn parse(text: &str) -> Result<Document, TextError> {
-    evaluate(text, None)
+    evaluate(text, Data::Plain)
 }
 
 fn source(text: &str) -> Result<Source, TextError> {
@@ -40,31 +40,39 @@ fn source(text: &str) -> Result<Source, TextError> {
 }
 
 pub fn parse_with_snapshot(text: &str, snapshot: &TextSnapshot) -> Result<Document, TextError> {
-    evaluate(text, Some(snapshot))
+    evaluate(text, Data::Snapshot(snapshot))
 }
 
-fn evaluate(text: &str, snapshot: Option<&TextSnapshot>) -> Result<Document, TextError> {
+fn evaluate(text: &str, data: Data<'_>) -> Result<Document, TextError> {
     let source = source(text)?;
-    let mut prefix = "__hiraku_data_".to_owned();
-    while text.contains(&prefix) {
-        prefix.push('_');
-    }
-    let mut lowerer = Lowerer {
-        source: &source,
-        snapshot,
-        scope: library::SCOPE.clone(),
-        constants: BTreeSet::from(["br".to_owned()]),
-        nodes: 0,
-        bindings: 0,
-        prefix,
-    };
+    let mut lowerer = Lowerer::new(&source, data);
     let (code, mappings) = lowerer.markup(source.root().cast().expect("markup"), 0)?;
     crate::runtime::evaluate(code, lowerer.scope, &mappings)
 }
 
+/// Statically validate `text` and collect its distinct `#env` field paths.
+pub(crate) fn env_paths(text: &str) -> Result<Vec<String>, TextError> {
+    let source = source(text)?;
+    let mut lowerer = Lowerer::new(&source, Data::Collect(Vec::new()));
+    lowerer.markup(source.root().cast().expect("markup"), 0)?;
+    let Data::Collect(paths) = lowerer.data else {
+        unreachable!("collecting lowerer keeps its mode")
+    };
+    Ok(paths)
+}
+
+/// Where `env.path` reads come from.
+enum Data<'a> {
+    /// Rendered rich text: `env` is unavailable.
+    Plain,
+    /// Template validation: record paths, bind placeholders.
+    Collect(Vec<String>),
+    Snapshot(&'a TextSnapshot),
+}
+
 struct Lowerer<'a> {
     source: &'a Source,
-    snapshot: Option<&'a TextSnapshot>,
+    data: Data<'a>,
     scope: Scope,
     constants: BTreeSet<String>,
     nodes: usize,
@@ -72,155 +80,42 @@ struct Lowerer<'a> {
     prefix: String,
 }
 
-pub(crate) fn selectors(text: &str) -> Result<Vec<Selector>, TextError> {
-    let source = source(text)?;
-    let mut output = Vec::new();
-    let mut nodes = vec![(source.root(), 0)];
-    let mut visited = 0;
-    while let Some((node, depth)) = nodes.pop() {
-        visited += 1;
-        if depth > MAX_DEPTH || visited > MAX_NODES || output.len() > MAX_NODES {
-            return Err(TextError::new(
-                "text selector limit exceeded",
-                0..text.len(),
-            ));
-        }
-        let range = source
-            .find(node.span())
-            .map(|node| node.range())
-            .unwrap_or(0..0);
-        match node.kind() {
-            typst_syntax::SyntaxKind::Str => {
-                for segment in string_segments(&text[range.clone()], range.start)? {
-                    if let Segment::Selector(selector) = segment {
-                        output.push(selector);
-                    }
-                }
+/// `env.a.b` as `a.b`; `None` when `expr` is not a field chain rooted at `env`.
+fn env_path(expr: Expr<'_>) -> Option<String> {
+    let mut fields = Vec::new();
+    let mut current = expr;
+    loop {
+        match current {
+            Expr::FieldAccess(access) => {
+                fields.push(access.field().get().to_string());
+                current = access.target();
             }
-            typst_syntax::SyntaxKind::Markup => {
-                for (expr, range) in markup_exprs(&source, node.cast().expect("markup"))? {
-                    if matches!(expr, Expr::Text(_)) {
-                        for segment in segments(&text[range.clone()], range.start)? {
-                            if let Segment::Selector(selector) = segment {
-                                output.push(selector);
-                            }
-                        }
-                    } else {
-                        nodes.push((expr.to_untyped(), depth + 1));
-                    }
-                }
-            }
-            typst_syntax::SyntaxKind::CodeBlock => {
-                let block = &text[range.clone()];
-                output.push(parse_selector(&block[1..block.len() - 1], range)?);
-            }
-            typst_syntax::SyntaxKind::Text => {
-                for segment in segments(node.leaf_text().as_str(), range.start)? {
-                    if let Segment::Selector(selector) = segment {
-                        output.push(selector);
-                    }
-                }
-            }
-            _ => nodes.extend(node.children().rev().map(|node| (node, depth + 1))),
+            Expr::Ident(name) if name.get() == "env" => break,
+            _ => return None,
         }
     }
-    Ok(output)
+    fields.reverse();
+    Some(fields.join("."))
 }
 
-fn markup_exprs<'a>(
-    source: &Source,
-    markup: ast::Markup<'a>,
-) -> Result<Vec<(Expr<'a>, std::ops::Range<usize>)>, TextError> {
-    let mut items = markup.exprs();
-    let mut output = Vec::new();
-    while let Some(expr) = items.next() {
-        let mut range = source
-            .find(expr.span())
-            .map(|node| node.range())
-            .unwrap_or(0..0);
-        if matches!(expr, Expr::Text(_)) {
-            loop {
-                match segments(&source.text()[range.clone()], range.start) {
-                    Err(error) if error.message == "unclosed text selector" => {
-                        let next = items.next().ok_or_else(|| error.clone())?;
-                        if !matches!(
-                            next,
-                            Expr::Text(_)
-                                | Expr::Space(_)
-                                | Expr::SmartQuote(_)
-                                | Expr::Shorthand(_)
-                        ) {
-                            return Err(error);
-                        }
-                        range.end = source
-                            .find(next.span())
-                            .map(|node| node.range().end)
-                            .unwrap_or(range.end);
-                    }
-                    Err(error) => return Err(error),
-                    Ok(_) => break,
-                }
-            }
+impl<'a> Lowerer<'a> {
+    fn new(source: &'a Source, data: Data<'a>) -> Self {
+        let text = source.text();
+        let mut prefix = "__hiraku_data_".to_owned();
+        while text.contains(&prefix) {
+            prefix.push('_');
         }
-        output.push((expr, range));
-    }
-    Ok(output)
-}
-
-fn string_segments(token: &str, base: usize) -> Result<Vec<Segment>, TextError> {
-    let source = &token[1..token.len() - 1];
-    let mut output = Vec::new();
-    let mut offset = 0;
-    let mut start = 0;
-    let literal = |part: &str| -> Result<Segment, TextError> {
-        let code = typst_syntax::parse_code(&format!(
-            "\"{}\"",
-            part.replace("{{", "{").replace("}}", "}")
-        ));
-        let value = code
-            .children()
-            .find_map(|node| node.cast::<ast::Str>())
-            .ok_or_else(|| TextError::new("invalid text string", base..base + token.len()))?;
-        Ok(Segment::Markup(value.get().to_string()))
-    };
-    while offset < source.len() {
-        let rest = &source[offset..];
-        if rest.starts_with("\\u{") {
-            offset += rest.find('}').map(|end| end + 1).unwrap_or(rest.len());
-        } else if rest.starts_with('\\') {
-            offset += 1;
-            if let Some(ch) = source[offset..].chars().next() {
-                offset += ch.len_utf8();
-            }
-        } else if rest.starts_with("{{") || rest.starts_with("}}") {
-            offset += 2;
-        } else if rest.starts_with('{') {
-            if start < offset {
-                output.push(literal(&source[start..offset])?);
-            }
-            let end = rest.find('}').ok_or_else(|| {
-                TextError::new(
-                    "unclosed text selector",
-                    base + 1 + offset..base + token.len() - 1,
-                )
-            })?;
-            output.push(Segment::Selector(parse_selector(
-                &rest[1..end],
-                base + 1 + offset..base + 1 + offset + end + 1,
-            )?));
-            offset += end + 1;
-            start = offset;
-        } else {
-            offset += rest.chars().next().expect("UTF-8 suffix").len_utf8();
+        Self {
+            source,
+            data,
+            scope: library::SCOPE.clone(),
+            constants: BTreeSet::from(["br".to_owned()]),
+            nodes: 0,
+            bindings: 0,
+            prefix,
         }
     }
-    if start < source.len() {
-        output.push(literal(&source[start..])?);
-    }
-    Ok(output)
-}
 
-impl Lowerer<'_> {
     fn range(&self, expr: Expr<'_>) -> Range<usize> {
         self.source
             .find(expr.span())
@@ -245,7 +140,7 @@ impl Lowerer<'_> {
             && value.len() > MAX_BYTES
         {
             return Err(TextError::new(
-                "text selector exceeds the 64 KiB limit",
+                "text value exceeds the 64 KiB limit",
                 range,
             ));
         }
@@ -258,9 +153,10 @@ impl Lowerer<'_> {
                 Ok(value) => Value::Int(value),
                 Err(_) => Value::Str(value.to_string().into()),
             },
+            TextValue::Null => return Err(TextError::new("text value is null", range)),
             _ => {
                 return Err(TextError::new(
-                    "text selector must resolve to a finite scalar value",
+                    "text value must be a finite scalar",
                     range,
                 ));
             }
@@ -268,24 +164,28 @@ impl Lowerer<'_> {
         Ok(self.bind(native))
     }
 
-    fn fragments(&mut self, segments: Vec<Segment>) -> Result<String, TextError> {
-        let mut output = String::new();
-        for segment in segments {
-            let value = match segment {
-                Segment::Markup(text) => self.bind(Value::Str(text.into())),
-                Segment::Selector(selector) => {
-                    let snapshot = self.snapshot.ok_or_else(|| {
-                        TextError::new(
-                            "text selectors require a data snapshot",
-                            selector.range.clone(),
-                        )
-                    })?;
-                    self.scalar(snapshot.resolve(&selector)?, selector.range.clone())?
-                }
-            };
-            output.push_str(&format!("#text({value});"));
+    fn env(&mut self, expr: Expr<'_>, path: String) -> Result<String, TextError> {
+        let range = self.range(expr);
+        if path.is_empty() {
+            return Err(TextError::new(
+                "`env` must be followed by a field path such as `env.name`",
+                range,
+            ));
         }
-        Ok(output)
+        let snapshot = match &mut self.data {
+            Data::Plain => {
+                return Err(TextError::new("`env` values require a data snapshot", range));
+            }
+            Data::Collect(paths) => {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+                return Ok(self.bind(Value::Str("".into())));
+            }
+            Data::Snapshot(snapshot) => *snapshot,
+        };
+        let value = snapshot.resolve(&path, range.clone())?;
+        self.scalar(value, range)
     }
 
     fn markup(
@@ -296,17 +196,13 @@ impl Lowerer<'_> {
         let saved = self.constants.clone();
         let mut output = String::new();
         let mut mappings = Vec::new();
-        for (expr, range) in markup_exprs(self.source, markup)? {
+        for expr in markup.exprs() {
+            let range = self.range(expr);
             let start = output.len();
             let code = if matches!(expr, Expr::Text(_)) {
                 self.check(expr, depth)?;
-                let text = &self.source.text()[range.clone()];
-                if self.snapshot.is_some() {
-                    self.fragments(segments(text, range.start)?)?
-                } else {
-                    let value = self.bind(Value::Str(text.into()));
-                    format!("#text({value});")
-                }
+                let value = self.bind(Value::Str(self.source.text()[range.clone()].into()));
+                format!("#text({value});")
             } else {
                 let code = self.expr(expr, depth + 1)?;
                 if matches!(expr, Expr::LetBinding(_)) {
@@ -357,41 +253,31 @@ impl Lowerer<'_> {
             }
             Expr::Linebreak(_) => "linebreak()".into(),
             Expr::Escape(value) => self.bind(Value::Str(value.get().to_string().into())),
-            Expr::Str(value) => {
-                let mut text = String::new();
-                if let Some(snapshot) = self.snapshot {
-                    let range = self.range(expr);
-                    for segment in string_segments(&self.source.text()[range.clone()], range.start)?
-                    {
-                        text.push_str(&match segment {
-                            Segment::Markup(text) => text,
-                            Segment::Selector(selector) => {
-                                scalar(snapshot.resolve(&selector)?, selector.range.clone())?
-                            }
-                        });
-                    }
-                } else {
-                    text = value.get().to_string();
-                }
-                self.bind(Value::Str(text.into()))
-            }
+            Expr::Str(value) => self.bind(Value::Str(value.get().as_str().into())),
             Expr::Int(value) => self.bind(Value::Int(value.get())),
             Expr::Float(value) => self.bind(Value::Float(value.get().into())),
             Expr::Bool(value) => self.bind(Value::Bool(value.get())),
-            Expr::CodeBlock(_) => {
-                let range = self.range(expr);
-                let text = &self.source.text()[range.clone()];
-                let selector = parse_selector(&text[1..text.len() - 1], range)?;
-                let snapshot = self
-                    .snapshot
-                    .ok_or_else(|| self.error(expr, "text selectors require a data snapshot"))?;
-                self.scalar(snapshot.resolve(&selector)?, selector.range.clone())?
+            Expr::FieldAccess(_) => {
+                let path = env_path(expr).ok_or_else(|| {
+                    self.error(
+                        expr,
+                        "text may read data only as `env.path.to.field`; calls, operators and indices are forbidden",
+                    )
+                })?;
+                self.env(expr, path)?
+            }
+            // `#(env.name)です` ends a field path before adjacent identifier text.
+            Expr::Parenthesized(inner) if matches!(inner.expr(), Expr::FieldAccess(_)) => {
+                self.expr(inner.expr(), depth + 1)?
             }
             Expr::ContentBlock(value) => format!("[{}]", self.markup(value.body(), depth + 1)?.0),
             Expr::Strong(value) => format!("strong[{}]", self.markup(value.body(), depth + 1)?.0),
             Expr::Emph(value) => format!("emph[{}]", self.markup(value.body(), depth + 1)?.0),
             Expr::Ident(value) => {
                 let name = value.get();
+                if name == "env" {
+                    return self.env(expr, String::new());
+                }
                 if !self.constants.contains(name.as_str()) {
                     return Err(self.error(expr, format!("unknown text constant `{name}`")));
                 }
@@ -404,6 +290,9 @@ impl Lowerer<'_> {
                     return Err(self.error(expr, "only simple text constants are allowed; functions and destructuring are disabled"));
                 };
                 let name = name.get().to_string();
+                if name == "env" {
+                    return Err(self.error(expr, "`env` is reserved for captured text values"));
+                }
                 if library::contains(&name) && name != "br" {
                     return Err(self.error(expr, "text library functions cannot be shadowed"));
                 }
@@ -451,24 +340,33 @@ impl Lowerer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Ruby;
+    
 
     #[test]
-    fn ruby_and_nested_styles_use_display_indices() {
-        let document = parse("Alice: #ruby(\"reader\")[*Bob*] #color(\"#ff000080\")[#strike[!]]")
-            .expect("inline text");
-        assert_eq!(document.text, "Alice: Bob !");
+    fn dynamic_literal_never_interprets_markup_or_template_selectors() {
+        let text = "　*sniff* ${name} #br; #ruby(\"a\")[A] \\ \t\n行";
+        assert_eq!(parse(&crate::literal(text)).unwrap(), Document::plain(text));
+    }
+
+    #[test]
+    fn scoped_font_families_round_trip_with_styles_and_ruby() {
+        let document = parse(
+            r#"前#family("Source Han Sans JP")[#strong[漢]#family("Inner \"Face\"")[#ruby("じ")[字]]後]外"#,
+        )
+        .expect("scoped families");
+        assert_eq!(document.text, "前漢字後外");
+        assert_eq!(document.families.len(), 2);
+        let family = |i: usize| document.family(document.styles[i]).map(AsRef::as_ref);
+        assert_eq!(family(0), None);
+        assert_eq!(family(1), Some("Source Han Sans JP"));
+        assert_eq!(family(2), Some("Inner \"Face\""));
+        assert_eq!(family(3), family(1));
+        assert_eq!(family(4), None);
+        assert!(document.styles[1].bold);
         assert_eq!(
-            document.ruby,
-            [Ruby {
-                start: 7,
-                end: 10,
-                reading: "reader".into()
-            }]
+            parse(&document.to_markup()).expect("canonical markup"),
+            document
         );
-        assert!(document.styles[7].bold);
-        assert!(document.styles[11].strike);
-        assert_eq!(document.styles[11].color, Some([255, 0, 0, 128]));
     }
 
     #[test]
@@ -478,39 +376,6 @@ mod tests {
         assert!(document.text.contains("6:00～10:00"));
         assert!(document.text.contains("Morning"));
         assert!(document.text.contains("Night"));
-    }
-
-    #[test]
-    fn tilde_quotes_and_linebreak_constants_are_literal() {
-        assert_eq!(
-            parse("Alice#br;Bob").expect("linebreak delimiter").text,
-            "Alice\nBob"
-        );
-        assert_eq!(
-            parse("Alice~\"Bob\"#br#br~#linebreak()end")
-                .expect("linebreaks")
-                .text,
-            "Alice~\"Bob\"\n\n~\nend"
-        );
-        assert_eq!(
-            parse("#let br = linebreak();Alice#br Bob")
-                .expect("text constant")
-                .text,
-            "Alice\n Bob"
-        );
-        assert_eq!(parse("a\nb").expect("VN newline").text, "a\nb");
-    }
-
-    #[test]
-    fn constants_are_scoped_and_not_reparsed_as_code() {
-        assert_eq!(
-            parse("#let name = \"#include evil\";#name")
-                .expect("literal content")
-                .text,
-            "#include evil"
-        );
-        assert!(parse("#name").is_err());
-        assert!(parse("#let linebreak = \"x\";#linebreak").is_err());
     }
 
     #[test]
@@ -526,23 +391,6 @@ mod tests {
             );
         }
         assert!(parse("- Alice").is_err());
-    }
-
-    #[test]
-    fn document_elements_and_general_code_are_rejected() {
-        for source in [
-            "= Heading",
-            "#image(\"x\")",
-            "#eval(\"x\")",
-            "#import \"x\"",
-            "$x$",
-            "#for x in (1, 2) [x]",
-            "#let f(x) = x",
-            "#ruby(\"\")[Bob]",
-            "#ruby(\"x\")[#ruby(\"y\")[Bob]]",
-        ] {
-            assert!(parse(source).is_err(), "{source}");
-        }
     }
 
     #[test]

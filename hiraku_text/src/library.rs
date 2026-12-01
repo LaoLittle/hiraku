@@ -23,16 +23,47 @@ pub(crate) struct ColorElem {
     pub body: Content,
 }
 
+#[elem]
+pub(crate) struct FamilyElem {
+    #[required]
+    pub name: Str,
+    #[required]
+    pub body: Content,
+}
+
+/// A print-layout return, not a character in the underlying text.
+#[elem]
+pub(crate) struct LayoutBreakElem {
+    #[required]
+    pub count: i64,
+}
+
+#[elem]
+pub(crate) struct CompactElem {
+    #[required]
+    pub body: Content,
+}
+
+#[elem]
+pub(crate) struct SingleLineElem {
+    #[required]
+    pub body: Content,
+}
+
 pub(crate) static SCOPE: LazyLock<Scope> = LazyLock::new(|| {
     let mut scope = Scope::deduplicating();
     scope.define_func::<text>();
     scope.define_func::<ruby>();
     scope.define_func::<color>();
+    scope.define_func::<family>();
     scope.define_func::<strong>();
     scope.define_func::<emph>();
     scope.define_func::<strike>();
     scope.define_func::<underline>();
     scope.define_func::<linebreak>();
+    scope.define_func::<layoutbreak>();
+    scope.define_func::<compact>();
+    scope.define_func::<singleline>();
     scope.define("br", LinebreakElem::new().pack());
     scope
 });
@@ -78,6 +109,15 @@ fn color(rgba: Str, body: Value) -> StrResult<Content> {
     Ok(ColorElem::new(rgba, content(body)?).pack())
 }
 
+/// Select a named font family for the body. Nested selections are scoped.
+#[func]
+fn family(name: Str, body: Value) -> StrResult<Content> {
+    if name.as_str().trim().is_empty() || name.as_str().chars().any(char::is_control) {
+        bail!("family requires a nonempty single-line font family name");
+    }
+    Ok(FamilyElem::new(name, content(body)?).pack())
+}
+
 #[func]
 fn strong(body: Value) -> StrResult<Content> {
     Ok(StrongElem::new(content(body)?).pack())
@@ -101,4 +141,24 @@ fn underline(body: Value) -> StrResult<Content> {
 #[func]
 fn linebreak() -> Content {
     LinebreakElem::new().pack()
+}
+
+#[func]
+fn layoutbreak(count: i64) -> StrResult<Content> {
+    if !(1..=65536).contains(&count) {
+        bail!("layoutbreak count must be positive and fit the 64 KiB text limit");
+    }
+    Ok(LayoutBreakElem::new(count).pack())
+}
+
+/// Ignore layout-only returns and collapse repeated authored breaks.
+#[func]
+fn compact(body: Value) -> StrResult<Content> {
+    Ok(CompactElem::new(content(body)?).pack())
+}
+
+/// Omit authored line breaks, for layout in a constrained text field.
+#[func]
+fn singleline(body: Value) -> StrResult<Content> {
+    Ok(SingleLineElem::new(content(body)?).pack())
 }

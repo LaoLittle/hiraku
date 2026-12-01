@@ -1,10 +1,15 @@
+//! Hiraku inline text supports scoped font selection with `#family("Family Name")[body]`.
+//! A nested family overrides the outer one only for its body; text outside any
+//! selection inherits the UI font. Font weight is independent (`#strong[body]`).
+
+pub mod catalog;
 mod document;
 mod library;
 mod parser;
 mod runtime;
 pub mod template;
 
-pub use document::{Document, Ruby, TextStyle};
+pub use document::{Document, Ruby, TextStyle, literal, with_family};
 pub use parser::{parse, parse_with_snapshot};
 
 use std::ops::Range;

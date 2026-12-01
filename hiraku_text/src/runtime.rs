@@ -1,4 +1,4 @@
-use std::{ops::Range, sync::LazyLock};
+use std::{collections::HashMap, num::NonZeroU32, ops::Range, sync::LazyLock};
 
 use comemo::Track;
 use typst_library::{
@@ -16,8 +16,8 @@ use typst_syntax::{DiagSpanKind, FileId, Source, Span};
 use typst_utils::LazyHash;
 
 use crate::{
-    Document, Ruby, TextError,
-    library::{ColorElem, RubyElem},
+    Document, Ruby, TextError, TextStyle,
+    library::{ColorElem, CompactElem, FamilyElem, LayoutBreakElem, RubyElem, SingleLineElem},
 };
 
 static ROUTINES: Routines = Routines {
@@ -107,7 +107,7 @@ pub(crate) fn evaluate(
         .unwrap_or(0..0);
         TextError::new(error.message.to_string(), original_range(range, mappings))
     })?;
-    document(&module.content(), 0).map_err(|mut error| {
+    document(&module.content()).map_err(|mut error| {
         error.range = original_range(error.range, mappings);
         error
     })
@@ -121,79 +121,168 @@ fn original_range(range: Range<usize>, mappings: &[(Range<usize>, Range<usize>)]
         .unwrap_or(0..0)
 }
 
-fn document(content: &Content, depth: usize) -> Result<Document, TextError> {
+fn document(content: &Content) -> Result<Document, TextError> {
+    let mut output = Document::default();
+    append_content(
+        content,
+        0,
+        TextStyle::default(),
+        None,
+        LineFlow::default(),
+        &mut Expansion::default(),
+        &mut output,
+    )?;
+    Ok(output)
+}
+
+#[derive(Clone, Copy, Default)]
+struct LineFlow {
+    compact_from: Option<usize>,
+    single_line: bool,
+}
+
+#[derive(Default)]
+struct Expansion<'a> {
+    families: HashMap<&'a str, NonZeroU32>,
+    bytes: usize,
+}
+
+impl Expansion<'_> {
+    fn charge(&mut self, bytes: usize) -> Result<(), TextError> {
+        self.bytes += bytes;
+        if self.bytes > 64 * 1024 {
+            return Err(TextError::new("expanded rich text exceeds the 64 KiB limit", 0..0));
+        }
+        Ok(())
+    }
+}
+
+fn append_content<'a>(
+    content: &'a Content,
+    depth: usize,
+    mut style: TextStyle,
+    family: Option<&'a str>,
+    mut flow: LineFlow,
+    state: &mut Expansion<'a>,
+    output: &mut Document,
+) -> Result<(), TextError> {
     if depth > 64 {
         return Err(TextError::new("rich text nesting limit exceeded", 0..0));
     }
     if content.is_empty() {
-        return Ok(Document::default());
+        return Ok(());
     }
     if let Some(sequence) = content.to_packed::<SequenceElem>() {
-        let mut result = Document::default();
         for child in &sequence.children {
-            result.append(&document(child, depth + 1)?);
-            if result.text.len() > 64 * 1024 {
-                return Err(TextError::new(
-                    "expanded rich text exceeds the 64 KiB limit",
-                    0..0,
-                ));
+            append_content(child, depth + 1, style, family, flow, state, output)?;
+        }
+        return Ok(());
+    }
+    if let Some(elem) = content.to_packed::<LayoutBreakElem>() {
+        state.charge(elem.count as usize)?;
+        if flow.compact_from.is_none() {
+            let index = output.styles.len() as u32;
+            if let Some((_, count)) = output.layout_breaks.last_mut().filter(|(at, _)| *at == index) {
+                *count += elem.count as u32;
+            } else {
+                output.layout_breaks.push((index, elem.count as u32));
             }
         }
-        return Ok(result);
+        return Ok(());
     }
-    if let Some(text) = content.to_packed::<TextElem>() {
-        return Ok(Document::plain(text.text.to_string()));
+    let text = if let Some(elem) = content.to_packed::<TextElem>() {
+        Some(elem.text.as_str())
+    } else if content.to_packed::<LinebreakElem>().is_some() {
+        Some("\n")
+    } else {
+        None
+    };
+    if let Some(text) = text {
+        state.charge(text.len())?;
+        let count = if (flow.single_line || flow.compact_from.is_some()) && text.contains('\n') {
+            let mut count = 0;
+            for ch in text.chars() {
+                if ch == '\n' && (flow.single_line || flow.compact_from.is_some_and(|start|
+                    output.text.len() > start && output.text.ends_with('\n'))) {
+                    continue;
+                }
+                output.text.push(ch);
+                count += 1;
+            }
+            count
+        } else {
+            output.text.push_str(text);
+            text.chars().count()
+        };
+        if count != 0 {
+            style.family = family.map(|name| {
+                *state.families.entry(name).or_insert_with(|| {
+                    output.families.push(name.into());
+                    NonZeroU32::new(output.families.len() as u32)
+                        .expect("one family per character at most")
+                })
+            });
+            output.styles.extend(std::iter::repeat_n(style, count));
+        }
+        return Ok(());
     }
-    if content.to_packed::<LinebreakElem>().is_some() {
-        return Ok(Document::plain("\n"));
-    }
-    let (body, style) = if let Some(elem) = content.to_packed::<StrongElem>() {
-        (&elem.body, 0)
+    let body = if let Some(elem) = content.to_packed::<CompactElem>() {
+        flow.compact_from.get_or_insert(output.text.len());
+        &elem.body
+    } else if let Some(elem) = content.to_packed::<SingleLineElem>() {
+        flow.single_line = true;
+        &elem.body
+    } else if let Some(elem) = content.to_packed::<StrongElem>() {
+        style.bold = true;
+        &elem.body
     } else if let Some(elem) = content.to_packed::<EmphElem>() {
-        (&elem.body, 1)
+        style.italic = true;
+        &elem.body
     } else if let Some(elem) = content.to_packed::<StrikeElem>() {
-        (&elem.body, 2)
+        style.strike = true;
+        &elem.body
     } else if let Some(elem) = content.to_packed::<UnderlineElem>() {
-        (&elem.body, 3)
+        style.underline = true;
+        &elem.body
+    } else if let Some(elem) = content.to_packed::<FamilyElem>() {
+        return append_content(
+            &elem.body,
+            depth + 1,
+            style,
+            Some(elem.name.as_str()),
+            flow,
+            state,
+            output,
+        );
     } else if let Some(elem) = content.to_packed::<RubyElem>() {
-        let mut result = document(&elem.body, depth + 1)?;
-        if result.text.is_empty() || result.text.contains(['\n', '\r']) || !result.ruby.is_empty() {
+        let start = output.styles.len() as u32;
+        let byte_start = output.text.len();
+        let ruby_count = output.ruby.len();
+        append_content(&elem.body, depth + 1, style, family, flow, state, output)?;
+        let base = &output.text[byte_start..];
+        if base.is_empty() || base.contains(['\n', '\r']) || output.ruby.len() != ruby_count {
             return Err(TextError::new(
                 "ruby requires nonempty single-line base; nested ruby is disabled",
                 0..0,
             ));
         }
-        result.ruby.push(Ruby {
-            start: 0,
-            end: result.styles.len() as u32,
+        output.ruby.push(Ruby {
+            start,
+            end: output.styles.len() as u32,
             reading: elem.reading.to_string(),
         });
-        return Ok(result);
+        return Ok(());
     } else if let Some(elem) = content.to_packed::<ColorElem>() {
-        let mut result = document(&elem.body, depth + 1)?;
         let hex = &elem.rgba[1..];
         let mut color = [255; 4];
         for (i, channel) in color.iter_mut().enumerate().take(hex.len() / 2) {
             *channel = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
                 .map_err(|_| TextError::new("invalid color", 0..0))?;
         }
-        for style in &mut result.styles {
-            if style.color.is_none() {
-                style.color = Some(color);
-            }
-        }
-        return Ok(result);
+        style.color = Some(color);
+        &elem.body
     } else {
         return Err(TextError::new("unsupported Typst content in VN text", 0..0));
     };
-    let mut result = document(body, depth + 1)?;
-    for value in &mut result.styles {
-        match style {
-            0 => value.bold = true,
-            1 => value.italic = true,
-            2 => value.strike = true,
-            _ => value.underline = true,
-        }
-    }
-    Ok(result)
+    append_content(body, depth + 1, style, family, flow, state, output)
 }
