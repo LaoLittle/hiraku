@@ -17,6 +17,8 @@ lasso = { version = "0.7.3", features = ["multi-threaded"] }
 bumpalo.workspace = true
 hiraku-errors.workspace = true
 hiraku-script-derive.workspace = true
+hiraku-text.workspace = true
+stacker = "0.1.25"
 
 [[bench]]
 name = "value_slots"

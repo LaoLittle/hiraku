@@ -1,10 +1,31 @@
-//! Platform-independent project compilation: discover sources in the embedding,
-//! then collect every export before checking any module body.
+//! Platform-independent project compilation with lexical module imports,
+//! dependency-first inference, and canonical library identities.
 use crate::{
-    BuiltinManifest, Bytecode, CompileError, FunctionSignature, LinkedProgram, ModuleId, Program,
-    SymbolId, SymbolManifest,
+    BuiltinManifest, CompileError, FunctionSignature, LinkedProgram, ModuleId, Program, SymbolId,
+    SymbolManifest,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+
+mod metadata;
+pub mod references;
+
+/// HKS gives exact module names priority over a single imported member.
+pub fn import_owner<'a, 'm, T>(
+    modules: &'m BTreeMap<String, T>,
+    path: &'a str,
+    wildcard: bool,
+) -> Option<(&'m T, Option<&'a str>)> {
+    if let Some(module) = modules.get(path) {
+        return Some((module, None));
+    }
+    let (owner, member) = path.rsplit_once('.')?;
+    (!wildcard).then(|| modules.get(owner).map(|module| (module, Some(member)))).flatten()
+}
+pub(crate) use metadata::Budget;
+mod origins;
+pub use origins::TypeOrigins;
+mod visibility;
+pub(crate) use visibility::{FunctionView, GlobalView};
 
 #[derive(Clone, Debug)]
 pub struct ScriptSource {
@@ -15,13 +36,18 @@ pub struct ScriptSource {
 
 #[derive(Clone, Debug, Default)]
 pub struct ProjectInterface {
-    pub(crate) receiver_functions: std::collections::BTreeSet<SymbolId>,
-    pub(crate) types: Vec<crate::Stmt>,
-    pub(crate) statement_hooks: std::collections::BTreeSet<SymbolId>,
-    pub(crate) type_parameters: BTreeMap<SymbolId, Vec<SymbolId>>,
+    pub(crate) receiver_functions: Arc<std::collections::BTreeSet<SymbolId>>,
+    pub(crate) types: Arc<BTreeMap<String, Arc<crate::Stmt>>>,
+    pub(crate) nominal_origins: Arc<BTreeMap<String, String>>,
+    pub(crate) statement_hooks: Arc<std::collections::BTreeSet<SymbolId>>,
+    pub(crate) type_parameters: Arc<BTreeMap<SymbolId, Arc<[SymbolId]>>>,
     pub(crate) symbols: SymbolManifest,
-    pub(crate) functions: BTreeMap<SymbolId, FunctionSignature>,
-    pub(crate) globals: BTreeMap<String, (crate::ScriptType, bool)>,
+    pub(crate) functions: Arc<BTreeMap<SymbolId, Arc<FunctionSignature>>>,
+    pub(crate) globals: Arc<BTreeMap<Arc<str>, Arc<(crate::ScriptType, bool)>>>,
+    pub(crate) namespaces: Arc<BTreeMap<String, usize>>,
+    pub(crate) unqualified_globals: Arc<std::collections::BTreeSet<Arc<str>>>,
+    pub(crate) require_text_ids: bool,
+    visibility: Option<Arc<visibility::ModuleVisibility>>,
 }
 
 #[derive(Clone, Debug)]
@@ -29,8 +55,8 @@ pub struct CompiledProject {
     pub paths: BTreeMap<String, ModuleId>,
     pub program: LinkedProgram,
     /// Nominal declaration provenance, scoped to each compiled module.
-    /// These paths are compiler inputs, not runtime symbol or heap identities.
-    pub type_origins: BTreeMap<ModuleId, BTreeMap<String, String>>,
+    /// Libraries use declared module names; bare scripts use source paths.
+    pub type_origins: BTreeMap<ModuleId, TypeOrigins>,
 }
 
 impl CompiledProject {
@@ -73,6 +99,7 @@ pub struct ProjectError {
 #[derive(Clone, Debug, Default)]
 pub struct ProjectLinkPolicy {
     grants: BTreeMap<String, std::collections::BTreeSet<String>>,
+    require_text_ids: bool,
 }
 
 impl ProjectLinkPolicy {
@@ -81,6 +108,12 @@ impl ProjectLinkPolicy {
             .entry(path.into())
             .or_default()
             .insert(capability.into());
+    }
+
+    /// Require `@id("...")` on every translatable text literal and reject
+    /// `${...}` where translatable text is expected.
+    pub fn require_text_ids(&mut self, required: bool) {
+        self.require_text_ids = required;
     }
 }
 
@@ -129,16 +162,339 @@ pub fn compile_project_with_hir_pass(
     compile_project_impl(sources, natives, Some(pass), None)
 }
 
-fn compile_project_impl(
-    mut sources: Vec<ScriptSource>,
+/// Declaration-only project metadata. Bodies are neither typed nor executed.
+#[derive(Clone, Debug)]
+pub struct ProjectMetadata {
+    modules: BTreeMap<String, DeclarationMetadata>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeclarationMetadata {
+    pub symbols: SymbolManifest,
+    pub functions: BTreeMap<String, FunctionSignature>,
+    pub types: BTreeMap<String, crate::ScriptType>,
+    pub origins: TypeOrigins,
+}
+
+impl ProjectMetadata {
+    pub fn function_signature(&self, path: &str, name: &str) -> Option<&FunctionSignature> {
+        self.modules.get(path)?.functions.get(name)
+    }
+
+    pub fn type_signature(&self, path: &str, name: &str) -> Option<&crate::ScriptType> {
+        self.modules.get(path)?.types.get(name)
+    }
+
+    pub fn function_contract(
+        &self,
+        path: &str,
+        name: &str,
+    ) -> Result<crate::contract::FunctionContract, crate::contract::ContractError> {
+        let module = self
+            .modules
+            .get(path)
+            .ok_or_else(|| crate::contract::ContractError::MissingDeclaration(path.into()))?;
+        let signature = module
+            .functions
+            .get(name)
+            .ok_or_else(|| crate::contract::ContractError::MissingDeclaration(name.into()))?;
+        crate::contract::FunctionContract::new(signature, &module.symbols, &module.origins)
+    }
+
+    /// Export annotated inputs with a separately declared result in the same
+    /// module's symbol space, without typing the function implementation.
+    pub fn function_contract_with_result(
+        &self,
+        path: &str,
+        function: &str,
+        result: &str,
+    ) -> Result<crate::contract::FunctionContract, crate::contract::ContractError> {
+        let module = self
+            .modules
+            .get(path)
+            .ok_or_else(|| crate::contract::ContractError::MissingDeclaration(path.into()))?;
+        let mut signature = module
+            .functions
+            .get(function)
+            .ok_or_else(|| crate::contract::ContractError::MissingDeclaration(function.into()))?
+            .clone();
+        signature.result = module
+            .types
+            .get(result)
+            .ok_or_else(|| crate::contract::ContractError::MissingDeclaration(result.into()))?
+            .clone();
+        crate::contract::FunctionContract::new(&signature, &module.symbols, &module.origins)
+    }
+
+    /// A zero-parameter signature whose result is the annotated declaration.
+    pub fn type_contract(
+        &self,
+        path: &str,
+        name: &str,
+    ) -> Result<crate::contract::FunctionContract, crate::contract::ContractError> {
+        let module = self
+            .modules
+            .get(path)
+            .ok_or_else(|| crate::contract::ContractError::MissingDeclaration(path.into()))?;
+        let result = module
+            .types
+            .get(name)
+            .ok_or_else(|| crate::contract::ContractError::MissingDeclaration(name.into()))?
+            .clone();
+        crate::contract::FunctionContract::new(
+            &FunctionSignature {
+                receiver: None,
+                parameters: vec![],
+                variadic: None,
+                result,
+            },
+            &module.symbols,
+            &module.origins,
+        )
+    }
+
+    pub fn symbols(&self, path: &str) -> Option<&SymbolManifest> {
+        Some(&self.modules.get(path)?.symbols)
+    }
+    pub fn type_origins(&self, path: &str) -> Option<&TypeOrigins> {
+        Some(&self.modules.get(path)?.origins)
+    }
+}
+
+pub fn resolve_project_metadata(
+    sources: &[ScriptSource],
     natives: &BuiltinManifest,
-    mut pass: Option<&mut dyn crate::hir::HirPass>,
-    policy: Option<&ProjectLinkPolicy>,
-) -> Result<CompiledProject, Vec<ProjectError>> {
-    sources.sort_by(|a, b| a.path.cmp(&b.path));
+) -> Result<ProjectMetadata, Vec<ProjectError>> {
+    resolve_project_metadata_borrowed(sources, natives)
+}
+
+/// Resolve a selection from a shared source snapshot without copying its text.
+pub fn resolve_project_metadata_borrowed<S: std::borrow::Borrow<ScriptSource>>(
+    sources: &[S],
+    natives: &BuiltinManifest,
+) -> Result<ProjectMetadata, Vec<ProjectError>> {
+    let mut prepared = prepare_project(sources, natives)?;
+    let mut budget = prepared.budget;
+    let base = origins::shared_base(
+        prepared.type_owners,
+        &prepared.sources,
+        &prepared.parsed,
+        natives,
+        &mut budget,
+    )
+    .map_err(|error| {
+        vec![ProjectError {
+            path: String::new(),
+            error,
+        }]
+    })?;
+    let mut modules = BTreeMap::new();
     let mut errors = Vec::new();
-    let mut parsed = Vec::<Program>::new();
+    for (source, program) in prepared.sources.iter().zip(&prepared.parsed) {
+        let scoped_natives = natives.for_source(&source.path);
+        let origins = TypeOrigins::for_module(base.clone(), source, program, &mut budget).map_err(
+            |error| {
+                vec![ProjectError {
+                    path: source.path.clone(),
+                    error,
+                }]
+            },
+        )?;
+        match crate::hir::resolve_declaration_metadata(
+            program,
+            &scoped_natives,
+            &prepared.interface,
+            origins,
+            &mut budget,
+        ) {
+            Ok(mut metadata) => {
+                budget.symbols(&metadata.symbols).map_err(|error| {
+                    vec![ProjectError {
+                        path: source.path.clone(),
+                        error,
+                    }]
+                })?;
+                prepared.interface.symbols = metadata.symbols.clone();
+                metadata.symbols.discard_lookup_cache();
+                budget.retain_symbols(&metadata.symbols).map_err(|error| {
+                    vec![ProjectError {
+                        path: source.path.clone(),
+                        error,
+                    }]
+                })?;
+                budget
+                    .charge(
+                        1,
+                        visibility::map_growth::<String, DeclarationMetadata>(modules.len())
+                            .map_err(|error| {
+                                vec![ProjectError {
+                                    path: source.path.clone(),
+                                    error,
+                                }]
+                            })?
+                            .saturating_add(source.path.len()),
+                    )
+                    .map_err(|error| {
+                        vec![ProjectError {
+                            path: source.path.clone(),
+                            error,
+                        }]
+                    })?;
+                modules.insert(source.path.clone(), metadata);
+            }
+            Err(declarations) => {
+                errors.extend(declarations.into_iter().map(|error| ProjectError {
+                    path: source.path.clone(),
+                    error: CompileError {
+                        message: error.message,
+                        span: Some(error.span),
+                    },
+                }))
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(ProjectMetadata { modules })
+    } else {
+        Err(errors)
+    }
+}
+
+struct ResolvedSource<'source> {
+    path: String,
+    namespace: Option<String>,
+    source: &'source str,
+}
+
+struct PreparedProject<'source> {
+    sources: Vec<ResolvedSource<'source>>,
+    parsed: Vec<Program>,
+    paths: BTreeMap<String, ModuleId>,
+    exports: Vec<std::collections::BTreeSet<std::sync::Arc<str>>>,
+    dependencies: Vec<Vec<usize>>,
+    visible: Vec<std::collections::BTreeSet<std::sync::Arc<str>>>,
+    interface: ProjectInterface,
+    type_owners: BTreeMap<String, String>,
+    function_owners: Arc<BTreeMap<SymbolId, usize>>,
+    function_index: visibility::FunctionIndex,
+    budget: Budget,
+}
+
+fn prepare_project<'source, S: std::borrow::Borrow<ScriptSource>>(
+    sources: &'source [S],
+    natives: &BuiltinManifest,
+) -> Result<PreparedProject<'source>, Vec<ProjectError>> {
+    if sources.len() > crate::limits::MAX_SYNTAX_NODES {
+        return Err(vec![ProjectError {
+            path: String::new(),
+            error: CompileError {
+                message: "project source count budget exceeded".into(),
+                span: None,
+            },
+        }]);
+    }
+    let mut source_bytes = 0usize;
+    let mut identity_bytes = 0usize;
+    for source in sources {
+        let source = source.borrow();
+        source_bytes = source_bytes.saturating_add(source.source.len());
+        identity_bytes = identity_bytes
+            .saturating_add(source.path.len())
+            .saturating_add(source.namespace.as_ref().map_or(0, String::len));
+        if source_bytes > crate::limits::MAX_SOURCE_BYTES
+            || identity_bytes > crate::limits::MAX_SOURCE_BYTES
+        {
+            return Err(vec![ProjectError {
+                path: String::new(),
+                error: CompileError {
+                    message: "project source byte budget exceeded".into(),
+                    span: None,
+                },
+            }]);
+        }
+    }
+    let mut errors = Vec::new();
+    let mut units = Vec::new();
+    for original in sources {
+        let original = original.borrow();
+        let mut source = ResolvedSource {
+            path: original.path.clone(),
+            namespace: original.namespace.clone(),
+            source: &original.source,
+        };
+        match crate::parse_program(&source.source) {
+            Ok(program) => {
+                if let Some(header) = &program.module {
+                    if source
+                        .namespace
+                        .as_ref()
+                        .is_some_and(|name| name != &header.name)
+                    {
+                        errors.push(ProjectError {
+                            path: source.path.clone(),
+                            error: CompileError {
+                                message:
+                                    "module declaration conflicts with the embedding namespace"
+                                        .into(),
+                                span: Some(header.span),
+                            },
+                        });
+                    }
+                    if source.namespace.is_none()
+                        && matches!(
+                            header.name.split('.').next(),
+                            Some("intrinsics" | "ui" | "profile")
+                        )
+                    {
+                        errors.push(ProjectError {
+                            path: source.path.clone(),
+                            error: CompileError {
+                                message: format!(
+                                    "module prefix `{}` is reserved for the embedding",
+                                    header.name
+                                ),
+                                span: Some(header.span),
+                            },
+                        });
+                    }
+                    source.namespace = Some(header.name.clone());
+                }
+                units.push((source, program));
+            }
+            Err(parse_errors) => {
+                errors.extend(parse_errors.into_iter().map(|error| ProjectError {
+                    path: source.path.clone(),
+                    error: CompileError {
+                        message: error.message,
+                        span: Some(error.span),
+                    },
+                }))
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    // Library identity and symbol allocation must not depend on physical location.
+    units.sort_by(|(a, _), (b, _)| match (&a.namespace, &b.namespace) {
+        (Some(a), Some(b)) => a.cmp(b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.path.cmp(&b.path),
+    });
+    let (sources, mut parsed): (Vec<_>, Vec<_>) = units.into_iter().unzip();
+    for (source, program) in sources.iter().zip(&mut parsed) {
+        if program.module.is_none()
+            && let Some(name) = &source.namespace
+        {
+            program.module = Some(crate::ModuleDeclaration {
+                name: name.clone(),
+                span: crate::Span { start: 0, end: 0 },
+            });
+        }
+    }
     let mut paths = BTreeMap::new();
+    let mut names = BTreeMap::new();
     for (index, source) in sources.iter().enumerate() {
         if paths
             .insert(source.path.clone(), ModuleId(index as u32))
@@ -152,32 +508,131 @@ fn compile_project_impl(
                 },
             });
         }
-        match crate::parse_program(&source.source) {
-            Ok(program) => parsed.push(program),
-            Err(parse_errors) => {
-                for error in parse_errors {
-                    errors.push(ProjectError {
-                        path: source.path.clone(),
-                        error: CompileError {
-                            message: error.message,
-                            span: Some(error.span),
-                        },
-                    });
-                }
+        if let Some(name) = &source.namespace {
+            if names.insert(name.clone(), index).is_some() {
+                errors.push(ProjectError {
+                    path: source.path.clone(),
+                    error: CompileError {
+                        message: format!("duplicate module `{name}`"),
+                        span: parsed[index].module.as_ref().map(|header| header.span),
+                    },
+                });
             }
+        }
+    }
+    let namespace_bytes = sources
+        .iter()
+        .zip(&parsed)
+        .fold(0usize, |work, (source, program)| {
+            program
+                .statements
+                .iter()
+                .filter_map(crate::named::declaration)
+                .filter(|(_, exported)| *exported)
+                .fold(work, |work, (name, _)| {
+                    work.saturating_add(
+                        name.len()
+                            .saturating_add(source.namespace.as_ref().map_or(0, String::len))
+                            .saturating_add(2)
+                            .saturating_mul(2),
+                    )
+                })
+        })
+        .saturating_add(natives.globals().keys().fold(0usize, |work, name| {
+            work.saturating_add(name.len()).saturating_add(1)
+        }));
+    let namespace_budget = crate::named::Budget::new(namespace_bytes).map_err(|error| {
+        vec![ProjectError {
+            path: String::new(),
+            error,
+        }]
+    })?;
+    let exports = sources
+        .iter()
+        .zip(&parsed)
+        .map(|(source, program)| {
+            program
+                .statements
+                .iter()
+                .filter_map(crate::named::declaration)
+                .filter(|(_, exported)| *exported)
+                .map(|(name, _)| {
+                    std::sync::Arc::<str>::from(
+                        source
+                            .namespace
+                            .as_ref()
+                            .map_or_else(|| name.to_owned(), |ns| format!("{ns}.{name}")),
+                    )
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut dependencies = Vec::new();
+    let mut visible = Vec::new();
+    let native_functions = natives
+        .callable_name_candidates()
+        .map(|(name, _)| name)
+        .collect();
+    let native_globals = natives
+        .globals()
+        .keys()
+        .map(|name| std::sync::Arc::<str>::from(name.as_str()))
+        .collect();
+    for (source, program) in sources.iter().zip(&mut parsed) {
+        let (scope, imports) = crate::named::Scope::new(
+            program,
+            source.namespace.as_deref(),
+            &exports,
+            &names,
+            natives,
+            &native_functions,
+            &native_globals,
+            &namespace_budget,
+        )
+        .map_err(|compilation| {
+            compilation
+                .into_iter()
+                .map(|error| ProjectError {
+                    path: source.path.clone(),
+                    error,
+                })
+                .collect::<Vec<_>>()
+        })?;
+        dependencies.push(imports);
+        match scope.normalize(program) {
+            Ok(names) => visible.push(names),
+            Err(compilation) => errors.extend(compilation.into_iter().map(|error| ProjectError {
+                path: source.path.clone(),
+                error,
+            })),
         }
     }
     if !errors.is_empty() {
         return Err(errors);
     }
+    let mut budget = Budget::new();
+    budget
+        .charge(
+            1,
+            10 * (2 * std::mem::size_of::<usize>() + std::mem::size_of::<BTreeMap<usize, usize>>()),
+        )
+        .map_err(|error| {
+            vec![ProjectError {
+                path: String::new(),
+                error,
+            }]
+        })?;
+    budget.symbols(natives.symbols()).map_err(|error| {
+        vec![ProjectError {
+            path: String::new(),
+            error,
+        }]
+    })?;
+    let names = Arc::new(names);
     let mut interface = ProjectInterface {
-        receiver_functions: Default::default(),
-        types: Vec::new(),
-        statement_hooks: Default::default(),
-        type_parameters: BTreeMap::new(),
         symbols: natives.symbols().clone(),
-        functions: BTreeMap::new(),
-        globals: BTreeMap::new(),
+        namespaces: names.clone(),
+        ..ProjectInterface::default()
     };
     let mut type_owners = BTreeMap::new();
     for (source, program) in sources.iter().zip(&parsed) {
@@ -203,7 +658,8 @@ fn compile_project_impl(
             else {
                 continue;
             };
-            if let Some(previous) = type_owners.insert(name.clone(), source.path.clone()) {
+            let origin = source.namespace.as_ref().unwrap_or(&source.path);
+            if let Some(previous) = type_owners.get(name) {
                 errors.push(ProjectError {
                     path: source.path.clone(),
                     error: CompileError {
@@ -214,36 +670,257 @@ fn compile_project_impl(
                     },
                 });
             } else {
-                interface.types.push(declaration.clone());
+                budget
+                    .declaration(declaration)
+                    .and_then(|_| {
+                        budget.charge(
+                            2,
+                            visibility::map_growth::<String, String>(type_owners.len())?
+                                .saturating_mul(2)
+                                .saturating_add(
+                                    name.len().saturating_add(origin.len()).saturating_mul(2),
+                                ),
+                        )
+                    })
+                    .map_err(|error| {
+                        vec![ProjectError {
+                            path: source.path.clone(),
+                            error,
+                        }]
+                    })?;
+                type_owners.insert(name.clone(), origin.clone());
+                Arc::make_mut(&mut interface.nominal_origins).insert(name.clone(), origin.clone());
+                Arc::make_mut(&mut interface.types)
+                    .insert(name.clone(), Arc::new(declaration.clone()));
             }
         }
     }
+    let mut function_owners = BTreeMap::new();
+    let mut function_index = visibility::FunctionIndex::default();
+    for (index, (source, program)) in sources.iter().zip(&parsed).enumerate() {
+        let scoped_natives = natives.for_source(&source.path);
+        match crate::hir::collect_project_exports(
+            program,
+            &scoped_natives,
+            &mut interface,
+            &mut budget,
+        ) {
+            Ok(symbols) => {
+                for &symbol in &symbols {
+                    budget
+                        .charge(
+                            1,
+                            visibility::map_growth::<SymbolId, usize>(function_owners.len())
+                                .map_err(|error| {
+                                    vec![ProjectError {
+                                        path: source.path.clone(),
+                                        error,
+                                    }]
+                                })?,
+                        )
+                        .map_err(|error| {
+                            vec![ProjectError {
+                                path: source.path.clone(),
+                                error,
+                            }]
+                        })?;
+                    function_owners.insert(symbol, index);
+                }
+                function_index
+                    .insert(index, source.namespace.is_none(), symbols, &mut budget)
+                    .map_err(|error| {
+                        vec![ProjectError {
+                            path: source.path.clone(),
+                            error,
+                        }]
+                    })?;
+            }
+            Err(declarations) => {
+                errors.extend(declarations.into_iter().map(|error| ProjectError {
+                    path: source.path.clone(),
+                    error: CompileError {
+                        message: error.message,
+                        span: Some(error.span),
+                    },
+                }))
+            }
+        }
+        budget.symbols(&interface.symbols).map_err(|error| {
+            vec![ProjectError {
+                path: source.path.clone(),
+                error,
+            }]
+        })?;
+    }
     if !errors.is_empty() {
         return Err(errors);
     }
-    for (source, program) in sources.iter().zip(&parsed) {
-        if let Err(declarations) = crate::hir::collect_project_exports(
-            program,
-            source.namespace.as_deref(),
-            natives,
-            &mut interface,
-        ) {
-            errors.extend(declarations.into_iter().map(|error| ProjectError {
-                path: source.path.clone(),
+    budget
+        .charge(
+            1,
+            2 * std::mem::size_of::<usize>() + std::mem::size_of::<BTreeMap<SymbolId, usize>>(),
+        )
+        .map_err(|error| {
+            vec![ProjectError {
+                path: String::new(),
+                error,
+            }]
+        })?;
+    Ok(PreparedProject {
+        sources,
+        parsed,
+        paths,
+        exports,
+        dependencies,
+        visible,
+        interface,
+        type_owners,
+        function_owners: Arc::new(function_owners),
+        function_index,
+        budget,
+    })
+}
+
+fn compile_project_impl(
+    sources: Vec<ScriptSource>,
+    natives: &BuiltinManifest,
+    mut pass: Option<&mut dyn crate::hir::HirPass>,
+    policy: Option<&ProjectLinkPolicy>,
+) -> Result<CompiledProject, Vec<ProjectError>> {
+    let PreparedProject {
+        sources,
+        parsed,
+        paths,
+        mut exports,
+        dependencies,
+        mut visible,
+        mut interface,
+        type_owners,
+        function_owners,
+        function_index,
+        mut budget,
+    } = prepare_project(&sources, natives)?;
+    interface.require_text_ids = policy.is_some_and(|policy| policy.require_text_ids);
+    let mut text_ids = BTreeMap::new();
+    let mut errors = Vec::new();
+    let namespace_bytes = sources
+        .len()
+        .checked_mul(std::mem::size_of::<Option<String>>())
+        .and_then(|bytes| {
+            sources.iter().try_fold(bytes, |bytes, source| {
+                bytes.checked_add(source.namespace.as_ref().map_or(0, String::len))
+            })
+        })
+        .ok_or_else(|| {
+            vec![ProjectError {
+                path: String::new(),
                 error: CompileError {
-                    message: error.message,
-                    span: Some(error.span),
+                    message: "project metadata byte budget exceeded".into(),
+                    span: None,
                 },
-            }));
+            }]
+        })?;
+    budget
+        .charge(sources.len(), namespace_bytes)
+        .map_err(|error| {
+            vec![ProjectError {
+                path: String::new(),
+                error,
+            }]
+        })?;
+    let namespaces = sources
+        .iter()
+        .map(|source| source.namespace.clone())
+        .collect::<Vec<_>>();
+    let (neutral, effect_errors) =
+        crate::module_effects::analyze(&parsed, &namespaces, &dependencies, natives);
+    errors.extend(
+        effect_errors
+            .into_iter()
+            .map(|(index, error)| ProjectError {
+                path: sources[index].path.clone(),
+                error,
+            }),
+    );
+    let orders = initialization_orders(&dependencies, &parsed, &sources, &mut errors);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let module_bytes = sources
+        .len()
+        .checked_mul(
+            std::mem::size_of::<Option<(Option<String>, crate::Bytecode)>>()
+                + std::mem::size_of::<usize>()
+                + std::mem::size_of::<bool>(),
+        )
+        .ok_or_else(|| {
+            vec![ProjectError {
+                path: String::new(),
+                error: CompileError {
+                    message: "project metadata byte budget exceeded".into(),
+                    span: None,
+                },
+            }]
+        })?;
+    budget
+        .charge(sources.len(), module_bytes)
+        .map_err(|error| {
+            vec![ProjectError {
+                path: String::new(),
+                error,
+            }]
+        })?;
+    let mut compile_order = Vec::with_capacity(sources.len());
+    let mut seen = vec![false; sources.len()];
+    for order in &orders {
+        for &index in order {
+            budget.charge(1, 0).map_err(|error| {
+                vec![ProjectError {
+                    path: String::new(),
+                    error,
+                }]
+            })?;
+            if !seen[index] {
+                seen[index] = true;
+                compile_order.push(index);
+            }
         }
     }
-    if !errors.is_empty() {
-        return Err(errors);
+    for (index, seen) in seen.iter_mut().enumerate() {
+        budget.charge(1, 0).map_err(|error| {
+            vec![ProjectError {
+                path: String::new(),
+                error,
+            }]
+        })?;
+        if !*seen {
+            *seen = true;
+            compile_order.push(index);
+        }
     }
-    let mut modules = Vec::<(Option<String>, Bytecode)>::new();
-    for (source, program) in sources.iter().zip(&parsed) {
+    let mut modules = vec![None; sources.len()];
+    for index in compile_order {
+        let source = &sources[index];
+        let program = &parsed[index];
+        let (scoped, scoped_bytes) = interface
+            .for_module(
+                index,
+                &dependencies[index],
+                &function_index,
+                std::mem::take(&mut exports[index]),
+                std::mem::take(&mut visible[index]),
+                &mut budget,
+            )
+            .map_err(|error| {
+                vec![ProjectError {
+                    path: source.path.clone(),
+                    error,
+                }]
+            })?;
+        // Type bodies can refer to private transitive identities, but authored access
+        // has already been checked by lexical namespace resolution.
         let mut hash = blake3::Hasher::new();
-        hash.update(source.path.as_bytes());
+        hash.update(source.namespace.as_ref().unwrap_or(&source.path).as_bytes());
         hash.update(&[0]);
         hash.update(source.source.as_bytes());
         let source_hash = u64::from_le_bytes(
@@ -251,25 +928,105 @@ fn compile_project_impl(
                 .try_into()
                 .expect("hash has eight bytes"),
         );
-        let compiled = if let Some(pass) = pass.as_deref_mut() {
-            pass.begin_module(&source.path);
-            crate::vm::compile_with_hir_pass(program, source_hash, natives, &interface, pass)
-        } else {
-            crate::vm::compile_with_project_interface(program, source_hash, natives, &interface)
+        let (compiled, globals, functions, symbols, temporary_bytes) = {
+            let mut inferred = InferredExports {
+                inner: pass.as_deref_mut(),
+                globals: Vec::new(),
+                functions: Vec::new(),
+                symbols: None,
+                existing: &scoped,
+                owners: &function_owners,
+                module: index,
+                budget: &mut budget,
+                temporary_bytes: 0,
+                path: &source.path,
+                text_ids: &mut text_ids,
+            };
+            if let Some(pass) = inferred.inner.as_deref_mut() {
+                pass.begin_module(&source.path);
+            }
+            let scoped_natives = natives.for_source(&source.path);
+            let compiled = crate::vm::compile_with_hir_pass(
+                program,
+                source_hash,
+                &scoped_natives,
+                &scoped,
+                &mut inferred,
+            );
+            (
+                compiled,
+                inferred.globals,
+                inferred.functions,
+                inferred.symbols,
+                inferred.temporary_bytes,
+            )
         };
+        drop(scoped);
+        budget.release_bytes(scoped_bytes);
         match compiled {
             Ok(mut bytecode) => {
-                bytecode.debug.source = Some(crate::debug::DebugSource {
+                // Inference is published only after this dependency has checked.
+                if let Some(symbols) = symbols {
+                    budget.symbols(&symbols).map_err(|error| {
+                        vec![ProjectError {
+                            path: source.path.clone(),
+                            error,
+                        }]
+                    })?;
+                    interface.symbols = symbols;
+                }
+                for (name, value) in globals {
+                    interface
+                        .insert_global(name, value, &mut budget)
+                        .map_err(|error| {
+                            vec![ProjectError {
+                                path: source.path.clone(),
+                                error,
+                            }]
+                        })?;
+                }
+                for (symbol, signature) in functions {
+                    Arc::make_mut(&mut interface.functions).insert(symbol, signature);
+                }
+                bytecode.symbols.discard_lookup_cache();
+                budget.retain_symbols(&bytecode.symbols).map_err(|error| {
+                    vec![ProjectError {
+                        path: source.path.clone(),
+                        error,
+                    }]
+                })?;
+                budget
+                    .charge(
+                        1,
+                        source
+                            .path
+                            .len()
+                            .saturating_add(source.source.len())
+                            .saturating_add(source.namespace.as_ref().map_or(0, String::len)),
+                    )
+                    .map_err(|error| {
+                        vec![ProjectError {
+                            path: source.path.clone(),
+                            error,
+                        }]
+                    })?;
+                Arc::make_mut(&mut bytecode.debug).source = Some(crate::debug::DebugSource {
                     path: source.path.clone(),
-                    text: source.source.clone(),
+                    text: source.source.to_owned(),
                 });
-                modules.push((source.namespace.clone(), bytecode));
+                modules[index] = Some((source.namespace.clone(), bytecode));
             }
-            Err(compilation) => errors.extend(compilation.into_iter().map(|error| ProjectError {
-                path: source.path.clone(),
-                error,
-            })),
+            Err(compilation) => {
+                drop(globals);
+                drop(functions);
+                drop(symbols);
+                errors.extend(compilation.into_iter().map(|error| ProjectError {
+                    path: source.path.clone(),
+                    error,
+                }));
+            }
         }
+        budget.release_bytes(temporary_bytes);
     }
     if !errors.is_empty() {
         return Err(errors);
@@ -295,31 +1052,70 @@ fn compile_project_impl(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let program = crate::link_named_modules_with_policy(modules, natives, &link_policy).map_err(
-        |link_errors| {
-            link_errors
-                .into_iter()
-                .map(|error| ProjectError {
-                    path: sources[error.module.0 as usize].path.clone(),
-                    error: CompileError {
-                        message: error.message,
-                        span: None,
-                    },
-                })
-                .collect::<Vec<_>>()
+    let mut program = crate::link_named_modules_with_policy(
+        modules.into_iter().map(Option::unwrap).collect(),
+        natives,
+        &link_policy,
+    )
+    .map_err(|link_errors| {
+        link_errors
+            .into_iter()
+            .map(|error| ProjectError {
+                path: sources[error.module.0 as usize].path.clone(),
+                error: CompileError {
+                    message: error.message,
+                    span: None,
+                },
+            })
+            .collect::<Vec<_>>()
+    })?;
+    for (index, module) in std::sync::Arc::make_mut(&mut program.modules)
+        .iter_mut()
+        .enumerate()
+    {
+        module.initialization_order = orders[index]
+            .iter()
+            .map(|index| ModuleId(*index as u32))
+            .collect::<Vec<_>>()
+            .into();
+        module.neutral = neutral[index];
+    }
+    let base = origins::shared_base(type_owners, &sources, &parsed, natives, &mut budget).map_err(
+        |error| {
+            vec![ProjectError {
+                path: String::new(),
+                error,
+            }]
         },
     )?;
     let mut type_origins = BTreeMap::new();
     for (source, parsed) in sources.iter().zip(&parsed) {
-        let mut origins = type_owners.clone();
-        for declaration in &parsed.statements {
-            match declaration {
-                crate::Stmt::Struct { name, .. } | crate::Stmt::Enum { name, .. } => {
-                    origins.insert(name.clone(), source.path.clone());
-                }
-                _ => {}
-            }
-        }
+        let origins = TypeOrigins::for_module(base.clone(), source, parsed, &mut budget).map_err(
+            |error| {
+                vec![ProjectError {
+                    path: source.path.clone(),
+                    error,
+                }]
+            },
+        )?;
+        budget
+            .charge(
+                1,
+                visibility::map_growth::<ModuleId, TypeOrigins>(type_origins.len()).map_err(
+                    |error| {
+                        vec![ProjectError {
+                            path: source.path.clone(),
+                            error,
+                        }]
+                    },
+                )?,
+            )
+            .map_err(|error| {
+                vec![ProjectError {
+                    path: source.path.clone(),
+                    error,
+                }]
+            })?;
         type_origins.insert(paths[&source.path], origins);
     }
     Ok(CompiledProject {
@@ -329,1474 +1125,307 @@ fn compile_project_impl(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn source(path: &str, source: &str) -> ScriptSource {
-        ScriptSource {
-            path: path.into(),
-            source: source.into(),
-            namespace: None,
-        }
-    }
+struct InferredExports<'borrow, 'object> {
+    inner: Option<&'borrow mut (dyn crate::hir::HirPass + 'object)>,
+    globals: Vec<(Arc<str>, Arc<(crate::ScriptType, bool)>)>,
+    functions: Vec<(SymbolId, Arc<FunctionSignature>)>,
+    symbols: Option<SymbolManifest>,
+    existing: &'borrow ProjectInterface,
+    owners: &'borrow BTreeMap<SymbolId, usize>,
+    module: usize,
+    budget: &'borrow mut Budget,
+    temporary_bytes: usize,
+    path: &'borrow str,
+    /// Project-wide `@id` owner and text; a module checks its own duplicates while lowering.
+    text_ids: &'borrow mut BTreeMap<String, (String, String)>,
+}
 
-    #[test]
-    fn typed_project_globals_preserve_binding_rules_across_modules() {
-        let manifest = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        let common = "global var score: Int = 0\nglobal fn initialize() { score = 1 }\nglobal fn increase() { score += 1 }";
-        let project = compile_project(
-            vec![
-                source("common.hks", common),
-                source(
-                    "story.hks",
-                    "initialize()\nincrease()\nscore += 3\nglobal let result = score",
-                ),
-            ],
-            &manifest,
-        )
-        .expect("shared globals compile");
-        let mut vm =
-            crate::LinkedVm::new(project.program.clone(), project.paths["story.hks"]).expect("VM");
-        for _ in 0..1000 {
-            let event = vm.step_with_budget(&mut 1).expect("run shared state");
-            vm = crate::LinkedVm::restore(vm.snapshot(), project.program.clone())
-                .expect("restore shared state");
-            if matches!(event, Some(crate::LinkedVmEvent::Completed(_))) {
-                break;
-            }
-        }
-        assert_eq!(
-            vm.current_globals().expect("globals")["result"],
-            crate::Value::Int(5)
-        );
-        let errors = compile_project(
-            vec![
-                source("common.hks", "global let name: String = \"Alice\""),
-                source("story.hks", "name = \"Bob\""),
-            ],
-            &manifest,
-        )
-        .expect_err("shared let is immutable");
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.error.message.contains("immutable")),
-            "{errors:?}"
-        );
-    }
-
-    #[test]
-    fn shared_enums_and_aliases_link_without_copying_declarations() {
-        let project = compile_project(vec![
-            source("contracts.hks", "global enum Reply<T> { accepted(T), cancelled }\nglobal type Name = String\nglobal struct Input { name: Name }"),
-            source("form.hks", "global fn accept(input: Input) -> Reply<Name> { .accepted(input.name) }"),
-            source("story.hks", "global let answer = when accept(Input.{ name: \"Alice\" }) { .accepted(name) -> name, .cancelled -> \"Bob\" }"),
-        ], &BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new())).expect("shared data types compile");
-        let mut vm =
-            crate::LinkedVm::new(project.program.clone(), project.paths["story.hks"]).expect("VM");
-        for _ in 0..1000 {
-            if matches!(
-                vm.step().expect("execute shared enum"),
-                Some(crate::LinkedVmEvent::Completed(_))
-            ) {
-                break;
-            }
-        }
-        assert_eq!(
-            vm.current_globals().expect("globals").get("answer"),
-            Some(&crate::Value::String("Alice".into()))
-        );
-        let module = project.paths["form.hks"];
-        let symbol = project.program.modules[module.0 as usize]
-            .bytecode
-            .symbols
-            .find("accept")
-            .expect("export");
-        project
-            .function_contract(module, symbol)
-            .expect("enum provenance is available");
-    }
-
-    #[test]
-    fn exported_types_have_one_owner_across_all_declaration_kinds() {
-        let manifest = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        for conflicting in [
-            "global enum Input { cancelled }",
-            "global type Input = String",
-            "struct Input {}",
-            "enum Input { cancelled }",
-            "type Input = String",
-        ] {
-            let errors = compile_project(
-                vec![
-                    source("contracts.hks", "global struct Input {}"),
-                    source("form.hks", conflicting),
-                ],
-                &manifest,
-            )
-            .expect_err("shared type cannot be redefined or shadowed");
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.error.message.contains("type `Input`")),
-                "{errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn explicit_static_and_instance_properties_execute_and_restore() {
-        let project = compile_project(
-            vec![source(
-                "main.hks",
-                r#"
-            struct MyFoo { a: Int }
-            global var recorded = 0
-            extend MyFoo {
-                let instance: MyFoo = .{ a: 1 }
-                let base = 2
-                let limit = base + 3
-                var staticCalc: Int {
-                    get() { 12 }
-                    set(val) { recorded = val }
-                }
-                var nonStaticCalc: Int {
-                    get(self) { self.a }
-                    set(self, newVal) { self.a = newVal }
-                }
-                var readOnly: Int { get(self) { self.a } }
-            }
-            let foo: MyFoo = .instance
-            let alias = foo
-            if foo.nonStaticCalc != 1 { panic("constant initializer") }
-            alias.nonStaticCalc = 7
-            alias.nonStaticCalc += 2
-            if foo.readOnly != 9 { panic("shared instance setter") }
-            let again: MyFoo = .instance
-            if again.a != 9 { panic("static object was reconstructed") }
-            MyFoo.staticCalc = 6
-            if recorded != 6 { panic("static setter") }
-            MyFoo.staticCalc += 1
-            if recorded != 13 { panic("static compound assignment") }
-            if MyFoo.limit != 5 { panic("constant dependency") }
-        "#,
-            )],
-            &BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new()),
-        )
-        .expect("explicit accessors compile");
-        let program = project.program;
-        let mut vm =
-            crate::LinkedVm::new(program.clone(), project.paths["main.hks"]).expect("entry");
-        for _ in 0..2_000 {
-            if matches!(
-                vm.step_with_budget(&mut 1).expect("accessors execute"),
-                Some(crate::LinkedVmEvent::Completed(_))
-            ) {
-                return;
-            }
-            vm =
-                crate::LinkedVm::restore(vm.snapshot(), program.clone()).expect("restore accessor");
-        }
-        panic!("script did not complete");
-    }
-
-    #[test]
-    fn static_objects_survive_linked_calls_collection_and_restore() {
-        let project = compile_project(
-            vec![
-                source(
-                    "main.hks",
-                    r#"
-                    let first = shared()
-                    first.a = 42
-                    let second = shared()
-                    if second.a != 42 { panic("linked static lost identity") }
-                    second.a = 7
-                    if first.a != 7 { panic("linked static was copied") }
-                "#,
-                ),
-                source(
-                    "library.hks",
-                    r#"
-                    struct MyFoo { a: Int }
-                    extend MyFoo { let instance: MyFoo = .{ a: 1 } }
-                    global fn shared() -> MyFoo { MyFoo.instance }
-                "#,
-                ),
-            ],
-            &BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new()),
-        )
-        .expect("linked static compiles");
-        let program = project.program;
-        let mut vm =
-            crate::LinkedVm::new(program.clone(), project.paths["main.hks"]).expect("entry");
-        for _ in 0..2_000 {
-            if matches!(
-                vm.step_with_budget(&mut 1).expect("static executes"),
-                Some(crate::LinkedVmEvent::Completed(_))
-            ) {
-                return;
-            }
-            vm.collect_objects(&[]).expect("collect linked roots");
-            vm = crate::LinkedVm::restore(vm.snapshot(), program.clone()).expect("restore static");
-        }
-        panic!("script did not complete");
-    }
-
-    #[test]
-    fn accessor_receivers_and_removed_declarations_are_checked() {
-        let manifest = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        for members in [
-            "var value: Int { get(self) { self.a } set(value) {} }",
-            "var value: Int { get() { 1 } set(self, value) {} }",
-            "var value: Int { get() { 1 } set() {} }",
-            "var value: Int { get(self) { 1 } set(self) {} }",
-            "var value: Int { get(self) { 1 } set(self, self) {} }",
-            "var value: Int { get(other) { 1 } }",
-            "var value: Int = 1",
-            "var value: Int { get { 1 } }",
-            "var value: Int { 1 }",
-            "const value = 1",
-            "@getter fn value() -> Int { 1 }",
-        ] {
-            let source = format!("struct MyFoo {{ a: Int }}\nextend MyFoo {{ {members} }}");
-            assert!(
-                compile_project(vec![self::source("main.hks", &source)], &manifest).is_err(),
-                "accepted {members}"
-            );
-        }
-        for source in [
-            "const value = 1",
-            "global const value = 1",
-            "struct MyFoo {}\nextend MyFoo { let value = 1 }\nMyFoo.value = 2",
-            "struct MyFoo {}\nextend MyFoo { var value: Int { get() { 1 } set(value) {} } }\nMyFoo.value = \"bad\"",
-        ] {
-            assert!(
-                compile_project(vec![self::source("main.hks", source)], &manifest).is_err(),
-                "accepted {source}"
-            );
-        }
-    }
-
-    #[test]
-    fn associated_types_are_qualified_by_protocol_in_bodies_and_signatures() {
-        let mut registry = crate::native::NativeRegistry::<Vec<String>>::new();
-        registry
-            .register_fn("print", |output: &mut Vec<String>, value: String| {
-                output.push(value);
-                Ok(())
-            })
-            .expect("register print");
-        let project = compile_project(
-            vec![source(
-                "main.hks",
-                r#"
-            enum Item { a(Int) }
-            protocol Read { type Output
-                fn read(self) -> Self.Output
-            }
-            protocol Notify { type Output
-                fn notify(self) -> Output
-            }
-            extend Item: Read {
-                type Output = Int
-                fn read(self) -> Self.Output {
-                    let copy: Self = self
-                    let callback: (Self.Output) -> Output = { value: Output -> value }
-                    let values: List<Self.Output> = [12]
-                    when copy { .a(value) -> callback(value) }
-                }
-            }
-            extend Item: Notify {
-                type Output = Unit
-                fn notify(self) -> Self.Output {
-                    let value: Self.Output = ()
-                    let callback: (Output) -> Self.Output = { value: Self.Output -> value }
-                    print("notified")
-                    callback(value)
-                }
-            }
-            extend Item {
-                fn make() -> Self { .a(12) }
-                fn identity(value: Self) -> Self { value }
-            }
-            let item: Item = .make()
-            let value: Int = item.read()
-            if value != 12 { panic("wrong Read.Output") }
-            let unit: Unit = item.notify()
-        "#,
-            )],
-            &registry.manifest(),
-        )
-        .expect("qualified associated types compile");
-        let program = project.program;
-        let mut vm =
-            crate::LinkedVm::new(program.clone(), project.paths["main.hks"]).expect("entry");
-        let mut output = Vec::new();
-        let mut completed = false;
-        for _ in 0..2_000 {
-            match vm
-                .step_with_budget(&mut 1)
-                .expect("qualified types execute")
-            {
-                Some(crate::LinkedVmEvent::Call(call)) => {
-                    let value = registry.call(&mut output, &call).expect("native call");
-                    vm.resume(value).expect("resume");
-                }
-                Some(crate::LinkedVmEvent::Completed(_)) => {
-                    completed = true;
-                    break;
-                }
-                _ => {}
-            }
-            vm = crate::LinkedVm::restore(vm.snapshot(), program.clone())
-                .expect("restore projection-free state");
-        }
-        assert!(completed);
-        assert_eq!(output, ["notified"]);
-    }
-
-    #[test]
-    fn qualified_associated_signatures_export_as_concrete_types() {
-        let project = compile_project(
-            vec![
-                source(
-                    "library.hks",
-                    r#"
-                global struct Item { value: Int }
-                protocol Read { type Output; fn read(self) -> Self.Output }
-                extend Item: Read {
-                    type Output = Int
-                    global fn read(self) -> Output {
-                        let result: Self.Output = self.value
-                        result
-                    }
-                }
-                global fn fetch(item: Item) -> Int { item.read() }
-            "#,
-                ),
-                source(
-                    "main.hks",
-                    r#"
-                let item: Item = .{ value: 12 }
-                let value: Int = fetch(item)
-                if value != 12 { panic("exported projection") }
-            "#,
-                ),
-            ],
-            &BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new()),
-        )
-        .expect("concrete exported associated signature");
-        let read = project
-            .program
-            .modules
+impl crate::hir::HirPass for InferredExports<'_, '_> {
+    fn run<'hir>(
+        &mut self,
+        arena: &'hir crate::hir::HirArena,
+        program: &mut crate::hir::HirProgram<'hir>,
+        manifest: &BuiltinManifest,
+    ) -> Result<(), Vec<CompileError>> {
+        let duplicates = program
+            .texts
             .iter()
-            .flat_map(|module| {
-                module.bytecode.functions.iter().filter(|function| {
-                    module
-                        .bytecode
-                        .symbols
-                        .resolve(function.name)
-                        .is_some_and(|name| name.ends_with("::protocol#Read#read"))
+            .filter_map(|text| {
+                let id = text.id.as_ref()?;
+                let (owner, source) = self.text_ids.entry(id.clone())
+                    .or_insert_with(|| (self.path.to_owned(), text.source.clone()));
+                (*source != text.source).then(|| CompileError {
+                    message: format!("text id `{id}` already marks different text in `{owner}`; an id may only repeat the same literal"),
+                    span: text.id_span,
                 })
             })
-            .next()
-            .expect("exported protocol method");
-        assert_eq!(read.signature.result, crate::ScriptType::Int);
-        let mut vm =
-            crate::LinkedVm::new(project.program, project.paths["main.hks"]).expect("entry");
-        for _ in 0..1_000 {
-            if matches!(
-                vm.step().expect("exported projection executes"),
-                Some(crate::LinkedVmEvent::Completed(_))
-            ) {
-                return;
-            }
+            .collect::<Vec<_>>();
+        if !duplicates.is_empty() {
+            return Err(duplicates);
         }
-        panic!("script did not complete");
-    }
-
-    #[test]
-    fn associated_type_cycles_and_unqualified_projections_are_errors() {
-        let manifest = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        for (script, message) in [
-            (
-                "struct Item {}\nprotocol Read { type Output; fn read(self) -> Self.Output }\nextend Item: Read { type Output = Self.Output; fn read(self) -> Self.Output { () } }",
-                "cyclic associated type",
-            ),
-            (
-                "struct Item {}\nextend Item { fn read(self) -> Self.Output { () } }",
-                "projection requires",
-            ),
-            (
-                "struct Item {}\nprotocol Read { type Output; fn read(self) -> Self.Output }\nextend Item: Read { type Output = Int; fn read(self) -> Self.Output { let bad: Self.Missing = 1; 1 } }",
-                "no associated type `Missing`",
-            ),
-        ] {
-            let errors = compile_project(vec![source("main.hks", script)], &manifest)
-                .expect_err("invalid projection");
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.error.message.contains(message)),
-                "{errors:?}"
-            );
+        if let Some(pass) = self.inner.as_deref_mut() {
+            pass.run(arena, program, manifest)?;
         }
-    }
-
-    #[test]
-    fn contextual_static_members_and_self_alias_execute() {
-        let manifest = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        let project = compile_project(
-            vec![source(
-                "main.hks",
-                r#"
-            enum TestEnum { a(Int), b }
-            extend TestEnum {
-                fn someStatic() -> Self { .a(12) }
-                var defaultValue: Self { get() { Self.someStatic() } }
-                fn identity(value: Self) -> Self { value }
-                fn test(self) -> Int { when self { .a(value) -> value, .b -> 0 } }
-            }
-            let value: TestEnum = .someStatic()
-            if value.test() != 12 { panic("static method") }
-            let defaultValue: TestEnum = .defaultValue
-            if defaultValue.test() != 12 { panic("static getter") }
-            let same: TestEnum = .identity(.someStatic())
-            if same.test() != 12 { panic("Self parameter") }
-            let optional: TestEnum? = .someStatic()
-            if optional!.test() != 12 { panic("optional context") }
-            if TestEnum.someStatic().test() != 12 { panic("qualified method") }
-            if TestEnum.defaultValue.test() != 12 { panic("qualified getter") }
-            struct Point { x: Int }
-            extend Point {
-                fn make(value: Int) -> Self { .{ x: value } }
-                var origin: Self { get() { .make(0) } }
-                fn copy(value: Self?) -> Self? { value }
-            }
-            let point: Point = .make(42)
-            let origin: Point = .origin
-            if point.x != 42 || origin.x != 0 { panic("struct static members") }
-            let copied: Point? = Point.copy(point)
-            if copied!.x != 42 { panic("nested Self type") }
-        "#,
-            )],
-            &manifest,
-        )
-        .expect("contextual static members compile");
-        let mut vm =
-            crate::LinkedVm::new(project.program, project.paths["main.hks"]).expect("entry");
-        for _ in 0..1_000 {
-            if matches!(
-                vm.step().expect("static members execute"),
-                Some(crate::LinkedVmEvent::Completed(_))
-            ) {
-                return;
-            }
-        }
-        panic!("script did not complete");
-    }
-
-    #[test]
-    fn imported_static_members_use_exported_self_signatures() {
-        let project = compile_project(
-            vec![
-                source(
-                    "library.hks",
-                    r#"
-                global struct Point { x: Int }
-                extend Point {
-                    global fn make(x: Int) -> Self { .{ x: x } }
-                    global var origin: Self { get() { .make(0) } }
-                }
-            "#,
-                ),
-                source(
-                    "main.hks",
-                    r#"
-                let point: Point = .make(12)
-                let origin: Point = .origin
-                if point.x != 12 || origin.x != 0 { panic("imported static member") }
-            "#,
-                ),
-            ],
-            &BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new()),
-        )
-        .expect("exported static signatures");
-        let mut vm =
-            crate::LinkedVm::new(project.program, project.paths["main.hks"]).expect("entry");
-        for _ in 0..1_000 {
-            if matches!(
-                vm.step().expect("imported member executes"),
-                Some(crate::LinkedVmEvent::Completed(_))
-            ) {
-                return;
-            }
-        }
-        panic!("script did not complete");
-    }
-
-    #[test]
-    fn leading_dot_requires_context_and_getters_reject_parameters() {
-        let manifest = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        for (script, message) in [
-            (
-                "enum Item { a }\nextend Item { fn make() -> Self { .a } }\nlet value = .make()",
-                "cannot infer",
-            ),
-            (
-                "struct Item {}\nextend Item { @getter fn value(a: Int) -> Self { .{} } }",
-                "@getter has been removed",
-            ),
-            ("let value: Self = 1", "unknown type `Self`"),
-        ] {
-            let errors = compile_project(vec![source("main.hks", script)], &manifest)
-                .expect_err("invalid static member use");
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.error.message.contains(message)),
-                "{errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn unit_callables_reject_explicit_non_unit_returns() {
-        let manifest = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        for script in [
-            "fn invalid() -> Unit { return 7 }",
-            "let invalid: () -> Unit = { return 7 }",
-        ] {
-            let errors = compile_project(vec![source("main.hks", script)], &manifest)
-                .expect_err("only implicit tail values may be discarded");
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.error.message.contains("expected Unit, got Int")),
-                "{errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn unit_callable_results_discard_tail_values_but_keep_effects() {
-        let mut registry = crate::native::NativeRegistry::<Vec<String>>::new();
-        registry
-            .register_fn("print", |output: &mut Vec<String>, value: String| {
-                output.push(value);
-                Ok(())
-            })
-            .expect("register print");
-        let project = compile_project(
-            vec![source(
-                "main.hks",
-                r#"
-            type Ccc = (Int) -> () -> ()
-            let cc: Ccc = { a: Int -> { a } }
-            fn printu(u: Unit) { print("Unit") }
-            let value: Unit = cc(1)()
-            printu(value)
-            fn effect() -> Int { print("effect"); 42 }
-            fn discard() -> Unit { effect() }
-            @inline
-            fn inlineDiscard() -> Unit { effect() }
-            let callback: () -> Unit = { effect() }
-            printu(discard())
-            printu(inlineDiscard())
-            printu(callback())
-            let inferred = { 7 }
-            print(inferred().toString())
-        "#,
-            )],
-            &registry.manifest(),
-        )
-        .expect("unit callables compile");
-        let program = project.program;
-        let mut vm =
-            crate::LinkedVm::new(program.clone(), project.paths["main.hks"]).expect("entry");
-        let mut output = Vec::new();
-        let mut completed = false;
-        for _ in 0..2_000 {
-            match vm.step_with_budget(&mut 1).expect("typed unit result") {
-                Some(crate::LinkedVmEvent::Call(call)) => {
-                    vm = crate::LinkedVm::restore(vm.snapshot(), program.clone())
-                        .expect("restore host wait");
-                    let value = registry.call(&mut output, &call).expect("native call");
-                    vm.resume(value).expect("resume");
-                }
-                Some(crate::LinkedVmEvent::Completed(_)) => {
-                    completed = true;
-                    break;
-                }
-                _ => {}
-            }
-            vm = crate::LinkedVm::restore(vm.snapshot(), program.clone())
-                .expect("restore instruction");
-        }
-        assert!(completed);
-        assert_eq!(
-            output,
-            [
-                "Unit", "effect", "Unit", "effect", "Unit", "effect", "Unit", "7"
-            ]
-        );
-    }
-
-    #[test]
-    fn imported_function_values_link_without_a_direct_call() {
-        for entry in [
-            "let callback: () -> Int = value; if callback() != 7 { panic(\"wrong callback\") }",
-            "let callback = value; let forwarded = callback; if forwarded() != 7 { panic(\"wrong callback\") }",
-        ] {
-            let project = compile_project(
-                vec![
-                    source("main.hks", entry),
-                    source("library.hks", "global fn value() -> Int { 7 }"),
-                ],
-                &BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new()),
-            )
-            .expect("function value links");
-            let program = project.program;
-            let mut vm =
-                crate::LinkedVm::new(program.clone(), project.paths["main.hks"]).expect("entry");
-            let mut completed = false;
-            for _ in 0..1_000 {
-                if matches!(
-                    vm.step_with_budget(&mut 1)
-                        .expect("invoke imported function"),
-                    Some(crate::LinkedVmEvent::Completed(_))
-                ) {
-                    completed = true;
-                    break;
-                }
-                vm = crate::LinkedVm::restore(vm.snapshot(), program.clone())
-                    .expect("restore callable state");
-            }
-            assert!(completed);
-        }
-    }
-
-    #[test]
-    fn call_contract_rejects_non_callable_values() {
-        let manifest = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        for script in [
-            "let value: Int = 7\nvalue()",
-            "let value = \"alice\"\nvalue()",
-            "let value = .{ name: \"alice\" }\nvalue()",
-            "let value = .{ run: 7 }\nvalue.run()",
-            "let value: (() -> Int)? = null\nvalue()",
-            "fn invoke<T>(value: T) { value() }",
-            "global let value: Int = 7\nvalue()",
-            "fn value() -> Int { 7 }\nlet value = \"alice\"\nvalue()",
-        ] {
-            let errors = compile_project(vec![source("main.hks", script)], &manifest)
-                .expect_err("only callable values can be called");
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.error.message.contains("cannot call")),
-                "{script}: {errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn call_contract_rejects_type_arguments_on_non_generic_values() {
-        let manifest = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        for script in [
-            "value<String>()",
-            "let callback = value\ncallback<String>()",
-            "let callback: () -> Int = { 7 }\ncallback<String>()",
-        ] {
-            let errors = compile_project(
-                vec![
-                    source("main.hks", script),
-                    source("library.hks", "global fn value() -> Int { 7 }"),
-                ],
-                &manifest,
-            )
-            .expect_err("non-generic call targets must not ignore type arguments");
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.error.message.contains("type arguments")),
-                "{script}: {errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn call_contract_respects_callable_binding_shadowing_and_globals() {
-        let project = compile_project(
-            vec![source(
-                "main.hks",
-                r#"
-                fn value() -> Int { 99 }
-                let value: () -> Int = { 7 }
-                global let callback: () -> Int = { 11 }
-                global let result: Int = value() + callback()
-            "#,
-            )],
-            &BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new()),
-        )
-        .expect("callable bindings compile");
-        let program = project.program;
-        let mut vm =
-            crate::LinkedVm::new(program.clone(), project.paths["main.hks"]).expect("entry");
-        for _ in 0..1_000 {
-            let event = vm
-                .step_with_budget(&mut 1)
-                .expect("invoke the lexical binding");
-            vm = crate::LinkedVm::restore(vm.snapshot(), program.clone())
-                .expect("restore callable bindings");
-            if matches!(event, Some(crate::LinkedVmEvent::Completed(_))) {
-                assert_eq!(
-                    vm.current_globals().expect("globals")["result"],
-                    crate::Value::Int(18)
-                );
-                return;
-            }
-        }
-        panic!("execution did not complete");
-    }
-
-    #[test]
-    fn call_contract_lexical_binding_shadows_native_signature() {
-        let mut registry = crate::native::NativeRegistry::<()>::new();
-        registry
-            .register_fn("value", |_: &mut (), _: String| Ok(99_i64))
-            .expect("native function");
-        let project = compile_project(
-            vec![source(
-                "main.hks",
-                r#"
-                let value: (Int) -> Int = { input -> input }
-                global let result: Int = value(7)
-            "#,
-            )],
-            &registry.manifest(),
-        )
-        .expect("the lexical callable supplies the signature");
-        let mut vm =
-            crate::LinkedVm::new(project.program, project.paths["main.hks"]).expect("entry");
-        for _ in 0..100 {
-            match vm.step().expect("execute lexical callable") {
-                Some(crate::LinkedVmEvent::Call(_)) => panic!("shadowed native was called"),
-                Some(crate::LinkedVmEvent::Completed(_)) => {
-                    assert_eq!(
-                        vm.current_globals().expect("globals")["result"],
-                        crate::Value::Int(7)
-                    );
-                    return;
-                }
-                _ => {}
-            }
-        }
-        panic!("execution did not complete");
-    }
-
-    #[test]
-    fn call_contract_shared_global_callback_retains_generic_owner_after_restore() {
-        let manifest = BuiltinManifest::new([("checkpoint", crate::BuiltinId(1))]);
-        for (literal, should_fail) in [("7", false), ("\"alice\"", true)] {
-            let project = compile_project(
-                vec![
-                    source(
-                        "factory.hks",
-                        r#"
-                    global fn converter<T>() -> (Any) -> T {
-                        { value: Any -> checkpoint(); value as! T }
+        for global in program.globals {
+            if let (Some(name), Some(ty)) = (
+                program.symbols.resolve(global.name),
+                program.types.get(global.ty),
+            ) && let Some(canonical) = self.existing.own_exports().get(name)
+            {
+                self.budget.charge(1, 0).map_err(|error| vec![error])?;
+                if let Some(previous) = self.existing.globals.get(name) {
+                    let admission = crate::hir::admit_script_type(ty).map_err(|error| {
+                        vec![CompileError {
+                            message: error.to_string(),
+                            span: None,
+                        }]
+                    })?;
+                    self.budget
+                        .charge(admission.nodes, 0)
+                        .map_err(|error| vec![error])?;
+                    if previous.0 == *ty && previous.1 == global.mutable {
+                        continue;
                     }
-                "#,
-                    ),
-                    source(
-                        "callbacks.hks",
-                        r#"
-                    let decoy: () -> Int = { 99 }
-                    global var callback: (Any) -> Int
-                    global fn initialize(value: (Any) -> Int) { callback = value }
-                    global fn apply<T>(ignored: T, value: Any) -> Int { callback(value) }
-                "#,
-                    ),
-                    source(
-                        "main.hks",
-                        &format!(
-                            r#"
-                    initialize(converter<Int>())
-                    let direct = callback(7)
-                    global let result: Int = apply<String>("bob", {literal})
-                "#
-                        ),
-                    ),
-                ],
-                &manifest,
-            )
-            .expect("shared generic callback compiles");
-            let program = project.program;
-            let mut vm =
-                crate::LinkedVm::new(program.clone(), project.paths["main.hks"]).expect("entry");
-            let mut host_waits = 0;
-            let mut finished = false;
-            for _ in 0..1_000 {
-                let event = vm.step_with_budget(&mut 1);
-                let bytes = crate::hson::to_vec(&vm.snapshot()).expect("encode checkpoint");
-                vm = crate::LinkedVm::restore(
-                    crate::hson::from_slice(&bytes).expect("decode checkpoint"),
-                    program.clone(),
-                )
-                .expect("restore generic callback state");
-                match event {
-                    Ok(Some(crate::LinkedVmEvent::Call(_))) => {
-                        host_waits += 1;
-                        vm.resume(crate::Value::Unit).expect("resume host wait");
-                    }
-                    Ok(Some(crate::LinkedVmEvent::Completed(_))) => {
-                        assert!(
-                            !should_fail,
-                            "an Int callback must reject String after restore"
-                        );
-                        assert_eq!(
-                            vm.current_globals().expect("globals")["result"],
-                            crate::Value::Int(7)
-                        );
-                        finished = true;
-                        break;
-                    }
-                    Err(crate::LinkedVmError::Vm(crate::VmError::CastFailed(_))) => {
-                        assert!(
-                            should_fail,
-                            "captured Int must not become the caller's String"
-                        );
-                        finished = true;
-                        break;
-                    }
-                    Err(error) => panic!("{error}"),
-                    _ => {}
                 }
-            }
-            assert!(finished, "execution did not complete");
-            assert_eq!(host_waits, 2);
-        }
-    }
-
-    #[test]
-    fn missing_enum_method_is_not_reported_as_an_any_call() {
-        let errors = compile_project(
-            vec![source(
-                "main.hks",
-                r#"
-            let result: Result<Int, String> = .success(67)
-            result.toString()
-        "#,
-            )],
-            &BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new()),
-        )
-        .expect_err("Result does not implement toString");
-        assert!(
-            errors.iter().any(|error| error
-                .error
-                .message
-                .contains("unknown method `toString` for `Result`")),
-            "{errors:?}"
-        );
-        assert!(
-            !errors
-                .iter()
-                .any(|error| error.error.message.contains("cannot call Any"))
-        );
-    }
-
-    #[test]
-    fn global_declaration_reports_local_name_collision() {
-        let errors = compile_project(
-            vec![source(
-                "main.hks",
-                r#"
-            let result: Result<Int, String> = .success(67)
-            global let result: Int = 7
-        "#,
-            )],
-            &BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new()),
-        )
-        .expect_err("ambiguous binding");
-        assert!(
-            errors.iter().any(|error| error
-                .error
-                .message
-                .contains("global `result` conflicts with an existing local binding")),
-            "{errors:?}"
-        );
-    }
-
-    #[test]
-    fn global_callable_result_retains_primitive_methods() {
-        let mut registry = crate::native::NativeRegistry::<Vec<String>>::new();
-        registry
-            .register_fn("print", |output: &mut Vec<String>, value: String| {
-                output.push(value);
-                Ok(())
-            })
-            .expect("register print");
-        let project = compile_project(
-            vec![source(
-                "main.hks",
-                r#"
-            global fn apply(callback: () -> Int) -> Int { callback() }
-            let unused = 0
-            let callback: () -> Int = { return 7 }
-            global let result: Int = apply(callback)
-            print(result.toString())
-        "#,
-            )],
-            &registry.manifest(),
-        )
-        .expect("global result compiles");
-        let mut vm =
-            crate::LinkedVm::new(project.program, project.paths["main.hks"]).expect("entry");
-        let mut output = Vec::new();
-        loop {
-            match vm.step().expect("execution") {
-                Some(crate::LinkedVmEvent::Call(call)) => {
-                    let value = registry.call(&mut output, &call).expect("native call");
-                    vm.resume(value).expect("resume");
-                }
-                Some(crate::LinkedVmEvent::Completed(_)) | None => break,
-                _ => {}
+                self.budget.global(name, ty).map_err(|error| vec![error])?;
+                reserve_export(self.budget, &mut self.globals, &mut self.temporary_bytes)?;
+                self.globals
+                    .push((canonical.clone(), Arc::new((ty.clone(), global.mutable))));
             }
         }
-        assert_eq!(output, ["7"]);
-    }
-
-    #[test]
-    fn script_owned_builder_exports_type_methods_and_commit_without_native_handles() {
-        let mut registry = crate::native::NativeRegistry::<()>::new();
-        let submit = registry
-            .register_fn(
-                "intrinsics.scene.submit",
-                |_: &mut (), _: String, _: f64, _: String| Ok(()),
-            )
-            .expect("primitive");
-        registry
-            .require_capability(submit, "scene.write")
-            .expect("capability");
-        let library = r#"
-            global struct Actor { name: String, x: Float, emotion: String, dirty: Bool }
-            global fn actor(name: String) -> Actor {
-                Actor.{ name: name, x: 0.0, emotion: "normal", dirty: false }
-            }
-            extend Actor {
-                global fn at(self, x: Float) -> Actor { self.x = x; self.dirty = true; self }
-                global fn e(self, emotion: String) -> Actor { self.emotion = emotion; self.dirty = true; self }
-            }
-            @statementCommit
-            global fn onActorCommit(actor: Actor) {
-                if actor.dirty {
-                    intrinsics.scene.submit(actor.name, actor.x, actor.emotion)
-                    actor.dirty = false
+        for function in program.functions {
+            if function.exported && self.owners.get(&function.name) == Some(&self.module) {
+                let result = program.types.get(function.result).expect("HIR result type");
+                self.budget.charge(1, 0).map_err(|error| vec![error])?;
+                if let Some(previous) = self.existing.functions.get(&function.name) {
+                    let mut unchanged = previous.receiver.is_none()
+                        && previous.variadic.is_none()
+                        && previous.parameters.len() == function.parameters.len();
+                    if unchanged {
+                        for (expected, local) in previous.parameters.iter().zip(function.parameters)
+                        {
+                            let actual = program
+                                .types
+                                .get(program.locals[local.0 as usize].ty)
+                                .expect("HIR local type");
+                            let admission =
+                                crate::hir::admit_script_type(actual).map_err(|error| {
+                                    vec![CompileError {
+                                        message: error.to_string(),
+                                        span: None,
+                                    }]
+                                })?;
+                            self.budget
+                                .charge(admission.nodes, 0)
+                                .map_err(|error| vec![error])?;
+                            if expected != actual {
+                                unchanged = false;
+                                break;
+                            }
+                        }
+                    }
+                    if unchanged {
+                        let admission = crate::hir::admit_script_type(result).map_err(|error| {
+                            vec![CompileError {
+                                message: error.to_string(),
+                                span: None,
+                            }]
+                        })?;
+                        self.budget
+                            .charge(admission.nodes, 0)
+                            .map_err(|error| vec![error])?;
+                        if previous.result == *result {
+                            continue;
+                        }
+                    }
                 }
-            }
-        "#;
-        let mut policy = ProjectLinkPolicy::default();
-        policy.grant("z-library.hks", "scene.write");
-        let project = compile_project_with_policy(
-            vec![
-                source(
-                    "a-entry.hks",
-                    r#"
-                let alice: Actor = actor("alice")
-                let same = alice
-                let offset = 4
-                alice.at(offset).e("happy")
-                same.e("sad")
-            "#,
-                ),
-                source("z-library.hks", library),
-            ],
-            &registry.manifest(),
-            &policy,
-        )
-        .expect("script type is available before its provider is compiled");
-        let program = project.program;
-        let mut vm =
-            crate::LinkedVm::new(program.clone(), project.paths["a-entry.hks"]).expect("VM");
-        let mut calls = Vec::new();
-        loop {
-            match vm.step().expect("script builder runs") {
-                Some(crate::LinkedVmEvent::Call(call)) => {
-                    assert_eq!(
-                        call.arguments[0].value,
-                        crate::Value::String("alice".into())
-                    );
-                    assert_eq!(call.arguments[1].value, crate::Value::Number(4.0));
-                    calls.push(call.arguments[2].value.clone());
-                    let bytes = crate::hson::to_vec(&vm.snapshot())
-                        .expect("save builder and handler frame");
-                    vm = crate::LinkedVm::restore(
-                        crate::hson::from_slice(&bytes).expect("decode"),
-                        program.clone(),
+                self.budget
+                    .signature_types(
+                        function
+                            .parameters
+                            .iter()
+                            .map(|local| {
+                                program
+                                    .types
+                                    .get(program.locals[local.0 as usize].ty)
+                                    .expect("HIR local type")
+                            })
+                            .chain(std::iter::once(result)),
+                        1,
                     )
-                    .expect("restore shared script object");
-                    vm.resume(crate::Value::Unit).expect("resume submit");
-                }
-                Some(crate::LinkedVmEvent::Completed(_)) => break,
-                _ => {}
-            }
-        }
-        assert_eq!(
-            calls,
-            vec![
-                crate::Value::String("happy".into()),
-                crate::Value::String("sad".into())
-            ]
-        );
-    }
-
-    #[test]
-    fn exported_struct_identity_and_method_arguments_are_statically_checked() {
-        let manifest = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        let library = r#"
-            global struct Actor { x: Float }
-            extend Actor { global fn at(self, x: Float) -> Actor { self.x = x; self } }
-        "#;
-        for (entry, expected) in [
-            ("let a: Actor = Actor.{ x: 0.0 }\na.at(\"bad\")", "Float"),
-            (
-                "struct Actor { x: Float }",
-                "conflicts with an exported type",
-            ),
-            ("global struct Actor { x: Float }", "already declared"),
-        ] {
-            let errors = compile_project(
-                vec![source("entry.hks", entry), source("library.hks", library)],
-                &manifest,
-            )
-            .err()
-            .expect("invalid public type usage is rejected");
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.error.message.contains(expected)),
-                "{errors:?}"
-            );
-        }
-        compile_project(
-            vec![
-                source("entry.hks", "let a: Actor = Actor.{ x: 0.0 }\na.at(2)"),
-                source("library.hks", library),
-            ],
-            &manifest,
-        )
-        .expect("public struct literals and contextual float literals compile");
-    }
-
-    #[test]
-    fn exported_protocol_operator_links_to_a_privileged_library() {
-        let mut registry = crate::native::NativeRegistry::<()>::new();
-        let builtin = registry
-            .register_fn(
-                "intrinsics.dialogue.say",
-                |_: &mut (), _: String, _: crate::native::TextTemplate| Ok(()),
-            )
-            .expect("register");
-        registry
-            .require_capability(builtin, "dialogue.write")
-            .expect("capability");
-        let manifest = registry.manifest();
-        let library = source(
-            "std/dialogue.hks",
-            r#"
-            extend String: Colon<TextTemplate> {
-                type Output = Unit
-                global fn colon(self, text: TextTemplate) { intrinsics.dialogue.say(self, text) }
-            }
-        "#,
-        );
-        let mut policy = ProjectLinkPolicy::default();
-        policy.grant("std/dialogue.hks", "dialogue.write");
-        let project = compile_project_with_policy(
-            vec![
-                source("entry.hks", "\"alice\": \"Hello ${1 + 2}\""),
-                library,
-            ],
-            &manifest,
-            &policy,
-        )
-        .expect("external protocol compiles and links");
-        let mut vm = crate::LinkedVm::new(project.program, project.paths["entry.hks"]).expect("VM");
-        loop {
-            match vm.step().expect("protocol executes") {
-                Some(crate::LinkedVmEvent::Call(call)) => {
-                    assert_eq!(
-                        call.arguments[0].value,
-                        crate::Value::String("alice".into())
-                    );
-                    assert_eq!(
-                        call.arguments[1].value,
-                        crate::Value::TextTemplate("Hello ${1 + 2}".into())
-                    );
-                    break;
-                }
-                Some(crate::LinkedVmEvent::Completed(_)) | None => panic!("expected host call"),
-                _ => {}
-            }
-        }
-    }
-
-    #[test]
-    fn exported_statement_commit_is_an_ordinary_linked_call() {
-        let manifest = BuiltinManifest::new([("submit", crate::BuiltinId(1))]);
-        let project = compile_project(vec![
-            source("entry.hks", "4"),
-            source("library.hks", "@statementCommit\nglobal fn commit(value: Int) -> Unit { submit(value)\nvalue }"),
-        ], &manifest).expect("exported hook compiles");
-        let mut vm = crate::LinkedVm::new(project.program, project.paths["entry.hks"]).expect("VM");
-        let mut calls = 0;
-        loop {
-            match vm.step().expect("hook runs") {
-                Some(crate::LinkedVmEvent::Call(call)) => {
-                    assert_eq!(call.arguments[0].value, crate::Value::Int(4));
-                    calls += 1;
-                    vm.resume(crate::Value::Unit).expect("host resumes");
-                }
-                Some(crate::LinkedVmEvent::Completed(_)) => break,
-                _ => {}
-            }
-        }
-        assert_eq!(calls, 1);
-    }
-
-    #[test]
-    fn arbitrary_native_modules_share_the_same_link_permissions() {
-        for module in ["intrinsics.audio", "intrinsics.graphics", "host.services"] {
-            let mut registry = crate::native::NativeRegistry::<()>::new();
-            let name = format!("{module}.invoke");
-            let builtin = registry
-                .register_fn(&name, |_: &mut (), _: String| Ok(()))
-                .expect("native module function registers");
-            registry
-                .require_capability(builtin, "service.invoke")
-                .expect("permission registers");
-            let manifest = registry.manifest();
-            let library = source(
-                "std/service.hks",
-                &format!("global fn invoke(value: String) {{ {name}(value) }}"),
-            );
-            let mut policy = ProjectLinkPolicy::default();
-            policy.grant("std/service.hks", "service.invoke");
-            compile_project_with_policy(
-                vec![library.clone(), source("entry.hks", "invoke(\"alice\")")],
-                &manifest,
-                &policy,
-            )
-            .expect("authorized module wrapper links");
-            let errors = compile_project_with_policy(
-                vec![library, source("entry.hks", &format!("{name}(\"bob\")"))],
-                &manifest,
-                &policy,
-            )
-            .expect_err("untrusted module is denied");
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.error.message.contains("service.invoke")),
-                "{errors:?}"
-            );
-            let value = source("std/service.hks", &format!("let callback = {name}"));
-            assert!(
-                compile_project_with_policy(vec![value], &manifest, &policy).is_err(),
-                "privileged functions must not escape as values"
-            );
-        }
-    }
-
-    #[test]
-    fn module_capability_grants_follow_paths_not_input_order() {
-        let mut registry = crate::native::NativeRegistry::<()>::new();
-        let builtin = registry
-            .register_fn("intrinsics.engine.say", |_: &mut (), _: String| Ok(()))
-            .expect("native registers");
-        registry
-            .require_capability(builtin, "dialogue.write")
-            .expect("capability registers");
-        let natives = registry.manifest();
-        let library = source(
-            "std/dialogue.hks",
-            "global fn say(text: String) { intrinsics.engine.say(text) }",
-        );
-        let entry = source("entry.hks", "say(\"alice\")");
-        assert!(compile_project(vec![library.clone(), entry.clone()], &natives).is_err());
-        let mut policy = ProjectLinkPolicy::default();
-        policy.grant("std/dialogue.hks", "dialogue.write");
-        for sources in [
-            vec![library.clone(), entry.clone()],
-            vec![entry, library.clone()],
-        ] {
-            compile_project_with_policy(sources, &natives, &policy)
-                .expect("authorized library links");
-        }
-        let errors = compile_project_with_policy(
-            vec![
-                library,
-                source("entry.hks", "intrinsics.engine.say(\"bob\")"),
-            ],
-            &natives,
-            &policy,
-        )
-        .expect_err("calling a wrapper does not grant its privileges");
-        assert!(errors.iter().any(
-            |error| error.path == "entry.hks" && error.error.message.contains("dialogue.write")
-        ));
-        policy.grant("missing.hks", "dialogue.write");
-        assert!(
-            compile_project_with_policy(vec![source("entry.hks", "()")], &natives, &policy)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn declarations_are_available_before_any_body_is_checked() {
-        let natives = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        let project = compile_project(
-            vec![
-                source("a.hks", "let name: String = greet(1)"),
-                source(
-                    "z.hks",
-                    "global fn greet(index: Int) -> String { \"alice\" }",
-                ),
-            ],
-            &natives,
-        )
-        .expect("consumer compiles before provider body");
-        let mut vm =
-            crate::LinkedVm::new(project.program, project.paths["a.hks"]).expect("entry starts");
-        while vm.step().expect("cross-module call executes").is_some() {}
-        for body in ["let name: Int = greet(1)", "greet(false)"] {
-            assert!(
-                compile_project(
-                    vec![
-                        source("a.hks", body),
-                        source(
-                            "z.hks",
-                            "global fn greet(index: Int) -> String { \"alice\" }"
-                        )
-                    ],
-                    &natives
-                )
-                .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn numeric_rechecking_preserves_imported_generic_signatures_and_symbols() {
-        let natives = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        let project = compile_project(vec![
-            source("entry.hks", r#"
-                import helpers.*
-                let width = 12
-                let constrained: Float = width
-                if identity<Float>(scale(constrained)) != 24.0 {
-                    panic("imported generic call returned the wrong value")
-                }
-            "#),
-            ScriptSource {
-                path: "helpers.hks".into(), namespace: Some("helpers".into()),
-                source: "global fn identity<T>(value: T) -> T { value }\nglobal fn scale(value: Float) -> Float { value * 2 }".into(),
-            },
-        ], &natives).expect("numeric rechecking retains the entire imported interface");
-        let mut vm = crate::LinkedVm::new(project.program, project.paths["entry.hks"]).expect("VM");
-        for _ in 0..1000 {
-            if let Some(crate::LinkedVmEvent::Completed(value)) = vm.step().expect("execute") {
-                assert_eq!(value, crate::Value::Unit);
-                return;
-            }
-        }
-        panic!("execution did not finish");
-    }
-
-    #[test]
-    fn std_result_can_cross_modules() {
-        let natives = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        let project = compile_project(vec![
-            source("entry.hks", "let value: Result<Int, String> = make()\nwhen value { .success(n) -> n\n.error(e) -> 0 }"),
-            source("api.hks", "global fn make() -> Result<Int, String> { .success(42) }"),
-        ], &natives).expect("std result links across modules");
-        let mut vm = crate::LinkedVm::new(project.program, project.paths["entry.hks"]).expect("VM");
-        for _ in 0..1000 {
-            if matches!(
-                vm.step().expect("execute"),
-                Some(crate::LinkedVmEvent::Completed(_))
-            ) {
-                return;
-            }
-        }
-        panic!("execution did not complete");
-    }
-
-    #[test]
-    fn generic_module_exports_infer_result_and_check_runtime_casts() {
-        let natives = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        for literal in ["1", "\"alice\""] {
-            let project = compile_project(
-                vec![
-                    source(
-                        "entry.hks",
-                        &format!("let result: Int = api.convert({literal})"),
-                    ),
-                    ScriptSource {
-                        path: "api.hks".into(),
-                        namespace: Some("api".into()),
-                        source: "global fn convert<T>(value: Any) -> T { value as! T }".into(),
-                    },
-                ],
-                &natives,
-            )
-            .expect("generic module compiles");
-            let mut vm =
-                crate::LinkedVm::new(project.program, project.paths["entry.hks"]).expect("VM");
-            let mut failed = false;
-            loop {
-                match vm.step() {
-                    Err(crate::LinkedVmError::Vm(crate::VmError::CastFailed(_))) => {
-                        failed = true;
-                        break;
-                    }
-                    Ok(Some(crate::LinkedVmEvent::Completed(_))) | Ok(None) => break,
-                    Ok(_) => {}
-                    Err(error) => panic!("{error}"),
-                }
-            }
-            assert_eq!(failed, literal != "1");
-        }
-    }
-
-    #[test]
-    fn compilation_is_independent_of_discovery_order() {
-        let natives = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-        let sources = vec![
-            source("z.hks", "global fn greet() -> String { \"bob\" }"),
-            source("a.hks", "let name: String = greet()"),
-        ];
-        let first = compile_project(sources.clone(), &natives).expect("project compiles");
-        let second = compile_project(sources.into_iter().rev().collect(), &natives)
-            .expect("reordered project compiles");
-        assert_eq!(first.paths, second.paths);
-        for (left, right) in first
-            .program
-            .modules
-            .iter()
-            .zip(second.program.modules.iter())
-        {
-            assert_eq!(left.bytecode, right.bytecode);
-            assert_eq!(left.fingerprint, right.fingerprint);
-        }
-    }
-
-    #[test]
-    fn restored_null_assertion_includes_cross_module_callers() {
-        let natives = BuiltinManifest::new([("checkpoint", crate::BuiltinId(1))]);
-        let provider = "fn require(value: Int?) -> Int {\n    checkpoint()\n    value!\n}\nglobal fn second() -> Int { require(null) }";
-        let project = compile_project(
-            vec![
-                source("entry.hks", "fn outer() -> Int { second() }\nouter()"),
-                source("provider.hks", provider),
-            ],
-            &natives,
-        )
-        .expect("compile");
-        let mut vm =
-            crate::LinkedVm::new(project.program.clone(), project.paths["entry.hks"]).expect("VM");
-        let mut restored = false;
-        for _ in 0..1000 {
-            match vm.step() {
-                Ok(Some(crate::LinkedVmEvent::Call(_))) => {
-                    vm = crate::LinkedVm::restore(vm.snapshot(), project.program.clone())
-                        .expect("restore");
-                    vm.resume(crate::Value::Unit).expect("resume");
-                    restored = true;
-                }
-                Ok(Some(
-                    crate::LinkedVmEvent::Statement(_) | crate::LinkedVmEvent::BudgetExhausted,
-                )) => {}
-                Err(crate::LinkedVmError::Vm(error @ crate::VmError::Panic { .. })) => {
-                    assert!(restored);
-                    let crate::VmError::Panic { frames, span, .. } = &error else {
-                        unreachable!()
-                    };
-                    assert_eq!(&provider[span.range()], "value!");
-                    assert_eq!(
-                        frames
+                    .map_err(|error| vec![error])?;
+                reserve_export(self.budget, &mut self.functions, &mut self.temporary_bytes)?;
+                self.functions.push((
+                    function.name,
+                    Arc::new(FunctionSignature {
+                        receiver: None,
+                        parameters: function
+                            .parameters
                             .iter()
-                            .map(|frame| frame.function.as_str())
-                            .collect::<Vec<_>>(),
-                        ["require", "second", "outer", "entry"]
-                    );
-                    let report = error
-                        .render_diagnostic(crate::RenderOptions::plain())
-                        .expect("pretty diagnostic");
-                    assert!(report.contains("non-null assertion failed"), "{report}");
-                    assert!(report.contains("at require(provider.hks 3:5)"), "{report}");
-                    assert_eq!(report.matches("[HKS-PANIC]").count(), 3, "{report}");
-                    return;
-                }
-                result => panic!("expected assertion panic, got {result:?}"),
+                            .map(|local| {
+                                program
+                                    .types
+                                    .get(program.locals[local.0 as usize].ty)
+                                    .expect("HIR local type")
+                                    .clone()
+                            })
+                            .collect(),
+                        variadic: None,
+                        result: result.clone(),
+                    }),
+                ));
             }
         }
-        panic!("assertion did not fail");
-    }
-
-    #[test]
-    fn restored_cross_module_panic_pretty_prints_the_bottom_three_frames() {
-        let natives = BuiltinManifest::new([("checkpoint", crate::BuiltinId(1))]);
-        let project = compile_project(vec![
-            source("entry.hks", "fn outer() -> Never { second() }\nouter()"),
-            source("provider.hks", "fn third() -> Never {\n checkpoint()\n panic(\"failure\")\n}\nglobal fn second() -> Never { third() }"),
-        ], &natives).expect("project compiles");
-        let mut vm = crate::LinkedVm::new(project.program.clone(), project.paths["entry.hks"])
-            .expect("entry starts");
-        assert!(matches!(vm.step(), Ok(Some(crate::LinkedVmEvent::Call(_)))));
-        let mut vm =
-            crate::LinkedVm::restore(vm.snapshot(), project.program).expect("frames restore");
-        vm.resume(crate::Value::Unit).expect("checkpoint resumes");
-        loop {
-            match vm.step() {
-                Ok(Some(crate::LinkedVmEvent::Statement(_))) => continue,
-                Err(crate::LinkedVmError::Vm(error @ crate::VmError::Panic { .. })) => {
-                    let crate::VmError::Panic { frames, .. } = &error else {
-                        unreachable!()
-                    };
-                    assert_eq!(
-                        frames
-                            .iter()
-                            .map(|frame| frame.function.as_str())
-                            .collect::<Vec<_>>(),
-                        ["third", "second", "outer", "entry"]
-                    );
-                    assert_eq!(
-                        frames[0].source.as_ref().expect("source").path,
-                        "provider.hks"
-                    );
-                    let report = error
-                        .render_diagnostic(crate::RenderOptions::plain())
-                        .expect("report renders");
-                    assert_eq!(report.matches("[HKS-PANIC]").count(), 3, "{report}");
-                    assert!(report.contains("  at third(provider.hks 3:2)"), "{report}");
-                    for name in ["second", "outer", "entry"] {
-                        assert!(
-                            report.contains(&format!("[HKS-PANIC] Error: at {name}")),
-                            "{report}"
-                        );
-                    }
-                    assert!(!report.contains("[HKS-PANIC] Error: at third"), "{report}");
-                    assert!(
-                        !report.contains("checkpoint()"),
-                        "top frame must be compact: {report}"
-                    );
-                    break;
-                }
-                event => panic!("expected panic, got {event:?}"),
-            }
-        }
+        self.symbols = Some(program.symbols.clone());
+        Ok(())
     }
 }
+
+fn reserve_export<T>(
+    budget: &mut Budget,
+    values: &mut Vec<T>,
+    temporary_bytes: &mut usize,
+) -> Result<(), Vec<CompileError>> {
+    if values.len() < values.capacity() {
+        return Ok(());
+    }
+    let capacity = if values.capacity() == 0 {
+        4
+    } else {
+        values.capacity().checked_mul(2).ok_or_else(|| {
+            vec![CompileError {
+                message: "project metadata byte budget exceeded".into(),
+                span: None,
+            }]
+        })?
+    };
+    let additional = capacity - values.capacity();
+    let bytes = additional
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or_else(|| {
+            vec![CompileError {
+                message: "project metadata byte budget exceeded".into(),
+                span: None,
+            }]
+        })?;
+    budget
+        .charge(values.len().saturating_add(1), bytes)
+        .map_err(|error| vec![error])?;
+    values.try_reserve_exact(additional).map_err(|_| {
+        vec![CompileError {
+            message: "project metadata allocation failed".into(),
+            span: None,
+        }]
+    })?;
+    *temporary_bytes += bytes;
+    Ok(())
+}
+
+fn initialization_orders(
+    dependencies: &[Vec<usize>],
+    programs: &[Program],
+    sources: &[ResolvedSource<'_>],
+    errors: &mut Vec<ProjectError>,
+) -> Vec<Vec<usize>> {
+    let mut work = 0usize;
+    let mut reach = Vec::with_capacity(sources.len());
+    for index in 0..sources.len() {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = vec![index];
+        while let Some(member) = pending.pop() {
+            work += 1;
+            if work > crate::limits::MAX_TYPE_WORK {
+                errors.push(ProjectError {
+                    path: sources[index].path.clone(),
+                    error: CompileError {
+                        message: "module dependency work budget exceeded".into(),
+                        span: None,
+                    },
+                });
+                return Vec::new();
+            }
+            if seen.insert(member) {
+                pending.extend(dependencies[member].iter().copied());
+            }
+        }
+        reach.push(seen);
+    }
+    let mut components = Vec::<Vec<usize>>::new();
+    let mut owners = vec![usize::MAX; sources.len()];
+    for index in 0..sources.len() {
+        if owners[index] != usize::MAX {
+            continue;
+        }
+        let component = reach[index]
+            .iter()
+            .copied()
+            .filter(|other| reach[*other].contains(&index))
+            .collect::<Vec<_>>();
+        for &member in &component {
+            owners[member] = components.len();
+        }
+        if component.len() > 1 || dependencies[index].contains(&index) {
+            for &member in &component {
+                if programs[member].statements.iter().any(|statement| {
+                    matches!(
+                        statement,
+                        crate::Stmt::Global { value: Some(_), .. }
+                            | crate::Stmt::Let { .. }
+                            | crate::Stmt::Assign { .. }
+                            | crate::Stmt::Expr(_)
+                            | crate::Stmt::If { .. }
+                            | crate::Stmt::While { .. }
+                            | crate::Stmt::Return { .. }
+                    )
+                }) {
+                    errors.push(ProjectError { path: sources[member].path.clone(), error: CompileError { message: "module import cycle requires initialization; only declaration-only cycles are allowed".into(), span: None }});
+                }
+            }
+        }
+        components.push(component);
+    }
+    let mut orders = Vec::with_capacity(sources.len());
+    for index in 0..sources.len() {
+        let mut result = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pending = vec![(owners[index], false)];
+        while let Some((component, finish)) = pending.pop() {
+            work += 1;
+            if work > crate::limits::MAX_TYPE_WORK {
+                errors.push(ProjectError {
+                    path: sources[index].path.clone(),
+                    error: CompileError {
+                        message: "module dependency work budget exceeded".into(),
+                        span: None,
+                    },
+                });
+                return Vec::new();
+            }
+            if finish {
+                result.extend(
+                    components[component]
+                        .iter()
+                        .copied()
+                        .filter(|index| sources[*index].namespace.is_some()),
+                );
+            } else if seen.insert(component) {
+                pending.push((component, true));
+                for &member in components[component].iter().rev() {
+                    pending.extend(
+                        dependencies[member]
+                            .iter()
+                            .rev()
+                            .map(|&dependency| (owners[dependency], false)),
+                    );
+                }
+            }
+        }
+        orders.push(result);
+    }
+    orders
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod text_tests;

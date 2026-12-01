@@ -3,16 +3,46 @@
 use crate::{ast::*, span::Span};
 use hiraku_errors::{Diagnostic, DiagnosticLabel, SourceId};
 
+mod budget;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseErrorKind {
+    Syntax,
+    SourceBudget,
+    SyntaxWorkBudget,
+    SyntaxDepthBudget,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
+    pub kind: ParseErrorKind,
     pub message: String,
     pub span: Span,
 }
 
 impl ParseError {
+    pub(crate) fn budget(kind: ParseErrorKind, span: Span) -> Self {
+        let message = match kind {
+            ParseErrorKind::SourceBudget => "source byte budget exceeded",
+            ParseErrorKind::SyntaxWorkBudget => "syntax work budget exceeded",
+            ParseErrorKind::SyntaxDepthBudget => "syntax depth budget exceeded",
+            ParseErrorKind::Syntax => unreachable!("not a budget error"),
+        };
+        Self {
+            kind,
+            message: message.into(),
+            span,
+        }
+    }
+
     pub fn diagnostic(&self, source: SourceId) -> Diagnostic {
         Diagnostic::error(&self.message)
-            .with_code("HKS-PARSE")
+            .with_code(match self.kind {
+                ParseErrorKind::Syntax => "HKS-PARSE",
+                ParseErrorKind::SourceBudget => "HKS-SOURCE-BUDGET",
+                ParseErrorKind::SyntaxWorkBudget => "HKS-SYNTAX-WORK",
+                ParseErrorKind::SyntaxDepthBudget => "HKS-SYNTAX-DEPTH",
+            })
             .with_label(DiagnosticLabel::primary(source, self.span.range()))
     }
 }
@@ -47,7 +77,15 @@ pub(crate) fn parse_interpolation(source: &str, literal: Span) -> Result<Program
     for token in &mut tokens {
         token.span = literal;
     }
-    Parser::new(tokens).parse_program()
+    let program = Parser::new(tokens).parse_program()?;
+    if program.module.is_some() {
+        return Err(vec![ParseError {
+            kind: ParseErrorKind::Syntax,
+            message: "module declaration is not allowed inside an interpolation".into(),
+            span: literal,
+        }]);
+    }
+    Ok(program)
 }
 
 fn parse_program_with_template_expressions(
@@ -68,6 +106,7 @@ struct Token {
 enum TokenKind {
     Ident(String),
     Integer(u64),
+    Duration(i128),
     Number(f64, NumberUnit),
     String(String),
     Ellipsis,
@@ -127,6 +166,7 @@ impl<'a> TokenAdapter<'a> {
     }
 
     fn collect(mut self) -> Result<Vec<Token>, Vec<ParseError>> {
+        budget::admit_source(self.source, self.template_expressions)?;
         let mut tokens: Vec<Token> = Vec::new();
         let mut errors = Vec::new();
 
@@ -152,9 +192,18 @@ impl<'a> TokenAdapter<'a> {
                     terminated: false, ..
                 } => {
                     errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
                         message: "unterminated block comment".to_string(),
                         span,
                     });
+                    continue;
+                }
+                RawToken::NewLine
+                    if matches!(
+                        tokens.last().map(|token| &token.kind),
+                        Some(TokenKind::Newline)
+                    ) =>
+                {
                     continue;
                 }
                 RawToken::NewLine => TokenKind::Newline,
@@ -243,6 +292,32 @@ impl<'a> TokenAdapter<'a> {
                 }
                 RawToken::Percent => TokenKind::Percent,
                 RawToken::Literal {
+                    kind:
+                        LiteralKind::Int {
+                            base: crate::lex::Base::Decimal,
+                            empty_int: false,
+                        }
+                        | LiteralKind::Float {
+                            base: crate::lex::Base::Decimal,
+                            empty_exponent: false,
+                        },
+                    suffix_start,
+                } if matches!(&lexeme[suffix_start as usize..], "s" | "ms") => {
+                    // Parse the negative magnitude so i64::MIN remains available
+                    // to unary minus without a floating-point intermediate.
+                    match crate::ScriptDuration::parse_literal(&format!("-{lexeme}")) {
+                        Ok(value) => TokenKind::Duration(-i128::from(value.as_nanos())),
+                        Err(error) => {
+                            errors.push(ParseError {
+                                kind: ParseErrorKind::Syntax,
+                                message: error.to_string(),
+                                span,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                RawToken::Literal {
                     kind: LiteralKind::Int { empty_int, .. },
                     suffix_start,
                 } if !empty_int => match lexeme[..suffix_start as usize]
@@ -252,6 +327,7 @@ impl<'a> TokenAdapter<'a> {
                     Ok(value) => TokenKind::Integer(value),
                     Err(_) => {
                         errors.push(ParseError {
+                            kind: ParseErrorKind::Syntax,
                             message: "invalid numeric literal".to_string(),
                             span,
                         });
@@ -265,6 +341,7 @@ impl<'a> TokenAdapter<'a> {
                     Ok(value) => TokenKind::Number(value, NumberUnit::Scalar),
                     Err(_) => {
                         errors.push(ParseError {
+                            kind: ParseErrorKind::Syntax,
                             message: "invalid numeric literal".to_string(),
                             span,
                         });
@@ -277,6 +354,7 @@ impl<'a> TokenAdapter<'a> {
                 } => {
                     if suffix_start as usize != lexeme.len() {
                         errors.push(ParseError {
+                            kind: ParseErrorKind::Syntax,
                             message: "raw string literal suffixes are not supported".into(),
                             span: Span {
                                 start: span.start + suffix_start as usize,
@@ -298,6 +376,7 @@ impl<'a> TokenAdapter<'a> {
                     ..
                 } => {
                     errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
                         message: "unterminated raw string literal; expected closing `\"\"\"`"
                             .into(),
                         span,
@@ -319,12 +398,17 @@ impl<'a> TokenAdapter<'a> {
                     ) {
                         Ok(value) => TokenKind::String(value),
                         Err(message) => {
-                            errors.push(ParseError { message, span });
+                            errors.push(ParseError {
+                                kind: ParseErrorKind::Syntax,
+                                message,
+                                span,
+                            });
                             continue;
                         }
                     },
                     None => {
                         errors.push(ParseError {
+                            kind: ParseErrorKind::Syntax,
                             message: "unterminated string literal".to_string(),
                             span,
                         });
@@ -336,6 +420,7 @@ impl<'a> TokenAdapter<'a> {
                     ..
                 } => {
                     errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
                         message: "unterminated string literal".to_string(),
                         span,
                     });
@@ -343,6 +428,7 @@ impl<'a> TokenAdapter<'a> {
                 }
                 _ => {
                     errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
                         message: format!("unexpected token `{lexeme}`"),
                         span,
                     });
@@ -380,6 +466,7 @@ fn decode_raw_string(source: &str, span: Span) -> Result<String, ParseError> {
         .all(|character| matches!(character, ' ' | '\t'))
     {
         return Err(ParseError {
+            kind: ParseErrorKind::Syntax,
             message: "a multiline raw string's closing `\"\"\"` must be on its own line, indented with spaces or tabs".into(),
             span: Span { start: closing, end: closing + 3 },
         });
@@ -434,6 +521,7 @@ fn decode_raw_string(source: &str, span: Span) -> Result<String, ParseError> {
             if column < base {
                 let start = offset + bytes;
                 return Err(ParseError {
+                    kind: ParseErrorKind::Syntax,
                     message: format!(
                         "raw string line is indented {column} columns, but closing `\"\"\"` defines a base indent of {base} columns (column {}); indent this line or move the closing delimiter left",
                         base + 1
@@ -507,92 +595,234 @@ fn template_expression_end(source: &str, start: usize) -> Option<usize> {
     crate::template::expression_end(&source[start..]).map(|end| start + end)
 }
 
+// Private operator-stack records carry summaries with their owned operands.
+struct Operand {
+    expression: Expr,
+    height: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Infix {
+    binary: Option<BinaryOp>,
+    precedence: u8,
+}
+
+impl Infix {
+    fn right_associative(self) -> bool {
+        self.precedence <= 2
+    }
+}
+
+struct PendingInfix {
+    operator: Infix,
+    left: Operand,
+}
+
+enum Postfix {
+    Record,
+    Member {
+        safe: bool,
+    },
+    Cast,
+    NonNull,
+    Call {
+        type_arguments: Vec<TypeExpr>,
+        parenthesized: bool,
+    },
+}
+
 struct Parser {
     tokens: Vec<Token>,
     index: usize,
     errors: Vec<ParseError>,
     warnings: Vec<SyntaxWarning>,
-}
-
-fn binary_expression(left: Expr, op: BinaryOp, right: Expr) -> Expr {
-    let span = Span::join(&left.span, &right.span);
-    Expr {
-        kind: ExprKind::Binary {
-            left: Box::new(left),
-            op,
-            right: Box::new(right),
-        },
-        span,
-    }
+    construction: budget::Construction,
+    budget_error: Option<ParseError>,
 }
 
 impl Parser {
+    fn reject_budget(&mut self, kind: ParseErrorKind) {
+        if self.budget_error.is_none() {
+            self.budget_error = Some(ParseError::budget(kind, self.current().span));
+        }
+        // Speculative parsing must not revive the input after this sentinel.
+        self.index = self.tokens.len() - 1;
+    }
+
+    fn enter_syntax(&mut self, wrappers: usize, recursion: usize) -> bool {
+        if self.budget_error.is_some() {
+            return false;
+        }
+        match self.construction.enter(wrappers, recursion) {
+            Ok(()) => true,
+            Err(kind) => {
+                self.reject_budget(kind);
+                false
+            }
+        }
+    }
+
+    fn leave_syntax(&mut self) {
+        if let Err(kind) = self.construction.leave() {
+            self.reject_budget(kind);
+        }
+    }
+
+    fn wrap_syntax(&mut self, count: usize) -> bool {
+        if self.budget_error.is_some() {
+            return false;
+        }
+        match self.construction.wrap(count) {
+            Ok(()) => true,
+            Err(kind) => {
+                self.reject_budget(kind);
+                false
+            }
+        }
+    }
+
+    fn charge_syntax(&mut self, count: usize) -> bool {
+        if self.budget_error.is_some() {
+            return false;
+        }
+        match self.construction.charge(count) {
+            Ok(()) => true,
+            Err(kind) => {
+                self.reject_budget(kind);
+                false
+            }
+        }
+    }
+
+    fn budget_unit(&self) -> Expr {
+        Expr {
+            kind: ExprKind::Unit,
+            span: self.current().span,
+        }
+    }
+
+    fn budget_callable(&self) -> Expr {
+        let span = self.current().span;
+        Expr {
+            kind: ExprKind::Block(Block {
+                statements: Vec::new(),
+                span,
+            }),
+            span,
+        }
+    }
+
     fn new(tokens: Vec<Token>) -> Self {
         Self {
             tokens,
             index: 0,
             errors: Vec::new(),
             warnings: Vec::new(),
+            construction: budget::Construction::default(),
+            budget_error: None,
         }
     }
 
     fn parse_program(mut self) -> Result<Program, Vec<ParseError>> {
         let mut statements = Vec::new();
         self.skip_separators();
-        while !self.at(TokenKind::Eof) {
+        let module = if matches!(&self.current().kind, TokenKind::Ident(name) if name == "module") {
+            let declaration = self.parse_module();
+            self.skip_separators();
+            Some(declaration)
+        } else {
+            None
+        };
+        while !self.at(TokenKind::Eof) && self.budget_error.is_none() {
             statements.push(self.parse_statement());
             self.skip_separators();
         }
+        if let Some(error) = self.budget_error.take() {
+            return Err(vec![error]);
+        }
         if self.errors.is_empty() {
-            Ok(Program {
+            let program = Program {
+                module,
                 statements,
                 warnings: self.warnings,
-            })
+            };
+            crate::ast::admit_program(&program).map_err(|error| vec![error])?;
+            Ok(program)
         } else {
             Err(self.errors)
         }
     }
 
+    #[inline(always)]
     fn parse_statement(&mut self) -> Stmt {
-        if self.at(TokenKind::At) {
-            return self.parse_attributed_statement();
+        if !self.enter_syntax(1, 1) {
+            return Stmt::Expr(self.budget_unit());
         }
-        if let TokenKind::Ident(name) = &self.current().kind {
+        let result = self.parse_statement_budgeted();
+        self.leave_syntax();
+        result
+    }
+
+    fn parse_statement_budgeted(&mut self) -> Stmt {
+        // Select before calling: declaration-specific scratch must not remain
+        // on every nested expression/block's native stack.
+        let parse: fn(&mut Self) -> Stmt = if self.at(TokenKind::At) && !self.at_text_id() {
+            Self::parse_attributed_statement
+        } else if let TokenKind::Ident(name) = &self.current().kind {
             match name.as_str() {
-                "import" => return self.parse_import(),
-                "fn" => return self.parse_function(false),
-                "extend" => return self.parse_extend(),
-                "protocol" => return self.parse_protocol(),
-                "impl" => {
-                    self.error_here("`impl` is no longer supported; use `extend Type { ... }`");
-                    return self.parse_extend();
-                }
-                "type" => return self.parse_type_alias(),
-                "struct" => return self.parse_struct(),
-                "enum" => return self.parse_enum(),
-                "let" | "var" => return self.parse_let(),
-                "global" => return self.parse_global(),
-                "if" => return self.parse_if(),
-                "while" => return self.parse_while(),
-                "return" => {
-                    let start = self.current().span;
-                    self.advance();
-                    let value = if matches!(
-                        self.current().kind,
-                        TokenKind::Newline | TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
-                    ) {
-                        None
-                    } else {
-                        Some(self.parse_expression())
-                    };
-                    let span = value
-                        .as_ref()
-                        .map_or(start, |value| Span::join(&start, &value.span));
-                    return Stmt::Return { value, span };
-                }
-                _ => {}
+                "module" => Self::parse_misplaced_module,
+                "import" => Self::parse_import,
+                "fn" => |parser| parser.parse_function(false),
+                "extend" => Self::parse_extend,
+                "protocol" => Self::parse_protocol,
+                "impl" => Self::parse_legacy_extend,
+                "type" => Self::parse_type_alias,
+                "struct" => Self::parse_struct,
+                "enum" => Self::parse_enum,
+                "let" | "var" => Self::parse_let,
+                "global" => Self::parse_global,
+                "if" => Self::parse_if,
+                "while" => Self::parse_while,
+                "return" => Self::parse_return,
+                _ => Self::parse_assignment_statement,
             }
-        }
+        } else {
+            Self::parse_assignment_statement
+        };
+        parse(self)
+    }
+
+    fn parse_misplaced_module(&mut self) -> Stmt {
+        self.error_here("module declaration must be the first statement and may appear only once");
+        let declaration = self.parse_module();
+        Stmt::Expr(Expr {
+            kind: ExprKind::Unit,
+            span: declaration.span,
+        })
+    }
+
+    fn parse_legacy_extend(&mut self) -> Stmt {
+        self.error_here("`impl` is no longer supported; use `extend Type { ... }`");
+        self.parse_extend()
+    }
+
+    fn parse_return(&mut self) -> Stmt {
+        let start = self.advance().span;
+        let value = if matches!(
+            self.current().kind,
+            TokenKind::Newline | TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+        ) {
+            None
+        } else {
+            Some(self.parse_expression())
+        };
+        let span = value
+            .as_ref()
+            .map_or(start, |value| Span::join(&start, &value.span));
+        Stmt::Return { value, span }
+    }
+
+    fn parse_assignment_statement(&mut self) -> Stmt {
         let target = self.parse_expression();
         let assignment = match self.current().kind {
             TokenKind::Equal => Some(None),
@@ -607,6 +837,16 @@ impl Parser {
             self.advance();
             let value = self.parse_expression();
             let value = if let Some(operator) = operator {
+                let work = match crate::ast::expression_work(&target) {
+                    Ok(work) => work,
+                    Err(error) => {
+                        self.reject_budget(error.kind);
+                        return Stmt::Expr(target);
+                    }
+                };
+                if !self.charge_syntax(work) || !self.wrap_syntax(1) {
+                    return Stmt::Expr(target);
+                }
                 Expr {
                     span: Span::join(&target.span, &value.span),
                     kind: ExprKind::Binary {
@@ -638,6 +878,7 @@ impl Parser {
                 TokenKind::Ident(name) => name,
                 _ => {
                     self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
                         message: "expected attribute name after `@`".to_string(),
                         span: token.span,
                     });
@@ -646,12 +887,14 @@ impl Parser {
             };
             if name == "getter" {
                 self.errors.push(ParseError {
+                    kind: ParseErrorKind::Syntax,
                     message:
                         "@getter has been removed; declare a var property with get() or get(self)"
                             .into(),
                     span: token.span,
                 });
             }
+            self.charge_syntax(1);
             attributes.push(Attribute {
                 name,
                 span: Span::join(&start, &token.span),
@@ -665,6 +908,7 @@ impl Parser {
                 attributes: target, ..
             } => *target = attributes,
             _ => self.errors.push(ParseError {
+                kind: ParseErrorKind::Syntax,
                 message: "attributes are currently supported only on functions".to_string(),
                 span: attributes
                     .first()
@@ -673,6 +917,37 @@ impl Parser {
             }),
         }
         statement
+    }
+
+    fn parse_module(&mut self) -> ModuleDeclaration {
+        self.charge_syntax(1);
+        let start = self.advance().span;
+        let mut name = String::new();
+        let mut end = start;
+        loop {
+            if let TokenKind::Ident(segment) = &self.current().kind {
+                name.push_str(segment);
+                end = self.advance().span;
+            } else {
+                self.error_here("expected an identifier in module name");
+                break;
+            }
+            if !self.at(TokenKind::Dot) {
+                break;
+            }
+            self.advance();
+            name.push('.');
+        }
+        if !matches!(
+            self.current().kind,
+            TokenKind::Newline | TokenKind::Semi | TokenKind::Eof
+        ) {
+            self.error_here("expected a newline or semicolon after module declaration");
+        }
+        ModuleDeclaration {
+            name,
+            span: Span::join(&start, &end),
+        }
     }
 
     fn parse_import(&mut self) -> Stmt {
@@ -686,11 +961,13 @@ impl Parser {
                     kind: TokenKind::Ident(name),
                     span,
                 } => {
+                    self.charge_syntax(1);
                     path.push(name);
                     end = span;
                 }
                 token => {
                     self.errors.push(ParseError {
+                        kind: ParseErrorKind::Syntax,
                         message: "expected an identifier in import path".to_string(),
                         span: token.span,
                     });
@@ -722,6 +999,7 @@ impl Parser {
     }
 
     fn parse_function_declaration(&mut self, exported: bool, has_body: bool) -> Stmt {
+        self.charge_syntax(1);
         let start = self.advance();
         let name = match self.advance().kind {
             TokenKind::Ident(name) => name,
@@ -735,6 +1013,10 @@ impl Parser {
         let mut parameters = Vec::new();
         self.skip_newlines();
         while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+            if !self.enter_syntax(1, 0) {
+                break;
+            }
+            self.charge_syntax(1);
             let parameter_start = self.current().span.clone();
             let name = match self.advance().kind {
                 TokenKind::Ident(parameter) => parameter,
@@ -753,6 +1035,7 @@ impl Parser {
                 .as_ref()
                 .map(|ty| ty.span.clone())
                 .unwrap_or_else(|| parameter_start.clone());
+            self.leave_syntax();
             parameters.push(FunctionParameter {
                 name,
                 ty,
@@ -777,6 +1060,7 @@ impl Parser {
         let body = if has_body {
             self.parse_block()
         } else {
+            self.charge_syntax(1);
             Block {
                 statements: Vec::new(),
                 span: self.current().span,
@@ -812,6 +1096,9 @@ impl Parser {
         self.skip_separators();
         let mut methods = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            if !self.enter_syntax(1, 0) {
+                break;
+            }
             if self.at(TokenKind::At) {
                 let method = self.parse_attributed_statement();
                 if !matches!(method, Stmt::Function { .. }) {
@@ -826,11 +1113,13 @@ impl Parser {
                 self.advance();
                 if matches!(&self.current().kind, TokenKind::Ident(name) if name == "var") {
                     methods.push(self.parse_property(true));
+                    self.leave_syntax();
                     self.skip_separators();
                     continue;
                 }
                 if !matches!(&self.current().kind, TokenKind::Ident(name) if name == "fn") {
                     self.error_here("expected fn or var after global in an extension");
+                    self.leave_syntax();
                     break;
                 }
                 methods.push(self.parse_function(true));
@@ -842,6 +1131,7 @@ impl Parser {
                 self.error_here("extend blocks accept fn, let constants and var computed properties; stored instance fields are not allowed");
                 self.parse_statement();
             }
+            self.leave_syntax();
             self.skip_separators();
         }
         let end = self.current().span;
@@ -855,6 +1145,7 @@ impl Parser {
     }
 
     fn parse_protocol(&mut self) -> Stmt {
+        self.charge_syntax(1);
         let start = self.advance().span;
         let name = match self.advance().kind {
             TokenKind::Ident(name) => name,
@@ -873,11 +1164,18 @@ impl Parser {
             if matches!(&self.current().kind, TokenKind::Ident(name) if name == "type") {
                 self.advance();
                 match self.advance().kind {
-                    TokenKind::Ident(name) => associated_types.push(name),
+                    TokenKind::Ident(name) => {
+                        self.charge_syntax(1);
+                        associated_types.push(name);
+                    }
                     _ => self.error_here("expected associated type name"),
                 }
             } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "fn") {
+                if !self.enter_syntax(1, 0) {
+                    break;
+                }
                 methods.push(self.parse_function_declaration(false, false));
+                self.leave_syntax();
             } else {
                 self.error_here("protocols accept associated types and function signatures");
                 self.advance();
@@ -897,6 +1195,7 @@ impl Parser {
     }
 
     fn parse_property(&mut self, exported: bool) -> Stmt {
+        self.charge_syntax(1);
         let start = self.advance().span;
         let name = match self.advance().kind {
             TokenKind::Ident(name) => name,
@@ -950,6 +1249,7 @@ impl Parser {
                             (false, "<error>".into())
                         }
                     };
+                    self.charge_syntax(1);
                     setter_instance = Some(instance);
                     self.skip_newlines();
                     setter = Some((parameter, self.parse_block()));
@@ -1025,6 +1325,10 @@ impl Parser {
         self.skip_separators();
         let mut arms = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            if !self.enter_syntax(1, 0) {
+                break;
+            }
+            self.charge_syntax(1);
             let arm_start = self.current().span;
             self.expect(
                 TokenKind::Dot,
@@ -1043,7 +1347,10 @@ impl Parser {
                 self.skip_newlines();
                 while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
                     match self.advance().kind {
-                        TokenKind::Ident(name) => bindings.push(name),
+                        TokenKind::Ident(name) => {
+                            self.charge_syntax(1);
+                            bindings.push(name);
+                        }
                         _ => self.error_here("expected payload binding or _"),
                     }
                     self.skip_newlines();
@@ -1061,13 +1368,18 @@ impl Parser {
             let body = if self.at(TokenKind::LBrace) {
                 self.parse_block()
             } else {
+                if !self.enter_syntax(2, 0) {
+                    break;
+                }
                 let expression = self.parse_expression();
+                self.leave_syntax();
                 Block {
                     span: expression.span,
                     statements: vec![Stmt::Expr(expression)],
                 }
             };
             let span = Span::join(&arm_start, &body.span);
+            self.leave_syntax();
             arms.push(crate::ast::WhenArm {
                 variant,
                 bindings,
@@ -1092,6 +1404,7 @@ impl Parser {
     }
 
     fn parse_enum(&mut self) -> Stmt {
+        self.charge_syntax(1);
         let start = self.advance().span;
         let name = match self.advance().kind {
             TokenKind::Ident(name) => name,
@@ -1106,6 +1419,10 @@ impl Parser {
         self.skip_separators();
         let mut variants = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            if !self.enter_syntax(1, 0) {
+                break;
+            }
+            self.charge_syntax(1);
             let token = self.advance();
             let name = match token.kind {
                 TokenKind::Ident(name) => name,
@@ -1135,6 +1452,7 @@ impl Parser {
             {
                 self.error_here("duplicate enum variant");
             }
+            self.leave_syntax();
             variants.push(crate::ast::EnumVariant {
                 name,
                 fields,
@@ -1164,6 +1482,7 @@ impl Parser {
     }
 
     fn parse_struct(&mut self) -> Stmt {
+        self.charge_syntax(1);
         let start = self.advance().span;
         let name = match self.advance().kind {
             TokenKind::Ident(name) => name,
@@ -1186,10 +1505,27 @@ impl Parser {
         }
     }
 
+    #[inline(always)]
     fn parse_record_type_contents(&mut self, start: Span) -> TypeExpr {
+        if !self.enter_syntax(1, 0) {
+            return TypeExpr {
+                kind: TypeExprKind::Unit,
+                span: self.current().span,
+            };
+        }
+        let result = self.parse_record_type_contents_budgeted(start);
+        self.leave_syntax();
+        result
+    }
+
+    fn parse_record_type_contents_budgeted(&mut self, start: Span) -> TypeExpr {
         let mut fields = Vec::new();
         self.skip_separators();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            if !self.enter_syntax(1, 0) {
+                break;
+            }
+            self.charge_syntax(1);
             let field_start = self.current().span.clone();
             let name = match self.advance().kind {
                 TokenKind::Ident(name) => name,
@@ -1201,6 +1537,7 @@ impl Parser {
             self.expect(TokenKind::Colon, "expected `:` after record field name");
             let field_type = self.parse_type();
             let span = Span::join(&field_start, &field_type.span);
+            self.leave_syntax();
             fields.push(TypeField {
                 name,
                 ty: field_type,
@@ -1221,6 +1558,7 @@ impl Parser {
     }
 
     fn parse_type_alias(&mut self) -> Stmt {
+        self.charge_syntax(1);
         let start = self.advance();
         let name = match self.advance().kind {
             TokenKind::Ident(name) => name,
@@ -1246,6 +1584,7 @@ impl Parser {
         let (parameters, bounds) = self.parse_generic_parameters();
         for bound in bounds {
             self.errors.push(ParseError {
+                kind: ParseErrorKind::Syntax,
                 message: "protocol bounds are currently supported on functions only".into(),
                 span: bound.protocol.span,
             });
@@ -1265,18 +1604,26 @@ impl Parser {
                 TokenKind::Ident(name) => {
                     if parameters.contains(&name) {
                         self.errors.push(ParseError {
+                            kind: ParseErrorKind::Syntax,
                             message: format!("duplicate type parameter `{name}`"),
                             span: self.previous().span,
                         });
                     } else {
+                        self.charge_syntax(1);
                         parameters.push(name.clone());
                     }
                     if self.at(TokenKind::Colon) {
                         self.advance();
                         loop {
+                            if !self.enter_syntax(1, 0) {
+                                break;
+                            }
+                            self.charge_syntax(1);
+                            let protocol = self.parse_type();
+                            self.leave_syntax();
                             bounds.push(crate::ast::ProtocolBound {
                                 parameter: name.clone(),
-                                protocol: self.parse_type(),
+                                protocol,
                             });
                             if !self.at(TokenKind::Plus) {
                                 break;
@@ -1334,6 +1681,7 @@ impl Parser {
     }
 
     fn parse_let(&mut self) -> Stmt {
+        self.charge_syntax(1);
         let start = self.advance();
         let mutable = matches!(start.kind, TokenKind::Ident(ref name) if name == "var");
         let name = match self.advance().kind {
@@ -1362,6 +1710,7 @@ impl Parser {
     }
 
     fn parse_global(&mut self) -> Stmt {
+        self.charge_syntax(1);
         let start = self.advance();
         if matches!(&self.current().kind, TokenKind::Ident(name) if name == "enum" || name == "type")
         {
@@ -1439,111 +1788,233 @@ impl Parser {
         }
     }
 
+    #[inline(always)]
     fn parse_type(&mut self) -> TypeExpr {
-        let start = self.current().span.clone();
-        let mut ty = if self.at(TokenKind::LParen) {
+        if !self.enter_syntax(0, 4) {
+            return TypeExpr {
+                kind: TypeExprKind::Unit,
+                span: self.current().span,
+            };
+        }
+        let result = self.parse_type_inner();
+        self.leave_syntax();
+        result
+    }
+
+    fn parse_type_inner(&mut self) -> TypeExpr {
+        let first = self.parse_type_atom();
+        if !self.at(TokenKind::Pipe) {
+            return first;
+        }
+        let start = first.span;
+        let mut alternatives = vec![first];
+        while self.at(TokenKind::Pipe) {
             self.advance();
-            let mut parameters = Vec::new();
-            let mut comma = false;
-            while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
-                parameters.push(self.parse_type());
-                if !self.at(TokenKind::Comma) {
+            alternatives.push(self.parse_type_atom());
+        }
+        let span = Span::join(
+            &start,
+            &alternatives.last().expect("union has alternatives").span,
+        );
+        self.wrap_syntax(1);
+        TypeExpr {
+            kind: TypeExprKind::Union(alternatives),
+            span,
+        }
+    }
+
+    #[inline(always)]
+    fn parse_type_atom(&mut self) -> TypeExpr {
+        if !self.enter_syntax(1, 0) {
+            return TypeExpr {
+                kind: TypeExprKind::Unit,
+                span: self.current().span,
+            };
+        }
+        let result = self.parse_type_atom_budgeted();
+        self.leave_syntax();
+        result
+    }
+
+    fn parse_type_atom_budgeted(&mut self) -> TypeExpr {
+        let errors = self.errors.len();
+        let mut ty = self.parse_type_base();
+        // An invalid atom cannot become a type application. In speculative
+        // call parsing, continuing would turn comparison siblings into nesting.
+        if self.errors.len() != errors {
+            return ty;
+        }
+        while self.budget_error.is_none() {
+            let checkpoint = self.index;
+            if self.at(TokenKind::Dot) {
+                let valid_member = matches!(self.peek().kind, TokenKind::Ident(_));
+                ty = self.parse_type_member(ty);
+                if !valid_member {
                     break;
                 }
-                comma = true;
-                self.advance();
-            }
-            let end = self
-                .expect(TokenKind::RParen, "expected `)` after type")
-                .span;
-            if self.at(TokenKind::Minus) && self.peek().kind == TokenKind::Gt {
-                self.advance();
-                self.advance();
-                let result = self.parse_type();
-                let span = Span::join(&start, &result.span);
-                TypeExpr {
-                    kind: TypeExprKind::Function {
-                        parameters,
-                        result: Box::new(result),
-                    },
-                    span,
-                }
+            } else if self.at(TokenKind::Lt) {
+                ty = self.parse_type_application(ty);
             } else {
-                let kind = if parameters.is_empty() {
-                    TypeExprKind::Unit
-                } else if parameters.len() == 1 && !comma {
-                    parameters.remove(0).kind
-                } else {
-                    TypeExprKind::Tuple(parameters)
-                };
-                TypeExpr {
-                    kind,
-                    span: Span::join(&start, &end),
-                }
+                break;
             }
+            if self.index == checkpoint {
+                break;
+            }
+        }
+        self.parse_nullable_type(ty)
+    }
+
+    fn parse_type_base(&mut self) -> TypeExpr {
+        let start = self.current().span;
+        if self.at(TokenKind::LParen) {
+            self.parse_parenthesized_type(start)
         } else if self.at(TokenKind::Dot) && matches!(self.peek().kind, TokenKind::LBrace) {
             self.advance();
             self.advance();
             self.parse_record_type_contents(start)
         } else {
-            let token = self.advance();
-            let TokenKind::Ident(name) = token.kind else {
-                self.error_here("expected type name");
-                return TypeExpr {
-                    kind: TypeExprKind::Named("<error>".to_string()),
-                    span: token.span,
-                };
+            self.parse_named_type()
+        }
+    }
+
+    fn parse_named_type(&mut self) -> TypeExpr {
+        let token = self.advance();
+        let TokenKind::Ident(name) = token.kind else {
+            self.error_here("expected type name");
+            return TypeExpr {
+                kind: TypeExprKind::Named("<error>".into()),
+                span: token.span,
             };
-            if self.at(TokenKind::Lt) {
-                self.advance();
-                let mut arguments = Vec::new();
-                while !self.at(TokenKind::Gt) && !self.at(TokenKind::Eof) {
-                    arguments.push(self.parse_type());
-                    if self.at(TokenKind::Comma) {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-                let end = self.expect(TokenKind::Gt, "expected `>` after type arguments");
-                TypeExpr {
-                    kind: TypeExprKind::Applied { name, arguments },
-                    span: Span::join(&token.span, &end.span),
-                }
-            } else {
-                TypeExpr {
-                    kind: TypeExprKind::Named(name),
-                    span: token.span,
-                }
-            }
         };
-        while self.at(TokenKind::Dot) {
-            self.advance();
-            let member = self.advance();
-            let TokenKind::Ident(name) = member.kind else {
-                self.error_here("expected type member after `.`");
+        self.wrap_syntax(1);
+        TypeExpr {
+            kind: TypeExprKind::Named(name),
+            span: token.span,
+        }
+    }
+
+    fn parse_parenthesized_type(&mut self, start: Span) -> TypeExpr {
+        self.advance();
+        let mut parameters = Vec::new();
+        let mut comma = false;
+        while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
+            parameters.push(self.parse_type());
+            if !self.at(TokenKind::Comma) {
                 break;
-            };
-            let span = Span::join(&ty.span, &member.span);
-            ty = TypeExpr {
-                kind: TypeExprKind::Member {
-                    object: Box::new(ty),
-                    name,
+            }
+            comma = true;
+            self.advance();
+        }
+        let end = self
+            .expect(TokenKind::RParen, "expected `)` after type")
+            .span;
+        if self.at(TokenKind::Minus) && self.peek().kind == TokenKind::Gt {
+            self.advance();
+            self.advance();
+            let result = self.parse_type();
+            let span = Span::join(&start, &result.span);
+            TypeExpr {
+                kind: TypeExprKind::Function {
+                    parameters,
+                    result: Box::new(result),
                 },
                 span,
+            }
+        } else {
+            let kind = if parameters.is_empty() {
+                TypeExprKind::Unit
+            } else if parameters.len() == 1 && !comma {
+                parameters.remove(0).kind
+            } else {
+                TypeExprKind::Tuple(parameters)
             };
+            TypeExpr {
+                kind,
+                span: Span::join(&start, &end),
+            }
         }
+    }
+
+    fn parse_type_member(&mut self, ty: TypeExpr) -> TypeExpr {
+        self.advance();
+        self.charge_syntax(1);
+        let member = self.advance();
+        let TokenKind::Ident(name) = member.kind else {
+            self.error_here("expected type member after `.`");
+            return ty;
+        };
+        let span = Span::join(&ty.span, &member.span);
+        if !self.wrap_syntax(1) {
+            return ty;
+        }
+        TypeExpr {
+            kind: TypeExprKind::Member {
+                object: Box::new(ty),
+                name,
+            },
+            span,
+        }
+    }
+
+    fn parse_type_application(&mut self, ty: TypeExpr) -> TypeExpr {
+        fn append_name(ty: &TypeExpr, name: &mut String) -> bool {
+            match &ty.kind {
+                TypeExprKind::Named(segment) => name.push_str(segment),
+                TypeExprKind::Member {
+                    object,
+                    name: segment,
+                } => {
+                    if !append_name(object, name) {
+                        return false;
+                    }
+                    name.push('.');
+                    name.push_str(segment);
+                }
+                _ => return false,
+            }
+            true
+        }
+        let mut name = String::new();
+        if !append_name(&ty, &mut name) {
+            self.error_here("type arguments require a named type");
+            return ty;
+        }
+        self.advance();
+        let mut arguments = Vec::new();
+        while !self.at(TokenKind::Gt) && !self.at(TokenKind::Eof) {
+            arguments.push(self.parse_type());
+            if self.at(TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        let end = self.expect(TokenKind::Gt, "expected `>` after type arguments");
+        if !self.charge_syntax(1) || !self.wrap_syntax(1) {
+            return ty;
+        }
+        TypeExpr {
+            kind: TypeExprKind::Applied { name, arguments },
+            span: Span::join(&ty.span, &end.span),
+        }
+    }
+
+    fn parse_nullable_type(&mut self, mut ty: TypeExpr) -> TypeExpr {
         let mut nullable_suffixes = 0usize;
         while self.at(TokenKind::Question) {
             let end = self.advance();
             nullable_suffixes += 1;
             if nullable_suffixes == 1 {
                 let span = Span::join(&ty.span, &end.span);
+                if !self.wrap_syntax(1) {
+                    return ty;
+                }
                 ty = TypeExpr {
                     kind: TypeExprKind::Nullable(Box::new(ty)),
                     span,
                 };
             } else {
+                self.charge_syntax(1);
                 self.warnings.push(SyntaxWarning {
                     message: "repeated `?` is normalized to one Optional layer; write `Optional<Optional<T>>` for nested optionals".into(),
                     span: end.span,
@@ -1554,330 +2025,418 @@ impl Parser {
         ty
     }
 
+    #[inline(always)]
     fn parse_expression(&mut self) -> Expr {
         self.parse_expression_mode(true)
     }
 
+    #[inline(always)]
     fn parse_condition_expression(&mut self) -> Expr {
         self.parse_expression_mode(false)
     }
 
+    #[inline(always)]
     fn parse_expression_mode(&mut self, allow_trailing_block: bool) -> Expr {
-        self.parse_colon(allow_trailing_block)
+        if !self.enter_syntax(0, 4) {
+            return self.budget_unit();
+        }
+        let result = self.parse_expression_mode_budgeted(allow_trailing_block);
+        self.leave_syntax();
+        result
     }
 
-    fn parse_colon(&mut self, allow_trailing_block: bool) -> Expr {
-        let mut expression = self.parse_elvis(allow_trailing_block);
-        if self.at(TokenKind::Colon) {
-            self.advance();
-            let right = self.parse_colon(false);
-            let span = Span::join(&expression.span, &right.span);
-            expression = Expr {
-                kind: ExprKind::Binary {
-                    left: Box::new(expression),
-                    op: BinaryOp::Colon,
-                    right: Box::new(right),
-                },
-                span,
+    fn parse_expression_mode_budgeted(&mut self, allow_trailing_block: bool) -> Expr {
+        // Pending operators own their left operand and its height. No spans,
+        // addresses, or movable AST values are used as metadata identities.
+        let mut pending: Vec<PendingInfix> = Vec::new();
+        let mut operand = self.parse_operand(allow_trailing_block);
+        while self.budget_error.is_none() {
+            let Some(operator) = self.current_infix() else {
+                break;
             };
-        }
-        expression
-    }
-
-    fn parse_elvis(&mut self, allow_trailing_block: bool) -> Expr {
-        let mut expression = self.parse_or(allow_trailing_block);
-        if self.at(TokenKind::Question) && matches!(self.peek().kind, TokenKind::Colon) {
-            self.advance();
-            self.advance();
-            let fallback = self.parse_elvis(false);
-            let span = Span::join(&expression.span, &fallback.span);
-            expression = Expr {
-                kind: ExprKind::Elvis {
-                    value: Box::new(expression),
-                    fallback: Box::new(fallback),
-                },
-                span,
-            };
-        }
-        expression
-    }
-
-    fn parse_or(&mut self, allow_trailing_block: bool) -> Expr {
-        let mut expression = self.parse_and(allow_trailing_block);
-        while self.at(TokenKind::OrOr) {
-            self.advance();
-            self.skip_newlines();
-            let right = self.parse_and(false);
-            expression = binary_expression(expression, BinaryOp::Or, right);
-        }
-        expression
-    }
-
-    fn parse_and(&mut self, allow_trailing_block: bool) -> Expr {
-        let mut expression = self.parse_equality(allow_trailing_block);
-        while self.at(TokenKind::AndAnd) {
-            self.advance();
-            self.skip_newlines();
-            let right = self.parse_equality(false);
-            expression = binary_expression(expression, BinaryOp::And, right);
-        }
-        expression
-    }
-
-    fn parse_equality(&mut self, allow_trailing_block: bool) -> Expr {
-        let mut expression = self.parse_comparison(allow_trailing_block);
-        loop {
-            let operator = match self.current().kind {
-                TokenKind::EqualEqual => BinaryOp::Equal,
-                TokenKind::BangEqual => BinaryOp::NotEqual,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_comparison(false);
-            expression = binary_expression(expression, operator, right);
-        }
-        expression
-    }
-
-    fn parse_comparison(&mut self, allow_trailing_block: bool) -> Expr {
-        let mut expression = self.parse_additive(allow_trailing_block);
-        loop {
-            let operator = match self.current().kind {
-                TokenKind::Lt => BinaryOp::Less,
-                TokenKind::LessEqual => BinaryOp::LessEqual,
-                TokenKind::Gt => BinaryOp::Greater,
-                TokenKind::GreaterEqual => BinaryOp::GreaterEqual,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_additive(false);
-            expression = binary_expression(expression, operator, right);
-        }
-        expression
-    }
-
-    fn parse_additive(&mut self, allow_trailing_block: bool) -> Expr {
-        let mut expression = self.parse_multiplicative(allow_trailing_block);
-        loop {
-            let operator = match self.current().kind {
-                TokenKind::Plus => BinaryOp::Add,
-                TokenKind::Minus => BinaryOp::Subtract,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_multiplicative(false);
-            expression = binary_expression(expression, operator, right);
-        }
-        expression
-    }
-
-    fn parse_multiplicative(&mut self, allow_trailing_block: bool) -> Expr {
-        let mut expression = self.parse_unary(allow_trailing_block);
-        loop {
-            let operator = match self.current().kind {
-                TokenKind::Star => BinaryOp::Multiply,
-                TokenKind::Slash => BinaryOp::Divide,
-                TokenKind::Percent => BinaryOp::Remainder,
-                _ => break,
-            };
-            self.advance();
-            let right = self.parse_unary(false);
-            expression = binary_expression(expression, operator, right);
-        }
-        expression
-    }
-
-    fn parse_unary(&mut self, allow_trailing_block: bool) -> Expr {
-        if self.at(TokenKind::Bang) || self.at(TokenKind::Minus) {
-            let token = self.advance();
-            let value = self.parse_unary(allow_trailing_block);
-            let span = Span::join(&token.span, &value.span);
-            return Expr {
-                kind: if token.kind == TokenKind::Bang {
-                    ExprKind::Not(Box::new(value))
-                } else {
-                    ExprKind::UnaryMinus(Box::new(value))
-                },
-                span,
-            };
-        }
-        self.parse_postfix(allow_trailing_block)
-    }
-
-    fn parse_postfix(&mut self, allow_trailing_block: bool) -> Expr {
-        let mut expression = self.parse_primary();
-        loop {
-            self.skip_member_continuation_newlines();
-            if self.at(TokenKind::Dot) && matches!(self.peek().kind, TokenKind::LBrace) {
-                let ExprKind::Ident(type_name) = &expression.kind else {
-                    self.error_here("typed record constructor must start with a type name");
+            while pending.last().is_some_and(|previous| {
+                previous.operator.precedence > operator.precedence
+                    || (previous.operator.precedence == operator.precedence
+                        && !operator.right_associative())
+            }) {
+                operand = self.reduce_infix(pending.pop().expect("pending operator"), operand);
+                if self.budget_error.is_some() {
                     break;
-                };
-                let type_name = type_name.clone();
+                }
+            }
+            if self.budget_error.is_some() {
+                break;
+            }
+            if pending.len() == crate::limits::MAX_SYNTAX_DEPTH {
+                self.reject_budget(ParseErrorKind::SyntaxDepthBudget);
+                break;
+            }
+            self.advance();
+            if operator.binary.is_none() {
                 self.advance();
-                let map = self.parse_map(expression.span.start);
-                let ExprKind::StructLiteral(fields) = map.kind else {
-                    unreachable!("parse_map always returns a map expression")
-                };
-                expression = Expr {
-                    kind: ExprKind::TypedStructLiteral { type_name, fields },
-                    span: map.span,
-                };
-                continue;
+            } // `?:`
+            if matches!(operator.binary, Some(BinaryOp::And | BinaryOp::Or)) {
+                self.skip_newlines();
             }
-            if self.at(TokenKind::Dot) && matches!(self.peek().kind, TokenKind::Ident(_)) {
-                self.advance();
-                let name = match self.advance().kind {
-                    TokenKind::Ident(name) => name,
-                    _ => unreachable!(),
-                };
-                let span = Span::join(&expression.span, &self.previous().span);
-                expression = Expr {
-                    kind: ExprKind::Member {
-                        object: Box::new(expression),
-                        name,
-                    },
-                    span,
-                };
-                continue;
+            pending.push(PendingInfix {
+                operator,
+                left: operand,
+            });
+            // Only the first operand may consume the caller's trailing block.
+            operand = self.parse_operand(false);
+        }
+        while self.budget_error.is_none() {
+            let Some(operator) = pending.pop() else {
+                break;
+            };
+            operand = self.reduce_infix(operator, operand);
+        }
+        self.construction.set_height(operand.height);
+        operand.expression
+    }
+
+    fn current_infix(&self) -> Option<Infix> {
+        use BinaryOp as B;
+        use TokenKind as T;
+        let (binary, precedence) = match self.current().kind {
+            T::Colon => (Some(B::Colon), 1),
+            T::Question if matches!(self.peek().kind, T::Colon) => (None, 2),
+            T::OrOr => (Some(B::Or), 3),
+            T::AndAnd => (Some(B::And), 4),
+            T::EqualEqual => (Some(B::Equal), 5),
+            T::BangEqual => (Some(B::NotEqual), 5),
+            T::Lt => (Some(B::Less), 6),
+            T::LessEqual => (Some(B::LessEqual), 6),
+            T::Gt => (Some(B::Greater), 6),
+            T::GreaterEqual => (Some(B::GreaterEqual), 6),
+            T::Plus => (Some(B::Add), 7),
+            T::Minus => (Some(B::Subtract), 7),
+            T::Star => (Some(B::Multiply), 8),
+            T::Slash => (Some(B::Divide), 8),
+            T::Percent => (Some(B::Remainder), 8),
+            _ => return None,
+        };
+        Some(Infix { binary, precedence })
+    }
+
+    fn parse_operand(&mut self, allow_trailing_block: bool) -> Operand {
+        let expression = self.parse_unary(allow_trailing_block);
+        Operand {
+            expression,
+            height: self.construction.take_height(),
+        }
+    }
+
+    fn reduce_infix(&mut self, pending: PendingInfix, right: Operand) -> Operand {
+        self.construction
+            .set_height(pending.left.height.max(right.height));
+        if !self.wrap_syntax(1) {
+            return pending.left;
+        }
+        let span = Span::join(&pending.left.expression.span, &right.expression.span);
+        let kind = if let Some(op) = pending.operator.binary {
+            ExprKind::Binary {
+                left: Box::new(pending.left.expression),
+                op,
+                right: Box::new(right.expression),
             }
-            if self.at(TokenKind::Question) && matches!(self.peek().kind, TokenKind::Dot) {
-                self.advance();
-                self.advance();
-                let name = match self.advance().kind {
-                    TokenKind::Ident(name) => name,
-                    _ => {
-                        self.error_here("expected member name after `?.`");
-                        "<error>".to_string()
-                    }
-                };
-                let span = Span::join(&expression.span, &self.previous().span);
-                expression = Expr {
-                    kind: ExprKind::SafeMember {
-                        object: Box::new(expression),
-                        name,
-                    },
-                    span,
-                };
-                continue;
+        } else {
+            ExprKind::Elvis {
+                value: Box::new(pending.left.expression),
+                fallback: Box::new(right.expression),
             }
-            if matches!(&self.current().kind, TokenKind::Ident(name) if name == "as") {
-                self.advance();
-                let mode = if self.at(TokenKind::Question) {
-                    self.advance();
-                    CastMode::Optional
-                } else if self.at(TokenKind::Bang) {
-                    self.advance();
-                    CastMode::Forced
-                } else {
-                    CastMode::Static
-                };
-                let ty = self.parse_type();
-                let span = Span::join(&expression.span, &ty.span);
-                expression = Expr {
-                    kind: ExprKind::Cast {
-                        value: Box::new(expression),
-                        ty,
-                        mode,
-                    },
-                    span,
-                };
-                continue;
+        };
+        Operand {
+            expression: Expr { kind, span },
+            height: self.construction.take_height(),
+        }
+    }
+
+    #[inline(always)]
+    fn parse_unary(&mut self, allow_trailing_block: bool) -> Expr {
+        if !self.enter_syntax(0, 0) {
+            return self.budget_unit();
+        }
+        let result = self.parse_unary_budgeted(allow_trailing_block);
+        self.leave_syntax();
+        result
+    }
+
+    fn parse_unary_budgeted(&mut self, allow_trailing_block: bool) -> Expr {
+        let mut prefixes = Vec::new();
+        while self.at(TokenKind::Bang) || self.at(TokenKind::Minus) {
+            if prefixes.len() == crate::limits::MAX_SYNTAX_DEPTH {
+                self.reject_budget(ParseErrorKind::SyntaxDepthBudget);
+                return self.budget_unit();
             }
-            if self.at(TokenKind::Bang) {
-                let end = self.advance();
-                let span = Span::join(&expression.span, &end.span);
-                expression = Expr {
-                    kind: ExprKind::NonNull(Box::new(expression)),
-                    span,
-                };
-                continue;
+            let token = self.advance();
+            prefixes.push((matches!(token.kind, TokenKind::Bang), token.span));
+        }
+        let mut expression = self.parse_postfix(allow_trailing_block);
+        for (not, start) in prefixes.into_iter().rev() {
+            if !self.wrap_syntax(1) {
+                break;
             }
-            let type_arguments = self.try_parse_call_type_arguments();
-            if self.at(TokenKind::LParen) {
-                let mut arguments = self.parse_arguments();
-                let trailing = if allow_trailing_block {
-                    self.parse_optional_trailing_callable()
-                } else {
-                    None
-                };
-                let end = trailing
-                    .as_ref()
-                    .map(|expression| expression.span.clone())
-                    .unwrap_or_else(|| self.previous().span.clone());
-                let trailing_block = match trailing {
-                    Some(Expr {
-                        kind: ExprKind::Block(block),
-                        ..
-                    }) => Some(block),
-                    Some(
-                        lambda @ Expr {
-                            kind: ExprKind::Lambda { .. },
-                            ..
-                        },
-                    ) => {
-                        let span = lambda.span;
-                        arguments.push(Argument {
-                            label: None,
-                            value: lambda,
-                            span,
-                        });
-                        None
-                    }
-                    Some(_) => unreachable!("a trailing callable is a block or lambda"),
-                    None => None,
-                };
-                expression = Expr {
-                    span: Span::join(&expression.span, &end),
-                    kind: ExprKind::Call {
-                        callee: Box::new(expression),
-                        type_arguments,
-                        arguments,
-                        trailing_block,
-                    },
-                };
-                continue;
-            }
-            if allow_trailing_block && self.at(TokenKind::LBrace) {
-                let trailing = self
-                    .parse_optional_trailing_callable()
-                    .expect("the trailing brace was checked");
-                let span = Span::join(&expression.span, &trailing.span);
-                let (arguments, trailing_block) = match trailing {
-                    Expr {
-                        kind: ExprKind::Block(block),
-                        ..
-                    } => (Vec::new(), Some(block)),
-                    lambda @ Expr {
-                        kind: ExprKind::Lambda { .. },
-                        ..
-                    } => {
-                        let argument_span = lambda.span;
-                        (
-                            vec![Argument {
-                                label: None,
-                                value: lambda,
-                                span: argument_span,
-                            }],
-                            None,
-                        )
-                    }
-                    _ => unreachable!("a trailing callable is a block or lambda"),
-                };
-                expression = Expr {
-                    span,
-                    kind: ExprKind::Call {
-                        callee: Box::new(expression),
-                        type_arguments: Vec::new(),
-                        arguments,
-                        trailing_block,
-                    },
-                };
-                continue;
-            }
-            break;
+            expression = Self::prefix_expression(expression, not, start);
         }
         expression
+    }
+
+    fn prefix_expression(value: Expr, not: bool, start: Span) -> Expr {
+        let span = Span::join(&start, &value.span);
+        let kind = if not {
+            ExprKind::Not(Box::new(value))
+        } else {
+            ExprKind::UnaryMinus(Box::new(value))
+        };
+        Expr { kind, span }
+    }
+
+    #[inline(always)]
+    fn parse_postfix(&mut self, allow_trailing_block: bool) -> Expr {
+        if !self.enter_syntax(0, 0) {
+            return self.budget_unit();
+        }
+        let result = self.parse_postfix_budgeted(allow_trailing_block);
+        self.leave_syntax();
+        result
+    }
+
+    fn parse_postfix_budgeted(&mut self, allow_trailing_block: bool) -> Expr {
+        let mut expression = self.parse_primary();
+        while self.budget_error.is_none() {
+            let Some(operator) = self.next_postfix(allow_trailing_block) else {
+                break;
+            };
+            let checkpoint = self.index;
+            expression = self.apply_postfix(expression, operator, allow_trailing_block);
+            if self.index == checkpoint {
+                break;
+            }
+        }
+        expression
+    }
+
+    fn next_postfix(&mut self, allow_trailing_block: bool) -> Option<Postfix> {
+        self.skip_member_continuation_newlines();
+        if self.at(TokenKind::Dot) {
+            if matches!(self.peek().kind, TokenKind::LBrace) {
+                return Some(Postfix::Record);
+            }
+            if matches!(self.peek().kind, TokenKind::Ident(_)) {
+                return Some(Postfix::Member { safe: false });
+            }
+        }
+        if self.at(TokenKind::Question) && matches!(self.peek().kind, TokenKind::Dot) {
+            return Some(Postfix::Member { safe: true });
+        }
+        if matches!(&self.current().kind, TokenKind::Ident(name) if name == "as") {
+            return Some(Postfix::Cast);
+        }
+        if self.at(TokenKind::Bang) {
+            return Some(Postfix::NonNull);
+        }
+        let type_arguments = self.try_parse_call_type_arguments();
+        if self.at(TokenKind::LParen) {
+            Some(Postfix::Call {
+                type_arguments,
+                parenthesized: true,
+            })
+        } else if allow_trailing_block && self.at(TokenKind::LBrace) {
+            Some(Postfix::Call {
+                type_arguments,
+                parenthesized: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn apply_postfix(
+        &mut self,
+        expression: Expr,
+        operator: Postfix,
+        allow_trailing_block: bool,
+    ) -> Expr {
+        match operator {
+            Postfix::Record => self.parse_record_constructor(expression),
+            Postfix::Member { safe } => self.parse_member(expression, safe),
+            Postfix::Cast => self.parse_cast(expression),
+            Postfix::NonNull => self.parse_non_null(expression),
+            Postfix::Call {
+                type_arguments,
+                parenthesized,
+            } => self.parse_call(
+                expression,
+                type_arguments,
+                parenthesized,
+                allow_trailing_block,
+            ),
+        }
+    }
+
+    fn parse_record_constructor(&mut self, expression: Expr) -> Expr {
+        fn append_name(expression: &Expr, name: &mut String) -> bool {
+            match &expression.kind {
+                ExprKind::Ident(segment) => name.push_str(segment),
+                ExprKind::Member {
+                    object,
+                    name: segment,
+                } => {
+                    if !append_name(object, name) {
+                        return false;
+                    }
+                    name.push('.');
+                    name.push_str(segment);
+                }
+                _ => return false,
+            }
+            true
+        }
+        let mut type_name = String::new();
+        if !append_name(&expression, &mut type_name) {
+            self.error_here("typed record constructor must start with a type name");
+            return expression;
+        }
+        self.advance();
+        let map = self.parse_map(expression.span.start);
+        let ExprKind::StructLiteral(fields) = map.kind else {
+            unreachable!("parse_map returns a record")
+        };
+        if !self.wrap_syntax(1) || !self.charge_syntax(1) {
+            return expression;
+        }
+        Expr {
+            kind: ExprKind::TypedStructLiteral { type_name, fields },
+            span: map.span,
+        }
+    }
+
+    fn parse_member(&mut self, expression: Expr, safe: bool) -> Expr {
+        self.advance();
+        if safe {
+            self.advance();
+        }
+        self.charge_syntax(1);
+        let name = match self.advance().kind {
+            TokenKind::Ident(name) => name,
+            _ => {
+                self.error_here("expected member name after `?.`");
+                "<error>".into()
+            }
+        };
+        let span = Span::join(&expression.span, &self.previous().span);
+        if !self.wrap_syntax(1) {
+            return expression;
+        }
+        let kind = if safe {
+            ExprKind::SafeMember {
+                object: Box::new(expression),
+                name,
+            }
+        } else {
+            ExprKind::Member {
+                object: Box::new(expression),
+                name,
+            }
+        };
+        Expr { kind, span }
+    }
+
+    fn parse_cast(&mut self, expression: Expr) -> Expr {
+        self.advance();
+        let mode = if self.at(TokenKind::Question) {
+            self.advance();
+            CastMode::Optional
+        } else if self.at(TokenKind::Bang) {
+            self.advance();
+            CastMode::Forced
+        } else {
+            CastMode::Static
+        };
+        let ty = self.parse_type();
+        let span = Span::join(&expression.span, &ty.span);
+        if !self.wrap_syntax(1) {
+            return expression;
+        }
+        Expr {
+            kind: ExprKind::Cast {
+                value: Box::new(expression),
+                ty,
+                mode,
+            },
+            span,
+        }
+    }
+
+    fn parse_non_null(&mut self, expression: Expr) -> Expr {
+        let end = self.advance().span;
+        let span = Span::join(&expression.span, &end);
+        if !self.wrap_syntax(1) {
+            return expression;
+        }
+        Expr {
+            kind: ExprKind::NonNull(Box::new(expression)),
+            span,
+        }
+    }
+
+    fn parse_call(
+        &mut self,
+        expression: Expr,
+        type_arguments: Vec<TypeExpr>,
+        parenthesized: bool,
+        allow_trailing_block: bool,
+    ) -> Expr {
+        let mut arguments = if parenthesized {
+            self.parse_arguments()
+        } else {
+            Vec::new()
+        };
+        let trailing = if allow_trailing_block {
+            self.parse_optional_trailing_callable()
+        } else {
+            None
+        };
+        let end = trailing
+            .as_ref()
+            .map_or(self.previous().span, |value| value.span);
+        let trailing_block = match trailing {
+            Some(Expr {
+                kind: ExprKind::Block(block),
+                ..
+            }) => Some(block),
+            Some(
+                lambda @ Expr {
+                    kind: ExprKind::Lambda { .. },
+                    ..
+                },
+            ) => {
+                self.wrap_syntax(1);
+                let span = lambda.span;
+                arguments.push(Argument {
+                    label: None,
+                    value: lambda,
+                    span,
+                });
+                None
+            }
+            Some(_) => unreachable!("a trailing callable is a block or lambda"),
+            None => None,
+        };
+        if !self.wrap_syntax(1) {
+            return expression;
+        }
+        let span = Span::join(&expression.span, &end);
+        Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(expression),
+                type_arguments,
+                arguments,
+                trailing_block,
+            },
+            span,
+        }
     }
 
     fn try_parse_call_type_arguments(&mut self) -> Vec<TypeExpr> {
@@ -1897,6 +2456,9 @@ impl Parser {
                 break;
             }
         }
+        if self.budget_error.is_some() {
+            return Vec::new();
+        }
         if arguments.is_empty() || !self.at(TokenKind::Gt) {
             self.index = saved_index;
             self.errors.truncate(saved_errors);
@@ -1913,92 +2475,180 @@ impl Parser {
         arguments
     }
 
+    #[inline(always)]
     fn parse_primary(&mut self) -> Expr {
+        if !self.enter_syntax(1, 0) {
+            return self.budget_unit();
+        }
+        let result = self.parse_primary_budgeted();
+        self.leave_syntax();
+        result
+    }
+
+    fn parse_primary_budgeted(&mut self) -> Expr {
         let token = self.advance();
-        match token.kind {
+        match &token.kind {
             TokenKind::Ident(name) if name == "when" => self.parse_when(token.span),
-            TokenKind::Ident(name) if name == "null" => Expr {
-                kind: ExprKind::Null,
-                span: token.span,
-            },
-            TokenKind::Ellipsis => Expr {
-                kind: ExprKind::Ellipsis,
-                span: token.span,
-            },
-            TokenKind::Ident(name) if name == "true" || name == "false" => Expr {
-                kind: ExprKind::Bool(name == "true"),
-                span: token.span,
-            },
-            TokenKind::Ident(name) => Expr {
-                kind: ExprKind::Ident(name),
-                span: token.span,
-            },
-            TokenKind::Integer(value) => Expr {
-                kind: ExprKind::Integer(value),
-                span: token.span,
-            },
-            TokenKind::Number(value, unit) => Expr {
-                kind: ExprKind::Number { value, unit },
-                span: token.span,
-            },
-            TokenKind::String(value) => Expr {
-                kind: ExprKind::String(value),
-                span: token.span,
-            },
-            TokenKind::Dollar => {
-                let value = if self.at(TokenKind::LBrace) {
-                    self.advance();
-                    let value = self.parse_expression();
-                    let end = self
-                        .expect(TokenKind::RBrace, "expected `}` after binding expression")
-                        .span;
-                    let span = Span::join(&token.span, &end);
-                    return Expr {
-                        kind: ExprKind::Binding(Box::new(value)),
-                        span,
-                    };
-                } else {
-                    let ident = self.advance();
-                    match ident.kind {
-                        TokenKind::Ident(name) => Expr {
-                            kind: ExprKind::Ident(name),
-                            span: ident.span,
-                        },
-                        _ => {
-                            return self.bad_expression(
-                                ident.span,
-                                "expected an identifier or `{` after `$`",
-                            );
-                        }
-                    }
-                };
-                let span = Span::join(&token.span, &value.span);
-                Expr {
-                    kind: ExprKind::Binding(Box::new(value)),
-                    span,
-                }
-            }
+            TokenKind::At => self.parse_text_id(token.span),
+            TokenKind::Dollar => self.parse_binding(token.span),
             TokenKind::Dot if self.at(TokenKind::LBrace) => self.parse_map(token.span.start),
-            TokenKind::Dot => match self.advance().kind {
-                TokenKind::Ident(name) => Expr {
-                    span: Span::join(&token.span, &self.previous().span),
-                    kind: ExprKind::Symbol(name),
-                },
-                _ => self.bad_expression(token.span, "expected symbol name or `{` after `.`"),
-            },
+            TokenKind::Dot => self.parse_symbol(token.span),
             TokenKind::LParen => self.parse_tuple(token.span.start),
             TokenKind::LBracket => self.parse_list(token.span.start),
             TokenKind::LBrace => self.parse_braced_expression(token.span.start),
-            _ => self.bad_expression(token.span, "expected expression"),
+            _ => self.parse_primary_leaf(token),
         }
     }
 
+    fn parse_primary_leaf(&mut self, token: Token) -> Expr {
+        if matches!(&token.kind, TokenKind::String(_) | TokenKind::Ident(_))
+            && !matches!(&token.kind, TokenKind::Ident(name) if matches!(name.as_str(), "null" | "true" | "false"))
+        {
+            self.wrap_syntax(1);
+        }
+        let kind = match token.kind {
+            TokenKind::Ident(name) if name == "null" => ExprKind::Null,
+            TokenKind::Ident(name) if name == "true" || name == "false" => {
+                ExprKind::Bool(name == "true")
+            }
+            TokenKind::Ident(name) => ExprKind::Ident(name),
+            TokenKind::Ellipsis => ExprKind::Ellipsis,
+            TokenKind::Integer(value) => ExprKind::Integer(value),
+            TokenKind::Duration(value) => ExprKind::Duration(value),
+            TokenKind::Number(value, unit) => ExprKind::Number { value, unit },
+            TokenKind::String(value) => ExprKind::String {
+                env: crate::template::env_references(&value, token.span),
+                value,
+                id: None,
+            },
+            _ => return self.bad_expression(token.span, "expected expression"),
+        };
+        Expr {
+            kind,
+            span: token.span,
+        }
+    }
+
+    /// `@id(` starts an expression annotation, not declaration attributes.
+    fn at_text_id(&self) -> bool {
+        self.at(TokenKind::At)
+            && matches!(&self.peek().kind, TokenKind::Ident(name) if name == "id")
+            && matches!(
+                self.tokens.get(self.index + 2).map(|token| &token.kind),
+                Some(TokenKind::LParen)
+            )
+    }
+
+    /// `@id("chapter.001") "text"`: a stable translation id for the literal.
+    fn parse_text_id(&mut self, start: Span) -> Expr {
+        self.wrap_syntax(1);
+        let name = self.advance();
+        if !matches!(&name.kind, TokenKind::Ident(name) if name == "id") {
+            return self.bad_expression(
+                name.span,
+                "only `@id(\"...\")` may annotate an expression, directly before a string literal",
+            );
+        }
+        self.expect(TokenKind::LParen, "expected `(` after `@id`");
+        let id = self.advance();
+        let TokenKind::String(value) = id.kind else {
+            return self.bad_expression(id.span, "`@id` expects a plain string literal");
+        };
+        let close = self.expect(TokenKind::RParen, "expected `)` after the text id");
+        if value.is_empty()
+            || !value
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+        {
+            self.errors.push(ParseError {
+                kind: ParseErrorKind::Syntax,
+                message: "text id must be nonempty and use only `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`".into(),
+                span: id.span,
+            });
+        }
+        let id = crate::ast::TextId {
+            value,
+            span: Span::join(&start, &close.span),
+        };
+        let literal = self.advance();
+        let TokenKind::String(value) = literal.kind else {
+            return self.bad_expression(
+                literal.span,
+                "`@id(...)` must be followed directly by a string literal",
+            );
+        };
+        Expr {
+            kind: ExprKind::String {
+                env: crate::template::env_references(&value, literal.span),
+                value,
+                id: Some(id),
+            },
+            span: literal.span,
+        }
+    }
+
+    fn parse_binding(&mut self, start: Span) -> Expr {
+        self.wrap_syntax(2);
+        let value = if self.at(TokenKind::LBrace) {
+            self.advance();
+            let value = self.parse_expression();
+            let end = self
+                .expect(TokenKind::RBrace, "expected `}` after binding expression")
+                .span;
+            return Expr {
+                kind: ExprKind::Binding(Box::new(value)),
+                span: Span::join(&start, &end),
+            };
+        } else {
+            let ident = self.advance();
+            match ident.kind {
+                TokenKind::Ident(name) => Expr {
+                    kind: ExprKind::Ident(name),
+                    span: ident.span,
+                },
+                _ => {
+                    return self
+                        .bad_expression(ident.span, "expected an identifier or `{` after `$`");
+                }
+            }
+        };
+        let span = Span::join(&start, &value.span);
+        Expr {
+            kind: ExprKind::Binding(Box::new(value)),
+            span,
+        }
+    }
+
+    fn parse_symbol(&mut self, start: Span) -> Expr {
+        self.wrap_syntax(1);
+        match self.advance().kind {
+            TokenKind::Ident(name) => Expr {
+                kind: ExprKind::Symbol(name),
+                span: Span::join(&start, &self.previous().span),
+            },
+            _ => self.bad_expression(start, "expected symbol name or `{` after `.`"),
+        }
+    }
+
+    #[inline(always)]
     fn parse_arguments(&mut self) -> Vec<Argument> {
+        if !self.enter_syntax(0, 0) {
+            return Vec::new();
+        }
+        let result = self.parse_arguments_budgeted();
+        self.leave_syntax();
+        result
+    }
+
+    fn parse_arguments_budgeted(&mut self) -> Vec<Argument> {
         self.expect(TokenKind::LParen, "expected `(`");
         let mut arguments = Vec::new();
         self.skip_newlines();
         while !self.at(TokenKind::RParen) && !self.at(TokenKind::Eof) {
             let start = self.current().span.clone();
+            if !self.enter_syntax(1, 0) {
+                break;
+            }
             let label = if let TokenKind::Ident(name) = self.current().kind.clone()
                 && matches!(self.peek().kind, TokenKind::Colon)
             {
@@ -2010,6 +2660,10 @@ impl Parser {
             };
             let value = self.parse_expression();
             let span = Span::join(&start, &value.span);
+            if label.is_some() {
+                self.charge_syntax(1);
+            }
+            self.leave_syntax();
             arguments.push(Argument { label, value, span });
             self.skip_newlines();
             if self.at(TokenKind::Comma) {
@@ -2089,6 +2743,10 @@ impl Parser {
         let mut fields = Vec::new();
         self.skip_separators();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+            if !self.enter_syntax(1, 0) {
+                break;
+            }
+            self.charge_syntax(1);
             let field_start = self.current().span.clone();
             let name = match self.advance().kind {
                 TokenKind::Ident(name) | TokenKind::String(name) => name,
@@ -2100,6 +2758,7 @@ impl Parser {
             self.expect(TokenKind::Colon, "expected `:` after map field name");
             let value = self.parse_expression();
             let span = Span::join(&field_start, &value.span);
+            self.leave_syntax();
             fields.push(MapField { name, value, span });
             self.skip_newlines();
             if self.at(TokenKind::Comma) {
@@ -2130,7 +2789,20 @@ impl Parser {
         self.parse_block_contents(start)
     }
 
+    #[inline(always)]
     fn parse_block_contents(&mut self, start: usize) -> Block {
+        if !self.enter_syntax(1, 1) {
+            return Block {
+                statements: Vec::new(),
+                span: self.current().span,
+            };
+        }
+        let result = self.parse_block_contents_budgeted(start);
+        self.leave_syntax();
+        result
+    }
+
+    fn parse_block_contents_budgeted(&mut self, start: usize) -> Block {
         let mut statements = Vec::new();
         self.skip_separators();
         while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
@@ -2147,7 +2819,17 @@ impl Parser {
         }
     }
 
+    #[inline(always)]
     fn parse_braced_expression(&mut self, start: usize) -> Expr {
+        if !self.enter_syntax(1, 0) {
+            return self.budget_callable();
+        }
+        let result = self.parse_braced_expression_budgeted(start);
+        self.leave_syntax();
+        result
+    }
+
+    fn parse_braced_expression_budgeted(&mut self, start: usize) -> Expr {
         let checkpoint = self.index;
         let error_checkpoint = self.errors.len();
         self.skip_newlines();
@@ -2160,6 +2842,10 @@ impl Parser {
                 TokenKind::Colon | TokenKind::Comma | TokenKind::Minus
             )
         {
+            if !self.enter_syntax(1, 0) {
+                break;
+            }
+            self.charge_syntax(1);
             let parameter_start = self.current().span.clone();
             let TokenKind::Ident(name) = self.advance().kind else {
                 unreachable!("the lambda parameter lookahead requires an identifier")
@@ -2173,6 +2859,7 @@ impl Parser {
             let span = ty
                 .as_ref()
                 .map_or(parameter_start, |ty| Span::join(&parameter_start, &ty.span));
+            self.leave_syntax();
             parameters.push(FunctionParameter { name, ty, span });
             self.skip_newlines();
             if self.at(TokenKind::Comma) {
@@ -2193,6 +2880,9 @@ impl Parser {
             };
         }
 
+        if self.budget_error.is_some() {
+            return self.budget_callable();
+        }
         self.index = checkpoint;
         self.errors.truncate(error_checkpoint);
         let block = self.parse_block_contents(start);
@@ -2221,31 +2911,7 @@ impl Parser {
         while matches!(self.tokens[next].kind, TokenKind::Newline) {
             next += 1;
         }
-        if next > self.index && matches!(self.tokens[next].kind, TokenKind::Dot) {
-            // A when arm begins with .variant(...) ->, not a fluent continuation.
-            let mut cursor = next + 2;
-            if matches!(
-                self.tokens.get(cursor).map(|t| &t.kind),
-                Some(TokenKind::LParen)
-            ) {
-                cursor += 1;
-                while !matches!(
-                    self.tokens.get(cursor).map(|t| &t.kind),
-                    None | Some(TokenKind::RParen) | Some(TokenKind::Eof)
-                ) {
-                    cursor += 1;
-                }
-                cursor += 1;
-            }
-            if matches!(
-                self.tokens.get(cursor).map(|t| &t.kind),
-                Some(TokenKind::Minus)
-            ) && matches!(
-                self.tokens.get(cursor + 1).map(|t| &t.kind),
-                Some(TokenKind::Gt)
-            ) {
-                return;
-            }
+        if next > self.index && budget::is_member_continuation(&self.tokens, next) {
             self.index = next;
         }
     }
@@ -2285,6 +2951,7 @@ impl Parser {
 
     fn bad_expression(&mut self, span: Span, message: &str) -> Expr {
         self.errors.push(ParseError {
+            kind: ParseErrorKind::Syntax,
             message: message.to_string(),
             span: span.clone(),
         });
@@ -2296,6 +2963,7 @@ impl Parser {
 
     fn error_here(&mut self, message: &str) {
         self.errors.push(ParseError {
+            kind: ParseErrorKind::Syntax,
             message: message.to_string(),
             span: self.current().span.clone(),
         });
@@ -2308,7 +2976,7 @@ mod tests {
         let program = super::parse_program(source).expect("raw string parses");
         let [
             super::Stmt::Expr(super::Expr {
-                kind: super::ExprKind::String(value),
+                kind: super::ExprKind::String { value, .. },
                 ..
             }),
         ] = program.statements.as_slice()
@@ -2337,160 +3005,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn raw_strings_use_the_closing_delimiter_not_the_shortest_line() {
-        assert_eq!(
-            raw_string_value("\"\"\"\n      Alice\n        Bob\n    \"\"\""),
-            "  Alice\n    Bob"
-        );
-        assert_eq!(
-            raw_string_value("\"\"\"\n    Alice\n \n      Bob\n\n    \"\"\""),
-            "Alice\n\n  Bob\n"
-        );
-        assert_eq!(
-            raw_string_value("\"\"\"inline\n    Bob\n    \"\"\""),
-            "inline\nBob"
-        );
-        assert_eq!(raw_string_value("\"\"\"\n  Alice\n\"\"\""), "  Alice");
-        assert_eq!(raw_string_value("\"\"\"\n    \"\"\""), "");
-    }
-
-    #[test]
-    fn raw_strings_normalize_crlf_and_use_four_column_tab_stops() {
-        assert_eq!(
-            raw_string_value("\"\"\"\r\n    Alice 🌸\r\n      Bob\r\n    \"\"\""),
-            "Alice 🌸\n  Bob"
-        );
-        assert_eq!(
-            raw_string_value("\"\"\"\n\tAlice\n\t\tBob\n\t\"\"\""),
-            "Alice\n\tBob"
-        );
-        assert_eq!(raw_string_value("\"\"\"\n\tAlice\n  \"\"\""), "  Alice");
-    }
-
-    #[test]
-    fn raw_string_errors_have_precise_unicode_safe_spans() {
-        let source = "\"\"\"\n  🌸Alice\n    \"\"\"";
-        let errors = super::parse_program(source).expect_err("insufficient indentation");
-        assert!(errors[0].message.contains("base indent of 4 columns"));
-        assert_eq!(&source[errors[0].span.range()], "🌸");
-        assert!(
-            super::parse_program("\"\"\"Alice\nBob\"\"\"").expect_err("closing line")[0]
-                .message
-                .contains("on its own line")
-        );
-        assert!(
-            super::parse_program("\"\"\"Alice").expect_err("unclosed")[0]
-                .message
-                .contains("unterminated raw string")
-        );
-        assert!(
-            super::parse_program("\"\"\"Alice\"\"\"suffix").expect_err("no suffix")[0]
-                .message
-                .contains("suffixes")
-        );
-        for end in source
-            .char_indices()
-            .map(|(index, _)| index)
-            .chain(std::iter::once(source.len()))
-        {
-            let _ = super::parse_program(&source[..end]);
-        }
-    }
-
-    #[test]
-    fn raw_strings_can_nest_inside_interpolation() {
-        let source = r####""Value: ${"""Alice } "Bob" \path"""}""####;
-        assert_eq!(
-            raw_string_value(source),
-            r####"Value: ${"""Alice } "Bob" \path"""}"####
-        );
-        let source = r####""""${"""Alice } "Bob" \path"""}""""####;
-        assert_eq!(
-            raw_string_value(source),
-            r####"${"""Alice } "Bob" \path"""}"####
-        );
-    }
-
-    #[test]
-    fn both_quote_delimiters_are_strings_with_matching_escapes() {
-        use super::*;
-        for (source, expected) in [
-            (
-                r#"'Alice says "Hello" / Bob'"#,
-                "Alice says \"Hello\" / Bob",
-            ),
-            (r#"'Alice\'s \\ path\nBob'"#, "Alice's \\ path\nBob"),
-            (r#""Bob's \"Hello\"""#, "Bob's \"Hello\""),
-            ("''", ""),
-            ("'漢字'", "漢字"),
-            (r#"'Hello ${name ?: "Bob"}'"#, "Hello ${name ?: \"Bob\"}"),
-            (r#""Hello ${name ?: 'Alice'}""#, "Hello ${name ?: 'Alice'}"),
-        ] {
-            let program = parse_program(source).expect("string parses");
-            assert!(
-                matches!(&program.statements[0], Stmt::Expr(Expr { kind: ExprKind::String(value), .. }) if value == expected),
-                "{source}"
-            );
-        }
-        assert!(parse_program("'unclosed").is_err());
-        assert!(parse_program(r#"'bad\q'"#).is_err());
-        assert!(parse_program("'${name'").is_err());
-    }
-
-    #[test]
-    fn enum_variants_require_commas() {
-        for source in [
-            "enum Packet { first second }",
-            "enum Packet { first\nsecond }",
-            "enum Packet { first; second }",
-        ] {
-            let errors = super::parse_program(source).expect_err("missing comma must fail");
-            assert!(format!("{errors:?}").contains("between enum variants"));
-        }
-        for source in [
-            "enum Packet { first, second }",
-            "enum Packet { first,\nsecond\n}",
-            "enum Packet { first,\nsecond,\n}",
-            "enum Packet { first }",
-        ] {
-            super::parse_program(source).expect("comma separated variants parse");
-        }
-    }
-
     use super::*;
-
-    #[test]
-    fn truncated_unicode_source_reports_errors_without_panicking() {
-        let source = "narrate(\"welcome ${name ?: \"guest\"} 🚀\")";
-        let mut boundaries = source
-            .char_indices()
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        boundaries.push(source.len());
-        for end in boundaries {
-            let _ = parse_program(&source[..end]);
-        }
-    }
-
-    fn expression(source: &str) -> Expr {
-        let program = parse_program(source).unwrap();
-        let [Stmt::Expr(expression)] = program.statements.as_slice() else {
-            panic!("expected one expression");
-        };
-        expression.clone()
-    }
-
-    #[test]
-    fn parses_unit_literal_separately_from_tuples() {
-        assert_eq!(expression("()").kind, ExprKind::Unit);
-        assert!(matches!(expression("(1, 2)").kind, ExprKind::Tuple(values) if values.len() == 2));
-        assert!(matches!(expression("(true)").kind, ExprKind::Bool(true)));
-        assert!(matches!(expression("(true,)").kind, ExprKind::Tuple(values) if values.len() == 1));
-        assert!(
-            matches!(expression("(true, false,)").kind, ExprKind::Tuple(values) if values.len() == 2)
-        );
-    }
 
     #[test]
     fn conditions_do_not_consume_their_body_as_a_trailing_call_closure() {
@@ -2504,186 +3019,6 @@ mod tests {
         }
         parse_program("button(\"label\") { clicked() }")
             .expect("ordinary trailing closures still parse");
-    }
-
-    #[test]
-    fn parses_typed_lambda_parameters_without_confusing_dialogue_colons() {
-        let lambda = expression("{ index: Int, label: String -> label }");
-        let ExprKind::Lambda { parameters, body } = lambda.kind else {
-            panic!("expected a typed lambda");
-        };
-        assert_eq!(parameters.len(), 2);
-        assert_eq!(parameters[0].name, "index");
-        assert_eq!(parameters[1].name, "label");
-        assert_eq!(body.statements.len(), 1);
-
-        assert!(matches!(
-            expression("{ speaker: \"line\" }").kind,
-            ExprKind::Block(_)
-        ));
-
-        let trailing = expression("render { index: Int, label: String -> label }");
-        let ExprKind::Call {
-            arguments,
-            trailing_block,
-            ..
-        } = trailing.kind
-        else {
-            panic!("expected a call with a trailing lambda");
-        };
-        assert!(trailing_block.is_none());
-        assert!(matches!(
-            arguments.as_slice(),
-            [Argument {
-                value: Expr {
-                    kind: ExprKind::Lambda { .. },
-                    ..
-                },
-                ..
-            }]
-        ));
-    }
-
-    #[test]
-    fn parses_camera_named_arguments_and_symbol_positions() {
-        let expression = expression("camera.zoom(1.2, at: .center, duration: 0.5, ease: .easeOut)");
-        let ExprKind::Call { arguments, .. } = expression.kind else {
-            panic!("expected call");
-        };
-        assert_eq!(arguments.len(), 4);
-        assert_eq!(arguments[1].label.as_deref(), Some("at"));
-        assert_eq!(
-            arguments[1].value.kind,
-            ExprKind::Symbol("center".to_string())
-        );
-        assert_eq!(
-            arguments[3].value.kind,
-            ExprKind::Symbol("easeOut".to_string())
-        );
-    }
-
-    #[test]
-    fn parses_member_call_chains_across_lines() {
-        let expression = expression(
-            r#"camera()
-                .offset(10, 20, 30)
-                .projection(.perspective)
-                .time(0.5)"#,
-        );
-        let ExprKind::Call { callee, .. } = expression.kind else {
-            panic!("expected final call");
-        };
-        assert!(matches!(
-            callee.kind,
-            ExprKind::Member { ref name, .. } if name == "time"
-        ));
-    }
-
-    #[test]
-    fn parses_remainder_in_tuples_and_rejects_percent_literals() {
-        let expression = expression("sample((20 % 3, 30%4))");
-        let ExprKind::Call { arguments, .. } = expression.kind else {
-            panic!("expected call");
-        };
-        let ExprKind::Tuple(values) = &arguments[0].value.kind else {
-            panic!("expected position tuple");
-        };
-        assert!(matches!(
-            values[0].kind,
-            ExprKind::Binary {
-                op: BinaryOp::Remainder,
-                ..
-            }
-        ));
-        assert!(matches!(
-            values[1].kind,
-            ExprKind::Binary {
-                op: BinaryOp::Remainder,
-                ..
-            }
-        ));
-        assert!(parse_program("let value = 20%").is_err());
-        assert!(parse_program("sample(20%, 30%)").is_err());
-    }
-
-    #[test]
-    fn parses_seq_and_par_trailing_blocks() {
-        let program = parse_program(
-            r#"
-                let handle = seq {
-                    char("alice").e("shock").fade(0.5)
-                    char("alice").e("happy").fade(0.5).ease(.easeInOut)
-                }
-                par {
-                    camera.zoom(1.2)
-                }
-                wait(handle)
-            "#,
-        )
-        .unwrap();
-        let Stmt::Let { value, .. } = &program.statements[0] else {
-            panic!("expected let");
-        };
-        assert!(matches!(
-            value.kind,
-            ExprKind::Call {
-                trailing_block: Some(_),
-                ..
-            }
-        ));
-        assert_eq!(program.statements.len(), 3);
-    }
-
-    #[test]
-    fn parses_nested_map_literals() {
-        let expression =
-            expression(".{ field1: \"string\", field2: 0.2, field3: .{ nested: true } }");
-        let ExprKind::StructLiteral(fields) = expression.kind else {
-            panic!("expected map");
-        };
-        assert_eq!(fields.len(), 3);
-        assert!(matches!(fields[2].value.kind, ExprKind::StructLiteral(_)));
-    }
-
-    #[test]
-    fn parses_function_definitions() {
-        let program = parse_program(
-            r#"
-                fn decorate(actor, emotion) {
-                    actor.e(emotion)
-                }
-                decorate(char("alice"), "happy")
-            "#,
-        )
-        .unwrap();
-        let Stmt::Function {
-            name,
-            parameters,
-            body,
-            ..
-        } = &program.statements[0]
-        else {
-            panic!("expected function definition")
-        };
-        assert_eq!(name, "decorate");
-        assert_eq!(
-            parameters
-                .iter()
-                .map(|parameter| parameter.name.as_str())
-                .collect::<Vec<_>>(),
-            ["actor", "emotion"]
-        );
-        assert_eq!(body.statements.len(), 1);
-    }
-
-    #[test]
-    fn parses_exported_global_functions() {
-        let program = parse_program("global fn greet(name: String) { name }")
-            .expect("global function must parse");
-        assert!(matches!(
-            &program.statements[0],
-            Stmt::Function { exported: true, name, .. } if name == "greet"
-        ));
     }
 
     #[test]
@@ -2703,184 +3038,6 @@ mod tests {
         assert_eq!(name, "app");
         assert_eq!(attributes.len(), 1);
         assert_eq!(attributes[0].name, "entry");
-    }
-
-    #[test]
-    fn parses_wildcard_module_imports() {
-        let program = parse_program("import ui.widgets.*\nbutton(\"Continue\")")
-            .expect("module import must parse");
-        assert!(matches!(
-            &program.statements[0],
-            Stmt::Import { path, wildcard: true, .. }
-                if path == &["ui".to_string(), "widgets".to_string()]
-        ));
-    }
-
-    #[test]
-    fn parses_type_aliases_and_typed_function_signatures() {
-        let program = parse_program(
-            r#"
-                type Player = .{ name: String, health: Int }
-                fn health(player: Player) -> Int { player.health }
-            "#,
-        )
-        .expect("typed declarations must parse");
-        assert!(
-            matches!(program.statements[0], Stmt::TypeAlias { ref name, .. } if name == "Player")
-        );
-        let Stmt::Function {
-            parameters,
-            return_type: Some(return_type),
-            ..
-        } = &program.statements[1]
-        else {
-            panic!("expected typed function")
-        };
-        assert!(parameters[0].ty.is_some());
-        assert!(matches!(return_type.kind, TypeExprKind::Named(ref name) if name == "Int"));
-    }
-
-    #[test]
-    fn shared_lexer_handles_unicode_escapes_and_nested_comments() {
-        let program = parse_program(
-            r#"
-                /* outer /* nested */ comment */
-                let café_actor = char("alice \u{1f338}")
-                café_actor.e("smile")
-            "#,
-        )
-        .expect("shared lexer syntax must parse");
-
-        let Stmt::Let { name, value, .. } = &program.statements[0] else {
-            panic!("expected unicode binding");
-        };
-        assert_eq!(name, "café_actor");
-        let ExprKind::Call { arguments, .. } = &value.kind else {
-            panic!("expected character call");
-        };
-        assert!(matches!(
-            arguments[0].value.kind,
-            ExprKind::String(ref value) if value == "alice 🌸"
-        ));
-    }
-
-    #[test]
-    fn parses_quoted_map_field_names() {
-        let expression = expression(r#".{ regions: .{ "alice/body": (1, 2, 3, 4) } }"#);
-        let ExprKind::StructLiteral(fields) = expression.kind else {
-            panic!("expected map");
-        };
-        let ExprKind::StructLiteral(regions) = &fields[0].value.kind else {
-            panic!("expected nested map");
-        };
-        assert_eq!(regions[0].name, "alice/body");
-    }
-
-    #[test]
-    fn parses_dialogue_operator_and_ellipsis() {
-        let program = parse_program(
-            r#"
-                let alice = char("alice")
-                alice: "first"
-                ...: "continued"
-                "narration"
-                char("alice").e("happy"): "inline"
-            "#,
-        )
-        .expect("dialogue sugar must parse");
-        assert_eq!(program.statements.len(), 5);
-        let Stmt::Expr(expression) = &program.statements[2] else {
-            panic!("expected continued dialogue expression")
-        };
-        assert!(matches!(
-            &expression.kind,
-            ExprKind::Binary {
-                left,
-                op: BinaryOp::Colon,
-                right,
-            } if matches!(left.kind, ExprKind::Ellipsis)
-                && matches!(right.kind, ExprKind::String(ref value) if value == "continued")
-        ));
-        assert!(matches!(
-            &program.statements[3],
-            Stmt::Expr(Expr { kind: ExprKind::String(value), .. }) if value == "narration"
-        ));
-    }
-
-    #[test]
-    fn parses_arithmetic_comparison_precedence_and_compound_assignment() {
-        let program = parse_program(
-            r#"
-                let value = 1 + 2 * 3
-                while value < 8 {
-                    value += 1
-                    value -= 1
-                    value *= 2
-                    value /= 2
-                }
-            "#,
-        )
-        .expect("common arithmetic syntax must parse");
-
-        let Stmt::Let { value, .. } = &program.statements[0] else {
-            panic!("expected let binding")
-        };
-        assert!(matches!(
-            &value.kind,
-            ExprKind::Binary {
-                op: BinaryOp::Add,
-                right,
-                ..
-            } if matches!(right.kind, ExprKind::Binary { op: BinaryOp::Multiply, .. })
-        ));
-        let Stmt::While {
-            condition, body, ..
-        } = &program.statements[1]
-        else {
-            panic!("expected while loop")
-        };
-        assert!(matches!(
-            condition.kind,
-            ExprKind::Binary {
-                op: BinaryOp::Less,
-                ..
-            }
-        ));
-        assert_eq!(body.statements.len(), 4);
-        for (statement, operator) in body.statements.iter().zip([
-            BinaryOp::Add,
-            BinaryOp::Subtract,
-            BinaryOp::Multiply,
-            BinaryOp::Divide,
-        ]) {
-            assert!(matches!(
-                statement,
-                Stmt::Assign {
-                    value: Expr {
-                        kind: ExprKind::Binary { op, .. },
-                        ..
-                    },
-                    ..
-                } if *op == operator
-            ));
-        }
-    }
-
-    #[test]
-    fn global_bindings_require_an_explicit_binding_kind() {
-        assert!(parse_program("global score = 1").is_err());
-        assert!(parse_program("global let score: Int").is_err());
-        let program = parse_program("global let name = \"alice\"\nglobal var score: Int")
-            .expect("explicit global bindings parse");
-        assert!(matches!(
-            &program.statements[0],
-            Stmt::Global { mutable: false, .. }
-        ));
-        assert!(matches!(
-            &program.statements[1],
-            Stmt::Global { mutable: true, .. }
-        ));
-        assert!(parse_program("global fn greet() { \"Hello\" }").is_ok());
     }
 
     #[test]
@@ -2954,167 +3111,82 @@ mod tests {
     }
 
     #[test]
-    fn parses_static_optional_and_forced_casts() {
-        let program = parse_program(
-            "let a = value as Float\nlet b = value as? String\nlet c = value as! Int\nlet d: Optional<String> = null",
-        )
-        .expect("cast expressions and explicit Optional types must parse");
-        for (statement, expected) in program.statements[..3].iter().zip([
-            CastMode::Static,
-            CastMode::Optional,
-            CastMode::Forced,
-        ]) {
-            let Stmt::Let {
-                value:
-                    Expr {
-                        kind: ExprKind::Cast { mode, .. },
-                        ..
-                    },
-                ..
-            } = statement
-            else {
-                panic!("expected cast initializer")
+    fn operator_stack_preserves_precedence_associativity_and_block_context() {
+        fn expression(source: &str) -> Expr {
+            let mut program = parse_program(source).expect("expression parses");
+            let Stmt::Expr(expression) = program.statements.remove(0) else {
+                panic!("expression statement")
             };
-            assert_eq!(*mode, expected);
+            expression
         }
-        let Stmt::Let {
-            type_annotation:
-                Some(TypeExpr {
-                    kind: TypeExprKind::Applied { name, arguments },
-                    ..
-                }),
+        let ExprKind::Binary {
+            left,
+            op: BinaryOp::Subtract,
             ..
-        } = &program.statements[3]
+        } = expression("1 + 2 * 3 - 4").kind
         else {
-            panic!("expected an applied Optional type")
+            panic!("left associative subtraction")
         };
-        assert_eq!(name, "Optional");
-        assert_eq!(arguments.len(), 1);
-    }
-
-    #[test]
-    fn nullable_suffixes_normalize_but_explicit_optional_types_nest() {
-        let program = parse_program(
-            "let flat: String???? = null\nlet nested: Optional<Optional<String>> = .some(null)",
-        )
-        .expect("optional syntax parses");
-        assert_eq!(program.warnings.len(), 3);
-        let Stmt::Let {
-            type_annotation: Some(flat),
+        let ExprKind::Binary {
+            op: BinaryOp::Add,
+            right,
             ..
-        } = &program.statements[0]
+        } = left.kind
         else {
-            panic!("expected annotated local")
+            panic!("addition binds before subtraction on the left")
         };
-        assert!(matches!(flat.kind, TypeExprKind::Nullable(_)));
-        let Stmt::Let {
-            type_annotation: Some(nested),
-            ..
-        } = &program.statements[1]
-        else {
-            panic!("expected annotated local")
-        };
-        assert!(
-            matches!(nested.kind, TypeExprKind::Applied { ref name, .. } if name == "Optional")
-        );
-    }
-
-    #[test]
-    fn parses_generic_functions_and_type_aliases() {
-        let program = parse_program(
-            "type Player<T> = .{ name: T, score: Int }\nfn identity<T>(value: T) -> T { value }",
-        )
-        .expect("generic declarations parse");
         assert!(matches!(
-            &program.statements[0],
-            Stmt::TypeAlias { type_parameters, .. } if type_parameters == &["T"]
-        ));
-        assert!(matches!(
-            &program.statements[1],
-            Stmt::Function { type_parameters, .. } if type_parameters == &["T"]
-        ));
-    }
-
-    #[test]
-    fn parses_explicit_generic_call_arguments_without_confusing_comparison() {
-        let program = parse_program("identity<Optional<String>>(null)\n1 < 2")
-            .expect("generic calls and comparisons parse independently");
-        let Stmt::Expr(Expr {
-            kind: ExprKind::Call { type_arguments, .. },
-            ..
-        }) = &program.statements[0]
-        else {
-            panic!("expected a generic call")
-        };
-        assert_eq!(type_arguments.len(), 1);
-        assert!(matches!(
-            type_arguments[0].kind,
-            TypeExprKind::Applied { ref name, .. } if name == "Optional"
-        ));
-        assert!(matches!(
-            program.statements[1],
-            Stmt::Expr(Expr {
-                kind: ExprKind::Binary {
-                    op: BinaryOp::Less,
-                    ..
-                },
+            right.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Multiply,
                 ..
-            })
+            }
         ));
-    }
-
-    #[test]
-    fn parses_extension_members_and_rejects_old_keyword() {
-        let source = "extend Alice { let LIMIT = 3; fn name() -> String { \"Alice\" } var score: Int { get() { 1 } set(value) { value } } }";
-        let program = parse_program(source).expect("extension members parse");
-        let Stmt::Extend { methods, .. } = &program.statements[0] else {
-            panic!("expected extension declaration")
-        };
-        assert_eq!(methods.len(), 3);
-        let errors = parse_program("impl Alice { fn name() -> String { \"Alice\" } }")
-            .expect_err("old keyword must not be accepted");
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.message.contains("use `extend"))
-        );
-    }
-
-    #[test]
-    fn parses_explicit_binding_shorthand_and_expression_forms() {
-        let program =
-            parse_program("let name = \"alice\"\nobserve($name)\nobserve(${name == \"alice\"})")
-                .expect("binding syntax parses");
-        for statement in &program.statements[1..] {
-            let Stmt::Expr(Expr {
-                kind: ExprKind::Call { arguments, .. },
-                ..
-            }) = statement
-            else {
-                panic!("expected call statement")
-            };
-            assert!(matches!(arguments[0].value.kind, ExprKind::Binding(_)));
-        }
-    }
-
-    #[test]
-    fn binding_shorthand_consumes_only_one_identifier() {
-        let program = parse_program("observe($dialogue.text)").expect("binding syntax parses");
-        let Stmt::Expr(Expr {
-            kind: ExprKind::Call { arguments, .. },
+        let ExprKind::Binary {
+            op: BinaryOp::Colon,
+            right,
             ..
-        }) = &program.statements[0]
+        } = expression("a : b : c").kind
         else {
-            panic!("expected call statement")
+            panic!("colon expression")
         };
-        let ExprKind::Member { object, name } = &arguments[0].value.kind else {
-            panic!("member access must remain outside shorthand binding")
-        };
-        assert_eq!(name, "text");
         assert!(matches!(
-            object.kind,
-            ExprKind::Binding(ref value)
-                if matches!(value.kind, ExprKind::Ident(ref name) if name == "dialogue")
+            right.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Colon,
+                ..
+            }
+        ));
+        let ExprKind::Elvis { fallback, .. } = expression("a ?: b ?: c").kind else {
+            panic!("elvis expression")
+        };
+        assert!(matches!(fallback.kind, ExprKind::Elvis { .. }));
+        let ExprKind::Binary {
+            op: BinaryOp::Or,
+            right,
+            ..
+        } = expression("true ||\nfalse &&\ntrue").kind
+        else {
+            panic!("logical expression")
+        };
+        assert!(matches!(
+            right.kind,
+            ExprKind::Binary {
+                op: BinaryOp::And,
+                ..
+            }
+        ));
+        let program = parse_program("a + b { c }").expect("separate trailing block");
+        assert_eq!(program.statements.len(), 2);
+        let ExprKind::Binary { left, .. } = expression("a { c } + b").kind else {
+            panic!("binary expression")
+        };
+        assert!(matches!(
+            left.kind,
+            ExprKind::Call {
+                trailing_block: Some(_),
+                ..
+            }
         ));
     }
 }

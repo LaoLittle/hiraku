@@ -1,9 +1,16 @@
 #[path = "enums.rs"]
 mod enums;
+#[path = "inference.rs"]
+mod inference;
+#[path = "lifecycle.rs"]
+mod lifecycle;
 #[path = "strings.rs"]
 mod strings;
+#[path = "type_admission.rs"]
+mod type_admission;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use bumpalo::Bump;
 
@@ -67,6 +74,47 @@ pub struct HirProgram<'hir> {
     pub globals: &'hir [HirGlobal],
     pub functions: &'hir [HirFunction<'hir>],
     pub entry: &'hir HirBlock<'hir>,
+    /// Translatable literals in source order.
+    pub texts: Vec<TranslatableText>,
+}
+
+/// A string literal lowered as translatable `TextTemplate` rich text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranslatableText {
+    /// The string literal, including its quotes.
+    pub span: Span,
+    pub id: Option<String>,
+    /// The whole `@id(...)` annotation.
+    pub id_span: Option<Span>,
+    /// Decoded template text.
+    pub source: String,
+    /// Distinct `#env` field paths such as `player.name`, in source order.
+    pub env_paths: Vec<String>,
+}
+
+/// Collects each module's translatable literals while a project compiles.
+#[derive(Debug, Default)]
+pub struct TranslatableTextCollector {
+    /// Source path to its literals in source order.
+    pub modules: BTreeMap<String, Vec<TranslatableText>>,
+    current: String,
+}
+
+impl crate::hir::HirPass for TranslatableTextCollector {
+    fn begin_module(&mut self, path: &str) {
+        path.clone_into(&mut self.current);
+    }
+
+    fn run<'hir>(
+        &mut self,
+        _arena: &'hir HirArena,
+        program: &mut HirProgram<'hir>,
+        _manifest: &BuiltinManifest,
+    ) -> Result<(), Vec<crate::CompileError>> {
+        self.modules
+            .insert(self.current.clone(), program.texts.clone());
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,6 +149,7 @@ pub enum HirExprKind<'hir> {
         object: &'hir HirExpr<'hir>,
         member: SymbolId,
         safe: bool,
+        optional_field: bool,
     },
     NonNull(&'hir HirExpr<'hir>),
     OptionalSome(&'hir HirExpr<'hir>),
@@ -115,8 +164,16 @@ pub enum HirExprKind<'hir> {
         arguments: &'hir [HirArgument<'hir>],
         function: ResolvedFunction,
     },
+    /// Translatable rich text. Each capture is a dotted `#env` path and the
+    /// scalar read it denotes, evaluated when the literal is.
+    TextTemplate {
+        source: &'hir str,
+        id: Option<&'hir str>,
+        captures: &'hir [(&'hir str, &'hir HirExpr<'hir>)],
+    },
     Tuple(&'hir [&'hir HirExpr<'hir>]),
     List(&'hir [&'hir HirExpr<'hir>]),
+    JoinStrings(&'hir [&'hir HirExpr<'hir>]),
     Variant {
         type_name: SymbolId,
         variant: SymbolId,
@@ -150,13 +207,13 @@ pub struct HirWhenArm<'hir> {
 pub enum HirLiteral<'hir> {
     Int(i64),
     UInt(u64),
+    Duration(crate::ScriptDuration),
     Unit,
     Null,
     Ellipsis,
     Bool(bool),
     Number { value: f64, unit: NumberUnit },
     String(&'hir str),
-    TextTemplate(&'hir str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,26 +330,112 @@ pub fn lower_to_hir<'hir>(
     manifest: Option<&BuiltinManifest>,
 ) -> Result<HirProgram<'hir>, Vec<LoweringError>> {
     let program = super::prepare::prepare(program)?;
-    Lowerer::new(arena, &program, manifest).lower(&program)
+    Lowerer::new(arena, &program, manifest, None).lower(&program)
+}
+
+pub(crate) fn resolve_declaration_metadata(
+    program: &Program,
+    manifest: &BuiltinManifest,
+    interface: &crate::project::ProjectInterface,
+    origins: crate::project::TypeOrigins,
+    budget: &mut crate::project::Budget,
+) -> Result<crate::project::DeclarationMetadata, Vec<LoweringError>> {
+    let program = super::prepare::prepare(program)?;
+    let arena = HirArena::new();
+    let (manifest, symbols) =
+        super::prepare::admit_native_symbols(&program, manifest, &interface.symbols);
+    let mut lowerer = Lowerer::new(&arena, &program, Some(&manifest), Some(symbols));
+    lowerer.external_types = interface.types.clone();
+    lowerer.external_nominal_origins = interface.nominal_origins.clone();
+    lowerer.declare_types(&program);
+    lowerer.declare_functions(&program);
+    let mut types = BTreeMap::new();
+    for statement in &program.statements {
+        let (Stmt::Struct {
+            name,
+            type_parameters,
+            span,
+            ..
+        }
+        | Stmt::Enum {
+            name,
+            type_parameters,
+            span,
+            ..
+        }
+        | Stmt::TypeAlias {
+            name,
+            type_parameters,
+            span,
+            ..
+        }) = statement
+        else {
+            continue;
+        };
+        if type_parameters.is_empty()
+            && let Some(ty) = lowerer.require_named_type(name, &[], *span)
+        {
+            budget
+                .metadata_type(name, &ty, types.len())
+                .map_err(|error| {
+                    vec![LoweringError {
+                        message: error.message,
+                        span: *span,
+                    }]
+                })?;
+            types.insert(name.clone(), ty);
+        }
+    }
+    let mut functions = BTreeMap::new();
+    for function in std::mem::take(&mut lowerer.functions) {
+        let name = lowerer
+            .symbols
+            .resolve(function.name)
+            .expect("declared function name");
+        let signature = crate::FunctionSignature {
+            receiver: None,
+            parameters: function.parameters,
+            variadic: None,
+            result: function.result,
+        };
+        budget
+            .metadata_function(name, &signature, functions.len())
+            .map_err(|error| {
+                vec![LoweringError {
+                    message: error.message,
+                    span: function.span,
+                }]
+            })?;
+        functions.insert(name.to_owned(), signature);
+    }
+    if lowerer.errors.is_empty() {
+        Ok(crate::project::DeclarationMetadata {
+            symbols: lowerer.symbols.manifest(),
+            functions,
+            types,
+            origins,
+        })
+    } else {
+        Err(lowerer.errors)
+    }
 }
 
 pub(crate) fn collect_project_exports(
     program: &Program,
-    namespace: Option<&str>,
     manifest: &BuiltinManifest,
     interface: &mut crate::project::ProjectInterface,
-) -> Result<(), Vec<LoweringError>> {
+    budget: &mut crate::project::Budget,
+) -> Result<Vec<SymbolId>, Vec<LoweringError>> {
     let program = super::prepare::prepare(program)?;
     let arena = HirArena::new();
-    let mut lowerer = Lowerer::new(&arena, &program, Some(manifest));
+    let (manifest, symbols) =
+        super::prepare::admit_native_symbols(&program, manifest, &interface.symbols);
+    let mut lowerer = Lowerer::new(&arena, &program, Some(&manifest), Some(symbols));
     lowerer.external_types = interface.types.clone();
-    lowerer.symbols = SymbolInterner::from_manifest(super::normalize_program_symbols(
-        &program,
-        Some(&interface.symbols),
-    ))
-    .expect("project symbols are unique");
+    lowerer.external_nominal_origins = interface.nominal_origins.clone();
     lowerer.declare_types(&program);
     lowerer.declare_functions(&program);
+    let mut exported_symbols = Vec::new();
     for declaration in &program.statements {
         if let Stmt::Global {
             name,
@@ -303,11 +446,23 @@ pub(crate) fn collect_project_exports(
         } = declaration
         {
             if let Some(ty) = lowerer.type_from_ast(annotation) {
+                budget.global(name, &ty).map_err(|error| {
+                    vec![LoweringError {
+                        message: error.message,
+                        span: *span,
+                    }]
+                })?;
+                let declaration = Arc::new((ty, *mutable));
                 if let Some(previous) = interface
-                    .globals
-                    .insert(name.clone(), (ty.clone(), *mutable))
+                    .insert_global(Arc::from(name.as_str()), declaration.clone(), budget)
+                    .map_err(|error| {
+                        vec![LoweringError {
+                            message: error.message,
+                            span: *span,
+                        }]
+                    })?
                 {
-                    if previous != (ty, *mutable) {
+                    if previous != declaration {
                         lowerer.error(
                             format!("global `{name}` has conflicting project declarations"),
                             *span,
@@ -317,44 +472,74 @@ pub(crate) fn collect_project_exports(
             }
         }
     }
-    for (index, function) in lowerer.functions.iter().enumerate() {
+    let functions = std::mem::take(&mut lowerer.functions);
+    for (index, function) in functions.into_iter().enumerate() {
         if !function.exported {
             continue;
         }
-        let name = lowerer
-            .symbols
-            .resolve(function.name)
-            .expect("function is interned");
-        let name = namespace.map_or_else(
-            || name.to_string(),
-            |namespace| format!("{namespace}.{name}"),
-        );
-        let symbol = lowerer.symbols.intern(&name);
-        if lowerer.methods.values().any(|id| id.0 as usize == index) {
-            interface.receiver_functions.insert(symbol);
-        }
-        if function.statement_commit {
-            interface.statement_hooks.insert(symbol);
-        }
-        let signature = crate::FunctionSignature {
-            receiver: None,
-            parameters: function.parameters.clone(),
-            variadic: None,
-            result: function.result.clone(),
-        };
-        interface
-            .type_parameters
-            .insert(symbol, function.type_parameters.clone());
-        if interface.functions.insert(symbol, signature).is_some() {
+        let symbol = function.name;
+        if interface.functions.contains_key(&symbol) {
             lowerer.errors.push(LoweringError {
-                message: format!("duplicate exported function `{name}`"),
+                message: format!(
+                    "duplicate exported function `{}`",
+                    lowerer
+                        .symbols
+                        .resolve(symbol)
+                        .expect("function is interned")
+                ),
                 span: function.span,
             });
+            continue;
         }
+        let receiver = lowerer.methods.values().any(|id| id.0 as usize == index);
+        let signature = crate::FunctionSignature {
+            receiver: None,
+            parameters: function.parameters,
+            variadic: None,
+            result: function.result,
+        };
+        let parameter_bytes = function
+            .type_parameters
+            .len()
+            .saturating_mul(std::mem::size_of::<SymbolId>())
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(type_map_bytes::<Arc<[SymbolId]>>(1).unwrap_or(usize::MAX));
+        let set_entries = usize::from(receiver) + usize::from(function.statement_commit);
+        let metadata_bytes = parameter_bytes.saturating_add(
+            set_entries.saturating_mul(type_map_bytes::<()>(1).unwrap_or(usize::MAX)),
+        );
+        budget
+            .signature(&signature)
+            .and_then(|_| {
+                budget.charge(
+                    function
+                        .type_parameters
+                        .len()
+                        .saturating_add(1)
+                        .saturating_add(set_entries),
+                    metadata_bytes,
+                )
+            })
+            .map_err(|error| {
+                vec![LoweringError {
+                    message: error.message,
+                    span: function.span,
+                }]
+            })?;
+        if receiver {
+            Arc::make_mut(&mut interface.receiver_functions).insert(symbol);
+        }
+        if function.statement_commit {
+            Arc::make_mut(&mut interface.statement_hooks).insert(symbol);
+        }
+        Arc::make_mut(&mut interface.type_parameters)
+            .insert(symbol, Arc::from(function.type_parameters));
+        Arc::make_mut(&mut interface.functions).insert(symbol, Arc::new(signature));
+        exported_symbols.push(symbol);
     }
     interface.symbols = lowerer.symbols.manifest();
     if lowerer.errors.is_empty() {
-        Ok(())
+        Ok(exported_symbols)
     } else {
         Err(lowerer.errors)
     }
@@ -367,18 +552,17 @@ pub(crate) fn lower_with_project_interface<'hir>(
     interface: &crate::project::ProjectInterface,
 ) -> Result<HirProgram<'hir>, Vec<LoweringError>> {
     let program = super::prepare::prepare(program)?;
-    let mut lowerer = Lowerer::new(arena, &program, Some(manifest));
-    lowerer.symbols = SymbolInterner::from_manifest(super::normalize_program_symbols(
-        &program,
-        Some(&interface.symbols),
-    ))
-    .expect("project symbols are unique");
-    lowerer.external_functions = interface.functions.clone();
+    let (manifest, symbols) =
+        super::prepare::admit_native_symbols(&program, manifest, &interface.symbols);
+    let mut lowerer = Lowerer::new(arena, &program, Some(&manifest), Some(symbols));
+    lowerer.external_functions = interface.function_view();
     lowerer.external_receiver_functions = interface.receiver_functions.clone();
     lowerer.external_types = interface.types.clone();
+    lowerer.external_nominal_origins = interface.nominal_origins.clone();
     lowerer.external_statement_hooks = interface.statement_hooks.clone();
-    lowerer.external_globals = interface.globals.clone();
+    lowerer.external_globals = interface.global_view();
     lowerer.external_type_parameters = interface.type_parameters.clone();
+    lowerer.require_text_ids = interface.require_text_ids;
     lowerer.lower(&program)
 }
 
@@ -402,26 +586,24 @@ struct FunctionWitness {
     signature: ScriptType,
 }
 
-#[derive(Clone)]
-struct TypeAliasDeclaration {
-    parameters: Vec<String>,
-    body: TypeExpr,
-}
-
 struct Lowerer<'hir, 'manifest> {
     arena: &'hir HirArena,
     manifest: Option<&'manifest BuiltinManifest>,
+    native_enum_schemas: BTreeMap<SymbolId, &'manifest ScriptType>,
     symbols: SymbolInterner,
     types: TypeTable,
     locals: Vec<HirLocal>,
     globals: Vec<HirGlobal>,
     functions: Vec<FunctionDeclaration>,
-    external_functions: BTreeMap<SymbolId, crate::FunctionSignature>,
-    external_receiver_functions: BTreeSet<SymbolId>,
-    external_types: Vec<Stmt>,
-    external_globals: BTreeMap<String, (ScriptType, bool)>,
-    external_statement_hooks: BTreeSet<SymbolId>,
-    external_type_parameters: BTreeMap<SymbolId, Vec<SymbolId>>,
+    external_functions: crate::project::FunctionView,
+    external_receiver_functions: Arc<BTreeSet<SymbolId>>,
+    external_statics: Arc<std::sync::OnceLock<ExternalStatics>>,
+    external_types: Arc<BTreeMap<String, Arc<Stmt>>>,
+    external_nominal_origins: Arc<BTreeMap<String, String>>,
+    source_origin: Option<String>,
+    external_globals: crate::project::GlobalView,
+    external_statement_hooks: Arc<BTreeSet<SymbolId>>,
+    external_type_parameters: Arc<BTreeMap<SymbolId, Arc<[SymbolId]>>>,
     lowered_functions: Vec<HirFunction<'hir>>,
     scopes: Vec<BTreeMap<SymbolId, HirLocalId>>,
     global_names: BTreeMap<SymbolId, HirGlobalId>,
@@ -429,15 +611,16 @@ struct Lowerer<'hir, 'manifest> {
     methods: BTreeMap<(TypeId, SymbolId), HirFunctionId>,
     protocol_methods: BTreeMap<(TypeId, SymbolId), Vec<HirFunctionId>>,
     external_methods: BTreeMap<(TypeId, SymbolId), SymbolId>,
+    ambiguous_external_methods: BTreeSet<(TypeId, SymbolId)>,
     witness_locals: Vec<(FunctionWitness, HirLocalId)>,
     direct_callee: bool,
     static_methods: BTreeMap<(TypeId, SymbolId), HirFunctionId>,
-    aliases: BTreeMap<String, TypeAliasDeclaration>,
-    enums: BTreeMap<String, (Vec<String>, Vec<crate::ast::EnumVariant>)>,
+    aliases: BTreeMap<String, Arc<Stmt>>,
+    enums: BTreeMap<String, Arc<Stmt>>,
     type_parameters: Vec<BTreeMap<String, ScriptType>>,
     type_expansions: Vec<String>,
     named_imports: BTreeMap<String, String>,
-    wildcard_import: Option<String>,
+    wildcard_imports: Vec<String>,
     current_function: Option<HirFunctionId>,
     return_context: Vec<Option<ScriptType>>,
     refinements: Vec<BTreeMap<HirLocalId, ScriptType>>,
@@ -449,10 +632,23 @@ struct Lowerer<'hir, 'manifest> {
     immutable_any_types: BTreeMap<HirLocalId, ScriptType>,
     numeric_dependencies: BTreeMap<usize, BTreeSet<usize>>,
     float_requirements: BTreeSet<usize>,
-    numeric_resolved: bool,
-    /// Initialization types discovered after function signatures are available.
-    /// Recheck bodies with these types instead of retaining provisional Any HIR.
+    /// Solved before allocating the final HIR in the caller's arena.
     inferred_globals: BTreeMap<String, ScriptType>,
+    inferred_functions: BTreeMap<String, ScriptType>,
+    type_work: usize,
+    type_depth: usize,
+    lower_depth: usize,
+    inference_entry: Option<usize>,
+    entry_bindings: BTreeMap<SymbolId, Vec<(usize, HirLocalId)>>,
+    entry_slots: BTreeMap<usize, HirLocalId>,
+    /// Host policy: every translatable literal needs `@id`, and `${...}` may
+    /// not appear where translatable text is expected.
+    require_text_ids: bool,
+    /// Keyed by literal span: inference may lower one literal more than once.
+    texts: BTreeMap<(usize, usize), TranslatableText>,
+    /// One literal text per id: repeating an id is how one text (a speaker
+    /// name, say) is shared; reusing it for different text is an error.
+    text_ids: BTreeMap<String, String>,
 }
 
 impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
@@ -460,10 +656,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         arena: &'hir HirArena,
         program: &Program,
         manifest: Option<&'manifest BuiltinManifest>,
+        symbols: Option<SymbolInterner>,
     ) -> Self {
-        let symbols = normalize_program_symbols(program, manifest.map(BuiltinManifest::symbols));
+        let symbols = symbols.unwrap_or_else(|| {
+            SymbolInterner::from_manifest(normalize_program_symbols(
+                program,
+                manifest.map(BuiltinManifest::symbols),
+            ))
+            .expect("normalized HIR symbols are unique")
+        });
         let mut named_imports = BTreeMap::new();
-        let mut wildcard_import = None;
+        let mut wildcard_imports = Vec::new();
         let mut import_errors = Vec::new();
         for statement in &program.statements {
             let Stmt::Import {
@@ -476,15 +679,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             };
             let qualified = path.join(".");
             if *wildcard {
-                if let Some(existing) = &wildcard_import {
-                    import_errors.push(LoweringError {
-                        message: format!(
-                            "wildcard import `{qualified}.*` conflicts with `{existing}.*`; import the required names explicitly"
-                        ),
-                        span: *span,
-                    });
-                } else {
-                    wildcard_import = Some(qualified);
+                if !wildcard_imports.contains(&qualified) {
+                    wildcard_imports.push(qualified);
                 }
             } else if let Some(local) = path.last() {
                 if let Some(existing) = named_imports.insert(local.clone(), qualified.clone())
@@ -499,21 +695,46 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
             }
         }
+        let mut native_enum_schemas = BTreeMap::new();
+        if let Some(manifest) = manifest {
+            manifest.visit_enum_schemas(|ty| {
+                if let ScriptType::Enum { name, .. } = ty
+                    && manifest
+                        .symbols()
+                        .resolve(*name)
+                        .and_then(|name| manifest.native_enum(name))
+                        == Some(*name)
+                {
+                    native_enum_schemas.entry(*name).or_insert(ty);
+                }
+            });
+        }
         Self {
             arena,
             manifest,
-            symbols: SymbolInterner::from_manifest(symbols)
-                .expect("normalized HIR symbols are unique"),
+            native_enum_schemas,
+            symbols,
             types: TypeTable::default(),
             locals: Vec::new(),
             globals: Vec::new(),
             functions: Vec::new(),
-            external_functions: BTreeMap::new(),
-            external_receiver_functions: BTreeSet::new(),
-            external_types: Vec::new(),
-            external_globals: BTreeMap::new(),
-            external_statement_hooks: BTreeSet::new(),
-            external_type_parameters: BTreeMap::new(),
+            external_functions: Default::default(),
+            external_receiver_functions: Arc::default(),
+            external_statics: Arc::default(),
+            external_types: Arc::default(),
+            external_nominal_origins: Arc::default(),
+            source_origin: program
+                .module
+                .as_ref()
+                .map(|module| module.name.clone())
+                .or_else(|| {
+                    manifest
+                        .and_then(|manifest| manifest.caller_source())
+                        .map(str::to_owned)
+                }),
+            external_globals: Default::default(),
+            external_statement_hooks: Arc::default(),
+            external_type_parameters: Arc::default(),
             lowered_functions: Vec::new(),
             scopes: vec![BTreeMap::new()],
             global_names: BTreeMap::new(),
@@ -521,6 +742,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             methods: BTreeMap::new(),
             protocol_methods: BTreeMap::new(),
             external_methods: BTreeMap::new(),
+            ambiguous_external_methods: BTreeSet::new(),
             witness_locals: Vec::new(),
             direct_callee: false,
             static_methods: BTreeMap::new(),
@@ -529,7 +751,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             type_parameters: Vec::new(),
             type_expansions: Vec::new(),
             named_imports,
-            wildcard_import,
+            wildcard_imports,
             current_function: None,
             return_context: Vec::new(),
             refinements: Vec::new(),
@@ -539,34 +761,26 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             immutable_any_types: BTreeMap::new(),
             numeric_dependencies: BTreeMap::new(),
             float_requirements: BTreeSet::new(),
-            numeric_resolved: false,
             inferred_globals: BTreeMap::new(),
+            inferred_functions: BTreeMap::new(),
+            type_work: 0,
+            type_depth: 0,
+            lower_depth: 0,
+            inference_entry: None,
+            entry_bindings: BTreeMap::new(),
+            entry_slots: BTreeMap::new(),
+            require_text_ids: false,
+            texts: BTreeMap::new(),
+            text_ids: BTreeMap::new(),
         }
     }
 
     fn lower(mut self, source: &Program) -> Result<HirProgram<'hir>, Vec<LoweringError>> {
+        self.solve_inference(source)?;
         self.declare_types(source);
         self.declare_globals(source);
         self.declare_functions(source);
-        for (name, signature) in self.external_functions.clone() {
-            if !self.external_receiver_functions.contains(&name) {
-                continue;
-            }
-            let Some((_, member)) = self
-                .symbols
-                .resolve(name)
-                .and_then(|name| name.split_once("::"))
-            else {
-                continue;
-            };
-            let member = member.to_owned();
-            let Some(receiver) = signature.parameters.first() else {
-                continue;
-            };
-            let owner = self.types.intern(receiver.clone());
-            let member = self.symbol(&member);
-            self.external_methods.insert((owner, member), name);
-        }
+        self.declare_external_methods();
         self.lower_functions(source);
         self.current_function = None;
         self.scopes.clear();
@@ -582,81 +796,75 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         | Stmt::Function { .. }
                 )
             }),
-            Span::new(
-                0,
-                u32::try_from(source_end(source)).expect("source span exceeds u32 capacity"),
-            ),
+            Span::new(0, source_end(source) as u32),
             false,
         );
-        let mut inferred_globals = self.inferred_globals.clone();
-        for statement in &source.statements {
-            if let Stmt::Global {
-                name,
-                type_annotation: None,
-                ..
-            } = statement
-            {
-                let symbol = self.symbol(name);
-                if !inferred_globals.contains_key(name)
-                    && let Some(global) = self.global_names.get(&symbol)
-                    && let Some(ty) = self.types.get(self.globals[global.0 as usize].ty)
-                    && *ty != ScriptType::Any
-                    && !is_untyped_none(ty)
-                {
-                    inferred_globals.insert(name.clone(), ty.clone());
-                }
-            }
-        }
-        // Monotonic: each pass resolves at least one previously unknown global.
-        // This also handles initializer dependencies through script functions.
-        if inferred_globals.len() > self.inferred_globals.len() {
-            let hints = self.numeric_hints.clone();
-            let numeric_resolved = self.numeric_resolved;
-            return self.recheck(source, inferred_globals, hints, numeric_resolved);
-        }
-        if !self.numeric_resolved && !self.float_requirements.is_empty() {
-            let mut hints = self.float_requirements.clone();
-            let mut pending = hints.iter().copied().collect::<Vec<_>>();
-            while let Some(binding) = pending.pop() {
-                if let Some(dependencies) = self.numeric_dependencies.get(&binding) {
-                    for dependency in dependencies {
-                        if hints.insert(*dependency) {
-                            pending.push(*dependency);
-                        }
-                    }
-                }
-            }
-            // Solve use-site constraints before producing the final typed HIR. The
-            // second pass also rechecks earlier uses against the resolved types.
-            let globals = self.inferred_globals.clone();
-            return self.recheck(source, globals, hints, true);
-        }
         if !self.errors.is_empty() {
             return Err(self.errors);
         }
         let locals = self.arena.alloc_slice_copy(&self.locals);
         let globals = self.arena.alloc_slice_copy(&self.globals);
         let functions = self.arena.alloc_slice_copy(&self.lowered_functions);
-        let global_names = self
-            .external_types
-            .iter()
-            .chain(&source.statements)
-            .filter_map(|statement| match statement {
-                Stmt::Struct {
-                    exported: true,
-                    name,
-                    ..
-                }
-                | Stmt::Enum {
-                    exported: true,
-                    name,
-                    ..
-                } => Some(name.clone()),
-                _ => None,
-            })
+        // The external map contains exported declarations only. Its keys preserve
+        // their nominal IDs without walking shared declaration payloads.
+        let external_types = self.external_types.clone();
+        let global_names = external_types
+            .keys()
+            .map(String::as_str)
+            .chain(
+                source
+                    .statements
+                    .iter()
+                    .filter_map(|statement| match statement {
+                        Stmt::Struct {
+                            exported: true,
+                            name,
+                            ..
+                        }
+                        | Stmt::Enum {
+                            exported: true,
+                            name,
+                            ..
+                        }
+                        | Stmt::TypeAlias {
+                            exported: true,
+                            name,
+                            ..
+                        } => Some(name.as_str()),
+                        _ => None,
+                    }),
+            )
             .collect::<BTreeSet<_>>();
-        let global_types = global_names.iter().map(|name| self.symbol(name)).collect();
-        Ok(HirProgram {
+        let mut global_types = global_names
+            .iter()
+            .map(|name| self.nominal_symbol(name))
+            .collect::<Vec<_>>();
+        if let Some(manifest) = self.manifest {
+            global_types.extend(manifest.foreign_nominals().keys().map(|id| {
+                self.symbols.intern(
+                    manifest
+                        .symbols()
+                        .resolve(*id)
+                        .expect("admitted nominal symbol"),
+                )
+            }));
+            global_types.extend(self.native_enum_schemas.keys().map(|id| {
+                self.symbols
+                    .intern(manifest.symbols().resolve(*id).expect("native enum symbol"))
+            }));
+        }
+        let ephemeral = self.ephemeral_types();
+        let commit_handlers = self
+            .functions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, function)| {
+                function
+                    .statement_commit
+                    .then_some(HirFunctionId(index as u32))
+            })
+            .collect();
+        let program = HirProgram {
             global_types,
             symbols: self.symbols.manifest(),
             types: self.types,
@@ -664,138 +872,136 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             globals,
             functions,
             entry,
-        })
-    }
-
-    fn recheck(
-        self,
-        source: &Program,
-        globals: BTreeMap<String, ScriptType>,
-        numeric_hints: BTreeSet<usize>,
-        numeric_resolved: bool,
-    ) -> Result<HirProgram<'hir>, Vec<LoweringError>> {
-        let mut resolved = Self::new(self.arena, source, self.manifest);
-        // Imported signatures and inferred named types refer to this symbol table.
-        resolved.symbols = SymbolInterner::from_manifest(self.symbols.manifest())
-            .expect("the existing project symbol table is valid");
-        resolved.external_functions = self.external_functions;
-        resolved.external_receiver_functions = self.external_receiver_functions;
-        resolved.external_types = self.external_types;
-        resolved.external_globals = self.external_globals;
-        resolved.external_statement_hooks = self.external_statement_hooks;
-        resolved.external_type_parameters = self.external_type_parameters;
-        resolved.numeric_hints = numeric_hints;
-        resolved.numeric_resolved = numeric_resolved;
-        resolved.inferred_globals = globals;
-        resolved.lower(source)
+            texts: std::mem::take(&mut self.texts).into_values().collect(),
+        };
+        let errors = lifecycle::validate(
+            &program,
+            &ephemeral,
+            &commit_handlers,
+            self.manifest,
+            &self.external_functions,
+            &self.external_statement_hooks,
+        );
+        if errors.is_empty() {
+            Ok(program)
+        } else {
+            Err(errors)
+        }
     }
 
     fn symbol(&mut self, name: &str) -> SymbolId {
         self.symbols.intern(name)
     }
 
-    fn declare_types(&mut self, program: &Program) {
-        for declaration in self.external_types.clone() {
-            let name = match &declaration {
-                Stmt::Struct { name, .. }
-                | Stmt::Enum { name, .. }
-                | Stmt::TypeAlias { name, .. } => name,
-                _ => continue,
-            };
-            if let Some(local) = program.statements.iter().find(
-                |statement| matches!(statement,
-                    Stmt::Struct { name: local, .. } | Stmt::Enum { name: local, .. } | Stmt::TypeAlias { name: local, .. }
-                    if local == name),
-            ) {
-                if let Stmt::Struct {
-                    exported: false,
-                    span,
-                    ..
-                } | Stmt::Enum { exported: false, span, .. } | Stmt::TypeAlias { exported: false, span, .. } = local
-                {
-                    self.error(format!("private type `{name}` conflicts with an exported type; use a distinct name"), *span);
-                }
-                continue;
+    fn nominal_symbol(&mut self, name: &str) -> SymbolId {
+        let origin = self
+            .external_nominal_origins
+            .get(name)
+            .or(self.source_origin.as_ref());
+        if let Some(origin) = origin
+            && let Some(manifest) = self.manifest
+        {
+            let portable = format!("{}:{origin}{name}", origin.len());
+            if manifest.foreign_origins().contains_key(&portable) {
+                return self.symbol(&portable);
             }
-            match declaration {
+        }
+        self.symbol(name)
+    }
+
+    fn declare_types(&mut self, program: &Program) {
+        // Native names are few and indexed; do not scan all external declarations
+        // merely to retain conflict errors for unused imports.
+        if let Some(manifest) = self.manifest {
+            for symbol in self.native_enum_schemas.keys() {
+                let name = manifest
+                    .symbols()
+                    .resolve(*symbol)
+                    .expect("native enum name");
+                if let Some(declaration) = self.external_types.get(name) {
+                    self.errors.push(LoweringError {
+                        message: format!("type `{name}` conflicts with a native enum; use a distinct name or module namespace"),
+                        span: statement_span(declaration),
+                    });
+                }
+            }
+        }
+        for statement in &program.statements {
+            let (name, exported, span) = match statement {
                 Stmt::Enum {
                     name,
-                    type_parameters,
-                    variants,
+                    exported,
+                    span,
                     ..
-                } => {
-                    self.enums.insert(name, (type_parameters, variants));
                 }
-                Stmt::Struct {
+                | Stmt::Struct {
                     name,
-                    type_parameters,
-                    ty,
+                    exported,
+                    span,
                     ..
                 }
                 | Stmt::TypeAlias {
                     name,
-                    type_parameters,
-                    ty,
+                    exported,
+                    span,
                     ..
-                } => {
-                    self.aliases.insert(
-                        name,
-                        TypeAliasDeclaration {
-                            parameters: type_parameters,
-                            body: ty,
-                        },
-                    );
-                }
-                _ => {}
-            }
-        }
-        for statement in &program.statements {
-            if let Stmt::Enum {
-                name,
-                type_parameters,
-                variants,
-                span,
-                ..
-            } = statement
-            {
-                if self
-                    .enums
-                    .insert(name.clone(), (type_parameters.clone(), variants.clone()))
-                    .is_some()
-                    || self.aliases.contains_key(name)
-                {
-                    self.error(format!("type `{name}` is defined more than once"), *span);
-                }
-                continue;
-            }
-            let (Stmt::TypeAlias {
-                name,
-                type_parameters,
-                ty,
-                span,
-                ..
-            }
-            | Stmt::Struct {
-                name,
-                type_parameters,
-                ty,
-                span,
-                ..
-            }) = statement
-            else {
-                continue;
+                } => (name, *exported, *span),
+                _ => continue,
             };
-            if self.aliases.contains_key(name) || self.enums.contains_key(name) {
-                self.error(format!("type `{name}` is defined more than once"), *span);
-            } else {
-                self.aliases.insert(
-                    name.clone(),
-                    TypeAliasDeclaration {
-                        parameters: type_parameters.clone(),
-                        body: ty.clone(),
-                    },
+            if self.reject_native_enum_declaration(name, span) {
+                continue;
+            }
+            if !exported && self.external_types.contains_key(name) {
+                self.error(
+                    format!(
+                        "private type `{name}` conflicts with an exported type; use a distinct name"
+                    ),
+                    span,
                 );
             }
+            if self.aliases.contains_key(name) || self.enums.contains_key(name) {
+                self.error(format!("type `{name}` is defined more than once"), span);
+                continue;
+            }
+            let declarations = if matches!(statement, Stmt::Enum { .. }) {
+                &mut self.enums
+            } else {
+                &mut self.aliases
+            };
+            declarations.insert(name.clone(), Arc::new(statement.clone()));
+        }
+    }
+
+    fn type_declaration(&self, name: &str) -> Option<&Arc<Stmt>> {
+        self.aliases
+            .get(name)
+            .or_else(|| self.enums.get(name))
+            .or_else(|| self.external_types.get(name))
+    }
+
+    fn enum_declaration(&self, name: &str) -> Option<&Arc<Stmt>> {
+        self.type_declaration(name)
+            .filter(|declaration| matches!(declaration.as_ref(), Stmt::Enum { .. }))
+    }
+
+    fn alias_declaration(&self, name: &str) -> Option<&Arc<Stmt>> {
+        self.type_declaration(name).filter(|declaration| {
+            matches!(
+                declaration.as_ref(),
+                Stmt::Struct { .. } | Stmt::TypeAlias { .. }
+            )
+        })
+    }
+
+    fn reject_native_enum_declaration(&mut self, name: &str, span: Span) -> bool {
+        if self
+            .manifest
+            .is_some_and(|manifest| manifest.native_enum(name).is_some())
+        {
+            self.error(format!("type `{name}` conflicts with a native enum; use a distinct name or module namespace"), span);
+            true
+        } else {
+            false
         }
     }
 
@@ -829,10 +1035,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 .unwrap_or(ScriptType::Any);
             self.push_global(name, ty, *mutable, false, Some(*span));
         }
-        for (name, (ty, mutable)) in self.external_globals.clone() {
-            let symbol = self.symbol(&name);
+        let external_globals = self.external_globals.clone();
+        for (name, declaration) in external_globals.iter() {
+            let (ty, mutable) = declaration.as_ref();
+            let symbol = self.symbol(name);
             if !self.global_names.contains_key(&symbol) {
-                self.push_global(&name, ty, mutable, false, None);
+                self.push_global(name, ty.clone(), *mutable, false, None);
             }
         }
     }
@@ -896,6 +1104,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 })
                 .collect();
             if let Some((owner_name, method)) = name.split_once("::") {
+                let owner_name = owner_name
+                    .split_once(".__extend#")
+                    .map_or(owner_name, |(_, owner)| owner);
                 let owner = TypeExpr {
                     kind: TypeExprKind::Named(owner_name.into()),
                     span: *span,
@@ -939,6 +1150,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             let result = return_type
                 .as_ref()
                 .and_then(|ty| self.type_from_ast(ty))
+                .or_else(|| self.inferred_functions.get(name).cloned())
                 .unwrap_or(if statement_commit {
                     ScriptType::Unit
                 } else {
@@ -979,11 +1191,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             if statement_commit
                 && (parameter_types.len() != 1
                     || !type_parameters.is_empty()
-                    || result != ScriptType::Unit
-                    || parameter_types.first() == Some(&ScriptType::Any))
+                    || result == ScriptType::Any
+                    || result.has_type_parameters()
+                    || parameter_types
+                        .first()
+                        .is_some_and(|ty| ty == &ScriptType::Any || ty.has_type_parameters()))
             {
                 self.error(
-                    "@statementCommit requires one concrete typed parameter and a Unit result",
+                    "@statementCommit requires one concrete typed parameter and a concrete result",
                     *span,
                 );
             }
@@ -1014,106 +1229,106 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
 
     fn lower_functions(&mut self, program: &Program) {
         for statement in &program.statements {
-            let Stmt::Function {
-                attributes,
-                name,
-                type_parameters,
-                parameters,
-                return_type,
-                body,
-                ..
-            } = statement
-            else {
-                continue;
-            };
-            let symbol = self.symbol(name);
-            let Some(function_id) = self.function_names.get(&symbol).copied() else {
-                continue;
-            };
-            self.current_function = Some(function_id);
-            self.scopes.clear();
-            self.witness_locals.clear();
-            self.scopes.push(BTreeMap::new());
-            self.push_type_parameters(type_parameters);
-            let mut lowered_parameters = Vec::new();
-            for parameter in parameters {
-                let ty = parameter
-                    .ty
-                    .as_ref()
-                    .and_then(|ty| self.type_from_ast(ty))
-                    .unwrap_or(ScriptType::Any);
-                lowered_parameters.push(self.declare_local(
-                    &parameter.name,
-                    ty,
-                    false,
-                    parameter.span,
-                ));
-            }
-            for (index, witness) in self.functions[function_id.0 as usize]
-                .witnesses
-                .clone()
-                .into_iter()
-                .enumerate()
-            {
-                let local = self.declare_local(
-                    &format!("#witness{index}"),
-                    witness.signature.clone(),
-                    false,
-                    body.span,
-                );
-                lowered_parameters.push(local);
-                self.witness_locals.push((witness, local));
-            }
-            let expected_result = self.functions[function_id.0 as usize].result.clone();
-            let statement_commit = self.functions[function_id.0 as usize].statement_commit;
-            self.return_context
-                .push((return_type.is_some() || statement_commit).then(|| expected_result.clone()));
-            let body = if return_type.is_some()
-                && !matches!(expected_result, ScriptType::Unit | ScriptType::Never)
-            {
-                let mut statements = Vec::new();
-                for (index, statement) in body.statements.iter().enumerate() {
-                    if index + 1 == body.statements.len()
-                        && let Stmt::Expr(expression) = statement
-                    {
-                        let value =
-                            self.lower_expression_expected(expression, Some(&expected_result));
-                        self.check_assignment(
-                            &expected_result,
-                            &self.expression_type(value).clone(),
-                            expression.span,
-                        );
-                        statements.push(self.arena.alloc(HirStmt {
-                            kind: HirStmtKind::Expr(value),
-                            span: expression.span,
-                        }) as &HirStmt<'hir>);
-                    } else if let Some(statement) = self.lower_statement(statement) {
-                        statements.push(statement);
-                    }
+            self.lower_function(statement);
+        }
+    }
+
+    fn lower_function(&mut self, statement: &Stmt) {
+        let Stmt::Function {
+            attributes,
+            name,
+            type_parameters,
+            parameters,
+            return_type,
+            body,
+            ..
+        } = statement
+        else {
+            return;
+        };
+        let symbol = self.symbol(name);
+        let Some(function_id) = self.function_names.get(&symbol).copied() else {
+            return;
+        };
+        self.current_function = Some(function_id);
+        self.scopes.clear();
+        self.witness_locals.clear();
+        self.scopes.push(BTreeMap::new());
+        self.push_type_parameters(type_parameters);
+        let mut lowered_parameters = Vec::new();
+        for parameter in parameters {
+            let ty = parameter
+                .ty
+                .as_ref()
+                .and_then(|ty| self.type_from_ast(ty))
+                .unwrap_or(ScriptType::Any);
+            lowered_parameters.push(self.declare_local(&parameter.name, ty, false, parameter.span));
+        }
+        for (index, witness) in self.functions[function_id.0 as usize]
+            .witnesses
+            .clone()
+            .into_iter()
+            .enumerate()
+        {
+            let local = self.declare_local(
+                &format!("#witness{index}"),
+                witness.signature.clone(),
+                false,
+                body.span,
+            );
+            lowered_parameters.push(local);
+            self.witness_locals.push((witness, local));
+        }
+        let expected_result = self.functions[function_id.0 as usize].result.clone();
+        let statement_commit = self.functions[function_id.0 as usize].statement_commit;
+        self.return_context
+            .push((return_type.is_some() || statement_commit).then(|| expected_result.clone()));
+        let body = if return_type.is_some()
+            && !matches!(expected_result, ScriptType::Unit | ScriptType::Never)
+        {
+            let mut statements = Vec::new();
+            for (index, statement) in body.statements.iter().enumerate() {
+                if index + 1 == body.statements.len()
+                    && let Stmt::Expr(expression) = statement
+                {
+                    let value = self.lower_expression_expected(expression, Some(&expected_result));
+                    self.check_assignment(
+                        &expected_result,
+                        &self.expression_type(value).clone(),
+                        expression.span,
+                    );
+                    statements.push(self.arena.alloc(HirStmt {
+                        kind: HirStmtKind::Expr(value),
+                        span: expression.span,
+                    }) as &HirStmt<'hir>);
+                } else if let Some(statement) = self.lower_statement(statement) {
+                    statements.push(statement);
                 }
-                self.arena.alloc(HirBlock {
-                    statements: self.arena.alloc_slice_copy(&statements),
-                    span: body.span,
-                })
-            } else if return_type.is_none() && !statement_commit {
-                self.lower_value_block(body, false)
-            } else {
-                self.lower_block(body, false)
-            };
-            self.return_context.pop();
-            let inferred_result =
-                self.checked_callable_result(body, return_type.as_ref().map(|_| &expected_result));
-            if return_type.is_some() && expected_result != ScriptType::Unit {
-                self.check_assignment(&expected_result, &inferred_result, body.span);
             }
-            if return_type.is_none() && !statement_commit {
-                self.functions[function_id.0 as usize].result = inferred_result;
-            }
-            if self.functions[function_id.0 as usize].result == ScriptType::Never
-                && !self.block_diverges(body)
-            {
-                self.error("a function declared `Never` must not return; terminate every path with a Never call or an infinite loop", body.span);
-            }
+            self.arena.alloc(HirBlock {
+                statements: self.arena.alloc_slice_copy(&statements),
+                span: body.span,
+            })
+        } else if return_type.is_none() && !statement_commit {
+            self.lower_value_block(body, false)
+        } else {
+            self.lower_block(body, false)
+        };
+        self.return_context.pop();
+        let inferred_result =
+            self.checked_callable_result(body, return_type.as_ref().map(|_| &expected_result));
+        if return_type.is_some() && expected_result != ScriptType::Unit {
+            self.check_assignment(&expected_result, &inferred_result, body.span);
+        }
+        if return_type.is_none() && !statement_commit {
+            self.functions[function_id.0 as usize].result = inferred_result;
+        }
+        if self.functions[function_id.0 as usize].result == ScriptType::Never
+            && !self.block_diverges(body)
+        {
+            self.error("a function declared `Never` must not return; terminate every path with a Never call or an infinite loop", body.span);
+        }
+        if self.inference_entry.is_none() {
             let declaration = &self.functions[function_id.0 as usize];
             let parameters = self.arena.alloc_slice_copy(&lowered_parameters);
             let result = self.types.intern(declaration.result.clone());
@@ -1131,13 +1346,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 body,
                 span: declaration.span,
             });
-            self.type_parameters.pop();
-            self.witness_locals.clear();
         }
+        self.type_parameters.pop();
+        self.witness_locals.clear();
     }
 
-    /// A declaration commits its initialized value, without replacing the binding
-    /// with the handler's Unit return. Restored globals skip this with initialization.
+    /// Both native and script hooks participate in the same lookup. Native
+    /// receiver hooks use the ordinary member-call shape, including its linker
+    /// capability check and the native function's handle validation.
     fn statement_commit_call(&mut self, value: &'hir HirExpr<'hir>) -> Option<&'hir HirExpr<'hir>> {
         if self
             .current_function
@@ -1145,58 +1361,133 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         {
             return None;
         }
-        if let Some(index) = self.functions.iter().position(|function| {
-            function.statement_commit
-                && function.parameters.first() == Some(self.expression_type(value))
-        }) {
-            return Some(self.accessor_call(HirFunctionId(index as u32), &[value], value.span));
-        }
-        let candidates = self
-            .external_statement_hooks
+        let input = self.expression_type(value);
+        let mut candidates = self
+            .functions
             .iter()
-            .copied()
-            .filter(|symbol| {
-                !self.function_names.contains_key(symbol)
-                    && self
-                        .external_functions
-                        .get(symbol)
-                        .is_some_and(|signature| {
-                            signature.parameters.first() == Some(self.expression_type(value))
-                        })
+            .enumerate()
+            .filter_map(|(index, function)| {
+                (function.statement_commit && function.parameters.first() == Some(input))
+                    .then_some(ResolvedFunction::User(HirFunctionId(index as u32)))
             })
             .collect::<Vec<_>>();
+        candidates.extend(self.external_statement_hooks.iter().filter_map(|symbol| {
+            (!self.function_names.contains_key(symbol)
+                && self
+                    .external_functions
+                    .get(symbol)
+                    .is_some_and(|signature| signature.parameters.first() == Some(input)))
+            .then_some(ResolvedFunction::External(*symbol))
+        }));
+        if let Some(manifest) = self.manifest {
+            candidates.extend(manifest.statement_commits().iter().filter_map(|builtin| {
+                let signature = manifest.signature(*builtin)?;
+                (signature
+                    .receiver
+                    .as_ref()
+                    .or_else(|| signature.parameters.first())
+                    == Some(input))
+                .then_some(ResolvedFunction::Builtin(*builtin))
+            }));
+        }
         if candidates.len() > 1 {
             self.error(
-                "multiple exported @statementCommit handlers match this statement type",
+                "multiple statement-commit handlers match this statement type",
                 value.span,
             );
             return None;
         }
-        let symbol = candidates.first().copied()?;
-        let signature = self.external_functions[&symbol].clone();
-        let callee = self.alloc_expression(
-            HirExprKind::Unresolved(symbol),
-            ScriptType::Callable {
-                parameters: signature.parameters,
-                result: Box::new(signature.result.clone()),
-            },
-            value.span,
-        );
-        let arguments = self.arena.alloc_slice_copy(&[HirArgument {
-            label: None,
-            value,
-            span: value.span,
-        }]);
-        Some(self.alloc_expression(
-            HirExprKind::Call {
-                type_bindings: &[],
-                callee,
-                arguments,
-                function: ResolvedFunction::External(symbol),
-            },
-            signature.result,
-            value.span,
-        ))
+        match *candidates.first()? {
+            ResolvedFunction::User(id) => Some(self.accessor_call(id, &[value], value.span)),
+            ResolvedFunction::External(symbol) => {
+                Some(self.external_accessor_call(symbol, &[value], value.span))
+            }
+            ResolvedFunction::Builtin(builtin) => {
+                let signature = self.manifest?.signature(builtin)?.clone();
+                let (callee, arguments) = if signature.receiver.is_some() {
+                    // The member identity is descriptive; dispatch is by the
+                    // resolved builtin, exactly as for an explicit method call.
+                    let member = self.symbol("commit");
+                    (
+                        self.alloc_expression(
+                            HirExprKind::Member {
+                                object: value,
+                                member,
+                                safe: false,
+                                optional_field: false,
+                            },
+                            ScriptType::Function,
+                            value.span,
+                        ),
+                        &[][..],
+                    )
+                } else {
+                    let arguments = self.arena.alloc_slice_copy(&[HirArgument {
+                        label: None,
+                        value,
+                        span: value.span,
+                    }]);
+                    (
+                        self.alloc_expression(
+                            HirExprKind::Builtin(builtin),
+                            ScriptType::Function,
+                            value.span,
+                        ),
+                        arguments,
+                    )
+                };
+                Some(self.alloc_expression(
+                    HirExprKind::Call {
+                        type_bindings: &[],
+                        callee,
+                        arguments,
+                        function: ResolvedFunction::Builtin(builtin),
+                    },
+                    signature.result,
+                    value.span,
+                ))
+            }
+            ResolvedFunction::Dynamic => unreachable!("hooks are statically resolved"),
+        }
+    }
+
+    /// A non-Unit hook replaces the value before it reaches its binding. The
+    /// initializer occurs only as the call input, never as a duplicated tree.
+    fn committed_value(&mut self, value: &'hir HirExpr<'hir>) -> &'hir HirExpr<'hir> {
+        match self.statement_commit_call(value) {
+            Some(call) if self.expression_type(call) != &ScriptType::Unit => call,
+            _ => value,
+        }
+    }
+
+    fn ephemeral_types(&self) -> Vec<ScriptType> {
+        let mut types = self
+            .functions
+            .iter()
+            .filter(|function| function.statement_commit && function.result != ScriptType::Unit)
+            .filter_map(|function| function.parameters.first().cloned())
+            .collect::<Vec<_>>();
+        types.extend(self.external_statement_hooks.iter().filter_map(|symbol| {
+            let signature = self.external_functions.get(symbol)?;
+            (signature.result != ScriptType::Unit)
+                .then(|| signature.parameters.first().cloned())
+                .flatten()
+        }));
+        if let Some(manifest) = self.manifest {
+            types.extend(manifest.statement_commits().iter().filter_map(|builtin| {
+                let signature = manifest.signature(*builtin)?;
+                (signature.result != ScriptType::Unit)
+                    .then(|| {
+                        signature
+                            .receiver
+                            .as_ref()
+                            .or_else(|| signature.parameters.first())
+                            .cloned()
+                    })
+                    .flatten()
+            }));
+        }
+        types
     }
 
     fn block_diverges(&self, block: &HirBlock<'hir>) -> bool {
@@ -1299,6 +1590,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     }
 
     fn lower_statement(&mut self, statement: &Stmt) -> Option<&'hir HirStmt<'hir>> {
+        let span = crate::cst::statement_span(statement);
+        if !self.enter_lowering(span) {
+            return None;
+        }
+        let result = self.lower_statement_inner(statement);
+        self.lower_depth -= 1;
+        result
+    }
+
+    fn lower_statement_inner(&mut self, statement: &Stmt) -> Option<&'hir HirStmt<'hir>> {
         let (kind, span) = match statement {
             Stmt::Return { value, span } => {
                 let expected = self.return_context.last().cloned().flatten();
@@ -1350,6 +1651,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             .then_some(ScriptType::Float)
                     });
                 let value = self.lower_expression_expected(value, annotation.as_ref());
+                let input_type = value.ty;
+                let value = self.committed_value(value);
                 let inferred = self.expression_type(value).clone();
                 if annotation.is_none() && is_untyped_none(&inferred) {
                     self.error(
@@ -1380,7 +1683,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     self.locals[local.0 as usize].ty,
                     *span,
                 );
-                let commit = self.statement_commit_call(reference);
+                let commit = (input_type == value.ty)
+                    .then(|| self.statement_commit_call(reference))
+                    .flatten();
                 (
                     HirStmtKind::Let {
                         local,
@@ -1407,9 +1712,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     return None;
                 };
                 let declared = self.types.get(self.globals[global.0 as usize].ty).cloned();
-                let value = value
-                    .as_ref()
-                    .map(|value| self.lower_expression_expected(value, declared.as_ref()));
+                let mut transformed = false;
+                let value = value.as_ref().map(|value| {
+                    let input = self.lower_expression_expected(value, declared.as_ref());
+                    let value = if name.contains("::static#") {
+                        input
+                    } else {
+                        self.committed_value(input)
+                    };
+                    transformed = input.ty != value.ty;
+                    value
+                });
                 let any = self.any_type();
                 if self.globals[global.0 as usize].ty == any
                     && let Some(value) = value
@@ -1427,14 +1740,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     let actual = self.expression_type(value).clone();
                     self.check_assignment(&expected, &actual, value.span);
                 }
-                let commit = value.filter(|_| !name.contains("::static#")).and_then(|_| {
-                    let reference = self.alloc_typed_expression(
-                        HirExprKind::Global(global),
-                        self.globals[global.0 as usize].ty,
-                        *span,
-                    );
-                    self.statement_commit_call(reference)
-                });
+                let commit = value
+                    .filter(|_| !transformed && !name.contains("::static#"))
+                    .and_then(|_| {
+                        let reference = self.alloc_typed_expression(
+                            HirExprKind::Global(global),
+                            self.globals[global.0 as usize].ty,
+                            *span,
+                        );
+                        self.statement_commit_call(reference)
+                    });
                 (
                     HirStmtKind::Global {
                         global,
@@ -1450,6 +1765,48 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 span,
             } => {
                 if let ExprKind::Member { object, name } = &target.kind {
+                    if self.native_property(target, "get").is_some() {
+                        let Some(setter) = self.native_property(target, "set") else {
+                            self.error(format!("static member `{name}` is read-only"), *span);
+                            return None;
+                        };
+                        let expected = self.manifest
+                            .and_then(|manifest| manifest.signature(setter))
+                            .and_then(|signature| signature.parameters.first().cloned())
+                            .unwrap_or(ScriptType::Any);
+                        let value = self.lower_expression_expected(value, Some(&expected));
+                        let value = self.committed_value(value);
+                        self.check_assignment(&expected, &self.expression_type(value).clone(), value.span);
+                        self.check_literal_reference(setter, *span);
+                        let call = self.native_accessor_call(setter, &[value], *span);
+                        return Some(self.arena.alloc(HirStmt { kind: HirStmtKind::Expr(call), span: *span }));
+                    }
+                    if let Some(getter) = self.external_selector(target)
+                        && let Some((owner, _)) = self
+                            .symbols
+                            .resolve(getter)
+                            .and_then(|name| name.split_once("::get#"))
+                    {
+                        let setter_name = format!("{owner}::set#{name}");
+                        let setter = self.symbol(&setter_name);
+                        let Some(signature) = self.external_functions.get(&setter) else {
+                            self.error(format!("static member `{name}` is read-only"), *span);
+                            return None;
+                        };
+                        let expected = signature.parameters[0].clone();
+                        let value = self.lower_expression_expected(value, Some(&expected));
+                        let value = self.committed_value(value);
+                        self.check_assignment(
+                            &expected,
+                            &self.expression_type(value).clone(),
+                            value.span,
+                        );
+                        let call = self.external_accessor_call(setter, &[value], *span);
+                        return Some(self.arena.alloc(HirStmt {
+                            kind: HirStmtKind::Expr(call),
+                            span: *span,
+                        }));
+                    }
                     if let Some(getter) = self.resolve_static_script_method(object, name, *span) {
                         let getter_name = self
                             .symbols
@@ -1467,6 +1824,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         };
                         let expected = self.functions[setter.0 as usize].parameters[0].clone();
                         let value = self.lower_expression_expected(value, Some(&expected));
+                        let value = self.committed_value(value);
                         self.check_assignment(
                             &expected,
                             &self.expression_type(value).clone(),
@@ -1481,6 +1839,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     let object = self.lower_expression(object);
                     let getter = self.symbol(&format!("get#{name}"));
                     let setter = self.symbol(&format!("set#{name}"));
+                    if [getter, setter].iter().any(|member| {
+                        self.ambiguous_external_methods
+                            .contains(&(object.ty, *member))
+                            && !self.methods.contains_key(&(object.ty, *member))
+                    }) {
+                        self.error(format!("ambiguous imported extension `{name}`"), *span);
+                        return None;
+                    }
                     if self.methods.contains_key(&(object.ty, getter)) {
                         let Some(setter) = self.methods.get(&(object.ty, setter)).copied() else {
                             self.error(format!("computed property `{name}` is read-only"), *span);
@@ -1488,12 +1854,33 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         };
                         let expected = self.functions[setter.0 as usize].parameters[1].clone();
                         let value = self.lower_expression_expected(value, Some(&expected));
+                        let value = self.committed_value(value);
                         self.check_assignment(
                             &expected,
                             &self.expression_type(value).clone(),
                             value.span,
                         );
                         let call = self.accessor_call(setter, &[object, value], *span);
+                        return Some(self.arena.alloc(HirStmt {
+                            kind: HirStmtKind::Expr(call),
+                            span: *span,
+                        }));
+                    }
+                    if self.external_methods.contains_key(&(object.ty, getter)) {
+                        let Some(setter) = self.external_methods.get(&(object.ty, setter)).copied()
+                        else {
+                            self.error(format!("computed property `{name}` is read-only"), *span);
+                            return None;
+                        };
+                        let expected = self.external_functions[&setter].parameters[1].clone();
+                        let value = self.lower_expression_expected(value, Some(&expected));
+                        let value = self.committed_value(value);
+                        self.check_assignment(
+                            &expected,
+                            &self.expression_type(value).clone(),
+                            value.span,
+                        );
+                        let call = self.external_accessor_call(setter, &[object, value], *span);
                         return Some(self.arena.alloc(HirStmt {
                             kind: HirStmtKind::Expr(call),
                             span: *span,
@@ -1519,6 +1906,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
                 let expected = self.place_type(target);
                 let value = self.lower_expression_expected(value, expected.as_ref());
+                let value = self.committed_value(value);
                 if let Some(expected) = expected {
                     let actual = self.expression_type(value).clone();
                     self.check_assignment(&expected, &actual, value.span);
@@ -1535,7 +1923,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .current_function
                     .is_some_and(|id| self.functions[id.0 as usize].statement_commit);
                 let string_hook_type = if !inside_hook
-                    && matches!(expression.kind, ExprKind::String(_))
+                    && matches!(expression.kind, ExprKind::String { .. })
                 {
                     [ScriptType::String, ScriptType::TextTemplate]
                         .into_iter()
@@ -1546,21 +1934,27 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                                 self.external_functions.get(name).is_some_and(|signature| {
                                     signature.parameters.first() == Some(ty)
                                 })
+                            }) || self.manifest.is_some_and(|manifest| {
+                                manifest.statement_commits().iter().any(|builtin| {
+                                    manifest.signature(*builtin).is_some_and(|signature| {
+                                        signature
+                                            .receiver
+                                            .as_ref()
+                                            .or_else(|| signature.parameters.first())
+                                            == Some(ty)
+                                    })
+                                })
                             })
                         })
                 } else {
                     None
                 };
-                // The existing bare-string statement hook consumes a template.
-                // Ordinary expression contexts use eager String interpolation.
+                // A bare string statement is translatable text: its hook, or
+                // the host's statement boundary, receives a TextTemplate.
                 let value = if let Some(expected) = string_hook_type {
                     self.lower_expression_expected(expression, Some(&expected))
-                } else if let ExprKind::String(text) = &expression.kind {
-                    self.alloc_expression(
-                        HirExprKind::Literal(HirLiteral::String(self.arena.alloc_str(text))),
-                        ScriptType::String,
-                        expression.span,
-                    )
+                } else if matches!(expression.kind, ExprKind::String { .. }) {
+                    self.lower_expression_expected(expression, Some(&ScriptType::TextTemplate))
                 } else {
                     self.lower_expression(expression)
                 };
@@ -1635,6 +2029,62 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         expression: &Expr,
         expected_result: Option<&ScriptType>,
     ) -> &'hir HirExpr<'hir> {
+        if !self.enter_lowering(expression.span) {
+            return self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Unit),
+                ScriptType::Never,
+                expression.span,
+            );
+        }
+        // Valid UI modifier chains can reach the syntax depth limit on an IO
+        // worker's 2 MiB stack. Keep the admission limit, not an OS stack abort.
+        let result = stacker::maybe_grow(128 * 1024, 2 * 1024 * 1024, || {
+            self.lower_expression_in_context_inner(expression, expected_result)
+        });
+        self.lower_depth -= 1;
+        result
+    }
+
+    fn lower_expression_in_context_inner(
+        &mut self,
+        expression: &Expr,
+        expected_result: Option<&ScriptType>,
+    ) -> &'hir HirExpr<'hir> {
+        if let Some(name) = flatten_selector(expression) {
+            let root = self.symbol(name.split('.').next().unwrap_or(&name));
+            if self.resolve_local(root).is_none()
+                && !self.global_names.contains_key(&root)
+                && let Some(replacement) = self.manifest.and_then(|manifest| {
+                    manifest.removed_function(&name).or_else(|| {
+                        let (owner, member) = name.rsplit_once('.')?;
+                        manifest.removed_selector(owner, member)
+                    })
+                })
+            {
+                self.error(
+                    format!("removed function `{name}`; use {replacement}"),
+                    expression.span,
+                );
+                return self.alloc_expression(
+                    HirExprKind::Literal(HirLiteral::Unit),
+                    ScriptType::Never,
+                    expression.span,
+                );
+            }
+        }
+        if matches!(expression.kind, ExprKind::Member { .. })
+            && let Some(name) = flatten_selector(expression)
+        {
+            let symbol = self.symbol(&name);
+            let root = self.symbol(name.split('.').next().unwrap_or(&name));
+            if self.resolve_local(root).is_none()
+                && !self.global_names.contains_key(&root)
+                && (self.global_names.contains_key(&symbol)
+                    || self.function_names.contains_key(&symbol))
+            {
+                return self.lower_identifier(&name, expression.span);
+            }
+        }
         if let Some(value) = self.lower_enum_constructor(expression, None) {
             return value;
         }
@@ -1671,6 +2121,22 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     )
                 }
             },
+            ExprKind::Duration(nanos) => {
+                let value = match i64::try_from(*nanos) {
+                    Ok(value) => crate::ScriptDuration::from_nanos(value),
+                    Err(_) => {
+                        self.error(
+                            "duration literal is outside the signed 64-bit nanosecond range",
+                            expression.span,
+                        );
+                        crate::ScriptDuration::ZERO
+                    }
+                };
+                (
+                    HirExprKind::Literal(HirLiteral::Duration(value)),
+                    ScriptType::Duration,
+                )
+            }
             ExprKind::Number { value, unit } => (
                 HirExprKind::Literal(HirLiteral::Number {
                     value: *value,
@@ -1681,7 +2147,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     NumberUnit::Scalar => ScriptType::Float,
                 },
             ),
-            ExprKind::String(value) => return self.lower_string(value, expression.span),
+            ExprKind::String { value, id, .. } => {
+                return self.lower_plain_string(value, id.as_ref(), expression.span);
+            }
             ExprKind::Binding(value) => {
                 let value = self.lower_expression(value);
                 let result = self.expression_type(value).clone();
@@ -1778,6 +2246,19 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         expression.span,
                     );
                 }
+                if let ExprKind::Duration(nanos) = value.kind
+                    && let Some(nanos) = nanos
+                        .checked_neg()
+                        .and_then(|nanos| i64::try_from(nanos).ok())
+                {
+                    return self.alloc_expression(
+                        HirExprKind::Literal(HirLiteral::Duration(
+                            crate::ScriptDuration::from_nanos(nanos),
+                        )),
+                        ScriptType::Duration,
+                        expression.span,
+                    );
+                }
                 let value = self.lower_expression(value);
                 let method = self.symbol("protocol#Negate#negate");
                 // Preserve signed-literal provenance for contextual Float
@@ -1785,7 +2266,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 if !matches!(
                     value.kind,
                     HirExprKind::Literal(
-                        HirLiteral::Number { .. } | HirLiteral::Int(_) | HirLiteral::UInt(_)
+                        HirLiteral::Number { .. }
+                            | HirLiteral::Int(_)
+                            | HirLiteral::UInt(_)
+                            | HirLiteral::Duration(_)
                     )
                 ) && let Some(function) = self.methods.get(&(value.ty, method)).copied()
                 {
@@ -1793,7 +2277,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
                 if !matches!(
                     self.expression_type(value),
-                    ScriptType::Int | ScriptType::Float | ScriptType::Percent
+                    ScriptType::Int
+                        | ScriptType::Float
+                        | ScriptType::Percent
+                        | ScriptType::Duration
                 ) {
                     self.error(
                         "unary minus requires a numeric value or a Negate implementation",
@@ -1809,6 +2296,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 if matches!(expression.kind, ExprKind::Member { .. })
                     && let Some(builtin) = self.native_module_member(expression)
                 {
+                    self.check_literal_reference(builtin, expression.span);
                     return self.alloc_expression(
                         HirExprKind::Builtin(builtin),
                         self.native_callable_type(builtin),
@@ -1816,9 +2304,22 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     );
                 }
                 if matches!(expression.kind, ExprKind::Member { .. })
+                    && let Some(getter) = self.native_property(expression, "get")
+                {
+                    self.check_literal_reference(getter, expression.span);
+                    return self.native_accessor_call(getter, &[], expression.span);
+                }
+                if matches!(expression.kind, ExprKind::Member { .. })
                     && let Some(symbol) = self.external_selector(expression)
                     && let Some(signature) = self.external_functions.get(&symbol)
                 {
+                    if self
+                        .symbols
+                        .resolve(symbol)
+                        .is_some_and(|name| name.contains("::get#"))
+                    {
+                        return self.external_accessor_call(symbol, &[], expression.span);
+                    }
                     let ty = ScriptType::Callable {
                         parameters: signature.parameters.clone(),
                         result: Box::new(signature.result.clone()),
@@ -1874,7 +2375,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         expression.span,
                     );
                 }
+                let direct = self.direct_callee;
+                self.direct_callee = false;
                 let object = self.lower_expression(object);
+                self.direct_callee = direct;
                 // A failed or diverging receiver cannot yield a member value.
                 // Preserve bottom instead of widening recovery to Any and
                 // producing a new call/cast diagnostic at every fluent step.
@@ -1882,13 +2386,35 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     return self.alloc_expression(object.kind, ScriptType::Never, expression.span);
                 }
                 let member = self.symbol(name);
+                if let ScriptType::Named(owner) = self.expression_type(object)
+                    && let Some(manifest) = self.manifest
+                    && let Some(owner_name) = self.symbols.resolve(*owner)
+                    && let Some(builtin) = manifest.resolve_selector(owner_name, name)
+                {
+                    self.check_literal_reference(builtin, expression.span);
+                }
                 if !self.direct_callee && self.protocol_methods.contains_key(&(object.ty, member)) {
                     self.error("taking a bound protocol method as a value is not supported; use a closure that calls the method", expression.span);
                 }
                 let safe = matches!(expression.kind, ExprKind::SafeMember { .. });
                 let getter = self.symbol(&format!("get#{name}"));
+                if [member, getter].iter().any(|member| {
+                    self.ambiguous_external_methods
+                        .contains(&(object.ty, *member))
+                        && !self.methods.contains_key(&(object.ty, *member))
+                }) {
+                    self.error(
+                        format!("ambiguous imported extension `{name}`"),
+                        expression.span,
+                    );
+                }
                 if !safe && let Some(getter) = self.methods.get(&(object.ty, getter)).copied() {
                     return self.accessor_call(getter, &[object], expression.span);
+                }
+                if !safe
+                    && let Some(getter) = self.external_methods.get(&(object.ty, getter)).copied()
+                {
+                    return self.external_accessor_call(getter, &[object], expression.span);
                 }
                 if !safe && matches!(self.expression_type(object), ScriptType::Optional(_)) {
                     self.error(
@@ -1896,7 +2422,19 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         expression.span,
                     );
                 }
+                let optional_field = partial_record_fields(self.expression_type(object)).is_some();
+                if let Some(fields) = partial_record_fields(self.expression_type(object))
+                    && !fields.contains_key(name)
+                {
+                    self.error(
+                        format!("unknown partial record field `{name}`"),
+                        expression.span,
+                    );
+                }
                 let mut ty = member_type(self.expression_type(object), name);
+                if optional_field {
+                    ty = ScriptType::Optional(Box::new(ty));
+                }
                 if safe {
                     ty = ScriptType::Optional(Box::new(ty));
                 }
@@ -1905,6 +2443,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         object,
                         member,
                         safe,
+                        optional_field,
                     },
                     ty,
                 )
@@ -2006,7 +2545,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     }
                 }
                 if let Some(name) = intrinsic_name.as_deref()
-                    && let Some((op, parameter, result)) = crate::intrinsics::binary(name)
+                    && let Some((op, left_parameter, right_parameter, result)) =
+                        crate::intrinsics::binary(name)
                 {
                     if arguments.len() != 2
                         || trailing_block.is_some()
@@ -2023,12 +2563,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         );
                     }
                     let left =
-                        self.lower_expression_expected(&arguments[0].value, Some(&parameter));
+                        self.lower_expression_expected(&arguments[0].value, Some(&left_parameter));
                     let right =
-                        self.lower_expression_expected(&arguments[1].value, Some(&parameter));
-                    for operand in [left, right] {
+                        self.lower_expression_expected(&arguments[1].value, Some(&right_parameter));
+                    for (operand, parameter) in [(left, &left_parameter), (right, &right_parameter)]
+                    {
                         self.check_assignment(
-                            &parameter,
+                            parameter,
                             &self.expression_type(operand).clone(),
                             operand.span,
                         );
@@ -2184,8 +2725,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         callee = self.alloc_expression(
                             HirExprKind::Unresolved(symbol),
                             ScriptType::Callable {
-                                parameters: signature.parameters,
-                                result: Box::new(signature.result),
+                                parameters: signature.parameters.clone(),
+                                result: Box::new(signature.result.clone()),
                             },
                             syntax_callee.span,
                         );
@@ -2218,6 +2759,20 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     && let ScriptType::Named(owner) = self.expression_type(object)
                 {
                     let owner = self.symbols.resolve(*owner).unwrap_or("<unknown>");
+                    if let Some(replacement) = self
+                        .manifest
+                        .and_then(|manifest| manifest.removed_selector(owner, name))
+                    {
+                        self.error(
+                            format!("removed method `{owner}.{name}`; use {replacement}"),
+                            syntax_callee.span,
+                        );
+                        return self.alloc_expression(
+                            HirExprKind::Literal(HirLiteral::Unit),
+                            ScriptType::Never,
+                            expression.span,
+                        );
+                    }
                     self.error(
                         format!("unknown method `{name}` for `{owner}`"),
                         syntax_callee.span,
@@ -2228,7 +2783,77 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         expression.span,
                     );
                 }
-                if explicit_types.is_empty()
+                // Resolve the embedding contract before lowering any argument:
+                // record fields and enum shorthand need its contextual types.
+                let literal_signature = if let ResolvedFunction::Builtin(builtin) = function
+                    && let Some(manifest) = self.manifest
+                    && let Some(index) = manifest.literal_argument(builtin)
+                {
+                    for argument in manifest.additional_literal_arguments(builtin) {
+                        if !matches!(
+                            arguments.get(argument).map(|argument| &argument.value.kind),
+                            Some(ExprKind::String { .. } | ExprKind::Symbol(_))
+                        ) {
+                            self.error(
+                                format!(
+                                    "argument {} requires a literal string or enum value",
+                                    argument + 1
+                                ),
+                                expression.span,
+                            );
+                            return self.alloc_expression(
+                                HirExprKind::Literal(HirLiteral::Unit),
+                                ScriptType::Never,
+                                expression.span,
+                            );
+                        }
+                    }
+                    let Some(literal) =
+                        arguments
+                            .get(index)
+                            .and_then(|argument| match &argument.value.kind {
+                                ExprKind::String { value: literal, .. } | ExprKind::Symbol(literal) => {
+                                    Some(literal)
+                                }
+                                _ => None,
+                            })
+                    else {
+                        self.error(
+                            "this native call requires a literal component string or role",
+                            expression.span,
+                        );
+                        return self.alloc_expression(
+                            HirExprKind::Literal(HirLiteral::Unit),
+                            ScriptType::Never,
+                            expression.span,
+                        );
+                    };
+                    let Some(signature) = manifest.scoped_literal_signature(builtin, literal)
+                    else {
+                        self.error(
+                            format!(
+                                "no call contract for literal target `{literal}` in this source"
+                            ),
+                            expression.span,
+                        );
+                        return self.alloc_expression(
+                            HirExprKind::Literal(HirLiteral::Unit),
+                            ScriptType::Never,
+                            expression.span,
+                        );
+                    };
+                    if !explicit_types.is_empty() {
+                        self.error(
+                            "literal-dependent native calls do not accept type arguments",
+                            expression.span,
+                        );
+                    }
+                    Some(signature)
+                } else {
+                    None
+                };
+                if literal_signature.is_none()
+                    && explicit_types.is_empty()
                     && let Some(expected) = expected_result.filter(|ty| **ty != ScriptType::Any)
                     && let Some((type_parameters, _, result)) = self.generic_signature(function)
                     && !type_parameters.is_empty()
@@ -2244,9 +2869,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     }
                 }
                 let (mut expected_parameters, expected_variadic) = match function {
-                    ResolvedFunction::Builtin(builtin) => self
-                        .manifest
-                        .and_then(|manifest| manifest.signature(builtin))
+                    ResolvedFunction::Builtin(builtin) => literal_signature
+                        .or_else(|| {
+                            self.manifest
+                                .and_then(|manifest| manifest.signature(builtin))
+                        })
                         .map(|signature| (signature.parameters.clone(), signature.variadic.clone()))
                         .map_or((None, None), |(parameters, variadic)| {
                             (Some(parameters), variadic)
@@ -2261,7 +2888,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         _ => (None, None),
                     },
                 };
-                if !explicit_types.is_empty()
+                if literal_signature.is_none()
+                    && !explicit_types.is_empty()
                     && let Some((type_parameters, _, _)) = self.generic_signature(function)
                     && let Some(parameters) = &mut expected_parameters
                 {
@@ -2271,12 +2899,22 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         .zip(explicit_types.iter().cloned())
                         .collect();
                     for parameter in parameters {
-                        *parameter = substitute_type(parameter, &substitutions);
+                        *parameter =
+                            self.substituted_type(parameter, &substitutions, expression.span);
                     }
                 }
                 // Context flows left to right: the receiver and preceding
                 // arguments determine the input types of subsequent closures.
-                let mut contextual_bindings = self.infer_call_types(function, callee, &[]);
+                let mut contextual_bindings = if literal_signature.is_some() {
+                    BTreeMap::new()
+                } else {
+                    self.infer_call_types(function, callee, &[])
+                };
+                if let Some(signature) = literal_signature
+                    && let Some(expected) = expected_result.filter(|ty| **ty != ScriptType::Any)
+                {
+                    infer_type_argument(&signature.result, expected, &mut contextual_bindings);
+                }
                 let mut arguments = arguments
                     .iter()
                     .enumerate()
@@ -2287,10 +2925,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                                 parameters.get(index + usize::from(receiver.is_some()))
                             })
                             .or(expected_variadic.as_ref());
-                        let expected =
-                            parameter.map(|ty| substitute_type(ty, &contextual_bindings));
+                        let expected = parameter.map(|ty| {
+                            self.substituted_type(ty, &contextual_bindings, argument.span)
+                        });
+                        let direct = self.direct_callee;
+                        self.direct_callee = false;
                         let value =
                             self.lower_expression_expected(&argument.value, expected.as_ref());
+                        self.direct_callee = direct;
                         if let Some(parameter) = parameter {
                             infer_type_argument(
                                 parameter,
@@ -2319,8 +2961,18 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     let expected = expected_parameters
                         .as_ref()
                         .and_then(|parameters| parameters.get(arguments.len()))
-                        .map(|ty| substitute_type(ty, &contextual_bindings));
+                        .map(|ty| self.substituted_type(ty, &contextual_bindings, block.span));
+                    let direct = self.direct_callee;
+                    self.direct_callee = false;
                     let closure = self.lower_trailing_closure(block, expected.as_ref());
+                    self.direct_callee = direct;
+                    if let Some(parameter) = expected.as_ref() {
+                        infer_type_argument(
+                            parameter,
+                            self.expression_type(closure),
+                            &mut contextual_bindings,
+                        );
+                    }
                     arguments.push(HirArgument {
                         label: None,
                         value: closure,
@@ -2350,14 +3002,47 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     }
                 }
                 let arguments = self.arena.alloc_slice_copy(&arguments);
-                self.check_call(
-                    function,
-                    callee,
-                    arguments,
-                    &explicit_types,
-                    expression.span,
-                );
-                let ty = if self.expression_type(callee) == &ScriptType::Never {
+                if let Some(signature) = literal_signature {
+                    if arguments.len() != signature.parameters.len() {
+                        self.error(
+                            format!(
+                                "function expects {} arguments, got {}",
+                                signature.parameters.len(),
+                                arguments.len()
+                            ),
+                            expression.span,
+                        );
+                    }
+                    for (parameter, argument) in signature.parameters.iter().zip(arguments) {
+                        let parameter =
+                            self.substituted_type(parameter, &contextual_bindings, argument.span);
+                        self.check_assignment(
+                            &parameter,
+                            &self.expression_type(argument.value).clone(),
+                            argument.span,
+                        );
+                    }
+                    if let Some(expected) = &signature.receiver
+                        && let HirExprKind::Member { object, .. } = callee.kind
+                    {
+                        self.check_assignment(
+                            expected,
+                            &self.expression_type(object).clone(),
+                            object.span,
+                        );
+                    }
+                } else {
+                    self.check_call(
+                        function,
+                        callee,
+                        arguments,
+                        &explicit_types,
+                        expression.span,
+                    );
+                }
+                let ty = if let Some(signature) = literal_signature {
+                    self.substituted_type(&signature.result, &contextual_bindings, expression.span)
+                } else if self.expression_type(callee) == &ScriptType::Never {
                     ScriptType::Never
                 } else if function == ResolvedFunction::Dynamic {
                     match self.expression_type(callee) {
@@ -2373,20 +3058,21 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 } else {
                     self.call_result(function, callee, arguments, &explicit_types)
                 };
-                let bindings =
-                    if let Some((type_parameters, _, _)) = self.generic_signature(function) {
-                        if explicit_types.is_empty() {
-                            self.infer_call_types(function, callee, arguments)
-                        } else {
-                            type_parameters
-                                .iter()
-                                .copied()
-                                .zip(explicit_types.iter().cloned())
-                                .collect()
-                        }
+                let bindings = if literal_signature.is_some() {
+                    contextual_bindings
+                } else if let Some((type_parameters, _, _)) = self.generic_signature(function) {
+                    if explicit_types.is_empty() {
+                        self.infer_call_types(function, callee, arguments)
                     } else {
-                        BTreeMap::new()
-                    };
+                        type_parameters
+                            .iter()
+                            .copied()
+                            .zip(explicit_types.iter().cloned())
+                            .collect()
+                    }
+                } else {
+                    BTreeMap::new()
+                };
                 let witnesses = match function {
                     ResolvedFunction::User(id) => self.functions[id.0 as usize].witnesses.clone(),
                     _ => Vec::new(),
@@ -2397,7 +3083,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         self.error("cannot infer the constrained generic argument; specify a type argument", expression.span);
                         continue;
                     };
-                    let signature = substitute_type(&witness.signature, &bindings);
+                    let signature =
+                        self.substituted_type(&witness.signature, &bindings, expression.span);
                     let value = if let ScriptType::TypeParameter(parameter) = actual {
                         let inherited = self
                             .witness_locals
@@ -2603,6 +3290,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 if let Some((protocol, method)) = crate::intrinsics::binary_protocol(*op) {
                     let method = self.symbol(&format!("protocol#{protocol}#{method}"));
                     if !self.methods.contains_key(&(left.ty, method))
+                        && !matches!(
+                            self.expression_type(left),
+                            ScriptType::Int
+                                | ScriptType::UInt
+                                | ScriptType::Float
+                                | ScriptType::Duration
+                        )
                         && let Some(symbol) = self.external_methods.get(&(left.ty, method)).copied()
                     {
                         let signature = self.external_functions[&symbol].clone();
@@ -2642,7 +3336,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                                 arguments,
                                 function: ResolvedFunction::External(symbol),
                             },
-                            signature.result,
+                            signature.result.clone(),
                             expression.span,
                         );
                     }
@@ -2654,6 +3348,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             ScriptType::Int
                                 | ScriptType::UInt
                                 | ScriptType::Float
+                                | ScriptType::Duration
                                 | ScriptType::String
                                 | ScriptType::Bool
                         );
@@ -2679,6 +3374,34 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 });
                 let mut right = self.lower_expression(right);
                 self.refinements.pop();
+                if self.expression_type(left) == &ScriptType::Duration
+                    || self.expression_type(right) == &ScriptType::Duration
+                {
+                    let ty = duration_binary_type(
+                        *op,
+                        self.expression_type(left),
+                        self.expression_type(right),
+                    );
+                    if ty.is_none() {
+                        self.error(
+                            format!(
+                                "operator {op:?} cannot accept {:?} and {:?}",
+                                self.expression_type(left),
+                                self.expression_type(right)
+                            ),
+                            expression.span,
+                        );
+                    }
+                    return self.alloc_expression(
+                        HirExprKind::Binary {
+                            left,
+                            op: *op,
+                            right,
+                        },
+                        ty.unwrap_or(ScriptType::Duration),
+                        expression.span,
+                    );
+                }
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
                     for operand in [left, right] {
                         if !ScriptType::Bool.accepts(self.expression_type(operand)) {
@@ -2826,6 +3549,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         ScriptType::Any,
                         expression.span,
                     );
+                    let result = self.call_result(
+                        ResolvedFunction::Builtin(builtin),
+                        callee,
+                        arguments,
+                        &[],
+                    );
                     return self.alloc_expression(
                         HirExprKind::Call {
                             type_bindings: &[],
@@ -2833,12 +3562,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             arguments,
                             function: ResolvedFunction::Builtin(builtin),
                         },
-                        self.call_result(
-                            ResolvedFunction::Builtin(builtin),
-                            callee,
-                            arguments,
-                            &[],
-                        ),
+                        result,
                         expression.span,
                     );
                 }
@@ -2852,6 +3576,19 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             right.span,
                         );
                         return self.accessor_call(function, &[left, right], expression.span);
+                    }
+                    if let Some(symbol) = self.external_methods.get(&(left.ty, method)).copied() {
+                        let expected = self.external_functions[&symbol].parameters[1].clone();
+                        self.check_assignment(
+                            &expected,
+                            &self.expression_type(right).clone(),
+                            right.span,
+                        );
+                        return self.external_accessor_call(
+                            symbol,
+                            &[left, right],
+                            expression.span,
+                        );
                     }
                 }
                 let ty = binary_type(*op, self.expression_type(left), self.expression_type(right));
@@ -2906,22 +3643,63 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         expression: &Expr,
         expected: Option<&ScriptType>,
     ) -> &'hir HirExpr<'hir> {
-        if let Some(ScriptType::Union(types)) = expected
-            && (matches!(expression.kind, ExprKind::Symbol(_))
-                || matches!(&expression.kind, ExprKind::Call { callee, .. } if matches!(callee.kind, ExprKind::Symbol(_))))
-        {
-            // Deferred alternatives do not add another owner for a contextual
-            // constructor/getter. Keep ambiguous concrete unions ambiguous.
-            let mut owners = types.iter().filter(|ty| {
-                !matches!(
-                    ty,
-                    ScriptType::Binding(_) | ScriptType::Callable { .. } | ScriptType::Function
-                )
-            });
-            if let Some(owner) = owners.next()
-                && owners.next().is_none()
-            {
-                return self.lower_expression_expected(expression, Some(owner));
+        if !self.enter_lowering(expression.span) {
+            return self.alloc_expression(
+                HirExprKind::Literal(HirLiteral::Unit),
+                ScriptType::Never,
+                expression.span,
+            );
+        }
+        let result = self.lower_expression_expected_inner(expression, expected);
+        self.lower_depth -= 1;
+        result
+    }
+
+    fn lower_expression_expected_inner(
+        &mut self,
+        expression: &Expr,
+        expected: Option<&ScriptType>,
+    ) -> &'hir HirExpr<'hir> {
+        if let Some(ScriptType::Union(types)) = expected {
+            let member = match &expression.kind {
+                ExprKind::Symbol(name) => Some((name.as_str(), false)),
+                ExprKind::Call { callee, .. } => match &callee.kind {
+                    ExprKind::Symbol(name) => Some((name.as_str(), true)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((name, called)) = member {
+                // Bindings/callables defer evaluation, not ownership. Preserve
+                // the established single-concrete-owner contextual conversion.
+                let mut concrete = types.iter().filter(|ty| {
+                    !matches!(
+                        ty,
+                        ScriptType::Binding(_) | ScriptType::Callable { .. } | ScriptType::Function
+                    )
+                });
+                if let Some(owner) = concrete.next()
+                    && concrete.next().is_none()
+                {
+                    return self.lower_expression_expected(expression, Some(owner));
+                }
+                let mut owner = None;
+                let mut ambiguous = false;
+                for candidate in types {
+                    if self.has_contextual_member(candidate, name, called) {
+                        ambiguous |= owner.is_some_and(|previous| previous != candidate);
+                        owner = Some(candidate);
+                    }
+                }
+                if let Some(owner) = owner.filter(|_| !ambiguous) {
+                    return self.lower_expression_expected(expression, Some(owner));
+                }
+                if ambiguous {
+                    self.error(
+                        "contextual member has multiple union owners; qualify its type",
+                        expression.span,
+                    );
+                }
             }
         }
         if expected == Some(&ScriptType::Symbol)
@@ -3042,14 +3820,25 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 })
                 .collect::<Vec<_>>();
             let mut statements = Vec::new();
-            self.return_context.push(Some((**result).clone()));
+            let infer_result = result.has_type_parameters();
+            self.return_context
+                .push((!infer_result).then(|| (**result).clone()));
             for (index, statement) in body.statements.iter().enumerate() {
                 if index + 1 == body.statements.len()
                     && **result != ScriptType::Unit
                     && let Stmt::Expr(value) = statement
                 {
-                    let value = self.lower_expression_expected(value, Some(result));
-                    self.check_assignment(result, &self.expression_type(value).clone(), value.span);
+                    let value = self.lower_expression_expected(
+                        value,
+                        (!infer_result).then_some(result.as_ref()),
+                    );
+                    if !infer_result {
+                        self.check_assignment(
+                            result,
+                            &self.expression_type(value).clone(),
+                            value.span,
+                        );
+                    }
                     statements.push(self.arena.alloc(HirStmt {
                         kind: HirStmtKind::Expr(value),
                         span: value.span,
@@ -3063,18 +3852,26 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 span: body.span,
             });
             self.return_context.pop();
-            if **result != ScriptType::Unit {
-                let actual = self.checked_callable_result(body, Some(result));
-                self.check_assignment(result, &actual, body.span);
-            }
+            let actual_result = if infer_result {
+                self.checked_callable_result(body, None)
+            } else {
+                if **result != ScriptType::Unit {
+                    let actual = self.checked_callable_result(body, Some(result));
+                    self.check_assignment(result, &actual, body.span);
+                }
+                (**result).clone()
+            };
             self.scopes.pop();
             return self.alloc_expression(
                 HirExprKind::Lambda {
                     parameters: self.arena.alloc_slice_copy(&locals),
                     body,
-                    return_value: !matches!(**result, ScriptType::Unit | ScriptType::Never),
+                    return_value: !matches!(actual_result, ScriptType::Unit | ScriptType::Never),
                 },
-                expected.expect("callable context exists").clone(),
+                ScriptType::Callable {
+                    parameters: expected_parameters.clone(),
+                    result: Box::new(actual_result),
+                },
                 expression.span,
             );
         }
@@ -3131,6 +3928,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
         if expected == Some(&ScriptType::Float) {
             if let ExprKind::UnaryMinus(inner) = &expression.kind {
+                if matches!(inner.kind, ExprKind::Duration(_)) {
+                    return self.lower_expression(expression);
+                }
                 let value = self.lower_expression_expected(inner, expected);
                 return self.alloc_expression(
                     HirExprKind::UnaryMinus(value),
@@ -3150,6 +3950,34 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             {
                 let left = self.lower_expression_expected(left, expected);
                 let right = self.lower_expression_expected(right, expected);
+                if self.expression_type(left) == &ScriptType::Duration
+                    || self.expression_type(right) == &ScriptType::Duration
+                {
+                    let ty = duration_binary_type(
+                        *op,
+                        self.expression_type(left),
+                        self.expression_type(right),
+                    );
+                    if ty.is_none() {
+                        self.error(
+                            format!(
+                                "operator {op:?} cannot accept {:?} and {:?}",
+                                self.expression_type(left),
+                                self.expression_type(right)
+                            ),
+                            expression.span,
+                        );
+                    }
+                    return self.alloc_expression(
+                        HirExprKind::Binary {
+                            left,
+                            op: *op,
+                            right,
+                        },
+                        ty.unwrap_or(ScriptType::Duration),
+                        expression.span,
+                    );
+                }
                 self.check_assignment(
                     &ScriptType::Float,
                     &self.expression_type(left).clone(),
@@ -3190,13 +4018,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
         if (expected == Some(&ScriptType::TextTemplate)
             || matches!(expected, Some(ScriptType::Union(types)) if types.contains(&ScriptType::TextTemplate) && !types.contains(&ScriptType::String)))
-            && let ExprKind::String(value) = &expression.kind
+            && let ExprKind::String { value, id, env } = &expression.kind
         {
-            return self.alloc_expression(
-                HirExprKind::Literal(HirLiteral::TextTemplate(self.arena.alloc_str(value))),
-                ScriptType::TextTemplate,
-                expression.span,
-            );
+            return self.lower_text_literal(value, id.as_ref(), env, expression.span);
         }
         if let Some(ScriptType::Struct {
             name,
@@ -3255,7 +4079,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 expression.span,
             );
         }
-        if let Some(ScriptType::Record(expected_fields)) = expected
+        if let Some(
+            expected_record @ (ScriptType::Record(expected_fields)
+            | ScriptType::PartialRecord(expected_fields)),
+        ) = expected
             && let ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } =
                 &expression.kind
         {
@@ -3277,7 +4104,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             // A contextually typed record may omit optional fields. Materialize
             // them as none so its runtime shape still matches the full schema.
             for (name, ty) in expected_fields {
-                if !actual_fields.contains_key(name) && matches!(ty, ScriptType::Optional(_)) {
+                if matches!(expected_record, ScriptType::Record(_))
+                    && !actual_fields.contains_key(name)
+                    && matches!(ty, ScriptType::Optional(_))
+                {
                     let symbol = self.symbol(name);
                     let value = self.alloc_expression(
                         HirExprKind::Literal(HirLiteral::Null),
@@ -3288,17 +4118,18 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     actual_fields.insert(name.clone(), ty.clone());
                 }
             }
-            self.check_assignment(
-                &ScriptType::Record(expected_fields.clone()),
-                &ScriptType::Record(actual_fields),
-                expression.span,
-            );
+            let actual_record = ScriptType::Record(actual_fields);
+            self.check_assignment(expected_record, &actual_record, expression.span);
             return self.alloc_expression(
                 HirExprKind::Map {
                     type_name,
                     fields: self.arena.alloc_slice_copy(&fields),
                 },
-                ScriptType::Record(expected_fields.clone()),
+                if matches!(expected_record, ScriptType::PartialRecord(_)) {
+                    actual_record
+                } else {
+                    expected_record.clone()
+                },
                 expression.span,
             );
         }
@@ -3372,6 +4203,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 ScriptType::Symbol,
                 expression.span,
             );
+            let result = self.call_result(ResolvedFunction::Builtin(builtin), callee, &[], &[]);
             return self.alloc_expression(
                 HirExprKind::Call {
                     type_bindings: &[],
@@ -3379,7 +4211,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     arguments: &[],
                     function: ResolvedFunction::Builtin(builtin),
                 },
-                self.call_result(ResolvedFunction::Builtin(builtin), callee, &[], &[]),
+                result,
                 expression.span,
             );
         }
@@ -3438,6 +4270,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         let lowered_arguments = self.arena.alloc_slice_copy(&lowered_arguments);
         let function = ResolvedFunction::Builtin(builtin);
         self.check_call(function, callee, lowered_arguments, &[], expression.span);
+        let result = self.call_result(function, callee, lowered_arguments, &[]);
         self.alloc_expression(
             HirExprKind::Call {
                 type_bindings: &[],
@@ -3445,12 +4278,64 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 arguments: lowered_arguments,
                 function,
             },
-            self.call_result(function, callee, lowered_arguments, &[]),
+            result,
             expression.span,
         )
     }
 
     fn check_call(
+        &mut self,
+        function: ResolvedFunction,
+        callee: &HirExpr<'_>,
+        arguments: &[HirArgument<'_>],
+        explicit_types: &[ScriptType],
+        span: Span,
+    ) {
+        let start = self.errors.len();
+        self.check_call_signature(function, callee, arguments, explicit_types, span);
+        let hint = match function {
+            ResolvedFunction::Builtin(builtin) => self
+                .manifest
+                .and_then(|manifest| manifest.migration_hint(builtin)),
+            _ => self.receiver_migration_hint(function),
+        };
+        if self.errors.len() > start
+            && let Some(hint) = hint
+        {
+            for error in &mut self.errors[start..] {
+                error.message.push_str("; ");
+                error.message.push_str(hint);
+            }
+        }
+    }
+
+    fn receiver_migration_hint(&self, function: ResolvedFunction) -> Option<&'manifest str> {
+        let (name, receiver) = match function {
+            ResolvedFunction::User(id) if self.methods.values().any(|method| *method == id) => {
+                let declaration = self.functions.get(id.0 as usize)?;
+                (declaration.name, declaration.parameters.first()?)
+            }
+            ResolvedFunction::External(symbol)
+                if self.external_receiver_functions.contains(&symbol) =>
+            {
+                (
+                    symbol,
+                    self.external_functions.get(&symbol)?.parameters.first()?,
+                )
+            }
+            _ => return None,
+        };
+        let (_, selector) = self.symbols.resolve(name)?.rsplit_once("::")?;
+        let owner = match receiver {
+            ScriptType::Named(owner)
+            | ScriptType::Struct { name: owner, .. }
+            | ScriptType::Enum { name: owner, .. } => self.symbols.resolve(*owner)?,
+            _ => return None,
+        };
+        self.manifest?.selector_migration_hint(owner, selector)
+    }
+
+    fn check_call_signature(
         &mut self,
         function: ResolvedFunction,
         callee: &HirExpr<'_>,
@@ -3500,15 +4385,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .and_then(|s| s.receiver.as_ref())
                 && let HirExprKind::Member { object, .. } = callee.kind
             {
+                let expected = self.substituted_type(expected, &bindings, object.span);
                 self.check_assignment(
-                    &substitute_type(expected, &bindings),
+                    &expected,
                     &self.expression_type(object).clone(),
                     object.span,
                 );
             }
             for (expected, actual) in parameters.iter().zip(arguments) {
+                let expected = self.substituted_type(expected, &bindings, actual.span);
                 self.check_assignment(
-                    &substitute_type(expected, &bindings),
+                    &expected,
                     &self.expression_type(actual.value).clone(),
                     actual.span,
                 );
@@ -3609,7 +4496,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
             }
             for (expected, actual) in parameters.iter().zip(arguments) {
-                let expected = substitute_type(expected, &substitutions);
+                let expected = self.substituted_type(expected, &substitutions, actual.span);
                 if !expected.accepts(self.expression_type(actual.value)) {
                     self.error(
                         format!(
@@ -3717,6 +4604,78 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         )
     }
 
+    fn external_accessor_call(
+        &mut self,
+        function: SymbolId,
+        values: &[&'hir HirExpr<'hir>],
+        span: Span,
+    ) -> &'hir HirExpr<'hir> {
+        let callee = self.alloc_expression(
+            HirExprKind::Unresolved(function),
+            ScriptType::Function,
+            span,
+        );
+        let arguments = values
+            .iter()
+            .map(|value| HirArgument {
+                label: None,
+                value,
+                span: value.span,
+            })
+            .collect::<Vec<_>>();
+        let result = self.external_functions[&function].result.clone();
+        self.alloc_expression(
+            HirExprKind::Call {
+                type_bindings: &[],
+                callee,
+                arguments: self.arena.alloc_slice_copy(&arguments),
+                function: ResolvedFunction::External(function),
+            },
+            result,
+            span,
+        )
+    }
+
+    fn has_contextual_member(&self, ty: &ScriptType, name: &str, called: bool) -> bool {
+        if let ScriptType::Enum { variants, .. } = ty
+            && variants.contains_key(name)
+        {
+            return true;
+        }
+        let matches_member =
+            |member: &str| member == name || (!called && member.strip_prefix("get#") == Some(name));
+        if self.static_methods.keys().any(|(owner, member)| {
+            self.types.get(*owner) == Some(ty)
+                && self.symbols.resolve(*member).is_some_and(matches_member)
+        }) {
+            return true;
+        }
+        let owner = match ty {
+            ScriptType::Named(owner)
+            | ScriptType::Struct { name: owner, .. }
+            | ScriptType::Enum { name: owner, .. } => *owner,
+            _ => return false,
+        };
+        if self.manifest.is_some_and(|manifest| {
+            if called {
+                manifest.resolve_static_method_for(owner, name).is_some()
+            } else {
+                manifest.resolve_getter_for(owner, name).is_some()
+            }
+        }) {
+            return true;
+        }
+        let Some(owner) = self.symbols.resolve(owner) else {
+            return false;
+        };
+        let statics = self.external_statics.clone();
+        statics
+            .get_or_init(|| self.index_external_statics())
+            .members
+            .get(owner)
+            .is_some_and(|members| members.iter().any(|member| matches_member(member)))
+    }
+
     /// Resolve leading-dot members from their expected owner type, then use
     /// ordinary function-call lowering (including generic/closure arguments).
     fn lower_contextual_static(
@@ -3755,21 +4714,18 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     | ScriptType::Named(name) => *name,
                     _ => return None,
                 };
-                let function_name = format!(
-                    "{}::{}",
-                    self.symbols.resolve(owner_name)?,
-                    self.symbols.resolve(member)?
-                );
-                let symbol = self.symbol(&function_name);
-                if !self.external_functions.contains_key(&symbol)
-                    || self
-                        .external_methods
-                        .values()
-                        .any(|method| *method == symbol)
-                {
-                    return None;
-                }
-                function_name
+                let qualified = Expr {
+                    kind: ExprKind::Member {
+                        object: Box::new(Expr {
+                            kind: ExprKind::Ident(self.symbols.resolve(owner_name)?.to_owned()),
+                            span: expression.span,
+                        }),
+                        name: name.clone(),
+                    },
+                    span: expression.span,
+                };
+                let symbol = self.external_selector(&qualified)?;
+                self.symbols.resolve(symbol)?.to_owned()
             };
         if !called {
             let qualified = Expr {
@@ -3834,13 +4790,23 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 ),
                 span,
             );
-        } else if self.aliases.contains_key(name) {
+        } else if self.alias_declaration(name).is_some() {
             self.error(
                 format!("type `{name}` has no static method `{method}`"),
                 span,
             );
         }
         None
+    }
+
+    fn check_literal_reference(&mut self, builtin: BuiltinId, span: Span) {
+        if !self.direct_callee
+            && self
+                .manifest
+                .is_some_and(|manifest| manifest.literal_argument(builtin).is_some())
+        {
+            self.error("literal-dependent native functions must be called directly; they cannot be used as values", span);
+        }
     }
 
     fn native_callable_type(&self, builtin: BuiltinId) -> ScriptType {
@@ -3895,6 +4861,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             );
         }
         if let Some(builtin) = self.manifest.and_then(|manifest| manifest.resolve(name)) {
+            self.check_literal_reference(builtin, span);
             let ty = self.native_callable_type(builtin);
             return self.alloc_expression(HirExprKind::Builtin(builtin), ty, span);
         }
@@ -3908,12 +4875,20 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 span,
             );
         }
-        let imported = self.imported_name(name);
+        let imported = self.imported_name(name, span);
         let symbol = self.symbol(&imported);
+        if let Some(global) = self.global_names.get(&symbol).copied() {
+            return self.alloc_typed_expression(
+                HirExprKind::Global(global),
+                self.globals[global.0 as usize].ty,
+                span,
+            );
+        }
         if let Some(builtin) = self
             .manifest
             .and_then(|manifest| manifest.resolve(&imported))
         {
+            self.check_literal_reference(builtin, span);
             let ty = self.native_callable_type(builtin);
             return self.alloc_expression(HirExprKind::Builtin(builtin), ty, span);
         }
@@ -3937,6 +4912,18 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     }
 
     fn lower_place(&mut self, expression: &Expr) -> Option<&'hir HirPlace<'hir>> {
+        if matches!(expression.kind, ExprKind::Member { .. })
+            && let Some(name) = flatten_selector(expression)
+        {
+            let symbol = self.symbol(&name);
+            let root = self.symbol(name.split('.').next().unwrap_or(&name));
+            if self.resolve_local(root).is_none()
+                && !self.global_names.contains_key(&root)
+                && let Some(global) = self.global_names.get(&symbol).copied()
+            {
+                return Some(self.arena.alloc(HirPlace::Global(global)));
+            }
+        }
         let place = match &expression.kind {
             ExprKind::Ident(name) => {
                 let symbol = self.symbol(name);
@@ -3949,10 +4936,23 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     return None;
                 }
             }
-            ExprKind::Member { object, name } => HirPlace::Member {
-                object: self.lower_place(object)?,
-                member: self.symbol(name),
-            },
+            ExprKind::Member { object, name } => {
+                let object = self.lower_place(object)?;
+                if let Some(ty) = self.place_type(object)
+                    && let Some(fields) = partial_record_fields(&ty)
+                    && !fields.contains_key(name)
+                {
+                    self.error(
+                        format!("unknown partial record field `{name}`"),
+                        expression.span,
+                    );
+                    return None;
+                }
+                HirPlace::Member {
+                    object,
+                    member: self.symbol(name),
+                }
+            }
             _ => {
                 self.error(
                     "assignment target must be a local, global, or member expression",
@@ -4116,7 +5116,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             if let Some(builtin) = self.manifest.and_then(|manifest| manifest.resolve(name)) {
                 return ResolvedFunction::Builtin(builtin);
             }
-            let imported = self.imported_name(name);
+            let imported = self.imported_name(name, callee.span);
             return ResolvedFunction::External(self.symbol(&imported));
         }
         if let ExprKind::Symbol(name) = &callee.kind
@@ -4140,7 +5140,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     }
 
     fn call_result(
-        &self,
+        &mut self,
         function: ResolvedFunction,
         callee: &HirExpr<'_>,
         arguments: &[HirArgument<'hir>],
@@ -4160,27 +5160,24 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .zip(explicit_types.iter().cloned())
                     .collect()
             };
-            return substitute_type(&result, &bindings);
+            return self.substituted_type(&result, &bindings, callee.span);
         }
         match function {
-            ResolvedFunction::User(function) => {
-                self.functions
-                    .get(function.0 as usize)
-                    .map_or(ScriptType::Any, |function| {
-                        let substitutions = if explicit_types.is_empty() {
-                            infer_type_arguments(&function.parameters, arguments, |value| {
-                                self.expression_type(value).clone()
-                            })
-                        } else {
-                            function
-                                .type_parameters
-                                .iter()
-                                .copied()
-                                .zip(explicit_types.iter().cloned())
-                                .collect()
-                        };
-                        substitute_type(&function.result, &substitutions)
+            ResolvedFunction::User(_) => {
+                let Some((parameters, inputs, result)) = self.generic_signature(function) else {
+                    return ScriptType::Any;
+                };
+                let substitutions = if explicit_types.is_empty() {
+                    infer_type_arguments(&inputs, arguments, |value| {
+                        self.expression_type(value).clone()
                     })
+                } else {
+                    parameters
+                        .into_iter()
+                        .zip(explicit_types.iter().cloned())
+                        .collect()
+                };
+                self.substituted_type(&result, &substitutions, callee.span)
             }
             ResolvedFunction::Builtin(builtin) => self
                 .manifest
@@ -4195,16 +5192,34 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
     }
 
-    fn imported_name(&self, name: &str) -> String {
-        self.named_imports
-            .get(name)
-            .cloned()
-            .or_else(|| {
-                self.wildcard_import
-                    .as_ref()
-                    .map(|namespace| format!("{namespace}.{name}"))
-            })
-            .unwrap_or_else(|| name.to_string())
+    fn imported_name(&mut self, name: &str, span: Span) -> String {
+        if let Some(imported) = self.named_imports.get(name) {
+            return imported.clone();
+        }
+        let mut found = None;
+        let mut ambiguous = false;
+        for namespace in &self.wildcard_imports {
+            let qualified = format!("{namespace}.{name}");
+            let symbol = self.symbols.get(&qualified);
+            if self
+                .manifest
+                .is_some_and(|manifest| manifest.resolve(&qualified).is_some())
+                || symbol.is_some_and(|symbol| {
+                    self.external_functions.contains_key(&symbol)
+                        || self.global_names.contains_key(&symbol)
+                })
+            {
+                ambiguous |= found.is_some();
+                found = Some(qualified);
+            }
+        }
+        if ambiguous {
+            self.error(
+                format!("ambiguous imported name `{name}`; qualify its module"),
+                span,
+            );
+        }
+        found.unwrap_or_else(|| name.to_owned())
     }
 
     fn generic_signature(
@@ -4233,8 +5248,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 (
                     self.external_type_parameters
                         .get(&symbol)
-                        .cloned()
-                        .unwrap_or_default(),
+                        .map_or_else(Vec::new, |parameters| parameters.to_vec()),
                     f.parameters.clone(),
                     f.result.clone(),
                 )
@@ -4271,16 +5285,93 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         bindings
     }
 
-    fn external_selector(&self, expression: &Expr) -> Option<SymbolId> {
+    fn external_selector(&mut self, expression: &Expr) -> Option<SymbolId> {
         let name = flatten_selector(expression)?;
-        let root = self.symbols.get(name.split('.').next()?)?;
-        if self.resolve_local(root).is_some() || self.global_names.contains_key(&root) {
+        if let Some(root) = self.symbols.get(name.split('.').next()?)
+            && (self.resolve_local(root).is_some() || self.global_names.contains_key(&root))
+        {
             return None;
         }
-        let symbol = self.symbols.get(&name)?;
-        self.external_functions
-            .contains_key(&symbol)
-            .then_some(symbol)
+        if let Some(symbol) = self.symbols.get(&name)
+            && self.external_functions.contains_key(&symbol)
+        {
+            return Some(symbol);
+        }
+        let ExprKind::Member { object, name } = &expression.kind else {
+            return None;
+        };
+        let ExprKind::Ident(owner) = &object.kind else {
+            return None;
+        };
+        if let Some(root) = self.symbols.get(owner)
+            && (self.resolve_local(root).is_some() || self.global_names.contains_key(&root))
+        {
+            return None;
+        }
+        let statics = self.external_statics.clone();
+        let candidates = statics
+            .get_or_init(|| self.index_external_statics())
+            .statics
+            .get(owner.as_str())
+            .map_or(&[][..], Vec::as_slice);
+        for member in [format!("get#{name}"), name.clone()] {
+            let mut matches = candidates
+                .iter()
+                .filter(|(candidate, _)| **candidate == *member)
+                .map(|(_, symbol)| *symbol);
+            let found = matches.next();
+            if matches.next().is_some() {
+                self.error(
+                    format!("ambiguous imported extension `{owner}.{name}`"),
+                    expression.span,
+                );
+                return None;
+            }
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    fn index_external_statics(&self) -> ExternalStatics {
+        let mut index = ExternalStatics::default();
+        for symbol in self.external_functions.keys() {
+            if self.external_receiver_functions.contains(symbol) {
+                continue;
+            }
+            let Some(qualified) = self.symbols.resolve(*symbol) else {
+                continue;
+            };
+            let extended = |owner: &str| -> Box<str> {
+                owner
+                    .split_once(".__extend#")
+                    .map_or(owner, |(_, owner)| owner)
+                    .into()
+            };
+            if let Some((owner, member)) = qualified.split_once("::") {
+                index
+                    .statics
+                    .entry(extended(owner))
+                    .or_default()
+                    .push((member.into(), *symbol));
+            }
+            if let Some((owner, member)) = qualified.rsplit_once('.') {
+                index
+                    .members
+                    .entry(owner.into())
+                    .or_default()
+                    .push(member.into());
+            }
+            if let Some((owner, member)) = qualified.rsplit_once("::") {
+                index
+                    .members
+                    .entry(extended(owner))
+                    .or_default()
+                    .push(member.into());
+            }
+        }
+        index
     }
 
     /// A qualified native name is a module member only when its root is not
@@ -4298,6 +5389,45 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.manifest?.resolve(&name)
     }
 
+    /// `owner.name` backed by natives registered as `owner::get#name` /
+    /// `owner::set#name` (accessor is `get` or `set`).
+    fn native_property(&self, expression: &Expr, accessor: &str) -> Option<BuiltinId> {
+        let ExprKind::Member { object, name } = &expression.kind else { return None };
+        let ExprKind::Ident(owner) = &object.kind else { return None };
+        if let Some(root) = self.symbols.get(owner)
+            && (self.resolve_local(root).is_some() || self.global_names.contains_key(&root))
+        {
+            return None;
+        }
+        self.manifest?.resolve(&format!("{owner}::{accessor}#{name}"))
+    }
+
+    fn native_accessor_call(
+        &mut self,
+        builtin: BuiltinId,
+        values: &[&'hir HirExpr<'hir>],
+        span: Span,
+    ) -> &'hir HirExpr<'hir> {
+        let callee = self.alloc_expression(HirExprKind::Builtin(builtin), self.native_callable_type(builtin), span);
+        let arguments = values
+            .iter()
+            .map(|value| HirArgument { label: None, value, span: value.span })
+            .collect::<Vec<_>>();
+        let result = self.manifest
+            .and_then(|manifest| manifest.signature(builtin))
+            .map_or(ScriptType::Any, |signature| signature.result.clone());
+        self.alloc_expression(
+            HirExprKind::Call {
+                type_bindings: &[],
+                callee,
+                arguments: self.arena.alloc_slice_copy(&arguments),
+                function: ResolvedFunction::Builtin(builtin),
+            },
+            result,
+            span,
+        )
+    }
+
     fn declare_local(
         &mut self,
         name: &str,
@@ -4307,6 +5437,18 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     ) -> HirLocalId {
         let name = self.symbol(name);
         let ty = self.types.intern(ty);
+        if self.current_function.is_none()
+            && let Some(slot) = self.entry_slots.get(&span.start).copied()
+            && self.locals[slot.0 as usize].name == name
+            && self.locals[slot.0 as usize].span == span
+        {
+            self.locals[slot.0 as usize].ty = ty;
+            self.scopes
+                .last_mut()
+                .expect("entry scope")
+                .insert(name, slot);
+            return slot;
+        }
         let id = HirLocalId(self.locals.len() as u32);
         self.locals.push(HirLocal {
             name,
@@ -4327,9 +5469,49 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             .iter()
             .rev()
             .find_map(|scope| scope.get(&name).copied())
+            .or_else(|| {
+                if self.current_function.is_some() {
+                    return None;
+                }
+                let position = self.inference_entry?;
+                self.entry_bindings
+                    .get(&name)?
+                    .iter()
+                    .rev()
+                    .find_map(|(declaration, id)| (*declaration < position).then_some(*id))
+            })
     }
 
     fn type_from_ast(&mut self, ty: &TypeExpr) -> Option<ScriptType> {
+        if self.type_depth == 0 {
+            let mut work = self.type_work;
+            let admission = type_admission::admit(self, ty, &mut work);
+            self.type_work = work;
+            if let Err(error) = admission {
+                self.errors.push(error);
+                return None;
+            }
+        }
+        if !self.charge_work(ty.span) {
+            return None;
+        }
+        if self.type_depth >= crate::limits::MAX_SYNTAX_DEPTH {
+            self.error("compiler type nesting budget exceeded", ty.span);
+            return None;
+        }
+        self.type_depth += 1;
+        let result = self.type_from_ast_inner(ty);
+        self.type_depth -= 1;
+        if let Some(result) = &result
+            && let Err(errors) = inference::check_type(result, &mut self.type_work, ty.span)
+        {
+            self.errors.extend(errors);
+            return None;
+        }
+        result
+    }
+
+    fn type_from_ast_inner(&mut self, ty: &TypeExpr) -> Option<ScriptType> {
         match &ty.kind {
             TypeExprKind::Member { .. } => {
                 self.error(
@@ -4346,6 +5528,32 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .map(|ty| self.type_from_ast(ty))
                     .collect::<Option<_>>()?,
             )),
+            TypeExprKind::Union(values) => {
+                let mut alternatives = Vec::with_capacity(values.len());
+                for value in values {
+                    let ty = self.type_from_ast(value)?;
+                    match ty {
+                        ScriptType::Union(types) => {
+                            for ty in types {
+                                if !alternatives.contains(&ty) {
+                                    alternatives.push(ty);
+                                }
+                            }
+                        }
+                        ScriptType::Never => {}
+                        ty => {
+                            if !alternatives.contains(&ty) {
+                                alternatives.push(ty);
+                            }
+                        }
+                    }
+                }
+                Some(match alternatives.len() {
+                    0 => ScriptType::Never,
+                    1 => alternatives.pop().expect("one union alternative"),
+                    _ => ScriptType::Union(alternatives),
+                })
+            }
             TypeExprKind::Function { parameters, result } => Some(ScriptType::Callable {
                 parameters: parameters
                     .iter()
@@ -4360,6 +5568,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .rev()
                     .find_map(|parameters| parameters.get(name))
                 {
+                    if let Err(errors) =
+                        inference::check_type(parameter, &mut self.type_work, ty.span)
+                    {
+                        self.errors.extend(errors);
+                        return None;
+                    }
                     return Some(parameter.clone());
                 }
                 self.require_named_type(name, &[], ty.span)
@@ -4416,7 +5630,63 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         arguments: &[ScriptType],
         span: Span,
     ) -> Option<ScriptType> {
-        if let Some((parameters, variants)) = self.enums.get(name).cloned() {
+        if !self.charge_work(span) {
+            return None;
+        }
+        for argument in arguments {
+            if let Err(errors) = inference::check_type(argument, &mut self.type_work, span) {
+                self.errors.extend(errors);
+                return None;
+            }
+        }
+        if let Some(symbol) = self
+            .manifest
+            .and_then(|manifest| manifest.native_enum(name))
+            && let Some(schema) = self.native_enum_schemas.get(&symbol).copied()
+        {
+            let ScriptType::Enum {
+                arguments: parameters,
+                ..
+            } = schema
+            else {
+                unreachable!("enum schema index")
+            };
+            if parameters.len() != arguments.len() {
+                self.error(
+                    format!(
+                        "native enum `{name}` expects {} type arguments",
+                        parameters.len()
+                    ),
+                    span,
+                );
+                return None;
+            }
+            if parameters.is_empty() {
+                return Some((*schema).clone());
+            }
+            let mut substitutions = BTreeMap::new();
+            for (parameter, argument) in parameters.iter().zip(arguments) {
+                if let ScriptType::TypeParameter(name) = parameter {
+                    substitutions.insert(*name, argument.clone());
+                } else if parameter != argument {
+                    self.error(
+                        format!("native enum `{name}` has incompatible type arguments"),
+                        span,
+                    );
+                    return None;
+                }
+            }
+            return Some(self.substituted_type(schema, &substitutions, span));
+        }
+        if let Some(declaration) = self.enum_declaration(name).cloned() {
+            let Stmt::Enum {
+                type_parameters: parameters,
+                variants,
+                ..
+            } = declaration.as_ref()
+            else {
+                unreachable!("enum declaration lookup");
+            };
             if parameters.len() != arguments.len() {
                 self.error(
                     format!(
@@ -4434,7 +5704,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             self.type_expansions.push(name.to_string());
             self.type_parameters.push(
                 parameters
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .zip(arguments.iter().cloned())
                     .collect(),
             );
@@ -4445,7 +5716,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .iter()
                     .filter_map(|field| self.type_from_ast(field))
                     .collect();
-                payloads.insert(variant.name, fields);
+                payloads.insert(variant.name.clone(), fields);
             }
             self.type_parameters.pop();
             self.type_expansions.pop();
@@ -4453,10 +5724,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             // operations are migrated to ordinary enum operations. The schema
             // itself is owned by std, just like every other enum declaration.
             if name == "Optional" {
-                return Some(ScriptType::Optional(Box::new(arguments[0].clone())));
+                let [argument] = arguments else {
+                    self.error("Optional<T> requires exactly one type argument", span);
+                    return None;
+                };
+                return Some(ScriptType::Optional(Box::new(argument.clone())));
             }
             return Some(ScriptType::Enum {
-                name: self.symbol(name),
+                name: self.nominal_symbol(name),
                 arguments: arguments.to_vec(),
                 variants: payloads,
             });
@@ -4468,6 +5743,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             "Int" => Some(ScriptType::Int),
             "UInt" => Some(ScriptType::UInt),
             "Float" => Some(ScriptType::Float),
+            "Duration" => Some(ScriptType::Duration),
             "String" => Some(ScriptType::String),
             "TextTemplate" => Some(ScriptType::TextTemplate),
             "Ellipsis" => Some(ScriptType::Ellipsis),
@@ -4518,12 +5794,25 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 Box::new(arguments[1].clone()),
             ));
         }
-        if let Some(alias) = self.aliases.get(name).cloned() {
-            if alias.parameters.len() != arguments.len() {
+        if let Some(declaration) = self.alias_declaration(name).cloned() {
+            let (Stmt::Struct {
+                type_parameters: parameters,
+                ty,
+                ..
+            }
+            | Stmt::TypeAlias {
+                type_parameters: parameters,
+                ty,
+                ..
+            }) = declaration.as_ref()
+            else {
+                unreachable!("alias declaration lookup");
+            };
+            if parameters.len() != arguments.len() {
                 self.error(
                     format!(
                         "type `{name}` expects {} type arguments; raw generic types are not allowed",
-                        alias.parameters.len()
+                        parameters.len()
                     ),
                     span,
                 );
@@ -4538,14 +5827,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
             self.type_expansions.push(name.to_string());
             self.type_parameters.push(
-                alias
-                    .parameters
+                parameters
                     .iter()
                     .cloned()
                     .zip(arguments.iter().cloned())
                     .collect(),
             );
-            let body = self.type_from_ast(&alias.body);
+            let body = self.type_from_ast(ty);
             self.type_parameters.pop();
             self.type_expansions.pop();
             let body = body?;
@@ -4554,10 +5842,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 other => return Some(other),
             };
             return Some(ScriptType::Struct {
-                name: self.symbol(name),
+                name: self.nominal_symbol(name),
                 arguments: arguments.to_vec(),
                 fields,
             });
+        }
+        if let Some(manifest) = self.manifest
+            && let Some(symbol) = manifest.symbols().find(name)
+            && let Some(ty) = manifest.foreign_nominal(symbol)
+            && arguments.is_empty()
+        {
+            return Some(ty.clone());
         }
         let resolved = self
             .manifest
@@ -4572,6 +5867,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         ty: ScriptType,
         span: Span,
     ) -> &'hir HirExpr<'hir> {
+        if let Err(errors) = inference::check_type(&ty, &mut self.type_work, span) {
+            self.errors.extend(errors);
+            let ty = self.types.intern(ScriptType::Never);
+            return self.alloc_typed_expression(kind, ty, span);
+        }
         let ty = self.types.intern(ty);
         self.alloc_typed_expression(kind, ty, span)
     }
@@ -4716,11 +6016,44 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
 
 fn member_type(object: &ScriptType, member: &str) -> ScriptType {
     match object {
-        ScriptType::Record(fields) => fields.get(member).cloned().unwrap_or(ScriptType::Any),
+        ScriptType::Record(fields) | ScriptType::PartialRecord(fields) => {
+            fields.get(member).cloned().unwrap_or(ScriptType::Any)
+        }
         ScriptType::Struct { fields, .. } => fields.get(member).cloned().unwrap_or(ScriptType::Any),
         ScriptType::Map(_, value) => (**value).clone(),
         ScriptType::Optional(inner) => member_type(inner, member),
         _ => ScriptType::Any,
+    }
+}
+
+fn partial_record_fields(ty: &ScriptType) -> Option<&BTreeMap<String, ScriptType>> {
+    match ty {
+        ScriptType::PartialRecord(fields) => Some(fields),
+        ScriptType::Optional(inner) => partial_record_fields(inner),
+        _ => None,
+    }
+}
+
+fn duration_binary_type(op: BinaryOp, left: &ScriptType, right: &ScriptType) -> Option<ScriptType> {
+    use BinaryOp::*;
+    use ScriptType::Duration;
+    let scalar =
+        |ty: &ScriptType| matches!(ty, ScriptType::Int | ScriptType::UInt | ScriptType::Float);
+    match op {
+        Add | Subtract if left == &Duration && right == &Duration => Some(Duration),
+        Multiply
+            if (left == &Duration && scalar(right)) || (scalar(left) && right == &Duration) =>
+        {
+            Some(Duration)
+        }
+        Divide if left == &Duration && right == &Duration => Some(ScriptType::Float),
+        Divide if left == &Duration && scalar(right) => Some(Duration),
+        Equal | NotEqual | Less | LessEqual | Greater | GreaterEqual
+            if left == &Duration && right == &Duration =>
+        {
+            Some(ScriptType::Bool)
+        }
+        _ => None,
     }
 }
 
@@ -4791,6 +6124,7 @@ fn stable_cast_evidence(ty: &ScriptType) -> bool {
             | ScriptType::Int
             | ScriptType::UInt
             | ScriptType::Float
+            | ScriptType::Duration
             | ScriptType::Percent
             | ScriptType::String
             | ScriptType::TextTemplate
@@ -4840,11 +6174,11 @@ fn cast_certainty(source: &ScriptType, target: &ScriptType) -> CastCertainty {
             })
             .unwrap_or(Impossible),
         (List(source), List(target)) => cast_certainty(source, target),
-        (Record(_), Record(_))
-        | (Map(_, _), Record(_))
-        | (Record(_), Map(_, _))
-        | (Struct { .. }, Record(_))
-        | (Record(_), Struct { .. }) => Runtime,
+        (Record(_) | PartialRecord(_), Record(_) | PartialRecord(_))
+        | (Map(_, _), Record(_) | PartialRecord(_))
+        | (Record(_) | PartialRecord(_), Map(_, _))
+        | (Struct { .. }, Record(_) | PartialRecord(_))
+        | (Record(_) | PartialRecord(_), Struct { .. }) => Runtime,
         (Named(source), Named(target)) if source == target => Always,
         _ => Impossible,
     }
@@ -4898,6 +6232,16 @@ fn infer_type_argument(
             }
         }
         (
+            ScriptType::PartialRecord(parameters),
+            ScriptType::Record(actuals) | ScriptType::PartialRecord(actuals),
+        ) => {
+            for (name, actual) in actuals {
+                if let Some(parameter) = parameters.get(name) {
+                    infer_type_argument(parameter, actual, substitutions);
+                }
+            }
+        }
+        (
             ScriptType::Enum {
                 name, arguments, ..
             },
@@ -4945,7 +6289,86 @@ fn infer_type_argument(
     }
 }
 
+pub(crate) fn type_map_bytes<V>(entries: usize) -> Option<usize> {
+    // Eleven-slot BTreeMap nodes; four slots per entry cover sparse internal
+    // nodes, and the pointer allowance includes node headers and child edges.
+    if entries == 0 {
+        return Some(0);
+    }
+    let slots = entries.checked_mul(4)?.max(11);
+    let slot_bytes =
+        std::mem::size_of::<(String, V)>().checked_add(2 * std::mem::size_of::<usize>())?;
+    slots.checked_mul(slot_bytes)
+}
+
+pub(crate) struct TypeAdmission {
+    pub(crate) work: usize,
+    pub(crate) bytes: usize,
+    pub(crate) nodes: usize,
+}
+
+pub(crate) fn admit_script_type(ty: &ScriptType) -> Result<TypeAdmission, crate::VmError> {
+    let mut work = 0;
+    inference::check_type_with(ty, None, &mut work, Span { start: 0, end: 0 })
+        .map_err(|_| crate::VmError::ResourceLimit("type graph budget exceeded"))
+}
+
+pub(crate) fn discard_script_type(ty: ScriptType) {
+    let mut pending = vec![ty];
+    while let Some(ty) = pending.pop() {
+        match ty {
+            ScriptType::Callable { parameters, result } => {
+                pending.extend(parameters);
+                pending.push(*result);
+            }
+            ScriptType::TupleOf(types) | ScriptType::Union(types) => pending.extend(types),
+            ScriptType::Binding(ty) | ScriptType::Optional(ty) | ScriptType::List(ty) => {
+                pending.push(*ty)
+            }
+            ScriptType::Enum {
+                arguments,
+                variants,
+                ..
+            } => {
+                pending.extend(arguments);
+                for fields in variants.into_values() {
+                    pending.extend(fields);
+                }
+            }
+            ScriptType::Struct {
+                arguments, fields, ..
+            } => {
+                pending.extend(arguments);
+                pending.extend(fields.into_values());
+            }
+            ScriptType::Record(fields) | ScriptType::PartialRecord(fields) => {
+                pending.extend(fields.into_values())
+            }
+            ScriptType::Map(key, value) => {
+                pending.push(*key);
+                pending.push(*value);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn substitute_type(
+    ty: &ScriptType,
+    substitutions: &BTreeMap<SymbolId, ScriptType>,
+) -> Result<ScriptType, crate::VmError> {
+    let mut work = 0;
+    inference::check_type_with(
+        ty,
+        Some(substitutions),
+        &mut work,
+        Span { start: 0, end: 0 },
+    )
+    .map_err(|_| crate::VmError::ResourceLimit("type substitution budget exceeded"))?;
+    Ok(substitute_admitted_type(ty, substitutions))
+}
+
+fn substitute_admitted_type(
     ty: &ScriptType,
     substitutions: &BTreeMap<SymbolId, ScriptType>,
 ) -> ScriptType {
@@ -4953,14 +6376,14 @@ pub(crate) fn substitute_type(
         ScriptType::Callable { parameters, result } => ScriptType::Callable {
             parameters: parameters
                 .iter()
-                .map(|ty| substitute_type(ty, substitutions))
+                .map(|ty| substitute_admitted_type(ty, substitutions))
                 .collect(),
-            result: Box::new(substitute_type(result, substitutions)),
+            result: Box::new(substitute_admitted_type(result, substitutions)),
         },
         ScriptType::TupleOf(values) => ScriptType::TupleOf(
             values
                 .iter()
-                .map(|ty| substitute_type(ty, substitutions))
+                .map(|ty| substitute_admitted_type(ty, substitutions))
                 .collect(),
         ),
         ScriptType::TypeParameter(parameter) => substitutions
@@ -4968,17 +6391,17 @@ pub(crate) fn substitute_type(
             .cloned()
             .unwrap_or_else(|| ty.clone()),
         ScriptType::Optional(inner) => {
-            ScriptType::Optional(Box::new(substitute_type(inner, substitutions)))
+            ScriptType::Optional(Box::new(substitute_admitted_type(inner, substitutions)))
         }
         ScriptType::List(inner) => {
-            ScriptType::List(Box::new(substitute_type(inner, substitutions)))
+            ScriptType::List(Box::new(substitute_admitted_type(inner, substitutions)))
         }
         ScriptType::Binding(inner) => {
-            ScriptType::Binding(Box::new(substitute_type(inner, substitutions)))
+            ScriptType::Binding(Box::new(substitute_admitted_type(inner, substitutions)))
         }
         ScriptType::Map(key, value) => ScriptType::Map(
-            Box::new(substitute_type(key, substitutions)),
-            Box::new(substitute_type(value, substitutions)),
+            Box::new(substitute_admitted_type(key, substitutions)),
+            Box::new(substitute_admitted_type(value, substitutions)),
         ),
         ScriptType::Enum {
             name,
@@ -4988,7 +6411,7 @@ pub(crate) fn substitute_type(
             name: *name,
             arguments: arguments
                 .iter()
-                .map(|ty| substitute_type(ty, substitutions))
+                .map(|ty| substitute_admitted_type(ty, substitutions))
                 .collect(),
             variants: variants
                 .iter()
@@ -4997,7 +6420,7 @@ pub(crate) fn substitute_type(
                         n.clone(),
                         fields
                             .iter()
-                            .map(|ty| substitute_type(ty, substitutions))
+                            .map(|ty| substitute_admitted_type(ty, substitutions))
                             .collect(),
                     )
                 })
@@ -5011,27 +6434,43 @@ pub(crate) fn substitute_type(
             name: *name,
             arguments: arguments
                 .iter()
-                .map(|argument| substitute_type(argument, substitutions))
+                .map(|argument| substitute_admitted_type(argument, substitutions))
                 .collect(),
             fields: fields
                 .iter()
-                .map(|(name, ty)| (name.clone(), substitute_type(ty, substitutions)))
+                .map(|(name, ty)| (name.clone(), substitute_admitted_type(ty, substitutions)))
                 .collect(),
         },
         ScriptType::Union(types) => ScriptType::Union(
             types
                 .iter()
-                .map(|ty| substitute_type(ty, substitutions))
+                .map(|ty| substitute_admitted_type(ty, substitutions))
                 .collect(),
         ),
         ScriptType::Record(fields) => ScriptType::Record(
             fields
                 .iter()
-                .map(|(name, ty)| (name.clone(), substitute_type(ty, substitutions)))
+                .map(|(name, ty)| (name.clone(), substitute_admitted_type(ty, substitutions)))
+                .collect(),
+        ),
+        ScriptType::PartialRecord(fields) => ScriptType::PartialRecord(
+            fields
+                .iter()
+                .map(|(name, ty)| (name.clone(), substitute_admitted_type(ty, substitutions)))
                 .collect(),
         ),
         ty => ty.clone(),
     }
+}
+
+/// Parsed spellings of the visible non-receiver external functions. Member
+/// expressions consult this instead of rescanning the project interface.
+#[derive(Debug, Default)]
+struct ExternalStatics {
+    /// `Owner::member`, split at the first `::`, extension wrapper removed.
+    statics: std::collections::HashMap<Box<str>, Vec<(Box<str>, SymbolId)>>,
+    /// Text after the last `.` or `::`, keyed by what precedes it.
+    members: std::collections::HashMap<Box<str>, Vec<Box<str>>>,
 }
 
 fn flatten_selector(expression: &Expr) -> Option<String> {
@@ -5075,749 +6514,4 @@ fn statement_span(statement: &Stmt) -> Span {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn trailing_closures_obey_declared_parameter_and_return_types() {
-        for source in [
-            "fn run(body: () -> Unit) { body() }\nrun { 7 }",
-            "fn run(body: () -> Int) -> Int { body() }\nlet value: Int = run { 7 }",
-        ] {
-            let syntax = crate::parse_program(source).expect("parse");
-            let arena = crate::HirArena::new();
-            crate::lower_to_hir(&arena, &syntax, None).expect("typed trailing closure");
-        }
-        for source in [
-            "fn run(body: () -> Int) -> Int { body() }\nrun { \"alice\" }",
-            "fn run(body: (Int) -> Unit) { body(1) }\nrun {}",
-        ] {
-            let syntax = crate::parse_program(source).expect("parse");
-            let arena = crate::HirArena::new();
-            assert!(crate::lower_to_hir(&arena, &syntax, None).is_err());
-        }
-    }
-    use super::*;
-    use crate::parse_program;
-
-    #[test]
-    fn functions_see_inferred_global_types_instead_of_provisional_any() {
-        for source in [
-            "fn read() -> Bool { available }\nglobal let available = true",
-            "fn select() { available }\nfn read() -> Bool { chosen }\nglobal let available = true\nglobal let chosen = select()",
-            "global let label = \"alice\"\nfn read() -> String { label }",
-        ] {
-            let syntax = parse_program(source).expect("synthetic globals parse");
-            let arena = HirArena::new();
-            let hir = lower_to_hir(&arena, &syntax, None)
-                .expect("global inference precedes final function checking");
-            assert!(
-                hir.globals
-                    .iter()
-                    .all(|global| hir.types.get(global.ty) != Some(&ScriptType::Any))
-            );
-        }
-        for source in [
-            "global let available = true\nfn read() -> String { available }",
-            "global let missing = null\nfn read() -> String { missing }",
-            "global let available: Any = true\nfn read() -> Bool { available }",
-        ] {
-            let syntax = parse_program(source).expect("invalid types still parse");
-            let arena = HirArena::new();
-            assert!(
-                lower_to_hir(&arena, &syntax, None).is_err(),
-                "must not weaken static checking: {source}"
-            );
-        }
-    }
-
-    #[test]
-    fn unknown_native_methods_do_not_cascade_through_fluent_calls() {
-        let mut registry = crate::native::NativeRegistry::<()>::new();
-        let builder = registry.define_type("Builder");
-        registry
-            .define_global("builder", ScriptType::Named(builder))
-            .expect("synthetic global registers");
-        let manifest = registry.manifest();
-        for source in [
-            "builder.missing()",
-            "builder.missing().next().finish()",
-            "builder.missing()?.next().finish()",
-            "let value: Int = builder.missing().next()",
-        ] {
-            let syntax = parse_program(source).expect("source parses");
-            let arena = HirArena::new();
-            let errors = lower_to_hir(&arena, &syntax, Some(&manifest))
-                .expect_err("unknown method must fail statically");
-            assert_eq!(errors.len(), 1, "{source}: {errors:?}");
-            assert!(
-                errors[0]
-                    .message
-                    .contains("unknown method `missing` for `Builder`"),
-                "{source}: {errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_callees_report_the_root_error_without_any_cascades() {
-        for (source, message) in [
-            ("missing().next().finish()", "unknown identifier `missing`"),
-            ("let value = 1\nvalue().next()", "cannot call Int"),
-            (
-                "let value: (() -> Int)? = null\nvalue().next()",
-                "cannot call Optional",
-            ),
-            (
-                "struct Builder {}\nlet value = Builder.{}\nvalue.missing().next()",
-                "unknown method `missing` for `Builder`",
-            ),
-            (
-                "let value: Any = { 1 }\nvalue().next()",
-                "cannot call Any; explicitly cast to a function type",
-            ),
-        ] {
-            let syntax = parse_program(source).expect("source parses");
-            let arena = HirArena::new();
-            let errors = lower_to_hir(&arena, &syntax, None)
-                .expect_err("invalid callee must fail statically");
-            assert_eq!(errors.len(), 1, "{source}: {errors:?}");
-            assert!(errors[0].message.contains(message), "{source}: {errors:?}");
-        }
-    }
-
-    #[test]
-    fn unknown_names_and_contextless_members_have_specific_diagnostics() {
-        for (source, expected) in [
-            ("let value = missing", "unknown identifier `missing`"),
-            ("missing()", "unknown identifier `missing`"),
-            ("let value: Missing = 1", "unknown type `Missing`"),
-            ("fn greet(value: Greeting) {}", "unknown type `Greeting`"),
-            ("let value = .abc", "cannot infer the type of `.abc`"),
-            (
-                "let value = .abc\nfn use(value: Choice) {}\nenum Choice { abc }\nuse(value)",
-                "cannot infer the type of `.abc`",
-            ),
-            (
-                r#"let value = "${missing}""#,
-                "unknown identifier `missing`",
-            ),
-        ] {
-            let syntax = parse_program(source).expect("syntax");
-            let arena = HirArena::new();
-            let errors = lower_to_hir(&arena, &syntax, None).expect_err("must fail statically");
-            assert!(
-                errors.iter().any(|error| error.message.contains(expected)),
-                "{source}: {errors:?}"
-            );
-        }
-        let syntax = parse_program(
-            r#"
-            enum Choice { abc, other }
-            fn accept(value: Choice) {}
-            let explicit: Choice = .abc
-            accept(explicit)
-            accept(.abc)
-            let raw: TextTemplate = "${missing}"
-        "#,
-        )
-        .expect("syntax");
-        let arena = HirArena::new();
-        lower_to_hir(&arena, &syntax, None)
-            .expect("explicit and parameter contexts determine variants");
-    }
-
-    #[test]
-    fn arithmetic_rejects_non_numeric_operands_except_string_addition() {
-        for source in [
-            r#"let value = "a" + 1"#,
-            r#"let value = 1 + "a""#,
-            r#"let value = "a" - "b""#,
-            r#"let value = "a" * "b""#,
-            r#"let value = "a" / "b""#,
-            r#"let value = true + false"#,
-            r#"let a: Any = "a"; let value = a + "b""#,
-            r#"let a: String? = "a"; let value = a + "b""#,
-        ] {
-            let syntax = parse_program(source).expect("syntax parses");
-            let arena = HirArena::new();
-            let errors =
-                lower_to_hir(&arena, &syntax, None).expect_err("invalid arithmetic must fail");
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.message.contains("arithmetic operator")),
-                "{source}: {errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn standard_enums_require_payload_types_and_exhaustive_matches() {
-        for source in [
-            "let value: Result = .success(1)",
-            "let value: Result<Int, String> = .error(1)",
-            "let value: Optional<Int> = .some(\"alice\")",
-            "let value: Optional<Int> = .missing",
-            "let value: Int? = null\nwhen value { .some(n) -> n }",
-            "let value: Int? = null\nvalue ?: \"alice\"",
-            "enum Optional { custom }\nlet value: Optional = .custom",
-        ] {
-            let syntax = parse_program(source).expect("syntax parses");
-            let arena = HirArena::new();
-            assert!(lower_to_hir(&arena, &syntax, None).is_err(), "{source}");
-        }
-    }
-
-    #[test]
-    fn enum_construction_and_when_are_strictly_typed() {
-        for (tail, message) in [
-            ("let p: Packet<Int> = .data(\"wrong\")", "expected"),
-            ("let p: Packet<Int> = .data()", "payload"),
-            ("let p: Packet = .empty", "type arguments"),
-            ("let p: Packet<Int> = .missing", "variant"),
-            (
-                "let p: Packet<Int> = .empty\nwhen p { .empty -> 1 }",
-                "non-exhaustive",
-            ),
-            (
-                "let p: Packet<Int> = .empty\nwhen p { .empty -> 1\n.empty -> 2\n.data(x) -> x }",
-                "duplicate",
-            ),
-            (
-                "let p: Packet<Int> = .empty\nwhen p { .empty -> 1\n.data(x) -> \"bad\" }",
-                "same type",
-            ),
-            (
-                "let p: Packet<Int> = .empty\nwhen p { .empty -> 1\n.data(x,y) -> x }",
-                "bindings",
-            ),
-        ] {
-            let syntax = parse_program(&format!("enum Packet<T> {{ data(T), empty }}\n{tail}"))
-                .expect("parse");
-            let arena = HirArena::new();
-            let errors = lower_to_hir(&arena, &syntax, None).expect_err("must reject");
-            assert!(
-                errors.iter().any(|e| e.message.contains(message)),
-                "{tail}: {errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn nominal_struct_declarations_support_generics_and_methods() {
-        let source = r#"
-            struct Player<T> { name: T, score: Int }
-            struct Counter { score: Int }
-            extend Counter { fn increment(self) { self.score += 1 } }
-            let player: Player<String?> = .{ name: null, score: 12 }
-            let counter = Counter.{ score: 1 }
-            counter.increment()
-            player.name = "Alice"
-        "#;
-        let syntax = parse_program(source).expect("parse nominal structs");
-        assert!(matches!(syntax.statements[0], Stmt::Struct { .. }));
-        let arena = HirArena::new();
-        lower_to_hir(&arena, &syntax, None).expect("generic records and receiver lowering");
-        for source in [
-            "struct Alice { value: Int }\nstruct Bob { value: Int }\nlet a = Alice.{value:1}\nlet b: Bob = a",
-            "struct Player<T> { value: T }\nlet p: Player = .{value:1}",
-            "struct Player { value: Int }\nlet p = Player.{value:\"wrong\"}",
-        ] {
-            let syntax = parse_program(source).expect("parse invalid types");
-            let arena = HirArena::new();
-            assert!(lower_to_hir(&arena, &syntax, None).is_err(), "{source}");
-        }
-    }
-
-    #[test]
-    fn arena_hir_uses_recursive_member_references() {
-        let syntax =
-            parse_program("let player = .{ stats: .{ health: 1 } }\nplayer.stats.health = 2")
-                .expect("source parses");
-        let arena = HirArena::new();
-        let hir = lower_to_hir(&arena, &syntax, None).expect("source lowers");
-        let HirStmtKind::Assign { target, .. } = hir.entry.statements[1].kind else {
-            panic!("expected assignment")
-        };
-        let HirPlace::Member { object, member } = target else {
-            panic!("expected health member")
-        };
-        assert_eq!(hir.symbols.resolve(*member), Some("health"));
-        let HirPlace::Member { object, member } = *object else {
-            panic!("expected stats member")
-        };
-        assert_eq!(hir.symbols.resolve(*member), Some("stats"));
-        assert!(matches!(*object, HirPlace::Local(_)));
-        assert!(arena.allocated_bytes() > 0);
-    }
-
-    #[test]
-    fn string_literals_outlive_the_syntax_tree() {
-        let arena = HirArena::new();
-        let hir = {
-            let syntax = parse_program("\"hello\"").expect("source parses");
-            lower_to_hir(&arena, &syntax, None).expect("source lowers")
-        };
-        let HirStmtKind::Expr(HirExpr {
-            kind: HirExprKind::Literal(HirLiteral::String(value)),
-            ..
-        }) = hir.entry.statements[0].kind
-        else {
-            panic!("expected string literal")
-        };
-        assert_eq!(*value, "hello");
-    }
-
-    #[test]
-    fn selector_bindings_require_braces() {
-        let shorthand = parse_program("let dialogue = .{ text: \"hello\" }\n$dialogue.text")
-            .expect("shorthand source parses");
-        let arena = HirArena::new();
-        let errors = lower_to_hir(&arena, &shorthand, None)
-            .expect_err("member access outside shorthand binding must be rejected");
-        assert!(errors.iter().any(|error| {
-            error
-                .message
-                .contains("use `${dialogue.text}` to bind the complete selector")
-        }));
-
-        let explicit = parse_program("let dialogue = .{ text: \"hello\" }\n${dialogue.text}")
-            .expect("explicit binding source parses");
-        let arena = HirArena::new();
-        lower_to_hir(&arena, &explicit, None).expect("explicit selector binding must lower");
-    }
-
-    #[test]
-    fn fixed_bindings_allow_field_updates_but_not_rebinding() {
-        for source in [
-            "let alice = .{ stats: .{ score: 1 } }\nalice.stats.score += 1",
-            "global let alice = .{ stats: .{ score: 1 } }\nalice.stats.score = 2",
-            "var score = 1\nscore += 1\nscore = 3",
-            "global var score: Int\nscore = 1\nscore += 1",
-        ] {
-            let syntax = parse_program(source).expect("binding syntax parses");
-            let arena = HirArena::new();
-            lower_to_hir(&arena, &syntax, None).expect("valid binding operation lowers");
-        }
-        for source in [
-            "let score = 1\nscore = 2",
-            "let score = 1\nscore += 1",
-            "global let score = 1\nscore = 2",
-            "global let score = 1\nscore += 1",
-            "let alice = .{ score: 1 }\nalice = .{ score: 2 }",
-        ] {
-            let syntax = parse_program(source).expect("binding syntax parses");
-            let arena = HirArena::new();
-            let errors = lower_to_hir(&arena, &syntax, None)
-                .expect_err("fixed binding cannot be reassigned");
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.message.contains("cannot reassign immutable binding"))
-            );
-        }
-    }
-
-    #[test]
-    fn normalized_inference_promotes_int_to_float_but_requires_an_explicit_downcast() {
-        let accepted = parse_program("let a = 1\nlet b: Float = a\nlet c: Int = b as! Int")
-            .expect("source parses");
-        let arena = HirArena::new();
-        lower_to_hir(&arena, &accepted, None).expect("numeric conversions must lower");
-
-        let rejected = parse_program("let a = 1.5\nlet b: Int = a").expect("source parses");
-        let arena = HirArena::new();
-        let errors = lower_to_hir(&arena, &rejected, None)
-            .expect_err("implicit Float to Int conversion must be rejected");
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.message.contains("expected Int"))
-        );
-    }
-
-    #[test]
-    fn static_cast_rejects_dynamic_sources_with_actionable_guidance() {
-        let syntax = parse_program("fn convert(value) -> String { value as String }")
-            .expect("source parses");
-        let arena = HirArena::new();
-        let errors = lower_to_hir(&arena, &syntax, None)
-            .expect_err("a static cast from Any cannot be proven");
-        assert!(errors.iter().any(|error| {
-            error.message.contains("use `as?`") && error.message.contains("`as!`")
-        }));
-    }
-
-    #[test]
-    fn null_checks_narrow_optional_locals_inside_the_selected_branch() {
-        let consume = crate::BuiltinId(1);
-        let manifest = crate::BuiltinManifest::new([("consume", consume)]).with_type_metadata(
-            crate::SymbolManifest::default(),
-            BTreeMap::from([(
-                consume,
-                crate::FunctionSignature {
-                    receiver: None,
-                    parameters: vec![ScriptType::String],
-                    variadic: None,
-                    result: ScriptType::Unit,
-                },
-            )]),
-            Vec::new(),
-        );
-        let syntax =
-            parse_program("let name: String? = \"alice\"\nif name != null { consume(name) }")
-                .expect("source parses");
-        let arena = HirArena::new();
-        lower_to_hir(&arena, &syntax, Some(&manifest))
-            .expect("the non-null branch must see String rather than String?");
-    }
-
-    #[test]
-    fn bare_null_requires_an_explicit_optional_type() {
-        let syntax = parse_program("let name = null").expect("source parses");
-        let arena = HirArena::new();
-        let errors = lower_to_hir(&arena, &syntax, None)
-            .expect_err("none cannot determine its own element type");
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.message.contains("explicit optional type"))
-        );
-    }
-
-    #[test]
-    fn list_inference_joins_int_and_float_as_float() {
-        let syntax = parse_program("let values = [1, 2.5]").expect("source parses");
-        let arena = HirArena::new();
-        let hir = lower_to_hir(&arena, &syntax, None).expect("list lowers");
-        assert_eq!(
-            hir.types.get(hir.locals[0].ty),
-            Some(&ScriptType::List(Box::new(ScriptType::Float)))
-        );
-    }
-
-    #[test]
-    fn float_constraints_propagate_back_through_inferred_bindings() {
-        let syntax =
-            parse_program("let a = 1\nlet alias = a\nlet b: Float = alias").expect("parses");
-        let arena = HirArena::new();
-        let hir = lower_to_hir(&arena, &syntax, None).expect("inference succeeds");
-        for local in hir.locals.iter() {
-            assert_eq!(hir.types.get(local.ty), Some(&ScriptType::Float));
-        }
-    }
-
-    #[test]
-    fn explicit_int_annotation_is_not_reinferred() {
-        let syntax = parse_program("let a: Int = 1\nlet b: Float = a").expect("parses");
-        let arena = HirArena::new();
-        let errors =
-            lower_to_hir(&arena, &syntax, None).expect_err("implicit widening is forbidden");
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.message.contains(".toFloat()"))
-        );
-    }
-
-    #[test]
-    fn float_context_infers_literals_but_not_typed_int_values() {
-        for source in [
-            "let x: Float = 1\nlet y: Float = -2",
-            "fn accept(value: Float) {}\naccept(1)",
-            "fn value() -> Float { -1 }",
-            "let n: Int = 1\nlet x: Float = n.toFloat()",
-            "let n: Int = 1\nfn accept(value: Float) {}\naccept(n.toFloat())",
-        ] {
-            let syntax = parse_program(source).expect("parses");
-            let arena = HirArena::new();
-            lower_to_hir(&arena, &syntax, None)
-                .expect("contextual literals or explicit conversion");
-        }
-        for source in [
-            "let n: Int = 1\nfn accept(value: Float) {}\naccept(n)",
-            "fn value(n: Int) -> Float { n }",
-            "let n: Int = 1\nlet x: Float = n + 2",
-            "let n: Int = 1\nlet f: Float = 2\nlet result = n + f",
-            "let n: Int = 1\nlet values = [n, 2.5]",
-            "fn value() -> Int { 1.5 }",
-        ] {
-            let syntax = parse_program(source).expect("parses");
-            let arena = HirArena::new();
-            assert!(lower_to_hir(&arena, &syntax, None).is_err(), "{source}");
-        }
-    }
-
-    #[test]
-    fn typed_records_default_only_missing_optional_fields() {
-        for (source, valid) in [
-            (
-                "let x: .{ name: String, enabled: Bool? } = .{ name: \"Alice\" }",
-                true,
-            ),
-            (
-                "let x: .{ name: String, enabled: Bool? } = .{ enabled: true }",
-                false,
-            ),
-            ("let x: .{ enabled: Bool? } = .{ enabled: 1 }", false),
-            ("let x: .{ enabled: Bool? } = .{ other: true }", false),
-        ] {
-            let syntax = parse_program(source).expect("source parses");
-            let arena = HirArena::new();
-            assert_eq!(
-                lower_to_hir(&arena, &syntax, None).is_ok(),
-                valid,
-                "{source}"
-            );
-        }
-    }
-
-    #[test]
-    fn optional_context_reaches_literals_without_widening_typed_ints() {
-        for source in [
-            "let x: Float? = 6\nlet y: Float? = -6",
-            "fn accept(value: Float?) {}\naccept(6)\naccept(-6)\naccept(null)\naccept(.some(6))",
-            "fn value() -> Float? { 6 }",
-            "let values: List<Float?> = [1, -2, null]",
-            "let pair: (Float?, Float?) = (1, -2)",
-            "let values: List<Float>? = [1, 2]",
-            "let x: Float? = null\nlet y: Float? = x",
-        ] {
-            let syntax = parse_program(source).expect("source parses");
-            let arena = HirArena::new();
-            lower_to_hir(&arena, &syntax, None)
-                .unwrap_or_else(|errors| panic!("{source}: {errors:?}"));
-        }
-        for source in [
-            "let n: Int = 6\nlet x: Float? = n",
-            "fn accept(value: Float?) {}\nlet n: Int = 6\naccept(n)",
-            "fn value(n: Int) -> Float? { n }",
-        ] {
-            let syntax = parse_program(source).expect("source parses");
-            let arena = HirArena::new();
-            assert!(lower_to_hir(&arena, &syntax, None).is_err(), "{source}");
-        }
-    }
-
-    #[test]
-    fn narrowing_and_any_require_explicit_conversion() {
-        for source in [
-            "let a = 1.5\nlet b: Int = a",
-            "let a: Any = 1\nlet b: Int = a",
-        ] {
-            let syntax = parse_program(source).expect("parses");
-            let arena = HirArena::new();
-            assert!(lower_to_hir(&arena, &syntax, None).is_err());
-        }
-        assert!(ScriptType::String.accepts(&ScriptType::Never));
-        assert!(ScriptType::Any.accepts(&ScriptType::String));
-        assert!(!ScriptType::String.accepts(&ScriptType::Any));
-    }
-
-    #[test]
-    fn immutable_any_evidence_is_available_only_to_explicit_casts() {
-        for source in [
-            "let a: Int = 1\nlet b: Any = a\nlet c: Int = b as Int",
-            "let a: Any = 1\nlet b: Any = a\nlet c = b as Int",
-            "let a = 1 as Any\nlet b = a as Int",
-            "fn convert(value: Any) -> Int { value as! Int }",
-            "fn convert(value: Any) -> Int? { value as? Int }",
-        ] {
-            let syntax = parse_program(source).expect("source parses");
-            let arena = HirArena::new();
-            assert!(lower_to_hir(&arena, &syntax, None).is_ok(), "{source}");
-        }
-        for (source, diagnostic) in [
-            ("let a: Any = 1\nlet b: Int = a", "expected Int"),
-            ("let a: Any = 1\nlet b = a as String", "cannot cast"),
-            (
-                "fn convert(value: Any) -> Int { value as Int }",
-                "cannot prove",
-            ),
-            (
-                "var a: Any = 1\na = \"alice\"\nlet b = a as Int",
-                "cannot prove",
-            ),
-            (
-                "let a: Any = { value: Int -> value }\na(1)",
-                "cannot call Any",
-            ),
-            (
-                "let a: Any = { value: Int -> value }\nlet b = a as (Int) -> Int\nb(\"alice\")",
-                "expected Int",
-            ),
-        ] {
-            let syntax = parse_program(source).expect("source parses");
-            let arena = HirArena::new();
-            let errors =
-                lower_to_hir(&arena, &syntax, None).expect_err("invalid Any use is rejected");
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.message.contains(diagnostic)),
-                "{source}: {errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn never_functions_cannot_fall_through() {
-        for (source, valid) in [
-            ("fn stop() -> Never { unreachable() }", true),
-            ("fn stop() -> Never { todo() }", true),
-            ("fn stop() -> Never { 1 }", false),
-        ] {
-            let syntax = parse_program(source).expect("parses");
-            let arena = HirArena::new();
-            assert_eq!(
-                lower_to_hir(&arena, &syntax, None).is_ok(),
-                valid,
-                "{source}"
-            );
-        }
-    }
-
-    #[test]
-    fn methods_and_intrinsics_have_checked_signatures() {
-        for (source, message) in [
-            (
-                "type Player = .{}\nextend Player { fn invalid(n: Int, self) {} }",
-                "self",
-            ),
-            ("extend Missing { fn invalid(self) {} }", "unknown type"),
-            (
-                "type Player = .{}\nextend Player { fn run(self, n: Int) {} }\nlet p = Player.{}\np.run(\"alice\")",
-                "argument expects",
-            ),
-            ("intrinsics.floatToInt(1.5)", "capability"),
-            ("__builtin_unknown(1)", "legacy compiler intrinsic"),
-            ("fn __builtin_f2i() {}", "reserved"),
-        ] {
-            let syntax = parse_program(source).expect("parses");
-            let arena = HirArena::new();
-            let errors =
-                lower_to_hir(&arena, &syntax, None).expect_err("invalid declaration or call");
-            assert!(
-                errors.iter().any(|error| error.message.contains(message)),
-                "{source}: {errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn static_and_instance_method_calls_are_distinguished() {
-        for (tail, expected) in [
-            ("Player.value()", "requires a receiver"),
-            (
-                "let player = Player.{}\nplayer.name()",
-                "static methods must be called on their type",
-            ),
-            ("Player.name(1)", "arguments"),
-            ("Player.add(\"alice\")", "argument expects"),
-            ("Player.missing()", "no static method"),
-            (
-                "let Player = Player.{}\nPlayer.name()",
-                "static methods must be called on their type",
-            ),
-        ] {
-            let source = format!(
-                "type Player = .{{}}\nextend Player {{ fn name() -> String {{ \"Player\" }} fn value(self) -> Int {{ 1 }} fn add(n: Int) -> Int {{ n }} }}\n{tail}"
-            );
-            let syntax = parse_program(&source).expect("parses");
-            let arena = HirArena::new();
-            let errors = lower_to_hir(&arena, &syntax, None).expect_err("invalid method call");
-            assert!(
-                errors.iter().any(|error| error.message.contains(expected)),
-                "{tail}: {errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn generic_calls_infer_type_parameters_from_result_context() {
-        for source in [
-            "fn obtain<T>() -> T { todo() }\ntype FormResult = .{ a: Int }\nlet result: FormResult = obtain()",
-            "fn obtain<T>() -> List<T> { todo() }\nlet result: List<String> = obtain()",
-            "fn obtain<T>() -> T { todo() }\nfn result() -> String { obtain() }",
-            "fn identity<T>(value: T) -> T { value }\nlet result: Float = identity(1)",
-            "fn identity<T>(value: T) -> T { value }\nlet result = identity<String>(\"alice\")",
-        ] {
-            let program = parse_program(source).expect("source parses");
-            let arena = HirArena::new();
-            lower_to_hir(&arena, &program, None)
-                .unwrap_or_else(|error| panic!("{source}: {error:?}"));
-        }
-        for source in [
-            "fn obtain<T>() -> T { todo() }\nlet result = obtain()",
-            "fn identity<T>(value: T) -> T { value }\nlet result: String = identity(1)",
-            "fn identity<T>(value: T) -> T { value }\nlet value: Int = 1\nlet result: Float = identity(value)",
-        ] {
-            let program = parse_program(source).expect("source parses");
-            let arena = HirArena::new();
-            assert!(lower_to_hir(&arena, &program, None).is_err(), "{source}");
-        }
-    }
-
-    #[test]
-    fn generic_struct_literals_are_target_typed_and_nominal() {
-        let valid = parse_program(
-            "type Player<T> = .{ name: T, score: Int }\nlet player: Player<String?> = .{ name: null, score: 12 }",
-        )
-        .expect("source parses");
-        let arena = HirArena::new();
-        let hir = lower_to_hir(&arena, &valid, None).expect("generic struct instantiates");
-        assert!(matches!(
-            hir.types.get(hir.locals[0].ty),
-            Some(ScriptType::Struct { arguments, .. })
-                if arguments == &vec![ScriptType::Optional(Box::new(ScriptType::String))]
-        ));
-
-        let map_conversion = parse_program(
-            "let value = .{ name: \"alice\", score: 12 }\nlet erased: Map<String, Any> = value",
-        )
-        .expect("source parses");
-        let arena = HirArena::new();
-        lower_to_hir(&arena, &map_conversion, None)
-            .expect("an anonymous struct can erase to a string-keyed map");
-
-        let invalid = parse_program(
-            "type Player<T> = .{ name: T, score: Int }\nlet value = .{ name: \"alice\", score: 12 }\nlet player: Player<String> = value",
-        )
-        .expect("source parses");
-        let arena = HirArena::new();
-        lower_to_hir(&arena, &invalid, None)
-            .expect_err("an anonymous struct must not become a nominal Player implicitly");
-    }
-
-    #[test]
-    fn raw_generic_types_are_rejected() {
-        let syntax = parse_program(
-            "type Box<T> = .{ value: T }\nlet values: List = []\nlet boxed: Box = .{ value: 1 }",
-        )
-        .expect("source parses");
-        let arena = HirArena::new();
-        let errors = lower_to_hir(&arena, &syntax, None).expect_err("raw List is invalid");
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.message.contains("exactly one type argument"))
-        );
-        assert!(errors.iter().any(|error| {
-            error.message.contains("raw generic types are not allowed")
-                && error.message.contains("Box")
-        }));
-    }
-
-    #[test]
-    fn recursive_generic_aliases_report_an_error_instead_of_recursing_forever() {
-        let syntax = parse_program("type Loop<T> = Loop<T>\nglobal var value: Loop<String>")
-            .expect("source parses");
-        let arena = HirArena::new();
-        let errors =
-            lower_to_hir(&arena, &syntax, None).expect_err("recursive aliases are invalid");
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.message.contains("recursive type alias `Loop`"))
-        );
-    }
-}
+mod tests;

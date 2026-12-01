@@ -3,7 +3,7 @@ use super::LoweringError;
 use crate::{Program, Stmt, TypeExpr, TypeExprKind};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn resolve(source: &Program, core: &Program) -> Result<Program, Vec<LoweringError>> {
+pub(super) fn resolve(source: &Program, core: &Program, work: &std::cell::Cell<usize>) -> Result<Program, Vec<LoweringError>> {
     let mut declarations = BTreeMap::new();
     let mut errors = Vec::new();
     for statement in core.statements.iter().chain(&source.statements) {
@@ -128,13 +128,17 @@ pub(super) fn resolve(source: &Program, core: &Program) -> Result<Program, Vec<L
                 .cloned()
                 .zip(arguments.iter().cloned())
                 .collect();
-            let mut context = super::type_context::TypeContext::new(
-                TypeExpr {
+            let mut context = match super::type_context::TypeContext::new(
+                &TypeExpr {
                     kind: TypeExprKind::Named(bound.parameter.clone()),
                     span: *span,
                 },
-                Some(bound.protocol.clone()),
-            );
+                Some(&bound.protocol),
+                work,
+            ) {
+                Ok(context) => context,
+                Err(error) => return Err(vec![error]),
+            };
             context.aliases.extend(substitutions);
             for method in methods {
                 let Stmt::Function {
@@ -226,8 +230,10 @@ pub(super) fn resolve(source: &Program, core: &Program) -> Result<Program, Vec<L
             .cloned()
             .zip(arguments.iter().cloned())
             .collect();
-        let mut context =
-            super::type_context::TypeContext::new(target.clone(), Some(protocol.clone()));
+        let mut context = match super::type_context::TypeContext::new(target, Some(protocol), work) {
+            Ok(context) => context,
+            Err(error) => return Err(vec![error]),
+        };
         context.aliases.extend(substitutions);
         let mut associated = BTreeSet::new();
         for member in methods.iter() {
@@ -370,7 +376,7 @@ pub(super) fn resolve(source: &Program, core: &Program) -> Result<Program, Vec<L
     }
 }
 
-pub(super) fn canonical(ty: &TypeExpr) -> TypeExpr {
+pub(crate) fn canonical(ty: &TypeExpr) -> TypeExpr {
     let mut result = ty.clone();
     fn clear(ty: &mut TypeExpr) {
         ty.span = crate::Span { start: 0, end: 0 };
@@ -384,6 +390,7 @@ pub(super) fn canonical(ty: &TypeExpr) -> TypeExpr {
                 clear(protocol);
             }
             TypeExprKind::Tuple(types)
+            | TypeExprKind::Union(types)
             | TypeExprKind::Applied {
                 arguments: types, ..
             } => types.iter_mut().for_each(clear),

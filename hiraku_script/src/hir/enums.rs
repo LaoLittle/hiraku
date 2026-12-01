@@ -1,5 +1,9 @@
 //! Generic enum construction and exhaustive match lowering.
-use super::*;
+use super::{
+    HirBlock, HirExpr, HirExprKind, HirLiteral, HirStmt, HirStmtKind, HirWhenArm, Lowerer,
+};
+use crate::{CastMode, Expr, ExprKind, ScriptType, Span, Stmt, SymbolId};
+use std::collections::BTreeMap;
 
 impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     fn enum_shape(
@@ -9,22 +13,31 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         match ty {
             ScriptType::Enum { name, variants, .. } => Some((*name, variants.clone())),
             ScriptType::Optional(inner) => {
-                let (parameters, declarations) = self.enums.get("Optional")?.clone();
+                let declaration = self.enum_declaration("Optional")?.clone();
+                let Stmt::Enum {
+                    type_parameters: parameters,
+                    variants: declarations,
+                    ..
+                } = declaration.as_ref()
+                else {
+                    unreachable!("enum declaration lookup");
+                };
                 self.type_parameters.push(
                     parameters
-                        .into_iter()
+                        .iter()
+                        .cloned()
                         .zip([inner.as_ref().clone()])
                         .collect(),
                 );
                 let variants = declarations
-                    .into_iter()
+                    .iter()
                     .map(|variant| {
                         let fields = variant
                             .fields
                             .iter()
                             .filter_map(|field| self.type_from_ast(field))
                             .collect();
-                        (variant.name, fields)
+                        (variant.name.clone(), fields)
                     })
                     .collect();
                 self.type_parameters.pop();
@@ -295,7 +308,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 let ExprKind::Ident(owner) = &object.kind else {
                     return None;
                 };
-                if !self.enums.contains_key(owner) {
+                if self.symbols.get(owner).is_some_and(|symbol| {
+                    self.resolve_local(symbol).is_some() || self.global_names.contains_key(&symbol)
+                }) {
+                    return None;
+                }
+                if self.enum_declaration(owner).is_none()
+                    && !self
+                        .manifest
+                        .is_some_and(|manifest| manifest.native_enum(owner).is_some())
+                {
                     return None;
                 }
                 let arguments = type_args

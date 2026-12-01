@@ -22,18 +22,32 @@ pub fn binary_protocol(op: crate::BinaryOp) -> Option<(&'static str, &'static st
     })
 }
 
-pub fn binary(name: &str) -> Option<(crate::BinaryOp, ScriptType, ScriptType)> {
+pub fn binary(name: &str) -> Option<(crate::BinaryOp, ScriptType, ScriptType, ScriptType)> {
     let suffix = name.strip_prefix("intrinsics.")?;
     let (owner, operation) = suffix.split_once('.')?;
     let ty = match owner {
         "int" => ScriptType::Int,
         "uint" => ScriptType::UInt,
         "float" => ScriptType::Float,
+        "duration" => ScriptType::Duration,
         "string" => ScriptType::String,
         "bool" => ScriptType::Bool,
         _ => return None,
     };
     use crate::BinaryOp::*;
+    let mixed = match (owner, operation) {
+        ("duration", "multiplyInt") => Some((Multiply, ScriptType::Int)),
+        ("duration", "multiplyUInt") => Some((Multiply, ScriptType::UInt)),
+        ("duration", "multiplyFloat") => Some((Multiply, ScriptType::Float)),
+        ("duration", "divideInt") => Some((Divide, ScriptType::Int)),
+        ("duration", "divideUInt") => Some((Divide, ScriptType::UInt)),
+        ("duration", "divideFloat") => Some((Divide, ScriptType::Float)),
+        ("int" | "uint" | "float", "multiplyDuration") => Some((Multiply, ScriptType::Duration)),
+        _ => None,
+    };
+    if let Some((op, right)) = mixed {
+        return Some((op, ty, right, ScriptType::Duration));
+    }
     let op = match operation {
         "add" => Add,
         "subtract" => Subtract,
@@ -58,12 +72,17 @@ pub fn binary(name: &str) -> Option<(crate::BinaryOp, ScriptType, ScriptType)> {
     if ty == ScriptType::String && !matches!(op, Add | Equal | NotEqual) {
         return None;
     }
+    if ty == ScriptType::Duration && matches!(op, Multiply | Remainder) {
+        return None;
+    }
     let result = if comparison {
         ScriptType::Bool
+    } else if ty == ScriptType::Duration && op == Divide {
+        ScriptType::Float
     } else {
         ty.clone()
     };
-    Some((op, ty, result))
+    Some((op, ty.clone(), ty, result))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +114,12 @@ pub static DEFINITIONS: &[IntrinsicDefinition] = &[
         operation: Intrinsic::Negate,
         parameter: ScriptType::Float,
         result: ScriptType::Float,
+    },
+    IntrinsicDefinition {
+        name: "intrinsics.duration.negate",
+        operation: Intrinsic::Negate,
+        parameter: ScriptType::Duration,
+        result: ScriptType::Duration,
     },
     IntrinsicDefinition {
         name: "intrinsics.bool.not",

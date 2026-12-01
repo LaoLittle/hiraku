@@ -53,7 +53,12 @@ impl SharedStrings {
     }
 
     pub(crate) fn prepare(&self, strings: &StringPool, symbols: &crate::SymbolManifest) {
-        for value in strings.strings().iter().chain(symbols.symbols()) {
+        for value in strings
+            .strings()
+            .iter()
+            .map(String::as_str)
+            .chain(symbols.symbols().iter().map(|name| name.as_str()))
+        {
             self.intern(value);
         }
     }
@@ -82,12 +87,12 @@ impl StringPool {
 pub(crate) struct StringPoolBuilder(IndexSet<String>);
 
 impl StringPoolBuilder {
-    pub fn intern(&mut self, value: String) -> StringId {
+    pub(crate) fn intern(&mut self, value: String) -> StringId {
         let (index, _) = self.0.insert_full(value);
         StringId(u32::try_from(index).expect("string pool exceeds u32 capacity"))
     }
 
-    pub fn finish(self) -> StringPool {
+    pub(crate) fn finish(self) -> StringPool {
         StringPool {
             strings: self.0.into_iter().collect(),
         }

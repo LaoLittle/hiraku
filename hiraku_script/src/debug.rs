@@ -1,7 +1,7 @@
 //! Source metadata is separate from executable instructions and VM state.
 use crate::{Span, vm::CodeLocation};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DebugSource {
@@ -12,7 +12,21 @@ pub struct DebugSource {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeDebugInfo {
     pub track_caller: bool,
-    pub locations: BTreeMap<usize, Span>,
+    /// Sorted by instruction offset (`pc`).
+    pub locations: Vec<(u32, Span)>,
+}
+
+impl CodeDebugInfo {
+    pub fn span_at(&self, pc: usize) -> Option<Span> {
+        let key = u32::try_from(pc).ok()?;
+        let index = self.locations.binary_search_by_key(&key, |(at, _)| *at).ok()?;
+        Some(self.locations[index].1)
+    }
+
+    pub fn span_at_or_before(&self, pc: usize) -> Option<Span> {
+        let index = self.locations.partition_point(|(at, _)| (*at as usize) <= pc);
+        index.checked_sub(1).map(|i| self.locations[i].1)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +44,7 @@ impl DebugInfo {
             CodeLocation::Function(index) => self.functions.get(index as usize)?,
             CodeLocation::Region(index) => self.regions.get(index as usize)?,
         };
-        code.locations.get(&pc).copied()
+        code.span_at(pc)
     }
 }
 

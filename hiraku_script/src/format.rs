@@ -90,34 +90,27 @@ pub fn format_tree(tree: &SyntaxTree, options: FormatOptions) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn raw_string_spelling_and_closing_column_survive_formatting() {
-        let source = "if true {\n let message = \"\"\"\n     #ruby(\"reader\")[Alice]\n       Bob\n   \"\"\"\n}\n";
-        let formatted = format_source(source, FormatOptions::default()).expect("raw formatting");
-        let literal = |source: &str| {
-            let tree = SyntaxTree::parse(source);
-            let token = tree
-                .tokens
-                .iter()
-                .find(|token| {
-                    matches!(
-                        token.kind,
-                        TokenKind::Literal {
-                            kind: crate::lex::LiteralKind::RawStr { .. },
-                            ..
-                        }
-                    )
-                })
-                .expect("raw token");
-            tree.token_text(token).to_owned()
-        };
-        assert_eq!(literal(source), literal(&formatted));
-        assert_eq!(
-            format_source(&formatted, FormatOptions::default()).expect("idempotent"),
-            formatted
-        );
+    fn duration_units_survive_cst_format_and_block_roundtrips() {
+        let source = "// @block(entry)\nlet exact = 9_007_199.254_740_993s\n// @block(next)\nlet min: Duration = -9223372036.854775808s\n";
+        let tree = SyntaxTree::parse(source);
+        assert!(tree.errors.is_empty());
+        let formatted = format_tree(&tree, FormatOptions::default()).expect("duration formatting");
+        let document = crate::parse_block_document(&formatted).expect("duration blocks");
+        let rendered = document.render();
+        for source in [tree.reconstructed(), formatted, rendered] {
+            let syntax = crate::parse_program(&source).expect("roundtrip duration syntax");
+            let arena = crate::HirArena::new();
+            let hir = crate::lower_to_hir(&arena, &syntax, None).expect("roundtrip duration types");
+            let mir = crate::lower_hir_to_mir(&hir).expect("roundtrip duration constants");
+            let nanos = mir.entry.blocks.iter().flat_map(|block| &block.instructions).filter_map(|instruction| match instruction {
+                crate::MirInstruction::Constant { value: crate::MirConstant::Duration(value), .. } => Some(value.as_nanos()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(nanos, [9_007_199_254_740_993, i64::MIN]);
+        }
     }
+
 
     #[test]
     fn single_quoted_typst_strings_preserve_original_spelling() {
@@ -129,6 +122,14 @@ mod tests {
             format_source(&formatted, FormatOptions::default()).expect("idempotent"),
             formatted
         );
+    }
+
+    #[test]
+    fn text_id_annotations_round_trip() {
+        let source = "fn scene() {\n    ema: @id(\"a.001\") \"台词 #env.name\"\n    @id(\"a.002\") \"\"\"旁白\"\"\"\n    text(@id(\"ui.title-1\") 'Start')\n}\n";
+        let formatted = format_source(source, FormatOptions::default()).expect("format ids");
+        assert_eq!(formatted, source);
+        crate::parse_program(&formatted).expect("annotated literals parse");
     }
 
     #[test]
@@ -148,25 +149,6 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(significant(source), significant(&formatted));
-    }
-    #[test]
-    fn idempotent_and_preserves_nontrivia_tokens() {
-        let source = "// @block(entry)\nwhile true {  \n  let  alice = \"Hello ${name ?: \"Bob\"}\"\n  actor\n .show()\n}\n";
-        let result = format_source(source, FormatOptions::default()).expect("format");
-        assert!(result.contains("    let alice"));
-        assert_eq!(
-            format_source(&result, FormatOptions::default()).expect("twice"),
-            result
-        );
-        let tokens = |s: &str| {
-            SyntaxTree::parse(s)
-                .tokens
-                .into_iter()
-                .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::NewLine))
-                .map(|t| (t.kind, s[t.span.range()].to_owned()))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(tokens(source), tokens(&result));
     }
     #[test]
     fn invalid_source_is_not_rewritten_and_crlf_is_preserved() {

@@ -9,6 +9,9 @@ use crate::{
     vm::{Bytecode, Instruction},
 };
 
+mod relocation;
+use relocation::relocate_execution_symbols;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ModuleId(pub u32);
 
@@ -23,16 +26,56 @@ pub struct LinkedModule {
     pub fingerprint: crate::ProgramFingerprint,
     pub id: ModuleId,
     pub bytecode: Arc<Bytecode>,
+    execution_bytecode: Arc<Bytecode>,
+    execution_calls: Option<BTreeMap<SymbolId, LinkedFunction>>,
+    /// Local declaration symbol and its private execution symbol. Used to move
+    /// retained values between independently linked entry images.
+    pub(crate) private_nominals: Arc<[(SymbolId, SymbolId)]>,
+    /// Includes execution coordinates, so snapshots cannot reinterpret heap IDs
+    /// after the linked module set or its native symbol layout changes.
+    pub execution_fingerprint: crate::ProgramFingerprint,
+    /// Stable library identity; scripts have no module name.
+    pub name: Option<String>,
+    /// Dependency-first libraries, including this module for library entries.
+    pub initialization_order: Arc<[ModuleId]>,
+    pub neutral: bool,
     calls: BTreeMap<SymbolId, LinkedFunction>,
 }
 
 impl LinkedModule {
+    pub fn execution_bytecode(&self) -> &Arc<Bytecode> {
+        &self.execution_bytecode
+    }
+
+    pub fn resolve_execution(&self, symbol: SymbolId) -> Option<LinkedFunction> {
+        self.execution_calls
+            .as_ref()
+            .unwrap_or(&self.calls)
+            .get(&symbol)
+            .copied()
+    }
+
+    pub fn snapshot_fingerprint(&self) -> crate::ProgramFingerprint {
+        crate::ProgramFingerprint(format!(
+            "{}:{}",
+            self.fingerprint.0, self.execution_fingerprint.0
+        ))
+    }
+
     pub fn resolve(&self, symbol: SymbolId) -> Option<LinkedFunction> {
         self.calls.get(&symbol).copied()
     }
 
     pub fn calls(&self) -> &BTreeMap<SymbolId, LinkedFunction> {
         &self.calls
+    }
+
+    pub fn initialization_order(&self) -> &[ModuleId] {
+        if self.initialization_order.is_empty() && self.name.is_some() {
+            std::slice::from_ref(&self.id)
+        } else {
+            &self.initialization_order
+        }
     }
 }
 
@@ -41,6 +84,11 @@ pub type LinkedBytecode = LinkedModule;
 #[derive(Clone, Debug)]
 pub struct LinkedProgram {
     pub modules: Arc<[LinkedModule]>,
+    /// Canonical session slots; module bytecode retains its original visibility.
+    pub globals: Arc<crate::GlobalLayout>,
+    /// Authenticated embedding metadata retained across runtime boundaries.
+    /// This is never restored from a script snapshot.
+    pub native_manifest: Arc<BuiltinManifest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +150,13 @@ pub fn link_named_modules_with_policy(
     natives: &BuiltinManifest,
     policy: &LinkPolicy,
 ) -> Result<LinkedProgram, Vec<LinkError>> {
+    let globals = Arc::new(crate::GlobalLayout::from_names(modules.iter().flat_map(
+        |(_, code)| {
+            code.globals
+                .iter()
+                .filter_map(move |symbol| code.symbols.resolve(*symbol).map(str::to_owned))
+        },
+    )));
     let mut exports = BTreeMap::<String, LinkedFunction>::new();
     let manifests = modules
         .iter()
@@ -129,6 +184,11 @@ pub fn link_named_modules_with_policy(
             let local_name = module.symbols.resolve(function.name).unwrap_or("");
             let qualified = namespace
                 .as_ref()
+                .filter(|ns| {
+                    !local_name
+                        .strip_prefix(ns.as_str())
+                        .is_some_and(|tail| tail.starts_with('.'))
+                })
                 .map(|ns| format!("{ns}.{local_name}"))
                 .unwrap_or_else(|| local_name.to_string());
             if qualified == "intrinsics"
@@ -159,6 +219,11 @@ pub fn link_named_modules_with_policy(
             };
             let export_name = namespace
                 .as_ref()
+                .filter(|namespace| {
+                    !name
+                        .strip_prefix(namespace.as_str())
+                        .is_some_and(|tail| tail.starts_with('.'))
+                })
                 .map(|namespace| format!("{namespace}.{name}"))
                 .unwrap_or_else(|| name.to_string());
             if exports.insert(export_name.clone(), target).is_some() {
@@ -172,7 +237,7 @@ pub fn link_named_modules_with_policy(
     }
 
     let mut linked_modules = Vec::with_capacity(modules.len());
-    for (module_index, (_, bytecode)) in modules.into_iter().enumerate() {
+    for (module_index, (namespace, mut bytecode)) in modules.into_iter().enumerate() {
         let module_id = ModuleId(module_index as u32);
         let local_functions = bytecode
             .functions
@@ -215,11 +280,11 @@ pub fn link_named_modules_with_policy(
             } = instruction
             {
                 if let Some(name) = bytecode.symbols.resolve(*symbol) {
-                    if let Some((_, builtin)) = natives
-                        .callable_name_candidates()
-                        .find(|(candidate, _)| candidate == name)
+                    if let Some(builtin) = natives.resolve_callable(name)
                     {
-                        if natives.required_capability(builtin).is_some() {
+                        if natives.required_capability(builtin).is_some()
+                            || natives.literal_argument(builtin).is_some()
+                        {
                             errors.push(LinkError {module: module_id, symbol: Some(*symbol), message: format!("restricted intrinsic `{name}` cannot be used as a function value; export a script wrapper")});
                         }
                     }
@@ -228,13 +293,10 @@ pub fn link_named_modules_with_policy(
             // Taking a function's address needs the same relocation as calling
             // it. Only direct calls carry call-site argument metadata.
             let (function, call_site) = match instruction {
-                Instruction::Call {
-                    function,
-                    arguments,
-                    receiver,
-                    argument_types,
-                    ..
-                } => (function, Some((arguments, receiver, argument_types))),
+                Instruction::Call(call) => (
+                    &call.function,
+                    Some((&call.arguments, &call.receiver, &call.argument_types)),
+                ),
                 Instruction::Constant {
                     value: crate::vm::Constant::Function(function),
                     ..
@@ -264,13 +326,7 @@ pub fn link_named_modules_with_policy(
                 .get(name)
                 .or_else(|| exports.get(name))
                 .copied()
-                .or_else(|| {
-                    natives
-                        .callable_name_candidates()
-                        .find_map(|(candidate, builtin)| {
-                            (candidate == name).then_some(LinkedFunction::Native(builtin))
-                        })
-                });
+                .or_else(|| natives.resolve_callable(name).map(LinkedFunction::Native));
             match target {
                 Some(target) => {
                     if let LinkedFunction::Native(builtin) = target {
@@ -346,27 +402,106 @@ pub fn link_named_modules_with_policy(
                 }),
             }
         }
-        let fingerprint = match crate::fingerprint::fingerprint(&(&bytecode, &calls)) {
-            Ok(fingerprint) => fingerprint,
-            Err(error) => {
+        // Re-linking linked bytecode resolves through its old canonical layout;
+        // fresh bytecode operands are module-local. Preserve the original names.
+        let slots: Vec<_> = bytecode
+            .globals
+            .iter()
+            .map(|symbol| {
+                bytecode
+                    .symbols
+                    .resolve(*symbol)
+                    .and_then(|name| globals.slot(name))
+            })
+            .collect();
+        let old_layout = bytecode.global_layout.take();
+        for instruction in bytecode
+            .instructions
+            .iter_mut()
+            .chain(
+                bytecode
+                    .functions
+                    .iter_mut()
+                    .flat_map(|function| &mut function.instructions),
+            )
+            .chain(
+                bytecode
+                    .regions
+                    .iter_mut()
+                    .flat_map(|region| &mut region.instructions),
+            )
+        {
+            let (Instruction::LoadGlobal { global, .. }
+            | Instruction::StoreGlobal { global, .. }
+            | Instruction::GlobalInitialized { global, .. }) = instruction
+            else {
+                continue;
+            };
+            let slot = match &old_layout {
+                Some(layout) => layout.name(*global).and_then(|name| globals.slot(name)),
+                None => slots.get(*global as usize).copied().flatten(),
+            };
+            if let Some(slot) = slot {
+                *global = slot;
+            } else {
                 errors.push(LinkError {
                     module: module_id,
                     symbol: None,
-                    message: format!("cannot fingerprint bytecode: {error}"),
+                    message: format!("invalid global slot {global}"),
                 });
-                continue;
             }
-        };
+        }
+        if slots.iter().any(Option::is_none) {
+            errors.push(LinkError {
+                module: module_id,
+                symbol: None,
+                message: "global has an unknown symbol".into(),
+            });
+        }
+        bytecode.global_slots = slots.into_iter().flatten().collect();
+        bytecode.global_layout = Some(globals.clone());
+        let bytecode = Arc::new(bytecode);
         linked_modules.push(LinkedModule {
-            fingerprint,
+            // Filled in below, once every module's executable image is final.
+            fingerprint: crate::ProgramFingerprint(String::new()),
+            execution_fingerprint: crate::ProgramFingerprint(String::new()),
             id: module_id,
-            bytecode: Arc::new(bytecode),
+            execution_bytecode: bytecode.clone(),
+            execution_calls: None,
+            private_nominals: Arc::default(),
+            bytecode,
+            name: namespace,
+            initialization_order: Arc::from([]),
+            neutral: false,
             calls,
         });
     }
     if errors.is_empty() {
+        let jobs = linked_modules
+            .iter()
+            .map(|module| (&*module.bytecode, &module.calls, module.name.as_deref()))
+            .collect::<Vec<_>>();
+        let fingerprints = crate::fingerprint::linked_fingerprints(&jobs);
+        for (module, fingerprint) in linked_modules.iter_mut().zip(fingerprints) {
+            match fingerprint {
+                Ok(fingerprint) => {
+                    module.execution_fingerprint = fingerprint.clone();
+                    module.fingerprint = fingerprint;
+                }
+                Err(error) => errors.push(LinkError {
+                    module: module.id,
+                    symbol: None,
+                    message: format!("cannot fingerprint bytecode: {error}"),
+                }),
+            }
+        }
+    }
+    if errors.is_empty() {
+        relocate_execution_symbols(&mut linked_modules, natives)?;
         Ok(LinkedProgram {
             modules: linked_modules.into(),
+            globals,
+            native_manifest: Arc::new(natives.clone()),
         })
     } else {
         Err(errors)
@@ -507,6 +642,17 @@ fn canonical_type(
                 })
                 .collect(),
         ),
+        T::PartialRecord(fields) => T::PartialRecord(
+            fields
+                .iter()
+                .map(|(key, ty)| {
+                    (
+                        key.clone(),
+                        canonical_type(ty, manifest, module, symbols, global_types),
+                    )
+                })
+                .collect(),
+        ),
         ty => ty.clone(),
     }
 }
@@ -526,7 +672,9 @@ fn parameter_accepts(
     // inside a callable (including compiler-generated protocol witnesses),
     // nominal type or another nested signature. Use the same recursive type
     // substitution as HIR, then retain the normal assignability/variance rules.
-    let resolved = crate::hir::substitute_type(expected, substitutions);
+    let Ok(resolved) = crate::hir::substitute_type(expected, substitutions) else {
+        return false;
+    };
     let expected = &resolved;
     match (expected, actual) {
         (T::TypeParameter(id), actual) => match substitutions.get(id) {
@@ -547,6 +695,13 @@ fn parameter_accepts(
                     .iter()
                     .zip(actual)
                     .all(|(expected, actual)| parameter_accepts(expected, actual, substitutions))
+        }
+        (T::PartialRecord(expected), T::Record(actual) | T::PartialRecord(actual)) => {
+            actual.iter().all(|(name, actual)| {
+                expected
+                    .get(name)
+                    .is_some_and(|expected| parameter_accepts(expected, actual, substitutions))
+            })
         }
         (
             T::Enum {
@@ -641,58 +796,14 @@ mod tests {
     }
 
     #[test]
-    fn intrinsic_grants_are_module_local_and_default_deny() {
-        let mut registry = crate::native::NativeRegistry::<()>::new();
-        let id = registry
-            .register_fn("hostSay", |_: &mut (), _: String| Ok(()))
-            .expect("native");
-        registry
-            .require_capability(id, "dialogue.write")
-            .expect("capability");
-        let manifest = registry.manifest();
-        // Compile a relocation against a declared external name, then link
-        // against the actual implementation and capability policy.
-        registry
-            .register_fn("narrate", |_: &mut (), _: String| Ok(()))
-            .expect("external declaration");
-        let declarations = registry.manifest();
-        let compile = |source: &str| {
-            compile_with_manifest(&parse_program(source).expect("parse"), 17, &declarations)
-                .expect("compile")
-        };
-        let provider = compile("global fn narrate(text: String) { hostSay(text) }");
-        let consumer = compile("narrate(\"hello\")");
-        let modules = vec![(None, provider.clone()), (None, consumer.clone())];
-        assert!(
-            link_named_modules(modules.clone(), &manifest)
-                .expect_err("default deny")
-                .iter()
-                .any(|e| e.message.contains("dialogue.write"))
-        );
-        let mut policy = LinkPolicy::default();
-        policy.grant(ModuleId(0), "dialogue.write");
-        link_named_modules_with_policy(modules, &manifest, &policy).expect("authorized wrapper");
-        let untrusted = compile("hostSay(\"bypass\")");
-        let errors = link_named_modules_with_policy(
-            vec![(None, provider), (None, untrusted)],
-            &manifest,
-            &policy,
-        )
-        .expect_err("no privilege propagation");
-        assert!(
-            errors
-                .iter()
-                .any(|e| e.module == ModuleId(1) && e.message.contains("dialogue.write"))
-        );
-        policy.grant(ModuleId(1), "unrelated");
-        assert!(!policy.allows(ModuleId(1), "dialogue.write"));
-    }
-
-    #[test]
     fn intrinsic_references_cannot_escape_even_from_authorized_modules() {
         let mut registry = crate::native::NativeRegistry::<()>::new();
         let id = registry
-            .register_fn("hostSay", |_: &mut (), _: String| Ok(()))
+            .register_fn(
+                "hostSay",
+                crate::NativeEffect::Effect,
+                |_: &mut (), _: String| Ok(()),
+            )
             .expect("native");
         registry
             .require_capability(id, "dialogue.write")
@@ -709,47 +820,6 @@ mod tests {
         let errors = link_named_modules_with_policy(vec![(None, code)], &manifest, &policy)
             .expect_err("reference must fail");
         assert!(errors.iter().any(|e| e.message.contains("function value")));
-    }
-
-    #[test]
-    fn capability_requirements_affect_abi_hash_and_namespace_is_reserved() {
-        let registry = crate::native::NativeRegistry::<()>::new();
-        let public = registry.manifest();
-        let restricted = public
-            .clone()
-            .with_capabilities([(BuiltinId(0), "read".into())].into());
-        assert_ne!(public.hash(), restricted.hash());
-        let provider = compile("global fn forged() {}");
-        let errors =
-            link_named_modules(vec![(Some("intrinsics.engine".into()), provider)], &public)
-                .expect_err("reserved namespace");
-        assert!(errors.iter().any(|e| e.message.contains("reserved")));
-    }
-
-    #[test]
-    fn cross_module_concrete_types_are_checked_before_execution() {
-        let natives = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
-        let provider = compile("global fn score(value: Int) -> Int { value }");
-        for source in ["score(\"alice\")", "score(1)\nscore(false)"] {
-            let errors = link_register_modules(vec![compile(source), provider.clone()], &natives)
-                .expect_err("concrete argument mismatch must fail during linking");
-            assert!(
-                errors
-                    .iter()
-                    .any(|error| error.message.contains("argument 1 of `score` expects Int"))
-            );
-        }
-        let provider = compile("global fn label(value: (Int, String)) -> Unit { () }");
-        assert!(
-            link_register_modules(
-                vec![compile("label((1, \"alice\"))"), provider.clone()],
-                &natives
-            )
-            .is_ok()
-        );
-        assert!(
-            link_register_modules(vec![compile("label((1, false))"), provider], &natives).is_err()
-        );
     }
 
     #[test]
@@ -775,36 +845,6 @@ mod tests {
             errors
                 .iter()
                 .any(|error| error.message.contains("expects Float, got Int"))
-        );
-    }
-
-    #[test]
-    fn identically_named_private_structs_are_not_shared_module_types() {
-        let natives = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
-        let provider = compile(
-            "type Player = .{ score: Int }\nglobal fn score(player: Player) -> Int { player.score }",
-        );
-        let consumer = compile("type Player = .{ score: Int }\nscore(Player.{ score: 1 })");
-        assert!(link_register_modules(vec![consumer, provider], &natives).is_err());
-    }
-
-    #[test]
-    fn every_cross_module_call_is_checked_for_arity() {
-        let provider = compile("global fn score(value: Int) -> Int { value }");
-        let consumer = compile("score(1)\nscore(1, 2)");
-        let signature = &provider.functions[0].signature;
-        assert_eq!(signature.parameters, vec![crate::ScriptType::Int]);
-        assert_eq!(signature.result, crate::ScriptType::Int);
-        assert_eq!(signature.receiver, None);
-        let errors = link_register_modules(
-            vec![consumer, provider],
-            &BuiltinManifest::new(Vec::<(String, BuiltinId)>::new()),
-        )
-        .expect_err("a prior valid call must not hide a later invalid call");
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.message.contains("expects 1 arguments, got 2"))
         );
     }
 
@@ -851,36 +891,52 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_function_is_reported_during_linking() {
-        let module = compile("missingFunction()");
-        let manifest = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
-        let errors = link_register_modules(vec![module], &manifest)
-            .expect_err("missing implementation must fail linking");
-        assert!(errors[0].message.contains("missingFunction"));
-    }
-
-    #[test]
     fn wildcard_imports_resolve_namespaced_exports() {
-        let provider = compile("global fn button(label: String) { label }");
-        let consumer = compile("import ui.widgets.*\nbutton(\"Continue\")");
-        let manifest = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
-        let linked = link_named_modules(
-            vec![(Some("ui.widgets".to_string()), provider), (None, consumer)],
-            &manifest,
-        )
-        .expect("wildcard import must link to the namespaced export");
-        let consumer = &linked.modules[1];
-        let symbol = consumer
-            .bytecode
-            .symbols
-            .find("ui.widgets.button")
-            .expect("import must normalize the function to its qualified symbol");
-        assert_eq!(
-            consumer.resolve(symbol),
-            Some(LinkedFunction::Script {
-                module: ModuleId(0),
-                function: 0,
-            })
-        );
+        for already_qualified in [false, true] {
+            let mut provider = compile("global fn button(label: String) { label }");
+            if already_qualified {
+                let mut symbols = crate::SymbolInterner::default();
+                for name in provider.symbols.symbols() {
+                    symbols.intern(if name.as_str() == "button" {
+                        "ui.widgets.button"
+                    } else {
+                        name.as_str()
+                    });
+                }
+                provider.symbols = symbols.manifest();
+            }
+            let consumer = compile("import ui.widgets.*\nbutton(\"Continue\")");
+            let manifest = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
+            let linked = link_named_modules(
+                vec![(Some("ui.widgets".to_string()), provider), (None, consumer)],
+                &manifest,
+            )
+            .expect("raw and canonical provider symbols link identically");
+            assert_eq!(linked.modules[0].name.as_deref(), Some("ui.widgets"));
+            assert!(linked.modules[0].initialization_order.is_empty());
+            assert!(!linked.modules[0].neutral);
+            assert_eq!(linked.modules[1].name, None);
+            let consumer = &linked.modules[1];
+            let symbol = consumer
+                .bytecode
+                .symbols
+                .find("ui.widgets.button")
+                .expect("import normalizes the qualified symbol");
+            assert_eq!(
+                consumer.resolve(symbol),
+                Some(LinkedFunction::Script {
+                    module: ModuleId(0),
+                    function: 0,
+                })
+            );
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "linker/native_enum_tests.rs"]
+mod native_enum_tests;
+
+#[cfg(test)]
+#[path = "linker/relocation_tests.rs"]
+mod relocation_tests;

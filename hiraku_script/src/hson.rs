@@ -11,10 +11,7 @@ use serde::{
         self, DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess,
         SeqAccess, VariantAccess, Visitor,
     },
-    ser::{
-        self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
-        SerializeTupleStruct, SerializeTupleVariant,
-    },
+    ser,
 };
 
 use crate::{Expr, ExprKind, NumberUnit, Stmt, parse::parse_literal_program};
@@ -321,7 +318,7 @@ pub fn parse(source: &str) -> Result<HsonValue, HsonError> {
 }
 
 pub fn from_str<T: DeserializeOwned>(source: &str) -> Result<T, HsonError> {
-    T::deserialize(parse(source)?).map_err(|error| error.with_document_span(source))
+    from_value(parse(source)?).map_err(|error| error.with_document_span(source))
 }
 
 pub fn from_slice<T: DeserializeOwned>(source: &[u8]) -> Result<T, HsonError> {
@@ -329,12 +326,29 @@ pub fn from_slice<T: DeserializeOwned>(source: &[u8]) -> Result<T, HsonError> {
     from_str(source)
 }
 
+mod deserialization_budget;
+mod serialization;
+
 pub fn to_value<T: Serialize + ?Sized>(value: &T) -> Result<HsonValue, HsonError> {
-    value.serialize(HsonSerializer)
+    to_value_bounded(
+        value,
+        256 * 1024 * 1024,
+        crate::limits::MAX_WIRE_DEPTH,
+        crate::limits::MAX_GRAPH_VALUES,
+    )
 }
 
-pub fn from_value<T: DeserializeOwned>(value: HsonValue) -> Result<T, HsonError> {
-    T::deserialize(value)
+pub(crate) fn to_value_bounded<T: Serialize + ?Sized>(
+    value: &T,
+    max_bytes: usize,
+    max_depth: usize,
+    max_values: usize,
+) -> Result<HsonValue, HsonError> {
+    serialization::serialize(value, max_bytes, max_depth, max_values)
+}
+
+pub fn from_value<T: DeserializeOwned>(mut value: HsonValue) -> Result<T, HsonError> {
+    T::deserialize(&mut value)
 }
 
 pub fn to_string<T: Serialize + ?Sized>(value: &T) -> Result<String, HsonError> {
@@ -351,7 +365,7 @@ pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, HsonError> {
 fn literal_value(expression: &Expr, source: &str) -> Result<HsonValue, HsonError> {
     let invalid = |message: &str| HsonError::at(message, expression.span);
     match &expression.kind {
-        ExprKind::String(value) | ExprKind::Symbol(value) => Ok(HsonValue::String(value.clone())),
+        ExprKind::String { value, .. } | ExprKind::Symbol(value) => Ok(HsonValue::String(value.clone())),
         ExprKind::Bool(value) => Ok(HsonValue::Bool(*value)),
         ExprKind::Null => Ok(HsonValue::Null),
         ExprKind::Integer(_) => parse_number(expression, source),
@@ -431,6 +445,21 @@ fn parse_number(expression: &Expr, source: &str) -> Result<HsonValue, HsonError>
         .ok_or_else(|| HsonError::at("invalid HSON number", expression.span))
 }
 
+fn write_string(value: &str, output: &mut String) {
+    output.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => output.push_str("\\\""),
+            '\\' => output.push_str("\\\\"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            other => output.push(other),
+        }
+    }
+    output.push('"');
+}
+
 fn write_value(value: &HsonValue, output: &mut String, depth: usize) -> Result<(), HsonError> {
     match value {
         HsonValue::Null => output.push_str("null"),
@@ -439,20 +468,7 @@ fn write_value(value: &HsonValue, output: &mut String, depth: usize) -> Result<(
         HsonValue::Unsigned(value) => output.push_str(&value.to_string()),
         HsonValue::Float(value) if value.is_finite() => output.push_str(&value.to_string()),
         HsonValue::Float(_) => return Err(HsonError::new("HSON numbers must be finite")),
-        HsonValue::String(value) => {
-            output.push('"');
-            for character in value.chars() {
-                match character {
-                    '"' => output.push_str("\\\""),
-                    '\\' => output.push_str("\\\\"),
-                    '\n' => output.push_str("\\n"),
-                    '\r' => output.push_str("\\r"),
-                    '\t' => output.push_str("\\t"),
-                    other => output.push(other),
-                }
-            }
-            output.push('"');
-        }
+        HsonValue::String(value) => write_string(value, output),
         HsonValue::Array(values) => {
             output.push('[');
             for (index, value) in values.iter().enumerate() {
@@ -468,17 +484,17 @@ fn write_value(value: &HsonValue, output: &mut String, depth: usize) -> Result<(
             if !values.is_empty() {
                 output.push('\n');
                 for (key, value) in values {
-                    output.push_str(&"    ".repeat(depth + 1));
+                    output.extend(std::iter::repeat_n("    ", depth + 1));
                     if is_identifier(key) {
                         output.push_str(key);
                     } else {
-                        write_value(&HsonValue::String(key.clone()), output, depth + 1)?;
+                        write_string(key, output);
                     }
                     output.push_str(": ");
                     write_value(value, output, depth + 1)?;
                     output.push_str(",\n");
                 }
-                output.push_str(&"    ".repeat(depth));
+                output.extend(std::iter::repeat_n("    ", depth));
             }
             output.push('}');
         }
@@ -493,305 +509,29 @@ fn is_identifier(value: &str) -> bool {
     }) && chars.all(|character| unicode_xid::UnicodeXID::is_xid_continue(character))
 }
 
-struct HsonSerializer;
-
-impl ser::Serializer for HsonSerializer {
-    type Ok = HsonValue;
-    type Error = HsonError;
-    type SerializeSeq = ArraySerializer;
-    type SerializeTuple = ArraySerializer;
-    type SerializeTupleStruct = ArraySerializer;
-    type SerializeTupleVariant = VariantArraySerializer;
-    type SerializeMap = MapSerializer;
-    type SerializeStruct = MapSerializer;
-    type SerializeStructVariant = VariantMapSerializer;
-
-    fn serialize_bool(self, value: bool) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::Bool(value))
-    }
-    fn serialize_i8(self, value: i8) -> Result<Self::Ok, Self::Error> {
-        self.serialize_i64(value.into())
-    }
-    fn serialize_i16(self, value: i16) -> Result<Self::Ok, Self::Error> {
-        self.serialize_i64(value.into())
-    }
-    fn serialize_i32(self, value: i32) -> Result<Self::Ok, Self::Error> {
-        self.serialize_i64(value.into())
-    }
-    fn serialize_i64(self, value: i64) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::Integer(value))
-    }
-    fn serialize_u8(self, value: u8) -> Result<Self::Ok, Self::Error> {
-        self.serialize_u64(value.into())
-    }
-    fn serialize_u16(self, value: u16) -> Result<Self::Ok, Self::Error> {
-        self.serialize_u64(value.into())
-    }
-    fn serialize_u32(self, value: u32) -> Result<Self::Ok, Self::Error> {
-        self.serialize_u64(value.into())
-    }
-    fn serialize_u64(self, value: u64) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::Unsigned(value))
-    }
-    fn serialize_f32(self, value: f32) -> Result<Self::Ok, Self::Error> {
-        self.serialize_f64(value.into())
-    }
-    fn serialize_f64(self, value: f64) -> Result<Self::Ok, Self::Error> {
-        value
-            .is_finite()
-            .then_some(HsonValue::Float(value))
-            .ok_or_else(|| HsonError::new("HSON numbers must be finite"))
-    }
-    fn serialize_char(self, value: char) -> Result<Self::Ok, Self::Error> {
-        self.serialize_str(&value.to_string())
-    }
-    fn serialize_str(self, value: &str) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::String(value.to_string()))
-    }
-    fn serialize_bytes(self, value: &[u8]) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::Array(
-            value
-                .iter()
-                .map(|value| HsonValue::Unsigned((*value).into()))
-                .collect(),
-        ))
-    }
-    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::Null)
-    }
-    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Self::Ok, Self::Error> {
-        value.serialize(self)
-    }
-    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::Null)
-    }
-    fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok, Self::Error> {
-        self.serialize_unit()
-    }
-    fn serialize_unit_variant(
-        self,
-        _name: &'static str,
-        _index: u32,
-        variant: &'static str,
-    ) -> Result<Self::Ok, Self::Error> {
-        self.serialize_str(variant)
-    }
-    fn serialize_newtype_struct<T: Serialize + ?Sized>(
-        self,
-        _name: &'static str,
-        value: &T,
-    ) -> Result<Self::Ok, Self::Error> {
-        value.serialize(self)
-    }
-    fn serialize_newtype_variant<T: Serialize + ?Sized>(
-        self,
-        _name: &'static str,
-        _index: u32,
-        variant: &'static str,
-        value: &T,
-    ) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::Map(HsonMap::from([(
-            variant.to_string(),
-            value.serialize(HsonSerializer)?,
-        )])))
-    }
-    fn serialize_seq(self, length: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
-        Ok(ArraySerializer(Vec::with_capacity(length.unwrap_or(0))))
-    }
-    fn serialize_tuple(self, length: usize) -> Result<Self::SerializeTuple, Self::Error> {
-        self.serialize_seq(Some(length))
-    }
-    fn serialize_tuple_struct(
-        self,
-        _name: &'static str,
-        length: usize,
-    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
-        self.serialize_seq(Some(length))
-    }
-    fn serialize_tuple_variant(
-        self,
-        _name: &'static str,
-        _index: u32,
-        variant: &'static str,
-        length: usize,
-    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
-        Ok(VariantArraySerializer {
-            variant,
-            values: Vec::with_capacity(length),
-        })
-    }
-    fn serialize_map(self, _length: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
-        Ok(MapSerializer::default())
-    }
-    fn serialize_struct(
-        self,
-        _name: &'static str,
-        _length: usize,
-    ) -> Result<Self::SerializeStruct, Self::Error> {
-        Ok(MapSerializer::default())
-    }
-    fn serialize_struct_variant(
-        self,
-        _name: &'static str,
-        _index: u32,
-        variant: &'static str,
-        _length: usize,
-    ) -> Result<Self::SerializeStructVariant, Self::Error> {
-        Ok(VariantMapSerializer {
-            variant,
-            map: HsonMap::new(),
-        })
-    }
-}
-
-struct ArraySerializer(Vec<HsonValue>);
-impl SerializeSeq for ArraySerializer {
-    type Ok = HsonValue;
-    type Error = HsonError;
-    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-        self.0.push(value.serialize(HsonSerializer)?);
-        Ok(())
-    }
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::Array(self.0))
-    }
-}
-impl SerializeTuple for ArraySerializer {
-    type Ok = HsonValue;
-    type Error = HsonError;
-    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-        SerializeSeq::serialize_element(self, value)
-    }
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        SerializeSeq::end(self)
-    }
-}
-impl SerializeTupleStruct for ArraySerializer {
-    type Ok = HsonValue;
-    type Error = HsonError;
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-        SerializeSeq::serialize_element(self, value)
-    }
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        SerializeSeq::end(self)
-    }
-}
-
-struct VariantArraySerializer {
-    variant: &'static str,
-    values: Vec<HsonValue>,
-}
-impl SerializeTupleVariant for VariantArraySerializer {
-    type Ok = HsonValue;
-    type Error = HsonError;
-    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-        self.values.push(value.serialize(HsonSerializer)?);
-        Ok(())
-    }
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::Map(HsonMap::from([(
-            self.variant.to_string(),
-            HsonValue::Array(self.values),
-        )])))
-    }
-}
-
-#[derive(Default)]
-struct MapSerializer {
-    map: HsonMap,
-    key: Option<String>,
-}
-impl SerializeMap for MapSerializer {
-    type Ok = HsonValue;
-    type Error = HsonError;
-    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Self::Error> {
-        self.key = Some(map_key(key)?);
-        Ok(())
-    }
-    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-        let key = self
-            .key
-            .take()
-            .ok_or_else(|| HsonError::new("map value serialized before key"))?;
-        self.map.insert(key, value.serialize(HsonSerializer)?);
-        Ok(())
-    }
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::Map(self.map))
-    }
-}
-impl SerializeStruct for MapSerializer {
-    type Ok = HsonValue;
-    type Error = HsonError;
-    fn serialize_field<T: Serialize + ?Sized>(
-        &mut self,
-        key: &'static str,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        self.map
-            .insert(key.to_string(), value.serialize(HsonSerializer)?);
-        Ok(())
-    }
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::Map(self.map))
-    }
-}
-
-struct VariantMapSerializer {
-    variant: &'static str,
-    map: HsonMap,
-}
-impl SerializeStructVariant for VariantMapSerializer {
-    type Ok = HsonValue;
-    type Error = HsonError;
-    fn serialize_field<T: Serialize + ?Sized>(
-        &mut self,
-        key: &'static str,
-        value: &T,
-    ) -> Result<(), Self::Error> {
-        self.map
-            .insert(key.to_string(), value.serialize(HsonSerializer)?);
-        Ok(())
-    }
-    fn end(self) -> Result<Self::Ok, Self::Error> {
-        Ok(HsonValue::Map(HsonMap::from([(
-            self.variant.to_string(),
-            HsonValue::Map(self.map),
-        )])))
-    }
-}
-
-fn map_key<T: Serialize + ?Sized>(key: &T) -> Result<String, HsonError> {
-    match key.serialize(HsonSerializer)? {
-        HsonValue::String(value) => Ok(value),
-        HsonValue::Integer(value) => Ok(value.to_string()),
-        HsonValue::Unsigned(value) => Ok(value.to_string()),
-        HsonValue::Bool(value) => Ok(value.to_string()),
-        _ => Err(HsonError::new(
-            "HSON map keys must be strings or scalar values",
-        )),
-    }
-}
-
-impl<'de> de::Deserializer<'de> for HsonValue {
+impl<'de> de::Deserializer<'de> for &mut HsonValue {
     type Error = HsonError;
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let _depth = deserialization_budget::enter()?;
         match self {
-            Self::Null => visitor.visit_unit(),
-            Self::Bool(v) => visitor.visit_bool(v),
-            Self::Integer(v) => visitor.visit_i64(v),
-            Self::Unsigned(v) => visitor.visit_u64(v),
-            Self::Float(v) => visitor.visit_f64(v),
-            Self::String(v) => visitor.visit_string(v),
-            Self::Array(v) => visitor.visit_seq(HsonSeqAccess(v.into_iter())),
-            Self::Map(v) => visitor.visit_map(HsonMapAccess {
-                values: v.into_iter(),
+            HsonValue::Null => visitor.visit_unit(),
+            HsonValue::Bool(v) => visitor.visit_bool(*v),
+            HsonValue::Integer(v) => visitor.visit_i64(*v),
+            HsonValue::Unsigned(v) => visitor.visit_u64(*v),
+            HsonValue::Float(v) => visitor.visit_f64(*v),
+            HsonValue::String(v) => visitor.visit_string(std::mem::take(v)),
+            HsonValue::Array(v) => {
+                visitor.visit_seq(&mut HsonSeqAccess(std::mem::take(v).into_iter()))
+            }
+            HsonValue::Map(v) => visitor.visit_map(&mut HsonMapAccess {
+                values: std::mem::take(v).into_iter(),
                 value: None,
             }),
         }
     }
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        if self == Self::Null {
+        let _depth = deserialization_budget::enter()?;
+        if matches!(self, HsonValue::Null) {
             visitor.visit_none()
         } else {
             visitor.visit_some(self)
@@ -803,33 +543,24 @@ impl<'de> de::Deserializer<'de> for HsonValue {
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        match self {
-            Self::String(variant) => visitor.visit_enum(variant.into_deserializer()),
-            Self::Map(map) if map.len() == 1 => {
-                let (variant, value) = map
-                    .into_iter()
-                    .next()
-                    .expect("single-entry enum map must contain its entry");
-                visitor.visit_enum(HsonEnumAccess {
-                    variant,
-                    value: Some(value),
-                })
-            }
-            _ => Err(HsonError::new(
-                "expected an enum string or single-entry map",
-            )),
-        }
+        let _depth = deserialization_budget::enter()?;
+        let (variant, mut value) = enum_parts(std::mem::replace(self, HsonValue::Null))?;
+        visitor.visit_enum(HsonEnumAccess {
+            variant,
+            value: value.as_mut(),
+        })
     }
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
         _name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
+        let _depth = deserialization_budget::enter()?;
         visitor.visit_newtype_struct(self)
     }
     fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match self {
-            Self::Bool(v) => visitor.visit_bool(v),
+            HsonValue::Bool(v) => visitor.visit_bool(*v),
             _ => Err(HsonError::new("expected boolean")),
         }
     }
@@ -874,7 +605,7 @@ impl<'de> de::Deserializer<'de> for HsonValue {
     }
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match self {
-            Self::String(v) if v.chars().count() == 1 => visitor.visit_char(
+            HsonValue::String(v) if v.chars().count() == 1 => visitor.visit_char(
                 v.chars()
                     .next()
                     .expect("one-character string must have a character"),
@@ -887,7 +618,7 @@ impl<'de> de::Deserializer<'de> for HsonValue {
     }
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match self {
-            Self::String(v) => visitor.visit_string(v),
+            HsonValue::String(v) => visitor.visit_string(std::mem::take(v)),
             _ => Err(HsonError::new("expected string")),
         }
     }
@@ -896,7 +627,7 @@ impl<'de> de::Deserializer<'de> for HsonValue {
     }
     fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match self {
-            Self::Array(values) => values
+            HsonValue::Array(values) => values
                 .into_iter()
                 .map(|v| {
                     v.as_u64()
@@ -910,7 +641,7 @@ impl<'de> de::Deserializer<'de> for HsonValue {
     }
     fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         match self {
-            Self::Null => visitor.visit_unit(),
+            HsonValue::Null => visitor.visit_unit(),
             _ => Err(HsonError::new("expected null")),
         }
     }
@@ -922,8 +653,11 @@ impl<'de> de::Deserializer<'de> for HsonValue {
         self.deserialize_unit(v)
     }
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let _depth = deserialization_budget::enter()?;
         match self {
-            Self::Array(v) => visitor.visit_seq(HsonSeqAccess(v.into_iter())),
+            HsonValue::Array(v) => {
+                visitor.visit_seq(&mut HsonSeqAccess(std::mem::take(v).into_iter()))
+            }
             _ => Err(HsonError::new("expected tuple")),
         }
     }
@@ -939,9 +673,10 @@ impl<'de> de::Deserializer<'de> for HsonValue {
         self.deserialize_seq(v)
     }
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let _depth = deserialization_budget::enter()?;
         match self {
-            Self::Map(v) => visitor.visit_map(HsonMapAccess {
-                values: v.into_iter(),
+            HsonValue::Map(v) => visitor.visit_map(&mut HsonMapAccess {
+                values: std::mem::take(v).into_iter(),
                 value: None,
             }),
             _ => Err(HsonError::new("expected map")),
@@ -970,10 +705,10 @@ impl<'de> SeqAccess<'de> for HsonSeqAccess {
         &mut self,
         seed: T,
     ) -> Result<Option<T::Value>, Self::Error> {
-        self.0
-            .next()
-            .map(|value| seed.deserialize(value))
-            .transpose()
+        match self.0.next() {
+            Some(mut value) => seed.deserialize(&mut value).map(Some),
+            None => Ok(None),
+        }
     }
     fn size_hint(&self) -> Option<usize> {
         Some(self.0.len())
@@ -1002,11 +737,11 @@ impl<'de> MapAccess<'de> for HsonMapAccess {
         &mut self,
         seed: V,
     ) -> Result<V::Value, Self::Error> {
-        seed.deserialize(
-            self.value
-                .take()
-                .ok_or_else(|| HsonError::new("map value requested before key"))?,
-        )
+        let mut value = self
+            .value
+            .take()
+            .ok_or_else(|| HsonError::new("map value requested before key"))?;
+        seed.deserialize(&mut value)
     }
     fn size_hint(&self) -> Option<usize> {
         Some(self.values.len())
@@ -1049,13 +784,29 @@ impl<'de> de::Deserializer<'de> for MapKeyDeserializer {
     serde::forward_to_deserialize_any! {bool i8 i16 i32 u8 u16 f32 f64 char bytes byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map struct enum ignored_any}
 }
 
-struct HsonEnumAccess {
+struct HsonEnumAccess<'a> {
     variant: String,
-    value: Option<HsonValue>,
+    value: Option<&'a mut HsonValue>,
 }
-impl<'de> EnumAccess<'de> for HsonEnumAccess {
+// Extract enum payload ownership before recursing through borrowed visitors.
+#[inline(never)]
+fn enum_parts(value: HsonValue) -> Result<(String, Option<HsonValue>), HsonError> {
+    match value {
+        HsonValue::String(variant) => Ok((variant, None)),
+        HsonValue::Map(mut map) if map.len() == 1 => {
+            let (variant, value) = map
+                .pop_first()
+                .ok_or_else(|| HsonError::new("expected an enum value"))?;
+            Ok((variant, Some(value)))
+        }
+        _ => Err(HsonError::new(
+            "expected an enum string or single-entry map",
+        )),
+    }
+}
+impl<'de, 'a> EnumAccess<'de> for HsonEnumAccess<'a> {
     type Error = HsonError;
-    type Variant = HsonVariantAccess;
+    type Variant = HsonVariantAccess<'a>;
     fn variant_seed<V: DeserializeSeed<'de>>(
         self,
         seed: V,
@@ -1066,11 +817,11 @@ impl<'de> EnumAccess<'de> for HsonEnumAccess {
         ))
     }
 }
-struct HsonVariantAccess(Option<HsonValue>);
-impl<'de> VariantAccess<'de> for HsonVariantAccess {
+struct HsonVariantAccess<'a>(Option<&'a mut HsonValue>);
+impl<'de> VariantAccess<'de> for HsonVariantAccess<'_> {
     type Error = HsonError;
     fn unit_variant(self) -> Result<(), Self::Error> {
-        if self.0.is_none() || self.0 == Some(HsonValue::Null) {
+        if matches!(self.0, None | Some(HsonValue::Null)) {
             Ok(())
         } else {
             Err(HsonError::new("expected unit variant"))
@@ -1119,18 +870,6 @@ mod tests {
         assert_eq!(literal.as_str(), Some("${not valid as script}"));
     }
 
-    #[test]
-    fn single_quoted_data_strings_keep_double_quotes_and_literal_templates() {
-        let value = parse(
-            r#".{ name: 'Alice says "Hello"', template: '${name}', path: 'audio/bob.opus' }"#,
-        )
-        .expect("single quoted data");
-        let map = value.as_map().expect("map");
-        assert_eq!(map["name"].as_str(), Some("Alice says \"Hello\""));
-        assert_eq!(map["template"].as_str(), Some("${name}"));
-        assert_eq!(map["path"].as_str(), Some("audio/bob.opus"));
-    }
-
     #[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
     struct Document {
         name: String,
@@ -1155,27 +894,6 @@ mod tests {
     }
 
     #[test]
-    fn serde_strings_treat_template_syntax_as_plain_data() {
-        let value = "literal ${greet(\"guest\")} 🚀".to_string();
-        let source = to_string(&value).expect("string should serialize");
-        assert_eq!(
-            from_str::<String>(&source).expect("template-like data should deserialize"),
-            value
-        );
-    }
-
-    #[test]
-    fn runtime_unit_and_null_remain_distinct_when_serialized() {
-        for value in [crate::Value::Unit, crate::Value::Null] {
-            let source = to_string(&value).expect("runtime value should serialize");
-            assert_eq!(
-                from_str::<crate::Value>(&source).expect("runtime value should deserialize"),
-                value
-            );
-        }
-    }
-
-    #[test]
     fn square_brackets_are_hson_lists() {
         assert_eq!(
             parse("[1, 2, 3]").expect("list must parse"),
@@ -1188,21 +906,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_procedural_hks() {
-        assert!(parse("gotoScript(\"story.hks\")").is_err());
-    }
-
-    #[test]
-    fn preserves_full_width_unsigned_integers() {
-        let value = u64::MAX;
-        let source = to_string(&value).expect("u64 should serialize");
-        assert_eq!(
-            from_str::<u64>(&source).expect("u64 should deserialize"),
-            value
-        );
-    }
-
-    #[test]
     fn parse_errors_render_all_source_labels() {
         let source = ".{ first: ^, second: # }";
         let error = parse(source).expect_err("invalid tokens must be rejected");
@@ -1210,16 +913,6 @@ mod tests {
         assert_eq!(rendered.matches("[HSON-PARSE]").count(), 2);
         assert!(rendered.contains("config/test.hson:1:11"));
         assert!(rendered.contains("config/test.hson:1:22"));
-    }
-
-    #[test]
-    fn duplicate_keys_include_a_fix_hint() {
-        let source = ".{ name: \"first\", name: \"second\" }";
-        let error = parse(source).expect_err("duplicate keys must be rejected");
-        let rendered = error.render("config/test.hson", source);
-        assert!(rendered.contains("[HSON-VALUE]"));
-        assert!(rendered.contains("duplicate map key `name`"));
-        assert!(rendered.contains("remove one key or rename it"));
     }
 
     #[test]

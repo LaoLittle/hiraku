@@ -1,0 +1,266 @@
+//! Untyped facts for embeddings that choose which files to submit to the project compiler.
+//! These never grant visibility or replace the compiler's type/import checks.
+use crate::{Argument, Block, Expr, ExprKind, FunctionParameter, Program, Stmt, TypeExpr, TypeExprKind};
+use std::collections::BTreeSet;
+
+#[derive(Default)]
+pub struct SourceExports {
+    pub names: BTreeSet<String>,
+    pub members: BTreeSet<String>,
+    /// A statement can invoke this module without spelling its hook's name.
+    pub statement_hook: bool,
+}
+
+impl SourceExports {
+    pub fn collect(program: &Program) -> Self {
+        let mut exports = Self::default();
+        for stmt in &program.statements {
+            if let Some((name, true)) = crate::named::declaration(stmt) {
+                insert(&mut exports.names, name);
+                exports.statement_hook |= statement_hook(stmt);
+            }
+            if let Stmt::Extend { methods, .. } = stmt {
+                for method in methods {
+                    if let Some((name, true)) = crate::named::declaration(method) {
+                        insert(&mut exports.members, name);
+                        exports.statement_hook |= statement_hook(method);
+                    }
+                }
+            }
+        }
+        exports
+    }
+}
+
+#[derive(Default)]
+pub struct SourceReferences {
+    pub imports: Vec<(String, bool)>,
+    /// Unbound root names and qualified paths (not strings, labels, or locals).
+    pub names: BTreeSet<String>,
+    /// Receivers need not have a syntactically apparent type before inference.
+    pub members: BTreeSet<String>,
+    /// References to the watched callable or its possible unqualified import alias.
+    /// None means the first argument is dynamic, or the callable escaped as a value.
+    pub calls: BTreeSet<(String, Option<String>)>,
+}
+
+impl SourceReferences {
+    pub fn collect(program: &Program, watched: &str) -> Result<Self, &'static str> {
+        let mut walker = Walker { facts: Self::default(), scopes: vec![BTreeSet::new()], watched, interpolation_depth: 0, exhausted: false };
+        for stmt in &program.statements {
+            if let Some((name, _)) = crate::named::declaration(stmt) { walker.bind(name); }
+            if let Stmt::Import { path, wildcard, .. } = stmt {
+                walker.facts.imports.push((path.join("."), *wildcard));
+            }
+        }
+        for stmt in &program.statements { walker.statement(stmt); }
+        if walker.exhausted { Err("string interpolation depth budget exceeded") } else { Ok(walker.facts) }
+    }
+}
+
+fn statement_hook(stmt: &Stmt) -> bool {
+    matches!(stmt, Stmt::Function { attributes, .. } if attributes.iter().any(|a| a.name == "statementCommit"))
+}
+
+fn insert(set: &mut BTreeSet<String>, name: &str) {
+    if !set.contains(name) { set.insert(name.to_owned()); }
+}
+
+struct Walker<'a> {
+    facts: SourceReferences,
+    scopes: Vec<BTreeSet<String>>,
+    watched: &'a str,
+    interpolation_depth: usize,
+    exhausted: bool,
+}
+
+impl Walker<'_> {
+    fn bind(&mut self, name: &str) { insert(self.scopes.last_mut().unwrap(), name); }
+
+    fn free(&self, path: &str) -> bool {
+        let root = path.split('.').next().unwrap_or(path);
+        !self.scopes.iter().rev().any(|scope| scope.contains(root))
+    }
+
+    fn name(&mut self, name: &str) {
+        if self.free(name) { insert(&mut self.facts.names, name); }
+    }
+
+    fn block(&mut self, block: &Block) {
+        self.scopes.push(BTreeSet::new());
+        for stmt in &block.statements { self.statement(stmt); }
+        self.scopes.pop();
+    }
+
+    fn parameters(&mut self, parameters: &[FunctionParameter]) {
+        for parameter in parameters {
+            if let Some(ty) = &parameter.ty { self.ty(ty); }
+            self.bind(&parameter.name);
+        }
+    }
+
+    fn statement(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Import { .. } => {}
+            Stmt::Return { value, .. } => if let Some(value) = value { self.expr(value); },
+            Stmt::Let { name, type_annotation, value, .. } => {
+                if let Some(ty) = type_annotation { self.ty(ty); }
+                self.expr(value);
+                self.bind(name);
+            }
+            Stmt::Global { type_annotation, value, .. } => {
+                if let Some(ty) = type_annotation { self.ty(ty); }
+                if let Some(value) = value { self.expr(value); }
+            }
+            Stmt::Function { parameters, type_parameters, bounds, return_type, body, .. } => {
+                self.scopes.push(type_parameters.iter().cloned().collect());
+                for bound in bounds { self.ty(&bound.protocol); }
+                self.parameters(parameters);
+                if let Some(ty) = return_type { self.ty(ty); }
+                self.block(body);
+                self.scopes.pop();
+            }
+            Stmt::Struct { ty, type_parameters, .. } | Stmt::TypeAlias { ty, type_parameters, .. } => {
+                self.scopes.push(type_parameters.iter().cloned().collect());
+                self.ty(ty);
+                self.scopes.pop();
+            }
+            Stmt::Enum { variants, type_parameters, .. } => {
+                self.scopes.push(type_parameters.iter().cloned().collect());
+                for variant in variants { for field in &variant.fields { self.ty(field); } }
+                self.scopes.pop();
+            }
+            Stmt::Extend { target, protocol, methods, .. } => {
+                self.ty(target);
+                if let Some(ty) = protocol { self.ty(ty); }
+                for method in methods { self.statement(method); }
+            }
+            Stmt::Protocol { methods, type_parameters, .. } => {
+                self.scopes.push(type_parameters.iter().cloned().collect());
+                for method in methods { self.statement(method); }
+                self.scopes.pop();
+            }
+            Stmt::Property { ty, getter, setter, instance, .. } => {
+                self.ty(ty);
+                self.scopes.push(BTreeSet::new());
+                if *instance { self.bind("self"); }
+                self.block(getter);
+                if let Some((name, block)) = setter { self.bind(name); self.block(block); }
+                self.scopes.pop();
+            }
+            Stmt::If { condition, then_block, else_block, .. } => {
+                self.expr(condition); self.block(then_block);
+                if let Some(block) = else_block { self.block(block); }
+            }
+            Stmt::While { condition, body, .. } => { self.expr(condition); self.block(body); }
+            Stmt::Assign { target, value, .. } => { self.expr(target); self.expr(value); }
+            Stmt::Expr(expr) => self.expr(expr),
+        }
+    }
+
+    fn ty(&mut self, ty: &TypeExpr) {
+        match &ty.kind {
+            TypeExprKind::Unit => {}
+            TypeExprKind::Named(name) => self.name(name),
+            TypeExprKind::Member { object, .. } => {
+                if let Some(path) = crate::named::type_path(ty) { self.name(&path); } else { self.ty(object); }
+            }
+            TypeExprKind::Applied { name, arguments } => {
+                self.name(name);
+                for arg in arguments { self.ty(arg); }
+            }
+            TypeExprKind::Qualified { owner, protocol } => { self.ty(owner); self.ty(protocol); }
+            TypeExprKind::Binding(ty) | TypeExprKind::List(ty) | TypeExprKind::Nullable(ty) => self.ty(ty),
+            TypeExprKind::Tuple(items) | TypeExprKind::Union(items) => for item in items { self.ty(item); },
+            TypeExprKind::Function { parameters, result } => {
+                for ty in parameters { self.ty(ty); }
+                self.ty(result);
+            }
+            TypeExprKind::Record(fields) => for field in fields { self.ty(&field.ty); },
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) { self.use_expr(expr, None); }
+
+    fn use_expr(&mut self, expr: &Expr, arguments: Option<&[Argument]>) {
+        match &expr.kind {
+            ExprKind::Ident(name) => { self.reference(name, arguments); }
+            ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
+                if let Some(path) = crate::named::expression_path(expr) {
+                    for member in path.split('.').skip(1) { insert(&mut self.facts.members, member); }
+                    self.reference(&path, arguments);
+                } else {
+                    insert(&mut self.facts.members, name);
+                    self.expr(object);
+                }
+            }
+            ExprKind::Symbol(name) => insert(&mut self.facts.members, name),
+            ExprKind::String { value: text, env, .. } => {
+                for reference in env { self.expr(&reference.value); }
+                let mut rest = text.as_str();
+                while let Some((_, tail)) = rest.split_once("${") {
+                    if self.interpolation_depth >= crate::limits::MAX_SYNTAX_DEPTH {
+                        self.exhausted = true;
+                        break;
+                    }
+                    let Some(end) = crate::template::expression_end(tail) else { break; };
+                    if let Ok(program) = crate::parse::parse_interpolation(&tail[..end], expr.span)
+                        && let [Stmt::Expr(inner)] = program.statements.as_slice()
+                    {
+                        self.interpolation_depth += 1;
+                        self.expr(inner);
+                        self.interpolation_depth -= 1;
+                    }
+                    rest = &tail[end + 1..];
+                }
+            }
+            ExprKind::Call { callee, type_arguments, arguments, trailing_block } => {
+                self.use_expr(callee, Some(arguments));
+                for ty in type_arguments { self.ty(ty); }
+                for arg in arguments { self.expr(&arg.value); }
+                if let Some(block) = trailing_block { self.block(block); }
+            }
+            ExprKind::Cast { value, ty, .. } => { self.ty(ty); self.expr(value); }
+            ExprKind::Binding(x) | ExprKind::UnaryMinus(x) | ExprKind::Not(x) | ExprKind::NonNull(x) => self.expr(x),
+            ExprKind::Elvis { value, fallback } => { self.expr(value); self.expr(fallback); }
+            ExprKind::Binary { left, op, right } => {
+                if let Some((_, method)) = crate::intrinsics::binary_protocol(*op) { insert(&mut self.facts.members, method); }
+                self.expr(left); self.expr(right);
+            }
+            ExprKind::Tuple(values) | ExprKind::List(values) => for value in values { self.expr(value); },
+            ExprKind::TypedStructLiteral { type_name, fields } => {
+                self.name(type_name);
+                for field in fields { self.expr(&field.value); }
+            }
+            ExprKind::StructLiteral(fields) => for field in fields { self.expr(&field.value); },
+            ExprKind::Block(block) => self.block(block),
+            ExprKind::Lambda { parameters, body } => {
+                self.scopes.push(BTreeSet::new());
+                self.parameters(parameters); self.block(body);
+                self.scopes.pop();
+            }
+            ExprKind::When { value, arms } => {
+                self.expr(value);
+                for arm in arms {
+                    self.scopes.push(arm.bindings.iter().cloned().collect());
+                    self.block(&arm.body);
+                    self.scopes.pop();
+                }
+            }
+            ExprKind::Unit | ExprKind::Null | ExprKind::Ellipsis | ExprKind::Integer(_) | ExprKind::Bool(_)
+                | ExprKind::Duration(_) | ExprKind::Number { .. } => {}
+        }
+    }
+
+    fn reference(&mut self, name: &str, arguments: Option<&[Argument]>) {
+        if !self.free(name) { return; }
+        insert(&mut self.facts.names, name);
+        if name == self.watched || self.watched.rsplit_once('.').is_some_and(|(_, short)| short == name) {
+            let literal = arguments.and_then(|args| args.first()).and_then(|arg| match &arg.value.kind {
+                ExprKind::String { value: text, .. } if !text.contains("${") => Some(text.clone()),
+                _ => None,
+            });
+            self.facts.calls.insert((name.to_owned(), literal));
+        }
+    }
+}

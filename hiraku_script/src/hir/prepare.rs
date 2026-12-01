@@ -10,41 +10,69 @@ mod protocols;
 #[path = "type_context.rs"]
 mod type_context;
 
-pub(super) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
-    static CORE: std::sync::OnceLock<Program> = std::sync::OnceLock::new();
-    let core = CORE.get_or_init(|| {
+pub(crate) fn admit_native_symbols<'a>(
+    program: &Program,
+    manifest: &'a crate::BuiltinManifest,
+    base: &crate::SymbolManifest,
+) -> (
+    std::borrow::Cow<'a, crate::BuiltinManifest>,
+    crate::SymbolInterner,
+) {
+    let mut symbols =
+        crate::SymbolInterner::from_manifest(super::normalize_program_symbols(program, Some(base)))
+            .expect("project symbols are unique");
+    let manifest = manifest.admit_symbols(&mut symbols);
+    (manifest, symbols)
+}
+
+pub(crate) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
+    crate::ast::admit_program(source).map_err(|error| {
+        vec![LoweringError {
+            message: error.message,
+            span: error.span,
+        }]
+    })?;
+    static CORE: std::sync::LazyLock<Program> = std::sync::LazyLock::new(|| {
         crate::parse_program(include_str!("../std/core.hks"))
             .expect("the bundled script core library must parse")
     });
-    let source = protocols::resolve(source, core)?;
+    let work = std::cell::Cell::new(0);
+    let source = protocols::resolve(source, &CORE, &work)?;
     let source = &source;
-    static NORMALIZED_CORE: std::sync::OnceLock<Program> = std::sync::OnceLock::new();
-    let core = NORMALIZED_CORE.get_or_init(|| {
+    static NORMALIZED_CORE: std::sync::LazyLock<Program> = std::sync::LazyLock::new(|| {
         protocols::resolve(
-            core,
+            &CORE,
             &Program {
+                module: None,
                 statements: Vec::new(),
                 warnings: Vec::new(),
             },
+            &std::cell::Cell::new(0),
         )
         .expect("bundled standard library protocol implementations must be valid")
     });
+    let core = &*NORMALIZED_CORE;
     // Import only referenced standard declarations and their dependencies. The
     // resulting bytecode remains self-contained without copying unused helpers.
     let mut needed = crate::normalize_program_symbols(source, None)
         .symbols()
         .iter()
-        .cloned()
+        .map(|name| crate::symbol::SymbolName(name.clone()))
         .collect::<std::collections::BTreeSet<_>>();
     // Optional is also referenced by nullable syntax and native Option<T>
     // signatures, which need not contain its source-level name.
-    needed.insert("Optional".to_string());
+    needed.insert(crate::symbol::SymbolName(std::sync::Arc::new(
+        "Optional".to_owned(),
+    )));
     let mut selected = std::collections::BTreeSet::new();
     let declared = source
         .statements
         .iter()
         .filter_map(|statement| match statement {
-            Stmt::Function { name, .. } => Some(name.as_str()),
+            Stmt::Function { name, .. }
+            | Stmt::Enum { name, .. }
+            | Stmt::Struct { name, .. }
+            | Stmt::TypeAlias { name, .. } => Some(name.as_str()),
             _ => None,
         })
         .collect::<std::collections::BTreeSet<_>>();
@@ -54,15 +82,17 @@ pub(super) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
             let referenced = match declaration {
                 Stmt::Enum { name, .. }
                 | Stmt::TypeAlias { name, .. }
-                | Stmt::Struct { name, .. } => needed.contains(name),
+                | Stmt::Struct { name, .. } => {
+                    needed.contains(name.as_str()) && !declared.contains(name.as_str())
+                }
                 Stmt::Function { name, .. } => {
-                    needed.contains(name) && !declared.contains(name.as_str())
+                    needed.contains(name.as_str()) && !declared.contains(name.as_str())
                 }
                 Stmt::Extend { methods, .. } => methods.iter().any(|method| {
                     let Stmt::Function { name, .. } = method else {
                         return false;
                     };
-                    needed.contains(name)
+                    needed.contains(name.as_str())
                         || name
                             .strip_prefix("protocol#")
                             .and_then(|name| name.split_once('#'))
@@ -72,6 +102,7 @@ pub(super) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
             };
             if referenced && selected.insert(index) {
                 let unit = Program {
+                    module: None,
                     statements: vec![declaration.clone()],
                     warnings: Vec::new(),
                 };
@@ -79,7 +110,7 @@ pub(super) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
                     crate::normalize_program_symbols(&unit, None)
                         .symbols()
                         .iter()
-                        .cloned(),
+                        .map(|name| crate::symbol::SymbolName(name.clone())),
                 );
                 changed = true;
             }
@@ -137,11 +168,28 @@ pub(super) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
             });
             continue;
         };
+        let stem = source
+            .module
+            .as_ref()
+            .filter(|module| {
+                !trusted
+                    && !owner
+                        .strip_prefix(&module.name)
+                        .is_some_and(|suffix| suffix.starts_with('.'))
+            })
+            .map(|module| format!("{}.__extend#{owner}", module.name));
+        let stem = stem.as_deref().unwrap_or(owner);
         let mut constant_values = std::collections::BTreeMap::new();
         for method in methods {
+            let context = match type_context::TypeContext::new(target, None, &work) {
+                Ok(context) => context,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
+            };
             let mut normalized = method.clone();
-            type_context::TypeContext::new(target.clone(), None)
-                .statement(&mut normalized, &mut errors);
+            context.statement(&mut normalized, &mut errors);
             let method = &normalized;
             if let Stmt::Let {
                 mutable: false,
@@ -152,7 +200,7 @@ pub(super) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
                 ..
             } = method
             {
-                let value = match constants::evaluate(value, &constant_values) {
+                let value = match constants::evaluate(value, &constant_values, &work) {
                     Ok(value) => value,
                     Err(error) => {
                         errors.push(error);
@@ -163,7 +211,7 @@ pub(super) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
                 // A private global gives the constant one identity per runtime.
                 // Declare its slot here, but initialize it lazily in the getter:
                 // linked callers need not execute this module's entry first.
-                let storage = format!("{owner}::static#{name}");
+                let storage = format!("{stem}::static#{name}");
                 statements.push(Stmt::Global {
                     mutable: false,
                     name: storage.clone(),
@@ -175,7 +223,7 @@ pub(super) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
                     attributes: Vec::new(),
                     compiler_intrinsics: trusted,
                     exported: false,
-                    name: format!("{owner}::get#{name}"),
+                    name: format!("{stem}::get#{name}"),
                     type_parameters: Vec::new(),
                     bounds: Vec::new(),
                     witnesses: Vec::new(),
@@ -220,7 +268,7 @@ pub(super) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
                     attributes: Vec::new(),
                     compiler_intrinsics: trusted,
                     exported: *exported,
-                    name: format!("{owner}::get#{name}"),
+                    name: format!("{stem}::get#{name}"),
                     type_parameters: Vec::new(),
                     bounds: Vec::new(),
                     witnesses: Vec::new(),
@@ -238,7 +286,7 @@ pub(super) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
                         attributes: Vec::new(),
                         compiler_intrinsics: trusted,
                         exported: *exported,
-                        name: format!("{owner}::set#{name}"),
+                        name: format!("{stem}::set#{name}"),
                         type_parameters: Vec::new(),
                         bounds: Vec::new(),
                         witnesses: Vec::new(),
@@ -288,7 +336,7 @@ pub(super) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
             if has_self {
                 parameters[0].ty = Some(target.clone());
             }
-            *name = format!("{owner}::{name}");
+            *name = format!("{stem}::{name}");
             if let Stmt::Function {
                 compiler_intrinsics,
                 ..
@@ -302,8 +350,61 @@ pub(super) fn prepare(source: &Program) -> Result<Program, Vec<LoweringError>> {
     if !errors.is_empty() {
         return Err(errors);
     }
-    Ok(Program {
+    let program = Program {
+        module: source.module.clone(),
         statements,
         warnings: source.warnings.clone(),
-    })
+    };
+    crate::ast::admit_program(&program).map_err(|error| {
+        vec![LoweringError {
+            message: error.message,
+            span: error.span,
+        }]
+    })?;
+    Ok(program)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_extensions_namespace_generated_names_but_not_receiver_types() {
+        for module in ["first", "second"] {
+            let source = crate::parse_program(&format!(
+                "module {module}\nextend Int {{ let zero: Int = 0\nfn identity(self) {{ self }} }}"
+            ))
+            .unwrap();
+            let prepared = prepare(&source).unwrap();
+            let method = format!("{module}.__extend#Int::identity");
+            assert!(prepared.statements.iter().any(|statement| matches!(
+                statement,
+                Stmt::Function { name, parameters, .. }
+                    if name == &method && matches!(
+                        parameters[0].ty.as_ref().map(|ty| &ty.kind),
+                        Some(TypeExprKind::Named(owner)) if owner == "Int"
+                    )
+            )));
+            let storage = format!("{module}.__extend#Int::static#zero");
+            assert!(prepared.statements.iter().any(|statement| matches!(
+                statement, Stmt::Global { name, .. } if name == &storage
+            )));
+            assert!(!prepared.statements.iter().any(|statement| matches!(
+                statement,
+                Stmt::Function { name, compiler_intrinsics: true, .. }
+                    if name.contains(".__extend#")
+            )));
+        }
+        let mut source =
+            crate::parse_program("module own\nextend Local { fn identity(self) { self } }")
+                .unwrap();
+        let Stmt::Extend { target, .. } = &mut source.statements[0] else {
+            panic!("expected extension");
+        };
+        target.kind = TypeExprKind::Named("own.Local".into());
+        let prepared = prepare(&source).unwrap();
+        assert!(prepared.statements.iter().any(|statement| matches!(
+            statement, Stmt::Function { name, .. } if name == "own.Local::identity"
+        )));
+    }
 }

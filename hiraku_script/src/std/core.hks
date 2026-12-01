@@ -106,7 +106,7 @@ enum Optional<T> {
     none,
 }
 
-enum Result<T, E> {
+global enum Result<T, E> {
     success(T),
     error(E),
 }
@@ -143,6 +143,71 @@ extend Bool {
 
 extend String {
     fn toString(self) -> String { self }
+}
+
+extend Duration {
+    @inline
+    fn toString(self) -> String { intrinsics.toString(self) }
+}
+
+extend Duration: Negate {
+    type Output = Duration
+    @inline
+    fn negate(self) -> Output { intrinsics.duration.negate(self) }
+}
+
+extend Duration: Add<Duration> {
+    type Output = Duration
+    @inline
+    fn add(self, rhs: Duration) -> Output { intrinsics.duration.add(self, rhs) }
+}
+
+extend Duration: Subtract<Duration> {
+    type Output = Duration
+    @inline
+    fn subtract(self, rhs: Duration) -> Output { intrinsics.duration.subtract(self, rhs) }
+}
+
+extend Duration: Divide<Duration> {
+    type Output = Float
+    @inline
+    fn divide(self, rhs: Duration) -> Output { intrinsics.duration.divide(self, rhs) }
+}
+
+extend Duration: Equal<Duration> {
+    type Output = Bool
+    @inline
+    fn equal(self, rhs: Duration) -> Output { intrinsics.duration.equal(self, rhs) }
+}
+
+extend Duration: NotEqual<Duration> {
+    type Output = Bool
+    @inline
+    fn notEqual(self, rhs: Duration) -> Output { intrinsics.duration.notEqual(self, rhs) }
+}
+
+extend Duration: Less<Duration> {
+    type Output = Bool
+    @inline
+    fn less(self, rhs: Duration) -> Output { intrinsics.duration.less(self, rhs) }
+}
+
+extend Duration: LessEqual<Duration> {
+    type Output = Bool
+    @inline
+    fn lessEqual(self, rhs: Duration) -> Output { intrinsics.duration.lessEqual(self, rhs) }
+}
+
+extend Duration: Greater<Duration> {
+    type Output = Bool
+    @inline
+    fn greater(self, rhs: Duration) -> Output { intrinsics.duration.greater(self, rhs) }
+}
+
+extend Duration: GreaterEqual<Duration> {
+    type Output = Bool
+    @inline
+    fn greaterEqual(self, rhs: Duration) -> Output { intrinsics.duration.greaterEqual(self, rhs) }
 }
 
 // Primitive operator contracts. Implementations remain script-owned.

@@ -1,7 +1,8 @@
 //! Conservative, bounded inlining of annotated straight-line value functions.
 //! Argument evaluation stays in the caller; only already-computed registers
 //! are substituted. Unsupported bodies retain an ordinary call.
-use super::*;
+use super::{MirProgram, MirFunction, MirInstruction, MirTerminator, VirtualRegister};
+use crate::{HirProgram, ResolvedFunction};
 use std::collections::BTreeMap;
 
 pub(super) fn run(program: &mut MirProgram, hir: &HirProgram<'_>) {
@@ -49,7 +50,8 @@ fn eligible(function: &MirFunction) -> bool {
             | MirInstruction::Move { .. }
             | MirInstruction::UnaryMinus { .. }
             | MirInstruction::Binary { .. }
-            | MirInstruction::ToString { .. } => true,
+            | MirInstruction::ToString { .. }
+            | MirInstruction::JoinStrings { .. } => true,
             _ => false,
         })
 }
@@ -117,6 +119,10 @@ fn rewrite(caller: &mut MirFunction, candidates: &BTreeMap<crate::HirFunctionId,
                     MirInstruction::ToString { dst, value } => MirInstruction::ToString {
                         dst: reg(*dst),
                         value: reg(*value),
+                    },
+                    MirInstruction::JoinStrings { dst, values } => MirInstruction::JoinStrings {
+                        dst: reg(*dst),
+                        values: values.iter().map(|value| reg(*value)).collect(),
                     },
                     MirInstruction::Binary {
                         dst,

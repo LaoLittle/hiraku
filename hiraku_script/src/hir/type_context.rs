@@ -3,11 +3,13 @@ use super::LoweringError;
 use crate::{Block, Expr, ExprKind, Stmt, TypeExpr, TypeExprKind};
 use std::collections::BTreeMap;
 
-pub(super) struct TypeContext {
-    pub aliases: BTreeMap<String, TypeExpr>,
-    pub associated: BTreeMap<String, TypeExpr>,
-    pub owner: TypeExpr,
-    pub protocol: Option<TypeExpr>,
+pub(crate) struct TypeContext<'budget> {
+    pub(crate) aliases: BTreeMap<String, TypeExpr>,
+    pub(crate) associated: BTreeMap<String, TypeExpr>,
+    pub(crate) owner: TypeExpr,
+    pub(crate) protocol: Option<TypeExpr>,
+    work: &'budget std::cell::Cell<usize>,
+    depth: std::cell::Cell<usize>,
 }
 
 #[cfg(test)]
@@ -23,7 +25,8 @@ mod tests {
 
     #[test]
     fn self_retains_conformance_until_member_projection_is_resolved() {
-        let mut context = TypeContext::new(named("Item"), Some(named("Notify")));
+        let work = std::cell::Cell::new(0);
+        let mut context = TypeContext::new(&named("Item"), Some(&named("Notify")), &work).expect("admitted context");
         assert!(matches!(
             context.aliases["Self"].kind,
             TypeExprKind::Qualified { .. }
@@ -54,10 +57,25 @@ mod tests {
     }
 }
 
-impl TypeContext {
-    pub fn new(owner: TypeExpr, protocol: Option<TypeExpr>) -> Self {
+impl<'budget> TypeContext<'budget> {
+    pub(crate) fn new(owner: &TypeExpr, protocol: Option<&TypeExpr>, work: &'budget std::cell::Cell<usize>) -> Result<Self, LoweringError> {
+        let mut context = Self {
+            aliases: BTreeMap::new(),
+            associated: BTreeMap::new(),
+            owner: TypeExpr { kind: TypeExprKind::Unit, span: owner.span },
+            protocol: None,
+            work,
+            depth: std::cell::Cell::new(0),
+        };
+        for _ in 0..2 {
+            if !context.charge_type(owner, usize::from(protocol.is_some()))
+                || protocol.is_some_and(|protocol| !context.charge_type(protocol, 1))
+            {
+                return Err(LoweringError { message: "compiler type normalization budget exceeded".into(), span: owner.span });
+            }
+        }
         let view = TypeExpr {
-            kind: protocol.as_ref().map_or_else(
+            kind: protocol.map_or_else(
                 || owner.kind.clone(),
                 |protocol| TypeExprKind::Qualified {
                     owner: Box::new(owner.clone()),
@@ -66,15 +84,13 @@ impl TypeContext {
             ),
             span: owner.span,
         };
-        Self {
-            aliases: BTreeMap::from([("Self".into(), view)]),
-            associated: BTreeMap::new(),
-            owner,
-            protocol,
-        }
+        context.aliases.insert("Self".into(), view);
+        context.owner = owner.clone();
+        context.protocol = protocol.cloned();
+        Ok(context)
     }
 
-    pub fn resolve(&self, ty: &TypeExpr, errors: &mut Vec<LoweringError>) -> TypeExpr {
+    pub(crate) fn resolve(&self, ty: &TypeExpr, errors: &mut Vec<LoweringError>) -> TypeExpr {
         self.normalize(ty, &mut Vec::new(), errors, false)
     }
 
@@ -85,7 +101,64 @@ impl TypeContext {
         errors: &mut Vec<LoweringError>,
         keep_view: bool,
     ) -> TypeExpr {
+        if self.depth.get() >= crate::limits::MAX_SYNTAX_DEPTH
+            || !self.charge_type(ty, self.depth.get())
+        {
+            errors.push(LoweringError { message: "compiler type normalization budget exceeded".into(), span: ty.span });
+            return TypeExpr { kind: TypeExprKind::Unit, span: ty.span };
+        }
+        self.depth.set(self.depth.get() + 1);
+        let result = self.normalize_inner(ty, active, errors, keep_view);
+        self.depth.set(self.depth.get() - 1);
+        result
+    }
+
+    fn charge_type(&self, ty: &TypeExpr, depth: usize) -> bool {
+        let mut pending = vec![(ty, depth)];
+        while let Some((ty, depth)) = pending.pop() {
+            if depth >= crate::limits::MAX_SYNTAX_DEPTH || self.work.get() >= crate::limits::MAX_TYPE_WORK { return false; }
+            let (children, bytes) = match &ty.kind {
+                TypeExprKind::Named(name) => (0, name.len()),
+                TypeExprKind::Applied { name, arguments } => (arguments.len(), name.len()),
+                TypeExprKind::Member { name, .. } => (1, name.len()),
+                TypeExprKind::Qualified { .. } => (2, 0),
+                TypeExprKind::Tuple(types) | TypeExprKind::Union(types) => (types.len(), 0),
+                TypeExprKind::Function { parameters, .. } => (parameters.len().saturating_add(1), 0),
+                TypeExprKind::Nullable(_) | TypeExprKind::List(_) | TypeExprKind::Binding(_) => (1, 0),
+                TypeExprKind::Record(fields) => (fields.len(), fields.iter().fold(0usize, |bytes, field| bytes.saturating_add(field.name.len()))),
+                TypeExprKind::Unit => (0, 0),
+            };
+            let cost = bytes.saturating_add(1);
+            if children.saturating_add(cost) > crate::limits::MAX_TYPE_WORK.saturating_sub(self.work.get()).saturating_sub(pending.len()) { return false; }
+            self.work.set(self.work.get() + cost);
+            let next = depth + 1;
+            match &ty.kind {
+                TypeExprKind::Member { object, .. } => pending.push((object, next)),
+                TypeExprKind::Qualified { owner, protocol } => { pending.push((owner, next)); pending.push((protocol, next)); }
+                TypeExprKind::Tuple(types) | TypeExprKind::Union(types) | TypeExprKind::Applied { arguments: types, .. } => pending.extend(types.iter().map(|ty| (ty, next))),
+                TypeExprKind::Function { parameters, result } => { pending.extend(parameters.iter().map(|ty| (ty, next))); pending.push((result, next)); }
+                TypeExprKind::Nullable(ty) | TypeExprKind::List(ty) | TypeExprKind::Binding(ty) => pending.push((ty, next)),
+                TypeExprKind::Record(fields) => pending.extend(fields.iter().map(|field| (&field.ty, next))),
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn normalize_inner(
+        &self,
+        ty: &TypeExpr,
+        active: &mut Vec<String>,
+        errors: &mut Vec<LoweringError>,
+        keep_view: bool,
+    ) -> TypeExpr {
         if let TypeExprKind::Named(name) = &ty.kind {
+            if let Some(replacement) = self.aliases.get(name)
+                && !self.charge_type(replacement, self.depth.get())
+            {
+                errors.push(LoweringError { message: "compiler type normalization budget exceeded".into(), span: ty.span });
+                return TypeExpr { kind: TypeExprKind::Unit, span: ty.span };
+            }
             let replacement = self.aliases.get(name).cloned().or_else(|| {
                 self.associated.contains_key(name).then(|| TypeExpr {
                     kind: TypeExprKind::Member {
@@ -166,6 +239,7 @@ impl TypeContext {
                 return self.normalize(owner, active, errors, false);
             }
             TypeExprKind::Tuple(types)
+            | TypeExprKind::Union(types)
             | TypeExprKind::Applied {
                 arguments: types, ..
             } => {
@@ -194,13 +268,13 @@ impl TypeContext {
         result
     }
 
-    pub fn block(&self, block: &mut Block, errors: &mut Vec<LoweringError>) {
+    pub(crate) fn block(&self, block: &mut Block, errors: &mut Vec<LoweringError>) {
         for statement in &mut block.statements {
             self.statement(statement, errors);
         }
     }
 
-    pub fn statement(&self, statement: &mut Stmt, errors: &mut Vec<LoweringError>) {
+    pub(crate) fn statement(&self, statement: &mut Stmt, errors: &mut Vec<LoweringError>) {
         match statement {
             Stmt::Function {
                 parameters,

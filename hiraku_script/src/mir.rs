@@ -76,6 +76,7 @@ pub enum MirInstruction {
         object: VirtualRegister,
         member: SymbolId,
         safe: bool,
+        optional_field: bool,
     },
     SetMember {
         dst: VirtualRegister,
@@ -114,6 +115,17 @@ pub enum MirInstruction {
     MakeList {
         dst: VirtualRegister,
         values: Vec<VirtualRegister>,
+    },
+    JoinStrings {
+        dst: VirtualRegister,
+        values: Vec<VirtualRegister>,
+    },
+    /// Translatable rich text with its `#env` paths read at this point.
+    MakeTextTemplate {
+        dst: VirtualRegister,
+        source: String,
+        id: Option<String>,
+        captures: Vec<(String, VirtualRegister)>,
     },
     Move {
         dst: VirtualRegister,
@@ -181,6 +193,8 @@ impl MirInstruction {
             | Self::Binary { dst, .. }
             | Self::MakeTuple { dst, .. }
             | Self::MakeList { dst, .. }
+            | Self::JoinStrings { dst, .. }
+            | Self::MakeTextTemplate { dst, .. }
             | Self::Move { dst, .. }
             | Self::IsVariant { dst, .. }
             | Self::VariantField { dst, .. }
@@ -220,8 +234,12 @@ impl MirInstruction {
             Self::Binary { left, right, .. } => vec![*left, *right],
             Self::MakeVariant { values, .. }
             | Self::MakeTuple { values, .. }
-            | Self::MakeList { values, .. } => values.clone(),
+            | Self::MakeList { values, .. }
+            | Self::JoinStrings { values, .. } => values.clone(),
             Self::MakeMap { fields, .. } => fields.iter().map(|(_, value)| *value).collect(),
+            Self::MakeTextTemplate { captures, .. } => {
+                captures.iter().map(|(_, value)| *value).collect()
+            }
             Self::Call {
                 receiver,
                 dynamic_callee,
@@ -242,6 +260,7 @@ impl MirInstruction {
 pub enum MirConstant {
     Int(i64),
     UInt(u64),
+    Duration(crate::ScriptDuration),
     Uninitialized,
     Null,
     Ellipsis,
@@ -249,7 +268,6 @@ pub enum MirConstant {
     Number(f64),
     Percent(f64),
     String(String),
-    TextTemplate(String),
     Symbol(SymbolId),
     Selector(SymbolId),
     Function(ResolvedFunction),
@@ -567,7 +585,12 @@ impl<'types> MirBuilder<'types> {
                 self.push(MirInstruction::Statement {
                     span: statement.span,
                     value,
-                    string: matches!(expression.kind, HirExprKind::Literal(HirLiteral::String(_))),
+                    string: matches!(
+                        expression.kind,
+                        HirExprKind::Literal(HirLiteral::String(_))
+                            | HirExprKind::JoinStrings(_)
+                            | HirExprKind::TextTemplate { .. }
+                    ),
                     emit_value: true,
                 });
                 Some(value)
@@ -751,6 +774,7 @@ impl<'types> MirBuilder<'types> {
             HirExprKind::Literal(literal) => Some(self.constant(match literal {
                 HirLiteral::Int(value) => MirConstant::Int(value),
                 HirLiteral::UInt(value) => MirConstant::UInt(value),
+                HirLiteral::Duration(value) => MirConstant::Duration(value),
                 HirLiteral::Unit => MirConstant::Unit,
                 HirLiteral::Null => MirConstant::Null,
                 HirLiteral::Ellipsis => MirConstant::Ellipsis,
@@ -764,7 +788,6 @@ impl<'types> MirBuilder<'types> {
                     unit: NumberUnit::Percent,
                 } => MirConstant::Percent(value),
                 HirLiteral::String(value) => MirConstant::String(value.to_string()),
-                HirLiteral::TextTemplate(value) => MirConstant::TextTemplate(value.to_string()),
             })),
             HirExprKind::Local(local) => {
                 let dst = self.register();
@@ -788,6 +811,7 @@ impl<'types> MirBuilder<'types> {
                 object,
                 member,
                 safe,
+                optional_field,
             } => {
                 let object = self.lower_expression(object, errors)?;
                 let dst = self.register();
@@ -796,6 +820,7 @@ impl<'types> MirBuilder<'types> {
                     object,
                     member,
                     safe,
+                    optional_field,
                 });
                 Some(dst)
             }
@@ -966,6 +991,35 @@ impl<'types> MirBuilder<'types> {
                 });
                 Some(dst)
             }
+            HirExprKind::JoinStrings(pieces) => {
+                let values = pieces.iter()
+                    .map(|piece| self.lower_expression(piece, errors))
+                    .collect::<Option<Vec<_>>>()?;
+                let dst = self.register();
+                self.push(MirInstruction::JoinStrings { dst, values });
+                Some(dst)
+            }
+            HirExprKind::TextTemplate {
+                source,
+                id,
+                captures,
+            } => {
+                let captures = captures
+                    .iter()
+                    .map(|(path, value)| {
+                        self.lower_expression(value, errors)
+                            .map(|value| ((*path).to_owned(), value))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let dst = self.register();
+                self.push(MirInstruction::MakeTextTemplate {
+                    dst,
+                    source: source.to_owned(),
+                    id: id.map(str::to_owned),
+                    captures,
+                });
+                Some(dst)
+            }
             HirExprKind::Binary { left, op, right } => {
                 let left = self.lower_expression(left, errors)?;
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
@@ -1084,6 +1138,7 @@ impl<'types> MirBuilder<'types> {
                     object,
                     member,
                     safe: false,
+                    optional_field: false,
                 });
                 dst
             }

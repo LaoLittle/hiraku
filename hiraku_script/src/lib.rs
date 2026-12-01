@@ -49,19 +49,34 @@
 //! host values to `Vm::collect_objects`; linked execution also collects at
 //! allocation thresholds because its host boundary exports owned values.
 //!
+//! Linked modules address one canonical [`GlobalFrame`]. Embeddings move both
+//! globals and the object heap into the active VM and back on every exit path.
+//! Save session globals once, root them during collection, and use
+//! [`GlobalRevision`] to invalidate views without exporting the whole model.
+//!
+//! A leading `module name` declares an importable, once-per-session library.
+//! `import name` enables qualified exports; `import name.*` enables lexical
+//! unqualified exports. Named libraries never add implicit root globals.
+//!
 //! The bundled `std/core.hks` defines panic/todo/unreachable and numeric methods.
 //! Only compiler operations in [`intrinsics`] receive dedicated lowering;
 //! unused core definitions are omitted from the self-contained bytecode.
+
+#![warn(unreachable_pub)]
+#![cfg_attr(not(test), warn(clippy::expect_used))]
 
 pub mod ast;
 pub mod bhson;
 pub mod blocks;
 pub mod cst;
+mod duration;
 pub mod format;
+pub use duration::{DurationError, ScriptDuration};
 pub mod hir;
 pub mod hson;
 pub mod intrinsics;
 pub mod lex;
+mod limits;
 pub mod linked_vm;
 pub mod linker;
 pub mod mir;
@@ -71,15 +86,20 @@ pub mod persistence;
 pub mod source_text;
 pub use objects::{ObjectHeap, ObjectId};
 mod fingerprint;
+mod globals;
+mod module_effects;
+mod named;
 mod nanbox;
+pub use globals::{GlobalFrame, GlobalFrameSnapshot, GlobalLayout, GlobalRevision};
 mod value_heap;
 pub use fingerprint::ProgramFingerprint;
 pub use string_pool::SharedStrings;
 pub mod contract;
+pub use contract::TypeOriginLookup;
 pub mod debug;
 pub mod project;
 pub use project::{
-    CompiledProject, ProjectError, ProjectLinkPolicy, ScriptSource, compile_project,
+    CompiledProject, ProjectError, ProjectLinkPolicy, ScriptSource, TypeOrigins, compile_project,
     compile_project_with_policy, compile_project_with_policy_and_hir_pass,
 };
 pub mod parse;
@@ -93,8 +113,9 @@ pub mod template;
 pub mod vm;
 
 pub use ast::{
-    Argument, BinaryOp, Block, CastMode, Expr, ExprKind, FunctionParameter, MapField, NumberUnit,
-    Program, Stmt, SyntaxWarning, TypeExpr, TypeExprKind, TypeField,
+    Argument, BinaryOp, Block, CastMode, EnvReference, Expr, ExprKind, FunctionParameter,
+    MapField, ModuleDeclaration, NumberUnit, Program, Stmt, SyntaxWarning, TextId, TypeExpr,
+    TypeExprKind, TypeField,
 };
 pub use blocks::{
     BlockDocument, BlockDocumentError, BlockId, BlockSourceRange, SourceBlock, block_source_ranges,
@@ -103,8 +124,8 @@ pub use blocks::{
 pub use hir::{
     HirArena, HirArgument, HirBlock, HirExpr, HirExprKind, HirFunction, HirFunctionId, HirGlobal,
     HirGlobalId, HirLiteral, HirLocal, HirLocalId, HirPlace, HirProgram, HirStmt, HirStmtKind,
-    HirWhenArm, LoweringError, ResolvedFunction, ScriptType, StatementValue, TypeId, TypeTable,
-    lower_to_hir, normalize_program_symbols,
+    HirWhenArm, LoweringError, ResolvedFunction, ScriptType, StatementValue, TranslatableText,
+    TranslatableTextCollector, TypeId, TypeTable, lower_to_hir, normalize_program_symbols,
 };
 pub use hiraku_errors::{
     Diagnostic, DiagnosticLabel, RenderOptions, Severity, SourceId, SourceMap,
@@ -123,19 +144,17 @@ pub use mir::{
     MirProgram, MirTerminator, VirtualRegister, lower_hir_to_mir,
 };
 pub use native::{Never, TextTemplate};
-pub use parse::{ParseError, parse_program};
+pub use parse::{ParseError, ParseErrorKind, parse_program};
 pub use register::{
-    InvalidRegister, Register, RegisterAllocation, RegisterAllocationError, RegisterFrame,
-    allocate_registers,
+    Register, RegisterAllocation, RegisterAllocationError, RegisterFrame, allocate_registers,
 };
 pub use runtime::{
-    BuiltinCall, BuiltinId, BuiltinManifest, CallArgument, FunctionSignature, StaticMember,
-    StaticMemberKind, Value,
+    BuiltinCall, BuiltinId, BuiltinManifest, CallArgument, FunctionSignature, NativeEffect,
+    NativeReplayPolicy, StaticMember, StaticMemberKind, Value,
 };
 pub use span::Span;
 pub use string_pool::{StringId, StringPool};
 pub use symbol::{SymbolId, SymbolInterner, SymbolManifest};
-pub use template::{TemplateCallArgument, TemplateContext, TemplateError, eval_template};
 pub use vm::{
     BYTECODE_VERSION, Bytecode, CompileError, Constant, Instruction, SymbolCall, Vm, VmError,
     VmEvent, VmSnapshot, VmStatus, compile_with_manifest,

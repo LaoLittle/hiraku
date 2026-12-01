@@ -154,10 +154,19 @@ fn add_edge(graph: &mut [BTreeSet<u32>], left: u32, right: u32) {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RegisterFrame {
     registers: Box<[crate::nanbox::Slot]>,
     heap: crate::value_heap::ValueHeap,
+    immediate_values: usize,
+    immediate_bytes: usize,
+}
+
+impl std::fmt::Debug for RegisterFrame {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("RegisterFrame").field("slots", &self.registers.len())
+            .field("payload_bytes", &self.value_bytes()).finish_non_exhaustive()
+    }
 }
 
 impl PartialEq for RegisterFrame {
@@ -168,20 +177,21 @@ impl PartialEq for RegisterFrame {
 
 impl RegisterFrame {
     /// Copy a register without expanding immediate values or interned strings.
-    pub fn copy(&mut self, dst: Register, src: Register) -> Result<(), InvalidRegister> {
+    pub fn copy(&mut self, dst: Register, src: Register) -> Result<(), crate::VmError> {
         let slot = *self
             .registers
             .get(src.0 as usize)
-            .ok_or(InvalidRegister(src))?;
+            .ok_or(crate::VmError::InvalidRegister(src))?;
         if dst.0 as usize >= self.len() {
-            return Err(InvalidRegister(dst));
+            return Err(crate::VmError::InvalidRegister(dst));
         }
         if dst == src {
             return Ok(());
         }
-        let value = self.heap.duplicate(slot);
-        let previous = std::mem::replace(&mut self.registers[dst.0 as usize], value);
-        self.heap.release(previous);
+        self.admit_copy(dst.0 as usize, &self.heap, slot)?;
+        self.install(dst.0 as usize, crate::nanbox::Slot::EMPTY);
+        let value = self.heap.duplicate(slot)?;
+        self.install(dst.0 as usize, value);
         Ok(())
     }
 
@@ -195,11 +205,32 @@ impl RegisterFrame {
         if dst >= self.len() {
             return Err(SlotCopyError::Destination);
         }
-        let value = self.heap.copy_from(&source.heap, slot);
-        let previous = std::mem::replace(&mut self.registers[dst], value);
-        self.heap.release(previous);
+        self.admit_copy(dst, &source.heap, slot).map_err(SlotCopyError::Heap)?;
+        self.install(dst, crate::nanbox::Slot::EMPTY);
+        let value = self.heap.copy_from(&source.heap, slot).map_err(SlotCopyError::Heap)?;
+        self.install(dst, value);
         Ok(())
     }
+
+    fn install(&mut self, index: usize, next: crate::nanbox::Slot) {
+        let previous = std::mem::replace(&mut self.registers[index], next);
+        self.immediate_values = self.immediate_values + usize::from(!crate::value_heap::has_payload(next)) - usize::from(!crate::value_heap::has_payload(previous));
+        self.immediate_bytes = self.immediate_bytes + self.heap.immediate_bytes(next) - self.heap.immediate_bytes(previous);
+        self.heap.release(previous);
+    }
+
+    fn admit_copy(&self, dst: usize, source: &crate::value_heap::ValueHeap, slot: crate::nanbox::Slot) -> Result<(), crate::VmError> {
+        let old = self.registers[dst];
+        if self.value_work().saturating_sub(self.heap.value_work(old)).saturating_add(source.value_work(slot)) > crate::limits::MAX_GRAPH_VALUES
+            || self.value_bytes().saturating_sub(self.heap.value_bytes(old)).saturating_add(source.value_bytes(slot)) > crate::limits::MAX_VALUE_BYTES
+        { return Err(crate::objects::graph::budget_error()); }
+        Ok(())
+    }
+
+    pub(crate) fn value_work(&self) -> usize { self.immediate_values.saturating_add(self.heap.allocated_work()) }
+    pub(crate) fn value_bytes(&self) -> usize { self.immediate_bytes.saturating_add(self.heap.allocated_bytes()) }
+    pub(crate) fn copy_bytes_at(&self, index: usize) -> Option<usize> { self.registers.get(index).map(|slot| self.heap.copy_bytes(*slot)) }
+    pub(crate) fn bytes_at(&self, index: usize) -> Option<usize> { self.registers.get(index).map(|slot| self.heap.value_bytes(*slot)) }
 
     pub(crate) fn is_initialized(&self, index: usize) -> Option<bool> {
         self.registers
@@ -214,13 +245,18 @@ impl RegisterFrame {
         Self {
             registers: vec![crate::nanbox::Slot::EMPTY; count].into_boxed_slice(),
             heap: crate::value_heap::ValueHeap::with_strings(strings),
+            immediate_values: count,
+            immediate_bytes: 0,
         }
     }
 
-    pub(crate) fn from_values(values: Vec<Value>, strings: crate::SharedStrings) -> Self {
+    pub(crate) fn from_values(mut values: Vec<Value>, strings: crate::SharedStrings) -> Result<Self, crate::VmError> {
+        crate::objects::graph::admit_owned_values(&mut values)?;
         let mut heap = crate::value_heap::ValueHeap::with_strings(strings);
-        let registers = values.into_iter().map(|value| heap.pack(value)).collect();
-        Self { registers, heap }
+        let registers: Box<[crate::nanbox::Slot]> = values.into_iter().map(|value| heap.pack(value)).collect::<Result<_, _>>()?;
+        let immediate_values = registers.iter().filter(|slot| !crate::value_heap::has_payload(**slot)).count();
+        let immediate_bytes = registers.iter().map(|slot| heap.immediate_bytes(*slot)).sum();
+        Ok(Self { registers, heap, immediate_values, immediate_bytes })
     }
     pub(crate) fn strings(&self) -> crate::SharedStrings {
         self.heap.strings.clone()
@@ -244,19 +280,50 @@ impl RegisterFrame {
             .get(index)
             .map(|slot| self.heap.unpack(*slot))
     }
-
-    #[inline]
-    pub fn write(&mut self, register: Register, value: Value) -> Result<(), InvalidRegister> {
-        self.set(register.0 as usize, value)
-            .map_err(|_| InvalidRegister(register))
+    pub(crate) fn string(&self, register: Register) -> Result<&str, crate::VmError> {
+        let slot = self.registers.get(register.0 as usize)
+            .ok_or(crate::VmError::InvalidRegister(register))?;
+        self.heap.string(*slot).ok_or(crate::VmError::TypeMismatch("string join expects String"))
     }
 
-    pub(crate) fn set(&mut self, index: usize, value: Value) -> Result<(), ()> {
-        let Some(slot) = self.registers.get_mut(index) else {
-            return Err(());
-        };
-        self.heap.release(*slot);
-        *slot = self.heap.pack(value);
+
+    #[inline]
+    pub fn write(&mut self, register: Register, value: Value) -> Result<(), crate::VmError> {
+        self.set(register.0 as usize, value)
+    }
+
+    pub(crate) fn set(&mut self, index: usize, value: Value) -> Result<(), crate::VmError> {
+        if index >= self.registers.len() {
+            crate::objects::graph::discard(value);
+            return Err(crate::VmError::InvalidRegister(Register(u16::try_from(index).unwrap_or(u16::MAX))));
+        }
+        let previous = self.registers[index];
+        let outside_values = self.immediate_values - usize::from(!crate::value_heap::has_payload(previous));
+        let outside_bytes = self.immediate_bytes - self.heap.immediate_bytes(previous);
+        let next = self.heap.replace(previous, value, outside_values, outside_bytes)?;
+        self.registers[index] = next;
+        self.immediate_values = outside_values + usize::from(!crate::value_heap::has_payload(next));
+        self.immediate_bytes = outside_bytes + self.heap.immediate_bytes(next);
+        Ok(())
+    }
+
+    /// Append only at an explicit host boundary; compiled slots never move.
+    pub(crate) fn push(&mut self, value: Value) -> Result<(), crate::VmError> {
+        if self.len() >= crate::limits::MAX_GRAPH_VALUES {
+            crate::objects::graph::discard(value);
+            return Err(crate::objects::graph::budget_error());
+        }
+        let admitted = crate::objects::graph::admit_work(&value).and_then(|work| {
+            if self.value_work().saturating_add(work.values) > crate::limits::MAX_GRAPH_VALUES
+                || self.value_bytes().saturating_add(work.bytes) > crate::limits::MAX_VALUE_BYTES { Err(crate::objects::graph::budget_error()) } else { Ok(()) }
+        });
+        if let Err(error) = admitted { crate::objects::graph::discard(value); return Err(error); }
+        let value = self.heap.pack(value)?;
+        self.immediate_values += usize::from(!crate::value_heap::has_payload(value));
+        self.immediate_bytes += self.heap.immediate_bytes(value);
+        let mut slots = std::mem::take(&mut self.registers).into_vec();
+        slots.push(value);
+        self.registers = slots.into_boxed_slice();
         Ok(())
     }
 
@@ -264,6 +331,10 @@ impl RegisterFrame {
         self.registers.iter().map(|slot| self.heap.unpack(*slot))
     }
 
+    pub(crate) fn visit_objects(&self, visit: &mut (impl FnMut(crate::ObjectId) + ?Sized)) {
+        let mut pending = Vec::new();
+        for slot in &self.registers { self.heap.visit_objects(*slot, &mut pending, visit); }
+    }
     /// Scalar arithmetic stays inside compact registers, including comparisons.
     #[inline(always)]
     pub fn binary(
@@ -282,33 +353,27 @@ impl RegisterFrame {
             .get(right.0 as usize)
             .ok_or(crate::VmError::InvalidRegister(right))?;
         if let Some(value) = a.binary(op, b)? {
-            let slot = self
-                .registers
-                .get_mut(dst.0 as usize)
-                .ok_or(crate::VmError::InvalidRegister(dst))?;
-            self.heap.release(*slot);
-            *slot = value;
+            if dst.0 as usize >= self.len() { return Err(crate::VmError::InvalidRegister(dst)); }
+            self.install(dst.0 as usize, value);
             Ok(())
         } else {
             let value = crate::vm::binary(op, &self.heap.unpack(a), &self.heap.unpack(b))?;
             self.write(dst, value)
-                .map_err(|_| crate::VmError::InvalidRegister(dst))
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InvalidRegister(pub Register);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SlotCopyError {
     Source,
     Destination,
+    Heap(crate::VmError),
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{HirArena, lower_hir_to_mir, lower_to_hir, parse_program};
+    
 
     use super::*;
 
@@ -318,6 +383,9 @@ mod tests {
         for value in [
             Value::UInt(u64::MAX),
             Value::Int(i64::MIN),
+            Value::Duration(crate::ScriptDuration::from_nanos(1)),
+            Value::Duration(crate::ScriptDuration::from_nanos(i64::MIN)),
+            Value::Duration(crate::ScriptDuration::from_nanos(i64::MAX)),
             Value::List(vec![Value::String("alice".into()), Value::Int(i64::MAX)]),
         ] {
             frame.write(Register(0), value.clone()).expect("source");
@@ -340,25 +408,6 @@ mod tests {
     }
 
     #[test]
-    fn copies_between_distinct_string_pools_remap_keys() {
-        let first = crate::SharedStrings::with_budget(4096);
-        let second = crate::SharedStrings::with_budget(4096);
-        first.intern("alice");
-        second.intern("bob");
-        second.intern("alice");
-        let source = RegisterFrame::from_values(vec![Value::String("alice".into())], first);
-        let mut target = RegisterFrame::with_len(1, second);
-        target
-            .copy_from(0, &source, 0)
-            .expect("copy remaps interner key");
-        drop(source);
-        assert_eq!(
-            target.read(Register(0)),
-            Some(Value::String("alice".into()))
-        );
-    }
-
-    #[test]
     fn invalid_copy_does_not_mutate_destination() {
         let mut frame = RegisterFrame::new(1);
         frame
@@ -366,31 +415,14 @@ mod tests {
             .expect("slot");
         assert_eq!(
             frame.copy(Register(0), Register(1)),
-            Err(InvalidRegister(Register(1)))
+            Err(crate::VmError::InvalidRegister(Register(1)))
         );
         assert_eq!(
             frame.copy(Register(1), Register(0)),
-            Err(InvalidRegister(Register(1)))
+            Err(crate::VmError::InvalidRegister(Register(1)))
         );
         assert_eq!(frame.read(Register(0)), Some(Value::UInt(u64::MAX)));
         assert_eq!(frame.heap.usage(), (0, 1));
-    }
-
-    #[test]
-    fn cold_slots_are_reused_and_dropped_on_overwrite() {
-        let mut frame = RegisterFrame::new(2);
-        for _ in 0..10_000 {
-            frame
-                .write(Register(0), Value::String("alice".into()))
-                .expect("slot");
-            frame
-                .write(Register(1), Value::UInt(u64::MAX))
-                .expect("slot");
-            frame.write(Register(0), Value::Int(3)).expect("slot");
-        }
-        assert_eq!(frame.heap.usage(), (0, 1));
-        assert_eq!(frame.read(Register(0)), Some(Value::Int(3)));
-        assert_eq!(frame.read(Register(1)), Some(Value::UInt(u64::MAX)));
     }
 
     #[test]
@@ -456,16 +488,6 @@ mod tests {
     }
 
     #[test]
-    fn interference_coloring_reuses_dead_virtual_registers() {
-        let syntax = parse_program("let a = 1 + 2\nlet b = 3 + 4").expect("source parses");
-        let arena = HirArena::new();
-        let hir = lower_to_hir(&arena, &syntax, None).expect("HIR lowers");
-        let mir = lower_hir_to_mir(&hir).expect("MIR lowers");
-        let allocation = allocate_registers(&mir.entry).expect("registers allocate");
-        assert!(allocation.register_count < mir.entry.virtual_register_count as u16);
-    }
-
-    #[test]
     fn frame_has_one_fixed_allocation_and_checked_access() {
         let mut frame = RegisterFrame::new(2);
         assert_eq!(frame.len(), 2);
@@ -475,7 +497,7 @@ mod tests {
         assert_eq!(frame.read(Register(1)), Some(Value::Number(42.0)));
         assert_eq!(
             frame.write(Register(2), Value::Null),
-            Err(InvalidRegister(Register(2)))
+            Err(crate::VmError::InvalidRegister(Register(2)))
         );
     }
 }

@@ -15,6 +15,7 @@ const NONE: u64 = PREFIX | (6 << 32);
 const BOXED: u64 = PREFIX | (7 << 32);
 const INT: u64 = PREFIX | (8 << 32);
 const UINT: u64 = PREFIX | (9 << 32);
+const DURATION: u64 = PREFIX | (17 << 32);
 
 /// Every scalar register occupies one machine word on native and wasm targets.
 /// Negative quiet NaNs are reserved; floating NaNs use the positive quiet NaN.
@@ -23,7 +24,7 @@ const UINT: u64 = PREFIX | (9 << 32);
 pub(crate) struct Slot(u64);
 
 impl Slot {
-    pub const EMPTY: Self = Self(UNINITIALIZED);
+    pub(crate) const EMPTY: Self = Self(UNINITIALIZED);
 
     pub(crate) fn tagged(tag: u16, payload: u32) -> Self {
         Self(PREFIX | (u64::from(tag) << 32) | u64::from(payload))
@@ -36,7 +37,7 @@ impl Slot {
     }
 
     #[inline]
-    pub fn immediate(value: &Value) -> Option<Self> {
+    pub(crate) fn immediate(value: &Value) -> Option<Self> {
         Some(Self(match value {
             Value::Number(value) => {
                 if value.is_nan() {
@@ -47,6 +48,7 @@ impl Slot {
             }
             Value::Int(value) => INT | u64::from(i32::try_from(*value).ok()? as u32),
             Value::UInt(value) => UINT | u64::from(u32::try_from(*value).ok()?),
+            Value::Duration(value) => DURATION | u64::from(i32::try_from(value.as_nanos()).ok()? as u32),
             Value::Unit => UNIT,
             Value::Null => NULL,
             Value::Uninitialized => UNINITIALIZED,
@@ -61,7 +63,7 @@ impl Slot {
     /// Operate without materializing the 72-byte embedding enum. Wide integer
     /// results and nonnumeric operands fall back to the cold path.
     #[inline(always)]
-    pub fn binary(self, op: crate::BinaryOp, other: Self) -> Result<Option<Self>, crate::VmError> {
+    pub(crate) fn binary(self, op: crate::BinaryOp, other: Self) -> Result<Option<Self>, crate::VmError> {
         use crate::{BinaryOp as B, VmError};
         macro_rules! calculate {
             ($a:expr, $b:expr, $tag:expr, $small:ty) => {{
@@ -109,6 +111,33 @@ impl Slot {
         if a == UINT && b == UINT {
             calculate!(self.0 as u32 as u64, other.0 as u32 as u64, UINT, u32);
         }
+        if a == DURATION && b == DURATION {
+            let (a, b) = (self.0 as u32 as i32 as i64, other.0 as u32 as i32 as i64);
+            let predicate = match op {
+                B::Equal => Some(a == b),
+                B::NotEqual => Some(a != b),
+                B::Less => Some(a < b),
+                B::LessEqual => Some(a <= b),
+                B::Greater => Some(a > b),
+                B::GreaterEqual => Some(a >= b),
+                _ => None,
+            };
+            if let Some(value) = predicate {
+                return Ok(Some(Self(BOOL | u64::from(value))));
+            }
+            let value = match op {
+                B::Add => a + b,
+                B::Subtract => a - b,
+                B::Divide => {
+                    if b == 0 {
+                        return Err(VmError::DivisionByZero);
+                    }
+                    return Ok(Some(Self((a as f64 / b as f64).to_bits())));
+                }
+                _ => return Ok(None),
+            };
+            return Ok(i32::try_from(value).ok().map(|value| Self(DURATION | u64::from(value as u32))));
+        }
         if self.0 >> 48 != PREFIX >> 48 && other.0 >> 48 != PREFIX >> 48 {
             let (a, b) = (f64::from_bits(self.0), f64::from_bits(other.0));
             let predicate = match op {
@@ -145,7 +174,7 @@ impl Slot {
     }
 
     #[inline]
-    pub fn decode_immediate(self) -> Value {
+    pub(crate) fn decode_immediate(self) -> Value {
         match self.0 & TAG_MASK {
             UNIT => Value::Unit,
             NULL => Value::Null,
@@ -157,6 +186,7 @@ impl Slot {
             BOXED => unreachable!("heap values must be decoded by their owner"),
             INT => Value::Int(self.0 as u32 as i32 as i64),
             UINT => Value::UInt(self.0 as u32 as u64),
+            DURATION => Value::Duration(crate::ScriptDuration::from_nanos(self.0 as u32 as i32 as i64)),
             _ => Value::Number(f64::from_bits(self.0)),
         }
     }
@@ -190,5 +220,20 @@ mod tests {
             };
             assert_eq!(n.to_bits(), decoded.to_bits());
         }
+    }
+
+    #[test]
+    fn duration_fast_arithmetic_keeps_type_and_widens_without_truncation() {
+        use crate::{BinaryOp as B, ScriptDuration};
+        let duration = |nanos| Slot::immediate(&Value::Duration(ScriptDuration::from_nanos(nanos))).expect("short duration");
+        let max = duration(i32::MAX as i64);
+        let one = duration(1);
+        assert_eq!(max.binary(B::Add, one), Ok(None));
+        assert_eq!(one.binary(B::Subtract, max).expect("subtract").expect("short").decode_immediate(),
+            Value::Duration(ScriptDuration::from_nanos(1 - i32::MAX as i64)));
+        assert_eq!(one.binary(B::Divide, one).expect("ratio").expect("float").decode_immediate(), Value::Number(1.0));
+        assert_eq!(one.binary(B::Divide, duration(0)), Err(crate::VmError::DivisionByZero));
+        assert_eq!(one.binary(B::Multiply, one), Ok(None));
+        assert!(Slot::immediate(&Value::Duration(ScriptDuration::from_nanos(i64::MAX))).is_none());
     }
 }
