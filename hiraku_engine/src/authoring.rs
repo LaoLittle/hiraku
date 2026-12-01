@@ -231,8 +231,7 @@ mod tests {
                 source: r#"
                     import profile
                     struct Alice { name: String, score: Int }
-                    let fallback = Alice.{ name: "alice", score: 0 }
-                    let loaded: Alice = profile.read("alice", fallback)
+                    let loaded: Alice = profile.read("alice")
                     profile.write("alice", loaded)
                 "#
                 .into(),

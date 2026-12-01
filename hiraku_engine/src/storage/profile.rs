@@ -412,20 +412,21 @@ mod tests {
             let alice = Alice.{ name: "alice", scores: [1, 2], nickname: null }
             write("alice", alice)
             alice.name = "bob"
-            let restored = read("alice", alice)
+            let restored: Alice = read("alice")
             verify(restored.name == "alice")
             verify(restored.scores == [1, 2])
             verify(restored.nickname == null)
-            verify(profile.read("missing", 42) == 42)
+            verify(profile.read<Int>("missing") == 0)
+            verify(profile.readOr("missing", 42) == 42)
             let mood: Mood = .happy(7)
             profile.write("mood", mood)
-            let loaded = profile.read("mood", mood)
+            let loaded = profile.readOr("mood", mood)
             verify(when loaded { .happy(n) -> n == 7, .sad -> false })
             profile.write("duration", 9007199.254740993s)
-            let duration: Duration = profile.read("duration", 0s)
+            let duration: Duration = profile.read("duration")
             verify(duration == 9007199.254740993s)
             profile.write("durations", .{ values: [-0.000000001s, 0s, 1ms] })
-            let durations = profile.read("durations", .{ values: [0s] })
+            let durations: .{ values: List<Duration> } = profile.read("durations")
             verify(durations.values == [-0.000000001s, 0s, 1ms])
         "#,
         )
@@ -438,11 +439,11 @@ mod tests {
             r#"
             import profile
             profile.write("alice", "alice")
-            let value: Int = profile.read("alice", 0)
+            let value: Int = profile.read("alice")
         "#,
         )
         .expect_err("a string cannot be read as an integer");
-        assert!(error.contains("cast"), "{error}");
+        assert!(error.contains("deserialize"), "{error}");
         let error = run_objects(
             r#"
             import profile
@@ -451,14 +452,14 @@ mod tests {
         "#,
         )
         .expect_err("a closure cannot be persisted");
-        assert!(error.contains("$.callback"), "{error}");
+        assert!(error.contains("$.callback") && error.contains("Serialize"), "{error}");
         for source in [
-            "import profile\nprofile.write(\"duration\", 1ms)\nlet value: Int = profile.read(\"duration\", 0)",
-            "import profile\nprofile.write(\"duration\", 1ms)\nlet value: Float = profile.read(\"duration\", 0.0)",
-            "import profile\nprofile.write(\"number\", 1)\nlet value: Duration = profile.read(\"number\", 0s)",
+            "import profile\nprofile.write(\"duration\", 1ms)\nlet value: Int = profile.read(\"duration\")",
+            "import profile\nprofile.write(\"duration\", 1ms)\nlet value: Float = profile.read(\"duration\")",
+            "import profile\nprofile.write(\"number\", 1)\nlet value: Duration = profile.read(\"number\")",
         ] {
             let error = run_objects(source).expect_err("Duration is not a numeric alias");
-            assert!(error.contains("cast"), "{error}");
+            assert!(error.contains("deserialize"), "{error}");
         }
     }
     #[derive(Clone, Default)]

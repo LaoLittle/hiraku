@@ -72,12 +72,12 @@ fn rendered_profile_subscriptions_follow_values_and_branch_keys() {
     use crate::storage::profile;
     let mut current = mount(r#"import ui.widgets.*; import profile
         canvas {
-            if profile.read("alternate", false) {
-                if profile.read("count", 0) > 0 { text("Counted") }
+            if profile.read("alternate") {
+                if profile.read<Int>("count") > 0 { text("Counted") }
             } else {
-                let language = profile.read("language", "en")
-                let opacity = profile.read("opacity", 0.5)
-                let visible = profile.read("visible", true)
+                let language = profile.readOr("language", "en")
+                let opacity = profile.readOr("opacity", 0.5)
+                let visible = profile.readOr("visible", true)
                 if language == "en" && opacity == 0.5 && visible { text("Visible") }
             }
         }"#).composition.unwrap();
@@ -104,7 +104,7 @@ fn rendered_profile_subscriptions_follow_values_and_branch_keys() {
 
     let initial = mount(r#"import ui.widgets.*; import profile
         global var alternate = false
-        canvas { if alternate { if profile.read("visible", 0) > 0 { text("Counted") } } }
+        canvas { if alternate { if profile.read<Int>("visible") > 0 { text("Counted") } } }
     "#).composition.unwrap();
     let local = BTreeMap::from([("alternate".into(), Value::Bool(true))]);
     let attempted = std::sync::Arc::new(initial.with_models(&models));
