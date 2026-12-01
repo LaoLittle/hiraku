@@ -145,6 +145,11 @@ impl HirPass for TypedCalls {
                     | E::OptionalSome(value)
                     | E::Cast { value, .. }
                     | E::Member { object: value, .. } => pending.push(Node::Expr(value)),
+                    E::AutoOp { value, .. } => {
+                        if let Some(value) = value {
+                            pending.push(Node::Expr(value));
+                        }
+                    }
                     E::Tuple(values) | E::List(values) | E::JoinStrings(values) | E::Variant { values, .. } => {
                         pending.extend(values.iter().map(|value| Node::Expr(value)))
                     }

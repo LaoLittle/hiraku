@@ -158,6 +158,11 @@ pub enum HirExprKind<'hir> {
         target: &'hir ScriptType,
         mode: CastMode,
     },
+    AutoOp {
+        op: crate::AutoOp,
+        value: Option<&'hir HirExpr<'hir>>,
+        target: &'hir ScriptType,
+    },
     Call {
         type_bindings: &'hir [(SymbolId, TypeId)],
         callee: &'hir HirExpr<'hir>,
@@ -310,6 +315,7 @@ pub struct HirFunction<'hir> {
     pub track_caller: bool,
     pub name: SymbolId,
     pub exported: bool,
+    pub auto_bounds: &'hir [(SymbolId, &'hir str)],
     pub parameters: &'hir [HirLocalId],
     pub result: TypeId,
     pub body: &'hir HirBlock<'hir>,
@@ -397,6 +403,7 @@ pub(crate) fn resolve_declaration_metadata(
             parameters: function.parameters,
             variadic: None,
             result: function.result,
+            auto_bounds: function.auto_bounds,
         };
         budget
             .metadata_function(name, &signature, functions.len())
@@ -497,6 +504,7 @@ pub(crate) fn collect_project_exports(
             parameters: function.parameters,
             variadic: None,
             result: function.result,
+            auto_bounds: function.auto_bounds,
         };
         let parameter_bytes = function
             .type_parameters
@@ -572,6 +580,7 @@ struct FunctionDeclaration {
     name: SymbolId,
     exported: bool,
     type_parameters: Vec<SymbolId>,
+    auto_bounds: Vec<(SymbolId, String)>,
     witnesses: Vec<FunctionWitness>,
     parameters: Vec<ScriptType>,
     result: ScriptType,
@@ -613,6 +622,7 @@ struct Lowerer<'hir, 'manifest> {
     external_methods: BTreeMap<(TypeId, SymbolId), SymbolId>,
     ambiguous_external_methods: BTreeSet<(TypeId, SymbolId)>,
     witness_locals: Vec<(FunctionWitness, HirLocalId)>,
+    current_auto_bounds: Vec<(SymbolId, String)>,
     direct_callee: bool,
     static_methods: BTreeMap<(TypeId, SymbolId), HirFunctionId>,
     aliases: BTreeMap<String, Arc<Stmt>>,
@@ -744,6 +754,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             external_methods: BTreeMap::new(),
             ambiguous_external_methods: BTreeSet::new(),
             witness_locals: Vec::new(),
+            current_auto_bounds: Vec::new(),
             direct_callee: false,
             static_methods: BTreeMap::new(),
             aliases: BTreeMap::new(),
@@ -1074,6 +1085,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 attributes,
                 name,
                 type_parameters,
+                auto_bounds,
                 witnesses,
                 parameters,
                 return_type,
@@ -1212,12 +1224,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     *span,
                 );
             }
+            let auto_bounds = auto_bounds
+                .iter()
+                .map(|bound| (self.symbol(&bound.parameter), bound.protocol.clone()))
+                .collect::<Vec<_>>();
             self.functions.push(FunctionDeclaration {
                 compiler_intrinsics: *compiler_intrinsics,
                 statement_commit,
                 name: symbol,
                 exported: *exported,
                 type_parameters: generic_parameters,
+                auto_bounds,
                 witnesses,
                 parameters: parameter_types,
                 result,
@@ -1253,6 +1270,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.current_function = Some(function_id);
         self.scopes.clear();
         self.witness_locals.clear();
+        self.current_auto_bounds = self.functions[function_id.0 as usize].auto_bounds.clone();
         self.scopes.push(BTreeMap::new());
         self.push_type_parameters(type_parameters);
         let mut lowered_parameters = Vec::new();
@@ -1332,6 +1350,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             let declaration = &self.functions[function_id.0 as usize];
             let parameters = self.arena.alloc_slice_copy(&lowered_parameters);
             let result = self.types.intern(declaration.result.clone());
+            let auto_bounds = self.arena.alloc_slice_copy(
+                &declaration
+                    .auto_bounds
+                    .iter()
+                    .map(|(param, proto)| (*param, self.arena.alloc_str(proto)))
+                    .collect::<Vec<_>>(),
+            );
             self.lowered_functions.push(HirFunction {
                 inline: attributes
                     .iter()
@@ -1341,6 +1366,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .any(|attribute| attribute.name == "trackCaller"),
                 name: declaration.name,
                 exported: declaration.exported,
+                auto_bounds,
                 parameters,
                 result,
                 body,
@@ -1349,6 +1375,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
         self.type_parameters.pop();
         self.witness_locals.clear();
+        self.current_auto_bounds.clear();
     }
 
     /// Both native and script hooks participate in the same lookup. Native
@@ -1974,7 +2001,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 span,
             } => {
                 let (truthy, falsy) = self.condition_refinements(condition);
-                let condition = self.lower_expression(condition);
+                let condition = self.lower_expression_expected(condition, Some(&ScriptType::Bool));
                 if !ScriptType::Bool.accepts(self.expression_type(condition)) {
                     self.error(
                         format!(
@@ -2003,7 +2030,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 span,
             } => {
                 let (truthy, _) = self.condition_refinements(condition);
-                let condition = self.lower_expression(condition);
+                let condition = self.lower_expression_expected(condition, Some(&ScriptType::Bool));
                 if !ScriptType::Bool.accepts(self.expression_type(condition)) {
                     self.error(
                         format!(
@@ -2210,7 +2237,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 (HirExprKind::Symbol(symbol), ty)
             }
             ExprKind::Not(value) => {
-                let value = self.lower_expression(value);
+                let value = self.lower_expression_expected(value, Some(&ScriptType::Bool));
                 let method = self.symbol("protocol#Not#not");
                 if let Some(function) = self.methods.get(&(value.ty, method)).copied() {
                     return self.accessor_call(function, &[value], expression.span);
@@ -2531,6 +2558,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     }
                     if crate::intrinsics::resolve(name).is_some()
                         || crate::intrinsics::binary(name).is_some()
+                        || crate::intrinsics::auto_op(name).is_some()
                     {
                         if !self.current_function.is_some_and(|function| {
                             self.functions[function.0 as usize].compiler_intrinsics
@@ -2543,6 +2571,66 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             );
                         }
                     }
+                }
+                if let Some(name) = intrinsic_name.as_deref()
+                    && let Some(op) = crate::intrinsics::auto_op(name)
+                {
+                    let expected_args = match op {
+                        crate::AutoOp::Default => 0,
+                        crate::AutoOp::Serialize | crate::AutoOp::Deserialize => 1,
+                    };
+                    if arguments.len() != expected_args
+                        || trailing_block.is_some()
+                        || explicit_types.len() != 1
+                    {
+                        self.error(
+                            format!(
+                                "intrinsic `{name}` requires 1 type argument and {expected_args} value argument(s)"
+                            ),
+                            expression.span,
+                        );
+                        return self.alloc_expression(
+                            HirExprKind::Literal(HirLiteral::Unit),
+                            ScriptType::Any,
+                            expression.span,
+                        );
+                    }
+                    let target = explicit_types[0].clone();
+                    let required_protocol = match op {
+                        crate::AutoOp::Default => "Default",
+                        crate::AutoOp::Serialize => "Serialize",
+                        crate::AutoOp::Deserialize => "Deserialize",
+                    };
+                    if let Err(reason) =
+                        satisfies_auto_protocol(&target, required_protocol, &self.current_auto_bounds)
+                    {
+                        self.error(reason, expression.span);
+                    }
+                    let value = match op {
+                        crate::AutoOp::Default => None,
+                        crate::AutoOp::Serialize => {
+                            let arg = self.lower_expression_expected(&arguments[0].value, Some(&target));
+                            self.check_assignment(&target, &self.expression_type(arg).clone(), arg.span);
+                            Some(arg)
+                        }
+                        crate::AutoOp::Deserialize => {
+                            Some(self.lower_expression_expected(&arguments[0].value, Some(&ScriptType::Any)))
+                        }
+                    };
+                    let result_ty = match op {
+                        crate::AutoOp::Default | crate::AutoOp::Deserialize => target.clone(),
+                        crate::AutoOp::Serialize => ScriptType::Any,
+                    };
+                    let target_ref = self.arena.alloc(target);
+                    return self.alloc_expression(
+                        HirExprKind::AutoOp {
+                            op,
+                            value,
+                            target: target_ref,
+                        },
+                        result_ty,
+                        expression.span,
+                    );
                 }
                 if let Some(name) = intrinsic_name.as_deref()
                     && let Some((op, left_parameter, right_parameter, result)) =
@@ -2858,6 +2946,24 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     && let Some((type_parameters, _, result)) = self.generic_signature(function)
                     && !type_parameters.is_empty()
                 {
+                    let expected = match expected {
+                        ScriptType::Union(arms) => {
+                            let mut plain = arms
+                                .iter()
+                                .filter(|arm| !matches!(arm, ScriptType::Binding(_)));
+                            match (plain.next(), plain.next()) {
+                                (Some(single), None)
+                                    if arms.iter().any(|arm| {
+                                        matches!(arm, ScriptType::Binding(inner) if inner.as_ref() == single)
+                                    }) =>
+                                {
+                                    single
+                                }
+                                _ => expected,
+                            }
+                        }
+                        _ => expected,
+                    };
                     let mut substitutions = BTreeMap::new();
                     infer_type_argument(&result, expected, &mut substitutions);
                     if let Some(types) = type_parameters
@@ -3073,6 +3179,38 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 } else {
                     BTreeMap::new()
                 };
+                let auto_bounds: Vec<(SymbolId, String)> = match function {
+                    ResolvedFunction::User(id) => {
+                        self.functions[id.0 as usize].auto_bounds.clone()
+                    }
+                    ResolvedFunction::External(symbol) => self
+                        .external_functions
+                        .get(&symbol)
+                        .map(|sig| sig.auto_bounds.clone())
+                        .unwrap_or_default(),
+                    ResolvedFunction::Builtin(id) => self
+                        .manifest
+                        .and_then(|m| m.signature(id))
+                        .map(|sig| sig.auto_bounds.clone())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                for (parameter, protocol) in auto_bounds {
+                    let Some(actual) = bindings.get(&parameter) else {
+                        self.error(
+                            format!(
+                                "cannot infer generic type argument for auto protocol `{protocol}`; specify a type argument"
+                            ),
+                            expression.span,
+                        );
+                        continue;
+                    };
+                    if let Err(reason) =
+                        satisfies_auto_protocol(actual, &protocol, &self.current_auto_bounds)
+                    {
+                        self.error(reason, expression.span);
+                    }
+                }
                 let witnesses = match function {
                     ResolvedFunction::User(id) => self.functions[id.0 as usize].witnesses.clone(),
                     _ => Vec::new(),
@@ -3286,7 +3424,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             ExprKind::Binary { left, op, right } => {
                 let left_syntax = left;
                 let right_syntax = right;
-                let mut left = self.lower_expression(left);
+                let logical = matches!(op, BinaryOp::And | BinaryOp::Or);
+                let mut left = if logical {
+                    self.lower_expression_expected(left, Some(&ScriptType::Bool))
+                } else {
+                    self.lower_expression(left)
+                };
                 if let Some((protocol, method)) = crate::intrinsics::binary_protocol(*op) {
                     let method = self.symbol(&format!("protocol#{protocol}#{method}"));
                     if !self.methods.contains_key(&(left.ty, method))
@@ -3372,7 +3515,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     BinaryOp::Or => falsy,
                     _ => BTreeMap::new(),
                 });
-                let mut right = self.lower_expression(right);
+                let mut right = if logical {
+                    self.lower_expression_expected(right, Some(&ScriptType::Bool))
+                } else {
+                    self.lower_expression(right)
+                };
                 self.refinements.pop();
                 if self.expression_type(left) == &ScriptType::Duration
                     || self.expression_type(right) == &ScriptType::Duration
@@ -6471,6 +6618,150 @@ struct ExternalStatics {
     statics: std::collections::HashMap<Box<str>, Vec<(Box<str>, SymbolId)>>,
     /// Text after the last `.` or `::`, keyed by what precedes it.
     members: std::collections::HashMap<Box<str>, Vec<Box<str>>>,
+}
+
+pub(crate) fn satisfies_auto_protocol(
+    ty: &ScriptType,
+    protocol: &str,
+    active_bounds: &[(SymbolId, String)],
+) -> Result<(), String> {
+    fn check(
+        ty: &ScriptType,
+        protocol: &str,
+        active_bounds: &[(SymbolId, String)],
+        depth: usize,
+        path: &str,
+    ) -> Result<(), String> {
+        if depth > 64 {
+            return Err(format!(
+                "{path}: type nesting exceeds auto-protocol check depth"
+            ));
+        }
+        match ty {
+            ScriptType::TypeParameter(param) => {
+                if active_bounds
+                    .iter()
+                    .any(|(bound_param, bound_proto)| bound_param == param && bound_proto == protocol)
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{path}: generic type parameter does not satisfy auto protocol `{protocol}`"
+                    ))
+                }
+            }
+            ScriptType::Unit
+            | ScriptType::Bool
+            | ScriptType::Int
+            | ScriptType::UInt
+            | ScriptType::Float
+            | ScriptType::Percent
+            | ScriptType::Duration
+            | ScriptType::String
+            | ScriptType::TextTemplate => Ok(()),
+            ScriptType::Symbol => {
+                if protocol == "Default" {
+                    Err(format!(
+                        "{path}: `Symbol` does not satisfy auto protocol `Default`"
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            ScriptType::Optional(inner) => {
+                if protocol == "Default" {
+                    Ok(())
+                } else {
+                    check(inner, protocol, active_bounds, depth + 1, &format!("{path}?"))
+                }
+            }
+            ScriptType::List(inner) => {
+                if protocol == "Default" {
+                    Ok(())
+                } else {
+                    check(inner, protocol, active_bounds, depth + 1, &format!("{path}[]"))
+                }
+            }
+            ScriptType::Map(key, value) => {
+                if protocol == "Default" {
+                    Ok(())
+                } else {
+                    check(key, protocol, active_bounds, depth + 1, &format!("{path}<key>"))?;
+                    check(
+                        value,
+                        protocol,
+                        active_bounds,
+                        depth + 1,
+                        &format!("{path}<value>"),
+                    )
+                }
+            }
+            ScriptType::TupleOf(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    check(
+                        item,
+                        protocol,
+                        active_bounds,
+                        depth + 1,
+                        &format!("{path}.{index}"),
+                    )?;
+                }
+                Ok(())
+            }
+            ScriptType::Record(fields) | ScriptType::Struct { fields, .. } => {
+                for (name, field_ty) in fields {
+                    check(
+                        field_ty,
+                        protocol,
+                        active_bounds,
+                        depth + 1,
+                        &format!("{path}.{name}"),
+                    )?;
+                }
+                Ok(())
+            }
+            ScriptType::Enum { variants, .. } => {
+                if protocol == "Default" {
+                    return Err(format!(
+                        "{path}: enum type does not satisfy auto protocol `Default`"
+                    ));
+                }
+                for (variant, payloads) in variants {
+                    for (index, payload) in payloads.iter().enumerate() {
+                        check(
+                            payload,
+                            protocol,
+                            active_bounds,
+                            depth + 1,
+                            &format!("{path}::{variant}({index})"),
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            ScriptType::Union(arms) => {
+                if protocol == "Default" {
+                    return Err(format!(
+                        "{path}: union type does not satisfy auto protocol `Default`"
+                    ));
+                }
+                for (index, arm) in arms.iter().enumerate() {
+                    check(
+                        arm,
+                        protocol,
+                        active_bounds,
+                        depth + 1,
+                        &format!("{path}|[{index}]"),
+                    )?;
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "{path}: type `{other:?}` does not satisfy auto protocol `{protocol}`"
+            )),
+        }
+    }
+    check(ty, protocol, active_bounds, 0, "$")
 }
 
 fn flatten_selector(expression: &Expr) -> Option<String> {

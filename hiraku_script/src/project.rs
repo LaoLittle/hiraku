@@ -247,6 +247,7 @@ impl ProjectMetadata {
                 parameters: vec![],
                 variadic: None,
                 result,
+                auto_bounds: Vec::new(),
             },
             &module.symbols,
             &module.origins,
@@ -1272,6 +1273,11 @@ impl crate::hir::HirPass for InferredExports<'_, '_> {
                             .collect(),
                         variadic: None,
                         result: result.clone(),
+                        auto_bounds: function
+                            .auto_bounds
+                            .iter()
+                            .map(|(param, proto)| (*param, (*proto).to_owned()))
+                            .collect(),
                     }),
                 ));
             }

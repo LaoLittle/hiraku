@@ -83,6 +83,14 @@ protocol Not {
     fn not(self) -> Output
 }
 
+auto protocol Serialize {}
+auto protocol Deserialize {}
+auto protocol Default {}
+
+fn default<T: Default>() -> T { intrinsics.default<T>() }
+fn deserialize<T: Deserialize>(value: Any) -> T { intrinsics.deserialize<T>(value) }
+fn serialize<T: Serialize>(value: T) -> Any { intrinsics.serialize<T>(value) }
+
 extend Int: Negate {
     type Output = Int
     @inline

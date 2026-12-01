@@ -15,6 +15,7 @@ pub(super) fn register_markup<C: 'static>(registry: &mut hiraku_script::native::
     }).expect("rich text literal constructor");
     registry.set_signature(id, FunctionSignature {
         receiver: None, parameters: vec![ScriptType::String], variadic: None, result: ScriptType::String,
+        auto_bounds: Vec::new(),
     }).expect("rich text literal signature");
     let id = registry.register_selector_raw_fn("richText", "withFamily", NativeEffect::Pure, |_, call| {
         let [family, body] = call.arguments.as_slice() else {
@@ -27,6 +28,7 @@ pub(super) fn register_markup<C: 'static>(registry: &mut hiraku_script::native::
     }).expect("rich text family constructor");
     registry.set_signature(id, FunctionSignature {
         receiver: None, parameters: vec![ScriptType::String, ScriptType::String], variadic: None, result: ScriptType::String,
+        auto_bounds: Vec::new(),
     }).expect("rich text family signature");
 }
 

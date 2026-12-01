@@ -85,6 +85,15 @@ pub fn binary(name: &str) -> Option<(crate::BinaryOp, ScriptType, ScriptType, Sc
     Some((op, ty.clone(), ty, result))
 }
 
+pub fn auto_op(name: &str) -> Option<crate::AutoOp> {
+    match name {
+        "intrinsics.default" => Some(crate::AutoOp::Default),
+        "intrinsics.serialize" => Some(crate::AutoOp::Serialize),
+        "intrinsics.deserialize" => Some(crate::AutoOp::Deserialize),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intrinsic {
     Negate,

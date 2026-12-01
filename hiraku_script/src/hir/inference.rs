@@ -47,6 +47,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             external_methods: self.external_methods,
             ambiguous_external_methods: self.ambiguous_external_methods,
             witness_locals: self.witness_locals,
+            current_auto_bounds: self.current_auto_bounds,
             direct_callee: self.direct_callee,
             static_methods: self.static_methods,
             aliases: self.aliases,

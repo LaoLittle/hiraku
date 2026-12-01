@@ -261,6 +261,7 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
                 ],
                 variadic: None,
                 result: ScriptType::Any,
+                auto_bounds: Vec::new(),
             },
         )
         .expect("ui.open signature must target its registered builtin");
@@ -303,6 +304,7 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
                 parameters: vec![],
                 variadic: None,
                 result: ScriptType::Unit,
+                auto_bounds: Vec::new(),
             },
         )
         .expect("await has a typed task receiver");
@@ -322,6 +324,7 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
                     parameters: vec![ScriptType::Function],
                     variadic: None,
                     result: ScriptType::Task,
+                    auto_bounds: Vec::new(),
                 },
             )
             .expect("task closure signature must target its registered builtin");
@@ -344,6 +347,7 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
                 parameters: vec![],
                 variadic: Some(ScriptType::Union(vec![ScriptType::TextTemplate, ScriptType::Function])),
                 result: ScriptType::Int,
+                auto_bounds: Vec::new(),
             },
         )
         .expect("choice has a typed selection result");
@@ -367,6 +371,7 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
                 parameters: vec![ScriptType::TextTemplate, ScriptType::Function],
                 variadic: None,
                 result: ScriptType::Named(option_type),
+                auto_bounds: Vec::new(),
             },
         )
         .expect("option signature must target its registered builtin");

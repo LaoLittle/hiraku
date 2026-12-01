@@ -271,6 +271,7 @@ fn secondary_literals_cannot_reuse_another_calls_contract() {
         parameters: vec![crate::ScriptType::String, crate::ScriptType::String],
         variadic: None,
         result: crate::ScriptType::Unit,
+        auto_bounds: Vec::new(),
     };
     registry.set_signature(builtin, signature.clone()).unwrap();
     let mut manifest = registry.manifest();

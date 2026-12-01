@@ -146,6 +146,14 @@ pub struct CastInstruction {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AutoOpInstruction {
+    pub dst: Register,
+    pub op: crate::AutoOp,
+    pub value: Option<Register>,
+    pub target: crate::ScriptType,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MakeMapInstruction {
     pub dst: Register,
     pub type_name: Option<SymbolId>,
@@ -243,6 +251,7 @@ pub enum Instruction {
     /// Translatable rich text capturing scalar `#env` values by dotted path.
     MakeTextTemplate(Box<TextTemplateInstruction>),
     Cast(Box<CastInstruction>),
+    AutoOp(Box<AutoOpInstruction>),
     MakeOptional {
         dst: Register,
         value: Register,
@@ -896,6 +905,221 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
     }
 }
 
+fn default_value(target: &crate::ScriptType) -> Result<Value, VmError> {
+    fn build(target: &crate::ScriptType, depth: usize) -> Result<Value, VmError> {
+        use crate::ScriptType;
+        if depth > 64 {
+            return Err(VmError::ResourceLimit("default value nesting exceeds limit"));
+        }
+        Ok(match target {
+            ScriptType::Unit => Value::Unit,
+            ScriptType::Bool => Value::Bool(false),
+            ScriptType::Int => Value::Int(0),
+            ScriptType::UInt => Value::UInt(0),
+            ScriptType::Float => Value::Number(0.0),
+            ScriptType::Percent => Value::Percent(0.0),
+            ScriptType::Duration => Value::Duration(crate::ScriptDuration::ZERO),
+            ScriptType::String => Value::String(String::new()),
+            ScriptType::TextTemplate => Value::TextTemplate(crate::runtime::TemplateValue {
+                source: String::new(),
+                captures: BTreeMap::new().into(),
+                id: None,
+            }),
+            ScriptType::Optional(_) => Value::Optional(None),
+            ScriptType::List(_) => Value::List(Vec::new()),
+            ScriptType::Map(_, _) => Value::Map(BTreeMap::new()),
+            ScriptType::TupleOf(types) => Value::Tuple(
+                types
+                    .iter()
+                    .map(|ty| build(ty, depth + 1))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            ScriptType::Record(fields) => Value::Map(
+                fields
+                    .iter()
+                    .map(|(name, ty)| Ok((name.clone(), build(ty, depth + 1)?)))
+                    .collect::<Result<BTreeMap<_, _>, _>>()?,
+            ),
+            ScriptType::Struct { name, fields, .. } => Value::Typed {
+                type_id: *name,
+                value: Box::new(Value::Map(
+                    fields
+                        .iter()
+                        .map(|(field, ty)| Ok((field.clone(), build(ty, depth + 1)?)))
+                        .collect::<Result<BTreeMap<_, _>, _>>()?,
+                )),
+            },
+            _ => return Err(VmError::TypeMismatch("type does not implement Default")),
+        })
+    }
+    build(target, 0)
+}
+
+fn deserialize_value_with_heap(
+    value: &Value,
+    target: &crate::ScriptType,
+    heap: &crate::ObjectHeap,
+) -> Result<Value, VmError> {
+    let mut exported = value.clone();
+    heap.export_values(std::iter::once(&mut exported))?;
+    deserialize_value(&exported, target, 0)
+}
+
+fn deserialize_value(
+    value: &Value,
+    target: &crate::ScriptType,
+    depth: usize,
+) -> Result<Value, VmError> {
+    use crate::ScriptType;
+    if depth > 64 {
+        return Err(VmError::DeserializeFailed(
+            "deserialized value nesting exceeds limit".into(),
+        ));
+    }
+    let mismatch = || VmError::DeserializeFailed(format!("failed to deserialize value as {target:?}"));
+    match target {
+        ScriptType::Unit if matches!(value, Value::Unit) => Ok(Value::Unit),
+        ScriptType::Bool if matches!(value, Value::Bool(_)) => Ok(value.clone()),
+        ScriptType::Int if matches!(value, Value::Int(_)) => Ok(value.clone()),
+        ScriptType::UInt if matches!(value, Value::UInt(_)) => Ok(value.clone()),
+        ScriptType::Float => match value {
+            Value::Number(n) if n.is_finite() => Ok(Value::Number(*n)),
+            Value::Int(n) => Ok(Value::Number(*n as f64)),
+            Value::UInt(n) => Ok(Value::Number(*n as f64)),
+            _ => Err(mismatch()),
+        },
+        ScriptType::Percent => match value {
+            Value::Percent(n) if n.is_finite() => Ok(Value::Percent(*n)),
+            _ => Err(mismatch()),
+        },
+        ScriptType::Duration if matches!(value, Value::Duration(_)) => Ok(value.clone()),
+        ScriptType::String if matches!(value, Value::String(_)) => Ok(value.clone()),
+        ScriptType::TextTemplate if matches!(value, Value::TextTemplate(_)) => Ok(value.clone()),
+        ScriptType::Symbol if matches!(value, Value::Symbol(_)) => Ok(value.clone()),
+        ScriptType::Optional(inner) => match value {
+            Value::Optional(None) | Value::Null => Ok(Value::Optional(None)),
+            Value::Optional(Some(inner_val)) => {
+                deserialize_value(inner_val, inner, depth + 1)
+                    .map(|v| Value::Optional(Some(Box::new(v))))
+            }
+            other => {
+                deserialize_value(other, inner, depth + 1)
+                    .map(|v| Value::Optional(Some(Box::new(v))))
+            }
+        },
+        ScriptType::TupleOf(types) => {
+            let Value::Tuple(values) = value else {
+                return Err(mismatch());
+            };
+            if values.len() != types.len() {
+                return Err(mismatch());
+            }
+            Ok(Value::Tuple(
+                values
+                    .iter()
+                    .zip(types)
+                    .map(|(v, ty)| deserialize_value(v, ty, depth + 1))
+                    .collect::<Result<_, _>>()?,
+            ))
+        }
+        ScriptType::List(element) => match value {
+            Value::List(values) => values
+                .iter()
+                .map(|v| deserialize_value(v, element, depth + 1))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::List),
+            _ => Err(mismatch()),
+        },
+        ScriptType::Record(fields) => match value {
+            Value::Map(values) => fields
+                .iter()
+                .map(|(name, ty)| {
+                    let field = values.get(name).ok_or_else(mismatch)?;
+                    Ok((name.clone(), deserialize_value(field, ty, depth + 1)?))
+                })
+                .collect::<Result<BTreeMap<_, _>, _>>()
+                .map(Value::Map),
+            _ => Err(mismatch()),
+        },
+        ScriptType::Map(key, element) if key.as_ref() == &ScriptType::String => match value {
+            Value::Map(values) => values
+                .iter()
+                .map(|(name, v)| Ok((name.clone(), deserialize_value(v, element, depth + 1)?)))
+                .collect::<Result<BTreeMap<_, _>, _>>()
+                .map(Value::Map),
+            _ => Err(mismatch()),
+        },
+        ScriptType::Struct { name, fields, .. } => match value {
+            Value::Typed { type_id, value } if type_id == name => match value.as_ref() {
+                Value::Map(values) => fields
+                    .iter()
+                    .map(|(field, ty)| {
+                        let v = values.get(field).ok_or_else(mismatch)?;
+                        Ok((field.clone(), deserialize_value(v, ty, depth + 1)?))
+                    })
+                    .collect::<Result<BTreeMap<_, _>, _>>()
+                    .map(|map| Value::Typed {
+                        type_id: *name,
+                        value: Box::new(Value::Map(map)),
+                    }),
+                _ => Err(mismatch()),
+            },
+            _ => Err(mismatch()),
+        },
+        ScriptType::Enum { name, variants, .. } => match value {
+            Value::Typed {
+                type_id,
+                value: payload,
+            } if name == type_id => {
+                let Value::Tuple(fields) = payload.as_ref() else {
+                    return Err(mismatch());
+                };
+                let Some(Value::Symbol(tag)) = fields.first() else {
+                    return Err(mismatch());
+                };
+                let Some(types) = variants.get(tag) else {
+                    return Err(mismatch());
+                };
+                if types.len() + 1 != fields.len() {
+                    return Err(mismatch());
+                }
+                let mut values = vec![Value::Symbol(tag.clone())];
+                for (v, ty) in fields[1..].iter().zip(types) {
+                    values.push(deserialize_value(v, ty, depth + 1)?);
+                }
+                Ok(Value::Typed {
+                    type_id: *name,
+                    value: Box::new(Value::Tuple(values)),
+                })
+            }
+            _ => Err(mismatch()),
+        },
+        ScriptType::Union(types) => types
+            .iter()
+            .find_map(|candidate| deserialize_value(value, candidate, depth + 1).ok())
+            .ok_or_else(mismatch),
+        ScriptType::TypeParameter(_) => Err(VmError::DeserializeFailed(
+            "deserialize target contains an unresolved generic parameter".into(),
+        )),
+        _ => Err(mismatch()),
+    }
+}
+
+fn serialize_value_with_heap(
+    value: &Value,
+    target: &crate::ScriptType,
+    heap: &crate::ObjectHeap,
+) -> Result<Value, VmError> {
+    let mut exported = value.clone();
+    heap.export_values(std::iter::once(&mut exported))?;
+    deserialize_value(&exported, target, 0).map_err(|error| match error {
+        VmError::DeserializeFailed(message) => {
+            VmError::SerializeFailed(message.replace("deserialize", "serialize"))
+        }
+        other => other,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VmError {
     ResourceLimit(&'static str),
@@ -921,6 +1145,8 @@ pub enum VmError {
     UnknownMember(String),
     NullMemberAccess(String),
     CastFailed(String),
+    SerializeFailed(String),
+    DeserializeFailed(String),
     UninitializedLocal(u32),
     UninitializedGlobal(u32),
     TypeMismatch(&'static str),

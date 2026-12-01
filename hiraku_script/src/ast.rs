@@ -36,6 +36,21 @@ pub struct ProtocolBound {
     pub protocol: TypeExpr,
 }
 
+/// Compiler-checked structural auto-protocol bound, carrying no runtime witness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoProtocolBound {
+    pub parameter: String,
+    pub protocol: String,
+}
+
+/// Built-in runtime operations driven by reified generic type arguments and auto protocols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AutoOp {
+    Default,
+    Serialize,
+    Deserialize,
+}
+
 /// Explicit normalized evidence parameters, generated from source bounds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProtocolWitness {
@@ -68,6 +83,7 @@ pub enum Stmt {
         span: Span,
     },
     Protocol {
+        auto: bool,
         name: String,
         type_parameters: Vec<String>,
         associated_types: Vec<String>,
@@ -112,6 +128,7 @@ pub enum Stmt {
         name: String,
         type_parameters: Vec<String>,
         bounds: Vec<ProtocolBound>,
+        auto_bounds: Vec<AutoProtocolBound>,
         witnesses: Vec<ProtocolWitness>,
         parameters: Vec<FunctionParameter>,
         return_type: Option<TypeExpr>,

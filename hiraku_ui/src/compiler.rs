@@ -468,6 +468,11 @@ impl<'h> Lower<'_, 'h> {
                 }
                 expr.kind
             }
+            E::AutoOp { op, value, target } => E::AutoOp {
+                op,
+                value: value.map(|v| self.expr(v)),
+                target,
+            },
             E::Literal(_)
             | E::Local(_)
             | E::Function(_)

@@ -476,6 +476,7 @@ pub(crate) fn register_animation_api<C: 'static>(
             parameters: vec![hiraku_script::ScriptType::Float],
             variadic: None,
             result: hiraku_script::ScriptType::Float,
+            auto_bounds: Vec::new(),
         },
     )?;
     AnimationPhase::register_hks(registry)?;

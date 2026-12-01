@@ -14,6 +14,7 @@ fn registry() -> NativeRegistry<Vec<Value>> {
     }).unwrap();
     registry.set_signature(observe, FunctionSignature {
         receiver: None, parameters: vec![ScriptType::Any], variadic: None, result: ScriptType::Unit,
+        auto_bounds: Vec::new(),
     }).unwrap();
     registry
 }
@@ -103,6 +104,7 @@ fn native_enum_annotations_reuse_authenticated_schemas_in_script_helpers() {
     }).unwrap();
     registry.set_signature(take, FunctionSignature {
         receiver: None, parameters: vec![union], variadic: None, result: ScriptType::Unit,
+        auto_bounds: Vec::new(),
     }).unwrap();
     let values = run(vec![source("main.hks", r#"
         fn pass(value: NativePoint | NativeSlot) -> NativeSlot | NativePoint { value }

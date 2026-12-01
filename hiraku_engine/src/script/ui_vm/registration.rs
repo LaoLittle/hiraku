@@ -2312,6 +2312,7 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
                     parameters,
                     variadic: None,
                     result,
+                    auto_bounds: Vec::new(),
                 },
             )
             .expect("collection primitive is registered");
@@ -2332,6 +2333,7 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
                 ],
                 variadic: None,
                 result: ScriptType::Named(ui_effect),
+                auto_bounds: Vec::new(),
             },
         )
         .expect("UI open primitive is registered");
@@ -2355,6 +2357,7 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
                     parameters: vec![ScriptType::Unit],
                     variadic: None,
                     result: ScriptType::Named(ui_effect),
+                    auto_bounds: Vec::new(),
                 },
             )
             .expect("UI close signature is registered");
@@ -2383,6 +2386,7 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
                 ],
                 variadic: None,
                 result: ScriptType::Named(ui_node),
+                auto_bounds: Vec::new(),
             },
         )
         .expect("button signature must target its raw native implementation");
@@ -2549,7 +2553,7 @@ mod font_queries {
 /// `localization.languages()` lists the ids and display names authors declared.
 fn register_localization(registry: &mut NativeRegistry<UiVmContext>) {
     use hiraku_script::{FunctionSignature, NativeEffect};
-    let signature = |parameters, result| FunctionSignature { receiver: None, parameters, variadic: None, result };
+    let signature = |parameters, result| FunctionSignature { receiver: None, parameters, variadic: None, result, auto_bounds: Vec::new() };
     let get = registry.register_raw_fn("localization::get#lang", NativeEffect::Query, |ctx: &mut UiVmContext, _| {
         Ok(Value::String(ctx.values.localization.language().to_owned()))
     }).expect("localization getter registers once");

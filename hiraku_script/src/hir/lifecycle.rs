@@ -604,6 +604,13 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                 }
                 self.expression(value, state, result, usage)
             }
+            HirExprKind::AutoOp { value, .. } => {
+                if let Some(value) = value {
+                    self.expression(value, state, result, usage)
+                } else {
+                    true
+                }
+            }
             HirExprKind::Call {
                 type_bindings,
                 callee,

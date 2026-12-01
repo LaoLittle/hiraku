@@ -774,6 +774,11 @@ impl Parser {
                 "import" => Self::parse_import,
                 "fn" => |parser| parser.parse_function(false),
                 "extend" => Self::parse_extend,
+                "auto"
+                    if matches!(&self.peek().kind, TokenKind::Ident(next) if next == "protocol") =>
+                {
+                    Self::parse_auto_protocol
+                }
                 "protocol" => Self::parse_protocol,
                 "impl" => Self::parse_legacy_extend,
                 "type" => Self::parse_type_alias,
@@ -1074,6 +1079,7 @@ impl Parser {
             name,
             type_parameters,
             bounds,
+            auto_bounds: Vec::new(),
             witnesses: Vec::new(),
             parameters,
             return_type,
@@ -1144,7 +1150,20 @@ impl Parser {
         }
     }
 
+    fn parse_auto_protocol(&mut self) -> Stmt {
+        let auto_span = self.advance().span;
+        let mut stmt = self.parse_protocol_with_auto(true);
+        if let Stmt::Protocol { span, .. } = &mut stmt {
+            *span = Span::join(&auto_span, span);
+        }
+        stmt
+    }
+
     fn parse_protocol(&mut self) -> Stmt {
+        self.parse_protocol_with_auto(false)
+    }
+
+    fn parse_protocol_with_auto(&mut self, auto: bool) -> Stmt {
         self.charge_syntax(1);
         let start = self.advance().span;
         let name = match self.advance().kind {
@@ -1186,6 +1205,7 @@ impl Parser {
             .expect(TokenKind::RBrace, "expected `}` after protocol")
             .span;
         Stmt::Protocol {
+            auto,
             name,
             type_parameters,
             associated_types,

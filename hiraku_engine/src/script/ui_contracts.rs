@@ -208,6 +208,7 @@ impl UiContracts {
                 let receipt = manifest.signature(builtin).expect("UI result primitive signature").result.clone();
                 overrides.push((builtin, FunctionSignature {
                     receiver: None, parameters: vec![result.clone()], variadic: None, result: receipt,
+                    auto_bounds: Vec::new(),
                 }));
             }
         }

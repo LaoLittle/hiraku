@@ -188,6 +188,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
     ] {
         registry.set_signature(hiraku_script::native::stable_builtin_id(name), FunctionSignature {
             receiver: None, parameters, variadic: None, result,
+            auto_bounds: Vec::new(),
         }).expect("scope native has a registered signature");
     }
 }

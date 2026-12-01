@@ -920,9 +920,9 @@ mod tests {
                 BTreeMap::from([(("NativeBuilder".into(), "commit".into()), BuiltinId(11)),
                     (("NativeOperation".into(), "await".into()), BuiltinId(12))]),
             ).with_type_metadata(symbols.manifest(), BTreeMap::from([
-                (BuiltinId(10), crate::FunctionSignature { receiver: None, parameters: vec![], variadic: None, result: builder.clone() }),
-                (BuiltinId(11), crate::FunctionSignature { receiver: Some(builder.clone()), parameters: vec![], variadic: None, result: operation.clone() }),
-                (BuiltinId(12), crate::FunctionSignature { receiver: Some(operation.clone()), parameters: vec![], variadic: None, result: ScriptType::Unit }),
+                (BuiltinId(10), crate::FunctionSignature { receiver: None, parameters: vec![], variadic: None, result: builder.clone(), auto_bounds: Vec::new() }),
+                (BuiltinId(11), crate::FunctionSignature { receiver: Some(builder.clone()), parameters: vec![], variadic: None, result: operation.clone(), auto_bounds: Vec::new() }),
+                (BuiltinId(12), crate::FunctionSignature { receiver: Some(operation.clone()), parameters: vec![], variadic: None, result: ScriptType::Unit, auto_bounds: Vec::new() }),
             ]), vec![]).with_statement_commits(BTreeSet::from([BuiltinId(11)]))
                 .with_effects(BTreeMap::from([(BuiltinId(10), NativeEffect::Pure),
                     (BuiltinId(11), effect), (BuiltinId(12), NativeEffect::Control)]));

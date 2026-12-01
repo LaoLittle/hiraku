@@ -622,6 +622,7 @@ mod tests {
             parameters: vec![ty.clone()],
             variadic: None,
             result: ScriptType::Unit,
+            auto_bounds: Vec::new(),
         };
         let mut budget = Budget::new();
         budget.signature(&signature).unwrap();

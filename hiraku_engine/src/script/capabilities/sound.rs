@@ -172,6 +172,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
         }).expect("typed audio stop registers once");
     registry.set_signature(stop, hiraku_script::FunctionSignature {
         receiver: None, parameters: vec![target.clone()], variadic: None, result,
+        auto_bounds: Vec::new(),
     }).expect("audio stop exposes its target enum schema");
     let volume = registry.register_selector_raw_fn("audio", "volume", hiraku_script::NativeEffect::Effect,
         move |context, call| {
@@ -193,6 +194,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
     registry.set_signature(volume, hiraku_script::FunctionSignature {
         receiver: None, parameters: vec![ScriptType::Union(vec![ScriptType::String, target]), ScriptType::Float],
         variadic: None, result,
+        auto_bounds: Vec::new(),
     }).expect("audio volume exposes named channels and the main score");
     registry.removed_function("stopBgm", "use audio.stop(.bgm).time(duration)").expect("removed music stop diagnostic");
     registry.removed_function("stopVoice", "use audio.stopVoice()").expect("removed voice stop diagnostic");

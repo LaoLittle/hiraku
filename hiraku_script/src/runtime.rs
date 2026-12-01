@@ -62,6 +62,9 @@ pub struct FunctionSignature {
     #[serde(default)]
     pub variadic: Option<ScriptType>,
     pub result: ScriptType,
+    /// Compiler-checked structural auto-protocol bounds (`(type_param, protocol_name)`).
+    #[serde(default)]
+    pub auto_bounds: Vec<(SymbolId, String)>,
 }
 
 impl FunctionSignature {
@@ -132,6 +135,11 @@ impl FunctionSignature {
             .chain(std::iter::once(&self.result))
         {
             collect(ty, &mut parameters);
+        }
+        for (id, _) in &self.auto_bounds {
+            if !parameters.contains(id) {
+                parameters.push(*id);
+            }
         }
         parameters
     }
@@ -859,6 +867,11 @@ impl BuiltinManifest {
             parameters: signature.parameters.iter().map(&map_type).collect(),
             variadic: signature.variadic.as_ref().map(&map_type),
             result: map_type(&signature.result),
+            auto_bounds: signature
+                .auto_bounds
+                .iter()
+                .map(|(param, proto)| (mapping[param.0 as usize], proto.clone()))
+                .collect(),
         };
         std::borrow::Cow::Owned(Self {
             hash: self.hash,

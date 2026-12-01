@@ -1539,6 +1539,7 @@ macro_rules! impl_native_function {
                     parameters: vec![$($type::hks_script_type(registry)),*],
                     variadic: None,
                     result: R::hks_script_type(registry),
+                    auto_bounds: Vec::new(),
                 }
             }
             fn into_native_function(self) -> Box<NativeThunk<C>> {
@@ -1735,6 +1736,7 @@ mod integer_tests {
                     parameters: vec![],
                     variadic: None,
                     result: crate::ScriptType::String,
+                    auto_bounds: Vec::new(),
                 },
             )
             .unwrap();
@@ -1766,6 +1768,7 @@ mod integer_tests {
                     parameters: vec![crate::ScriptType::String],
                     variadic: None,
                     result: crate::ScriptType::Bool,
+                    auto_bounds: Vec::new(),
                 },
             )
             .unwrap();
@@ -1797,6 +1800,7 @@ mod integer_tests {
                         parameters,
                         variadic: None,
                         result: list.clone(),
+                        auto_bounds: Vec::new(),
                     },
                 )
                 .expect("signature");
@@ -1831,6 +1835,7 @@ mod integer_tests {
                         T::List(element) => (**element).clone(),
                         _ => unreachable!("list signature"),
                     },
+                    auto_bounds: Vec::new(),
                 },
             )
             .expect("first signature");
@@ -1923,6 +1928,7 @@ mod integer_tests {
                 parameters: vec![T::UInt],
                 variadic: None,
                 result: T::UInt,
+                auto_bounds: Vec::new(),
             })
         );
         assert_eq!(
@@ -1932,6 +1938,7 @@ mod integer_tests {
                 parameters: vec![T::String, T::TextTemplate],
                 variadic: None,
                 result: T::String,
+                auto_bounds: Vec::new(),
             })
         );
         let manifest = registry.manifest();
@@ -2086,6 +2093,7 @@ mod integer_tests {
                 parameters: vec![T::UInt],
                 variadic: None,
                 result: builder_type.clone(),
+                auto_bounds: Vec::new(),
             })
         );
         assert_eq!(
@@ -2095,6 +2103,7 @@ mod integer_tests {
                 parameters: vec![],
                 variadic: None,
                 result: operation_type,
+                auto_bounds: Vec::new(),
             })
         );
         assert!(manifest.statement_commits().contains(&commit));
@@ -2206,6 +2215,7 @@ mod integer_tests {
                 parameters: vec![T::String, T::String],
                 variadic: None,
                 result: T::String,
+                auto_bounds: Vec::new(),
             })
         );
         assert_eq!(
@@ -2258,6 +2268,7 @@ mod integer_tests {
                     parameters: vec![nested],
                     variadic: Some(schema.clone()),
                     result: T::Unit,
+                    auto_bounds: Vec::new(),
                 },
             )
             .unwrap();
@@ -2307,6 +2318,7 @@ mod integer_tests {
                     parameters: vec![T::Any],
                     variadic: None,
                     result: T::Unit,
+                    auto_bounds: Vec::new(),
                 },
             )
             .unwrap();
