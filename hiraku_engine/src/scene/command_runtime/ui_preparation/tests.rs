@@ -61,7 +61,9 @@ fn completed_body_keeps_exit_barrier_until_acceptance_and_cannot_reopen_a_dead_p
         .init_resource::<ScriptRuntimeState>()
         .add_systems(Update, pump);
     let parent = app.world_mut().spawn_empty().id();
-    let vfs = VfsResource(crate::vfs::HdpVfs::new(&directory.0).into());
+    let vfs = VfsResource(
+        crate::vfs::HdpVfs::new_with_config(&directory.0, "settings.hson", "startup.hks").into(),
+    );
     let input = UiInput::capture(
         "menu.ui.hks",
         app.world().resource::<ScriptRuntimeState>(),
@@ -119,4 +121,59 @@ fn completed_body_keeps_exit_barrier_until_acceptance_and_cannot_reopen_a_dead_p
     drop(queue);
     futures_lite::future::block_on(drain).unwrap();
     hiraku_storage::set_runtime_waker(None);
+}
+
+#[test]
+fn ui_input_capture_forwards_localization_to_prepared_screens() {
+    struct Directory(std::path::PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let directory = Directory(
+        std::env::temp_dir().join(format!("hiraku-ui-l10n-{}", uuid::Uuid::new_v4())),
+    );
+    std::fs::create_dir(&directory.0).unwrap();
+    std::fs::write(
+        directory.0.join("settings.hson"),
+        r#".{localization: .{original: "zh-CN", languages: [.{id: "zh-CN", name: "简体中文"}, .{id: "zh-TW", name: "繁體中文", fallback: "zh-CN"}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        directory.0.join("settings.ui.hks"),
+        "import ui.widgets.*\ntype Result = Unit\n@ui global fn main(args: .{}) -> UiNode { canvas { text(item(localization.languages(), 1).name) } }",
+    )
+    .unwrap();
+    let vfs = VfsResource(
+        crate::vfs::HdpVfs::new_with_config(&directory.0, "settings.hson", "startup.hks").into(),
+    );
+    let mut models = crate::ui::UiModels::default();
+    models.set_localization(crate::localization::Localization::load(&vfs.0, None, None).unwrap());
+    let input = UiInput::capture(
+        "settings.ui.hks",
+        &ScriptRuntimeState::default(),
+        &vfs,
+        &UserSettings::default(),
+        &models,
+        Some(&TextureCatalog::default()),
+        Some(&TermCatalog::default()),
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let screen = crate::script::ui::evaluate_ui_project_with_args(
+        &input.vfs,
+        &input.target,
+        input.context,
+        &input.textures,
+        &input.terms,
+        &input.arguments,
+    )
+    .expect("prepared UI sees declared localization languages");
+    let composition = screen.composition.expect("composition");
+    assert!(
+        !composition.models_changed(&models),
+        "prepared UI must not spuriously recompose on localization revision"
+    );
 }

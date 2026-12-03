@@ -80,6 +80,7 @@ impl UiInput {
                 .with_preferences(preferences.clone())
                 .with_fonts(models)
                 .with_music(models)
+                .with_localization(models)
                 .with_countdowns(
                     runtime
                         .story()

@@ -134,6 +134,55 @@ fn initially_empty_screen_recomposes_when_host_model_changes() {
         app.world().get::<Children>(root).expect("stable children")[0],
         child
     );
+
+    // Recomposition before the first layout must keep InitialScrollAnchor instead of
+    // copying an unanchored (0, 0) ScrollPosition; after anchor removal, preserve scroll.
+    let mut world = World::new();
+    let scroll_root = world.spawn_empty().id();
+    let old_anchored = world
+        .spawn((
+            ScreenUiScrollable { speed: 80.0 },
+            crate::ui::InitialScrollAnchor(crate::ui::ScrollAnchor::Bottom),
+            ScrollPosition::default(),
+        ))
+        .id();
+    world.entity_mut(scroll_root).add_child(old_anchored);
+    let next_anchored = world
+        .spawn((
+            ScreenUiScrollable { speed: 80.0 },
+            crate::ui::InitialScrollAnchor(crate::ui::ScrollAnchor::Bottom),
+            ScrollPosition::default(),
+        ))
+        .id();
+    preserve_scroll_positions(&mut world, scroll_root, &[next_anchored]);
+    assert!(
+        world
+            .get::<crate::ui::InitialScrollAnchor>(next_anchored)
+            .is_some(),
+        "unapplied InitialScrollAnchor must survive recomposition"
+    );
+
+    world
+        .entity_mut(old_anchored)
+        .remove::<crate::ui::InitialScrollAnchor>()
+        .insert(ScrollPosition(Vec2::new(0.0, 240.0)));
+    let next_scrolled = world
+        .spawn((
+            ScreenUiScrollable { speed: 80.0 },
+            crate::ui::InitialScrollAnchor(crate::ui::ScrollAnchor::Bottom),
+            ScrollPosition::default(),
+        ))
+        .id();
+    preserve_scroll_positions(&mut world, scroll_root, &[next_scrolled]);
+    assert!(
+        world
+            .get::<crate::ui::InitialScrollAnchor>(next_scrolled)
+            .is_none()
+    );
+    assert_eq!(
+        world.get::<ScrollPosition>(next_scrolled).unwrap().0,
+        Vec2::new(0.0, 240.0)
+    );
 }
 
 #[test]

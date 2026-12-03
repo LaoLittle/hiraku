@@ -34,13 +34,39 @@ pub struct CompositionPlan {
     pub read_globals: BTreeSet<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FunctionRef {
+    Local(usize),
+    External(String),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UnitSummary {
+    pub native_calls: BTreeSet<String>,
+    pub composition_native_calls: BTreeSet<String>,
+    pub structural_globals: BTreeSet<String>,
+    pub structural_paths: BTreeSet<String>,
+    pub read_globals: BTreeSet<String>,
+    pub structural_calls: BTreeSet<FunctionRef>,
+    pub property_calls: BTreeSet<FunctionRef>,
+    pub handler_calls: BTreeSet<FunctionRef>,
+    pub has_dynamic_structural_call: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModulePlan {
+    pub entry: UnitSummary,
+    pub functions: Vec<(String, UnitSummary)>,
+    pub sites: Vec<RegionSite>,
+}
+
 /// Lifts host-declared property parameters into ordinary closures.
 /// Accepts the legacy Union<T, Binding<T>> schema during host migration.
 /// Generated code itself uses callable types, not Binding values.
 #[derive(Default)]
 pub struct UiCompiler {
     path: String,
-    pub plans: BTreeMap<String, CompositionPlan>,
+    pub(crate) modules: BTreeMap<String, ModulePlan>,
     pub(crate) declared_globals: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -58,25 +84,43 @@ impl hiraku_script::hir::HirPass for UiCompiler {
             arena,
             program,
             manifest,
-            plan: CompositionPlan::default(),
+            unit: UnitSummary::default(),
+            sites: Vec::new(),
             declared_globals: BTreeSet::new(),
             property_depth: 0,
             handler_depth: 0,
         };
         pass.program.entry = pass.block(pass.program.entry);
+        let entry_summary = std::mem::take(&mut pass.unit);
+        let mut function_summaries = Vec::with_capacity(pass.program.functions.len());
         let functions = pass
             .program
             .functions
             .to_vec()
             .into_iter()
-            .map(|function| HirFunction {
-                body: pass.block(function.body),
-                ..function
+            .map(|function| {
+                let name = pass
+                    .program
+                    .symbols
+                    .resolve(function.name)
+                    .unwrap_or("")
+                    .to_owned();
+                let body = pass.block(function.body);
+                function_summaries.push((name, std::mem::take(&mut pass.unit)));
+                HirFunction { body, ..function }
             })
             .collect::<Vec<_>>();
         pass.program.functions = arena.alloc_slice_copy(&functions);
-        self.plans.insert(self.path.clone(), pass.plan);
-        self.declared_globals.insert(self.path.clone(), pass.declared_globals);
+        self.modules.insert(
+            self.path.clone(),
+            ModulePlan {
+                entry: entry_summary,
+                functions: function_summaries,
+                sites: pass.sites,
+            },
+        );
+        self.declared_globals
+            .insert(self.path.clone(), pass.declared_globals);
         Ok(())
     }
 }
@@ -85,7 +129,8 @@ struct Lower<'a, 'h> {
     arena: &'h HirArena,
     program: &'a mut HirProgram<'h>,
     manifest: &'a BuiltinManifest,
-    plan: CompositionPlan,
+    unit: UnitSummary,
+    sites: Vec<RegionSite>,
     declared_globals: BTreeSet<String>,
     property_depth: usize,
     handler_depth: usize,
@@ -122,11 +167,20 @@ impl<'h> Lower<'_, 'h> {
         }
     }
     fn site(&mut self, kind: RegionKind, span: Span) {
-        self.plan.sites.push(RegionSite {
-            id: self.plan.sites.len() as u32,
+        self.sites.push(RegionSite {
+            id: self.sites.len() as u32,
             kind,
             span,
         });
+    }
+    fn record_call(&mut self, target: FunctionRef, deferred_callback: bool) {
+        if deferred_callback || self.handler_depth > 0 {
+            self.unit.handler_calls.insert(target);
+        } else if self.property_depth > 0 {
+            self.unit.property_calls.insert(target);
+        } else {
+            self.unit.structural_calls.insert(target);
+        }
     }
     fn block(&mut self, block: &HirBlock<'h>) -> &'h HirBlock<'h> {
         let statements = block
@@ -262,13 +316,13 @@ impl<'h> Lower<'_, 'h> {
             E::Global(id) => {
                 let name = self.program.globals[id.0 as usize].name;
                 if let Some(name) = self.program.symbols.resolve(name) {
-                    self.plan.read_globals.insert(name.into());
+                    self.unit.read_globals.insert(name.into());
                 }
                 if self.property_depth == 0 {
                     let name = self.program.globals[id.0 as usize].name;
                     if let Some(name) = self.program.symbols.resolve(name) {
-                        self.plan.structural_globals.insert(name.into());
-                        self.plan.structural_paths.insert(name.into());
+                        self.unit.structural_globals.insert(name.into());
+                        self.unit.structural_paths.insert(name.into());
                     }
                 }
                 expr.kind
@@ -280,13 +334,29 @@ impl<'h> Lower<'_, 'h> {
                 type_bindings,
             } => {
                 let callee = self.expr(callee);
-                if let ResolvedFunction::Builtin(id) = function
-                    && !matches!(callee.kind, E::Builtin(_))
-                    && let Some(name) = self.manifest.callable_name(id)
-                {
-                    self.plan.native_calls.insert(name.to_owned());
-                    if self.handler_depth == 0 {
-                        self.plan.composition_native_calls.insert(name.to_owned());
+                match function {
+                    ResolvedFunction::Builtin(id) => {
+                        if !matches!(callee.kind, E::Builtin(_))
+                            && let Some(name) = self.manifest.callable_name(id)
+                        {
+                            self.unit.native_calls.insert(name.to_owned());
+                            if self.handler_depth == 0 {
+                                self.unit.composition_native_calls.insert(name.to_owned());
+                            }
+                        }
+                    }
+                    ResolvedFunction::User(id) => {
+                        self.record_call(FunctionRef::Local(id.0 as usize), false);
+                    }
+                    ResolvedFunction::External(symbol) => {
+                        if let Some(name) = self.program.symbols.resolve(symbol) {
+                            self.record_call(FunctionRef::External(name.to_owned()), false);
+                        }
+                    }
+                    ResolvedFunction::Dynamic => {
+                        if self.property_depth == 0 {
+                            self.unit.has_dynamic_structural_call = true;
+                        }
                     }
                 }
                 let signature = match function {
@@ -375,8 +445,8 @@ impl<'h> Lower<'_, 'h> {
                 if structural {
                     let path = path.as_ref().expect("member path");
                     let root = self.global_root(expr).expect("global root").to_owned();
-                    self.plan.structural_globals.insert(root);
-                    self.plan.structural_paths.insert(path.clone());
+                    self.unit.structural_globals.insert(root);
+                    self.unit.structural_paths.insert(path.clone());
                     self.property_depth += 1;
                 }
                 let object = self.expr(object);
@@ -461,9 +531,9 @@ impl<'h> Lower<'_, 'h> {
             E::Block(body) => E::Block(self.block(body)),
             E::Builtin(id) => {
                 if let Some(name) = self.manifest.callable_name(id) {
-                    self.plan.native_calls.insert(name.to_owned());
+                    self.unit.native_calls.insert(name.to_owned());
                     if self.handler_depth == 0 {
-                        self.plan.composition_native_calls.insert(name.to_owned());
+                        self.unit.composition_native_calls.insert(name.to_owned());
                     }
                 }
                 expr.kind
@@ -473,9 +543,12 @@ impl<'h> Lower<'_, 'h> {
                 value: value.map(|v| self.expr(v)),
                 target,
             },
+            E::Function(id) => {
+                self.record_call(FunctionRef::Local(id.0 as usize), deferred_callback);
+                expr.kind
+            }
             E::Literal(_)
             | E::Local(_)
-            | E::Function(_)
             | E::Selector(_)
             | E::Symbol(_)
             | E::Unresolved(_) => expr.kind,

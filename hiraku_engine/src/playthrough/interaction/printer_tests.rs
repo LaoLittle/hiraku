@@ -21,8 +21,8 @@ fn check_pages(root: PathBuf, atri: bool) -> Result<(), String> {
     let vfs = HdpVfs::new_with_config(root, "settings.hson", "startup.hks");
     let textures = crate::texture::load_texture_catalog(&vfs).map_err(|e| e.to_string())?;
     let terms = crate::glossary::load_term_catalog(&vfs).map_err(|e| e.to_string())?;
-    let first = if atri { "亚托莉" } else { "girl" };
-    let second = if atri { "凛凛花" } else { "rabbit" };
+    let first = if atri { "アトリ" } else { "girl" };
+    let second = if atri { "凜々花" } else { "rabbit" };
     let args = [UiPayload::from_stored(&StoredValue::Map(BTreeMap::new()))?];
     let evaluator = ui::UiPropertyEvaluator::default();
     let page = |speaker: &str, text: &str, shown: i64, skip: bool| {
@@ -44,16 +44,26 @@ fn check_pages(root: PathBuf, atri: bool) -> Result<(), String> {
         models.set("dialogue", page(first, "甲乙丙丁", 1, false));
         models.set("input", crate::input::policy::InputMode::default().model());
         models.set("history", crate::scene::initial_history_model(None));
-        models.set_localization(crate::localization::Localization::load(&vfs, None, None)?);
+        models.set_localization(crate::localization::Localization::load(&vfs, atri.then_some("zh-CN"), None)?);
         let mut context = UiContext::default();
         context.update_models(&models);
         let mut screen = ui::evaluate_ui_project_with_args(&vfs, &path, context, &textures, &terms, &args).map_err(|e| format!("{path}: {e}"))?;
+        assert!(
+            !screen.composition.as_ref().unwrap().document.plan.structural_paths.contains("dialogue.revealedCharacters"),
+            "{path}: reveal counter must stay reactive so async speaker updates are not starved"
+        );
         let mut completed = 0;
+        let mut previous = (first, "甲乙丙丁", 1i64, false);
         for (speaker, text, shown, skip) in [
             (first, "甲乙丙丁", 4, false), // click completes this page
             (second, "赤橙黄绿", 0, false), (second, "赤橙黄绿", 1, false), // natural next-page reveal
             (second, "赤橙黄绿", 4, false), (first, "星月", 2, true), (second, "春夏秋冬", 4, true),
         ] {
+            let reveal_only = speaker == previous.0
+                && text == previous.1
+                && skip == previous.3
+                && (shown == text.chars().count() as i64) == (previous.2 == previous.1.chars().count() as i64);
+            previous = (speaker, text, shown, skip);
             models.set("dialogue", page(speaker, text, shown, skip));
             if shown == text.chars().count() as i64 {
                 completed += 1;
@@ -68,6 +78,9 @@ fn check_pages(root: PathBuf, atri: bool) -> Result<(), String> {
             assert_eq!(plain, text, "{path}: stale page during structural preparation");
             assert_eq!(count.min(plain.chars().count() as i64), shown, "{path}: old reveal count");
             let renderer = screen.composition.as_ref().unwrap();
+            if reveal_only {
+                assert!(!renderer.models_changed(&models), "{path}: mid-page reveal tick invalidated structural composition");
+            }
             if renderer.models_changed(&models) {
                 assert!(atri, "{path}: page changes must not rebuild static frame/buttons");
                 let updated = renderer.with_models(&models);
