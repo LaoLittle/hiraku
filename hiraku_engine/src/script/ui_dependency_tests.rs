@@ -72,12 +72,12 @@ fn rendered_profile_subscriptions_follow_values_and_branch_keys() {
     use crate::storage::profile;
     let mut current = mount(r#"import ui.widgets.*; import profile
         canvas {
-            if profile.read("alternate") {
-                if profile.read<Int>("count") > 0 { text("Counted") }
+            if profile.read("alternate") ?: default() {
+                if (profile.read<Int>("count") ?: default()) > 0 { text("Counted") }
             } else {
-                let language = profile.readOr("language", "en")
-                let opacity = profile.readOr("opacity", 0.5)
-                let visible = profile.readOr("visible", true)
+                let language = profile.read("language") ?: "en"
+                let opacity = profile.read("opacity") ?: 0.5
+                let visible = profile.read("visible") ?: true
                 if language == "en" && opacity == 0.5 && visible { text("Visible") }
             }
         }"#).composition.unwrap();
@@ -94,7 +94,8 @@ fn rendered_profile_subscriptions_follow_values_and_branch_keys() {
     };
     publish("hiraku/read/story/0", Value::Int(1), false);
     publish("count", Value::Int(3), false);
-    publish("language", Value::String("en".into()), false); // identical to missing-key fallback
+    publish("language", Value::String("en".into()), true); // missing -> present invalidates once
+    publish("language", Value::String("en".into()), false); // unchanged scalar does not re-render
     publish("language", Value::String("jp".into()), true);
     publish("opacity", Value::Number(0.0), true);
     publish("visible", Value::Bool(false), true);
@@ -104,7 +105,7 @@ fn rendered_profile_subscriptions_follow_values_and_branch_keys() {
 
     let initial = mount(r#"import ui.widgets.*; import profile
         global var alternate = false
-        canvas { if alternate { if profile.read<Int>("visible") > 0 { text("Counted") } } }
+        canvas { if alternate { if (profile.read<Int>("visible") ?: default()) > 0 { text("Counted") } } }
     "#).composition.unwrap();
     let local = BTreeMap::from([("alternate".into(), Value::Bool(true))]);
     let attempted = std::sync::Arc::new(initial.with_models(&models));
@@ -118,16 +119,15 @@ fn rendered_profile_subscriptions_follow_values_and_branch_keys() {
 }
 
 #[test]
-fn profile_probe_combines_fallbacks_and_memoizes_even_cache_misses() {
+fn profile_probe_memoizes_clean_and_cold_revisions() {
     use super::evaluation::{ProfileReads, ProfileSubscription};
     let mut reads = ProfileReads::default();
-    for default in [0, 1] {
-        reads.record("shared".into(), &Value::Int(default), &Value::Int(default));
-    }
+    reads.record("shared".into(), None);
+    reads.record("shared".into(), None);
     let ProfileSubscription::Observed(snapshot) = reads.into() else { panic!("observed key") };
     assert!(!snapshot.changed(1, |key| { assert_eq!(key, "shared"); Ok(None) }));
     assert!(!snapshot.changed(1, |_| panic!("same clean revision probed twice")));
-    assert!(snapshot.changed(2, |_| Ok(Some(Value::Int(0)))), "only one fallback matches");
+    assert!(snapshot.changed(2, |_| Ok(Some(Value::Int(0)))), "missing -> present changes subscription");
     assert!(snapshot.changed(3, |_| Err(NativeError::WouldBlock)));
     assert!(snapshot.changed(3, |_| panic!("same cold revision probed twice")));
 }

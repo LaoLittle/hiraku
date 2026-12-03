@@ -301,3 +301,55 @@ fn user_defined_auto_protocol_rejects_methods_and_manual_extends() {
         "{err:?}"
     );
 }
+
+#[test]
+fn elvis_infers_optional_generic_source_from_expected_type_or_fallback() {
+    let registry = base_registry();
+    let values = run_project(
+        vec![
+            ScriptSource {
+                path: "store.hks".into(),
+                namespace: Some("store".into()),
+                source: r#"
+                    global fn missing<T: Deserialize>() -> T? { null }
+                    global fn present<T: Deserialize>(raw: Any) -> T? {
+                        .some(deserialize<T>(raw))
+                    }
+                "#
+                .into(),
+            },
+            ScriptSource {
+                path: "main.hks".into(),
+                namespace: None,
+                source: r#"
+                    import store
+                    struct Stats { hp: Int, name: String }
+                    let from_expected: Stats = store.missing() ?: default()
+                    let from_explicit = store.missing<Int>() ?: default()
+                    let from_fallback = store.missing() ?: 0.8
+                    let from_present = store.present(serialize<Int>(7)) ?: 0
+                    var cond_inferred = 0
+                    if !(store.missing() ?: default()) { cond_inferred = 1 }
+                    observe(from_expected.hp)
+                    observe(from_explicit)
+                    observe(from_fallback)
+                    observe(from_present)
+                    observe(cond_inferred)
+                "#
+                .into(),
+            },
+        ],
+        &registry,
+    )
+    .expect("bidirectional Elvis inference compiles and runs");
+    assert_eq!(
+        values,
+        vec![
+            Value::Int(0),
+            Value::Int(0),
+            Value::Number(0.8),
+            Value::Int(7),
+            Value::Int(1),
+        ]
+    );
+}

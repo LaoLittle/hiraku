@@ -337,18 +337,19 @@ mod tests {
             .expect("register write");
         registry
             .register_selector_fn(
-                "profile", "read_any",
+                "profile", "read_raw",
                 hiraku_script::NativeEffect::Query,
-                |context: &mut Context, key: String, fallback: Value| {
+                |context: &mut Context, key: String| {
                     let mut document = ProfileDocument::decode(context.bytes.as_deref())
                         .map_err(|error| NativeError::message(error.to_string()))?;
-                    match document.entries.remove(&key) {
-                        Some(value) => {
+                    document
+                        .entries
+                        .remove(&key)
+                        .map(|value| {
                             hiraku_script::persistence::from_value(value, &context.symbols)
                                 .map_err(NativeError::message)
-                        }
-                        None => Ok(fallback),
-                    }
+                        })
+                        .transpose()
                 },
             )
             .expect("register read");
@@ -412,21 +413,22 @@ mod tests {
             let alice = Alice.{ name: "alice", scores: [1, 2], nickname: null }
             write("alice", alice)
             alice.name = "bob"
-            let restored: Alice = read("alice")
+            let restored: Alice = read("alice") ?: default()
             verify(restored.name == "alice")
             verify(restored.scores == [1, 2])
             verify(restored.nickname == null)
-            verify(profile.read<Int>("missing") == 0)
-            verify(profile.readOr("missing", 42) == 42)
+            verify(profile.read<Int>("missing") == null)
+            verify((profile.read<Int>("missing") ?: default()) == 0)
+            verify((profile.read("missing") ?: 42) == 42)
             let mood: Mood = .happy(7)
             profile.write("mood", mood)
-            let loaded = profile.readOr("mood", mood)
+            let loaded = profile.read("mood") ?: mood
             verify(when loaded { .happy(n) -> n == 7, .sad -> false })
             profile.write("duration", 9007199.254740993s)
-            let duration: Duration = profile.read("duration")
+            let duration: Duration = profile.read("duration") ?: default()
             verify(duration == 9007199.254740993s)
             profile.write("durations", .{ values: [-0.000000001s, 0s, 1ms] })
-            let durations: .{ values: List<Duration> } = profile.read("durations")
+            let durations: .{ values: List<Duration> } = profile.read("durations") ?: default()
             verify(durations.values == [-0.000000001s, 0s, 1ms])
         "#,
         )
@@ -439,7 +441,7 @@ mod tests {
             r#"
             import profile
             profile.write("alice", "alice")
-            let value: Int = profile.read("alice")
+            let value: Int = profile.read("alice") ?: default()
         "#,
         )
         .expect_err("a string cannot be read as an integer");
@@ -454,9 +456,9 @@ mod tests {
         .expect_err("a closure cannot be persisted");
         assert!(error.contains("$.callback") && error.contains("Serialize"), "{error}");
         for source in [
-            "import profile\nprofile.write(\"duration\", 1ms)\nlet value: Int = profile.read(\"duration\")",
-            "import profile\nprofile.write(\"duration\", 1ms)\nlet value: Float = profile.read(\"duration\")",
-            "import profile\nprofile.write(\"number\", 1)\nlet value: Duration = profile.read(\"number\")",
+            "import profile\nprofile.write(\"duration\", 1ms)\nlet value: Int = profile.read(\"duration\") ?: default()",
+            "import profile\nprofile.write(\"duration\", 1ms)\nlet value: Float = profile.read(\"duration\") ?: default()",
+            "import profile\nprofile.write(\"number\", 1)\nlet value: Duration = profile.read(\"number\") ?: default()",
         ] {
             let error = run_objects(source).expect_err("Duration is not a numeric alias");
             assert!(error.contains("deserialize"), "{error}");

@@ -14,7 +14,7 @@ canvas {
     text(count.toString())
     button { text("run") }.onClick {
         count += 1
-        let before: Int = profile.read("counter")
+        let before: Int = profile.read("counter") ?: default()
         profile.write("counter", before + 1)
         count += 1
     }.onHoverChange { hovered: Bool -> if hovered { count += 10 } else { count += 100 } }
@@ -365,9 +365,9 @@ fn cold_native_properties_and_structure_keep_frames_live_then_publish_current_da
 import profile
 global var frame = 0
 canvas {
-    text(profile.read<Int>("counter").toString())
-    button { text("restricted") }.enabled(profile.read("allowed")).onClick { () }
-    if profile.read<Int>("counter") == 0 { text("empty") } else { text("occupied") }
+    text((profile.read<Int>("counter") ?: default()).toString())
+    button { text("restricted") }.enabled(profile.read("allowed") ?: default()).onClick { () }
+    if (profile.read<Int>("counter") ?: default()) == 0 { text("empty") } else { text("occupied") }
     text(storage.exists("slot").toString())
 }.onUpdate { dt: Duration -> frame += 1 }"#,
         UiContext::default(),

@@ -231,7 +231,7 @@ mod tests {
                 source: r#"
                     import profile
                     struct Alice { name: String, score: Int }
-                    let loaded: Alice = profile.read("alice")
+                    let loaded: Alice = profile.read("alice") ?: default()
                     profile.write("alice", loaded)
                 "#
                 .into(),

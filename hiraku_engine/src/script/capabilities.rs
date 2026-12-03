@@ -1509,20 +1509,19 @@ mod tests;
 #[hiraku_script::hks_module("profile", effect = effect)]
 mod profile_api {
     use crate::script::capabilities::{NativeError, StoryHostContext, Value};
-    #[hks(name = "read_any", effect = query)]
-    fn read_any(
+    #[hks(name = "read_raw", effect = query)]
+    fn read_raw(
         context: &mut StoryHostContext,
         key: String,
-        fallback: Value,
-    ) -> Result<Value, NativeError> {
+    ) -> Result<Option<Value>, NativeError> {
         let value = if context.storage_blocking {
             return crate::storage::profile::read_object(&key, &context.symbols)
-                .map(|value| value.unwrap_or(fallback)).map_err(NativeError::message);
+                .map_err(NativeError::message);
         } else {
             crate::storage::ui_queries::profile_record(&key, crate::storage::ui_queries::ReadMode::Cached)?
         };
         value.map(|value| hiraku_script::persistence::from_value(value, &context.symbols))
-            .transpose().map(|value| value.unwrap_or(fallback)).map_err(NativeError::message)
+            .transpose().map_err(NativeError::message)
     }
     #[hks(name = "write_any", replay = skip)]
     fn write_any(context: &mut StoryHostContext, key: String, value: Value) -> Result<(), NativeError> {

@@ -225,21 +225,21 @@ fn same_profile_scalar(left: &Value, right: &Value) -> bool {
 pub(super) struct ProfileReads(BTreeMap<String, ProfileExpectation>);
 
 impl ProfileReads {
-    pub(super) fn record(&mut self, key: String, value: &Value, fallback: &Value) {
+    pub(super) fn record(&mut self, key: String, value: Option<&Value>) {
         use std::collections::btree_map::Entry;
-        let missing = same_profile_scalar(value, fallback);
         match self.0.entry(key) {
             Entry::Vacant(entry) => {
                 entry.insert(ProfileExpectation {
-                    present: profile_scalar(value).then(|| value.clone()),
-                    missing,
+                    present: value.filter(|v| profile_scalar(v)).cloned(),
+                    missing: value.is_none(),
                 });
             }
             Entry::Occupied(mut entry) => {
                 let expected = entry.get_mut();
-                expected.missing &= missing;
-                if expected.present.as_ref().is_some_and(|v| !same_profile_scalar(v, value)) {
-                    expected.present = None;
+                expected.missing &= value.is_none();
+                match (expected.present.as_ref(), value) {
+                    (Some(prev), Some(curr)) if same_profile_scalar(prev, curr) => {}
+                    _ => expected.present = None,
                 }
             }
         }
@@ -328,7 +328,7 @@ impl UiComposition {
             // A live property may first take its profile-reading branch after
             // mount. Keep publishing revisions for it without rebuilding the tree.
             return matches!(self.profile, ProfileSubscription::Observed(_))
-                || self.document.plan.composition_native_calls.contains("profile.read_any");
+                || self.document.plan.composition_native_calls.contains("profile.read_raw");
         }
         self.document.plan.native_calls.iter().any(|name| {
             let capability = self
