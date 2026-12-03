@@ -1,0 +1,11 @@
+/keystore/
+/dist/
+/build/
+/output/
+/.cache/
+/crash_reports/
+__pycache__/
+.pytest_cache/
+*.apk
+.gradle/
+/templates/hiraku-android/build/

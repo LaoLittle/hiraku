@@ -1,0 +1,4 @@
+KAG3 for Kirikiri SDL2
+Copyright (C) 2001-2009 W.Dee and contributors. Modification and redistribution are permitted.
+Source: https://github.com/krkrsdl2/kag3/tree/fe6d40e9a1667293ebb053af7f06374b7dac9292
+The system and system_polyfill directories are from the pinned revision. The example font is excluded.

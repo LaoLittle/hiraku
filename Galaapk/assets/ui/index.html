@@ -1,0 +1,849 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Galaapk · 二次元手机移植工作台</title>
+<link rel="icon" href="/assets/mascot_avatar.png">
+<style>
+:root{
+  --glass-alpha: 0.78;
+  --field-alpha: 0.86;
+  --glass-blur: 14px;
+  --ink: #172b4d;
+  --text: #22354f;
+  --muted: #58708c;
+  --pink: #ff5f96;
+  --pink2: #ff3f80;
+  --blue: #3b7bff;
+  --blue2: #2463eb;
+  --teal: #0b8a7d;
+  --violet: #7357ff;
+  --mint: #0e9f6e;
+  --amber: #d97706;
+  --rose: #e11d48;
+  --radius: 16px;
+  --shadow: 0 10px 32px rgba(20, 42, 74, .11);
+}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;font:14px/1.6 "Segoe UI","PingFang SC","Microsoft YaHei UI",sans-serif;color:var(--text);-webkit-font-smoothing:antialiased;background:#dce9f7}
+button,input,select,textarea{font:inherit}
+button{cursor:pointer}
+.hide{display:none!important}
+
+/* Full-bleed cross-fading anime scenic wallpaper (inspired by xipan-server) */
+.gala-site-bg{position:fixed;inset:0;z-index:0;overflow:hidden;pointer-events:none;background:#d8e7f6}
+.gala-site-bg>span{position:absolute;inset:0;background-size:cover;background-position:center center;transition:opacity 1.1s ease}
+.gala-site-bg .bg-layer-1{background-image:url('/assets/bg_sakura_sky.jpg');opacity:1}
+.gala-site-bg .bg-layer-2{background-image:url('/assets/bg_twilight_coast.jpg');opacity:0;animation:gala-crossfade 24s ease-in-out infinite}
+.gala-site-bg.paused .bg-layer-2{animation-play-state:paused}
+.gala-site-bg.custom-mode .bg-layer-2{display:none}
+.gala-site-bg::after{content:"";position:absolute;inset:0;background:linear-gradient(135deg,rgba(240,247,255,.22),rgba(255,235,246,.18))}
+@keyframes gala-crossfade{0%,42%,100%{opacity:0}50%,92%{opacity:1}}
+
+/* Sticky Frosted-Glass Navbar */
+.nav{position:sticky;top:0;z-index:20;background:rgba(246,250,255,calc(var(--glass-alpha) + 0.08));border-bottom:1px solid rgba(255,255,255,.72);backdrop-filter:blur(var(--glass-blur));-webkit-backdrop-filter:blur(var(--glass-blur));box-shadow:0 4px 24px rgba(18,42,74,.06)}
+.nav-inner{max-width:1320px;margin:auto;min-height:66px;padding:0 24px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.brand{display:flex;align-items:center;gap:11px;color:var(--ink);font-size:17px;font-weight:700}
+.brand img{width:38px;height:38px;border-radius:50%;object-fit:cover;border:2px solid #ff8ab4;box-shadow:0 2px 10px rgba(255,95,150,.28)}
+.brand small{display:block;font-size:10px;color:var(--muted);font-weight:600;letter-spacing:1.1px;line-height:1.1}
+.nav-links{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.nav-btn{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border:1px solid transparent;border-radius:10px;background:transparent;color:var(--text);font-size:13px;font-weight:600;transition:all .16s}
+.nav-btn:hover{background:rgba(255,255,255,.65);border-color:rgba(255,255,255,.85)}
+.nav-btn.active{background:linear-gradient(135deg,rgba(255,95,150,.18),rgba(59,123,255,.16));color:var(--pink2);border-color:rgba(255,95,150,.35)}
+.nav-right{display:flex;align-items:center;gap:8px}
+.pill-mini{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid rgba(255,255,255,.82);background:rgba(255,255,255,.62);color:var(--ink);backdrop-filter:blur(8px)}
+.pill-mini.online{color:var(--mint);background:rgba(236,253,245,.82);border-color:rgba(16,185,129,.35)}
+
+/* Main Frosted Workspace */
+.wrap{position:relative;z-index:2;max-width:1320px;margin:0 auto;padding:22px 24px 72px}
+.hero{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:22px 26px;margin-bottom:20px;border-radius:var(--radius);background:rgba(245,250,255,var(--glass-alpha));border:1px solid rgba(255,255,255,.78);box-shadow:var(--shadow);backdrop-filter:blur(var(--glass-blur));-webkit-backdrop-filter:blur(var(--glass-blur))}
+.eyebrow{font-size:10px;font-weight:800;letter-spacing:2px;color:var(--pink);text-transform:uppercase;margin:0 0 4px}
+.hero h1{margin:0 0 6px;font-size:24px;line-height:1.25;color:var(--ink)}
+.hero p{margin:0;color:var(--muted);font-size:13px}
+.hero-badges{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;max-width:440px}
+.badge{display:inline-flex;align-items:center;gap:5px;padding:5px 11px;border-radius:999px;font-size:11px;font-weight:700;background:rgba(255,255,255,.78);border:1px solid rgba(255,255,255,.9);color:var(--ink)}
+.badge.pink{background:rgba(255,238,245,.88);color:#d82b6e;border-color:rgba(255,138,180,.45)}
+.badge.blue{background:rgba(235,243,255,.88);color:#2558d4;border-color:rgba(99,149,255,.4)}
+.badge.violet{background:rgba(241,237,255,.88);color:#5c3fe0;border-color:rgba(139,112,255,.4)}
+.badge.mint{background:rgba(232,253,245,.88);color:#0b855c;border-color:rgba(16,185,129,.35)}
+.badge.amber{background:rgba(255,250,235,.9);color:#b45309;border-color:rgba(245,158,11,.4)}
+
+.workspace{display:grid;grid-template-columns:minmax(0,1fr) 304px;gap:20px;align-items:start}
+@media(max-width:980px){.workspace{grid-template-columns:1fr}}
+
+/* Frosted Glass Panel */
+.panel,.aside-card{background:rgba(248,252,255,var(--glass-alpha));border:1px solid rgba(255,255,255,.78);border-radius:var(--radius);box-shadow:var(--shadow);backdrop-filter:blur(var(--glass-blur));-webkit-backdrop-filter:blur(var(--glass-blur));margin-bottom:18px;overflow:hidden}
+.panel-head{padding:15px 22px;border-bottom:1px solid rgba(196,214,234,.55);background:rgba(240,247,255,calc(var(--glass-alpha) * 0.85));display:flex;align-items:center;justify-content:space-between;gap:12px}
+.panel-title{display:flex;align-items:center;gap:10px}
+.sec-ico{width:30px;height:30px;border-radius:10px;display:grid;place-items:center;background:linear-gradient(135deg,rgba(255,95,150,.18),rgba(59,123,255,.18));font-size:15px}
+.panel-head h2{margin:0;font-size:15px;font-weight:700;color:var(--ink)}
+.panel-head .sub{font-size:11px;color:var(--muted)}
+.panel-body{padding:20px 22px}
+
+/* Inputs & Buttons */
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.input,.select,.textarea{width:100%;border:1px solid rgba(186,208,232,.85);background:rgba(255,255,255,var(--field-alpha));border-radius:10px;padding:9px 12px;color:var(--ink);font-size:13px;outline:0;transition:border-color .15s,box-shadow .15s}
+.input:focus,.select:focus,.textarea:focus{border-color:var(--pink);box-shadow:0 0 0 3px rgba(255,95,150,.18)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 16px;border-radius:10px;border:1px solid rgba(186,208,232,.85);background:rgba(255,255,255,.82);color:var(--ink);font-size:13px;font-weight:600;transition:all .15s;white-space:nowrap}
+.btn:hover{background:#fff;transform:translateY(-1px);box-shadow:0 4px 12px rgba(20,42,74,.08)}
+.btn:disabled{opacity:.55;cursor:wait;transform:none}
+.btn-primary{background:linear-gradient(135deg,#ff669c,#7a6cff);color:#fff;border:0;padding:12px 24px;font-size:14px;font-weight:700;box-shadow:0 8px 22px rgba(255,95,150,.32)}
+.btn-primary:hover{background:linear-gradient(135deg,#ff4d8b,#6556ff);box-shadow:0 10px 26px rgba(255,95,150,.4)}
+.btn-blue{background:linear-gradient(135deg,#4f8bff,#3467eb);color:#fff;border:0;box-shadow:0 6px 18px rgba(59,123,255,.26)}
+.btn-blue:hover{background:linear-gradient(135deg,#3b7bff,#2356d8)}
+
+/* 4 Metric Chips */
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:14px}
+@media(max-width:720px){.metrics{grid-template-columns:repeat(2,1fr)}}
+.metric{padding:11px 12px;border-radius:12px;background:rgba(255,255,255,calc(var(--field-alpha) * 0.92));border:1px solid rgba(255,255,255,.9)}
+.metric .k{font-size:11px;font-weight:700;color:var(--muted);margin-bottom:3px}
+.metric .v{font-size:13px;font-weight:700;color:var(--ink);word-break:break-word}
+
+/* Format Pills (Any-to-Any!) */
+
+.reason-box{white-space:pre-line;padding:12px 14px;border-radius:12px;background:rgba(244,249,255,var(--field-alpha));border:1px solid rgba(196,214,234,.75);font-size:12.5px;color:var(--text);line-height:1.7}
+
+/* Advanced Grid */
+.adv-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+@media(max-width:720px){.adv-grid{grid-template-columns:1fr}}
+.field label{display:block;font-size:12px;font-weight:700;color:var(--ink);margin-bottom:5px}
+.mode-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+@media(max-width:720px){.mode-list{grid-template-columns:1fr}}
+.mode-opt{display:flex;align-items:flex-start;gap:8px;padding:9px 11px;border-radius:10px;background:rgba(255,255,255,.72);border:1px solid rgba(196,214,234,.7);cursor:pointer;font-size:12px}
+.mode-opt:has(input:checked){border-color:var(--pink);background:rgba(255,240,247,.9)}
+
+/* Right Sticky Aside */
+.aside-sticky{position:sticky;top:84px}
+.mascot-card{text-align:center;padding:18px 16px}
+.mascot-card img{width:88px;height:88px;border-radius:50%;object-fit:cover;border:3px solid #ff84b2;box-shadow:0 6px 20px rgba(255,95,150,.28)}
+.mascot-card h3{margin:10px 0 3px;font-size:15px;color:var(--ink)}
+.mascot-card p{margin:0;font-size:12px;color:var(--muted)}
+
+.progress-track{height:8px;border-radius:999px;background:rgba(196,214,234,.55);overflow:hidden;margin:10px 0 6px}
+.progress-bar{height:100%;width:0%;border-radius:999px;background:linear-gradient(90deg,#ff669c,#5b8cff);transition:width .25s ease}
+
+/* Appearance Controls */
+.slider-row{margin:10px 0}
+.slider-row .top{display:flex;justify-content:space-between;font-size:12px;font-weight:600;color:var(--ink);margin-bottom:4px}
+.slider-row input[type=range]{width:100%;accent-color:var(--pink)}
+
+/* Log Terminal */
+.log-box{background:rgba(18,22,36,.92);color:#e6ecff;font:12px/1.65 Consolas,"Cascadia Mono",monospace;border-radius:12px;padding:14px;height:460px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.log-info{color:#dce5ff}.log-success{color:#4ade80}.log-warn{color:#fbbf24}.log-error{color:#fb7185}
+
+/* Bottom floating wallpaper motion pill (xipan-server signature!) */
+.hero-motion{position:fixed;left:20px;bottom:16px;z-index:25;padding:7px 14px;border-radius:999px;background:rgba(244,249,255,.84);border:1px solid rgba(255,255,255,.85);color:#244d7e;box-shadow:0 4px 18px rgba(20,45,75,.14);backdrop-filter:blur(12px);font-size:12px;font-weight:600;display:flex;align-items:center;gap:8px}
+.toast{position:fixed;right:22px;bottom:20px;z-index:40;padding:11px 18px;border-radius:12px;background:rgba(23,43,77,.92);color:#fff;font-size:13px;font-weight:600;box-shadow:0 10px 28px rgba(0,0,0,.22);opacity:0;transform:translateY(10px);transition:all .22s;pointer-events:none}
+.toast.show{opacity:1;transform:translateY(0)}
+</style>
+</head>
+<body>
+<div class="gala-site-bg" id="siteBg">
+  <span class="bg-layer-1" id="bgLayer1"></span>
+  <span class="bg-layer-2" id="bgLayer2"></span>
+</div>
+
+<header class="nav">
+  <div class="nav-inner">
+    <div class="brand">
+      <img src="/assets/mascot_avatar.png" alt="Galaapk">
+      <div>Galaapk<small>ANIME ANDROID PORTER · 任意格式互转</small></div>
+    </div>
+    <nav class="nav-links">
+      <button class="nav-btn active" data-tab="simple" onclick="switchTab('simple')">✨ 简易一键</button>
+      <button class="nav-btn" data-tab="advanced" onclick="switchTab('advanced')">⚙️ 高级模式</button>
+      <button class="nav-btn" data-tab="log" onclick="switchTab('log')">📜 运行日志</button>
+      <button class="nav-btn" data-tab="error" onclick="switchTab('error')">🩺 错误诊断</button>
+      <button class="nav-btn" data-tab="reports" onclick="switchTab('reports')">☁️ 报错记录</button>
+    </nav>
+    <div class="nav-right">
+      <span class="pill-mini" id="navAdbBadge">⚪ 未连 ADB 真机</span>
+      <button class="btn" style="padding:6px 12px;font-size:12px" onclick="refreshWallpaper()">🖼️ 换张背景</button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <div>
+      <p class="eyebrow">Galaapk · DUAL-MODE FROSTED WORKBENCH</p>
+      <h1>导入游戏，全自动识别与任意格式互转</h1>
+      <p>默认简易模式：隐形稳定最高优先 · 手机端兼容为主 · 原画质无损第二；支持 APK / KRKR(XP3) / ONS / Hiraku / Ren'Py 自由互转</p>
+    </div>
+    <div class="hero-badges">
+      <span class="badge violet">🛡️ 隐形稳定优先</span>
+      <span class="badge blue">📱 手机兼容优先</span>
+      <span class="badge mint">💎 无损原画质</span>
+      <span class="badge pink">🌸 已接入 Hiraku 引擎</span>
+    </div>
+  </section>
+
+  <div class="workspace">
+    <!-- Left Main Column -->
+    <div class="workspace-main">
+
+      <!-- TAB 1: SIMPLE ONE-CLICK MODE -->
+      <div id="tab-simple">
+        <section class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <div class="sec-ico">📂</div>
+              <div><h2>① 导入游戏目录</h2><div class="sub">导入后全自动识别引擎、脚本编码、XP3 加密与资源体积</div></div>
+            </div>
+            <span class="badge blue">STEP 01</span>
+          </div>
+          <div class="panel-body">
+            <form class="row" id="gameImportForm" onsubmit="event.preventDefault(); triggerAnalyze()">
+              <input class="input" id="simpleGameDir" style="flex:1" placeholder="点击右侧选择游戏文件夹，或粘贴路径如 f:\gal\の23女324">
+              <button class="btn btn-blue" type="button" onclick="browseAndAnalyze('dir')">📂 导入目录</button>
+              <button class="btn" type="button" onclick="browseAndAnalyze('game')">📄 选主程序</button>
+              <button class="btn" type="submit">🔍 识别目录</button>
+            </form>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <div class="sec-ico">📱</div>
+              <div><h2>② 目标手机适配</h2><div class="sub">连上 ADB 自动启用实时新推荐；未连机可任选具体型号预设</div></div>
+            </div>
+            <div class="row">
+              <span class="badge blue" id="simpleDevBadge">📱 通用手机兼容</span>
+              <button class="btn" style="padding:6px 11px;font-size:12px" onclick="probeDevices()">🔄 探测 ADB</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <select class="select" id="simpleDeviceSelect" onchange="onSimpleDeviceChange()"></select>
+            <div id="simpleDevDesc" style="margin-top:8px;font-size:12px;color:var(--muted)"></div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <div class="sec-ico">🔮</div>
+              <div><h2>③ 生成 Hiraku APK</h2></div>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="metrics">
+              <div class="metric"><div class="k">🎮 检测引擎</div><div class="v" id="mEngine">等待导入</div></div>
+              <div class="metric"><div class="k">📦 游戏体积</div><div class="v" id="mSize">-</div></div>
+              <div class="metric"><div class="k">🔐 封包状态</div><div class="v" id="mEnc">-</div></div>
+              <div class="metric"><div class="k">🔤 文本编码</div><div class="v" id="mCode">-</div></div>
+            </div>
+
+            <div class="row" id="stabilityBadges" style="margin-bottom:10px"></div>
+
+            <label for="quickFormatSelect">目标格式</label>
+            <select id="quickFormatSelect" onchange="selectQuickFormat(this.value)"></select>
+
+            <div class="reason-box" id="simpleReasonBox">• 导入游戏目录后将全自动识别并分配最稳定的手机端移植方案。</div>
+
+            <div class="row" style="margin-top:16px">
+              <button class="btn btn-primary" id="btnSimpleConvert" onclick="startConvert(false)">✨ 请先导入游戏目录</button>
+              <button class="btn" id="btnSimpleDeploy" onclick="startDeploy()">📲 安装到手机（可选）</button>
+              <button class="btn" onclick="openOutputFolder()">📁 打开输出目录</button>
+              <button class="btn" style="margin-left:auto" onclick="switchTab('advanced')">⚙️ 高级模式自定义 →</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- TAB 2: ADVANCED MODE -->
+      <div id="tab-advanced" class="hide">
+        <section class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <div class="sec-ico">⚙️</div>
+              <div><h2>高级模式 · APK 参数</h2></div>
+            </div>
+            <button class="btn" onclick="switchTab('simple')">✨ 返回简易一键</button>
+          </div>
+          <div class="panel-body">
+            <div class="field" style="margin-bottom:14px">
+              <label>输出</label>
+              <p>Hiraku APK · ARM64 · 视觉小说对话预览</p>
+            </div>
+
+            <div class="adv-grid">
+              <div class="field"><label>应用名称</label><input class="input" id="advAppName" placeholder="自动取游戏目录名"></div>
+              <div class="field"><label>包名 (Package ID)</label><input class="input" id="advPkgId" placeholder="com.galaapk.xxx"></div>
+              <div class="field">
+                <label>自定义图标</label>
+                <div class="row"><input class="input" id="advIcon" style="flex:1" placeholder="可选 PNG/JPG/ICO"><button class="btn" onclick="browseField('icon','advIcon')">选择</button></div>
+              </div>
+              <div class="field">
+                <label>输出路径（留空自动生成）</label>
+                <div class="row"><input class="input" id="advOutput" style="flex:1" placeholder="默认 G:\Galaapk\output\..."><button class="btn" onclick="browseField('out','advOutput')">选择</button></div>
+              </div>
+              <div class="field">
+                <label>目标架构 (ABI)</label>
+                <div class="row" style="padding-top:6px">
+                  <label><input type="checkbox" class="abi-chk" value="arm64-v8a" checked> arm64-v8a</label>
+                </div>
+              </div>
+              <div class="field">
+                <label>屏幕方向锁定</label>
+                <select class="select" id="advOrient">
+                  <option value="sensorLandscape">sensorLandscape（锁定横屏）</option>
+                  <option value="auto">auto（自由旋转）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>自定义字体 (.ttf/.otf/.ttc)</label>
+                <div class="row"><input class="input" id="advFont" style="flex:1" placeholder="自动检测内置字体"><button class="btn" onclick="browseField('font','advFont')">选择</button></div>
+              </div>
+              <div class="field">
+                <label>PC 触控映射方案</label>
+                <select class="select" id="advControl">
+                  <option value="standard">standard（通用视觉小说）</option>
+                  <option value="rpg_slg">rpg_slg（悬停/双指右键/虚拟按键）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>IR 源脚本编码</label>
+                <select class="select" id="advEncoding">
+                  <option value="自动">自动</option><option value="cp932">cp932</option><option value="gbk">gbk</option>
+                  <option value="gb18030">gb18030</option><option value="utf-8-sig">utf-8-sig</option>
+                  <option value="utf-16">utf-16</option><option value="utf-16-le">utf-16-le</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>报错服务端 URL</label>
+                <input class="input" id="advCrashUrl" value="http://127.0.0.1:18765">
+              </div>
+            </div>
+
+            <div style="margin-top:12px">
+              <label style="font-size:13px;font-weight:600"><input type="checkbox" id="advLossless" checked> 无损原画质模式（禁止有损压缩图片/音频/视频，保留原始分辨率）</label>
+            </div>
+
+            <div class="row" style="margin-top:16px">
+              <button class="btn btn-primary" onclick="startConvert(true)">🚀 按高级配置开始转换</button>
+              <button class="btn btn-blue" onclick="startDeploy()">📲 一键部署到手机 (ADB)</button>
+              <button class="btn" onclick="openOutputFolder()">📁 打开输出目录</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- TAB 3: LOGS -->
+      <div id="tab-log" class="hide">
+        <section class="panel">
+          <div class="panel-head">
+            <div class="panel-title"><div class="sec-ico">📜</div><div><h2>实时转换与 ADB 调试日志</h2></div></div>
+            <button class="btn" onclick="clearLogs()">清空日志</button>
+          </div>
+          <div class="panel-body"><div class="log-box" id="logBox">等待任务启动...</div></div>
+        </section>
+      </div>
+
+      <!-- TAB 4: ERROR DIAGNOSTIC -->
+      <div id="tab-error" class="hide">
+        <section class="panel">
+          <div class="panel-head">
+            <div class="panel-title"><div class="sec-ico">🩺</div><div><h2>永不闪退错误诊断中心</h2><div class="sub">所有异常自动结构化捕获，不会导致程序闪退</div></div></div>
+            <span class="badge amber" id="errCodeBadge">无错误</span>
+          </div>
+          <div class="panel-body">
+            <div class="reason-box" id="errSummaryBox" style="margin-bottom:12px">当前运行正常，无异常记录。</div>
+            <div class="row" style="margin-bottom:12px">
+              <button class="btn btn-primary" style="padding:8px 14px;font-size:12px" onclick="uploadError()">☁️ 上传至报错服务端</button>
+              <button class="btn" onclick="exportError()">💾 导出 JSON 报告</button>
+              <button class="btn btn-blue" onclick="readMobileError()">📱 读取手机报错</button>
+            </div>
+            <div class="log-box" id="errTraceBox" style="height:300px">暂无堆栈信息。</div>
+          </div>
+        </section>
+      </div>
+
+      <!-- TAB 5: CRASH REPORTS -->
+      <div id="tab-reports" class="hide">
+        <section class="panel">
+          <div class="panel-head">
+            <div class="panel-title"><div class="sec-ico">☁️</div><div><h2>本地 / 远程报错记录</h2></div></div>
+            <div class="row">
+              <button class="btn" onclick="toggleCrashServer()" id="btnCrashSrv">启动报错服务端</button>
+              <button class="btn btn-blue" onclick="loadCrashReports()">刷新列表</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="log-box" id="reportsBox" style="height:400px">点击「刷新列表」查看报错服务端记录。</div>
+          </div>
+        </section>
+      </div>
+
+    </div>
+
+    <!-- Right Sticky Glass Aside -->
+    <aside class="aside-sticky">
+      <div class="aside-card mascot-card">
+        <img src="/assets/mascot_avatar.png" alt="Mascot">
+        <h3>Galaapk</h3>
+        <p id="asideStatus">就绪 — 导入游戏目录即可一键转换</p>
+        <div class="progress-track"><div class="progress-bar" id="progressBar"></div></div>
+        <div style="font-size:11px;color:var(--muted)" id="progressPct">0%</div>
+      </div>
+
+      <div class="aside-card" style="padding:16px">
+        <div style="font-size:13px;font-weight:700;color:var(--ink);margin-bottom:8px">🎨 背景接口与毛玻璃透明度</div>
+        <div class="field" style="margin-bottom:8px">
+          <label style="font-size:11px">背景壁纸源</label>
+          <select class="select" id="bgSourceSelect" onchange="applyBgSettings(true)" style="padding:7px 10px;font-size:12px"></select>
+        </div>
+        <div class="field" id="customBgWrap" style="margin-bottom:8px;display:none">
+          <label style="font-size:11px">自定义壁纸 URL</label>
+          <div class="row">
+            <input class="input" id="customBgUrl" placeholder="https://..." style="flex:1;padding:6px 8px;font-size:12px">
+            <button class="btn" style="padding:6px 10px;font-size:11px" onclick="applyBgSettings(true)">应用</button>
+          </div>
+        </div>
+        <div class="slider-row">
+          <div class="top"><span>卡片透明度</span><span id="lblAlpha">78%</span></div>
+          <input type="range" id="rngAlpha" min="35" max="96" value="78" oninput="applyGlassSliders()">
+        </div>
+        <div class="slider-row">
+          <div class="top"><span>毛玻璃模糊度</span><span id="lblBlur">14px</span></div>
+          <input type="range" id="rngBlur" min="0" max="24" value="14" oninput="applyGlassSliders()">
+        </div>
+        <div class="row" style="margin-top:8px">
+          <button class="btn" style="flex:1;padding:7px;font-size:12px" onclick="refreshWallpaper()">🔄 换一张</button>
+          <button class="btn" style="flex:1;padding:7px;font-size:12px" onclick="resetAppearance()">↺ 恢复默认</button>
+        </div>
+      </div>
+
+      <div class="aside-card" style="padding:16px" id="lastOutCard">
+        <div style="font-size:13px;font-weight:700;color:var(--ink);margin-bottom:6px">📦 最近转换产物</div>
+        <div id="lastOutBody" style="font-size:12px;color:var(--muted);word-break:break-word">暂无产物，点击一键转换后将显示路径与校验摘要。</div>
+      </div>
+    </aside>
+  </div>
+</main>
+
+<button class="hero-motion" id="btnMotion" onclick="toggleBgMotion()">⏸ 暂停背景轮播</button>
+<div class="toast" id="toast"></div>
+
+<script>
+let appState = null;
+let lastDiagTs = "";
+let lastConvPath = "";
+let bgPaused = false;
+
+function showToast(msg){
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(()=>el.classList.remove('show'), 2800);
+}
+
+function fmtSize(b){
+  if(!b && b !== 0) return '-';
+  if(b < 1024) return b + ' B';
+  if(b < 1048576) return (b/1024).toFixed(1) + ' KB';
+  if(b < 1073741824) return (b/1048576).toFixed(1) + ' MB';
+  return (b/1073741824).toFixed(2) + ' GB';
+}
+
+function switchTab(name){
+  ['simple','advanced','log','error','reports'].forEach(t=>{
+    document.getElementById('tab-'+t).classList.toggle('hide', t !== name);
+  });
+  document.querySelectorAll('.nav-btn').forEach(b=>{
+    b.classList.toggle('active', b.dataset.tab === name);
+  });
+  if(name === 'reports') loadCrashReports();
+}
+
+async function api(path, body){
+  const opts = body !== undefined
+    ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}
+    : {method:'GET'};
+  const r = await fetch(path, opts);
+  return await r.json();
+}
+
+/* Appearance & Wallpaper Engine (xipan-server inspired) */
+function loadAppearance(){
+  const a = localStorage.getItem('gala_alpha') || '78';
+  const b = localStorage.getItem('gala_blur') || '14';
+  document.getElementById('rngAlpha').value = a;
+  document.getElementById('rngBlur').value = b;
+  applyGlassSliders();
+}
+
+function applyGlassSliders(){
+  const a = Number(document.getElementById('rngAlpha').value);
+  const b = Number(document.getElementById('rngBlur').value);
+  document.getElementById('lblAlpha').textContent = a + '%';
+  document.getElementById('lblBlur').textContent = b + 'px';
+  document.documentElement.style.setProperty('--glass-alpha', (a/100).toFixed(2));
+  document.documentElement.style.setProperty('--field-alpha', Math.min(0.96, a/100 + 0.08).toFixed(2));
+  document.documentElement.style.setProperty('--glass-blur', b + 'px');
+  localStorage.setItem('gala_alpha', String(a));
+  localStorage.setItem('gala_blur', String(b));
+}
+
+function applyBgSettings(forceReload){
+  const sel = document.getElementById('bgSourceSelect');
+  const val = sel.value || 'builtin';
+  localStorage.setItem('gala_bg_src', val);
+  document.getElementById('customBgWrap').style.display = (val === 'custom') ? 'block' : 'none';
+  const bg = document.getElementById('siteBg');
+  const l1 = document.getElementById('bgLayer1');
+  if(val === 'builtin'){
+    bg.classList.remove('custom-mode');
+    l1.style.backgroundImage = "url('/assets/bg_sakura_sky.jpg')";
+    return;
+  }
+  let url = '';
+  if(val === 'custom'){
+    url = document.getElementById('customBgUrl').value.trim();
+    localStorage.setItem('gala_bg_custom', url);
+  } else if(appState && appState.wallpapers){
+    const item = appState.wallpapers.find(x => x.id === val);
+    if(item) url = item.url;
+  }
+  if(!url) return;
+  bg.classList.add('custom-mode');
+  const sep = url.includes('?') ? '&' : '?';
+  const finalUrl = forceReload ? `${url}${sep}_t=${Date.now()}` : url;
+  l1.style.backgroundImage = `url('${finalUrl}')`;
+}
+
+function refreshWallpaper(){
+  const sel = document.getElementById('bgSourceSelect');
+  if(sel.value === 'builtin'){
+    const l1 = document.getElementById('bgLayer1');
+    const cur = l1.style.backgroundImage || '';
+    l1.style.backgroundImage = cur.includes('twilight')
+      ? "url('/assets/bg_sakura_sky.jpg')"
+      : "url('/assets/bg_twilight_coast.jpg')";
+    showToast('✨ 已切换内置二次元风景壁纸');
+  } else {
+    applyBgSettings(true);
+    showToast('✨ 正在从背景接口拉取新二次元壁纸...');
+  }
+}
+
+function toggleBgMotion(){
+  bgPaused = !bgPaused;
+  document.getElementById('siteBg').classList.toggle('paused', bgPaused);
+  document.getElementById('btnMotion').textContent = bgPaused ? '▶ 恢复背景轮播' : '⏸ 暂停背景轮播';
+}
+
+function resetAppearance(){
+  document.getElementById('rngAlpha').value = '78';
+  document.getElementById('rngBlur').value = '14';
+  document.getElementById('bgSourceSelect').value = 'builtin';
+  applyGlassSliders();
+  applyBgSettings(false);
+  showToast('已恢复默认毛玻璃透明度与晴空樱花背景');
+}
+
+/* Actions */
+let importingGame = false;
+
+function updateImportControls(){
+  const disabled = importingGame || !!appState?.busy;
+  document.querySelectorAll('#gameImportForm button').forEach(button => button.disabled = disabled);
+}
+
+async function browseAndAnalyze(kind){
+  if(importingGame) return;
+  const input = document.getElementById('simpleGameDir');
+  importingGame = true;
+  updateImportControls();
+  try{
+    const res = await api('/api/browse', {kind, initial_dir: input.value.trim(), analyze: true});
+    if(!res.ok) showToast(res.error || '无法打开目录选择窗口');
+    else if(res.path){
+      input.value = res.path;
+      showToast(res.analysis_started ? '正在识别游戏目录…' : '当前任务尚未完成，请稍后点击「识别目录」');
+    }
+  }catch(error){
+    showToast('无法连接 Galaapk，请重新打开程序');
+  }finally{
+    importingGame = false;
+    await pollState();
+    updateImportControls();
+  }
+}
+
+async function browseField(kind, inputId){
+  const cur = document.getElementById(inputId).value.trim();
+  const res = await api('/api/browse', {kind, initial_dir: cur});
+  if(res.path) document.getElementById(inputId).value = res.path;
+}
+
+async function triggerAnalyze(){
+  if(importingGame) return;
+  const game_dir = document.getElementById('simpleGameDir').value.trim().replace(/^"(.*)"$/, '$1');
+  if(!game_dir){ showToast('请先选择或输入游戏目录'); return; }
+  importingGame = true;
+  updateImportControls();
+  try{
+    const res = await api('/api/analyze', {game_dir});
+    if(res.ok) showToast('正在识别游戏目录…');
+    else showToast(res.error || '当前任务尚未完成，请稍后重试');
+  }catch(error){
+    showToast('无法连接 Galaapk，请重新打开程序');
+  }finally{
+    importingGame = false;
+    await pollState();
+    updateImportControls();
+  }
+}
+
+async function probeDevices(){
+  showToast('正在通过 ADB 探测已连接手机...');
+  await api('/api/probe-devices', {});
+}
+
+async function onSimpleDeviceChange(){
+  const val = document.getElementById('simpleDeviceSelect').value;
+  if(val.startsWith('adb:')){
+    await api('/api/plan', {device_serial: val.slice(4), preset_id: '__adb__'});
+  } else {
+    await api('/api/plan', {device_serial: '', preset_id: val});
+  }
+  await pollState();
+}
+
+let selectingFormat = false;
+
+async function selectQuickFormat(key){
+  if(selectingFormat) return;
+  selectingFormat = true;
+  document.getElementById('btnSimpleConvert').disabled = true;
+  try {
+    await api('/api/plan', {format_override: key});
+  } finally {
+    selectingFormat = false;
+    await pollState();
+  }
+}
+
+async function startConvert(fromAdvanced){
+  if(selectingFormat) return;
+  const game_dir = document.getElementById('simpleGameDir').value.trim();
+  if(!game_dir){ showToast('请先导入游戏目录'); return; }
+  let payload = {game_dir};
+  if(fromAdvanced){
+    const abis = Array.from(document.querySelectorAll('.abi-chk:checked')).map(x=>x.value);
+    payload = {
+      game_dir,
+      output_mode: 'apk',
+      app_name: document.getElementById('advAppName').value.trim(),
+      package_name: document.getElementById('advPkgId').value.trim(),
+      icon_path: document.getElementById('advIcon').value.trim(),
+      output_path: document.getElementById('advOutput').value.trim(),
+      abis: abis.length ? abis : ['arm64-v8a'],
+      orientation: document.getElementById('advOrient').value,
+      custom_font: document.getElementById('advFont').value.trim(),
+      control_preset: document.getElementById('advControl').value,
+      script_encoding: document.getElementById('advEncoding').value,
+      crash_server_url: document.getElementById('advCrashUrl').value.trim(),
+      lossless_quality: document.getElementById('advLossless').checked,
+    };
+  } else if(appState && appState.plan){
+    payload.output_mode = appState.plan.recommended_mode;
+    payload.abis = appState.plan.abis;
+    payload.orientation = appState.plan.orientation;
+    payload.control_preset = appState.plan.control_preset;
+    payload.lossless_quality = appState.plan.lossless_quality;
+  }
+  switchTab('log');
+  await api('/api/convert', payload);
+}
+
+async function startDeploy(){
+  const pkg = document.getElementById('advPkgId').value.trim();
+  const out = document.getElementById('advOutput').value.trim();
+  switchTab('log');
+  await api('/api/deploy', {package_name: pkg, apk_path: out.endsWith('.apk') ? out : ''});
+}
+
+async function openOutputFolder(){
+  await api('/api/open-output', {path: document.getElementById('advOutput').value.trim()});
+}
+
+async function clearLogs(){ await api('/api/logs/clear', {}); await pollState(); }
+async function toggleCrashServer(){
+  const url = document.getElementById('advCrashUrl').value.trim();
+  await api('/api/crash-server/toggle', {url});
+  await pollState();
+}
+async function uploadError(){
+  const r = await api('/api/error/upload', {url: document.getElementById('advCrashUrl').value.trim()});
+  showToast(r.message || (r.ok ? '已上传' : '上传失败'));
+}
+async function exportError(){
+  const r = await api('/api/error/export', {});
+  if(r.path) showToast('已导出至: ' + r.path);
+}
+async function readMobileError(){
+  const r = await api('/api/error/read-mobile', {package_name: document.getElementById('advPkgId').value.trim()});
+  showToast(r.ok ? '已读取手机端异常报告' : '目标进程暂无结构化报错');
+  await pollState();
+}
+async function loadCrashReports(){
+  const url = encodeURIComponent(document.getElementById('advCrashUrl').value.trim());
+  const r = await api('/api/crash-reports?url=' + url);
+  document.getElementById('reportsBox').textContent = r.ok
+    ? JSON.stringify(r.reports, null, 2)
+    : ('获取失败: ' + (r.error || '服务端未启动'));
+}
+
+/* State Sync Render */
+let wallpaperPopulated = false;
+function renderState(s){
+  appState = s;
+
+  // Populate wallpaper selector once
+  if(!wallpaperPopulated && s.wallpapers){
+    const sel = document.getElementById('bgSourceSelect');
+    sel.innerHTML = s.wallpapers.map(w => `<option value="${w.id}">${w.name}</option>`).join('')
+      + `<option value="custom">自定义二次元图片 URL...</option>`;
+    const saved = localStorage.getItem('gala_bg_src') || 'builtin';
+    sel.value = saved;
+    document.getElementById('customBgUrl').value = localStorage.getItem('gala_bg_custom') || '';
+    applyBgSettings(false);
+    wallpaperPopulated = true;
+  }
+
+  // Progress & Aside
+  document.getElementById('progressBar').style.width = s.progress + '%';
+  document.getElementById('progressPct').textContent = s.progress + '%';
+  document.getElementById('asideStatus').textContent = s.status_text;
+  updateImportControls();
+
+  // Nav ADB badge
+  const adbBadge = document.getElementById('navAdbBadge');
+  if(s.devices && s.devices.length){
+    adbBadge.textContent = `🟢 ${s.devices[0].model} (Android ${s.devices[0].android_version})`;
+    adbBadge.classList.add('online');
+  } else {
+    adbBadge.textContent = '⚪ 未连 ADB 真机';
+    adbBadge.classList.remove('online');
+  }
+
+  // Device Selector options
+  const dsel = document.getElementById('simpleDeviceSelect');
+  const desiredVal = s.selected_device_serial ? ('adb:' + s.selected_device_serial) : s.selected_preset_id;
+  const optsHtml = (s.devices || []).map(d =>
+    `<option value="adb:${d.serial}">【ADB 实时新推荐】${d.model} · Android ${d.android_version} (${(d.abis||[]).join(',')})</option>`
+  ).join('') + (s.presets || []).map(p =>
+    `<option value="${p.preset_id}">${p.label}</option>`
+  ).join('');
+  if(dsel.dataset.sig !== optsHtml){
+    dsel.innerHTML = optsHtml;
+    dsel.dataset.sig = optsHtml;
+  }
+  if(desiredVal && dsel.value !== desiredVal) dsel.value = desiredVal;
+
+  // Plan & Analysis
+  if(s.plan){
+    const pl = s.plan;
+    const badgeEl = document.getElementById('simpleDevBadge');
+    badgeEl.textContent = pl.device_source_badge;
+    badgeEl.className = 'badge ' + (pl.device_source_badge.includes('ADB') ? 'mint' : 'blue');
+    document.getElementById('simpleDevDesc').textContent = pl.device_summary_text;
+
+    const stEl = document.getElementById('stabilityBadges');
+    const cls = ['violet','blue','mint','pink','amber'];
+    stEl.innerHTML = (pl.stability_badges || []).map((b,i) => `<span class="badge ${cls[i%cls.length]}">${b}</span>`).join('');
+
+    const formatSelect = document.getElementById('quickFormatSelect');
+    const choices = [];
+    for(const f of pl.quick_formats){
+      const unavailable = s.analysis && !pl.available_modes.includes(f.key);
+      choices.push(new Option(f.label + (unavailable ? '（当前源未接入）' : ''), f.key));
+    }
+    const signature = JSON.stringify(choices.map(option => option.text));
+    if(formatSelect.dataset.signature !== signature){
+      formatSelect.replaceChildren(...choices);
+      formatSelect.dataset.signature = signature;
+    }
+    if(!selectingFormat){
+      formatSelect.value = pl.selected_mode;
+      const radio = document.querySelector(`input[name="advMode"][value="${pl.selected_mode}"]`);
+      if(radio) radio.checked = true;
+    }
+
+    document.getElementById('simpleReasonBox').textContent = pl.reason_lines.join('\n');
+    const btnC = document.getElementById('btnSimpleConvert');
+    btnC.textContent = pl.action_button_text;
+    btnC.disabled = selectingFormat || s.busy || !pl.available_modes.includes(pl.recommended_mode);
+    document.getElementById('btnSimpleDeploy').disabled = !!s.busy;
+  }
+
+  if(s.analysis){
+    const a = s.analysis;
+    document.getElementById('mEngine').textContent = a.engine || '-';
+    document.getElementById('mSize').textContent = fmtSize(a.total_size);
+    document.getElementById('mEnc').textContent = a.encryption_summary || '-';
+    const encs = Object.entries(a.detected_encodings || {}).slice(0,2).map(([k,v])=>`${k}(${v})`).join(', ') || a.primary_encoding;
+    document.getElementById('mCode').textContent = encs || '-';
+    if(!document.getElementById('advAppName').value) document.getElementById('advAppName').value = a.name || '';
+    if(!document.getElementById('advPkgId').value) document.getElementById('advPkgId').value = a.suggested_package || '';
+  } else {
+    document.getElementById('mEngine').textContent = s.busy ? '识别中…' : '等待识别';
+    for(const id of ['mSize', 'mEnc', 'mCode']) document.getElementById(id).textContent = '-';
+  }
+
+  // Last conversion card
+  if(s.last_conversion){
+    const c = s.last_conversion;
+    document.getElementById('lastOutBody').innerHTML =
+      `<b>${c.app_name}</b> (${c.mode.toUpperCase()} · ${fmtSize(c.size_bytes)})<br>` +
+      `<span style="font-size:11px">${c.output_path}</span>`;
+    if(c.output_path !== lastConvPath){
+      lastConvPath = c.output_path;
+      showToast('✨ 转换完成: ' + c.app_name);
+    }
+  }
+
+  // Logs
+  const lb = document.getElementById('logBox');
+  const htmlLogs = (s.logs || []).map(l =>
+    `<div class="log-${l.level || 'info'}">[${l.ts}] ${l.msg.replace(/</g,'&lt;')}</div>`
+  ).join('');
+  if(lb.innerHTML !== htmlLogs){
+    lb.innerHTML = htmlLogs || '暂无日志。';
+    lb.scrollTop = lb.scrollHeight;
+  }
+
+  // Error Diagnostic
+  if(s.diagnostic){
+    const d = s.diagnostic;
+    document.getElementById('errCodeBadge').textContent = d.code;
+    document.getElementById('errSummaryBox').innerHTML =
+      `<b>${d.title}</b><br>原因: ${d.reason}<br>建议: ${d.suggestion}`;
+    document.getElementById('errTraceBox').textContent = d.traceback_text || JSON.stringify(d.details, null, 2);
+    if(d.timestamp !== lastDiagTs){
+      lastDiagTs = d.timestamp;
+      switchTab('error');
+      showToast(`发生错误 [${d.code}]，已切换至诊断中心`);
+    }
+  }
+
+  // Crash server button
+  document.getElementById('btnCrashSrv').textContent = s.crash_server.running ? '停止报错服务端' : '启动报错服务端';
+}
+
+async function pollState(){
+  try{
+    const s = await api('/api/state');
+    renderState(s);
+  }catch(e){}
+}
+
+loadAppearance();
+pollState();
+setInterval(pollState, 900);
+</script>
+</body>
+</html>

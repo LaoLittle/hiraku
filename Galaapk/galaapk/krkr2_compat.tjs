@@ -1,0 +1,1717 @@
+// Auto-generated KiriKiri2 -> KiriKiriZ / krkrsdl2 Android compatibility shim
+// Provides:
+//   1. Optional user config loader (galaapk_config.tjs)
+//   2. Structured crash reporter + persistent error overlay (never silent exit)
+//   3. Safe Plugins.link / Plugins.unlink wrappers for Win32 DLLs
+//   4. Graceful transition fallback (extrans.dll -> crossfade)
+//   5. MenuItem stub, legacy Win32 Window properties, writable Android saveDataLocation
+//   6. PC-to-Mobile controls (Android Back / 2-finger -> right-click, RPG/SLG hover-click)
+//   7. Pure-TJS2 KAGParser with full KAG3 label/macro/iscript/store/restore support
+// Note: Original image/layer resolution is strictly preserved (zero downsampling).
+
+if (typeof global.tkdlNone == "undefined") global.tkdlNone = 0;
+if (typeof global.tkdlSimple == "undefined") global.tkdlSimple = 1;
+if (typeof global.tkdlVerbose == "undefined") global.tkdlVerbose = 2;
+if (typeof global.VK_ESCAPE == "undefined") global.VK_ESCAPE = 0x1B;
+if (typeof global.VK_BROWSER_BACK == "undefined") global.VK_BROWSER_BACK = 0xA6;
+if (typeof global.mbLeft == "undefined") global.mbLeft = 0;
+if (typeof global.mbRight == "undefined") global.mbRight = 1;
+
+// TJS2 String.substring(start, len) takes LENGTH, not end index.
+global._galaapk_slice = function(s, start, end) {
+    if (s === void || end <= start) return "";
+    return s.substring(start, end - start);
+};
+
+// ============================================================================
+// 1. User Configuration (optional galaapk_config.tjs)
+// ============================================================================
+if (typeof global._galaapk_config == "undefined") {
+    global._galaapk_config = %[
+        rightClickGesture: "back_and_two_finger",
+        fontFace: "",
+        keepOriginalAspect: true,
+        crashServerUrl: "http://127.0.0.1:18765",
+        controlPreset: "rpg_slg",
+        enableTransitionFallback: true,
+        showErrorOverlay: true
+    ];
+}
+
+global._galaapk_mergeConfig = function(dic) {
+    if (dic === void || typeof dic != "Object") return;
+    if (!(dic instanceof "Dictionary")) return;
+    var keys = [];
+    keys.assign(dic);
+    for (var i = 0; i < keys.count; i += 2) {
+        global._galaapk_config[keys[i]] = keys[i + 1];
+    }
+};
+
+if (typeof global.Storages != "undefined" && typeof global.Scripts != "undefined") {
+    try {
+        if (Storages.isExistentStorage("galaapk_config.tjs")) {
+            var cfgLoaded = false;
+            try {
+                var execRes = Scripts.execStorage("galaapk_config.tjs");
+                global._galaapk_mergeConfig(execRes);
+                if (typeof global.galaapk_config != "undefined") {
+                    global._galaapk_mergeConfig(global.galaapk_config);
+                }
+                if (typeof global.GALAAPK_CONFIG != "undefined") {
+                    global._galaapk_mergeConfig(global.GALAAPK_CONFIG);
+                }
+                cfgLoaded = true;
+            } catch (execErr) {
+                try {
+                    var evalRes = Scripts.evalStorage("galaapk_config.tjs");
+                    global._galaapk_mergeConfig(evalRes);
+                    cfgLoaded = true;
+                } catch (evalErr) {
+                    Debug.message("[galaapk] Failed to parse galaapk_config.tjs: " + evalErr.message);
+                }
+            }
+            if (cfgLoaded) {
+                Debug.message("[galaapk] Loaded galaapk_config.tjs (gesture=" +
+                    global._galaapk_config.rightClickGesture + ", preset=" +
+                    global._galaapk_config.controlPreset + ")");
+            }
+        }
+    } catch (cfgOuterErr) {
+        Debug.message("[galaapk] Config check skipped: " + cfgOuterErr.message);
+    }
+}
+
+// ============================================================================
+// 2. Structured Crash Reporter & Persistent On-Screen Error Overlay
+// ============================================================================
+global._galaapk_inExceptionHandler = false;
+global._galaapk_errorOverlay = void;
+
+global._galaapk_jsonEscape = function(s) {
+    if (s === void) return "";
+    var str = "" + s;
+    var out = "";
+    var len = str.length;
+    for (var i = 0; i < len; i++) {
+        var c = str.charAt(i);
+        if (c == "\\") out += "\\\\";
+        else if (c == '"') out += '\\"';
+        else if (c == "\n") out += "\\n";
+        else if (c == "\r") out += "\\r";
+        else if (c == "\t") out += "\\t";
+        else {
+            var code = #c;
+            if (code < 32) out += " ";
+            else out += c;
+        }
+    }
+    return out;
+};
+
+global._galaapk_pad2 = function(n) {
+    var v = +n;
+    return (v < 10) ? ("0" + v) : ("" + v);
+};
+
+global._galaapk_timestamp = function() {
+    try {
+        var d = new Date();
+        return "" + d.getYear() + "-" +
+            global._galaapk_pad2(d.getMonth() + 1) + "-" +
+            global._galaapk_pad2(d.getDate()) + "T" +
+            global._galaapk_pad2(d.getHours()) + ":" +
+            global._galaapk_pad2(d.getMinutes()) + ":" +
+            global._galaapk_pad2(d.getSeconds());
+    } catch (e) {
+        return "";
+    }
+};
+
+global._galaapk_classifyError = function(e, msg) {
+    var lower = (msg !== void) ? ("" + msg).toLowerCase() : "";
+    if (lower.indexOf(".dll") >= 0 || lower.indexOf("plugins.link") >= 0 || lower.indexOf("plugin") >= 0) {
+        return "E2001";
+    }
+    if (lower.indexOf("transition") >= 0 || lower.indexOf("トランジション") >= 0) {
+        return "E6002";
+    }
+    if (lower.indexOf("unknown wave format") >= 0 || lower.indexOf("再生できません") >= 0 ||
+        lower.indexOf("not found") >= 0 || lower.indexOf("存在しません") >= 0 ||
+        lower.indexOf("cannot open") >= 0 || lower.indexOf("開けません") >= 0) {
+        return "E3001";
+    }
+    try {
+        if (typeof global.ConductorException != "undefined" && e instanceof "ConductorException") {
+            return "E6001";
+        }
+    } catch (ce) {}
+    if (lower.indexOf("label") >= 0 || lower.indexOf("tag") >= 0 || lower.indexOf("タグ") >= 0 || lower.indexOf("ラベル") >= 0) {
+        return "E6001";
+    }
+    return "E6000";
+};
+
+global._galaapk_getReportPath = function() {
+    if (typeof global.System != "undefined" && typeof System.dataPath != "undefined" && System.dataPath != "") {
+        var dp = "" + System.dataPath;
+        var lastCh = dp.charAt(dp.length - 1);
+        if (lastCh != "/" && lastCh != "\\") dp += "/";
+        return dp + "crash_report.json";
+    }
+    return "";
+};
+
+global._galaapk_showErrorOverlay = function(errCode, msg, storage, line, reportPath) {
+    if (!global._galaapk_config.showErrorOverlay) return;
+    try {
+        if (typeof global.kag == "undefined" || global.kag === void) return;
+        if (typeof global.kag.primaryLayer == "undefined" || global.kag.primaryLayer === void) return;
+        var win = global.kag;
+        var base = win.primaryLayer;
+        var w = (base.width > 0) ? base.width : 800;
+        var h = (base.height > 0) ? base.height : 600;
+
+        if (global._galaapk_errorOverlay === void || !(isvalid global._galaapk_errorOverlay)) {
+            var ov = new Layer(win, base);
+            ov.hitThreshold = 0;
+            ov.onMouseUp = function(x, y, button, shift) {
+                this.visible = false;
+            };
+            global._galaapk_errorOverlay = ov;
+        }
+        var lay = global._galaapk_errorOverlay;
+        lay.setPos(0, 0, w, h);
+        lay.setImageSize(w, h);
+        lay.absolute = 20000000;
+        lay.fillRect(0, 0, w, h, 0xDC141824);
+
+        var pad = 28;
+        var boxW = w - pad * 2;
+        lay.fillRect(pad, pad, boxW, 44, 0xFF991B1B);
+        if (typeof global._galaapk_validFontFace != "undefined" && global._galaapk_validFontFace != "") {
+            lay.font.face = global._galaapk_validFontFace;
+        }
+        lay.font.height = 24;
+        lay.font.bold = true;
+        lay.drawText(pad + 12, pad + 10, "GALAAPK Runtime Error [" + errCode + "]", 0xFFFFFF);
+
+        lay.font.height = 18;
+        lay.font.bold = false;
+        var y = pad + 60;
+        var linesOut = [
+            "Error Code : " + errCode,
+            "Location   : " + (storage != "" ? (storage + " (line " + line + ")") : "N/A"),
+            "Report File: " + (reportPath != "" ? reportPath : "Unavailable"),
+            "Crash API  : " + global._galaapk_config.crashServerUrl,
+            "Message    :"
+        ];
+        var rawMsg = (msg !== void) ? ("" + msg) : "(no message)";
+        var chunkLen = 64;
+        var pos = 0;
+        while (pos < rawMsg.length && linesOut.count < 16) {
+            var rem = rawMsg.length - pos;
+            var take = (rem > chunkLen) ? chunkLen : rem;
+            linesOut.add("  " + rawMsg.substring(pos, take));
+            pos += take;
+        }
+        linesOut.add("");
+        linesOut.add("[Tap anywhere on screen to dismiss this overlay]");
+
+        for (var i = 0; i < linesOut.count; i++) {
+            if (y > h - 36) break;
+            var col = (i == linesOut.count - 1) ? 0xFCD34D : 0xF3F4F6;
+            lay.drawText(pad + 12, y, linesOut[i], col);
+            y += 24;
+        }
+        lay.visible = true;
+    } catch (oe) {
+        Debug.message("[galaapk] Error overlay skipped: " + oe.message);
+    }
+};
+
+global._galaapk_handleException = function(e) {
+    if (global._galaapk_inExceptionHandler) return true;
+    global._galaapk_inExceptionHandler = true;
+    try {
+        var msg = (e !== void && typeof e.message != "undefined") ? ("" + e.message) : ("" + e);
+        var trace = (e !== void && typeof e.trace != "undefined") ? ("" + e.trace) : "";
+        var storage = "";
+        var line = 0;
+        try {
+            if (e !== void && typeof e.storage != "undefined" && e.storage !== void) {
+                storage = "" + e.storage;
+            }
+            if (e !== void && typeof e.line != "undefined" && e.line !== void) {
+                line = +e.line;
+            }
+            if (storage == "" && typeof global.kag != "undefined" && global.kag !== void &&
+                typeof global.kag.conductor != "undefined" && global.kag.conductor !== void) {
+                if (typeof global.kag.conductor.curStorage != "undefined") {
+                    storage = "" + global.kag.conductor.curStorage;
+                }
+                if (typeof global.kag.conductor.curLine != "undefined") {
+                    line = +global.kag.conductor.curLine;
+                }
+            }
+        } catch (locErr) {}
+
+        var osInfo = "";
+        try {
+            if (typeof System.osName != "undefined") osInfo = "" + System.osName;
+            if (typeof System.platformName != "undefined") {
+                osInfo += (osInfo != "" ? " / " : "") + System.platformName;
+            }
+        } catch (osErr) {}
+
+        var errCode = global._galaapk_classifyError(e, msg);
+        var ts = global._galaapk_timestamp();
+        var reportPath = global._galaapk_getReportPath();
+
+        var jsonStr = "{" +
+            '"error_code":"' + global._galaapk_jsonEscape(errCode) + '",' +
+            '"message":"' + global._galaapk_jsonEscape(msg) + '",' +
+            '"storage":"' + global._galaapk_jsonEscape(storage) + '",' +
+            '"line":' + line + ',' +
+            '"timestamp":"' + global._galaapk_jsonEscape(ts) + '",' +
+            '"os":"' + global._galaapk_jsonEscape(osInfo) + '",' +
+            '"trace":"' + global._galaapk_jsonEscape(trace) + '",' +
+            '"report_path":"' + global._galaapk_jsonEscape(reportPath) + '",' +
+            '"crash_server_url":"' + global._galaapk_jsonEscape(global._galaapk_config.crashServerUrl) + '"' +
+            "}";
+
+        Debug.message("[GALAAPK_CRASH] " + jsonStr);
+
+        if (reportPath != "") {
+            try {
+                var arr = [jsonStr];
+                arr.save(reportPath);
+            } catch (saveErr) {
+                Debug.message("[GALAAPK_CRASH] Failed to write crash_report.json: " + saveErr.message);
+            }
+        }
+
+        global._galaapk_showErrorOverlay(errCode, msg, storage, line, reportPath);
+
+        var dialogMsg = "Error Code: " + errCode + "\n" +
+            "Cause: " + msg + "\n" +
+            (storage != "" ? ("Location: " + storage + " (line " + line + ")\n") : "") +
+            (reportPath != "" ? ("Crash Log: " + reportPath + "\n") : "") +
+            "Crash Server: " + global._galaapk_config.crashServerUrl;
+        try {
+            if (typeof System.inform != "undefined") {
+                System.inform(dialogMsg, "GALAAPK Error [" + errCode + "]");
+            }
+        } catch (informErr) {
+            Debug.message("[GALAAPK_CRASH] System.inform failed: " + informErr.message);
+        }
+    } catch (innerErr) {
+        try {
+            Debug.message("[GALAAPK_CRASH] Exception inside exceptionHandler: " + innerErr.message);
+        } catch (e2) {}
+    }
+    global._galaapk_inExceptionHandler = false;
+    // Always return true so the engine never silently crashes/exits
+    return true;
+};
+
+global._galaapk_installExceptionHandler = function() {
+    if (typeof global.System != "undefined") {
+        try {
+            System.exceptionHandler = global._galaapk_handleException;
+        } catch (e) {
+            Debug.message("[galaapk] Could not set System.exceptionHandler: " + e.message);
+        }
+    }
+};
+
+global._galaapk_installExceptionHandler();
+
+// ============================================================================
+// 3. Safe Plugins.link / Plugins.unlink Wrappers + Native Android Plugin Mapping
+// ============================================================================
+global._galaapk_pluginMap = %[
+    "wuvorbis.dll" => "libwuvorbis.so",
+    "wuvorbis.so" => "libwuvorbis.so",
+    "fstat.dll" => "libfstat.so",
+    "json.dll" => "libjson.so",
+    "varfile.dll" => "libvarfile.so",
+    "krglhwebp.dll" => "libkrglhwebp.so"
+];
+global._galaapk_linkedPlugins = %[];
+
+global._galaapk_mapPluginName = function(name) {
+    if (name === void) return "";
+    var s = "" + name;
+    var cut = -1;
+    for (var i = s.length - 1; i >= 0; i--) {
+        var ch = s.charAt(i);
+        if (ch == "/" || ch == "\\") {
+            cut = i;
+            break;
+        }
+    }
+    var base = (cut >= 0) ? s.substring(cut + 1) : s;
+    var lower = base.toLowerCase();
+    if (typeof global._galaapk_pluginMap[lower] != "undefined") {
+        return global._galaapk_pluginMap[lower];
+    }
+    return s;
+};
+
+if (typeof global.Plugins != "undefined" && typeof global._galaapk_origPluginsLink == "undefined") {
+    global._galaapk_origPluginsLink = global.Plugins.link;
+    global.Plugins.link = function(name) {
+        var mapped = global._galaapk_mapPluginName(name);
+        if (mapped != "" && typeof global._galaapk_linkedPlugins[mapped] != "undefined") {
+            return;
+        }
+        try {
+            var res = global._galaapk_origPluginsLink(mapped);
+            global._galaapk_linkedPlugins[mapped] = true;
+            if (mapped != name) {
+                Debug.message("[galaapk] Mapped plugin " + name + " -> " + mapped + " (loaded)");
+            } else {
+                Debug.message("[galaapk] Loaded native plugin: " + mapped);
+            }
+            return res;
+        } catch (e) {
+            if (mapped != name) {
+                try {
+                    var res2 = global._galaapk_origPluginsLink(name);
+                    global._galaapk_linkedPlugins["" + name] = true;
+                    return res2;
+                } catch (e2) {
+                    Debug.message("[galaapk] Ignored unavailable plugin: " + name + " (mapped=" + mapped + ", err=" + e.message + ")");
+                }
+            } else {
+                Debug.message("[galaapk] Ignored unavailable plugin: " + name + " (" + e.message + ")");
+            }
+        }
+    };
+}
+
+if (typeof global.Plugins != "undefined" && typeof global.Plugins.unlink != "undefined" &&
+    typeof global._galaapk_origPluginsUnlink == "undefined") {
+    global._galaapk_origPluginsUnlink = global.Plugins.unlink;
+    global.Plugins.unlink = function(name) {
+        var mapped = global._galaapk_mapPluginName(name);
+        try {
+            var res = global._galaapk_origPluginsUnlink(mapped);
+            delete global._galaapk_linkedPlugins[mapped];
+            return res;
+        } catch (e) {
+            Debug.message("[galaapk] Ignored Plugins.unlink for unavailable plugin: " + name + " (" + e.message + ")");
+        }
+    };
+}
+
+// Preload bundled arm64-v8a native wuvorbis plugin for OGG audio.
+// Note: Do NOT load libKAGParser.so (cross-DSO static libc++abi unwind SIGSEGV on Android);
+// our pure-TJS2 KAGParser below is used instead.
+if (typeof global.Plugins != "undefined") {
+    Plugins.link("libwuvorbis.so");
+}
+
+// ============================================================================
+// 4. Graceful Transition Fallback (extrans.dll -> crossfade)
+// ============================================================================
+global._galaapk_inLayerTrans = false;
+if (typeof global.Layer != "undefined" && typeof global._galaapk_origLayerBeginTransition == "undefined") {
+    try {
+        global._galaapk_origLayerBeginTransition = global.Layer.beginTransition;
+        global.Layer.beginTransition = function(name, withchildren = true, transsrc = null, options = void) {
+            if (options === void) options = %[];
+            if (global._galaapk_inLayerTrans) {
+                return (global._galaapk_origLayerBeginTransition incontextof this)(name, withchildren, transsrc, options);
+            }
+            global._galaapk_inLayerTrans = true;
+            try {
+                var res = (global._galaapk_origLayerBeginTransition incontextof this)(name, withchildren, transsrc, options);
+                global._galaapk_inLayerTrans = false;
+                return res;
+            } catch (e) {
+                global._galaapk_inLayerTrans = false;
+                if (global._galaapk_config.enableTransitionFallback && name != "crossfade") {
+                    Debug.message("[galaapk] Layer transition '" + name + "' unavailable (" + e.message + "), falling back to crossfade");
+                    var safeOpts = %[];
+                    if (options !== void && typeof options == "Object" && typeof options.time != "undefined") {
+                        safeOpts.time = options.time;
+                    } else {
+                        safeOpts.time = 500;
+                    }
+                    return (global._galaapk_origLayerBeginTransition incontextof this)("crossfade", withchildren, transsrc, safeOpts);
+                }
+                throw e;
+            }
+        };
+    } catch (layerWrapErr) {
+        Debug.message("[galaapk] Native Layer.beginTransition wrap skipped: " + layerWrapErr.message);
+    }
+}
+
+// Wrap ONLY KAGLayer.beginTransition (never subclasses, to prevent super/inheritance self-recursion)
+global._galaapk_inKagTrans = false;
+global._galaapk_safeKagTransition = function(elm, src) {
+    var origFn = global._galaapk_origKagLayerBeginTransition;
+    if (origFn === void || origFn === global._galaapk_safeKagTransition) return;
+    if (global._galaapk_inKagTrans) {
+        return (origFn incontextof this)(elm, src);
+    }
+    global._galaapk_inKagTrans = true;
+    try {
+        var res = (origFn incontextof this)(elm, src);
+        global._galaapk_inKagTrans = false;
+        return res;
+    } catch (e) {
+        global._galaapk_inKagTrans = false;
+        var methodName = (elm !== void && typeof elm == "Object" && typeof elm.method != "undefined") ? ("" + elm.method) : "universal";
+        if (global._galaapk_config.enableTransitionFallback && methodName != "crossfade") {
+            Debug.message("[galaapk] KAG transition '" + methodName + "' unavailable (" + e.message + "), falling back to crossfade");
+            var fb = %[];
+            if (elm !== void && typeof elm == "Object") {
+                (Dictionary.assign incontextof fb)(elm);
+            }
+            fb.method = "crossfade";
+            delete fb.rule;
+            delete fb.vague;
+            delete fb.from;
+            delete fb.stay;
+            if (typeof fb.time == "undefined" || +fb.time <= 0) fb.time = 500;
+            return (origFn incontextof this)(fb, src);
+        }
+        throw e;
+    }
+};
+
+global._galaapk_wrapKagLayerTransition = function() {
+    if (typeof global.KAGLayer != "undefined" &&
+        typeof global.KAGLayer.beginTransition != "undefined" &&
+        typeof global._galaapk_origKagLayerBeginTransition == "undefined" &&
+        global.KAGLayer.beginTransition !== global._galaapk_safeKagTransition) {
+        try {
+            global._galaapk_origKagLayerBeginTransition = global.KAGLayer.beginTransition;
+            global.KAGLayer.beginTransition = global._galaapk_safeKagTransition;
+        } catch (kagWrapErr) {
+            Debug.message("[galaapk] Could not wrap KAGLayer.beginTransition: " + kagWrapErr.message);
+        }
+    }
+};
+global._galaapk_wrapKagLayerTransition();
+
+// ============================================================================
+// 4b. Android OEM Font Auto-Detection & MessageLayer Font Fallback
+// ============================================================================
+global._galaapk_validFontFace = "";
+global._galaapk_fontResolved = false;
+global._galaapk_addedFontFaces = [];
+global._galaapk_sysFontsTried = false;
+
+global._galaapk_tryAddSystemFonts = function() {
+    if (global._galaapk_sysFontsTried) return;
+    if (typeof global.Font == "undefined" || typeof Font.addFont == "undefined") return;
+    global._galaapk_sysFontsTried = true;
+
+    // 1. Prefer game-bundled or fallback CJK font injected into data.xp3 (works on 100% of Android OEMs)
+    var xp3Fonts = [
+        "galaapk_font.ttc",
+        "galaapk_font.ttf",
+        "galaapk_font.otf"
+    ];
+    for (var b = 0; b < xp3Fonts.count; b++) {
+        var bp = xp3Fonts[b];
+        try {
+            if (typeof global.Storages == "undefined" || Storages.isExistentStorage(bp)) {
+                var bAdded = Font.addFont(bp);
+                if (bAdded !== void && typeof bAdded == "Object" && (bAdded instanceof "Array")) {
+                    for (var bj = 0; bj < bAdded.count; bj++) {
+                        var bname = "" + bAdded[bj];
+                        if (bname != "" && global._galaapk_addedFontFaces.find(bname) < 0) {
+                            global._galaapk_addedFontFaces.add(bname);
+                        }
+                    }
+                    Debug.message("[galaapk] Font.addFont(" + bp + ") -> faces=" + bAdded.join(", "));
+                } else {
+                    Debug.message("[galaapk] Font.addFont(" + bp + ") -> " + (bAdded === void ? "void" : ("" + bAdded)));
+                }
+            }
+        } catch (be) {
+            Debug.message("[galaapk] Font.addFont(" + bp + ") failed: " + be.message);
+        }
+    }
+
+    // 2. Fallback: probe Android system font paths (works on devices where /system/fonts is readable)
+    var sysPaths = [
+        "file://./product/fonts/MiSansVF.ttf",
+        "file://./system_ext/fonts/MiSansJapaneseVF.ttf",
+        "file://./system/fonts/MiSansVF.ttf",
+        "file://./system/fonts/MiSansJapaneseVF.ttf",
+        "file://./system/fonts/MiSansTCVF.ttf",
+        "file://./system/fonts/MiSansL3.otf",
+        "file://./system/fonts/NotoSansCJK-Regular.ttc",
+        "file://./system/fonts/NotoSerifCJK-Regular.ttc",
+        "file://./system/fonts/DroidSansFallback.ttf",
+        "file://./system/fonts/DroidSans.ttf",
+        "file://./system/fonts/Roboto-Regular.ttf"
+    ];
+    for (var i = 0; i < sysPaths.count; i++) {
+        var p = sysPaths[i];
+        try {
+            var added = Font.addFont(p);
+            if (added !== void && typeof added == "Object" && (added instanceof "Array")) {
+                for (var j = 0; j < added.count; j++) {
+                    var fname = "" + added[j];
+                    if (fname != "" && global._galaapk_addedFontFaces.find(fname) < 0) {
+                        global._galaapk_addedFontFaces.add(fname);
+                    }
+                }
+                Debug.message("[galaapk] Font.addFont(" + p + ") -> faces=" + added.join(", "));
+            }
+        } catch (ae) {}
+    }
+};
+
+global._galaapk_resolveValidFont = function(win, existingLayer = void) {
+    if (global._galaapk_fontResolved && global._galaapk_validFontFace != "") {
+        return global._galaapk_validFontFace;
+    }
+
+    var testLayer = void;
+    var createdTemp = false;
+    if (existingLayer !== void) {
+        testLayer = existingLayer;
+    } else if (win !== void) {
+        try {
+            if (win.primaryLayer !== void) {
+                testLayer = new Layer(win, win.primaryLayer);
+                createdTemp = true;
+            }
+        } catch (te1) {}
+        if (testLayer === void) {
+            try {
+                if (typeof win.fore != "undefined" && win.fore !== void && win.fore.base !== void) {
+                    testLayer = new Layer(win, win.fore.base);
+                    createdTemp = true;
+                }
+            } catch (te2) {}
+        }
+        if (testLayer === void) {
+            try {
+                testLayer = new Layer(win, null);
+                createdTemp = true;
+            } catch (te3) {}
+        }
+    }
+
+    var fontObj = (testLayer !== void) ? testLayer.font : void;
+    global._galaapk_tryAddSystemFonts();
+
+    // If no Layer exists yet (e.g. early createMenus), return first added face without locking _galaapk_fontResolved
+    if (fontObj === void) {
+        if (global._galaapk_addedFontFaces.count > 0) {
+            global._galaapk_validFontFace = global._galaapk_addedFontFaces[0];
+        }
+        return global._galaapk_validFontFace;
+    }
+
+    // Set fontObj.face to an added font BEFORE getList(0), since GetFontList calls ApplyFont() on current face!
+    if (global._galaapk_addedFontFaces.count > 0) {
+        try { fontObj.face = global._galaapk_addedFontFaces[0]; } catch (pfe) {}
+    }
+
+    var flist = [];
+    try {
+        // KiriKiri Font.getList(flags) requires 1 argument (0 = all fonts)
+        flist = fontObj.getList(0);
+        Debug.message("[galaapk] System font faces (" + flist.count + "): " + flist.join(", "));
+    } catch (ge) {
+        Debug.message("[galaapk] fontObj.getList(0) failed: " + ge.message);
+    }
+
+    var candidates = [];
+    if (global._galaapk_config.fontFace != "") {
+        candidates.add(global._galaapk_config.fontFace);
+    }
+    // Faces returned directly by Font.addFont() on Android system fonts
+    for (var a = 0; a < global._galaapk_addedFontFaces.count; a++) {
+        var af = global._galaapk_addedFontFaces[a];
+        if (candidates.find(af) < 0) candidates.add(af);
+    }
+
+    // Prioritize CJK-capable OEM system fonts (Xiaomi HyperOS MiSans, Noto CJK, Source Han, Droid/Roboto)
+    var prioKeywords = ["misans", "noto sans cjk", "source han", "droid sans fallback", "cjk", "jp", "sc", "tc", "sans", "roboto", "droid"];
+    for (var p = 0; p < prioKeywords.count; p++) {
+        var kw = prioKeywords[p];
+        for (var i = 0; i < flist.count; i++) {
+            var fn = "" + flist[i];
+            if (fn != "" && fn.toLowerCase().indexOf(kw) >= 0) {
+                if (candidates.find(fn) < 0) candidates.add(fn);
+            }
+        }
+    }
+    for (var i = 0; i < flist.count; i++) {
+        var fn = "" + flist[i];
+        if (fn != "" && candidates.find(fn) < 0) candidates.add(fn);
+    }
+
+    var fallbackNames = ["MiSans", "MiSans VF", "MiSans Japanese", "MiSans L3", "Noto Sans CJK JP", "Droid Sans Fallback", "Droid Sans", "Roboto", "sans-serif"];
+    for (var j = 0; j < fallbackNames.count; j++) {
+        if (candidates.find(fallbackNames[j]) < 0) candidates.add(fallbackNames[j]);
+    }
+
+    if (createdTemp && testLayer !== void) {
+        try {
+            testLayer.setImageSize(64, 64);
+            fontObj.height = 24;
+        } catch (sze) {}
+    }
+
+    var savedFace = "";
+    try { savedFace = fontObj.face; } catch (se) {}
+
+    for (var k = 0; k < candidates.count; k++) {
+        var cand = candidates[k];
+        try {
+            fontObj.face = cand;
+            fontObj.getTextWidth("あ");
+            if (createdTemp && testLayer !== void) {
+                testLayer.drawText(0, 0, "あ", 0xFFFFFF);
+            }
+            global._galaapk_validFontFace = cand;
+            global._galaapk_fontResolved = true;
+            try {
+                if (typeof global.System != "undefined" && typeof System.setArgument != "undefined") {
+                    System.setArgument("-deffont", cand);
+                }
+            } catch (sae) {}
+            Debug.message("[galaapk] Verified valid font face: '" + cand + "' (getList=" + flist.count + ", added=" + global._galaapk_addedFontFaces.count + ")");
+            break;
+        } catch (fe) {}
+    }
+
+    if (!createdTemp && savedFace != "" && global._galaapk_validFontFace == "") {
+        try { fontObj.face = savedFace; } catch (re) {}
+    }
+    if (createdTemp && testLayer !== void) {
+        try { invalidate testLayer; } catch (ie) {}
+    }
+    return global._galaapk_validFontFace;
+};
+
+global._galaapk_ensureLayerFontValid = function(ml) {
+    if (ml === void || typeof ml.lineLayer == "undefined" || ml.lineLayer === void) return;
+    try {
+        ml.lineLayer.font.getTextWidth("A");
+    } catch (fe) {
+        var vf = global._galaapk_validFontFace;
+        if (!global._galaapk_fontResolved || vf == "") {
+            vf = global._galaapk_resolveValidFont(typeof ml.window != "undefined" ? ml.window : void, ml.lineLayer);
+        }
+        if (vf != "") {
+            Debug.message("[galaapk] Unavailable font '" + ml.lineLayer.font.face + "', switching to '" + vf + "'");
+            ml.userFace = vf;
+            ml.fontFace = vf;
+            ml.lineLayer.font.face = vf;
+        }
+    }
+};
+
+global._galaapk_inResetFont = false;
+global._galaapk_safeResetFont = function() {
+    var orig = global._galaapk_origMsgResetFont;
+    if (orig === void || orig === global._galaapk_safeResetFont) return;
+    if (global._galaapk_inResetFont) return (orig incontextof this)();
+    global._galaapk_inResetFont = true;
+    var res = (orig incontextof this)();
+    global._galaapk_inResetFont = false;
+    global._galaapk_ensureLayerFontValid(this);
+    return res;
+};
+
+global._galaapk_inSetFont = false;
+global._galaapk_safeSetFont = function(elm) {
+    var orig = global._galaapk_origMsgSetFont;
+    if (orig === void || orig === global._galaapk_safeSetFont) return;
+    if (global._galaapk_inSetFont) return (orig incontextof this)(elm);
+    global._galaapk_inSetFont = true;
+    var res = (orig incontextof this)(elm);
+    global._galaapk_inSetFont = false;
+    global._galaapk_ensureLayerFontValid(this);
+    return res;
+};
+
+global._galaapk_wrapMessageLayerFont = function() {
+    if (typeof global.MessageLayer == "undefined") return;
+    if (typeof global.MessageLayer.resetFont != "undefined" &&
+        typeof global._galaapk_origMsgResetFont == "undefined" &&
+        global.MessageLayer.resetFont !== global._galaapk_safeResetFont) {
+        try {
+            global._galaapk_origMsgResetFont = global.MessageLayer.resetFont;
+            global.MessageLayer.resetFont = global._galaapk_safeResetFont;
+            Debug.message("[galaapk] Wrapped MessageLayer.resetFont");
+        } catch (rfErr) {}
+    }
+    if (typeof global.MessageLayer.setFont != "undefined" &&
+        typeof global._galaapk_origMsgSetFont == "undefined" &&
+        global.MessageLayer.setFont !== global._galaapk_safeSetFont) {
+        try {
+            global._galaapk_origMsgSetFont = global.MessageLayer.setFont;
+            global.MessageLayer.setFont = global._galaapk_safeSetFont;
+            Debug.message("[galaapk] Wrapped MessageLayer.setFont");
+        } catch (sfErr) {}
+    }
+};
+global._galaapk_wrapMessageLayerFont();
+
+// ============================================================================
+// 5. MenuItem Stub
+// ============================================================================
+if (typeof global.MenuItem == "undefined") {
+    class MenuItem {
+        var window;
+        var parent = void;
+        var children = [];
+        var caption = "";
+        var checked = false;
+        var enabled = true;
+        var visible = true;
+        var radio = false;
+        var group = 0;
+        var shortcut = "";
+        var index = 0;
+        function MenuItem(win, cap = "") {
+            window = win;
+            caption = cap;
+        }
+        function finalize() {
+            children.clear();
+        }
+        function add(item) {
+            if (item !== void) {
+                item.parent = this;
+                item.index = children.count;
+                children.add(item);
+            }
+        }
+        function insert(item, idx) {
+            if (item !== void) {
+                item.parent = this;
+                children.insert(idx, item);
+            }
+        }
+        function remove(item) {
+            if (item !== void) {
+                children.remove(item);
+                item.parent = void;
+            }
+        }
+        function popup(flags, x, y) {}
+        function onClick() {}
+    }
+    global.MenuItem = MenuItem;
+}
+
+// ============================================================================
+// 6. PC-to-Mobile Controls & KAGWindow Initialization Hook
+// ============================================================================
+global._galaapk_triggerRightClick = function(win) {
+    if (win === void) return;
+    try {
+        if (typeof win.onPrimaryRightClick != "undefined") {
+            win.onPrimaryRightClick();
+            return;
+        }
+        if (typeof win.onMouseUp != "undefined") {
+            var cx = (typeof win.innerWidth != "undefined") ? (win.innerWidth \ 2) : 0;
+            var cy = (typeof win.innerHeight != "undefined") ? (win.innerHeight \ 2) : 0;
+            win.onMouseUp(cx, cy, global.mbRight, 0);
+        }
+    } catch (e) {
+        Debug.message("[galaapk] Right-click trigger error: " + e.message);
+    }
+};
+
+global._galaapk_countDict = function(d) {
+    if (d === void) return 0;
+    var tmp = [];
+    tmp.assign(d);
+    return tmp.count \ 2;
+};
+
+global._galaapk_installMobileControls = function(win) {
+    if (win === void || typeof win._galaapk_controlsInstalled != "undefined") return;
+    win._galaapk_controlsInstalled = true;
+    win._galaapk_touches = %[];
+    win._galaapk_touchPeak = 0;
+    win._galaapk_touchMoved = false;
+    win._galaapk_touchStarted = 0;
+    win._galaapk_lastHoverX = -9999;
+    win._galaapk_lastHoverY = -9999;
+
+    // Android Back key -> KAG right-click (menu / hide message box)
+    if (typeof win.onKeyDown != "undefined") {
+        win._galaapk_origOnKeyDown = win.onKeyDown;
+        win.onKeyDown = function(key, shift) {
+            var gest = global._galaapk_config.rightClickGesture;
+            if ((gest == "back_and_two_finger" || gest == "two_finger_or_back" ||
+                 gest == "back_only" || gest == "back_key") &&
+                (key == global.VK_ESCAPE || key == global.VK_BROWSER_BACK)) {
+                global._galaapk_triggerRightClick(this);
+                return;
+            }
+            return (this._galaapk_origOnKeyDown incontextof this)(key, shift);
+        };
+    }
+
+    // Recognize a completed two-finger tap, with movement and focus cancellation.
+    win._galaapk_origOnTouchDown = (typeof win.onTouchDown != "undefined") ? win.onTouchDown : void;
+    win.onTouchDown = function(x, y, cx, cy, id) {
+        if (global._galaapk_countDict(this._galaapk_touches) == 0) {
+            this._galaapk_touchPeak = 0;
+            this._galaapk_touchMoved = false;
+            this._galaapk_touchStarted = System.getTickCount();
+        }
+        this._galaapk_touches["" + id] = %[x: x, y: y];
+        var cnt = global._galaapk_countDict(this._galaapk_touches);
+        if (cnt > this._galaapk_touchPeak) this._galaapk_touchPeak = cnt;
+        if (this._galaapk_origOnTouchDown !== void) {
+            return (this._galaapk_origOnTouchDown incontextof this)(x, y, cx, cy, id);
+        }
+    };
+
+    win._galaapk_trackMovement = function(x, y, id) {
+        var start = this._galaapk_touches["" + id];
+        if (start === void) return;
+        var tolerance = (this.innerHeight > 0) ? (this.innerHeight * 0.025) : 18;
+        var dx = x - start.x;
+        var dy = y - start.y;
+        // SDL2 forwards normalized finger coordinates; legacy engines can send pixels.
+        if (x >= 0 && x <= 1 && y >= 0 && y <= 1 &&
+            start.x >= 0 && start.x <= 1 && start.y >= 0 && start.y <= 1) {
+            dx *= this.innerWidth;
+            dy *= this.innerHeight;
+        }
+        if (dx * dx + dy * dy > tolerance * tolerance) this._galaapk_touchMoved = true;
+    };
+    win._galaapk_origOnTouchMove = (typeof win.onTouchMove != "undefined") ? win.onTouchMove : void;
+    win.onTouchMove = function(x, y, cx, cy, id) {
+        this._galaapk_trackMovement(x, y, id);
+        if (this._galaapk_origOnTouchMove !== void) {
+            return (this._galaapk_origOnTouchMove incontextof this)(x, y, cx, cy, id);
+        }
+    };
+
+    win._galaapk_origOnTouchUp = (typeof win.onTouchUp != "undefined") ? win.onTouchUp : void;
+    win.onTouchUp = function(x, y, cx, cy, id) {
+        var active = this._galaapk_touches["" + id] !== void;
+        this._galaapk_trackMovement(x, y, id);
+        delete this._galaapk_touches["" + id];
+        var cnt = global._galaapk_countDict(this._galaapk_touches);
+        var gest = global._galaapk_config.rightClickGesture;
+        var rightTap = active && cnt == 0 && this._galaapk_touchPeak == 2 &&
+            !this._galaapk_touchMoved && System.getTickCount() - this._galaapk_touchStarted <= 400 &&
+            (gest == "back_and_two_finger" || gest == "two_finger_or_back" || gest == "two_finger_only");
+        if (this._galaapk_origOnTouchUp !== void) {
+            (this._galaapk_origOnTouchUp incontextof this)(x, y, cx, cy, id);
+        }
+        if (rightTap) global._galaapk_triggerRightClick(this);
+    };
+    win._galaapk_origOnDeactivate = (typeof win.onDeactivate != "undefined") ? win.onDeactivate : void;
+    win.onDeactivate = function() {
+        this._galaapk_touches = %[];
+        this._galaapk_touchPeak = 0;
+        this._galaapk_touchMoved = false;
+        this._galaapk_lastHoverX = -9999;
+        this._galaapk_lastHoverY = -9999;
+        if (this._galaapk_origOnDeactivate !== void) {
+            return (this._galaapk_origOnDeactivate incontextof this)();
+        }
+    };
+
+    // RPG/SLG hover-before-click preservation for touchscreens
+    if (typeof win.onMouseDown != "undefined") {
+        win._galaapk_origOnMouseDown = win.onMouseDown;
+        win.onMouseDown = function(x, y, button, shift) {
+            if (global._galaapk_config.controlPreset == "rpg_slg" && button == global.mbLeft) {
+                if (typeof this.onMouseMove != "undefined" &&
+                    (this._galaapk_lastHoverX != x || this._galaapk_lastHoverY != y)) {
+                    this._galaapk_lastHoverX = x;
+                    this._galaapk_lastHoverY = y;
+                    try {
+                        this.onMouseMove(x, y, shift);
+                    } catch (hmErr) {}
+                }
+            }
+            return (this._galaapk_origOnMouseDown incontextof this)(x, y, button, shift);
+        };
+    }
+};
+
+if (typeof global.KAGWindow_createMenus != "undefined" &&
+    typeof global._galaapk_origCreateMenus == "undefined") {
+    global._galaapk_origCreateMenus = global.KAGWindow_createMenus;
+    global.KAGWindow_createMenus = function() {
+        // Re-assert our exception handler and late-loaded KAG3 class wraps
+        global._galaapk_installExceptionHandler();
+        global._galaapk_wrapKagLayerTransition();
+        global._galaapk_wrapMessageLayerFont();
+
+        if (typeof this.menu == "undefined" || this.menu === void) {
+            this.menu = new global.MenuItem(this, "");
+        }
+        if (typeof this.innerSunken == "undefined") this.innerSunken = false;
+        if (typeof this.showScrollBars == "undefined") this.showScrollBars = false;
+        if (typeof this.stayOnTop == "undefined") this.stayOnTop = false;
+        if (typeof this.useMouseKey == "undefined") this.useMouseKey = false;
+        if (typeof this.trapKey == "undefined") this.trapKey = false;
+        if (typeof this.imeMode == "undefined") this.imeMode = 0;
+        if (typeof System.dataPath != "undefined" && System.dataPath != "") {
+            var dp = "" + System.dataPath;
+            var lastCh = dp.charAt(dp.length - 1);
+            if (lastCh != "/" && lastCh != "\\") dp += "/";
+            this.saveDataLocation = dp + "savedata";
+        }
+
+        // Resolve a guaranteed-valid Android font face (e.g. MiSans on Xiaomi HyperOS, Noto CJK on AOSP)
+        // and apply optional user-configured font override (never modifies screen/layer resolution)
+        var validFace = global._galaapk_resolveValidFont(this);
+        if (validFace != "") {
+            this.chDefaultFace = validFace;
+        }
+        if (validFace != "") {
+            if (typeof global.MessageLayer != "undefined") {
+                try { global.MessageLayer.userFace = validFace; } catch (mfErr) {}
+            }
+            if (typeof this.historyLayer != "undefined" && this.historyLayer !== void) {
+                try { this.historyLayer.fontName = validFace; } catch (hfErr) {}
+            }
+        }
+
+        // Guard KAGWindow.setRecordLabel against KiriKiriZ string out-of-range on short/bare labels
+        if (typeof this.setRecordLabel != "undefined" && typeof this._galaapk_origSetRecordLabel == "undefined") {
+            this._galaapk_origSetRecordLabel = this.setRecordLabel;
+            this.setRecordLabel = function(storage, label) {
+                try {
+                    if (typeof label == "String" && label.length > 0) {
+                        var stripped = (label.charAt(0) == "*") ? label.substring(1) : label;
+                        if (stripped.length < 2) {
+                            if (typeof this.autoRecordPageShowing != "undefined" && this.autoRecordPageShowing) {
+                                this.currentRecordName = "trail_" +
+                                    Storages.chopStorageExt(Storages.extractStorageName(storage)) +
+                                    "_" + stripped;
+                            }
+                            return;
+                        }
+                    }
+                    return (this._galaapk_origSetRecordLabel incontextof this)(storage, label);
+                } catch (srlErr) {
+                    Debug.message("[galaapk] setRecordLabel guard: " + srlErr.message);
+                }
+            };
+        }
+
+        // Install PC-to-Mobile controls (Back key / 2-finger right-click + RPG/SLG hover-click)
+        global._galaapk_installMobileControls(this);
+
+        return (global._galaapk_origCreateMenus incontextof this)();
+    };
+}
+
+// ============================================================================
+// 7. Pure-TJS2 KAGParser Implementation
+// ============================================================================
+if (typeof global.KAGParser == "undefined") {
+    class KAGParser {
+        var lines = [];
+        var curStorage = "";
+        var curLine = 0;
+        var curPos = 0;
+        var curLabel = "";
+        var lastNonAutoLabel = "";
+        var autoLabelCount = 0;
+        var macros = %[];
+        var macroArgs = [];
+        var macroStack = [];
+        var callStack = [];
+        var ifStack = [];      // array of %[cond:bool, matched:bool]
+        var ignoreStack = [];  // array of bool (true = skipping)
+        var recordingMacro = void;
+        var recordingMacroBuf = "";
+        var debugLevel = 0;
+        var ignoreCR = false;
+        var _interrupted = false;
+
+        function KAGParser() {
+        }
+
+        function finalize() {
+            clear();
+        }
+
+        // Helper: TJS2 String.substring(start, count) takes LENGTH, not end index!
+        function _slice(s, start, end) {
+            if (end <= start) return "";
+            return s.substring(start, end - start);
+        }
+
+        property curLineStr {
+            getter() {
+                if (curLine >= 0 && curLine < lines.count) return lines[curLine];
+                return "";
+            }
+        }
+
+        property callStackDepth {
+            getter() { return callStack.count; }
+        }
+
+        property mp {
+            getter() {
+                if (macroArgs.count > 0) return macroArgs[macroArgs.count - 1];
+                return %[];
+            }
+        }
+
+        property macroParams {
+            getter() { return mp; }
+        }
+
+        function clear() {
+            lines.clear();
+            curStorage = "";
+            curLine = 0;
+            curPos = 0;
+            curLabel = "";
+            lastNonAutoLabel = "";
+            autoLabelCount = 0;
+            macroArgs.clear();
+            macroStack.clear();
+            callStack.clear();
+            ifStack.clear();
+            ignoreStack.clear();
+            recordingMacro = void;
+            recordingMacroBuf = "";
+        }
+
+        function clearCallStack() {
+            callStack.clear();
+        }
+
+        function interrupt() { _interrupted = true; }
+        function resetInterrupt() { _interrupted = false; }
+
+        function onScenarioLoad(name) { return void; }
+        function onScenarioLoaded(name) {}
+        function onLabel(label, page) {}
+        function onJump(elm) { return true; }
+        function onCall(elm) { return true; }
+        function onReturn(elm) { return true; }
+        function onAfterReturn() {}
+        function onScript(script, scriptname, lineofs) { return true; }
+        function onUnknownTag(tagname, elm) {}
+
+        function loadScenario(name) {
+            if (name === void || name == "") return;
+            var alt = onScenarioLoad(name);
+            if (typeof alt == "String" && alt != "") name = alt;
+            var arr = [];
+            arr.load(name);
+            lines = arr;
+            curStorage = name;
+            curLine = 0;
+            curPos = 0;
+            curLabel = "";
+            lastNonAutoLabel = "";
+            autoLabelCount = 0;
+            macroStack.clear();
+            macroArgs.clear();
+            ifStack.clear();
+            ignoreStack.clear();
+            recordingMacro = void;
+            recordingMacroBuf = "";
+            onScenarioLoaded(name);
+        }
+
+        function goToLabel(label) {
+            if (label === void || label == "") return;
+            var target = label;
+            if (target.charAt(0) != "*") target = "*" + target;
+            for (var i = 0; i < lines.count; i++) {
+                var l = lines[i];
+                if (l.length > 0 && l.charAt(0) == "*") {
+                    var bar = l.indexOf("|");
+                    var lbl = (bar >= 0) ? _slice(l, 0, bar) : l;
+                    lbl = lbl.trim();
+                    if (lbl == target) {
+                        curLine = i;
+                        curPos = 0;
+                        curLabel = lbl;
+                        lastNonAutoLabel = (lbl.length > 1) ? lbl.substring(1) : "";
+                        autoLabelCount = 0;
+                        macroStack.clear();
+                        macroArgs.clear();
+                        ifStack.clear();
+                        ignoreStack.clear();
+                        var page = (bar >= 0) ? l.substring(bar + 1) : void;
+                        curLine++;
+                        onLabel(lbl, page);
+                        return;
+                    }
+                }
+            }
+            throw new Exception("Label not found: " + target + " in " + curStorage);
+        }
+
+        function _isSkipping() {
+            for (var i = 0; i < ignoreStack.count; i++) {
+                if (ignoreStack[i]) return true;
+            }
+            for (var i = 0; i < ifStack.count; i++) {
+                if (!ifStack[i].cond) return true;
+            }
+            return false;
+        }
+
+        function _evalExp(exp) {
+            if (exp === void || exp == "") return void;
+            return Scripts.eval(exp);
+        }
+
+        function _resolveValue(raw, hasQuotes) {
+            if (!hasQuotes && raw.length > 0 && raw.charAt(0) == "&") {
+                return "" + _evalExp(raw.substring(1));
+            }
+            if (raw.length > 0 && raw.charAt(0) == "%") {
+                var rest = raw.substring(1);
+                var bar = rest.indexOf("|");
+                var key = (bar >= 0) ? _slice(rest, 0, bar) : rest;
+                var defVal = (bar >= 0) ? rest.substring(bar + 1) : void;
+                var curMp = mp;
+                if (typeof curMp[key] != "undefined") return curMp[key];
+                return defVal;
+            }
+            return raw;
+        }
+
+        function _parseTagBody(body) {
+            var elm = %[];
+            var len = body.length;
+            var p = 0;
+            while (p < len && (body.charAt(p) == " " || body.charAt(p) == "\t")) p++;
+            var start = p;
+            while (p < len && body.charAt(p) != " " && body.charAt(p) != "\t") p++;
+            var tagname = _slice(body, start, p).toLowerCase();
+            elm.tagname = tagname;
+
+            while (p < len) {
+                while (p < len && (body.charAt(p) == " " || body.charAt(p) == "\t")) p++;
+                if (p >= len) break;
+
+                if (body.charAt(p) == "*") {
+                    p++;
+                    var curMp = mp;
+                    var keys = [];
+                    keys.assign(curMp);
+                    for (var k = 0; k < keys.count; k += 2) {
+                        var kn = keys[k];
+                        if (kn != "tagname" && typeof elm[kn] == "undefined") {
+                            elm[kn] = keys[k + 1];
+                        }
+                    }
+                    continue;
+                }
+
+                var ks = p;
+                while (p < len && body.charAt(p) != "=" && body.charAt(p) != " " && body.charAt(p) != "\t") p++;
+                var attrName = _slice(body, ks, p).toLowerCase();
+                while (p < len && (body.charAt(p) == " " || body.charAt(p) == "\t")) p++;
+
+                if (p >= len || body.charAt(p) != "=") {
+                    if (attrName != "") elm[attrName] = true;
+                    continue;
+                }
+                p++; // skip '='
+                while (p < len && (body.charAt(p) == " " || body.charAt(p) == "\t")) p++;
+
+                var val = "";
+                var quoted = false;
+                if (p < len && (body.charAt(p) == '"' || body.charAt(p) == "'")) {
+                    var q = body.charAt(p);
+                    quoted = true;
+                    p++;
+                    var vs = p;
+                    while (p < len && body.charAt(p) != q) p++;
+                    val = _slice(body, vs, p);
+                    if (p < len) p++;
+                } else {
+                    var vs = p;
+                    while (p < len && body.charAt(p) != " " && body.charAt(p) != "\t") p++;
+                    val = _slice(body, vs, p);
+                }
+
+                var resolved = _resolveValue(val, quoted);
+                if (resolved !== void) {
+                    elm[attrName] = resolved;
+                }
+            }
+            return elm;
+        }
+
+        function _findClosingBracket(str, startPos) {
+            var inQ = "";
+            for (var i = startPos; i < str.length; i++) {
+                var c = str.charAt(i);
+                if (inQ != "") {
+                    if (c == inQ) inQ = "";
+                } else {
+                    if (c == '"' || c == "'") inQ = c;
+                    else if (c == "]") return i;
+                }
+            }
+            return -1;
+        }
+
+        function _handleTag(elm) {
+            var tn = elm.tagname;
+
+            if (recordingMacro !== void) {
+                if (tn == "endmacro") {
+                    macros[recordingMacro] = recordingMacroBuf;
+                    recordingMacro = void;
+                    recordingMacroBuf = "";
+                }
+                return void;
+            }
+
+            if (tn == "if") {
+                if (_isSkipping()) {
+                    ifStack.add(%[cond: false, matched: true]);
+                } else {
+                    var r = !!_evalExp(elm.exp);
+                    ifStack.add(%[cond: r, matched: r]);
+                }
+                return void;
+            }
+            if (tn == "elsif") {
+                if (ifStack.count > 0) {
+                    var top = ifStack[ifStack.count - 1];
+                    if (top.matched) {
+                        top.cond = false;
+                    } else {
+                        var parentSkip = false;
+                        for (var i = 0; i < ifStack.count - 1; i++) {
+                            if (!ifStack[i].cond) { parentSkip = true; break; }
+                        }
+                        for (var i = 0; i < ignoreStack.count; i++) {
+                            if (ignoreStack[i]) { parentSkip = true; break; }
+                        }
+                        if (parentSkip) {
+                            top.cond = false;
+                        } else {
+                            var r = !!_evalExp(elm.exp);
+                            top.cond = r;
+                            if (r) top.matched = true;
+                        }
+                    }
+                }
+                return void;
+            }
+            if (tn == "else") {
+                if (ifStack.count > 0) {
+                    var top = ifStack[ifStack.count - 1];
+                    var parentSkip = false;
+                    for (var i = 0; i < ifStack.count - 1; i++) {
+                        if (!ifStack[i].cond) { parentSkip = true; break; }
+                    }
+                    for (var i = 0; i < ignoreStack.count; i++) {
+                        if (ignoreStack[i]) { parentSkip = true; break; }
+                    }
+                    top.cond = (!parentSkip && !top.matched);
+                    top.matched = true;
+                }
+                return void;
+            }
+            if (tn == "endif") {
+                if (ifStack.count > 0) ifStack.erase(ifStack.count - 1);
+                return void;
+            }
+            if (tn == "ignore") {
+                if (_isSkipping()) {
+                    ignoreStack.add(true);
+                } else {
+                    ignoreStack.add(!!_evalExp(elm.exp));
+                }
+                return void;
+            }
+            if (tn == "endignore") {
+                if (ignoreStack.count > 0) ignoreStack.erase(ignoreStack.count - 1);
+                return void;
+            }
+
+            if (_isSkipping()) return void;
+
+            // Universal KAG3 cond attribute
+            if (elm.cond !== void && elm.cond != "") {
+                if (!_evalExp(elm.cond)) return void;
+            }
+
+            if (tn == "macro") {
+                if (elm.name !== void && elm.name != "") {
+                    recordingMacro = ("" + elm.name).toLowerCase();
+                    recordingMacroBuf = "";
+                }
+                return void;
+            }
+            if (tn == "erasemacro") {
+                if (elm.name !== void && elm.name != "") {
+                    delete macros[("" + elm.name).toLowerCase()];
+                }
+                return void;
+            }
+
+            if (tn == "emb") {
+                var txt = "" + _evalExp(elm.exp);
+                if (txt.length > 0) {
+                    return %[tagname: "ch", text: txt];
+                }
+                return void;
+            }
+
+            if (tn == "jump") {
+                if (onJump(elm)) {
+                    if (elm.storage !== void && elm.storage != "") {
+                        loadScenario(elm.storage);
+                    }
+                    if (elm.target !== void && elm.target != "") {
+                        goToLabel(elm.target);
+                    }
+                }
+                return void;
+            }
+            if (tn == "call") {
+                if (onCall(elm)) {
+                    callStack.add(%[
+                        storage: curStorage,
+                        line: curLine,
+                        pos: curPos,
+                        label: curLabel
+                    ]);
+                    if (elm.storage !== void && elm.storage != "") {
+                        loadScenario(elm.storage);
+                    }
+                    if (elm.target !== void && elm.target != "") {
+                        goToLabel(elm.target);
+                    }
+                }
+                return void;
+            }
+            if (tn == "return") {
+                if (onReturn(elm)) {
+                    if (callStack.count > 0) {
+                        var st = callStack[callStack.count - 1];
+                        callStack.erase(callStack.count - 1);
+                        if (st.storage != curStorage) {
+                            loadScenario(st.storage);
+                        }
+                        curLine = st.line;
+                        curPos = st.pos;
+                        curLabel = st.label;
+                        macroStack.clear();
+                        macroArgs.clear();
+                    }
+                    if (elm.storage !== void && elm.storage != "") {
+                        loadScenario(elm.storage);
+                    }
+                    if (elm.target !== void && elm.target != "") {
+                        goToLabel(elm.target);
+                    }
+                    onAfterReturn();
+                }
+                return void;
+            }
+
+            if (typeof macros[tn] != "undefined") {
+                var mcopy = %[];
+                (Dictionary.assign incontextof mcopy)(elm);
+                macroArgs.add(mcopy);
+                macroStack.add(%[text: macros[tn], pos: 0]);
+                return void;
+            }
+
+            return elm;
+        }
+
+        function _nextFromMacro() {
+            while (macroStack.count > 0) {
+                var frame = macroStack[macroStack.count - 1];
+                var s = frame.text;
+                var p = frame.pos;
+                if (p >= s.length) {
+                    macroStack.erase(macroStack.count - 1);
+                    if (macroArgs.count > 0) macroArgs.erase(macroArgs.count - 1);
+                    continue;
+                }
+                var c = s.charAt(p);
+                if (c == "\r" || c == "\n") {
+                    frame.pos = p + 1;
+                    continue;
+                }
+                if (c == "[") {
+                    if (p + 1 < s.length && s.charAt(p + 1) == "[") {
+                        frame.pos = p + 2;
+                        if (!_isSkipping()) return %[tagname: "ch", text: "["];
+                        continue;
+                    }
+                    var end = _findClosingBracket(s, p + 1);
+                    if (end >= 0) {
+                        var body = _slice(s, p + 1, end);
+                        frame.pos = end + 1;
+                        var elm = _parseTagBody(body);
+                        var res = _handleTag(elm);
+                        if (res !== void) return res;
+                        continue;
+                    }
+                }
+                frame.pos = p + 1;
+                if (!_isSkipping()) return %[tagname: "ch", text: c];
+            }
+            return void;
+        }
+
+        function getNextTag() {
+            for (;;) {
+                if (macroStack.count > 0) {
+                    var mres = _nextFromMacro();
+                    if (mres !== void) return mres;
+                    if (macroStack.count > 0) continue;
+                }
+
+                if (curLine >= lines.count) return void;
+
+                var line = lines[curLine];
+
+                if (recordingMacro !== void) {
+                    var rem = (curPos > 0) ? line.substring(curPos) : line;
+                    var trimmed = rem.trim();
+                    var emIdx = rem.indexOf("[endmacro]");
+                    if (trimmed.indexOf("@endmacro") == 0) {
+                        macros[recordingMacro] = recordingMacroBuf;
+                        recordingMacro = void;
+                        recordingMacroBuf = "";
+                        curLine++;
+                        curPos = 0;
+                        continue;
+                    }
+                    if (emIdx >= 0) {
+                        recordingMacroBuf += _slice(rem, 0, emIdx).trim();
+                        macros[recordingMacro] = recordingMacroBuf;
+                        recordingMacro = void;
+                        recordingMacroBuf = "";
+                        curPos = curPos + emIdx + 10;
+                        continue;
+                    }
+                    if (trimmed.length > 0 && trimmed.charAt(0) != ";") {
+                        if (trimmed.charAt(0) == "@") {
+                            recordingMacroBuf += "[" + trimmed.substring(1) + "]";
+                        } else {
+                            recordingMacroBuf += trimmed;
+                        }
+                    }
+                    curLine++;
+                    curPos = 0;
+                    continue;
+                }
+
+                if (curPos == 0) {
+                    var firstNonWs = 0;
+                    while (firstNonWs < line.length && (line.charAt(firstNonWs) == "\t" || line.charAt(firstNonWs) == " ")) {
+                        firstNonWs++;
+                    }
+                    if (firstNonWs >= line.length) {
+                        curLine++;
+                        curPos = 0;
+                        continue;
+                    }
+                    var ch0 = line.charAt(firstNonWs);
+                    if (ch0 == ";") {
+                        curLine++;
+                        curPos = 0;
+                        continue;
+                    }
+                    if (ch0 == "*") {
+                        var bar = line.indexOf("|", firstNonWs);
+                        var lbl = (bar >= 0) ? _slice(line, firstNonWs, bar).trim() : line.substring(firstNonWs).trim();
+                        var page = (bar >= 0) ? line.substring(bar + 1) : void;
+                        // Official KAG3 behavior: bare '*' or '*|' auto-generates a unique label name
+                        if (lbl == "*") {
+                            autoLabelCount++;
+                            lbl = "*" + lastNonAutoLabel + ":" + autoLabelCount;
+                        } else {
+                            lastNonAutoLabel = lbl.substring(1);
+                            autoLabelCount = 0;
+                        }
+                        curLabel = lbl;
+                        curLine++;
+                        curPos = 0;
+                        onLabel(lbl, page);
+                        continue;
+                    }
+                    if (ch0 == "@") {
+                        var body = line.substring(firstNonWs + 1);
+                        var elm = _parseTagBody(body);
+                        curLine++;
+                        curPos = 0;
+                        if (elm.tagname == "iscript") {
+                            var startLine = curLine;
+                            var scriptBuf = "";
+                            while (curLine < lines.count) {
+                                var sl = lines[curLine].trim();
+                                if (sl.indexOf("@endscript") == 0 || sl.indexOf("[endscript]") == 0) {
+                                    curLine++;
+                                    break;
+                                }
+                                scriptBuf += lines[curLine] + "\n";
+                                curLine++;
+                            }
+                            if (!_isSkipping()) {
+                                onScript(scriptBuf, curStorage, startLine);
+                            }
+                            continue;
+                        }
+                        var res = _handleTag(elm);
+                        if (res !== void) return res;
+                        continue;
+                    }
+                    curPos = firstNonWs;
+                }
+
+                if (curPos >= line.length) {
+                    curLine++;
+                    curPos = 0;
+                    continue;
+                }
+
+                var c = line.charAt(curPos);
+                if (c == "[") {
+                    if (curPos + 1 < line.length && line.charAt(curPos + 1) == "[") {
+                        curPos += 2;
+                        if (!_isSkipping()) return %[tagname: "ch", text: "["];
+                        continue;
+                    }
+                    var end = _findClosingBracket(line, curPos + 1);
+                    if (end >= 0) {
+                        var body = _slice(line, curPos + 1, end);
+                        curPos = end + 1;
+                        var elm = _parseTagBody(body);
+                        if (elm.tagname == "iscript") {
+                            var startLine = curLine;
+                            var sameLineEs = line.indexOf("[endscript]", curPos);
+                            var scriptBuf = "";
+                            if (sameLineEs >= 0) {
+                                scriptBuf = _slice(line, curPos, sameLineEs) + "\n";
+                                curPos = sameLineEs + 11;
+                            } else {
+                                scriptBuf = line.substring(curPos) + "\n";
+                                curLine++;
+                                curPos = 0;
+                                while (curLine < lines.count) {
+                                    var sl = lines[curLine].trim();
+                                    var esIdx = lines[curLine].indexOf("[endscript]");
+                                    if (sl.indexOf("@endscript") == 0) {
+                                        curLine++;
+                                        break;
+                                    }
+                                    if (esIdx >= 0) {
+                                        scriptBuf += _slice(lines[curLine], 0, esIdx) + "\n";
+                                        curPos = esIdx + 11;
+                                        break;
+                                    }
+                                    scriptBuf += lines[curLine] + "\n";
+                                    curLine++;
+                                }
+                            }
+                            if (!_isSkipping()) {
+                                onScript(scriptBuf, curStorage, startLine);
+                            }
+                            continue;
+                        }
+                        var res = _handleTag(elm);
+                        if (res !== void) return res;
+                        continue;
+                    }
+                }
+
+                curPos++;
+                if (!_isSkipping()) {
+                    return %[tagname: "ch", text: c];
+                }
+            }
+        }
+
+        function assign(src) {
+            lines.assign(src.lines);
+            curStorage = src.curStorage;
+            curLine = src.curLine;
+            curPos = src.curPos;
+            curLabel = src.curLabel;
+            lastNonAutoLabel = src.lastNonAutoLabel;
+            autoLabelCount = src.autoLabelCount;
+            (Dictionary.assign incontextof macros)(src.macros);
+            macroArgs.assignStruct(src.macroArgs);
+            macroStack.assignStruct(src.macroStack);
+            callStack.assignStruct(src.callStack);
+            ifStack.assignStruct(src.ifStack);
+            ignoreStack.assignStruct(src.ignoreStack);
+            debugLevel = src.debugLevel;
+            ignoreCR = src.ignoreCR;
+        }
+
+        function store() {
+            var dic = %[];
+            dic.curStorage = curStorage;
+            dic.curLine = curLine;
+            dic.curPos = curPos;
+            dic.curLabel = curLabel;
+            dic.lastNonAutoLabel = lastNonAutoLabel;
+            dic.autoLabelCount = autoLabelCount;
+            var cs = [];
+            cs.assignStruct(callStack);
+            dic.callStack = cs;
+            var mc = %[];
+            (Dictionary.assign incontextof mc)(macros);
+            dic.macros = mc;
+            var ifs = [];
+            ifs.assignStruct(ifStack);
+            dic.ifStack = ifs;
+            var igs = [];
+            igs.assignStruct(ignoreStack);
+            dic.ignoreStack = igs;
+            return dic;
+        }
+
+        function restore(dic) {
+            if (dic === void) return;
+            if (dic.macros !== void) {
+                (Dictionary.assign incontextof macros)(dic.macros);
+            }
+            if (dic.curStorage !== void && dic.curStorage != "") {
+                loadScenario(dic.curStorage);
+                curLine = dic.curLine;
+                curPos = dic.curPos;
+                curLabel = dic.curLabel;
+                if (typeof dic.lastNonAutoLabel != "undefined") lastNonAutoLabel = dic.lastNonAutoLabel;
+                if (typeof dic.autoLabelCount != "undefined") autoLabelCount = dic.autoLabelCount;
+            }
+            if (dic.callStack !== void) {
+                callStack.assignStruct(dic.callStack);
+            }
+            if (dic.ifStack !== void) {
+                ifStack.assignStruct(dic.ifStack);
+            }
+            if (dic.ignoreStack !== void) {
+                ignoreStack.assignStruct(dic.ignoreStack);
+            }
+        }
+    }
+    global.KAGParser = KAGParser;
+}

@@ -1,0 +1,8 @@
+*define
+game
+
+*start
+`Welcome to the Galaapk Hiraku demo.@
+`This scene started as an NScripter script.@
+`The Android APK runs it as Hiraku Script.@
+end
