@@ -99,7 +99,7 @@ impl StoryRuntime {
                 let call = call.clone();
                 let symbols = if matches!(
                     self.host.native_name(call.builtin),
-                    Some("profile.read_any" | "profile.write_any")
+                    Some("profile.read_raw" | "profile.write_any")
                 ) {
                     self.execution.canonical_symbols().clone()
                 } else {

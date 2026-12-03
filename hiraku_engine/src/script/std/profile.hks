@@ -1,12 +1,11 @@
 // Durable project data is independent of story save slots.
-// `read<T>` uses `Default` when a key is missing; `readOr<T>` takes a custom fallback.
+// Missing keys return `null`; combine with `?: default()` or `?: fallback`.
 // Persisted values are validated via `Deserialize`; writes require `Serialize`.
-global fn read<T: Deserialize + Default>(key: String) -> T {
-    deserialize<T>(profile.read_any(key, default<T>()))
-}
-
-global fn readOr<T: Deserialize>(key: String, fallback: T) -> T {
-    deserialize<T>(profile.read_any(key, fallback))
+global fn read<T: Deserialize>(key: String) -> T? {
+    when profile.read_raw(key) {
+        .some(value) -> .some(deserialize<T>(value)),
+        .none -> .none,
+    }
 }
 
 global fn write<T: Serialize>(key: String, value: T) {

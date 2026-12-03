@@ -2512,12 +2512,11 @@ fn stored_value_type(value: &StoredValue) -> ScriptType {
 mod profile_api {
     use crate::script::ui_vm::UiVmContext;
     use hiraku_script::{Value, native::NativeError};
-    #[hks(name = "read_any", effect = query)]
-    fn read_any(
+    #[hks(name = "read_raw", effect = query)]
+    fn read_raw(
         context: &mut UiVmContext,
         key: String,
-        fallback: Value,
-    ) -> Result<Value, NativeError> {
+    ) -> Result<Option<Value>, NativeError> {
         let stored = if context.read_mode != crate::storage::ui_queries::ReadMode::Blocking {
             crate::storage::ui_queries::profile_record(&key, context.read_mode)?
                 .map(|value| hiraku_script::persistence::from_value(value, &context.symbols))
@@ -2526,9 +2525,9 @@ mod profile_api {
             crate::storage::profile::read_object(&key, &context.symbols)
         }.map_err(NativeError::message)?;
         if let Some(reads) = &mut context.profile_reads {
-            reads.record(key, stored.as_ref().unwrap_or(&fallback), &fallback);
+            reads.record(key, stored.as_ref());
         }
-        Ok(stored.unwrap_or(fallback))
+        Ok(stored)
     }
     #[hks(name = "write_any", replay = skip)]
     fn write_any(context: &mut UiVmContext, key: String, value: Value) -> Result<(), NativeError> {

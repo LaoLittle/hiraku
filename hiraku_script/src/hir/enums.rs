@@ -47,6 +47,50 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
     }
 
+    fn call_needs_expected_return(&mut self, expr: &Expr) -> bool {
+        let ExprKind::Call {
+            callee,
+            type_arguments,
+            ..
+        } = &expr.kind
+        else {
+            return false;
+        };
+        if !type_arguments.is_empty() {
+            return false;
+        }
+        let resolved = match &callee.kind {
+            ExprKind::Ident(name) => {
+                if let Some(symbol) = self.symbols.get(name) {
+                    if let Some(id) = self.function_names.get(&symbol).copied() {
+                        Some(super::ResolvedFunction::User(id))
+                    } else if self.external_functions.contains_key(&symbol) {
+                        Some(super::ResolvedFunction::External(symbol))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            ExprKind::Member { .. } => self
+                .external_selector(callee)
+                .map(super::ResolvedFunction::External),
+            _ => None,
+        };
+        let Some(function) = resolved else {
+            return false;
+        };
+        let Some((type_parameters, parameters, result)) = self.generic_signature(function) else {
+            return false;
+        };
+        if type_parameters.is_empty() || !result.has_type_parameters() {
+            return false;
+        }
+        // True when at least one type parameter is unconstrained by parameters and must come from return context.
+        !parameters.iter().any(ScriptType::has_type_parameters)
+    }
+
     pub(super) fn lower_elvis(
         &mut self,
         source: &Expr,
@@ -61,26 +105,70 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         {
             return self.lower_expression_expected(fallback, expected);
         }
-        let value = self.lower_expression(source);
+        let expected_inner = expected
+            .filter(|ty| **ty != ScriptType::Any)
+            .map(|ty| match ty {
+                ScriptType::Union(arms) => {
+                    let mut plain = arms
+                        .iter()
+                        .filter(|arm| !matches!(arm, ScriptType::Binding(_)));
+                    match (plain.next(), plain.next()) {
+                        (Some(single), None)
+                            if arms.iter().any(|arm| {
+                                matches!(arm, ScriptType::Binding(inner) if inner.as_ref() == single)
+                            }) =>
+                        {
+                            single
+                        }
+                        _ => ty,
+                    }
+                }
+                _ => ty,
+            });
+        let mut pre_fallback = None;
+        let value = if let Some(inner) = expected_inner {
+            let expected_opt = ScriptType::Optional(Box::new(inner.clone()));
+            self.lower_expression_expected(source, Some(&expected_opt))
+        } else if self.call_needs_expected_return(source)
+            && !matches!(fallback.kind, ExprKind::Null)
+            && !matches!(&fallback.kind, ExprKind::Symbol(name) if name == "none")
+            && !self.call_needs_expected_return(fallback)
+        {
+            let lowered_fallback = self.lower_expression(fallback);
+            let fb_ty = self.expression_type(lowered_fallback).clone();
+            pre_fallback = Some(lowered_fallback);
+            if !matches!(
+                fb_ty,
+                ScriptType::Any | ScriptType::Never | ScriptType::TypeParameter(_)
+            ) {
+                let expected_opt = ScriptType::Optional(Box::new(fb_ty));
+                self.lower_expression_expected(source, Some(&expected_opt))
+            } else {
+                self.lower_expression(source)
+            }
+        } else {
+            self.lower_expression(source)
+        };
         let ty = self.expression_type(value).clone();
         if let ScriptType::Optional(inner) = ty {
-            return self.lower_optional_fallback(value, fallback, *inner, span);
+            return self.lower_optional_fallback_with(value, fallback, pre_fallback, *inner, span);
         }
         if ty == ScriptType::Any {
             self.error("operator `?:` requires a known optional type; cast Any to Optional<T> with `as?` or `as!` first", source.span);
         }
         // Check the unreachable branch but omit it from executable HIR.
-        let fallback = self.lower_expression_expected(fallback, Some(&ty));
+        let fallback = pre_fallback.unwrap_or_else(|| self.lower_expression_expected(fallback, Some(&ty)));
         if ty != ScriptType::Never {
             self.check_assignment(&ty, &self.expression_type(fallback).clone(), fallback.span);
         }
         value
     }
 
-    pub(super) fn lower_optional_fallback(
+    fn lower_optional_fallback_with(
         &mut self,
         value: &'hir HirExpr<'hir>,
         fallback: &Expr,
+        pre_fallback: Option<&'hir HirExpr<'hir>>,
         inner: ScriptType,
         span: Span,
     ) -> &'hir HirExpr<'hir> {
@@ -97,7 +185,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         } else {
             inner.clone()
         };
-        let fallback = self.lower_expression_expected(fallback, Some(&context));
+        let fallback =
+            pre_fallback.unwrap_or_else(|| self.lower_expression_expected(fallback, Some(&context)));
         let fallback_type = self.expression_type(fallback).clone();
         let result = if inner.accepts(&fallback_type) {
             inner.clone()

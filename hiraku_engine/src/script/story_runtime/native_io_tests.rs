@@ -258,9 +258,9 @@ fn cold_profile_and_every_write_suspend_the_exact_story_without_replaying_its_pr
         global var after = false
         runs += 1
         log("before")
-        value = profile.read<Int>("counter")
-        let flag: Bool = profile.read("flag")
-        let record: .{ points: Int } = profile.read("record")
+        value = profile.read<Int>("counter") ?: default()
+        let flag: Bool = profile.read("flag") ?: default()
+        let record: .{ points: Int } = profile.read("record") ?: default()
         log("read")
         profile.write("counter", value + 1)
         profile.write("flag", !flag)
@@ -361,7 +361,7 @@ fn cold_profile_and_every_write_suspend_the_exact_story_without_replaying_its_pr
         global var prefix = 0
         global var after = false
         prefix += 1
-        global var result: Int = profile.read("counter")
+        global var result: Int = profile.read("counter") ?: default()
         after = true
     "#,
         &[],
@@ -610,7 +610,7 @@ fn profile_continuations_keep_main_seq_par_save_boundaries_and_replay_skips_dura
             global var after = false
             log("prefix")
             {begin}
-            before = profile.read<Int>("counter")
+            before = profile.read<Int>("counter") ?: default()
             profile.write("counter", before + 1)
             storage.save("{slot}")
             after = true
@@ -731,13 +731,13 @@ fn profile_continuations_keep_main_seq_par_save_boundaries_and_replay_skips_dura
         global var right = 0
         let first = seq {
             storage.save("left")
-            left = profile.read<Int>("counter")
+            left = profile.read<Int>("counter") ?: default()
             profile.write("counter", left + 1)
             log("left")
         }
         let second = par {
             storage.save("right")
-            right = profile.read<Int>("counter")
+            right = profile.read<Int>("counter") ?: default()
             profile.write("counter", right + 1)
             log("right")
         }
@@ -835,7 +835,7 @@ fn cold_profile_errors_fail_once_without_fabricated_values_and_explicit_replacem
         global var after = false
         prefix += 1
         log("before")
-        let result: Int = profile.read("counter")
+        let result: Int = profile.read("counter") ?: default()
         after = true
         log("incorrect")
     "#,
@@ -866,7 +866,7 @@ fn cold_profile_errors_fail_once_without_fabricated_values_and_explicit_replacem
     workspace.profile.invalidate_cache();
     let replacement = crate::script::project::compile_story_fixture(
         "recover.hks",
-        "import profile\nglobal var result: Int = profile.read(\"counter\")\nlog(\"recovered\")",
+        "import profile\nglobal var result: Int = profile.read(\"counter\") ?: default()\nlog(\"recovered\")",
         &[],
     )
     .unwrap();
