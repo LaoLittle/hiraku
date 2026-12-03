@@ -240,20 +240,24 @@ fn document_entry_receives_arguments_and_commits_state() {
                 namespace: Some("ui.widgets".into()),
                 ..source("ui/widgets.hks", "global fn caption() -> Int { sample() }")
             },
-            source("named.ui.hks", "import presentation.*\nimport foundation\nimport ui.widgets\nglobal var label = initial()\nfn readTitle() -> String { initial() }\n@ui\nglobal fn main(args: .{ name: String }) { label = foundation.palette.label + args.name; let caption = ui.widgets.caption() }"),
+            source("named.ui.hks", "import presentation.*\nimport foundation\nimport ui.widgets\nglobal var label = initial()\nglobal var propOnly = 0\nglobal var handlerOnly = 0\nfn readTitle() -> String { initial() }\nfn propHelper() -> String { propOnly.toString() }\nfn handlerHelper() -> Int { let _ = handlerOnly; sample() }\n@ui\nglobal fn main(args: .{ name: String }) { label = foundation.palette.label + args.name; let caption = ui.widgets.caption(); display(propHelper()); stashLater(\"x\") { let _ = handlerHelper(); () } }"),
         ],
         &registry.manifest(),
         RenderOptions::plain(),
     ).expect("neutral imports and trusted UI helpers compile");
     assert_eq!(
         document.owned_globals,
-        ["label".into()].into_iter().collect()
+        ["handlerOnly".into(), "label".into(), "propOnly".into()]
+            .into_iter()
+            .collect()
     );
     assert_eq!(
         document.library_globals,
         ["foundation.palette".into()].into_iter().collect()
     );
     assert!(document.plan.read_globals.contains("foundation.palette"));
+    assert!(document.plan.read_globals.contains("propOnly"));
+    assert!(document.plan.read_globals.contains("handlerOnly"));
     assert!(
         document
             .plan
@@ -266,6 +270,10 @@ fn document_entry_receives_arguments_and_commits_state() {
             .structural_paths
             .contains("foundation.palette.label")
     );
+    assert!(!document.plan.structural_globals.contains("propOnly"));
+    assert!(!document.plan.structural_paths.contains("propOnly"));
+    assert!(!document.plan.structural_globals.contains("handlerOnly"));
+    assert!(!document.plan.structural_paths.contains("handlerOnly"));
     assert!(!document.plan.structural_globals.contains("foundation"));
     assert!(!document.plan.read_globals.contains("unrelated.value"));
     assert!(document.plan.native_calls.contains("sample"));
@@ -285,9 +293,13 @@ fn document_entry_receives_arguments_and_commits_state() {
     .expect("initialize imported constants before UI state");
     assert_eq!(
         globals,
-        [("label".into(), Value::String("alice".into()))]
-            .into_iter()
-            .collect()
+        [
+            ("handlerOnly".into(), Value::Int(0)),
+            ("label".into(), Value::String("alice".into())),
+            ("propOnly".into(), Value::Int(0)),
+        ]
+        .into_iter()
+        .collect()
     );
     let completed = initializer.initialized_modules().clone();
     assert_eq!(

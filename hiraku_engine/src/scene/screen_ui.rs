@@ -480,7 +480,13 @@ fn preserve_scroll_positions(world: &mut World, root: Entity, next: &[Entity]) {
     let previous = collect_scroll_nodes(world, &previous);
     let next = collect_scroll_nodes(world, next);
     for (key, next) in next {
-        if let Some(position) = previous.get(&key).and_then(|entity| world.get::<ScrollPosition>(*entity)).cloned() {
+        let Some(&previous) = previous.get(&key) else {
+            continue;
+        };
+        if world.get::<crate::ui::InitialScrollAnchor>(previous).is_some() {
+            continue;
+        }
+        if let Some(position) = world.get::<ScrollPosition>(previous).cloned() {
             world.entity_mut(next).insert(position).remove::<crate::ui::InitialScrollAnchor>();
         }
     }

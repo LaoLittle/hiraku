@@ -180,6 +180,8 @@ pub fn validate_ui_documents<'a>(
 ) -> Result<(), String> {
     use state::StoredValue as V;
     use std::collections::BTreeMap;
+    let vfs = vfs::HdpVfs::new_with_config(root, settings, "startup.hks");
+    let localization = localization::Localization::load(&vfs, None, None).unwrap_or_default();
     let context = UiContext::new(BTreeMap::from([
         ("dialogue".into(), scene::initial_dialogue_model(None)),
         (
@@ -194,8 +196,8 @@ pub fn validate_ui_documents<'a>(
                 ("enabled".into(), V::Array(vec![V::Bool(true)])),
             ])),
         ),
-    ]));
-    let vfs = vfs::HdpVfs::new_with_config(root, settings, "startup.hks");
+    ]))
+    .with_localization_state(localization);
     let textures = texture::load_texture_catalog(&vfs).map_err(|error| error.to_string())?;
     let terms = glossary::load_term_catalog(&vfs).map_err(|error| error.to_string())?;
     let mut errors = Vec::new();

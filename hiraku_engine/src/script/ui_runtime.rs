@@ -70,6 +70,22 @@ impl UiContext {
         self
     }
 
+    pub(crate) fn with_localization(mut self, models: &crate::ui::UiModels) -> Self {
+        self.localization = models.localization.clone();
+        if let Some(&revision) = models.service_revisions.get("localization") {
+            self.service_revisions.insert("localization", revision);
+        }
+        self
+    }
+
+    pub(crate) fn with_localization_state(
+        mut self,
+        localization: crate::localization::Localization,
+    ) -> Self {
+        self.localization = localization;
+        self
+    }
+
     pub(crate) fn fixed_pitch_families(&self, sample: &str) -> Vec<String> {
         crate::fonts::matching(&self.fixed_pitch_families, sample)
     }

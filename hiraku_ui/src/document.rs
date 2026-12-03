@@ -1,10 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hiraku_script::{
     BuiltinManifest, LinkedProgram, LinkedVm, LinkedVmError, ModuleId, RenderOptions, ScriptSource,
     SourceMap, SymbolId, Value, parse_program, render_diagnostics,
 };
 
+use crate::compiler::{FunctionRef, ModulePlan, UnitSummary};
 use crate::{CompositionPlan, UiCompiler};
 
 /// UI-exclusive sources follow the same path convention as UI entrypoints.
@@ -275,30 +276,28 @@ impl UiDocument {
                 hiraku_script::LinkedFunction::Native(_) => None,
             }));
         }
-        let mut plan = compiler.plans.remove(path).unwrap_or_default();
         let mut library_globals = BTreeSet::new();
+        let mut module_plans: BTreeMap<ModuleId, &ModulePlan> = BTreeMap::new();
         for (dependency_path, id) in &project.paths {
-            if *id == entry || !reachable.contains(id) {
+            if !reachable.contains(id) {
                 continue;
             }
-            if project.program.modules[id.0 as usize].name.is_some()
+            if *id != entry
+                && project.program.modules[id.0 as usize].name.is_some()
                 && let Some(globals) = compiler.declared_globals.get(dependency_path)
             {
                 library_globals.extend(globals.iter().cloned());
             }
-            let Some(dependency) = compiler.plans.get(dependency_path) else {
-                continue;
-            };
-            plan.native_calls
-                .extend(dependency.native_calls.iter().cloned());
-            plan.composition_native_calls.extend(dependency.composition_native_calls.iter().cloned());
-            plan.read_globals
-                .extend(dependency.read_globals.iter().cloned());
-            plan.structural_globals
-                .extend(dependency.structural_globals.iter().cloned());
-            plan.structural_paths
-                .extend(dependency.structural_paths.iter().cloned());
+            if let Some(module_plan) = compiler.modules.get(dependency_path) {
+                module_plans.insert(*id, module_plan);
+            }
         }
+        let plan = build_composition_plan(
+            &project.program,
+            entry,
+            entry_symbol.and_then(|symbol| bytecode.symbols.resolve(symbol)),
+            &module_plans,
+        );
         let origins = project.type_origins.get(&entry).ok_or_else(|| {
             entry_error("compiled UI entry is missing its type provenance".into(), None)
         })?;
@@ -344,6 +343,153 @@ impl UiDocument {
             .map_err(UiInvocationError::Vm)?;
         Ok(vm)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum UnitKey {
+    Entry(ModuleId),
+    Function(ModuleId, usize),
+}
+
+impl UnitKey {
+    fn module(self) -> ModuleId {
+        match self {
+            Self::Entry(module) | Self::Function(module, _) => module,
+        }
+    }
+}
+
+fn build_composition_plan(
+    program: &LinkedProgram,
+    entry: ModuleId,
+    entry_function_name: Option<&str>,
+    module_plans: &BTreeMap<ModuleId, &ModulePlan>,
+) -> CompositionPlan {
+    let mut plan = CompositionPlan::default();
+    if let Some(entry_plan) = module_plans.get(&entry) {
+        plan.sites = entry_plan.sites.clone();
+    }
+    for module_plan in module_plans.values() {
+        for unit in std::iter::once(&module_plan.entry)
+            .chain(module_plan.functions.iter().map(|(_, unit)| unit))
+        {
+            plan.native_calls.extend(unit.native_calls.iter().cloned());
+            plan.read_globals.extend(unit.read_globals.iter().cloned());
+        }
+    }
+
+    let unit_summary = |key: UnitKey| -> Option<&UnitSummary> {
+        let module_plan = module_plans.get(&key.module())?;
+        match key {
+            UnitKey::Entry(_) => Some(&module_plan.entry),
+            UnitKey::Function(_, index) => module_plan.functions.get(index).map(|(_, unit)| unit),
+        }
+    };
+
+    let resolve_ref = |from: ModuleId, target: &FunctionRef| -> Vec<UnitKey> {
+        match target {
+            FunctionRef::Local(index) => vec![UnitKey::Function(from, *index)],
+            FunctionRef::External(name) => {
+                let module = &program.modules[from.0 as usize];
+                if let Some(symbol) = module.bytecode.symbols.find(name)
+                    && let Some(hiraku_script::LinkedFunction::Script {
+                        module: target_module,
+                        function: target_index,
+                    }) = module.calls().get(&symbol)
+                {
+                    let target_bytecode = &program.modules[target_module.0 as usize].bytecode;
+                    if let Some(target_name) = target_bytecode
+                        .functions()
+                        .get(*target_index as usize)
+                        .and_then(|function| target_bytecode.symbols.resolve(function.name))
+                        && let Some(target_plan) = module_plans.get(target_module)
+                    {
+                        return target_plan
+                            .functions
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (candidate, _))| candidate == target_name)
+                            .map(|(index, _)| UnitKey::Function(*target_module, index))
+                            .collect();
+                    }
+                }
+                // Fallback for inlined external helpers not present in linked call tables.
+                let mut resolved = Vec::new();
+                for (&module_id, candidate_plan) in module_plans {
+                    let module_name = program.modules[module_id.0 as usize].name.as_deref();
+                    let local = module_name
+                        .and_then(|prefix| name.strip_prefix(prefix))
+                        .and_then(|tail| tail.strip_prefix('.'))
+                        .unwrap_or(name.as_str());
+                    for (index, (candidate, _)) in candidate_plan.functions.iter().enumerate() {
+                        if candidate == local || candidate == name {
+                            resolved.push(UnitKey::Function(module_id, index));
+                        }
+                    }
+                }
+                resolved
+            }
+        }
+    };
+
+    let mut structural_queue = Vec::new();
+    if let Some(entry_name) = entry_function_name {
+        if let Some(entry_plan) = module_plans.get(&entry) {
+            for (index, (name, _)) in entry_plan.functions.iter().enumerate() {
+                if name == entry_name {
+                    structural_queue.push(UnitKey::Function(entry, index));
+                }
+            }
+        }
+    } else {
+        structural_queue.push(UnitKey::Entry(entry));
+    }
+
+    let mut structural_visited = BTreeSet::new();
+    while let Some(key) = structural_queue.pop() {
+        if !structural_visited.insert(key) {
+            continue;
+        }
+        let Some(summary) = unit_summary(key) else {
+            continue;
+        };
+        plan.structural_globals
+            .extend(summary.structural_globals.iter().cloned());
+        plan.structural_paths
+            .extend(summary.structural_paths.iter().cloned());
+        for target in &summary.structural_calls {
+            structural_queue.extend(resolve_ref(key.module(), target));
+        }
+        if summary.has_dynamic_structural_call
+            && let Some(module_plan) = module_plans.get(&key.module())
+        {
+            for target in &module_plan.entry.structural_calls {
+                structural_queue.extend(resolve_ref(key.module(), target));
+            }
+        }
+    }
+
+    let mut composition_queue: Vec<UnitKey> = structural_visited.iter().copied().collect();
+    let mut composition_visited = BTreeSet::new();
+    while let Some(key) = composition_queue.pop() {
+        if !composition_visited.insert(key) {
+            continue;
+        }
+        let Some(summary) = unit_summary(key) else {
+            continue;
+        };
+        plan.composition_native_calls
+            .extend(summary.composition_native_calls.iter().cloned());
+        for target in summary
+            .structural_calls
+            .iter()
+            .chain(summary.property_calls.iter())
+        {
+            composition_queue.extend(resolve_ref(key.module(), target));
+        }
+    }
+
+    plan
 }
 
 #[derive(Debug, thiserror::Error)]
