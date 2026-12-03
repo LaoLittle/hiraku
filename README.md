@@ -2,6 +2,10 @@
 
 Hiraku engine is a visual novel engine built on top of Rust and Bevy engine.
 
+## Galaapk desktop packager
+
+[Galaapk](Galaapk/README.md) packages a visual novel script as an Android APK using the Hiraku runtime.
+
 ## Android ARM64 build with the Mali Vulkan fix
 
 On a Redmi device with Mali-G720, Vulkan returned `VK_ERROR_FRAGMENTED_POOL`
@@ -24,7 +28,7 @@ curl -fL https://static.crates.io/crates/wgpu-hal/wgpu-hal-30.0.2.crate -o "$arc
 echo "a57452fe453658e141aafdb09de1028afa498805fab518238ddf372a518813ff  $archive" | sha256sum -c -
 tar -xf "$archive" -C "$patch_dir"
 hal_dir="$patch_dir/wgpu-hal-30.0.2"
-python3 tools/patch_wgpu_hal_fragmented_pool.py "$hal_dir/src/vulkan/descriptor.rs"
+python3 Galaapk/tools/patch_wgpu_hal_fragmented_pool.py "$hal_dir/src/vulkan/descriptor.rs"
 
 cargo_patch="patch.crates-io.wgpu-hal.path='$hal_dir'"
 cargo update --config "$cargo_patch" -p bevy --precise 0.20.1
