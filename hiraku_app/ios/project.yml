@@ -43,7 +43,9 @@ targets:
       - sdk: CoreFoundation.framework
       - sdk: CoreGraphics.framework
       - sdk: CoreHaptics.framework
+      - sdk: CoreMedia.framework
       - sdk: CoreMotion.framework
+      - sdk: CoreVideo.framework
       - sdk: Foundation.framework
       - sdk: GameController.framework
       - sdk: Metal.framework
@@ -51,3 +53,4 @@ targets:
       - sdk: Security.framework
       - sdk: UIKit.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: VideoToolbox.framework
