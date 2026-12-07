@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3 = "1"
 hiraku-uastc-build = { path = "../hiraku_uastc/build", optional = true }
 hiraku-script.workspace = true
 hiraku-hdp.workspace = true
@@ -14,4 +15,5 @@ hiraku-hdp.workspace = true
 tempfile = "3.27.0"
 
 [features]
+default = ["uastc"]
 uastc = ["dep:hiraku-uastc-build"]

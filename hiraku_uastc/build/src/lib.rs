@@ -6,13 +6,22 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
+mod cache;
 mod encoder;
 mod parallel;
 pub mod progress;
 #[cfg(test)]
 mod tests;
+pub use cache::{default_build_dir, default_uastc_cache_dir};
 pub use encoder::{UASTC_LEVEL, encode_rgba, encode_rgba_with_threads, encoder_threads};
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn hash_file(path: &Path) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    let mut file = fs::File::open(path)?;
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
 
 fn collect(root: &Path, at: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(at)? {
@@ -60,12 +69,32 @@ pub fn pack_directory_with_progress(
     root: impl AsRef<Path>,
     output: impl AsRef<Path>,
     options: PackOptions,
+    dependencies: hiraku_hdp::dependencies::DependencyManifest,
+    report: impl FnMut(progress::PackProgress),
+) -> Result<WrittenPackage> {
+    pack_directory_cached_with_progress(root, output, options, dependencies, None, report)
+}
+
+/// Pack a directory with optional content-addressed on-disk UASTC caching.
+pub fn pack_directory_cached_with_progress(
+    root: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    options: PackOptions,
     mut dependencies: hiraku_hdp::dependencies::DependencyManifest,
+    cache_dir: Option<&Path>,
     mut report: impl FnMut(progress::PackProgress),
 ) -> Result<WrittenPackage> {
+    enum PreparedTexture {
+        Passthrough,
+        Cached(PathBuf),
+        Encoded(Vec<u8>),
+    }
     use progress::PackProgress;
     report(PackProgress::new("scan", 0, 0, "Discovering assets"));
     let root = root.as_ref().canonicalize()?;
+    let cache = cache_dir
+        .map(|dir| cache::UastcCache::open(dir, &root))
+        .transpose()?;
     let mut paths = Vec::new();
     collect(&root, &root, &mut paths)?;
     paths.sort();
@@ -73,7 +102,8 @@ pub fn pack_directory_with_progress(
     if paths.iter().any(|path| path == Path::new(dependency_name)) {
         return Err(format!("{dependency_name} is generated; remove the source copy").into());
     }
-    let mut textures = BTreeMap::<PathBuf, String>::new();
+    let mut source_targets = BTreeMap::<PathBuf, (String, String)>::new();
+    let mut unique_targets = std::collections::BTreeSet::<String>::new();
     let mut manifests = BTreeMap::new();
     for (index, path) in paths.iter().enumerate() {
         if !path.to_string_lossy().ends_with(".texture.hson") {
@@ -103,19 +133,20 @@ pub fn pack_directory_with_progress(
             .join(path.parent().unwrap_or(Path::new("")))
             .join(&*image)
             .canonicalize()?;
-        let relative = source
+        let _relative = source
             .strip_prefix(&root)
             .map_err(|_| "texture escapes package root")?;
         if !source.is_file() {
             return Err("texture is not a file".into());
         }
-        let identity = relative.to_string_lossy().replace('\\', "/");
-        let target = textures.entry(source).or_insert_with(|| {
-            format!(
-                "textures/encoded/{}.uastc.ktx2",
-                blake3::hash(identity.as_bytes()).to_hex()
-            )
-        });
+        let target = if let Some((_, target)) = source_targets.get(&source) {
+            target.clone()
+        } else {
+            let content_hash = hash_file(&source)?;
+            let target = format!("textures/encoded/{content_hash}.uastc.ktx2");
+            source_targets.insert(source, (content_hash, target.clone()));
+            target
+        };
         let depth = path
             .parent()
             .unwrap_or(Path::new(""))
@@ -125,20 +156,29 @@ pub fn pack_directory_with_progress(
         *image = format!("{}{target}", "../".repeat(depth));
         manifests.insert(path.clone(), hson::to_vec(&value)?);
     }
+    let mut textures = Vec::new();
+    for (source, (content_hash, target)) in &source_targets {
+        if unique_targets.insert(target.clone()) {
+            textures.push((source.clone(), content_hash.clone(), target.clone()));
+        }
+    }
+    let deduplicated = source_targets.len().saturating_sub(textures.len());
     report(PackProgress::new(
         "plan",
         0,
         textures.len(),
         format!(
-            "{} files, {} texture manifests, {} unique referenced textures",
+            "{} files, {} texture manifests, {} referenced images ({} unique by content, {} deduplicated)",
             paths.len(),
             manifests.len(),
-            textures.len()
+            source_targets.len(),
+            textures.len(),
+            deduplicated
         ),
     ));
-    let remapping: BTreeMap<_, _> = textures
+    let remapping: BTreeMap<_, _> = source_targets
         .iter()
-        .map(|(source, target)| {
+        .map(|(source, (_, target))| {
             Ok((
                 source
                     .strip_prefix(&root)?
@@ -177,7 +217,6 @@ pub fn pack_directory_with_progress(
         }
     }
     let texture_count = textures.len();
-    let textures: Vec<_> = textures.into_iter().collect();
     let budget = encoder::cpu_budget();
     let threads = parallel::worker_threads(budget, texture_count);
     report(PackProgress::new(
@@ -189,17 +228,29 @@ pub fn pack_directory_with_progress(
             threads.len()
         ),
     ));
+    let mut cached_count = 0usize;
+    let mut encoded_count = 0usize;
     parallel::ordered(
         texture_count,
         &threads,
         |index, threads, progress| {
-            let (source, _) = &textures[index];
+            let (source, content_hash, _) = &textures[index];
             let name = source.strip_prefix(&root)?.display().to_string();
             progress(PackProgress::new("image", 0, 0, &name));
             if source.to_string_lossy().ends_with(".uastc.ktx2") {
                 // Keep pre-encoded input streaming; do not copy it into the queue.
-                return Ok(None);
+                return Ok(PreparedTexture::Passthrough);
             }
+            let cache_key = if let Some(cache) = &cache {
+                let key = cache.key_for_content_hash(content_hash);
+                if let Some(cached) = cache.lookup(&key) {
+                    progress(PackProgress::new("cache-hit", 0, 0, &name));
+                    return Ok(PreparedTexture::Cached(cached));
+                }
+                Some(key)
+            } else {
+                None
+            };
             let image = image::open(source)
                 .map_err(|error| format!("{}: {error}", source.display()))?
                 .to_rgba8();
@@ -218,6 +269,9 @@ pub fn pack_directory_with_progress(
             let encoded =
                 encode_rgba_with_threads(image.as_raw(), image.width(), image.height(), threads)
                     .map_err(|error| format!("{name}: {error}"))?;
+            if let (Some(cache), Some(key)) = (&cache, cache_key.as_deref()) {
+                cache.store(key, &encoded)?;
+            }
             progress(PackProgress::new(
                 "encoded",
                 0,
@@ -227,20 +281,29 @@ pub fn pack_directory_with_progress(
                     encoded.len() as f64 / 1048576.0
                 ),
             ));
-            Ok(Some(encoded))
+            Ok(PreparedTexture::Encoded(encoded))
         },
         |event| {
             match event {
                 parallel::Event::Progress(event) => report(event),
-                parallel::Event::Ready(index, encoded) => {
-                    let (source, target) = &textures[index];
+                parallel::Event::Ready(index, prepared) => {
+                    let (source, _, target) = &textures[index];
                     let name = source.strip_prefix(&root)?.display().to_string();
                     report(PackProgress::new("compress", index, texture_count, &name));
-                    match encoded {
-                        Some(bytes) => {
+                    match prepared {
+                        PreparedTexture::Encoded(bytes) => {
+                            encoded_count += 1;
                             writer.add_reader(target, bytes.as_slice(), FileOptions::default())?
                         }
-                        None => writer.add_reader(
+                        PreparedTexture::Cached(path) => {
+                            cached_count += 1;
+                            writer.add_reader(
+                                target,
+                                fs::File::open(path)?,
+                                FileOptions::default(),
+                            )?
+                        }
+                        PreparedTexture::Passthrough => writer.add_reader(
                             target,
                             fs::File::open(source)?,
                             FileOptions::default(),
@@ -264,16 +327,20 @@ pub fn pack_directory_with_progress(
         output.as_ref().display().to_string(),
     ));
     let package = writer.write_to(output)?;
-    report(PackProgress::new(
-        "done",
-        texture_count,
-        texture_count,
+    let summary = if cache.is_some() {
+        format!(
+            "{} volumes, {:.1} MiB HDP ({cached_count} cached, {encoded_count} encoded)",
+            package.volume_count(),
+            package.stored_size() as f64 / 1048576.0
+        )
+    } else {
         format!(
             "{} volumes, {:.1} MiB HDP",
             package.volume_count(),
             package.stored_size() as f64 / 1048576.0
-        ),
-    ));
+        )
+    };
+    report(PackProgress::new("done", texture_count, texture_count, summary));
     Ok(package)
 }
 

@@ -253,3 +253,239 @@ fn manifests_share_one_encoded_texture_and_unreferenced_images_are_excluded() {
     )
     .expect("packaged texture decodes");
 }
+
+fn empty_manifest() -> hiraku_hdp::dependencies::DependencyManifest {
+    hiraku_hdp::dependencies::DependencyManifest {
+        version: hiraku_hdp::dependencies::DEPENDENCY_VERSION,
+        scripts: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        exports: BTreeMap::new(),
+        image_bytes: BTreeMap::new(),
+        resident: Default::default(),
+        conservative: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn uastc_cache_reuses_encoded_textures_invalidates_on_change_and_recovers_corrupt_entries() {
+    let temp = tempfile::tempdir().expect("test directory");
+    let root = temp.path().join("source");
+    let cache = temp.path().join("target/hiraku_build/uastc");
+    fs::create_dir_all(root.join("textures")).expect("fixture directories");
+    let save_solid = |rgba: [u8; 4]| {
+        image::RgbaImage::from_pixel(8, 8, image::Rgba(rgba))
+            .save(root.join("textures/alice.png"))
+            .expect("synthetic image");
+    };
+    save_solid([20, 40, 60, 255]);
+    fs::write(
+        root.join("textures/alice.texture.hson"),
+        b".{ name: \"alice\", image: \"alice.png\" }",
+    )
+    .expect("manifest");
+    fs::write(root.join("startup.hks"), b"bg(\"alice\")").expect("script");
+
+    let run_pack = |name: &str| {
+        let output = temp.path().join(name);
+        let mut events = Vec::new();
+        pack_directory_cached_with_progress(
+            &root,
+            &output,
+            PackOptions::default(),
+            empty_manifest(),
+            Some(&cache),
+            |event| events.push(event),
+        )
+        .expect("cached pack succeeds");
+        let archive = Archive::open(&output).expect("open archive");
+        let key = archive
+            .files()
+            .find(|path| path.ends_with(".uastc.ktx2"))
+            .expect("encoded texture")
+            .to_owned();
+        let bytes = archive.read_file(&key).expect("texture payload");
+        (events, bytes)
+    };
+
+    // 1. Cold build: encodes and stores into cache.
+    let (first_events, first_bytes) = run_pack("first.hdp");
+    assert_eq!(
+        first_events.iter().filter(|e| e.phase == "encode").count(),
+        1
+    );
+    assert_eq!(
+        first_events.iter().filter(|e| e.phase == "cache-hit").count(),
+        0
+    );
+    assert!(
+        first_events
+            .last()
+            .expect("done event")
+            .detail
+            .contains("0 cached, 1 encoded")
+    );
+
+    // 2. Warm build: hits cache without re-encoding and produces identical KTX2 bytes.
+    let (second_events, second_bytes) = run_pack("second.hdp");
+    assert_eq!(
+        second_events.iter().filter(|e| e.phase == "encode").count(),
+        0
+    );
+    assert_eq!(
+        second_events
+            .iter()
+            .filter(|e| e.phase == "cache-hit")
+            .count(),
+        1
+    );
+    assert!(
+        second_events
+            .last()
+            .expect("done event")
+            .detail
+            .contains("1 cached, 0 encoded")
+    );
+    assert_eq!(first_bytes, second_bytes);
+
+    // 3. Corrupt cache file: self-heals by re-encoding and replacing atomically.
+    let mut cached_files = Vec::new();
+    collect(&cache, &cache, &mut cached_files).expect("list cache");
+    assert_eq!(cached_files.len(), 1);
+    let cached_entry = cache.join(&cached_files[0]);
+    fs::write(&cached_entry, b"corrupted").expect("corrupt cache entry");
+    let (repaired_events, repaired_bytes) = run_pack("repaired.hdp");
+    assert_eq!(
+        repaired_events
+            .iter()
+            .filter(|e| e.phase == "encode")
+            .count(),
+        1
+    );
+    assert_eq!(
+        repaired_events
+            .iter()
+            .filter(|e| e.phase == "cache-hit")
+            .count(),
+        0
+    );
+    assert_eq!(repaired_bytes, first_bytes);
+
+    // 4. Modified source image: content hash changes, invalidating old entry.
+    save_solid([200, 100, 40, 255]);
+    let (updated_events, updated_bytes) = run_pack("updated.hdp");
+    assert_eq!(
+        updated_events
+            .iter()
+            .filter(|e| e.phase == "encode")
+            .count(),
+        1
+    );
+    assert_eq!(
+        updated_events
+            .iter()
+            .filter(|e| e.phase == "cache-hit")
+            .count(),
+        0
+    );
+    assert_ne!(updated_bytes, first_bytes);
+    hiraku_uastc::decode(&updated_bytes, CompressedImageFormats::NONE)
+        .expect("updated cached texture decodes");
+}
+
+#[test]
+fn uastc_cache_rejects_cache_directory_inside_source() {
+    let temp = tempfile::tempdir().expect("test directory");
+    let root = temp.path().join("source");
+    fs::create_dir_all(&root).expect("source");
+    let result = pack_directory_cached_with_progress(
+        &root,
+        temp.path().join("out.hdp"),
+        PackOptions::default(),
+        empty_manifest(),
+        Some(&root.join("cache")),
+        |_| {},
+    );
+    assert!(result.is_err());
+    assert!(!root.join("cache").exists());
+}
+
+#[test]
+fn uastc_pack_deduplicates_identical_textures_across_different_paths() {
+    let temp = tempfile::tempdir().expect("test directory");
+    let root = temp.path().join("source");
+    fs::create_dir_all(root.join("textures/a")).expect("dir a");
+    fs::create_dir_all(root.join("textures/b")).expect("dir b");
+    let image = image::RgbaImage::from_pixel(8, 8, image::Rgba([45, 90, 135, 255]));
+    image.save(root.join("textures/a/first.png")).expect("first");
+    image.save(root.join("textures/b/copy.png")).expect("copy");
+    fs::write(
+        root.join("textures/a/first.texture.hson"),
+        b".{ name: \"first\", image: \"first.png\" }",
+    )
+    .expect("first manifest");
+    fs::write(
+        root.join("textures/b/copy.texture.hson"),
+        b".{ name: \"copy\", image: \"copy.png\" }",
+    )
+    .expect("copy manifest");
+    fs::write(root.join("startup.hks"), b"bg(\"first\")\nbg(\"copy\")").expect("script");
+
+    let output = temp.path().join("dedup.hdp");
+    let mut events = Vec::new();
+    pack_directory_with_progress(
+        &root,
+        &output,
+        PackOptions::default(),
+        hiraku_hdp::dependencies::DependencyManifest {
+            version: hiraku_hdp::dependencies::DEPENDENCY_VERSION,
+            scripts: BTreeMap::from([(
+                "startup.hks".into(),
+                ["textures/a/first.png".into(), "textures/b/copy.png".into()].into(),
+            )]),
+            windows: BTreeMap::new(),
+            exports: BTreeMap::new(),
+            image_bytes: BTreeMap::from([
+                ("textures/a/first.png".into(), 256),
+                ("textures/b/copy.png".into(), 256),
+            ]),
+            resident: Default::default(),
+            conservative: BTreeMap::new(),
+        },
+        |event| events.push(event),
+    )
+    .expect("deduplicated pack succeeds");
+
+    assert_eq!(events.iter().filter(|e| e.phase == "encode").count(), 1);
+    let archive = Archive::open(&output).expect("open archive");
+    let encoded: Vec<_> = archive
+        .files()
+        .filter(|name| name.ends_with(".uastc.ktx2"))
+        .collect();
+    assert_eq!(encoded.len(), 1, "identical textures must be stored once");
+    let read_image_field = |manifest_path: &str| {
+        let value: HsonValue =
+            hson::from_slice(&archive.read_file(manifest_path).expect("manifest")).expect("hson");
+        let HsonValue::String(path) = &value.as_map().expect("map")["image"] else {
+            panic!("image field")
+        };
+        path.clone()
+    };
+    assert_eq!(
+        read_image_field("textures/a/first.texture.hson"),
+        format!("../../{}", encoded[0])
+    );
+    assert_eq!(
+        read_image_field("textures/b/copy.texture.hson"),
+        format!("../../{}", encoded[0])
+    );
+    let deps: hiraku_hdp::dependencies::DependencyManifest = hiraku_script::bhson::from_slice(
+        &archive
+            .read_file(hiraku_hdp::dependencies::DEPENDENCY_MANIFEST)
+            .expect("manifest"),
+    )
+    .expect("deps");
+    assert_eq!(
+        deps.scripts["startup.hks"],
+        std::collections::BTreeSet::from([encoded[0].to_owned()])
+    );
+}
