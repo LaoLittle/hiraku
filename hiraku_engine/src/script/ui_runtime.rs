@@ -12,6 +12,7 @@ pub struct UiContext {
     pub(crate) current_music: String,
     fixed_pitch_families: crate::fonts::FamilyCatalog,
     pub(crate) localization: crate::localization::Localization,
+    voice_characters: std::sync::Arc<BTreeMap<String, String>>,
     service_revisions: BTreeMap<&'static str, u64>,
     countdowns: BTreeMap<String, std::time::Duration>,
 }
@@ -78,6 +79,15 @@ impl UiContext {
         self
     }
 
+    pub(crate) fn with_voice_characters(mut self, models: &crate::ui::UiModels) -> Self {
+        self.voice_characters = models.voice_characters.clone();
+        self
+    }
+
+    pub(crate) fn voice_character(&self, name: &str) -> Option<&str> {
+        self.voice_characters.get(name).map(String::as_str)
+    }
+
     pub(crate) fn with_localization_state(
         mut self,
         localization: crate::localization::Localization,
@@ -103,6 +113,7 @@ impl UiContext {
         self.current_music.clone_from(&models.current_music);
         self.fixed_pitch_families.clone_from(&models.fixed_pitch_families);
         self.localization.clone_from(&models.localization);
+        self.voice_characters = models.voice_characters.clone();
         self.countdowns.clone_from(&models.countdowns);
         self.preferences.clone_from(&models.preferences);
         self.story.extend(

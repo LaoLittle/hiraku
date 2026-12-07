@@ -27,6 +27,7 @@ pub(crate) struct AudioCatalog {
 pub(crate) struct AudioDefinition {
     pub path: String,
     pub prelude: Option<String>,
+    pub character: Option<String>,
 }
 
 /// Plays a one-shot prelude followed by an indefinitely decoded loop on one audio sink.
@@ -147,6 +148,20 @@ impl AudioCatalog {
             .values()
             .find(|definition| definition.path == path)
     }
+
+    pub(crate) fn voice_characters(&self) -> std::sync::Arc<BTreeMap<String, String>> {
+        std::sync::Arc::new(
+            self.voices
+                .iter()
+                .filter_map(|(name, definition)| {
+                    definition
+                        .character
+                        .as_ref()
+                        .map(|character| (name.clone(), character.clone()))
+                })
+                .collect(),
+        )
+    }
 }
 
 #[derive(Debug, Error)]
@@ -180,9 +195,9 @@ pub(crate) fn load_sfx_definitions(vfs: &HdpVfs) -> Result<BTreeMap<String, Audi
 
 #[derive(Debug, Deserialize)]
 struct VoiceCollectionFile {
-    // Optional authoring metadata: a collection may cover a whole chapter.
+    // Optional voice mixer character/group applied to entries without an explicit `char`.
     #[serde(default, rename = "char")]
-    _character: Option<String>,
+    character: Option<String>,
     voices: Vec<CharacterVoiceEntry>,
 }
 
@@ -190,6 +205,8 @@ struct VoiceCollectionFile {
 struct CharacterVoiceEntry {
     name: String,
     file: String,
+    #[serde(default, rename = "char")]
+    character: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,17 +240,22 @@ fn load_voice_channel(
                     hiraku_script::RenderOptions::terminal(),
                 ),
             })?;
-        let voices = match descriptor {
-            VoiceDescriptor::Collection(file) => file.voices,
-            VoiceDescriptor::Single(file) => vec![CharacterVoiceEntry {
-                name: file.name,
-                file: file.audio,
-            }],
+        let (collection_character, voices) = match descriptor {
+            VoiceDescriptor::Collection(file) => (file.character, file.voices),
+            VoiceDescriptor::Single(file) => (
+                None,
+                vec![CharacterVoiceEntry {
+                    name: file.name,
+                    file: file.audio,
+                    character: None,
+                }],
+            ),
         };
         for voice in voices {
             let definition = AudioDefinition {
                 path: vfs.resolve_path(Some(&descriptor_path), &voice.file),
                 prelude: None,
+                character: voice.character.or_else(|| collection_character.clone()),
             };
             if definitions.insert(voice.name.clone(), definition).is_some() {
                 return Err(AudioCatalogError::Data {
@@ -276,6 +298,7 @@ fn load_channel(
                 .prelude
                 .as_deref()
                 .map(|path| vfs.resolve_path(Some(&descriptor_path), path)),
+            character: None,
         };
         if definitions.insert(file.name.clone(), definition).is_some() {
             return Err(AudioCatalogError::Data {
@@ -293,11 +316,11 @@ mod tests {
 
     #[test]
     fn voice_collections_allow_chapters_and_character_metadata() {
-        for metadata in ["", "char: \"alice\","] {
+        for (metadata, expected_first) in [("", None), ("char: \"alice\",", Some("alice"))] {
             let source = format!(
                 r#".{{ {metadata} voices: [
                 .{{ name: "alice/001", file: "alice_001.opus" }},
-                .{{ name: "bob/001", file: "bob_001.opus" }}
+                .{{ name: "bob/001", file: "bob_001.opus", char: "bob" }}
             ] }}"#
             );
             let descriptor: VoiceDescriptor = hson::from_str(&source)
@@ -305,8 +328,11 @@ mod tests {
             let VoiceDescriptor::Collection(collection) = descriptor else {
                 panic!("expected a voice collection");
             };
+            assert_eq!(collection.character.as_deref(), expected_first);
             assert_eq!(collection.voices.len(), 2);
+            assert_eq!(collection.voices[0].character, None);
             assert_eq!(collection.voices[1].file, "bob_001.opus");
+            assert_eq!(collection.voices[1].character.as_deref(), Some("bob"));
         }
         assert!(
             hson::from_str::<VoiceDescriptor>(r#".{ voices: [.{ name: "alice/001" }] }"#).is_err(),

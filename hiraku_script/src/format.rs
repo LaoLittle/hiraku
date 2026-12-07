@@ -125,11 +125,11 @@ mod tests {
     }
 
     #[test]
-    fn text_id_annotations_round_trip() {
-        let source = "fn scene() {\n    ema: @id(\"a.001\") \"台词 #env.name\"\n    @id(\"a.002\") \"\"\"旁白\"\"\"\n    text(@id(\"ui.title-1\") 'Start')\n}\n";
+    fn inline_text_id_directives_round_trip() {
+        let source = "fn scene() {\n    ema: \"#id(\\\"a.001\\\")台词 #env.name\"\n    \"\"\"#id(1)旁白\"\"\"\n    text('#id(\"ui.title-1\")Start')\n}\n";
         let formatted = format_source(source, FormatOptions::default()).expect("format ids");
         assert_eq!(formatted, source);
-        crate::parse_program(&formatted).expect("annotated literals parse");
+        crate::parse_program(&formatted).expect("literals with inline #id parse");
     }
 
     #[test]

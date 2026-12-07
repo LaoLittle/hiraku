@@ -279,7 +279,6 @@ fn evaluate_scalar(
                     ExprKind::String {
                         env: crate::template::env_references(&value, expr.span),
                         value,
-                        id: None,
                     }
                 }
                 (ExprKind::String { value: a, .. }, ExprKind::String { value: b, .. })

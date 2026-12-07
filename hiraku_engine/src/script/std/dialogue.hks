@@ -29,6 +29,7 @@ extend Actor {
     global fn stopMotion(self) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).stopMotion() }
     global fn alias(self, name: String) -> Actor { makeActor(intrinsics.engine.aliasActor(self.identity, name), self.name) }
     global fn clone(self, name: String) -> Actor { makeActor(intrinsics.engine.cloneActor(self.identity, name), self.name) }
+    global fn voice(self, path: String) -> VoiceBuilder { voice(path).channel(self.name) }
 }
 
 extend Stage {
@@ -38,7 +39,7 @@ extend Stage {
 }
 
 // Only this embedded module receives the dialogue.write capability.
-// Speakers are translatable text: `say(@id("name.alice") "Alice", ...)`. A
+// Speakers are translatable text: `say("Alice", ...)`. A
 // String speaker (an actor's name) is shown as is.
 global fn say(speaker: TextTemplate, text: TextTemplate) {
     intrinsics.engine.say(speaker, text)

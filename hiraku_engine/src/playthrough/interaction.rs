@@ -56,6 +56,7 @@ impl<'a> Session<'a> {
     fn new(vfs: &'a HdpVfs, story: &'a StoryRuntime, scene: &SceneSnapshot, textures: &'a TextureCatalog, terms: &'a TermCatalog, assets: &'a Catalogs, settings: &UserSettings, probe_history: Option<&crate::DialogueHistoryState>) -> Result<Self, String> {
         let mut models = UiModels::default();
         models.set_localization(cached_localization(vfs, settings)?);
+        models.set_voice_characters(assets.voice_characters());
         models.set_preferences(settings);
         let globals = story.export_globals().map_err(|e| e.to_string())?;
         for (name, value) in script::hks_globals_to_stored(&globals).map_err(|e| e.to_string())? { models.set(name, value); }

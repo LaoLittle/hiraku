@@ -50,6 +50,103 @@ fn evaluate(text: &str, data: Data<'_>) -> Result<Document, TextError> {
     crate::runtime::evaluate(code, lowerer.scope, &mappings)
 }
 
+/// Extract and strip an optional top-level `#id(...)` directive from rich text.
+pub(crate) fn extract_text_id(
+    text: &str,
+) -> Result<(String, Option<crate::template::TextIdSpec>), TextError> {
+    if !text.contains("#id") {
+        return Ok((text.to_owned(), None));
+    }
+    let source = source(text)?;
+    let children: Vec<_> = source.root().children().collect();
+    let mut clean = String::with_capacity(text.len());
+    let mut found: Option<crate::template::TextIdSpec> = None;
+    let mut cursor = 0usize;
+    let mut index = 0usize;
+    while index < children.len() {
+        let node = children[index];
+        let len = node.len();
+        if node.kind() == typst_syntax::SyntaxKind::Hash
+            && index + 1 < children.len()
+            && let Some(Expr::FuncCall(call)) = children[index + 1].cast::<Expr>()
+            && matches!(call.callee(), Expr::Ident(ident) if ident.get() == "id")
+        {
+            let call_node = children[index + 1];
+            let call_end = cursor + len + call_node.len();
+            let spec = parse_id_call(call, cursor..call_end)?;
+            if found.is_some() {
+                return Err(TextError::new(
+                    "a translatable text literal may contain at most one `#id(...)`",
+                    cursor..call_end,
+                ));
+            }
+            found = Some(spec);
+            cursor = call_end;
+            index += 2;
+            if index < children.len()
+                && children[index].kind() == typst_syntax::SyntaxKind::Semicolon
+            {
+                cursor += children[index].len();
+                index += 1;
+            }
+            continue;
+        }
+        clean.push_str(&text[cursor..cursor + len]);
+        cursor += len;
+        index += 1;
+    }
+    if found.is_some() && clean.is_empty() {
+        return Err(TextError::new(
+            "`#id(...)` cannot mark empty text",
+            0..text.len(),
+        ));
+    }
+    Ok((clean, found))
+}
+
+fn parse_id_call(
+    call: ast::FuncCall<'_>,
+    range: Range<usize>,
+) -> Result<crate::template::TextIdSpec, TextError> {
+    let mut items = call.args().items();
+    let Some(ast::Arg::Pos(arg)) = items.next() else {
+        return Err(TextError::new(
+            "`#id(...)` expects one integer or nonempty string literal",
+            range,
+        ));
+    };
+    if items.next().is_some() {
+        return Err(TextError::new(
+            "`#id(...)` expects exactly one argument",
+            range,
+        ));
+    }
+    match arg {
+        Expr::Int(value) => Ok(crate::template::TextIdSpec::Salt(value.get())),
+        Expr::Unary(unary) if unary.op() == ast::UnOp::Neg => match unary.expr() {
+            Expr::Int(value) => Ok(crate::template::TextIdSpec::Salt(-value.get())),
+            _ => Err(TextError::new(
+                "`#id(...)` expects an integer or nonempty string literal",
+                range,
+            )),
+        },
+        Expr::Str(value) => {
+            let value = value.get();
+            if value.is_empty() {
+                return Err(TextError::new(
+                    "`#id(...)` string key must not be empty",
+                    range,
+                ));
+            }
+            Ok(crate::template::TextIdSpec::Explicit(value.to_string()))
+        }
+        _ => Err(TextError::new(
+            "`#id(...)` expects an integer or nonempty string literal",
+            range,
+        )),
+    }
+}
+
 /// Statically validate `text` and collect its distinct `#env` field paths.
 pub(crate) fn env_paths(text: &str) -> Result<Vec<String>, TextError> {
     let source = source(text)?;
@@ -310,6 +407,12 @@ impl<'a> Lowerer<'a> {
                     );
                 };
                 let name = name.get();
+                if name == "id" && matches!(self.data, Data::Collect(_)) {
+                    return Err(self.error(
+                        expr,
+                        "`#id(...)` must appear at the top level of a translatable string literal",
+                    ));
+                }
                 if !library::contains(name.as_str()) || name == "br" {
                     return Err(self.error(expr, format!("unknown Hiraku text function `{name}`; the Typst standard library is disabled")));
                 }

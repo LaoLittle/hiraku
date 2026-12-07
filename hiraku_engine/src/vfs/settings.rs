@@ -26,6 +26,13 @@ pub(super) struct SettingsFile {
     pub(super) res_root: Option<String>,
     pub(super) boot: BootSection,
     pub(super) localization: Option<LocalizationSettings>,
+    pub(super) printer: PrinterSettings,
+}
+
+#[derive(bevy::prelude::Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrinterSettings {
+    pub(crate) clear_on_advance: bool,
+    pub(crate) hide_duration: std::time::Duration,
 }
 
 #[derive(Debug, Default)]
@@ -170,6 +177,36 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
         settings.validate().map_err(|error| invalid_settings_data(path, format!("invalid `localization`: {error}")))?;
         Ok::<_, VfsError>(settings)
     }).transpose()?;
+    let printer = if let Some(mut printer) = take_data_map(&mut data, "printer", path)? {
+        let clear_on_advance = printer
+            .remove("clearOnAdvance")
+            .map(|value| {
+                hiraku_script::hson::from_value::<bool>(value).map_err(|_| {
+                    invalid_settings_data(path, "`printer.clearOnAdvance` must be a boolean".into())
+                })
+            })
+            .transpose()?
+            .unwrap_or(false);
+        let hide_duration_ms = printer
+            .remove("hideDurationMs")
+            .map(|value| {
+                hiraku_script::hson::from_value::<u64>(value).map_err(|_| {
+                    invalid_settings_data(
+                        path,
+                        "`printer.hideDurationMs` must be a non-negative integer".into(),
+                    )
+                })
+            })
+            .transpose()?
+            .unwrap_or(0);
+        ensure_empty_data_map(printer, path, "printer")?;
+        PrinterSettings {
+            clear_on_advance,
+            hide_duration: std::time::Duration::from_millis(hide_duration_ms),
+        }
+    } else {
+        PrinterSettings::default()
+    };
 
     ensure_empty_data_map(data, path, "settings")?;
     Ok(SettingsFile {
@@ -190,6 +227,7 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
         res_root,
         boot,
         localization,
+        printer,
     })
 }
 

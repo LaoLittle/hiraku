@@ -124,7 +124,7 @@ impl<'budget> TypeContext<'budget> {
                 TypeExprKind::Qualified { .. } => (2, 0),
                 TypeExprKind::Tuple(types) | TypeExprKind::Union(types) => (types.len(), 0),
                 TypeExprKind::Function { parameters, .. } => (parameters.len().saturating_add(1), 0),
-                TypeExprKind::Nullable(_) | TypeExprKind::List(_) | TypeExprKind::Binding(_) => (1, 0),
+                TypeExprKind::Nullable(_) | TypeExprKind::List(_) => (1, 0),
                 TypeExprKind::Record(fields) => (fields.len(), fields.iter().fold(0usize, |bytes, field| bytes.saturating_add(field.name.len()))),
                 TypeExprKind::Unit => (0, 0),
             };
@@ -137,7 +137,7 @@ impl<'budget> TypeContext<'budget> {
                 TypeExprKind::Qualified { owner, protocol } => { pending.push((owner, next)); pending.push((protocol, next)); }
                 TypeExprKind::Tuple(types) | TypeExprKind::Union(types) | TypeExprKind::Applied { arguments: types, .. } => pending.extend(types.iter().map(|ty| (ty, next))),
                 TypeExprKind::Function { parameters, result } => { pending.extend(parameters.iter().map(|ty| (ty, next))); pending.push((result, next)); }
-                TypeExprKind::Nullable(ty) | TypeExprKind::List(ty) | TypeExprKind::Binding(ty) => pending.push((ty, next)),
+                TypeExprKind::Nullable(ty) | TypeExprKind::List(ty) => pending.push((ty, next)),
                 TypeExprKind::Record(fields) => pending.extend(fields.iter().map(|field| (&field.ty, next))),
                 _ => {}
             }
@@ -253,9 +253,7 @@ impl<'budget> TypeContext<'budget> {
                 }
                 **result = self.normalize(result, active, errors, false);
             }
-            TypeExprKind::Nullable(inner)
-            | TypeExprKind::List(inner)
-            | TypeExprKind::Binding(inner) => {
+            TypeExprKind::Nullable(inner) | TypeExprKind::List(inner) => {
                 **inner = self.normalize(inner, active, errors, false);
             }
             TypeExprKind::Record(fields) => {
@@ -372,7 +370,6 @@ impl<'budget> TypeContext<'budget> {
             }
             ExprKind::Member { object, .. }
             | ExprKind::SafeMember { object, .. }
-            | ExprKind::Binding(object)
             | ExprKind::UnaryMinus(object)
             | ExprKind::Not(object)
             | ExprKind::NonNull(object) => self.expression(object, errors),

@@ -245,8 +245,7 @@ impl Collector<'_> {
             | ExprKind::SafeMember { object, .. }
             | ExprKind::UnaryMinus(object)
             | ExprKind::Not(object)
-            | ExprKind::NonNull(object)
-            | ExprKind::Binding(object) => self.expression(object),
+            | ExprKind::NonNull(object) => self.expression(object),
             ExprKind::Cast { value, .. } => self.expression(value),
             ExprKind::Tuple(values) | ExprKind::List(values) => {
                 for value in values {

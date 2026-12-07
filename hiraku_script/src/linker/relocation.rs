@@ -46,7 +46,7 @@ pub(super) fn relocate_execution_symbols(
                     nominal_ids(ty, ids);
                 }
             }
-            T::Optional(ty) | T::List(ty) | T::Binding(ty) => nominal_ids(ty, ids),
+            T::Optional(ty) | T::List(ty) => nominal_ids(ty, ids),
             T::Map(key, value) => {
                 nominal_ids(key, ids);
                 nominal_ids(value, ids);

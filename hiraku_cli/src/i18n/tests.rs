@@ -5,26 +5,6 @@ fn text(path: &str, start: usize, id: Option<&str>, source: &str, env: &[&str]) 
 }
 
 #[test]
-fn stamping_reclaims_identical_orphans_continues_after_catalog_ids_and_preserves_bytes() {
-    let source = "ema: \"一\"\n\"二\"\nema: @id(\"scripts.ch1.a.002\") \"旧\"\n";
-    let texts = [
-        text("scripts/ch1/a.hks", 5, None, "一", &[]),
-        text("scripts/ch1/a.hks", 11, None, "二", &[]),
-        text("scripts/ch1/a.hks", 40, Some("scripts.ch1.a.002"), "旧", &[]),
-        text("ui/title.ui.hks", 0, None, "Start", &[]),
-    ];
-    // A regenerated file lost its ids: the unused row with the same text comes
-    // back; a deleted line's number is never given to different text.
-    let catalog = Catalog::parse("id,original\nscripts.ch1.a.007,deleted line\nscripts.ch1.a.005,二\nui.other.001,Start\n").unwrap();
-    let edits = stamp(&texts, Some(&catalog));
-    assert_eq!(edits["scripts/ch1/a.hks"], [(5, "@id(\"scripts.ch1.a.008\") ".into()), (11, "@id(\"scripts.ch1.a.005\") ".into())]);
-    assert_eq!(edits["ui/title.ui.hks"], [(0, "@id(\"ui.title.001\") ".into())], "orphans are reclaimed only within their file");
-    assert_eq!(apply(source, &edits["scripts/ch1/a.hks"]),
-        "ema: @id(\"scripts.ch1.a.008\") \"一\"\n@id(\"scripts.ch1.a.005\") \"二\"\nema: @id(\"scripts.ch1.a.002\") \"旧\"\n");
-    assert_eq!(id_prefix("脚本/第1章.hks"), "__._1_");
-}
-
-#[test]
 fn export_adds_rows_and_columns_without_losing_translations_or_deleted_rows() {
     let previous = Catalog::parse("id,original,zh-TW\na.001,旧,舊\ngone.001,删,刪\n").unwrap();
     let texts = [text("a.hks", 0, Some("a.001"), "新", &[]), text("a.hks", 9, Some("a.002"), "二", &[])];
@@ -50,7 +30,7 @@ fn check_rejects_new_env_paths_and_reports_stale_until_refreshed() {
     let messages = |catalog: &Catalog| check(Some(catalog), &texts, &["en".into()])
         .into_iter().map(|issue| (issue.severity, issue.message)).collect::<Vec<_>>();
     let found = messages(&catalog);
-    assert!(found.iter().any(|(s, m)| *s == Severity::Error && m.contains("no @id")));
+    assert!(found.iter().any(|(s, m)| *s == Severity::Error && m.contains("no text id")));
     assert!(found.iter().any(|(s, m)| *s == Severity::Error && m.contains("#env.secret")));
     assert!(found.iter().any(|(s, m)| *s == Severity::Warning && m.contains("`a.002` changed")));
     assert!(!found.iter().any(|(_, m)| m.contains("a.001") && m.contains("player")), "omitting an env path is allowed");

@@ -18,7 +18,7 @@ enum UiKind { Mount, Unmount, PrinterHide }
 enum PendingUi {
     Mount { component: std::sync::Arc<String>, arguments: Vec<Value>, lifetime: Option<Duration> },
     Unmount { name: String, duration: Duration },
-    HidePrinter { duration: Duration },
+    HidePrinter { duration: Option<Duration>, clear: bool },
 }
 impl PendingUi {
     fn kind(&self) -> UiKind {
@@ -61,19 +61,25 @@ fn set_time(context: &mut StoryHostContext, id: u64, kind: UiKind, value: Script
     let value = duration(value)?;
     match context.ui_overlay.pending(id, kind)? {
         PendingUi::Mount { lifetime, .. } => *lifetime = Some(value),
-        PendingUi::Unmount { duration, .. } | PendingUi::HidePrinter { duration } => *duration = value,
+        PendingUi::Unmount { duration, .. } => *duration = value,
+        PendingUi::HidePrinter { duration, .. } => *duration = Some(value),
     }
     Ok(())
 }
 fn commit(context: &mut StoryHostContext, id: u64, kind: UiKind, operation_type: u32) -> Result<u64, NativeError> {
     context.ui_overlay.pending(id, kind)?;
     let pending = context.ui_overlay.pending.remove(&id).expect("validated UI builder");
+    if matches!(pending, PendingUi::HidePrinter { clear: true, .. }) {
+        context.dialogue.speaker = None;
+        context.dialogue.buffer = None;
+        context.dialogue.keep_on_advance = false;
+    }
     let operation = context.submit_operation_with(|operation| [match pending {
         PendingUi::Mount { component, arguments, lifetime } => StoryEffect::MountUiOverlay {
             name: instance_key(operation), component, arguments, lifetime,
         },
         PendingUi::Unmount { name, duration, .. } => StoryEffect::UnmountUiOverlay { name, duration },
-        PendingUi::HidePrinter { duration } => StoryEffect::HidePrinter { duration },
+        PendingUi::HidePrinter { duration, clear } => StoryEffect::HidePrinter { duration, clear },
     }], Value::Unit)?;
     context.register_operation_kind(operation, operation_type)?;
     if kind == UiKind::Mount { context.ui_overlay.live.insert(operation); }
@@ -196,10 +202,17 @@ mod ui_api {
 }
 #[hiraku_script::hks_module("printer", effect = effect)]
 mod printer_api {
-    use crate::script::capabilities::ui_overlay::{Duration, NativeError, PendingUi, PrinterHideBuilder, StoryHostContext};
+    use crate::script::capabilities::ui_overlay::{NativeError, PendingUi, PrinterHideBuilder, StoryHostContext, UiKind};
     #[hks(name = "hide")]
     fn hide(context: &mut StoryHostContext) -> Result<PrinterHideBuilder, NativeError> {
-        context.ui_overlay.insert(PendingUi::HidePrinter { duration: Duration::ZERO }).map(PrinterHideBuilder)
+        context.ui_overlay.insert(PendingUi::HidePrinter { duration: None, clear: true }).map(PrinterHideBuilder)
+    }
+    #[hks(name = "keep", selector = "PrinterHideBuilder", receiver)]
+    fn keep(context: &mut StoryHostContext, builder: PrinterHideBuilder) -> Result<PrinterHideBuilder, NativeError> {
+        if let PendingUi::HidePrinter { clear, .. } = context.ui_overlay.pending(builder.0, UiKind::PrinterHide)? {
+            *clear = false;
+        }
+        Ok(builder)
     }
 }
 

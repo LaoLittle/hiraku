@@ -64,6 +64,7 @@ pub(crate) static SCOPE: LazyLock<Scope> = LazyLock::new(|| {
     scope.define_func::<layoutbreak>();
     scope.define_func::<compact>();
     scope.define_func::<singleline>();
+    scope.define_func::<id>();
     scope.define("br", LinebreakElem::new().pack());
     scope
 });
@@ -90,6 +91,15 @@ fn content(value: Value) -> StrResult<Content> {
 #[func]
 fn text(value: Value) -> StrResult<Content> {
     content(value)
+}
+
+#[func]
+fn id(value: Value) -> StrResult<Content> {
+    match value {
+        Value::Int(_) => Ok(Content::empty()),
+        Value::Str(s) if !s.is_empty() => Ok(Content::empty()),
+        _ => bail!("id requires an integer or nonempty string"),
+    }
 }
 
 #[func]

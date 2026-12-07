@@ -223,7 +223,6 @@ pub enum TypeExprKind {
     },
     Nullable(Box<TypeExpr>),
     List(Box<TypeExpr>),
-    Binding(Box<TypeExpr>),
     Record(Vec<TypeField>),
 }
 
@@ -269,11 +268,8 @@ pub enum ExprKind {
     /// is translatable rich text; `env` lists its `#env.path` reads.
     String {
         value: String,
-        id: Option<TextId>,
         env: Vec<EnvReference>,
     },
-    /// An explicitly captured reactive expression, written `$name` or `${expr}`.
-    Binding(Box<Expr>),
     UnaryMinus(Box<Expr>),
     Not(Box<Expr>),
     Member {
@@ -366,14 +362,6 @@ pub struct Argument {
 pub struct MapField {
     pub name: String,
     pub value: Expr,
-    pub span: Span,
-}
-
-/// `@id("chapter.001")` written directly before a translatable string literal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TextId {
-    pub value: String,
-    /// The whole `@id(...)` annotation.
     pub span: Span,
 }
 

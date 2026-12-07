@@ -61,7 +61,6 @@ pub(super) fn argument_matches(value: &Value, ty: &T, heap: &crate::ObjectHeap) 
                     | (T::Tuple, Value::Tuple(_)) | (T::Int, Value::Int(_)) | (T::UInt, Value::UInt(_))
                     | (T::Optional(_), Value::Optional(None) | Value::Null)
                     | (T::Function | T::Callable { .. }, Value::Function { .. } | Value::Closure { .. })
-                    | (T::Binding(_), Value::Closure { .. })
                     | (T::Named(_), Value::Handle { .. } | Value::Typed { .. }) => { results.push(true); continue; }
                     (T::Optional(inner), Value::Optional(Some(value))) => vec![(*value, inner)],
                     (T::Optional(inner), value) => vec![(value, inner)],

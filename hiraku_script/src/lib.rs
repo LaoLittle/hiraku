@@ -114,7 +114,7 @@ pub mod vm;
 
 pub use ast::{
     Argument, AutoOp, BinaryOp, Block, CastMode, EnvReference, Expr, ExprKind, FunctionParameter,
-    MapField, ModuleDeclaration, NumberUnit, Program, Stmt, SyntaxWarning, TextId, TypeExpr,
+    MapField, ModuleDeclaration, NumberUnit, Program, Stmt, SyntaxWarning, TypeExpr,
     TypeExprKind, TypeField,
 };
 pub use blocks::{
@@ -125,7 +125,8 @@ pub use hir::{
     HirArena, HirArgument, HirBlock, HirExpr, HirExprKind, HirFunction, HirFunctionId, HirGlobal,
     HirGlobalId, HirLiteral, HirLocal, HirLocalId, HirPlace, HirProgram, HirStmt, HirStmtKind,
     HirWhenArm, LoweringError, ResolvedFunction, ScriptType, StatementValue, TranslatableText,
-    TranslatableTextCollector, TypeId, TypeTable, lower_to_hir, normalize_program_symbols,
+    TranslatableTextCollector, TypeId, TypeTable, auto_text_id, lower_to_hir,
+    normalize_program_symbols, normalize_text_id_path, salted_text_id,
 };
 pub use hiraku_errors::{
     Diagnostic, DiagnosticLabel, RenderOptions, Severity, SourceId, SourceMap,

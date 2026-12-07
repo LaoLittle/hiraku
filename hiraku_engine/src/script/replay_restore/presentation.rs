@@ -37,7 +37,7 @@ impl Presentation {
                 }, new_line);
                 return Ok(());
             }
-            ContinueDialogue { text } => {
+            ContinueDialogue { text, .. } => {
                 self.printer_visible = Some(true);
                 self.dialogue
                     .get_or_insert_with(Default::default)
@@ -45,8 +45,15 @@ impl Presentation {
                     .push_str(text);
                 return Ok(());
             }
-            ShowPrinter | HidePrinter { .. } => {
-                self.printer_visible = Some(matches!(effect, ShowPrinter));
+            ShowPrinter => {
+                self.printer_visible = Some(true);
+                return Ok(());
+            }
+            HidePrinter { clear, .. } => {
+                self.printer_visible = Some(false);
+                if *clear && let Some(page) = &mut self.dialogue {
+                    page.clear();
+                }
                 return Ok(());
             }
             ClearDialogueText => {
@@ -159,8 +166,6 @@ impl Presentation {
             InputMode(_)
             | Composition(_)
             | MarkScene { .. }
-            | ReadingPage { .. }
-            | FinishReadingPage { .. }
             | MovieBackground { .. }
             | StopMovie { .. }
             | Log(_)

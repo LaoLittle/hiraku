@@ -2539,7 +2539,6 @@ impl Parser {
             TokenKind::String(value) => ExprKind::String {
                 env: crate::template::env_references(&value, token.span),
                 value,
-                id: None,
             },
             _ => return self.bad_expression(token.span, "expected expression"),
         };
@@ -2559,84 +2558,55 @@ impl Parser {
             )
     }
 
-    /// `@id("chapter.001") "text"`: a stable translation id for the literal.
     fn parse_text_id(&mut self, start: Span) -> Expr {
-        self.wrap_syntax(1);
         let name = self.advance();
         if !matches!(&name.kind, TokenKind::Ident(name) if name == "id") {
             return self.bad_expression(
                 name.span,
-                "only `@id(\"...\")` may annotate an expression, directly before a string literal",
+                "unexpected `@` in expression",
             );
         }
-        self.expect(TokenKind::LParen, "expected `(` after `@id`");
-        let id = self.advance();
-        let TokenKind::String(value) = id.kind else {
-            return self.bad_expression(id.span, "`@id` expects a plain string literal");
-        };
-        let close = self.expect(TokenKind::RParen, "expected `)` after the text id");
-        if value.is_empty()
-            || !value
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
-        {
-            self.errors.push(ParseError {
-                kind: ParseErrorKind::Syntax,
-                message: "text id must be nonempty and use only `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`".into(),
-                span: id.span,
-            });
+        let mut end = name.span;
+        if self.at(TokenKind::LParen) {
+            self.advance();
+            if matches!(self.peek().kind, TokenKind::String(_)) {
+                end = self.advance().span;
+            }
+            if self.at(TokenKind::RParen) {
+                end = self.advance().span;
+            }
         }
-        let id = crate::ast::TextId {
-            value,
-            span: Span::join(&start, &close.span),
-        };
-        let literal = self.advance();
-        let TokenKind::String(value) = literal.kind else {
-            return self.bad_expression(
-                literal.span,
-                "`@id(...)` must be followed directly by a string literal",
-            );
-        };
-        Expr {
-            kind: ExprKind::String {
-                env: crate::template::env_references(&value, literal.span),
-                value,
-                id: Some(id),
-            },
-            span: literal.span,
+        if matches!(self.peek().kind, TokenKind::String(_)) {
+            end = self.advance().span;
         }
+        self.bad_expression(
+            Span::join(&start, &end),
+            "`@id(...)` has been removed; text IDs are generated automatically, or write `#id(...)` inside the string literal",
+        )
     }
 
     fn parse_binding(&mut self, start: Span) -> Expr {
-        self.wrap_syntax(2);
-        let value = if self.at(TokenKind::LBrace) {
+        if self.at(TokenKind::LBrace) {
             self.advance();
-            let value = self.parse_expression();
+            let _ = self.parse_expression();
             let end = self
-                .expect(TokenKind::RBrace, "expected `}` after binding expression")
+                .expect(TokenKind::RBrace, "expected `}` after expression")
                 .span;
-            return Expr {
-                kind: ExprKind::Binding(Box::new(value)),
-                span: Span::join(&start, &end),
-            };
-        } else {
-            let ident = self.advance();
-            match ident.kind {
-                TokenKind::Ident(name) => Expr {
-                    kind: ExprKind::Ident(name),
-                    span: ident.span,
-                },
-                _ => {
-                    return self
-                        .bad_expression(ident.span, "expected an identifier or `{` after `$`");
-                }
-            }
-        };
-        let span = Span::join(&start, &value.span);
-        Expr {
-            kind: ExprKind::Binding(Box::new(value)),
-            span,
+            return self.bad_expression(
+                Span::join(&start, &end),
+                "`$` reactive bindings have been removed; pass the expression directly instead",
+            );
         }
+        let span = if matches!(self.peek().kind, TokenKind::Ident(_)) {
+            let ident = self.advance();
+            Span::join(&start, &ident.span)
+        } else {
+            start
+        };
+        self.bad_expression(
+            span,
+            "`$` reactive bindings have been removed; pass the expression directly instead",
+        )
     }
 
     fn parse_symbol(&mut self, start: Span) -> Expr {

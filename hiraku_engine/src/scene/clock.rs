@@ -201,7 +201,7 @@ mod tests {
             .add_systems(Update, pause_voices);
         let replay = app.world_mut().spawn((
             PlaybackSettings::ONCE,
-            crate::scene::audio_runtime::VoiceChannel { path: "alice/one".into(), volume: 1.0 },
+            crate::scene::audio_runtime::VoiceChannel { path: "alice/one".into(), volume: 1.0, character: None },
             UiVoiceReplay,
         )).id();
         app.world_mut().resource_mut::<Time<SceneClock>>().context_mut().paused = true;
@@ -226,6 +226,7 @@ mod tests {
                 crate::scene::audio_runtime::VoiceChannel {
                     path: "alice".into(),
                     volume: 1.0,
+                    character: None,
                 },
             ))
             .id();

@@ -634,9 +634,13 @@ pub struct UiModels {
     pub(crate) current_music: String,
     pub(crate) fixed_pitch_families: crate::fonts::FamilyCatalog,
     pub(crate) localization: crate::localization::Localization,
+    pub(crate) voice_characters: std::sync::Arc<BTreeMap<String, String>>,
 }
 
 impl UiModels {
+    pub(crate) fn set_voice_characters(&mut self, characters: std::sync::Arc<BTreeMap<String, String>>) {
+        self.voice_characters = characters;
+    }
     pub(crate) fn set_current_music(&mut self, scene: &crate::state::SceneSnapshot) {
         let name = scene.bgm.as_ref().and_then(|track| std::path::Path::new(&track.path).file_stem())
             .and_then(|stem| stem.to_str()).unwrap_or("");

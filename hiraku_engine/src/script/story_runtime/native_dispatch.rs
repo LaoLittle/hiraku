@@ -234,26 +234,51 @@ impl StoryRuntime {
     fn bind_dialogue_voice(&mut self, task: ExecutionId, submissions: &mut [NativeSubmission]) {
         if submissions.is_empty() { return; }
         if let [NativeSubmission::Operation(op)] = submissions
-            && let [StoryEffect::PlayVoice { path, suppressed, .. }] = op.effects.as_slice()
+            && let [StoryEffect::PlayVoice { path, suppressed, channel, .. }] = op.effects.as_slice()
         {
             let source = self.execution.story_call_depth(task);
-            self.dialogue_voice_cues.insert(task, (source, path.clone()));
+            self.dialogue_voice_cues.insert(
+                task,
+                (
+                    source,
+                    super::DialogueVoiceCue {
+                        path: path.clone(),
+                        channel: channel.clone(),
+                        suppressed: *suppressed,
+                    },
+                ),
+            );
             // The recording remains addressable in history, but a disabled
             // channel must not create a sink or hold an awaited operation.
             if *suppressed { op.effects.clear(); }
             return;
         }
 
+        let site = self.execution.story_site_for_execution(task);
+        for submission in submissions.iter_mut() {
+            if let NativeSubmission::Effect(
+                StoryEffect::Say { reading_site, .. }
+                | StoryEffect::ContinueDialogue { reading_site, .. },
+            ) = submission
+            {
+                *reading_site = site.clone();
+            }
+        }
+
         // A fluent actor utterance submits its visual patch and its dialogue
         // together. Bind the whole publication, not the first effect in it.
-        if let Some((source, name)) = self.dialogue_voice_cues.remove(&task)
+        if let Some((source, cue)) = self.dialogue_voice_cues.remove(&task)
             && source == self.execution.story_call_depth(task)
         {
             for submission in submissions {
-                if let NativeSubmission::Effect(StoryEffect::Say { voice, .. }
-                    | StoryEffect::PresentDialogue { voice, .. }) = submission
+                if let NativeSubmission::Effect(
+                    StoryEffect::Say { voice, voice_channel, voice_suppressed, .. }
+                    | StoryEffect::PresentDialogue { voice, voice_channel, voice_suppressed, .. },
+                ) = submission
                 {
-                    *voice = name;
+                    *voice = cue.path;
+                    *voice_channel = cue.channel;
+                    *voice_suppressed = cue.suppressed;
                     break;
                 }
             }
@@ -265,6 +290,7 @@ impl StoryRuntime {
         task: ExecutionId,
         plan: Option<&SessionPlan>,
     ) -> Result<Vec<StoryRuntimeEvent>, StoryRuntimeError> {
+        self.cancel_stale_sequences(task)?;
         let mut submissions = self.host.drain_submissions();
         self.bind_dialogue_voice(task, submissions.as_mut_slice());
         let mut recorded = Vec::new();

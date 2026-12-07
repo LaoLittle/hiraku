@@ -64,7 +64,7 @@ fn reactive_name_fallback_clears_ids_when_custom_names_are_shown() {
                     if name == "bob" { return "" }
                     return name
                 }
-                canvas { text(${fallback(speaker)}) }
+                canvas { text(fallback(speaker)) }
             "#,
         UiContext::default(),
         &TextureCatalog::default(),
@@ -146,7 +146,7 @@ fn story_text_templates_cross_the_ui_boundary_and_render_in_the_ui_language() {
         hiraku_script::ScriptSource { path: "card.ui.hks".into(), namespace: None, source: ui_source.into() },
         hiraku_script::ScriptSource {
             path: "story.hks".into(), namespace: None,
-            source: "var name = \"艾玛\"\nui.open(\"card.ui.hks\", .{ label: @id(\"card\") \"你好，#env.name\" })\n".into(),
+            source: "var name = \"艾玛\"\nui.open(\"card.ui.hks\", .{ label: '#id(\"card\")你好，#env.name' })\n".into(),
         },
     ], RenderOptions::plain()).expect("TextTemplate is a UI boundary type");
     let code = crate::script::story::StoryProgram::Project { program: story.program.clone(), entry: story.paths["story.hks"] };

@@ -149,7 +149,7 @@ impl<'a, 'hir> Validator<'a, 'hir> {
             ScriptType::TupleOf(types) | ScriptType::Union(types) => {
                 types.iter().any(|ty| self.contains_builder(ty))
             }
-            ScriptType::Binding(inner) | ScriptType::Optional(inner) | ScriptType::List(inner) => {
+            ScriptType::Optional(inner) | ScriptType::List(inner) => {
                 self.contains_builder(inner)
             }
             ScriptType::Map(key, value) => {
@@ -499,7 +499,7 @@ impl<'a, 'hir> Validator<'a, 'hir> {
         span: Span,
     ) {
         let result = match ty {
-            ScriptType::Callable { result, .. } | ScriptType::Binding(result) => {
+            ScriptType::Callable { result, .. } => {
                 Some(result.as_ref())
             }
             // An untyped Function still must not erase a builder tail value.
@@ -857,8 +857,6 @@ mod tests {
             "fn misuse(b: Builder) { let option = .some(b) }",
             "fn misuse(b: Builder) { let closure = { b.value } }",
             "fn misuse(b: Builder) { let closure = { ignored: Int -> b.value } }",
-            "fn misuse(b: Builder) { let binding = ${b.value} }",
-            "fn misuse(b: Builder) { let binding = ${make()} }",
             "fn misuse(b: Builder) { let closure = { make() } }",
         ] {
             rejects(source);

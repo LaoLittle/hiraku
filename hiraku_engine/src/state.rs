@@ -172,7 +172,6 @@ pub struct CameraSnapshot {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadingPage {
     pub previously_read: bool,
-    pub next_voiced: bool,
     #[serde(default)]
     pub voiced: bool,
 }

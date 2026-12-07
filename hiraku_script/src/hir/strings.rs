@@ -1,7 +1,57 @@
 //! String interpolation is ordinary, resumable expression bytecode.
-//! Translatable text reads values only through typed `#env` paths.
-use super::{HirExpr, HirExprKind, HirLiteral, Lowerer, TranslatableText};
-use crate::{EnvReference, ScriptType, Span, Stmt, TextId};
+//! Translatable text reads values only through typed `#env` paths and gets
+//! deterministic auto-hashed IDs (or inline `#id(...)` overrides).
+use super::{
+    HirArena, HirArgument, HirBlock, HirExpr, HirExprKind, HirFunction, HirLiteral, HirStmt,
+    HirStmtKind, HirWhenArm, Lowerer, TranslatableText,
+};
+use crate::{EnvReference, ScriptType, Span, Stmt};
+use std::collections::BTreeMap;
+
+/// Normalize a module source path so loose files and packaged `.hdp` archives
+/// hash to identical translation IDs.
+pub fn normalize_text_id_path(path: &str) -> &str {
+    let path = if let Some(rest) = path.strip_prefix("hdp://") {
+        rest.split_once('/').map_or(rest, |(_, inner)| inner)
+    } else {
+        path
+    };
+    path.trim_start_matches("./").trim_start_matches('/')
+}
+
+fn format_short_hash(hash: blake3::Hash) -> String {
+    let bytes = hash.as_bytes();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+    )
+}
+
+/// Deterministic 12-hex-char translation ID from `(path, source, 1-based occurrence)`.
+pub fn auto_text_id(path: &str, source: &str, occurrence: u32) -> String {
+    let path = normalize_text_id_path(path);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hiraku-text-v1\0occ\0");
+    hasher.update(&(path.len() as u64).to_le_bytes());
+    hasher.update(path.as_bytes());
+    hasher.update(&(source.len() as u64).to_le_bytes());
+    hasher.update(source.as_bytes());
+    hasher.update(&occurrence.to_le_bytes());
+    format_short_hash(hasher.finalize())
+}
+
+/// Deterministic 12-hex-char translation ID from `(path, source, integer salt)` (`#id(n)`).
+pub fn salted_text_id(path: &str, source: &str, salt: i64) -> String {
+    let path = normalize_text_id_path(path);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hiraku-text-v1\0salt\0");
+    hasher.update(&(path.len() as u64).to_le_bytes());
+    hasher.update(path.as_bytes());
+    hasher.update(&(source.len() as u64).to_le_bytes());
+    hasher.update(source.as_bytes());
+    hasher.update(&salt.to_le_bytes());
+    format_short_hash(hasher.finalize())
+}
 
 /// `#env` reads must be a variable plus stored fields, never calls.
 fn is_env_read(expression: &HirExpr<'_>) -> bool {
@@ -29,13 +79,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     }
 
     /// A string literal where a `String` is expected.
-    pub(super) fn lower_plain_string(&mut self, text: &str, id: Option<&TextId>, span: Span) -> &'hir HirExpr<'hir> {
-        if let Some(id) = id {
-            self.error(
-                format!("`@id(\"{}\")` marks translatable text, but this literal is a plain String here", id.value),
-                id.span,
-            );
-        }
+    pub(super) fn lower_plain_string(&mut self, text: &str, span: Span) -> &'hir HirExpr<'hir> {
         self.lower_string(text, span)
     }
 
@@ -44,17 +88,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     pub(super) fn lower_text_literal(
         &mut self,
         text: &str,
-        id: Option<&TextId>,
         env: &[EnvReference],
         span: Span,
     ) -> &'hir HirExpr<'hir> {
         if text.contains("${") {
-            if let Some(id) = id {
-                self.error(
-                    "`@id` cannot mark a `${...}` literal: it is an interpolated String, not translatable text; read values with `#env.path` instead",
-                    id.span,
-                );
-            } else if self.require_text_ids {
+            if self.require_text_ids {
                 self.error(
                     "translatable text cannot use `${...}` interpolation; read values with `#env.path` instead",
                     span,
@@ -63,7 +101,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             return self.lower_string(text, span);
         }
         // `""` (narration's speaker, a cleared label) has nothing to translate.
-        if text.is_empty() && id.is_none() {
+        if text.is_empty() {
             return self.lower_string(text, span);
         }
         let template = match hiraku_text::template::Template::parse(text) {
@@ -73,22 +111,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 return self.never(span);
             }
         };
-        match id {
-            Some(id) => match self.text_ids.get(&id.value) {
-                Some(first) if first != text => self.error(
-                    format!("text id `{}` already marks different text; an id may only repeat the same literal", id.value),
-                    id.span,
-                ),
-                Some(_) => {}
-                None => {
-                    self.text_ids.insert(id.value.clone(), text.to_owned());
-                }
-            },
-            None if self.require_text_ids => {
-                self.error("translatable text requires a stable `@id(\"...\")` before the literal", span);
-            }
-            None => {}
-        }
+        let clean = template.source();
         let mut captures = Vec::new();
         for path in template.env_paths() {
             let fallback;
@@ -111,22 +134,74 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
             captures.push((self.arena.alloc_str(path) as &str, value));
         }
-        self.texts.insert((span.start, span.end), TranslatableText {
+        let span_key = (span.start as usize, span.end as usize);
+        self.text_specs.insert(span_key, template.id().cloned());
+        self.texts.insert(span_key, TranslatableText {
             span,
-            id: id.map(|id| id.value.clone()),
-            id_span: id.map(|id| id.span),
-            source: text.to_owned(),
+            id: None,
+            id_span: None,
+            source: clean.to_owned(),
             env_paths: template.env_paths().map(str::to_owned).collect(),
         });
         self.alloc_expression(
             HirExprKind::TextTemplate {
-                source: self.arena.alloc_str(text),
-                id: id.map(|id| &*self.arena.alloc_str(&id.value)),
+                source: self.arena.alloc_str(clean),
+                id: None,
                 captures: self.arena.alloc_slice_copy(&captures),
             },
             ScriptType::TextTemplate,
             span,
         )
+    }
+
+    /// Assign final translation IDs in strict source byte order `(span.start, span.end)`
+    /// and patch every `HirExprKind::TextTemplate` in `entry` and lowered functions.
+    pub(super) fn resolve_text_ids(&mut self, entry: &mut &'hir HirBlock<'hir>) {
+        if self.texts.is_empty() {
+            return;
+        }
+        let module_path = self.source_path.clone().unwrap_or_default();
+        let mut occurrences: BTreeMap<String, u32> = BTreeMap::new();
+        let mut resolved: BTreeMap<(usize, usize), &'hir str> = BTreeMap::new();
+        let mut errors = Vec::new();
+        for (&span_key, text) in &mut self.texts {
+            let spec = self.text_specs.get(&span_key).and_then(Option::as_ref);
+            let id = match spec {
+                Some(hiraku_text::template::TextIdSpec::Explicit(key)) => {
+                    match self.text_ids.get(key) {
+                        Some(first) if first != &text.source => {
+                            errors.push((
+                                format!("text id `{key}` already marks different text; an id may only repeat the same literal"),
+                                text.span,
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            self.text_ids.insert(key.clone(), text.source.clone());
+                        }
+                    }
+                    key.clone()
+                }
+                Some(hiraku_text::template::TextIdSpec::Salt(salt)) => {
+                    salted_text_id(&module_path, &text.source, *salt)
+                }
+                None => {
+                    let count = occurrences.entry(text.source.clone()).or_default();
+                    *count += 1;
+                    auto_text_id(&module_path, &text.source, *count)
+                }
+            };
+            text.id = Some(id.clone());
+            resolved.insert(span_key, self.arena.alloc_str(&id));
+        }
+        for (message, span) in errors {
+            self.error(message, span);
+        }
+        *entry = patch_block(self.arena, entry, &resolved);
+        for function in &mut self.lowered_functions {
+            let body = patch_block(self.arena, function.body, &resolved);
+            *function = HirFunction { body, ..*function };
+        }
     }
 
     pub(super) fn lower_string(&mut self, text: &str, span: Span) -> &'hir HirExpr<'hir> {
@@ -192,4 +267,403 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             )
         }
     }
+}
+
+fn patch_block<'hir>(
+    arena: &'hir HirArena,
+    block: &'hir HirBlock<'hir>,
+    resolved: &BTreeMap<(usize, usize), &'hir str>,
+) -> &'hir HirBlock<'hir> {
+    let mut changed = false;
+    let mut statements = Vec::with_capacity(block.statements.len());
+    for &stmt in block.statements {
+        let next = patch_stmt(arena, stmt, resolved);
+        if !std::ptr::eq(next, stmt) {
+            changed = true;
+        }
+        statements.push(next);
+    }
+    if !changed {
+        return block;
+    }
+    arena.alloc(HirBlock {
+        statements: arena.alloc_slice_copy(&statements),
+        span: block.span,
+    })
+}
+
+fn patch_stmt<'hir>(
+    arena: &'hir HirArena,
+    stmt: &'hir HirStmt<'hir>,
+    resolved: &BTreeMap<(usize, usize), &'hir str>,
+) -> &'hir HirStmt<'hir> {
+    let kind = match stmt.kind {
+        HirStmtKind::Return(value) => {
+            let next = value.map(|expr| patch_expr(arena, expr, resolved));
+            if value.zip(next).is_none_or(|(a, b)| std::ptr::eq(a, b)) {
+                return stmt;
+            }
+            HirStmtKind::Return(next)
+        }
+        HirStmtKind::Let { local, value, commit } => {
+            let next_value = patch_expr(arena, value, resolved);
+            let next_commit = commit.map(|expr| patch_expr(arena, expr, resolved));
+            if std::ptr::eq(next_value, value)
+                && commit.zip(next_commit).is_none_or(|(a, b)| std::ptr::eq(a, b))
+            {
+                return stmt;
+            }
+            HirStmtKind::Let {
+                local,
+                value: next_value,
+                commit: next_commit,
+            }
+        }
+        HirStmtKind::Global { global, value, commit } => {
+            let next_value = value.map(|expr| patch_expr(arena, expr, resolved));
+            let next_commit = commit.map(|expr| patch_expr(arena, expr, resolved));
+            if value.zip(next_value).is_none_or(|(a, b)| std::ptr::eq(a, b))
+                && commit.zip(next_commit).is_none_or(|(a, b)| std::ptr::eq(a, b))
+            {
+                return stmt;
+            }
+            HirStmtKind::Global {
+                global,
+                value: next_value,
+                commit: next_commit,
+            }
+        }
+        HirStmtKind::Assign { target, value } => {
+            let next_value = patch_expr(arena, value, resolved);
+            if std::ptr::eq(next_value, value) {
+                return stmt;
+            }
+            HirStmtKind::Assign {
+                target,
+                value: next_value,
+            }
+        }
+        HirStmtKind::Expr(value) => {
+            let next_value = patch_expr(arena, value, resolved);
+            if std::ptr::eq(next_value, value) {
+                return stmt;
+            }
+            HirStmtKind::Expr(next_value)
+        }
+        HirStmtKind::If {
+            condition,
+            then_block,
+            else_block,
+        } => {
+            let next_cond = patch_expr(arena, condition, resolved);
+            let next_then = patch_block(arena, then_block, resolved);
+            let next_else = else_block.map(|block| patch_block(arena, block, resolved));
+            if std::ptr::eq(next_cond, condition)
+                && std::ptr::eq(next_then, then_block)
+                && else_block.zip(next_else).is_none_or(|(a, b)| std::ptr::eq(a, b))
+            {
+                return stmt;
+            }
+            HirStmtKind::If {
+                condition: next_cond,
+                then_block: next_then,
+                else_block: next_else,
+            }
+        }
+        HirStmtKind::While { condition, body } => {
+            let next_cond = patch_expr(arena, condition, resolved);
+            let next_body = patch_block(arena, body, resolved);
+            if std::ptr::eq(next_cond, condition) && std::ptr::eq(next_body, body) {
+                return stmt;
+            }
+            HirStmtKind::While {
+                condition: next_cond,
+                body: next_body,
+            }
+        }
+    };
+    arena.alloc(HirStmt {
+        kind,
+        span: stmt.span,
+    })
+}
+
+fn patch_exprs<'hir>(
+    arena: &'hir HirArena,
+    values: &'hir [&'hir HirExpr<'hir>],
+    resolved: &BTreeMap<(usize, usize), &'hir str>,
+) -> Option<&'hir [&'hir HirExpr<'hir>]> {
+    let mut changed = false;
+    let mut next = Vec::with_capacity(values.len());
+    for &expr in values {
+        let patched = patch_expr(arena, expr, resolved);
+        if !std::ptr::eq(patched, expr) {
+            changed = true;
+        }
+        next.push(patched);
+    }
+    changed.then(|| arena.alloc_slice_copy(&next))
+}
+
+fn patch_expr<'hir>(
+    arena: &'hir HirArena,
+    expr: &'hir HirExpr<'hir>,
+    resolved: &BTreeMap<(usize, usize), &'hir str>,
+) -> &'hir HirExpr<'hir> {
+    let kind = match expr.kind {
+        HirExprKind::TextTemplate {
+            source,
+            id,
+            captures,
+        } => {
+            let span_key = (expr.span.start as usize, expr.span.end as usize);
+            let next_id = resolved.get(&span_key).copied().or(id);
+            let mut changed = next_id != id;
+            let mut next_captures = Vec::with_capacity(captures.len());
+            for &(path, value) in captures {
+                let patched = patch_expr(arena, value, resolved);
+                if !std::ptr::eq(patched, value) {
+                    changed = true;
+                }
+                next_captures.push((path, patched));
+            }
+            if !changed {
+                return expr;
+            }
+            HirExprKind::TextTemplate {
+                source,
+                id: next_id,
+                captures: arena.alloc_slice_copy(&next_captures),
+            }
+        }
+        HirExprKind::When {
+            value,
+            type_name,
+            arms,
+        } => {
+            let next_value = patch_expr(arena, value, resolved);
+            let mut changed = !std::ptr::eq(next_value, value);
+            let mut next_arms = Vec::with_capacity(arms.len());
+            for &arm in arms {
+                let next_body = patch_block(arena, arm.body, resolved);
+                if !std::ptr::eq(next_body, arm.body) {
+                    changed = true;
+                }
+                next_arms.push(HirWhenArm {
+                    body: next_body,
+                    ..arm
+                });
+            }
+            if !changed {
+                return expr;
+            }
+            HirExprKind::When {
+                value: next_value,
+                type_name,
+                arms: arena.alloc_slice_copy(&next_arms),
+            }
+        }
+        HirExprKind::Intrinsic {
+            operation,
+            argument,
+        } => {
+            let next = patch_expr(arena, argument, resolved);
+            if std::ptr::eq(next, argument) {
+                return expr;
+            }
+            HirExprKind::Intrinsic {
+                operation,
+                argument: next,
+            }
+        }
+        HirExprKind::GuardNever(inner) => {
+            let next = patch_expr(arena, inner, resolved);
+            if std::ptr::eq(next, inner) {
+                return expr;
+            }
+            HirExprKind::GuardNever(next)
+        }
+        HirExprKind::UnaryMinus(inner) => {
+            let next = patch_expr(arena, inner, resolved);
+            if std::ptr::eq(next, inner) {
+                return expr;
+            }
+            HirExprKind::UnaryMinus(next)
+        }
+        HirExprKind::Member {
+            object,
+            member,
+            safe,
+            optional_field,
+        } => {
+            let next = patch_expr(arena, object, resolved);
+            if std::ptr::eq(next, object) {
+                return expr;
+            }
+            HirExprKind::Member {
+                object: next,
+                member,
+                safe,
+                optional_field,
+            }
+        }
+        HirExprKind::NonNull(inner) => {
+            let next = patch_expr(arena, inner, resolved);
+            if std::ptr::eq(next, inner) {
+                return expr;
+            }
+            HirExprKind::NonNull(next)
+        }
+        HirExprKind::OptionalSome(inner) => {
+            let next = patch_expr(arena, inner, resolved);
+            if std::ptr::eq(next, inner) {
+                return expr;
+            }
+            HirExprKind::OptionalSome(next)
+        }
+        HirExprKind::Cast {
+            value,
+            target,
+            mode,
+        } => {
+            let next = patch_expr(arena, value, resolved);
+            if std::ptr::eq(next, value) {
+                return expr;
+            }
+            HirExprKind::Cast {
+                value: next,
+                target,
+                mode,
+            }
+        }
+        HirExprKind::AutoOp { op, value, target } => {
+            let next = value.map(|inner| patch_expr(arena, inner, resolved));
+            if value.zip(next).is_none_or(|(a, b)| std::ptr::eq(a, b)) {
+                return expr;
+            }
+            HirExprKind::AutoOp {
+                op,
+                value: next,
+                target,
+            }
+        }
+        HirExprKind::Call {
+            type_bindings,
+            callee,
+            arguments,
+            function,
+        } => {
+            let next_callee = patch_expr(arena, callee, resolved);
+            let mut changed = !std::ptr::eq(next_callee, callee);
+            let mut next_args = Vec::with_capacity(arguments.len());
+            for &arg in arguments {
+                let next_value = patch_expr(arena, arg.value, resolved);
+                if !std::ptr::eq(next_value, arg.value) {
+                    changed = true;
+                }
+                next_args.push(HirArgument {
+                    value: next_value,
+                    ..arg
+                });
+            }
+            if !changed {
+                return expr;
+            }
+            HirExprKind::Call {
+                type_bindings,
+                callee: next_callee,
+                arguments: arena.alloc_slice_copy(&next_args),
+                function,
+            }
+        }
+        HirExprKind::Tuple(values) => match patch_exprs(arena, values, resolved) {
+            Some(next) => HirExprKind::Tuple(next),
+            None => return expr,
+        },
+        HirExprKind::List(values) => match patch_exprs(arena, values, resolved) {
+            Some(next) => HirExprKind::List(next),
+            None => return expr,
+        },
+        HirExprKind::JoinStrings(values) => match patch_exprs(arena, values, resolved) {
+            Some(next) => HirExprKind::JoinStrings(next),
+            None => return expr,
+        },
+        HirExprKind::Variant {
+            type_name,
+            variant,
+            values,
+        } => match patch_exprs(arena, values, resolved) {
+            Some(next) => HirExprKind::Variant {
+                type_name,
+                variant,
+                values: next,
+            },
+            None => return expr,
+        },
+        HirExprKind::Map { type_name, fields } => {
+            let mut changed = false;
+            let mut next_fields = Vec::with_capacity(fields.len());
+            for &(name, value) in fields {
+                let next_value = patch_expr(arena, value, resolved);
+                if !std::ptr::eq(next_value, value) {
+                    changed = true;
+                }
+                next_fields.push((name, next_value));
+            }
+            if !changed {
+                return expr;
+            }
+            HirExprKind::Map {
+                type_name,
+                fields: arena.alloc_slice_copy(&next_fields),
+            }
+        }
+        HirExprKind::Lambda {
+            parameters,
+            body,
+            return_value,
+        } => {
+            let next_body = patch_block(arena, body, resolved);
+            if std::ptr::eq(next_body, body) {
+                return expr;
+            }
+            HirExprKind::Lambda {
+                parameters,
+                body: next_body,
+                return_value,
+            }
+        }
+        HirExprKind::Block(block) => {
+            let next_block = patch_block(arena, block, resolved);
+            if std::ptr::eq(next_block, block) {
+                return expr;
+            }
+            HirExprKind::Block(next_block)
+        }
+        HirExprKind::Binary { left, op, right } => {
+            let next_left = patch_expr(arena, left, resolved);
+            let next_right = patch_expr(arena, right, resolved);
+            if std::ptr::eq(next_left, left) && std::ptr::eq(next_right, right) {
+                return expr;
+            }
+            HirExprKind::Binary {
+                left: next_left,
+                op,
+                right: next_right,
+            }
+        }
+        HirExprKind::Literal(_)
+        | HirExprKind::Local(_)
+        | HirExprKind::Global(_)
+        | HirExprKind::Function(_)
+        | HirExprKind::Builtin(_)
+        | HirExprKind::Selector(_)
+        | HirExprKind::Symbol(_)
+        | HirExprKind::Unresolved(_) => return expr,
+    };
+    arena.alloc(HirExpr {
+        kind,
+        ty: expr.ty,
+        span: expr.span,
+    })
 }

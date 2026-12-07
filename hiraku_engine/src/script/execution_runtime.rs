@@ -283,6 +283,23 @@ impl ExecutionRuntime {
             .or_else(|| self.executions.get(&execution)?.story_origin.as_deref())
     }
 
+    pub(crate) fn story_site_for_execution(&self, execution: ExecutionId) -> Option<(String, u32)> {
+        let state = self.executions.get(&execution)?;
+        let (module, vm) = std::iter::once((state.module, &state.vm))
+            .chain(state.callers.iter().rev().map(|(m, vm)| (*m, vm)))
+            .chain(state.initializer.iter().map(|(_, m, _, vm)| (*m, vm)))
+            .find(|(module, _)| self.program.modules[module.0 as usize].name.is_none())?;
+        let section = self.program.modules[module.0 as usize]
+            .bytecode
+            .debug
+            .source
+            .as_ref()
+            .map(|source| source.path.clone())
+            .or_else(|| state.story_origin.clone())
+            .unwrap_or_else(|| format!("module:{}", module.0));
+        Some((section, vm.current_site_ordinal()))
+    }
+
     #[cfg(test)]
     pub(crate) fn call_paths(&self) -> Vec<String> {
         let mut paths = Vec::new();

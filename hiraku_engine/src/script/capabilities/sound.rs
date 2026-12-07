@@ -144,7 +144,7 @@ fn commit_sound(context: &mut StoryHostContext, id: u64, channel: Channel, named
             Some(channel) => StoryEffect::PlaySfxChannel { channel, path, volume, fade_in, looped, voices },
             None => StoryEffect::PlaySfx { path, volume, fade_in },
         },
-        Channel::Voice => StoryEffect::PlayVoice { path, volume, suppressed },
+        Channel::Voice => StoryEffect::PlayVoice { path, volume, suppressed, channel: channel_name },
     };
     let operation = context.submit_operation([effect], Value::Unit)?;
     let kind = match channel { Channel::Music => 140, Channel::Sfx => 141, Channel::Voice => 142 };
@@ -395,6 +395,12 @@ mod api {
     fn voice_enabled(context: &mut StoryHostContext, builder: VoiceBuilder, enabled: bool) -> Result<VoiceBuilder, NativeError> {
         context.sound.sound(builder.0, Channel::Voice, false)?.suppressed = !enabled; Ok(builder)
     }
+    #[hks(name = "channel", selector = "VoiceBuilder", receiver)]
+    fn voice_channel(context: &mut StoryHostContext, builder: VoiceBuilder, name: String) -> Result<VoiceBuilder, NativeError> {
+        nonempty(&name)?;
+        context.sound.sound(builder.0, Channel::Voice, false)?.channel_name = Some(name);
+        Ok(builder)
+    }
     #[hks(name = "volume", selector = "VoiceBuilder", receiver)]
     fn voice_volume(context: &mut StoryHostContext, builder: VoiceBuilder, volume: f64) -> Result<VoiceBuilder, NativeError> {
         let volume = gain(volume)?;
@@ -485,7 +491,6 @@ mod tests {
         for source in [
             "voice(\"voice/alice\").time(1s)",
             "voice(\"voice/alice\").looped()",
-            "voice(\"voice/alice\").channel(\"alice\")",
             "sfx(\"sound/bell\").looped()",
             "audio.stop(.bgm).volume(0.5)",
             "audio.stop(.named(\"alice\")).looped()",
@@ -506,7 +511,7 @@ mod tests {
             assert!(compile_story_bytecode("audio.hks", source).is_err(), "{source}");
         }
         compile_story_bytecode("audio.hks",
-            "bgm(\"theme\").channel(\"music\").looped(false).volume(0.5).time(1ms)\nsfx(\"wind\").channel(\"ambient\").looped().time(1s)\nvoice(\"alice\").volume(0.5)\naudio.volume(\"ambient\", 0.2).time(1s)\naudio.stop(.named(\"ambient\")).time(1ms)\naudio.stop(.bgm).time(1ms)\naudio.stopVoice()").unwrap();
+            "bgm(\"theme\").channel(\"music\").looped(false).volume(0.5).time(1ms)\nsfx(\"wind\").channel(\"ambient\").looped().time(1s)\nvoice(\"alice\").channel(\"alice\").volume(0.5)\naudio.volume(\"ambient\", 0.2).time(1s)\naudio.stop(.named(\"ambient\")).time(1ms)\naudio.stop(.bgm).time(1ms)\naudio.stopVoice()").unwrap();
     }
 
     #[test]

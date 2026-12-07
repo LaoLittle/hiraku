@@ -289,6 +289,29 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 continue;
             }
         };
+        if dialogue_state.auto_enabled
+            && user_settings.reading.auto_voice == crate::storage::AutoVoice::NextVoiced
+            && (voice_state.active.is_some() || !voice_state.concurrent.is_empty())
+            && let Some(SequencedScriptCommand {
+                command: QueuedSceneCommand::Script(front),
+                ..
+            }) = pending_script_commands.items.front()
+        {
+            let blocks_for_voice = match front {
+                ScriptCommand::Audio(AudioCommand::PlayVoice { character, .. }) => {
+                    character.as_deref().is_none_or(|c| !user_settings.character_voice_muted(c))
+                }
+                ScriptCommand::Audio(AudioCommand::StopVoice)
+                | ScriptCommand::Ui(crate::script::story::UiCommand::SetPrinterVisible { visible: false, .. })
+                | ScriptCommand::Ui(crate::script::story::UiCommand::ShowScreen { push: false, .. })
+                | ScriptCommand::Runtime(RuntimeCommand::Navigate { .. }) => true,
+                _ => false,
+            };
+            if blocks_for_voice {
+                redraw.request();
+                break;
+            }
+        }
         let Some(queued) = pending_script_commands.dispatch_next() else {
             break;
         };
@@ -454,37 +477,6 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 }
                 shared_state.0.input_mode = mode;
             }
-            ScriptCommand::Runtime(RuntimeCommand::FinishReadingPage { section, index }) => {
-                if let Err(error) = crate::storage::profile::reading_progress(&section, index, true) {
-                    fail_runtime(&mut script_runtime, &mut pending_script_commands, "reading progress failed", &error.to_string());
-                    return;
-                }
-            }
-            ScriptCommand::Runtime(RuntimeCommand::ReadingPage { section, index, voiced, next_voiced }) => {
-                let previously_read = match crate::storage::profile::reading_progress(&section, index, false) {
-                    Ok(read) => read,
-                    Err(error) => {
-                        fail_runtime(&mut script_runtime, &mut pending_script_commands, "reading progress failed", &error.to_string());
-                        return;
-                    }
-                };
-                shared_state.0.reading = Some(crate::state::ReadingPage { previously_read, voiced, next_voiced });
-                shared_state.0.reading_identity = Some((section, index));
-                let mode = &mut shared_state.0.input_mode;
-                if previously_read && user_settings.reading.auto_skip_read && !mode.fast_forward && !dialogue_state.fast_forward_held
-                    && dialogue_history.seek.forward.is_none() && mode.enabled && mode.permissions.fast_forward {
-                    dialogue_state.select_fast_forward(mode, true);
-                    script_runtime.synchronize_input_mode(mode);
-                } else if !previously_read && !user_settings.reading.skip_unread {
-                    mode.fast_forward = false;
-                    dialogue_state.apply_input_mode(mode);
-                    script_runtime.synchronize_input_mode(mode);
-                    if !user_settings.reading.force_skip_unread { dialogue_state.fast_forward_held = false; }
-                    if !dialogue_state.fast_forward_held && let Some(pacing) = pacing.as_mut() {
-                        pacing.stop();
-                    }
-                }
-            }
             ScriptCommand::Runtime(RuntimeCommand::MarkScene { origin }) => {
                 if origin { dialogue_history.seek.origin_armed = true; }
                 else { dialogue_history.seek.armed = true; }
@@ -586,6 +578,53 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 if matches!(command, DialogueCommand::ClearText)
                     && super::dialogue::cut_page_voice(&user_settings, dialogue_state.auto_enabled) {
                     finish_all_voices(&mut commands, &mut animations, &mut voice_state);
+                }
+                match &command {
+                    DialogueCommand::Say { reading_site, voiced, .. } => {
+                        if let Some((section, index)) = reading_site.as_ref() {
+                            let previously_read = match crate::storage::profile::reading_progress(section, *index, false) {
+                                Ok(read) => read,
+                                Err(error) => {
+                                    fail_runtime(&mut script_runtime, &mut pending_script_commands, "reading progress failed", &error.to_string());
+                                    return;
+                                }
+                            };
+                            shared_state.0.reading = Some(crate::state::ReadingPage { previously_read, voiced: *voiced });
+                            shared_state.0.reading_identity = Some((section.clone(), *index));
+                            let mode = &mut shared_state.0.input_mode;
+                            if previously_read && user_settings.reading.auto_skip_read && !mode.fast_forward && !dialogue_state.fast_forward_held
+                                && dialogue_history.seek.forward.is_none() && mode.enabled && mode.permissions.fast_forward {
+                                dialogue_state.select_fast_forward(mode, true);
+                                script_runtime.synchronize_input_mode(mode);
+                            } else if !previously_read && !user_settings.reading.skip_unread {
+                                mode.fast_forward = false;
+                                dialogue_state.apply_input_mode(mode);
+                                script_runtime.synchronize_input_mode(mode);
+                                if !user_settings.reading.force_skip_unread { dialogue_state.fast_forward_held = false; }
+                                if !dialogue_state.fast_forward_held && let Some(pacing) = pacing.as_mut() {
+                                    pacing.stop();
+                                }
+                            }
+                        } else {
+                            shared_state.0.reading = Some(crate::state::ReadingPage { previously_read: false, voiced: *voiced });
+                            shared_state.0.reading_identity = None;
+                        }
+                    }
+                    DialogueCommand::Continue { reading_site, .. } => {
+                        if let Some((section, index)) = reading_site.as_ref() {
+                            let previously_read = match crate::storage::profile::reading_progress(section, *index, false) {
+                                Ok(read) => read,
+                                Err(error) => {
+                                    fail_runtime(&mut script_runtime, &mut pending_script_commands, "reading progress failed", &error.to_string());
+                                    return;
+                                }
+                            };
+                            let voiced = shared_state.0.reading.is_some_and(|p| p.voiced);
+                            shared_state.0.reading = Some(crate::state::ReadingPage { previously_read, voiced });
+                            shared_state.0.reading_identity = Some((section.clone(), *index));
+                        }
+                    }
+                    _ => {}
                 }
                 dispatch_dialogue_command(
                 command,

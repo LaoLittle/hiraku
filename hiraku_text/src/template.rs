@@ -38,25 +38,43 @@ impl LocalizableText {
     }
 }
 
+/// Translation identity marker extracted from an inline `#id(...)` directive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextIdSpec {
+    /// Local disambiguation salt (`#id(1)`): hashed with `(path, source, salt)`.
+    Salt(i64),
+    /// Explicit stable translation key (`#id("speaker.atri")`).
+    Explicit(String),
+}
+
 /// Rich text whose data is read only through `#env.path.to.field` (markup) or
 /// `env.path.to.field` (Typst code arguments and `#let` initializers).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Template {
     source: String,
+    id: Option<TextIdSpec>,
     env_paths: Vec<String>,
 }
 
 impl Template {
-    /// Validate the text and collect its `#env` field paths without data.
+    /// Validate the text, extract any top-level `#id(...)` directive, and
+    /// collect its `#env` field paths without data.
     pub fn parse(source: &str) -> Result<Self, TextError> {
+        let (clean, id) = crate::parser::extract_text_id(source)?;
+        let env_paths = crate::parser::env_paths(&clean)?;
         Ok(Self {
-            source: source.to_owned(),
-            env_paths: crate::parser::env_paths(source)?,
+            source: clean,
+            id,
+            env_paths,
         })
     }
 
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    pub fn id(&self) -> Option<&TextIdSpec> {
+        self.id.as_ref()
     }
 
     /// Distinct `#env` field paths such as `player.name`, in source order.
@@ -205,5 +223,26 @@ mod tests {
             "Bob"
         );
         assert!(text.render_with(|_, _| Ok("#env.other".into())).is_err());
+    }
+
+    #[test]
+    fn inline_id_directives_strip_from_source_and_render_empty() {
+        let salted = Template::parse("你好#id(1)").expect("salted");
+        assert_eq!(salted.source(), "你好");
+        assert_eq!(salted.id(), Some(&TextIdSpec::Salt(1)));
+
+        let prefixed = Template::parse("#id(2);你好").expect("prefixed");
+        assert_eq!(prefixed.source(), "你好");
+        assert_eq!(prefixed.id(), Some(&TextIdSpec::Salt(2)));
+
+        let explicit = Template::parse("アトリ#id(\"speaker.atri\")").expect("explicit");
+        assert_eq!(explicit.source(), "アトリ");
+        assert_eq!(explicit.id(), Some(&TextIdSpec::Explicit("speaker.atri".into())));
+
+        assert_eq!(crate::parse("你好#id(1)").expect("plain").text, "你好");
+        assert!(Template::parse("#id(1)").is_err());
+        assert!(Template::parse("你好#id(1)#id(2)").is_err());
+        assert!(Template::parse("#strong[你好#id(1)]").is_err());
+        assert!(Template::parse("你好#id(\"\")").is_err());
     }
 }

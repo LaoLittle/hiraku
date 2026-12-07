@@ -646,15 +646,6 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 }
             }
             ExprKind::Lambda { parameters, body } => self.deferred_body(parameters, body),
-            ExprKind::Binding(value) => {
-                let deferred = self.deferred;
-                let borrowed_scopes = self.borrowed_scopes;
-                self.borrowed_scopes = self.scopes.len();
-                self.deferred = true;
-                self.expression(value);
-                self.deferred = deferred;
-                self.borrowed_scopes = borrowed_scopes;
-            }
             ExprKind::UnaryMinus(value) | ExprKind::Not(value) => {
                 self.expression(value);
                 let method = if matches!(expression.kind, ExprKind::Not(_)) { "not" } else { "negate" };

@@ -36,6 +36,14 @@ impl Catalogs {
         Ok(catalogs)
     }
 
+    pub(in crate::playthrough) fn voice_characters(&self) -> std::sync::Arc<std::collections::BTreeMap<String, String>> {
+        self.audio.voice_characters()
+    }
+
+    pub(super) fn voice_character(&self, name: &str) -> Option<&str> {
+        self.audio.resolve_voice(name).and_then(|d| d.character.as_deref())
+    }
+
     pub(super) fn stage(&mut self, vfs: &HdpVfs, origin: &str, state: &mut Option<crate::stage::StageSnapshot>, mut command: Stage) -> Result<Option<Duration>, String> {
         if let Stage::Open { path, .. } = &mut command { *path = vfs.resolve_path(Some(origin), path); }
         let path = match &command {
@@ -169,7 +177,8 @@ pub(super) fn pacing(effect: &E) -> Pacing {
     let time = match effect {
         E::Say { .. } | E::ContinueDialogue { .. } => return Pacing::Dialogue,
         E::ShakeCamera { duration, .. } => return Pacing::CameraShake(*duration),
-        E::HidePrinter { duration } | E::StopMovie { duration, .. }
+        E::HidePrinter { duration, .. } => duration.unwrap_or_default(),
+        E::StopMovie { duration, .. }
         | E::StopBgm { duration } | E::StopSfxChannel { duration, .. }
         | E::SetBgmVolume { duration, .. }
         | E::Delay { duration, .. } | E::UnmountUiOverlay { duration, .. } | E::SetCamera { duration, .. } => *duration,

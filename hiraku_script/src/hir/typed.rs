@@ -6,6 +6,7 @@ mod inference;
 mod lifecycle;
 #[path = "strings.rs"]
 mod strings;
+pub use strings::{auto_text_id, normalize_text_id_path, salted_text_id};
 #[path = "type_admission.rs"]
 mod type_admission;
 
@@ -84,7 +85,7 @@ pub struct TranslatableText {
     /// The string literal, including its quotes.
     pub span: Span,
     pub id: Option<String>,
-    /// The whole `@id(...)` annotation.
+    /// Optional explicit annotation span, when present.
     pub id_span: Option<Span>,
     /// Decoded template text.
     pub source: String,
@@ -610,6 +611,7 @@ struct Lowerer<'hir, 'manifest> {
     external_types: Arc<BTreeMap<String, Arc<Stmt>>>,
     external_nominal_origins: Arc<BTreeMap<String, String>>,
     source_origin: Option<String>,
+    source_path: Option<String>,
     external_globals: crate::project::GlobalView,
     external_statement_hooks: Arc<BTreeSet<SymbolId>>,
     external_type_parameters: Arc<BTreeMap<SymbolId, Arc<[SymbolId]>>>,
@@ -651,12 +653,14 @@ struct Lowerer<'hir, 'manifest> {
     inference_entry: Option<usize>,
     entry_bindings: BTreeMap<SymbolId, Vec<(usize, HirLocalId)>>,
     entry_slots: BTreeMap<usize, HirLocalId>,
-    /// Host policy: every translatable literal needs `@id`, and `${...}` may
+    /// Host policy: reject `${...}` interpolation where translatable text is expected.
     /// not appear where translatable text is expected.
     require_text_ids: bool,
     /// Keyed by literal span: inference may lower one literal more than once.
     texts: BTreeMap<(usize, usize), TranslatableText>,
-    /// One literal text per id: repeating an id is how one text (a speaker
+    /// Inline `#id(...)` specs keyed by literal span.
+    text_specs: BTreeMap<(usize, usize), Option<hiraku_text::template::TextIdSpec>>,
+    /// One literal text per explicit id: repeating an id is how one text (a speaker
     /// name, say) is shared; reusing it for different text is an error.
     text_ids: BTreeMap<String, String>,
 }
@@ -742,6 +746,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         .and_then(|manifest| manifest.caller_source())
                         .map(str::to_owned)
                 }),
+            source_path: manifest
+                .and_then(|manifest| manifest.caller_source())
+                .map(str::to_owned),
             external_globals: Default::default(),
             external_statement_hooks: Arc::default(),
             external_type_parameters: Arc::default(),
@@ -782,6 +789,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             entry_slots: BTreeMap::new(),
             require_text_ids: false,
             texts: BTreeMap::new(),
+            text_specs: BTreeMap::new(),
             text_ids: BTreeMap::new(),
         }
     }
@@ -796,7 +804,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.current_function = None;
         self.scopes.clear();
         self.scopes.push(BTreeMap::new());
-        let entry = self.lower_statements(
+        let mut entry = self.lower_statements(
             source.statements.iter().filter(|statement| {
                 !matches!(
                     statement,
@@ -810,6 +818,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             Span::new(0, source_end(source) as u32),
             false,
         );
+        self.resolve_text_ids(&mut entry);
         if !self.errors.is_empty() {
             return Err(self.errors);
         }
@@ -2174,25 +2183,8 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     NumberUnit::Scalar => ScriptType::Float,
                 },
             ),
-            ExprKind::String { value, id, .. } => {
-                return self.lower_plain_string(value, id.as_ref(), expression.span);
-            }
-            ExprKind::Binding(value) => {
-                let value = self.lower_expression(value);
-                let result = self.expression_type(value).clone();
-                let statement = self.arena.alloc(HirStmt {
-                    kind: HirStmtKind::Expr(value),
-                    span: value.span,
-                });
-                let statements = self.arena.alloc_slice_copy(&[statement]);
-                let block = self.arena.alloc(HirBlock {
-                    statements,
-                    span: expression.span,
-                });
-                (
-                    HirExprKind::Block(block),
-                    ScriptType::Binding(Box::new(result)),
-                )
+            ExprKind::String { value, .. } => {
+                return self.lower_plain_string(value, expression.span);
             }
             ExprKind::Ident(name) => return self.lower_identifier(name, expression.span),
             ExprKind::Symbol(name) => {
@@ -2379,15 +2371,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                             expression.span,
                         );
                     }
-                }
-                if let ExprKind::Binding(bound) = &object.kind {
-                    let bound = flatten_selector(bound).unwrap_or_else(|| "expression".into());
-                    self.error(
-                        format!(
-                            "member access is outside the `$` binding; use `${{{bound}.{name}}}` to bind the complete selector"
-                        ),
-                        expression.span,
-                    );
                 }
                 if matches!(expression.kind, ExprKind::Member { .. })
                     && let Some(selector) = flatten_selector(expression)
@@ -2948,13 +2931,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 {
                     let expected = match expected {
                         ScriptType::Union(arms) => {
-                            let mut plain = arms
-                                .iter()
-                                .filter(|arm| !matches!(arm, ScriptType::Binding(_)));
+                            let mut plain = arms.iter().filter(|arm| {
+                                !matches!(arm, ScriptType::Callable { parameters, .. } if parameters.is_empty())
+                            });
                             match (plain.next(), plain.next()) {
                                 (Some(single), None)
                                     if arms.iter().any(|arm| {
-                                        matches!(arm, ScriptType::Binding(inner) if inner.as_ref() == single)
+                                        matches!(arm, ScriptType::Callable { parameters, result } if parameters.is_empty() && result.as_ref() == single)
                                     }) =>
                                 {
                                     single
@@ -3820,10 +3803,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 // Bindings/callables defer evaluation, not ownership. Preserve
                 // the established single-concrete-owner contextual conversion.
                 let mut concrete = types.iter().filter(|ty| {
-                    !matches!(
-                        ty,
-                        ScriptType::Binding(_) | ScriptType::Callable { .. } | ScriptType::Function
-                    )
+                    !matches!(ty, ScriptType::Callable { .. } | ScriptType::Function)
                 });
                 if let Some(owner) = concrete.next()
                     && concrete.next().is_none()
@@ -4165,9 +4145,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
         if (expected == Some(&ScriptType::TextTemplate)
             || matches!(expected, Some(ScriptType::Union(types)) if types.contains(&ScriptType::TextTemplate) && !types.contains(&ScriptType::String)))
-            && let ExprKind::String { value, id, env } = &expression.kind
+            && let ExprKind::String { value, env } = &expression.kind
         {
-            return self.lower_text_literal(value, id.as_ref(), env, expression.span);
+            return self.lower_text_literal(value, env, expression.span);
         }
         if let Some(ScriptType::Struct {
             name,
@@ -5742,9 +5722,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             TypeExprKind::List(inner) => {
                 Some(ScriptType::List(Box::new(self.type_from_ast(inner)?)))
             }
-            TypeExprKind::Binding(inner) => {
-                Some(ScriptType::Binding(Box::new(self.type_from_ast(inner)?)))
-            }
             TypeExprKind::Record(fields) => Some(ScriptType::Record(
                 fields
                     .iter()
@@ -5910,7 +5887,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
             return Some(builtin);
         }
-        if matches!(name, "List" | "Binding") {
+        if name == "List" {
             if arguments.len() != 1 {
                 self.error(
                     format!("type `{name}` expects exactly one type argument"),
@@ -5918,11 +5895,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 );
                 return None;
             }
-            return Some(match name {
-                "List" => ScriptType::List(Box::new(arguments[0].clone())),
-                "Binding" => ScriptType::Binding(Box::new(arguments[0].clone())),
-                _ => unreachable!(),
-            });
+            return Some(ScriptType::List(Box::new(arguments[0].clone())));
         }
         if name == "Map" {
             if arguments.len() != 2 {
@@ -6469,7 +6442,7 @@ pub(crate) fn discard_script_type(ty: ScriptType) {
                 pending.push(*result);
             }
             ScriptType::TupleOf(types) | ScriptType::Union(types) => pending.extend(types),
-            ScriptType::Binding(ty) | ScriptType::Optional(ty) | ScriptType::List(ty) => {
+            ScriptType::Optional(ty) | ScriptType::List(ty) => {
                 pending.push(*ty)
             }
             ScriptType::Enum {
@@ -6542,9 +6515,6 @@ fn substitute_admitted_type(
         }
         ScriptType::List(inner) => {
             ScriptType::List(Box::new(substitute_admitted_type(inner, substitutions)))
-        }
-        ScriptType::Binding(inner) => {
-            ScriptType::Binding(Box::new(substitute_admitted_type(inner, substitutions)))
         }
         ScriptType::Map(key, value) => ScriptType::Map(
             Box::new(substitute_admitted_type(key, substitutions)),

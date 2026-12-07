@@ -52,9 +52,12 @@ fn undeclared_preferences_select_the_original_and_translations_need_a_catalog() 
 #[test]
 fn story_effects_stay_original_while_presentation_translates_frozen_values_and_follows_a_switch() {
     use crate::script::{capabilities::StoryEffect, story::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode}};
-    let (_directory, vfs) = project(Some("id,original,zh-TW\nhi,你好，#env.name,妳好，#env.name！\nname.ema,艾玛,艾瑪\n"));
+    let speaker_id = hiraku_script::hir::auto_text_id("hi.hks", "艾玛", 1);
+    let hi_id = hiraku_script::hir::auto_text_id("hi.hks", "你好，#env.name", 1);
+    let csv = format!("id,original,zh-TW\n{hi_id},你好，#env.name,妳好，#env.name！\n{speaker_id},艾玛,艾瑪\n");
+    let (_directory, vfs) = project(Some(&csv));
     let mut localization = Localization::load(&vfs, Some("zh-TW"), None).unwrap();
-    let code = compile_story_bytecode("hi.hks", "var name = \"艾玛\"\nsay(@id(\"name.ema\") \"艾玛\", @id(\"hi\") \"你好，#env.name\")\nname = \"希罗\"\n").unwrap();
+    let code = compile_story_bytecode("hi.hks", "var name = \"艾玛\"\nsay(\"艾玛\", \"你好，#env.name\")\nname = \"希罗\"\n").unwrap();
     let mut runtime = StoryRuntime::new(code).unwrap();
     let (speaker, original) = loop {
         if let Some(StoryRuntimeEvent::Effect(StoryEffect::Say { speaker, text, .. })) = runtime.step().unwrap() { break (speaker, text) };
@@ -87,9 +90,9 @@ fn ui_reads_and_assigns_the_language_property_and_translates_ui_text() {
         global var number = 19
         fn slot(label: TextTemplate) -> UiNode { text(label) }
         canvas { column {
-            text(@id("start") "开始")
+            text('#id("start")开始')
             text(localization.lang)
-            slot(@id("slot") "存档 #env.number")
+            slot('#id("slot")存档 #env.number')
             button { text(item(localization.languages(), 1).name) }.onClick { localization.lang = "zh-CN" }
         } }"#,
         context, &Default::default(), &Default::default(), &[crate::state::StoredValue::Map(Default::default())]).unwrap();
@@ -148,7 +151,7 @@ fn secondary_language_renders_each_history_entry_from_its_frozen_records() {
     use crate::script::{capabilities::StoryEffect, story::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode}};
     let (_directory, vfs) = project(Some("id,original,zh-TW\na,一，#env.n,壹，#env.n\n"));
     let mut localization = Localization::load(&vfs, None, Some("zh-TW")).unwrap();
-    let code = compile_story_bytecode("a.hks", "let n = 7\nsay(\"A\", @id(\"a\") \"一，#env.n\")\n").unwrap();
+    let code = compile_story_bytecode("a.hks", "let n = 7\nsay(\"A\", '#id(\"a\")一，#env.n')\n").unwrap();
     let mut runtime = StoryRuntime::new(code).unwrap();
     let text = loop {
         if let Some(StoryRuntimeEvent::Effect(StoryEffect::Say { text, .. })) = runtime.step().unwrap() { break text };

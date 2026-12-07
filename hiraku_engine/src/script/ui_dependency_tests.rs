@@ -10,7 +10,7 @@ fn mount(source: &str) -> ScreenSpec {
 
 #[test]
 fn mount_state_remains_private_when_sources_change() {
-    let source = "import ui.widgets.*; global var name = \"alice\"; canvas { textInput(${name}).onChange { value: String -> name = value } }";
+    let source = "import ui.widgets.*; global var name = \"alice\"; canvas { textInput(name).onChange { value: String -> name = value } }";
     let first = mount(source);
     let second = mount(source);
     let left = first.composition.as_ref().unwrap();

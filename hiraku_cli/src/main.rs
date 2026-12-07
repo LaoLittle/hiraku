@@ -56,8 +56,6 @@ enum Command {
 
 #[derive(Subcommand)]
 enum I18nCommand {
-    /// Add `@id("<script>.<NNN>")` to every translatable text without one.
-    Stamp { project: PathBuf },
     /// Add new ids and declared language columns to localization.csv.
     Export { project: PathBuf },
     /// Record that translations were reviewed against the current script text.
@@ -215,7 +213,6 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 struct Project {
-    root: PathBuf,
     localization: hiraku_engine::ProjectLocalization,
     texts: Vec<hiraku_cli::i18n::ScriptText>,
     catalog_path: PathBuf,
@@ -235,7 +232,7 @@ impl Project {
             env_paths: text.env_paths.clone(),
         }).collect();
         let catalog_path = root.join("localization.csv");
-        Ok(Self { root, localization, texts, catalog_path })
+        Ok(Self { localization, texts, catalog_path })
     }
 
     fn catalog(&self) -> Result<Option<hiraku_text::catalog::Catalog>, Box<dyn Error>> {
@@ -262,18 +259,6 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<(), Box<dyn 
 fn run_i18n(command: I18nCommand) -> Result<(), Box<dyn Error>> {
     use hiraku_cli::i18n;
     match command {
-        I18nCommand::Stamp { project } => {
-            let project = Project::open(project)?;
-            let edits = i18n::stamp(&project.texts, project.catalog()?.as_ref());
-            let mut count = 0;
-            for (path, insertions) in &edits {
-                let file = project.root.join(path);
-                let source = std::fs::read_to_string(&file)?;
-                write_atomically(&file, i18n::apply(&source, insertions).as_bytes())?;
-                count += insertions.len();
-            }
-            println!("stamped {count} text(s) in {} file(s)", edits.len());
-        }
         I18nCommand::Export { project } => {
             let project = Project::open(project)?;
             let before = project.catalog()?;
@@ -283,7 +268,7 @@ fn run_i18n(command: I18nCommand) -> Result<(), Box<dyn Error>> {
             let unmarked = project.texts.iter().filter(|text| text.id.is_none()).count();
             println!("{} row(s), {} new; {} column(s)", catalog.rows.len(), catalog.rows.len() - rows, catalog.languages.len());
             if unmarked > 0 {
-                println!("{unmarked} text(s) have no @id and were skipped; run `hiraku i18n stamp` first");
+                println!("{unmarked} text(s) had no text id and were skipped");
             }
         }
         I18nCommand::Refresh { project, ids } => {

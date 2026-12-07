@@ -341,7 +341,7 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
             choice,
             hiraku_script::FunctionSignature {
                 receiver: None,
-                // Both choice { ... } and choice(@id("...") "prompt") { ... } are
+                // Both choice { ... } and choice("prompt") { ... } are
                 // accepted; the prompt is translatable text. The host validates
                 // their shapes before collecting options.
                 parameters: vec![],

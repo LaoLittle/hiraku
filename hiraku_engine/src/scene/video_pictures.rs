@@ -108,6 +108,7 @@ impl VideoPictures<'_, '_> {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn sync(
         &mut self,
         commands: &mut Commands,
@@ -117,6 +118,7 @@ impl VideoPictures<'_, '_> {
         canvas: Vec2,
         camera: Option<(&Transform, &Projection)>,
         background_view: Option<&crate::render::camera::CameraView>,
+        spatial_stage: bool,
     ) {
         let mut existing = HashSet::new();
         let mut owners = Vec::new();
@@ -153,8 +155,15 @@ impl VideoPictures<'_, '_> {
                 ));
             }
             commands.entity(entity).try_insert(picture.view);
-            let next =
-                video_transform(picture, previous, pictures, canvas, camera, background_view);
+            let next = video_transform(
+                picture,
+                previous,
+                pictures,
+                canvas,
+                camera,
+                background_view,
+                spatial_stage,
+            );
             if *transform != next {
                 *transform = next;
             }
@@ -186,6 +195,7 @@ impl VideoPictures<'_, '_> {
                         canvas,
                         camera,
                         background_view,
+                        spatial_stage,
                     ),
                     picture.view,
                     Visibility::Inherited,
@@ -279,6 +289,7 @@ fn video_transform(
     canvas: Vec2,
     camera: Option<(&Transform, &Projection)>,
     background_view: Option<&crate::render::camera::CameraView>,
+    spatial_stage: bool,
 ) -> Transform {
     let mut transform = super::pictures::viewed_picture_transform(picture, canvas, background_view);
     let size = picture.size.map(Vec2::from_array).unwrap_or(canvas);
@@ -292,8 +303,13 @@ fn video_transform(
     if picture.screen_space
         && let Some((camera, projection)) = camera
     {
-        transform =
-            super::pictures::screen_picture_transform(transform, canvas, camera, projection);
+        transform = super::pictures::screen_picture_transform(
+            transform,
+            canvas,
+            camera,
+            projection,
+            spatial_stage,
+        );
     }
     transform.scale *= Vec3::new(size.x, size.y, 1.0);
     transform

@@ -110,7 +110,7 @@ impl ProjectLinkPolicy {
             .insert(capability.into());
     }
 
-    /// Require `@id("...")` on every translatable text literal and reject
+    /// Reject `${...}` interpolation where translatable text is expected.
     /// `${...}` where translatable text is expected.
     pub fn require_text_ids(&mut self, required: bool) {
         self.require_text_ids = required;
@@ -1137,7 +1137,7 @@ struct InferredExports<'borrow, 'object> {
     budget: &'borrow mut Budget,
     temporary_bytes: usize,
     path: &'borrow str,
-    /// Project-wide `@id` owner and text; a module checks its own duplicates while lowering.
+    /// Project-wide text id owner and text; a module checks its own duplicates while lowering.
     text_ids: &'borrow mut BTreeMap<String, (String, String)>,
 }
 
@@ -1157,7 +1157,7 @@ impl crate::hir::HirPass for InferredExports<'_, '_> {
                     .or_insert_with(|| (self.path.to_owned(), text.source.clone()));
                 (*source != text.source).then(|| CompileError {
                     message: format!("text id `{id}` already marks different text in `{owner}`; an id may only repeat the same literal"),
-                    span: text.id_span,
+                    span: text.id_span.or(Some(text.span)),
                 })
             })
             .collect::<Vec<_>>();

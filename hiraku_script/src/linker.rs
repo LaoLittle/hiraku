@@ -655,13 +655,6 @@ fn canonical_type(
             symbols,
             global_types,
         ))),
-        T::Binding(inner) => T::Binding(Box::new(canonical_type(
-            inner,
-            manifest,
-            module,
-            symbols,
-            global_types,
-        ))),
         T::Map(key, value) => T::Map(
             Box::new(canonical_type(key, manifest, module, symbols, global_types)),
             Box::new(canonical_type(
@@ -726,8 +719,7 @@ fn parameter_accepts(
             }
         },
         (T::List(expected), T::List(actual))
-        | (T::Optional(expected), T::Optional(actual))
-        | (T::Binding(expected), T::Binding(actual)) => {
+        | (T::Optional(expected), T::Optional(actual)) => {
             parameter_accepts(expected, actual, substitutions)
         }
         (T::TupleOf(expected), T::TupleOf(actual)) => {

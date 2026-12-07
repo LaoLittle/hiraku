@@ -69,12 +69,40 @@ impl StoryNativeHost {
             .call(&mut context, call)
             .map_err(|error| error.to_string())
     }
+    pub(crate) fn actor_motion_revision(&self, display: &str) -> Option<u64> {
+        self.context
+            .actors
+            .presentations
+            .values()
+            .filter(|actor| actor.display_instance == display)
+            .map(|actor| actor.motion_revision)
+            .max()
+    }
+
     pub(crate) fn actor_motion_is_current(&self, display: &str, revision: u64) -> bool {
         self.context
             .actors
             .presentations
             .values()
             .any(|actor| actor.display_instance == display && actor.motion_revision == revision)
+    }
+
+    pub(crate) fn actor_placement_revision(&self, display: &str) -> Option<u64> {
+        self.context
+            .actors
+            .presentations
+            .values()
+            .filter(|actor| actor.display_instance == display)
+            .map(|actor| actor.placement_revision)
+            .max()
+    }
+
+    pub(crate) fn actor_placement_is_current(&self, display: &str, revision: u64) -> bool {
+        self.context
+            .actors
+            .presentations
+            .values()
+            .any(|actor| actor.display_instance == display && actor.placement_revision == revision)
     }
 
     pub(crate) fn new() -> Self {
@@ -395,6 +423,7 @@ impl StoryNativeHost {
                 dialogue: DialogueHostState {
                     speaker: snapshot.last_speaker,
                     buffer: snapshot.dialogue_buffer,
+                    keep_on_advance: false,
                 },
                 commands: Vec::new(),
                 sound: snapshot.sound,
@@ -468,6 +497,8 @@ pub(crate) struct ActorPresentation {
     pub(crate) name: String,
     pub(crate) instance: String,
     pub(crate) motion_revision: u64,
+    #[serde(default)]
+    pub(crate) placement_revision: u64,
     pub(crate) pending_offset: Option<crate::script::actor_motion::ActorOffset>,
     pub(crate) expressions: Vec<String>,
     pub(crate) position: [f32; 2],
@@ -607,6 +638,27 @@ impl StoryHostContext {
                 return Ok(());
             }
             pending.dirty = false;
+            let display = pending.display_instance.clone();
+            let next_placement = self
+                .actors
+                .presentations
+                .values()
+                .map(|actor| actor.placement_revision)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(StoryHostError::InvalidArguments(
+                    "actor placement revisions exhausted",
+                ))?;
+            for actor in self
+                .actors
+                .presentations
+                .values_mut()
+                .filter(|actor| actor.display_instance == display)
+            {
+                actor.placement_revision = next_placement;
+            }
+            let pending = self.actors.actor_mut(handle)?;
             StoryEffect::ShowCharacter {
                 rotation: pending.rotation,
                 placement_animation: pending.placement_animation.take(),
@@ -691,6 +743,7 @@ fn pending_actor(name: &str) -> ActorPresentation {
         instance: name.to_string(),
         display_instance: name.to_string(),
         motion_revision: 0,
+        placement_revision: 0,
         pending_offset: None,
         expressions: Vec::new(),
         position: [0.0, 0.0],
@@ -732,6 +785,7 @@ pub(crate) struct CameraHostState {
 pub(crate) struct DialogueHostState {
     pub(crate) speaker: Option<String>,
     pub(crate) buffer: Option<String>,
+    pub(crate) keep_on_advance: bool,
 }
 
 impl ActorHostState {
@@ -838,12 +892,21 @@ impl ActorHostState {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| NativeError::message("actor motion revisions exhausted"))?;
+        let placement_revision = self
+            .presentations
+            .values()
+            .map(|actor| actor.placement_revision)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| NativeError::message("actor placement revisions exhausted"))?;
         for actor in self
             .presentations
             .values_mut()
             .filter(|actor| display.is_none_or(|id| actor.display_instance == id))
         {
             actor.motion_revision = revision;
+            actor.placement_revision = placement_revision;
             actor.pending_offset = None;
         }
         Ok(())

@@ -161,6 +161,7 @@ pub(crate) struct RuntimeMenuContext<'w, 's> {
     pub(crate) script_runtime: ResMut<'w, ScriptRuntimeState>,
     pub(crate) frontend: ResMut<'w, FrontendState>,
     pub(crate) user_settings: Res<'w, UserSettings>,
+    printer_settings: Option<Res<'w, crate::vfs::settings::PrinterSettings>>,
     pub(crate) models: ResMut<'w, crate::ui::UiModels>,
     pub(crate) effects: MessageWriter<'w, super::screen_ui::UiEffectMessage>,
     pub(crate) ui_style: Res<'w, UiStyle>,
@@ -787,7 +788,8 @@ fn dispatch_ui_effects(
                 let path = voice.path.clone();
                 let command = if let crate::ui::UiEffect::PlayVoice { volume, .. } = &effect {
                     crate::script::story::AudioCommand::PlayVoice {
-                        path, volume: *volume, mode: crate::script::story::VoicePlaybackMode::Replay,
+                        path, volume: *volume, character: voice.character.clone(),
+                        mode: crate::script::story::VoicePlaybackMode::Replay,
                         animation_id: None,
                     }
                 } else { crate::script::story::AudioCommand::PlayGuide { path } };
@@ -1058,15 +1060,25 @@ fn dispatch_ui_effects(
                 {
                     continue;
                 }
+                let kept = ctx.dialogue_state.keep_on_advance;
                 let advanced = advance_dialogue(
                     &mut ctx.dialogue_state,
                     &mut ctx.animations,
                     &mut ctx.dialogue_chars,
                     &mut ctx.responses,
                 );
-                if advanced && ctx.shared_state.0.reading.is_none()
-                    && super::dialogue::cut_page_voice(&ctx.user_settings, ctx.dialogue_state.auto_enabled) {
-                    super::audio_runtime::finish_all_voices(&mut ctx.commands, &mut ctx.animations, &mut ctx.voice_state);
+                if advanced {
+                    let clear_on_advance = ctx.printer_settings.as_deref().is_some_and(|p| p.clear_on_advance);
+                    super::dialogue::finish_dialogue_advance(
+                        &mut ctx.commands,
+                        &mut ctx.dialogue_state,
+                        Some(&mut ctx.shared_state),
+                        Some(&mut ctx.script_runtime),
+                        clear_on_advance,
+                    );
+                    if !kept && super::dialogue::cut_page_voice(&ctx.user_settings, ctx.dialogue_state.auto_enabled) {
+                        super::audio_runtime::finish_all_voices(&mut ctx.commands, &mut ctx.animations, &mut ctx.voice_state);
+                    }
                 }
             }
         }

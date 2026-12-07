@@ -327,9 +327,7 @@ fn intern_type<'a>(ty: &'a TypeExpr, work: &mut Vec<SymbolWork<'a>>) {
                 work.push(SymbolWork::Type(argument));
             }
         }
-        TypeExprKind::Nullable(inner)
-        | TypeExprKind::List(inner)
-        | TypeExprKind::Binding(inner) => work.push(SymbolWork::Type(inner)),
+        TypeExprKind::Nullable(inner) | TypeExprKind::List(inner) => work.push(SymbolWork::Type(inner)),
         TypeExprKind::Record(fields) => {
             for field in fields {
                 work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(&field.name)));
@@ -366,7 +364,7 @@ fn intern_expression<'a>(expression: &'a Expr, work: &mut Vec<SymbolWork<'a>>) {
             work.push(SymbolWork::Name(std::borrow::Cow::Borrowed("protocol#Negate#negate")));
             work.push(SymbolWork::Expression(value));
         }
-        ExprKind::Binding(value) | ExprKind::NonNull(value) => work.push(SymbolWork::Expression(value)),
+        ExprKind::NonNull(value) => work.push(SymbolWork::Expression(value)),
         ExprKind::Cast { value, ty, .. } => {
             work.push(SymbolWork::Expression(value));
             work.push(SymbolWork::Type(ty));

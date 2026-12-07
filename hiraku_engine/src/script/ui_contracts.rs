@@ -253,7 +253,7 @@ fn walk_expression(expression: &Expr, visit: &mut impl FnMut(&Expr)) {
             walk_expression(value, visit);
             for arm in arms { walk_statements(&arm.body.statements, visit); }
         }
-        ExprKind::Binding(value) | ExprKind::UnaryMinus(value) | ExprKind::Not(value) | ExprKind::NonNull(value)
+        ExprKind::UnaryMinus(value) | ExprKind::Not(value) | ExprKind::NonNull(value)
         | ExprKind::Member { object: value, .. } | ExprKind::SafeMember { object: value, .. } | ExprKind::Cast { value, .. } => walk_expression(value, visit),
         ExprKind::Elvis { value: left, fallback: right } | ExprKind::Binary { left, right, .. } => { walk_expression(left, visit); walk_expression(right, visit); }
         ExprKind::Tuple(values) | ExprKind::List(values) => { for value in values { walk_expression(value, visit); } }

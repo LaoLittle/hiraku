@@ -900,7 +900,6 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
                 .map(Value::Map),
             _ => Err(mismatch()),
         },
-        ScriptType::Binding(_) if matches!(value, Value::Closure { .. }) => Ok(value.clone()),
         _ => Err(mismatch()),
     }
 }

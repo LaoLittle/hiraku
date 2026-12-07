@@ -21,6 +21,7 @@ pub(crate) struct PreparedFrontend {
     fonts: Vec<String>,
     startup: String,
     settings: UserSettings,
+    printer: crate::vfs::settings::PrinterSettings,
     localization: crate::localization::Localization,
     diagnostics: Vec<(&'static str, String)>,
 }
@@ -48,13 +49,14 @@ fn prepare(vfs: VfsResource) -> PreparedFrontend {
     let startup = recover(vfs.0.load_startup_script_path(), "failed to resolve startup script", &mut diagnostics);
     let defaults = recover(vfs.0.user_preferences(), "failed to read project preferences", &mut diagnostics);
     let settings = recover(read_user_settings(defaults), "failed to read user settings", &mut diagnostics);
+    let printer = recover(vfs.0.printer_settings(), "failed to read printer settings", &mut diagnostics);
     let fonts = recover(vfs.0.load_font_paths(), "failed to enumerate fonts directory:", &mut diagnostics);
     let characters = recover(load_character_catalog(&vfs.0), "failed to load character catalog", &mut diagnostics);
     if let Err(error) = crate::storage::profile::warm() {
         diagnostics.push(("failed to prepare profile document", error.to_string()));
     }
     let localization = recover(crate::localization::Localization::load(&vfs.0, settings.language.as_deref(), settings.secondary_language.as_deref()), "failed to load localization", &mut diagnostics);
-    PreparedFrontend { textures, audio, movies, terms, characters, fonts, startup, settings, localization, diagnostics }
+    PreparedFrontend { textures, audio, movies, terms, characters, fonts, startup, settings, printer, localization, diagnostics }
 }
 
 pub(crate) fn install(app: &mut App) {
@@ -131,6 +133,7 @@ pub(crate) fn setup_frontend(
         frontend.notice = Some("startup.hks not found. Fix settings.hson before starting.".to_string());
     }
     models.set_localization(prepared.localization.clone());
+    models.set_voice_characters(prepared.audio.voice_characters());
     commands.insert_resource(prepared.localization);
     commands.insert_resource(UiFonts {
         regular: prepared.fonts.first().map(|path| asset_server.load(path.clone())).unwrap_or_default(),
@@ -148,6 +151,7 @@ pub(crate) fn setup_frontend(
     commands.insert_resource(prepared.terms);
     commands.insert_resource(prepared.characters);
     commands.insert_resource(prepared.settings);
+    commands.insert_resource(prepared.printer);
     commands.insert_resource(frontend);
 }
 

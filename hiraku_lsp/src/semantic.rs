@@ -221,7 +221,6 @@ pub fn type_name(ty: &T, symbols: &SymbolManifest) -> String {
             .join(" | "),
         T::Record(_) => "record".into(),
         T::PartialRecord(_) => "partial record".into(),
-        T::Binding(ty) => format!("Binding<{}>", type_name(ty, symbols)),
         other => format!("{other:?}"),
     }
 }

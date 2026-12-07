@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use bevy::prelude::Resource;
 use hiraku_script::hson;
 use hiraku_storage::BufferedStorage as PlatformStorage;
@@ -36,6 +38,8 @@ pub struct UserSettings {
     pub bgm_muted: bool,
     pub voice_muted: bool,
     pub sfx_muted: bool,
+    pub character_voice_volumes: BTreeMap<String, f32>,
+    pub character_voice_muted: BTreeMap<String, bool>,
     /// Duration multiplier for the story clock. Zero finishes finite story delays immediately.
     pub story_duration_scale: f32,
     pub voice_speed: f32,
@@ -94,6 +98,8 @@ impl Default for UserSettings {
             bgm_muted: false,
             voice_muted: false,
             sfx_muted: false,
+            character_voice_volumes: BTreeMap::new(),
+            character_voice_muted: BTreeMap::new(),
             story_duration_scale: 1.0,
             voice_speed: 1.0,
             sync_voice_speed: false,
@@ -131,6 +137,8 @@ pub enum PreferenceChange {
     BgmMuted(bool),
     VoiceMuted(bool),
     SfxMuted(bool),
+    CharacterVoiceVolume { character: String, volume: f32 },
+    CharacterVoiceMuted { character: String, muted: bool },
     SpeakUnvoiced(bool),
     StoryDurationScale(f32),
     VoiceSpeed(f32),
@@ -182,6 +190,24 @@ impl UserSettings {
     }
 
     pub(crate) fn voice_gain(&self) -> f32 { self.bus_gain(self.voice_volume, self.voice_muted) }
+    pub(crate) fn character_voice_volume(&self, character: &str) -> f32 {
+        self.character_voice_volumes.get(character).copied().unwrap_or(1.0)
+    }
+    pub(crate) fn character_voice_muted(&self, character: &str) -> bool {
+        self.character_voice_muted.get(character).copied().unwrap_or(false)
+    }
+    pub(crate) fn voice_gain_for(&self, character: Option<&str>) -> f32 {
+        let Some(character) = character else {
+            return self.voice_gain();
+        };
+        if self.character_voice_muted(character) {
+            return 0.0;
+        }
+        self.bus_gain(
+            self.voice_volume * self.character_voice_volume(character),
+            self.voice_muted,
+        )
+    }
     pub(crate) fn sfx_gain(&self) -> f32 { self.bus_gain(self.sfx_volume, self.sfx_muted) }
     pub(crate) fn movie_gain(&self) -> f32 { self.bus_gain(self.movie_volume, self.movie_muted) }
     pub(crate) fn guide_gain(&self) -> f32 { self.bus_gain(self.guide_volume, self.guide_muted) }
@@ -202,6 +228,19 @@ impl UserSettings {
             PreferenceChange::BgmMuted(value) => self.bgm_muted = value,
             PreferenceChange::VoiceMuted(value) => self.voice_muted = value,
             PreferenceChange::SfxMuted(value) => self.sfx_muted = value,
+            PreferenceChange::CharacterVoiceVolume { ref character, volume } => {
+                if character.trim().is_empty() {
+                    return Err("voice character must not be empty".into());
+                }
+                self.character_voice_volumes
+                    .insert(character.clone(), bounded(volume, 0.0, 1.0)?);
+            }
+            PreferenceChange::CharacterVoiceMuted { ref character, muted } => {
+                if character.trim().is_empty() {
+                    return Err("voice character must not be empty".into());
+                }
+                self.character_voice_muted.insert(character.clone(), muted);
+            }
             PreferenceChange::SpeakUnvoiced(value) => self.speak_unvoiced = value,
             PreferenceChange::StoryDurationScale(value) => {
                 self.story_duration_scale = bounded(value, 0.0, 2.0)?;
@@ -264,7 +303,10 @@ impl UserSettings {
             self.duck_bgm_level,
             self.movie_volume,
             self.guide_volume,
-        ] {
+        ]
+        .into_iter()
+        .chain(self.character_voice_volumes.values().copied())
+        {
             bounded(value, 0.0, 1.0)?;
         }
         bounded(self.story_duration_scale, 0.0, 2.0)?;
@@ -368,11 +410,28 @@ mod tests {
         settings
             .apply(&PreferenceChange::MasterVolume(0.5))
             .expect("valid volume");
+        settings
+            .apply(&PreferenceChange::CharacterVoiceVolume {
+                character: "atr".into(),
+                volume: 0.8,
+            })
+            .expect("valid character volume");
+        settings
+            .apply(&PreferenceChange::CharacterVoiceMuted {
+                character: "cat".into(),
+                muted: true,
+            })
+            .expect("valid character mute");
         let encoded = hson::to_string(&settings).expect("serialize preferences");
         assert!(encoded.contains("textInterval"));
         let decoded: UserSettings = hson::from_str(&encoded).expect("deserialize preferences");
         assert_eq!(decoded.text_interval, 0.02);
         assert_eq!(decoded.master_volume, 0.5);
+        assert_eq!(decoded.character_voice_volume("atr"), 0.8);
+        assert_eq!(decoded.character_voice_volume("unknown"), 1.0);
+        assert!(decoded.character_voice_muted("cat"));
+        assert_eq!(decoded.voice_gain_for(Some("atr")), 0.4);
+        assert_eq!(decoded.voice_gain_for(Some("cat")), 0.0);
         decoded.validate().expect("valid persisted preferences");
     }
     #[test]

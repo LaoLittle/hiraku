@@ -590,9 +590,7 @@ impl<'a> Scope<'a> {
                 }
                 self.ty(result);
             }
-            TypeExprKind::Nullable(value)
-            | TypeExprKind::List(value)
-            | TypeExprKind::Binding(value) => self.ty(value),
+            TypeExprKind::Nullable(value) | TypeExprKind::List(value) => self.ty(value),
             TypeExprKind::Record(fields) => {
                 for field in fields {
                     self.ty(&mut field.ty);
@@ -666,7 +664,6 @@ impl<'a> Scope<'a> {
             }
             ExprKind::Member { object, .. }
             | ExprKind::SafeMember { object, .. }
-            | ExprKind::Binding(object)
             | ExprKind::UnaryMinus(object)
             | ExprKind::Not(object)
             | ExprKind::NonNull(object) => self.expr(object),

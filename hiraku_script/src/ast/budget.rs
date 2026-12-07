@@ -251,17 +251,13 @@ impl<'a> Admission<'a> {
                         many!(Arm, arms);
                     }
                     ExprKind::Ident(text) | ExprKind::Symbol(text) => push!(Text, text),
-                    ExprKind::String { value, id, env } => {
+                    ExprKind::String { value, env } => {
                         push!(Text, value);
-                        if let Some(id) = id {
-                            push!(Text, &id.value);
-                        }
                         for reference in env {
                             push!(Expression, &reference.value);
                         }
                     }
-                    ExprKind::Binding(value)
-                    | ExprKind::UnaryMinus(value)
+                    ExprKind::UnaryMinus(value)
                     | ExprKind::Not(value)
                     | ExprKind::NonNull(value) => push!(Expression, value),
                     ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
@@ -338,9 +334,7 @@ impl<'a> Admission<'a> {
                         push!(Text, name);
                         many!(Type, arguments);
                     }
-                    TypeExprKind::Nullable(ty)
-                    | TypeExprKind::List(ty)
-                    | TypeExprKind::Binding(ty) => push!(Type, ty),
+                    TypeExprKind::Nullable(ty) | TypeExprKind::List(ty) => push!(Type, ty),
                     TypeExprKind::Record(fields) => {
                         many!(TypeField, fields);
                     }

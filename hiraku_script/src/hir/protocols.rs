@@ -432,7 +432,7 @@ pub(crate) fn canonical(ty: &TypeExpr) -> TypeExpr {
                 parameters.iter_mut().for_each(clear);
                 clear(result);
             }
-            TypeExprKind::Nullable(ty) | TypeExprKind::List(ty) | TypeExprKind::Binding(ty) => {
+            TypeExprKind::Nullable(ty) | TypeExprKind::List(ty) => {
                 clear(ty)
             }
             TypeExprKind::Record(fields) => {

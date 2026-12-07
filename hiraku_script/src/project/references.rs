@@ -170,7 +170,7 @@ impl Walker<'_> {
                 for arg in arguments { self.ty(arg); }
             }
             TypeExprKind::Qualified { owner, protocol } => { self.ty(owner); self.ty(protocol); }
-            TypeExprKind::Binding(ty) | TypeExprKind::List(ty) | TypeExprKind::Nullable(ty) => self.ty(ty),
+            TypeExprKind::List(ty) | TypeExprKind::Nullable(ty) => self.ty(ty),
             TypeExprKind::Tuple(items) | TypeExprKind::Union(items) => for item in items { self.ty(item); },
             TypeExprKind::Function { parameters, result } => {
                 for ty in parameters { self.ty(ty); }
@@ -221,7 +221,7 @@ impl Walker<'_> {
                 if let Some(block) = trailing_block { self.block(block); }
             }
             ExprKind::Cast { value, ty, .. } => { self.ty(ty); self.expr(value); }
-            ExprKind::Binding(x) | ExprKind::UnaryMinus(x) | ExprKind::Not(x) | ExprKind::NonNull(x) => self.expr(x),
+            ExprKind::UnaryMinus(x) | ExprKind::Not(x) | ExprKind::NonNull(x) => self.expr(x),
             ExprKind::Elvis { value, fallback } => { self.expr(value); self.expr(fallback); }
             ExprKind::Binary { left, op, right } => {
                 if let Some((_, method)) = crate::intrinsics::binary_protocol(*op) { insert(&mut self.facts.members, method); }

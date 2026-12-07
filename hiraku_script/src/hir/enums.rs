@@ -109,13 +109,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             .filter(|ty| **ty != ScriptType::Any)
             .map(|ty| match ty {
                 ScriptType::Union(arms) => {
-                    let mut plain = arms
-                        .iter()
-                        .filter(|arm| !matches!(arm, ScriptType::Binding(_)));
+                    let mut plain = arms.iter().filter(|arm| {
+                        !matches!(arm, ScriptType::Callable { parameters, .. } if parameters.is_empty())
+                    });
                     match (plain.next(), plain.next()) {
                         (Some(single), None)
                             if arms.iter().any(|arm| {
-                                matches!(arm, ScriptType::Binding(inner) if inner.as_ref() == single)
+                                matches!(arm, ScriptType::Callable { parameters, result } if parameters.is_empty() && result.as_ref() == single)
                             }) =>
                         {
                             single
