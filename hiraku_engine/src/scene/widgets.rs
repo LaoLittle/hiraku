@@ -1078,7 +1078,7 @@ mod tests {
         let (mut app, entity, label) = text_input_app();
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://bound-input.ui.hks",
-            "import ui.widgets.*\nscreen { textInput(${player.name}) }",
+            "import ui.widgets.*\nscreen { textInput(player.name) }",
             crate::script::ui::UiContext::new(BTreeMap::from([(
                 "player".into(),
                 StoredValue::Map(BTreeMap::from([(

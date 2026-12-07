@@ -361,7 +361,10 @@ pub fn setup_stage_cameras(
         Camera3d::default(),
         IsDefaultUiCamera,
         Projection::Orthographic(projection),
-        Transform::from_xyz(0.0, 0.0, 1000.0),
+        // Keep the 2D orthographic camera at z=0 (centered inside near=-2000..far=2000)
+        // so ViewRangefinder3d::distance evaluates world_z without f32 cancellation
+        // against a large camera offset (e.g. z=1000 collapses 1e-5 layer steps).
+        Transform::from_xyz(0.0, 0.0, 0.0),
         PostProcessSettings::default(),
         // A frozen stage is restored with a GPU copy, even while the reveal
         // shader or its mask is still loading. No extra neutral-frame texture.
@@ -830,10 +833,14 @@ fn apply_scene_camera(
                 }
             }
         }
+        let base_z = match camera_state.projection {
+            CameraProjectionMode::Orthographic => 0.0,
+            CameraProjectionMode::Perspective => 1000.0,
+        };
         transform.translation = Vec3::new(
             camera_state.offset.x,
             camera_state.offset.y,
-            1000.0 + camera_state.offset.z,
+            base_z + camera_state.offset.z,
         );
         let rotation = camera_state.rotation;
         transform.rotation = Quat::from_euler(

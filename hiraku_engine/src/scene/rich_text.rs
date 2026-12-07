@@ -122,9 +122,25 @@ pub(crate) fn reveal_glyphs(
                 return None;
             }
             let reveal = state.reveal.as_ref()?;
-            (reveal.next_index == rich.previous_count as usize
-                && reveal.next_index < reveal.total_chars)
-                .then(|| (reveal.accumulator / reveal.interval).clamp(0.0, 1.0))
+            if reveal.next_index >= reveal.total_chars || reveal.interval <= 0.0 {
+                return None;
+            }
+            let sub = (reveal.accumulator / reveal.interval).clamp(0.0, 1.0);
+            if reveal.next_index == rich.previous_count as usize {
+                return Some(sub);
+            }
+            let total_sections = cache
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.section_index)
+                .max()
+                .unwrap_or(0);
+            if rich.previous_count < total_sections && reveal.total_chars > 0 {
+                let ratio = total_sections as f32 / reveal.total_chars as f32;
+                let exact = (reveal.next_index as f32 + sub) * ratio;
+                return Some(exact.fract().clamp(0.0, 1.0));
+            }
+            None
         });
         let wipe = progress.map(|progress| {
             crate::render::text_wipe::TextWipe(

@@ -94,21 +94,72 @@ struct SessionPlan {
     batches: VecDeque<(Vec<StoryRuntimeEvent>, bool, Option<u64>)>,
     waiting_on: Option<u64>,
     motion_revisions: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    placement_revisions: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     click_group: Option<u64>,
 }
 
 impl SessionPlan {
     fn new(mode: PlanMode, click_group: Option<u64>) -> Self {
-        Self { mode, batches: VecDeque::new(), waiting_on: None, motion_revisions: BTreeMap::new(), click_group }
+        Self {
+            mode,
+            batches: VecDeque::new(),
+            waiting_on: None,
+            motion_revisions: BTreeMap::new(),
+            placement_revisions: BTreeMap::new(),
+            click_group,
+        }
     }
 
-    fn record(&mut self, events: Vec<StoryRuntimeEvent>, barrier: bool) {
+    fn record(
+        &mut self,
+        events: Vec<StoryRuntimeEvent>,
+        barrier: bool,
+        host: &StoryNativeHost,
+    ) {
         for event in &events {
-            if let StoryRuntimeEvent::TaskEffect {
-                effect: StoryEffect::ActorMotion { actor_id, revision, .. }, ..
-            } = event {
-                self.motion_revisions.insert(actor_id.clone(), *revision);
+            let effect = match event {
+                StoryRuntimeEvent::TaskEffect { effect, .. }
+                | StoryRuntimeEvent::Effect(effect) => effect,
+                _ => continue,
+            };
+            match effect {
+                StoryEffect::ActorMotion { actor_id, revision, .. } => {
+                    self.motion_revisions.insert(actor_id.clone(), *revision);
+                }
+                StoryEffect::ShowCharacter { actor_id, .. }
+                | StoryEffect::SetActorDepth { id: actor_id, .. } => {
+                    if let Some(revision) = host.actor_placement_revision(actor_id) {
+                        self.placement_revisions.insert(actor_id.clone(), revision);
+                    }
+                }
+                StoryEffect::HideCharacter { actor_id: Some(actor_id), .. }
+                | StoryEffect::StopActorMotion { actor_id } => {
+                    if let Some(revision) = host.actor_motion_revision(actor_id)
+                        && self.motion_revisions.contains_key(actor_id)
+                    {
+                        self.motion_revisions.insert(actor_id.clone(), revision);
+                    }
+                    if let Some(revision) = host.actor_placement_revision(actor_id)
+                        && self.placement_revisions.contains_key(actor_id)
+                    {
+                        self.placement_revisions.insert(actor_id.clone(), revision);
+                    }
+                }
+                StoryEffect::HideCharacter { actor_id: None, .. } => {
+                    for (actor_id, slot) in &mut self.motion_revisions {
+                        if let Some(revision) = host.actor_motion_revision(actor_id) {
+                            *slot = revision;
+                        }
+                    }
+                    for (actor_id, slot) in &mut self.placement_revisions {
+                        if let Some(revision) = host.actor_placement_revision(actor_id) {
+                            *slot = revision;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         if !events.is_empty() {
@@ -142,6 +193,15 @@ impl SessionPlan {
 
 /// Engine-facing whole-story driver. It translates generic VM boundaries into
 /// story effects without introducing a second executable representation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DialogueVoiceCue {
+    pub(super) path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) channel: Option<String>,
+    #[serde(default)]
+    pub(super) suppressed: bool,
+}
+
 pub(crate) struct StoryRuntime {
     event_count: u64,
     native_trace: Vec<(crate::script::replay::ReplayPoint, crate::state::StoredValue)>,
@@ -155,7 +215,7 @@ pub(crate) struct StoryRuntime {
     effect_origins: BTreeMap<EffectInstanceId, String>,
     /// A cue belongs to its execution and narrative call frame, not to the
     /// library implementing `say` or a shared dialogue helper.
-    dialogue_voice_cues: BTreeMap<ExecutionId, (Option<usize>, String)>,
+    dialogue_voice_cues: BTreeMap<ExecutionId, (Option<usize>, DialogueVoiceCue)>,
     execution: ExecutionRuntime,
     host: StoryNativeHost,
     restored_events: VecDeque<StoryRuntimeEvent>,
@@ -259,7 +319,7 @@ pub struct StoryRuntimeSnapshot {
     effect_operations: BTreeMap<EffectInstanceId, u64>,
     effect_origins: BTreeMap<EffectInstanceId, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    dialogue_voice_cues: BTreeMap<ExecutionId, (Option<usize>, String)>,
+    dialogue_voice_cues: BTreeMap<ExecutionId, (Option<usize>, DialogueVoiceCue)>,
     execution: ExecutionRuntimeSnapshot,
     host: StoryNativeHostSnapshot,
     active_task_effects: BTreeMap<ExecutionId, BTreeMap<EffectInstanceId, StoryEffect>>,
@@ -470,6 +530,11 @@ impl StoryRuntime {
         crate::script::story::VoicePlaybackMode::Exclusive
     }
 
+    pub(crate) fn clear_dialogue_buffer(&mut self) {
+        self.host.context.dialogue.speaker = None;
+        self.host.context.dialogue.buffer = None;
+    }
+
 
     pub(crate) fn advance_time(&mut self, delta: std::time::Duration) -> bool {
         self.host.advance_time(delta)
@@ -577,6 +642,100 @@ impl StoryRuntime {
 
 
 
+    fn plan_is_stale(&self, plan: &SessionPlan) -> bool {
+        plan.mode == PlanMode::Sequence
+            && (plan.motion_revisions.iter().any(|(actor_id, &revision)| {
+                !self.host.actor_motion_is_current(actor_id, revision)
+            }) || plan.placement_revisions.iter().any(|(actor_id, &revision)| {
+                !self.host.actor_placement_is_current(actor_id, revision)
+            }))
+    }
+
+    pub(super) fn cancel_sequence_plan(
+        &mut self,
+        task: ExecutionId,
+    ) -> Result<(), StoryRuntimeError> {
+        self.cancel_execution(task);
+        let Some(plan) = self.plans.remove(&task) else {
+            return Ok(());
+        };
+        let mut operations = std::collections::BTreeSet::new();
+        for (events, _, _) in plan.batches {
+            for event in events {
+                if let StoryRuntimeEvent::TaskEffect { instance, .. } = event {
+                    if let Some(&operation) = self.effect_operations.get(&instance) {
+                        operations.insert(operation);
+                    } else {
+                        self.effect_origins.remove(&instance);
+                    }
+                }
+            }
+        }
+        let mut standalone = Vec::new();
+        if let Some(active) = self.active_task_effects.get(&task) {
+            for &instance in active.keys() {
+                if let Some(&operation) = self.effect_operations.get(&instance) {
+                    operations.insert(operation);
+                } else {
+                    standalone.push(instance);
+                }
+            }
+        }
+        self.deferred_task_completions.insert(task, Value::Unit);
+        for operation in operations {
+            self.cancel_operation(operation)?;
+        }
+        for instance in standalone {
+            self.effect_origins.remove(&instance);
+            self.pending.retain(|(_, event)| {
+                !matches!(
+                    event,
+                    StoryRuntimeEvent::TaskEffect { instance: pending, .. } if *pending == instance
+                )
+            });
+            if let Some((owner, request)) = self.effect_routes.remove(&instance) {
+                if let Some(request) = request {
+                    self.task_requests.remove(&request);
+                }
+                if let Some(effects) = self.active_task_effects.get_mut(&owner)
+                    && let Some(effect) = effects.remove(&instance)
+                {
+                    self.host.finish_ui_effect(&effect, true);
+                    self.pending.push_back((
+                        owner,
+                        StoryRuntimeEvent::CancelEffect {
+                            instance,
+                            request,
+                            effect,
+                        },
+                    ));
+                    if effects.is_empty() {
+                        self.active_task_effects.remove(&owner);
+                    }
+                }
+            }
+        }
+        if !self.active_task_effects.contains_key(&task) {
+            self.finish_task_effects(task)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel_stale_sequences(
+        &mut self,
+        exclude: ExecutionId,
+    ) -> Result<(), StoryRuntimeError> {
+        let stale: Vec<_> = self
+            .plans
+            .iter()
+            .filter_map(|(&task, plan)| (task != exclude && self.plan_is_stale(plan)).then_some(task))
+            .collect();
+        for task in stale {
+            self.cancel_sequence_plan(task)?;
+        }
+        Ok(())
+    }
+
     /// Complete precisely one dispatch; equality of effect payloads is irrelevant.
     pub(crate) fn complete_task_effect(
         &mut self,
@@ -607,22 +766,22 @@ impl StoryRuntime {
                 }
             }
         }
-        // Replacing an actor cancels the sequence, not only its current tween.
-        if let Some(plan) = self.plans.get(&task)
-            && plan.mode == PlanMode::Sequence
-            && let StoryEffect::ActorMotion { actor_id, revision, .. } = &completed
-            && !self.host.actor_motion_is_current(
-                actor_id, plan.motion_revision(actor_id).unwrap_or(*revision))
-        {
-            self.cancel_execution(task);
-            let operations = self.plans.remove(&task).into_iter()
-                .flat_map(|plan| plan.batches.into_iter().flat_map(|(events, _, _)| events))
-                .filter_map(|event| match event {
-                    StoryRuntimeEvent::TaskEffect { instance, .. } => self.effect_operations.get(&instance).copied(),
-                    _ => None,
-                }).collect::<std::collections::BTreeSet<_>>();
-            for operation in operations { self.cancel_operation(operation)?; }
-            self.deferred_task_completions.insert(task, Value::Unit);
+        // Replacing or hiding an actor cancels any stale sequence targeting it,
+        // not only its current tween.
+        let stale = self.plans.get(&task).is_some_and(|plan| {
+            self.plan_is_stale(plan)
+                || (plan.mode == PlanMode::Sequence
+                    && matches!(
+                        &completed,
+                        StoryEffect::ActorMotion { actor_id, revision, .. }
+                            if !self.host.actor_motion_is_current(
+                                actor_id,
+                                plan.motion_revision(actor_id).unwrap_or(*revision),
+                            )
+                    ))
+        });
+        if stale {
+            self.cancel_sequence_plan(task)?;
         }
         if effects_empty { self.finish_task_effects(task)?; }
         Ok(())

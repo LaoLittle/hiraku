@@ -83,7 +83,6 @@ pub(super) fn admit(
                     TypeExprKind::Function { parameters, .. } => parameters.len().saturating_add(1),
                     TypeExprKind::Nullable(_)
                     | TypeExprKind::List(_)
-                    | TypeExprKind::Binding(_)
                     | TypeExprKind::Member { .. } => 1,
                     TypeExprKind::Qualified { .. } => 2,
                     TypeExprKind::Record(fields) => fields.len(),
@@ -180,7 +179,6 @@ pub(super) fn admit(
                     }
                     TypeExprKind::Nullable(ty)
                     | TypeExprKind::List(ty)
-                    | TypeExprKind::Binding(ty)
                     | TypeExprKind::Member { object: ty, .. } => pending.push(Work::Type(ty, next)),
                     TypeExprKind::Qualified { owner, protocol } => {
                         pending.push(Work::Type(owner, next));

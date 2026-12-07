@@ -19,6 +19,11 @@ pub(super) fn dispatch_dialogue_command(
 ) {
     let waits_for_input = matches!(command, DialogueCommand::Say { .. });
     let new_line = matches!(command, DialogueCommand::Say { new_line: true, .. });
+    let keep_on_advance = matches!(
+        command,
+        DialogueCommand::Say { keep_on_advance: true, .. }
+            | DialogueCommand::Continue { keep_on_advance: true, .. }
+    );
     let animation_id = match &command {
         DialogueCommand::Say { animation_id, .. } => *animation_id,
         _ => None,
@@ -27,6 +32,7 @@ pub(super) fn dispatch_dialogue_command(
         DialogueCommand::AwaitReveal { count, done } => dialogue_state.await_reveal(done, count, commands),
         DialogueCommand::ClearText => {
             dialogue_state.speech.stop();
+            dialogue_state.keep_on_advance = false;
             dialogue_state.release_reveal_waits(None, |message| { commands.write_message(message); });
             if let Some(waiting) = dialogue_state.waiting.take() {
                 complete_dialogue_wait(commands, animations, waiting);
@@ -47,7 +53,9 @@ pub(super) fn dispatch_dialogue_command(
             dialogue_state.effect.cps =
                 crate::scene::dialogue::DialogueTextEffect::default().cps * multiplier;
         }
-        DialogueCommand::Say { speaker: original_speaker, text: original, voice, reading, summary, .. } | DialogueCommand::Present { speaker: original_speaker, text: original, voice, reading, summary } => {
+        DialogueCommand::Say { speaker: original_speaker, text: original, voice, voiced, reading, summary, .. }
+        | DialogueCommand::Present { speaker: original_speaker, text: original, voice, voiced, reading, summary } => {
+            dialogue_state.keep_on_advance = keep_on_advance;
             dialogue_state.release_reveal_waits(None, |message| { commands.write_message(message); });
             if let Some(waiting) = dialogue_state.waiting.take() {
                 complete_dialogue_wait(commands, animations, waiting);
@@ -62,10 +70,9 @@ pub(super) fn dispatch_dialogue_command(
             let text = dialogue_history.present(&original);
             let utterance = DialogueSnapshot { speaker, text, voice, summary };
             dialogue_history.push_presented(utterance.clone(), &original, &original_speaker);
-            let recorded = shared_state.0.reading.is_none_or(|p| p.voiced);
             let page = shared_state.0.dialogue.get_or_insert_with(Default::default);
             let start = page.publish(utterance, new_line);
-            dialogue_state.speech.line(start, reading, if recorded { &page.voice } else { "" });
+            dialogue_state.speech.line(start, reading, if voiced { &page.voice } else { "" });
             dialogue_state.auto_waiting_voice = false;
             dialogue_state.utterance_start = 0;
             if let Ok(line_root) = line_text_entity.single() {
@@ -87,7 +94,8 @@ pub(super) fn dispatch_dialogue_command(
                 request: None,
             });
         }
-        DialogueCommand::Continue { text: original, animation_id } => {
+        DialogueCommand::Continue { text: original, animation_id, keep_on_advance, .. } => {
+            dialogue_state.keep_on_advance = keep_on_advance;
             let text = dialogue_history.present(&original);
             match shared_state.0.dialogue.as_ref() {
                 Some(line) => dialogue_state.speech.line(line.text.len(), None,

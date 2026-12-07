@@ -168,9 +168,7 @@ impl Budget {
                     )?;
                     pending.extend(arguments);
                 }
-                TypeExprKind::Nullable(inner)
-                | TypeExprKind::List(inner)
-                | TypeExprKind::Binding(inner) => {
+                TypeExprKind::Nullable(inner) | TypeExprKind::List(inner) => {
                     admitted.charge(1, size_of::<TypeExpr>())?;
                     pending.push(inner);
                 }

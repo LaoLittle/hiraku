@@ -34,7 +34,11 @@ fn in_asset_sandbox(variable: &str, test: &str, run: impl FnOnce(PathBuf) -> Res
 }
 
 fn run_game(package: PathBuf) -> Result<(), String> {
-    let vfs = package_vfs(package)?;
+    let vfs = if package.is_dir() {
+        crate::vfs::HdpVfs::new_with_config(package, "settings.hson", "startup.hks")
+    } else {
+        package_vfs(package)?
+    };
     let startup = vfs.load_startup_script_path().map_err(|e| e.to_string())?;
     let entry = env::var("HIRAKU_ENTRY").map(|entry| vfs.resolve_path(Some(&startup), &entry)).unwrap_or(startup);
     play(vfs, entry, interaction::Player::default())

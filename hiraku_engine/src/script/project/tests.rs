@@ -149,7 +149,7 @@ fn standalone_library_frame_restores_and_ellipsis_appends() {
                     .expect("advance restored dialogue");
                 restored = true;
             }
-            Some(StoryRuntimeEvent::Effect(StoryEffect::ContinueDialogue { text })) => {
+            Some(StoryRuntimeEvent::Effect(StoryEffect::ContinueDialogue { text, .. })) => {
                 assert_eq!(text, " bob");
                 appended = true;
                 break;

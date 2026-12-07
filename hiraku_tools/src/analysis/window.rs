@@ -174,7 +174,6 @@ fn prune(expr: &mut Expr, closures: &mut Vec<Block>) {
         | ExprKind::UnaryMinus(object)
         | ExprKind::Not(object)
         | ExprKind::NonNull(object)
-        | ExprKind::Binding(object)
         | ExprKind::Cast { value: object, .. } => prune(object, closures),
         ExprKind::Binary { left, right, .. }
         | ExprKind::Elvis {

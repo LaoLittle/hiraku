@@ -42,7 +42,7 @@ enum VoiceVisit { Watching, Armed, Visited }
 
 struct Driver<'a> {
     vfs: &'a HdpVfs, textures: &'a TextureCatalog, terms: &'a TermCatalog, player: &'a mut Player,
-    assets: Catalogs, settings: UserSettings, scene: SceneSnapshot, overlays: BTreeMap<String, MountedUiOverlay>,
+    assets: Catalogs, settings: UserSettings, printer_settings: crate::vfs::settings::PrinterSettings, keep_on_advance: bool, scene: SceneSnapshot, overlays: BTreeMap<String, MountedUiOverlay>,
     story: StoryRuntime, journal: ReplayJournal, current: String, title: String, start_at: Option<String>, stop_at: Option<String>,
     request: u64, now: Duration, pending: BTreeMap<ScriptRequestId, Wake>, reply: Option<(ScriptRequestId, ScriptResponse)>,
     composition: Composition,
@@ -58,6 +58,7 @@ struct Driver<'a> {
 pub(super) fn run(vfs: &HdpVfs, entry: &str, textures: &TextureCatalog, terms: &TermCatalog, policy: &mut Player) -> Result<Duration, String> {
     let startup = vfs.load_startup_script_path().map_err(msg)?;
     let settings = storage::read_user_settings(vfs.user_preferences().map_err(msg)?).map_err(msg)?;
+    let printer_settings = vfs.printer_settings().map_err(msg)?;
     let mut story = StoryRuntime::new(compile_story_program(vfs, &startup)?).map_err(msg)?;
     story.set_globals(capabilities::engine_globals(&settings)).map_err(msg)?;
     story.initialize_input_mode(&InputMode::default());
@@ -70,7 +71,7 @@ pub(super) fn run(vfs: &HdpVfs, entry: &str, textures: &TextureCatalog, terms: &
     let history = policy.plan.as_ref().is_some_and(|p| p.resume.is_some() || p.voice_history.is_some())
         .then(crate::DialogueHistoryState::default);
     let mut d = Driver {
-        vfs, textures, terms, player: policy, assets, settings, scene: Default::default(),
+        vfs, textures, terms, player: policy, assets, settings, printer_settings, keep_on_advance: false, scene: Default::default(),
         overlays: Default::default(), story, journal: ReplayJournal::new(startup.clone(), seed),
         title: vfs.resolve_path(Some(&startup), "system.hks"), current: startup, start_at, stop_at, counts: Default::default(),
         request: 0, now: Duration::ZERO, pending: Default::default(), reply: None, visits: Default::default(), interactions: Default::default(),
@@ -247,6 +248,14 @@ impl Driver<'_> {
                     if !elapsed.is_zero() { self.advance(elapsed); continue; }
                 }
                 if matches!(self.pending.remove(&id), Some(Wake::Dialogue)) {
+                    if let Some((section, index)) = self.scene.reading_identity.as_ref() {
+                        crate::storage::profile::reading_progress(section, *index, true).map_err(msg)?;
+                    }
+                    let kept = std::mem::take(&mut self.keep_on_advance);
+                    if self.printer_settings.clear_on_advance && !kept {
+                        if let Some(page) = &mut self.scene.dialogue { page.clear(); }
+                        self.story.clear_dialogue_buffer();
+                    }
                     // Scene time is virtual; disk time isn't. Do not inject the
                     // next player's click faster than accepted progress can persist.
                     // A failed write still fails the walkthrough at its own page.
@@ -429,7 +438,7 @@ impl Driver<'_> {
         self.counts.navigation += 1;
         eprintln!("PATH kind={kind} from={} target={target} event={}", self.current, self.counts.events);
         if let Some(plan) = &mut self.player.plan { plan.navigate(&target)?; }
-        self.played |= target.contains("/scripts/") && target != self.title;
+        self.played |= (target.starts_with("scripts/") || target.contains("/scripts/")) && target != self.title;
         self.bad_end |= target.contains("/common-bad/") || target.ends_with("/bad-end-menu.hks");
         self.credits |= target.contains("/credits-");
         self.current = target;
@@ -508,19 +517,22 @@ impl Driver<'_> {
                 eprintln!("PATH kind=load target={} slot={slot}", self.current);
                 return Ok(None);
             }
-            E::FinishReadingPage { section, index } => {
-                crate::storage::profile::reading_progress(&section, index, true).map_err(msg)?;
-            }
-            E::ReadingPage { section, index, voiced, next_voiced } => {
-                self.scene.reading = Some(crate::state::ReadingPage {
-                    previously_read: crate::storage::profile::reading_progress(&section, index, false).map_err(msg)?,
-                    next_voiced,
-                    voiced,
-                });
-                self.scene.reading_identity = Some((section, index));
-            }
-            E::Say { speaker, text, voice, summary, .. } | E::PresentDialogue { speaker, text, voice, summary, .. } => {
+            E::Say { speaker, text, voice, voice_channel, voice_suppressed, summary, reading_site, keep_on_advance, .. } => {
                 if !self.player.roles.contains_key("dialogue") { return Err("dialogue has no registered UI".into()); }
+                self.keep_on_advance = keep_on_advance;
+                let muted = !voice.is_empty() && voice_channel
+                    .as_deref()
+                    .or_else(|| self.assets.voice_character(&voice))
+                    .is_some_and(|ch| self.settings.character_voice_muted(ch));
+                let voiced = !voice.is_empty() && !voice_suppressed && !muted;
+                if let Some((section, index)) = reading_site {
+                    let previously_read = crate::storage::profile::reading_progress(&section, index, false).map_err(msg)?;
+                    self.scene.reading = Some(crate::state::ReadingPage { previously_read, voiced });
+                    self.scene.reading_identity = Some((section, index));
+                } else {
+                    self.scene.reading = Some(crate::state::ReadingPage { previously_read: false, voiced });
+                    self.scene.reading_identity = None;
+                }
                 let expected = self.player.plan.as_mut().map(|plan| plan.dialogue(&self.current, &text)).transpose()?.flatten();
                 self.counts.dialogue += 1;
                 if self.voice_visit == VoiceVisit::Armed {
@@ -541,7 +553,29 @@ impl Driver<'_> {
                     self.player.overlay(self.vfs, &self.story, &self.player.roles["dialogue"], &args, &self.scene, self.textures, self.terms, &self.assets, &self.settings, Some(&expected))?;
                 }
             }
-            E::ContinueDialogue { text } => {
+            E::PresentDialogue { speaker, text, voice, summary, .. } => {
+                if !self.player.roles.contains_key("dialogue") { return Err("dialogue has no registered UI".into()); }
+                self.keep_on_advance = false;
+                let expected = self.player.plan.as_mut().map(|plan| plan.dialogue(&self.current, &text)).transpose()?.flatten();
+                self.counts.dialogue += 1;
+                let line = DialogueSnapshot { speaker, text, voice, summary };
+                if let Some(history) = &mut self.history { history.push(line.clone()); }
+                self.scene.dialogue.get_or_insert_with(Default::default).publish(line, false);
+                crate::script::story::restore_dialogue_mount(&mut self.overlays, &self.player.roles["dialogue"])?;
+                self.scene.printer_visible = true;
+                if let Some(expected) = expected {
+                    let args = [crate::script::ui::UiPayload::from_stored(&StoredValue::Map(BTreeMap::new()))?];
+                    self.player.overlay(self.vfs, &self.story, &self.player.roles["dialogue"], &args, &self.scene, self.textures, self.terms, &self.assets, &self.settings, Some(&expected))?;
+                }
+            }
+            E::ContinueDialogue { text, reading_site, keep_on_advance } => {
+                self.keep_on_advance = keep_on_advance;
+                if let Some((section, index)) = reading_site {
+                    let previously_read = crate::storage::profile::reading_progress(&section, index, false).map_err(msg)?;
+                    let voiced = self.scene.reading.is_some_and(|p| p.voiced);
+                    self.scene.reading = Some(crate::state::ReadingPage { previously_read, voiced });
+                    self.scene.reading_identity = Some((section, index));
+                }
                 self.counts.dialogue += 1; self.scene.dialogue.get_or_insert_with(Default::default).text.push_str(&text); self.scene.printer_visible = true;
             }
             E::WaitForReveal { page_started: true, .. } => {
@@ -551,10 +585,20 @@ impl Driver<'_> {
                 return Ok(None);
             }
             E::ClearDialogueText => {
+                self.keep_on_advance = false;
                 if let Some(page) = &mut self.scene.dialogue { page.clear(); }
             }
             E::ShowPrinter => { if !self.player.roles.contains_key("dialogue") { return Err("printer has no registered UI".into()); } self.scene.printer_visible = true; }
-            E::HidePrinter { .. } => self.scene.printer_visible = false,
+            E::HidePrinter { duration, clear } => {
+                self.scene.printer_visible = false;
+                if clear {
+                    self.keep_on_advance = false;
+                    if let Some(page) = &mut self.scene.dialogue { page.clear(); }
+                }
+                if duration.is_none() && !self.printer_settings.hide_duration.is_zero() {
+                    pacing = Pacing::Time(self.printer_settings.hide_duration);
+                }
+            }
             E::Composition(mut transition) => {
                 use crate::scene::composition::CompositionCommand;
                 let id = id.ok_or("unbound composition operation")?;

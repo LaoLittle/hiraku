@@ -137,7 +137,11 @@ struct Lower<'a, 'h> {
 }
 
 fn is_property(ty: &ScriptType) -> bool {
-    matches!(ty, ScriptType::Union(types) if types.iter().any(|ty| matches!(ty, ScriptType::Binding(_))))
+    matches!(
+        ty,
+        ScriptType::Union(types)
+            if types.iter().any(|ty| matches!(ty, ScriptType::Callable { parameters, .. } if parameters.is_empty()))
+    )
 }
 
 impl<'h> Lower<'_, 'h> {
@@ -265,16 +269,10 @@ impl<'h> Lower<'_, 'h> {
         expr: &HirExpr<'h>,
         deferred_callback: bool,
     ) -> &'h HirExpr<'h> {
-        let explicit_property = matches!(
-            self.program.types.get(expr.ty),
-            Some(ScriptType::Binding(_))
-        );
         let deferred_body =
             deferred_callback && matches!(expr.kind, E::Lambda { .. } | E::Block(_));
-        if explicit_property || deferred_body {
-            self.property_depth += 1;
-        }
         if deferred_body {
+            self.property_depth += 1;
             self.handler_depth += 1;
         }
         let kind = match expr.kind {
@@ -384,9 +382,7 @@ impl<'h> Lower<'_, 'h> {
                             .is_some_and(is_property)
                             && !matches!(
                                 ty,
-                                ScriptType::Binding(_)
-                                    | ScriptType::Callable { .. }
-                                    | ScriptType::Function
+                                ScriptType::Callable { .. } | ScriptType::Function
                             )
                             && !matches!(arg.value.kind, E::Literal(_) | E::TextTemplate { .. });
                         // Only the callable body runs later. Other arguments,
@@ -553,10 +549,8 @@ impl<'h> Lower<'_, 'h> {
             | E::Symbol(_)
             | E::Unresolved(_) => expr.kind,
         };
-        if explicit_property || deferred_body {
-            self.property_depth -= 1;
-        }
         if deferred_body {
+            self.property_depth -= 1;
             self.handler_depth -= 1;
         }
         self.arena.alloc(HirExpr { kind, ..*expr })

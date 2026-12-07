@@ -29,7 +29,7 @@ fn imported_env_paths_capture_authored_keys_for_translation() {
                 hiraku_script::ScriptSource {
                     path: "story.hks".into(),
                     namespace: None,
-                    source: format!("{import}\nnarrate(@id(\"story.001\") \"#env.{path}\")"),
+                    source: format!("{import}\nnarrate('#id(\"story.001\")#env.{path}')"),
                 },
             ],
             hiraku_script::RenderOptions::plain(),

@@ -34,8 +34,6 @@ pub enum ScriptType {
         result: Box<ScriptType>,
     },
     TupleOf(Vec<ScriptType>),
-    /// An explicitly captured expression whose scheduling is owned by the embedding.
-    Binding(Box<ScriptType>),
     Task,
     TypeParameter(SymbolId),
     Named(SymbolId),
@@ -66,7 +64,7 @@ impl ScriptType {
         use ScriptType::*;
         match self {
             TypeParameter(_) => true,
-            Optional(t) | List(t) | Binding(t) => t.has_type_parameters(),
+            Optional(t) | List(t) => t.has_type_parameters(),
             Callable { parameters, result } => {
                 parameters.iter().any(Self::has_type_parameters) || result.has_type_parameters()
             }
@@ -96,7 +94,6 @@ impl ScriptType {
     pub(crate) fn accepts_native_argument(&self, actual: &Self) -> bool {
         self.accepts(actual)
             || matches!(self, Self::Union(types) if types.iter().any(|ty| ty.accepts_native_argument(actual)))
-            || matches!((self, actual), (Self::Binding(expected), Self::Binding(actual)) if expected.accepts_native_argument(actual))
     }
 
     pub(crate) fn accepts(&self, actual: &Self) -> bool {
@@ -117,7 +114,6 @@ impl ScriptType {
                 (Self::Optional(expected), Self::Optional(actual)) if expected.accepts(actual))
             || matches!(self, Self::Optional(inner) if inner.accepts(actual))
             || matches!((self, actual), (Self::List(expected), Self::List(actual)) if expected.accepts(actual))
-            || matches!((self, actual), (Self::Binding(expected), Self::Binding(actual)) if expected.accepts(actual))
             || matches!((self, actual), (Self::Record(expected), Self::Record(actual))
                 if expected.len() == actual.len()
                     && expected.iter().all(|(name, expected)|

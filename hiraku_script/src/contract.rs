@@ -245,7 +245,6 @@ impl Canonicalizer<'_> {
             ),
             T::Named(_)
             | T::TypeParameter(_)
-            | T::Binding(_)
             | T::Function
             | T::Task
             | T::Any
@@ -402,7 +401,6 @@ pub(crate) fn map_type_symbols_with(
         ),
         T::List(inner) => T::List(Box::new(map_type_symbols_with(inner, map))),
         T::Optional(inner) => T::Optional(Box::new(map_type_symbols_with(inner, map))),
-        T::Binding(inner) => T::Binding(Box::new(map_type_symbols_with(inner, map))),
         T::Map(key, value) => T::Map(
             Box::new(map_type_symbols_with(key, map)),
             Box::new(map_type_symbols_with(value, map)),
@@ -495,7 +493,10 @@ mod tests {
                 result: Box::new(ScriptType::Unit),
             },
             ScriptType::Any,
-            ScriptType::Binding(Box::new(ScriptType::Int)),
+            ScriptType::Callable {
+                parameters: Vec::new(),
+                result: Box::new(ScriptType::Int),
+            },
         ] {
             assert!(matches!(
                 FunctionContract::new(&signature(ty), &symbols.manifest(), &BTreeMap::new()),

@@ -58,10 +58,11 @@ pub(crate) struct AudioFadeGroup {
 }
 
 #[derive(Component)]
-#[expect(dead_code, reason = "voice metadata is kept for future UI/debug hooks")]
 pub(crate) struct VoiceChannel {
+    #[allow(dead_code)]
     pub(crate) path: String,
     pub(crate) volume: f32,
+    pub(crate) character: Option<String>,
 }
 
 #[derive(Component)]
@@ -409,7 +410,7 @@ pub(crate) fn apply_live_audio_settings(
             (bgm.volume, settings.bgm_gain(duck))
         } else if let Some(voice) = voice {
             if let Some(tempo) = tempo { tempo.set(settings.voice_speed); }
-            (voice.volume, settings.voice_gain())
+            (voice.volume, settings.voice_gain_for(voice.character.as_deref()))
         } else if let Some(sfx) = sfx {
             (sfx.volume, settings.sfx_gain())
         } else if guide {

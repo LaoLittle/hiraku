@@ -165,7 +165,6 @@ impl Serialize for ScriptType {
                 serialize_callable(serializer, parameters, result)
             }
             Self::TupleOf(value) => serialize_tuple_of(serializer, value),
-            Self::Binding(value) => serialize_binding(serializer, value),
             Self::Task => serialize_unit(serializer, 18, "Task"),
             Self::TypeParameter(value) => serialize_type_parameter(serializer, value),
             Self::Named(value) => serialize_named(serializer, value),
@@ -263,7 +262,6 @@ macro_rules! newtype_serializers {
 
 newtype_serializers! {
     serialize_tuple_of(Vec<ScriptType>) => 16, "TupleOf";
-    serialize_binding(Box<ScriptType>) => 17, "Binding";
     serialize_type_parameter(SymbolId) => 19, "TypeParameter";
     serialize_named(SymbolId) => 20, "Named";
     serialize_union(Vec<ScriptType>) => 23, "Union";
@@ -428,7 +426,7 @@ impl<'de> Visitor<'de> for TypeVisitor {
             WireType::Function => deserialize_function,
             WireType::Callable => deserialize_callable,
             WireType::TupleOf => deserialize_tuple_of,
-            WireType::Binding => deserialize_binding,
+            WireType::Binding => |_| Err(de::Error::custom("Binding type was removed")),
             WireType::Task => deserialize_task,
             WireType::TypeParameter => deserialize_type_parameter,
             WireType::Named => deserialize_named,
@@ -501,7 +499,6 @@ macro_rules! newtype_deserializers {
 
 newtype_deserializers! {
     deserialize_tuple_of => TupleOf, VectorSeed(TypeSeed);
-    deserialize_binding => Binding;
     deserialize_type_parameter => TypeParameter;
     deserialize_named => Named;
     deserialize_union => Union, VectorSeed(TypeSeed);
@@ -1098,7 +1095,10 @@ mod tests {
                 result: Box::new(ScriptType::String),
             },
             ScriptType::TupleOf(vec![ScriptType::Int]),
-            ScriptType::Binding(Box::new(ScriptType::Bool)),
+            ScriptType::Callable {
+                parameters: Vec::new(),
+                result: Box::new(ScriptType::Bool),
+            },
             ScriptType::Enum {
                 name: SymbolId(1),
                 arguments: vec![ScriptType::Int],

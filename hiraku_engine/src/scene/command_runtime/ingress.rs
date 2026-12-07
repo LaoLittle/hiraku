@@ -178,7 +178,7 @@ pub(crate) fn drive_story_runtime(
     audio: Option<Res<AudioCatalog>>,
     movies: Option<Res<crate::movie::MovieCatalog>>,
     vfs: Res<VfsResource>,
-    user_settings: Res<UserSettings>,
+    (user_settings, printer_settings): (Res<UserSettings>, Option<Res<crate::vfs::settings::PrinterSettings>>),
     models: Res<crate::ui::UiModels>,
     mut shared_state: ResMut<SceneSharedState>,
     mut history: ResMut<DialogueHistoryState>,
@@ -412,7 +412,7 @@ pub(crate) fn drive_story_runtime(
                                 UiPlacement::Overlay { done, name, lifetime }, UiFailure::Story(description));
                             if restore_hidden_printer {
                                 pending_script_commands.enqueue(ScriptCommand::Ui(UiCommand::SetPrinterVisible {
-                                    visible: false, duration: std::time::Duration::ZERO, done: None,
+                                    visible: false, duration: std::time::Duration::ZERO, clear: false, done: None,
                                 }));
                             }
                         }
@@ -430,17 +430,20 @@ pub(crate) fn drive_story_runtime(
                 }
                 event @ (StoryRuntimeEvent::Effect(StoryEffect::HidePrinter { .. })
                 | StoryRuntimeEvent::TaskEffect { effect: StoryEffect::HidePrinter { .. }, .. }) => {
-                    let (duration, instance) = match event {
-                        StoryRuntimeEvent::Effect(StoryEffect::HidePrinter { duration }) => (duration, None),
-                        StoryRuntimeEvent::TaskEffect { instance, effect: StoryEffect::HidePrinter { duration }, .. } => (duration, Some(instance)),
+                    let (duration, clear, instance) = match event {
+                        StoryRuntimeEvent::Effect(StoryEffect::HidePrinter { duration, clear }) => (duration, clear, None),
+                        StoryRuntimeEvent::TaskEffect { instance, effect: StoryEffect::HidePrinter { duration, clear }, .. } => (duration, clear, Some(instance)),
                         _ => unreachable!("printer hide event"),
                     };
+                    let duration = duration.unwrap_or_else(|| {
+                        printer_settings.as_deref().map_or(std::time::Duration::ZERO, |s| s.hide_duration)
+                    });
                     let done = if let Some(instance) = instance {
                         let Some(request) = register_request(&mut runtime, &mut pending_script_commands, Some(instance)) else { return; };
                         Some(request)
                     } else { None };
                     pending_script_commands.enqueue(ScriptCommand::Ui(UiCommand::SetPrinterVisible {
-                        visible: false, duration, done,
+                        visible: false, duration, clear, done,
                     }));
                 }
                 event @ (StoryRuntimeEvent::Effect(StoryEffect::UnmountUiOverlay { .. })
@@ -496,12 +499,42 @@ pub(crate) fn drive_story_runtime(
 
                     if dialogue_available {
                         pending_script_commands.enqueue(ScriptCommand::Ui(UiCommand::SetPrinterVisible {
-                            visible: true, duration: std::time::Duration::ZERO, done: None,
+                            visible: true, duration: std::time::Duration::ZERO, clear: false, done: None,
                         }));
                         if matches!(effect, StoryEffect::ShowPrinter) {
                             if pending_script_commands.is_preparing() { return; }
                             continue;
                         }
+                        let effect = match effect {
+                            StoryEffect::Say {
+                                new_line, speaker, text, voice, voice_channel, voice_suppressed,
+                                reading, summary, reading_site, keep_on_advance,
+                            } => {
+                                let muted = !voice.is_empty() && voice_channel
+                                    .as_deref()
+                                    .or_else(|| audio.as_deref().and_then(|c| c.resolve_voice(&voice)).and_then(|d| d.character.as_deref()))
+                                    .is_some_and(|ch| user_settings.character_voice_muted(ch));
+                                StoryEffect::Say {
+                                    new_line, speaker, text, voice, voice_channel,
+                                    voice_suppressed: voice_suppressed || muted,
+                                    reading, summary, reading_site, keep_on_advance,
+                                }
+                            }
+                            StoryEffect::PresentDialogue {
+                                speaker, text, voice, voice_channel, voice_suppressed, reading, summary,
+                            } => {
+                                let muted = !voice.is_empty() && voice_channel
+                                    .as_deref()
+                                    .or_else(|| audio.as_deref().and_then(|c| c.resolve_voice(&voice)).and_then(|d| d.character.as_deref()))
+                                    .is_some_and(|ch| user_settings.character_voice_muted(ch));
+                                StoryEffect::PresentDialogue {
+                                    speaker, text, voice, voice_channel,
+                                    voice_suppressed: voice_suppressed || muted,
+                                    reading, summary,
+                                }
+                            }
+                            other => other,
+                        };
                         match script_command_from_effect(effect, textures.as_deref()) {
                             Ok(command) => {
                                 pending_script_commands.enqueue(command);
@@ -680,7 +713,7 @@ pub(crate) fn drive_story_runtime(
                 StoryRuntimeEvent::TaskEffect {
                     task,
                     instance,
-                    effect: crate::script::capabilities::StoryEffect::PlayVoice { path, volume, .. },
+                    effect: crate::script::capabilities::StoryEffect::PlayVoice { path, volume, channel, .. },
                 } => match audio
                     .as_deref()
                     .and_then(|catalog| catalog.resolve_voice(&path))
@@ -692,6 +725,7 @@ pub(crate) fn drive_story_runtime(
                             AudioCommand::PlayVoice {
                                 path: definition.path.clone(),
                                 volume,
+                                character: channel.or_else(|| definition.character.clone()),
                                 mode: runtime
                                     .story()
                                     .map_or(VoicePlaybackMode::Exclusive, |story| {

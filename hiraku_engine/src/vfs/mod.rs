@@ -19,7 +19,7 @@ use crate::data::evaluate_hson_map;
 
 mod platform;
 mod localization;
-mod settings;
+pub(crate) mod settings;
 #[cfg(target_os = "android")]
 pub(crate) use platform::android_archive;
 pub(crate) use platform::register_asset_source as register_platform_asset_source;
@@ -283,6 +283,14 @@ impl HdpVfs {
         match self.load_settings_file() {
             Ok(settings) => Ok(settings.localization),
             Err(VfsError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn printer_settings(&self) -> Result<settings::PrinterSettings, VfsError> {
+        match self.load_settings_file() {
+            Ok(settings) => Ok(settings.printer),
+            Err(VfsError::NotFound(_)) => Ok(settings::PrinterSettings::default()),
             Err(error) => Err(error),
         }
     }

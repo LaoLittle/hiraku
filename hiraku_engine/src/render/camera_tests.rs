@@ -191,3 +191,81 @@ fn virtual_camera_snapshot_resumes_at_elapsed_time_and_rebinds_wait_id() {
     assert!(!animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(1))));
     assert!(animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(5))));
 }
+
+#[test]
+fn orthographic_stage_camera_preserves_fine_transparent_sort_keys_across_stage_band() {
+    use bevy::render::render_phase::ViewRangefinder3d;
+
+    let mut world = World::new();
+    let mut images = Assets::<Image>::default();
+    let config = RuntimeLaunchConfig::default();
+    {
+        let mut commands = world.commands();
+        setup_stage_cameras(&mut commands, &mut images, &config);
+    }
+    world.flush();
+
+    let (camera_transform, projection) = world
+        .query_filtered::<(&Transform, &Projection), With<WorldCamera3d>>()
+        .single(&world)
+        .expect("stage camera");
+    assert_eq!(camera_transform.translation.z, 0.0);
+    let Projection::Orthographic(ortho) = projection else {
+        panic!("expected orthographic stage camera");
+    };
+    assert!(ortho.near < -30.0 && ortho.far > 30.0);
+
+    let rangefinder =
+        ViewRangefinder3d::from_world_from_view(&camera_transform.compute_affine());
+    for (back, front) in [
+        (2.00054_f32, 2.00055_f32),
+        (10.00001_f32, 10.00002_f32),
+        (29.00001_f32, 29.00002_f32),
+    ] {
+        let d_back = rangefinder.distance(&Vec3::new(0.0, 1500.0, back));
+        let d_front = rangefinder.distance(&Vec3::new(0.0, 1500.0, front));
+        assert!(
+            d_back < d_front,
+            "expected layer {back} ({d_back}) to sort strictly behind layer {front} ({d_front})"
+        );
+    }
+}
+
+#[test]
+fn apply_scene_camera_uses_zero_base_z_for_orthographic_and_1000_for_perspective() {
+    let mut world = World::new();
+    let camera = world
+        .spawn((
+            WorldCamera,
+            WorldCamera3d {
+                orthographic_height: 1080.0,
+            },
+            Projection::Orthographic(OrthographicProjection::default_3d()),
+            Transform::from_xyz(0.0, 0.0, 999.0),
+            PostProcessSettings::default(),
+        ))
+        .id();
+    let mut applied = None;
+    let mut query = world.query_filtered::<(
+        &WorldCamera3d,
+        &mut Projection,
+        &mut Transform,
+        &mut PostProcessSettings,
+    ), With<WorldCamera>>();
+
+    let ortho_view = CameraView {
+        projection: CameraProjectionMode::Orthographic,
+        offset: Vec3::new(12.0, -8.0, 0.0),
+        ..Default::default()
+    };
+    apply_scene_camera(&ortho_view, None, &mut applied, &mut query.query_mut(&mut world));
+    assert_eq!(world.get::<Transform>(camera).unwrap().translation, Vec3::new(12.0, -8.0, 0.0));
+
+    let persp_view = CameraView {
+        projection: CameraProjectionMode::Perspective,
+        offset: Vec3::new(12.0, -8.0, 5.0),
+        ..Default::default()
+    };
+    apply_scene_camera(&persp_view, None, &mut applied, &mut query.query_mut(&mut world));
+    assert_eq!(world.get::<Transform>(camera).unwrap().translation, Vec3::new(12.0, -8.0, 1005.0));
+}

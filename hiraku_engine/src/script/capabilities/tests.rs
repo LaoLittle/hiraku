@@ -35,7 +35,8 @@ fn cinematic_input_and_printer_effects_are_typed_and_ordered() {
             }),
             StoryEffect::ClearDialogueText,
             StoryEffect::HidePrinter {
-                duration: Duration::from_millis(1500)
+                duration: Some(Duration::from_millis(1500)),
+                clear: true,
             },
             StoryEffect::ShowPrinter,
             StoryEffect::InputMode(crate::input::policy::InputMode::default()),

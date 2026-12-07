@@ -1,7 +1,7 @@
 //! Active language and its resolved translation table.
 //!
 //! Scripts are written in the project's original language; translations come
-//! from `localization.csv` keyed by `@id`. Switching languages reads the
+//! from `localization.csv` keyed by text id. Switching languages reads the
 //! catalog synchronously, so the game cannot present another frame of text in
 //! the old language once the switch was requested.
 

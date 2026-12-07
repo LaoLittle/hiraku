@@ -883,6 +883,7 @@ pub(crate) fn sync_pictures(
             picture, ready.contains(id), entrances_pending, delta,
         ));
     }
+    let spatial_stage = shared.0.spatial_stage.is_some();
     let pictures = &shared.0.pictures;
     let render_pictures: BTreeMap<_, _> = pictures
         .iter()
@@ -1004,7 +1005,13 @@ pub(crate) fn sync_pictures(
         }
         if picture.screen_space {
             if let Ok((camera, projection)) = cameras.single() {
-                next = screen_picture_transform(next, canvas.size.as_vec2(), camera, projection);
+                next = screen_picture_transform(
+                    next,
+                    canvas.size.as_vec2(),
+                    camera,
+                    projection,
+                    spatial_stage,
+                );
             }
         }
         if *transform != next {
@@ -1047,8 +1054,13 @@ pub(crate) fn sync_pictures(
         }
         if picture.screen_space {
             if let Ok((camera, projection)) = cameras.single() {
-                transform =
-                    screen_picture_transform(transform, canvas.size.as_vec2(), camera, projection);
+                transform = screen_picture_transform(
+                    transform,
+                    canvas.size.as_vec2(),
+                    camera,
+                    projection,
+                    spatial_stage,
+                );
             }
         }
         let mut entity = commands.spawn((
@@ -1072,6 +1084,7 @@ pub(crate) fn sync_pictures(
         canvas.size.as_vec2(),
         cameras.single().ok(),
         background_view,
+        spatial_stage,
     );
 }
 
@@ -1242,15 +1255,40 @@ pub(super) fn screen_picture_transform(
     canvas: Vec2,
     camera: &Transform,
     projection: &Projection,
+    spatial_stage: bool,
 ) -> Transform {
     // Unproject screen coordinates onto a camera-facing plane. Derive pixel
     // scale from the actual projection, covering both orthographic and perspective.
     let clip = projection.get_clip_from_view();
-    // Reverse-Z depth keeps overlays inside either lens's clipping range,
-    // including small, metre-based stages. Higher layers remain nearer.
+    // On a 2D orthographic stage, screen-space layers pin X/Y/scale to the
+    // viewport (ignoring camera pan/zoom/roll) while preserving their authored
+    // world Z so they sort in the shared [0, 30) layer space with world
+    // pictures, characters, and scene curtains.
+    let world_z = local.translation.z;
+    if !spatial_stage
+        && let Projection::Orthographic(ortho) = projection
+        && (ortho.near..ortho.far).contains(&(camera.translation.z - world_z))
+    {
+        let pixel_scale = Vec3::new(
+            2.0 / (clip.x_axis.x * canvas.x),
+            2.0 / (clip.y_axis.y * canvas.y),
+            1.0,
+        );
+        local.translation = Vec3::new(
+            local.translation.x * pixel_scale.x,
+            local.translation.y * pixel_scale.y,
+            0.0,
+        );
+        local.scale *= pixel_scale;
+        let mut world = camera.mul_transform(local);
+        world.translation.z = world_z;
+        return world;
+    }
+    // Reverse-Z depth keeps overlays inside either lens's clipping range on 3D
+    // spatial stages or perspective cameras. Higher layers remain nearer.
     let depth = match projection {
-        Projection::Orthographic(_) => (0.8 + local.translation.z * 0.001).clamp(0.6, 0.95),
-        _ => (0.1 + local.translation.z * 0.0001).clamp(0.05, 0.2),
+        Projection::Orthographic(_) => (0.8 + world_z * 0.001).clamp(0.6, 0.95),
+        _ => (0.1 + world_z * 0.0001).clamp(0.05, 0.2),
     };
     let distance = -clip.inverse().project_point3(Vec3::new(0.0, 0.0, depth)).z;
     let w = (clip * Vec4::new(0.0, 0.0, -distance, 1.0)).w;
@@ -1267,6 +1305,10 @@ pub(super) fn screen_picture_transform(
     local.scale *= pixel_scale;
     camera.mul_transform(local)
 }
+
+#[cfg(test)]
+#[path = "pictures/screen_space_tests.rs"]
+mod screen_space_tests;
 
 #[cfg(test)]
 mod tests {

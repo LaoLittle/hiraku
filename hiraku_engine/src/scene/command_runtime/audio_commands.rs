@@ -520,12 +520,18 @@ mod tests {
         let old = app.world_mut().spawn_empty().id();
         let mut voices = VoiceState::default();
         voices.active = Some(ActiveVoice { entity: old, animation_id: None });
-        let settings = UserSettings { master_volume: 0.5, voice_volume: 0.25, ..default() };
+        let settings = UserSettings {
+            master_volume: 0.5,
+            voice_volume: 0.25,
+            character_voice_volumes: std::collections::BTreeMap::from([("atr".into(), 0.5)]),
+            character_voice_muted: std::collections::BTreeMap::from([("muted".into(), true)]),
+            ..default()
+        };
         let assets = app.world().resource::<AssetServer>().clone();
         let mut queue = bevy::ecs::world::CommandQueue::default();
         dispatch_audio_command(
             AudioCommand::PlayVoice {
-                path: "voices/one.ogg".into(), volume: 0.5,
+                path: "voices/one.ogg".into(), volume: 0.5, character: Some("atr".into()),
                 mode: VoicePlaybackMode::Replay, animation_id: None,
             },
             &mut Commands::new(&mut queue, app.world()), &assets, &settings,
@@ -533,12 +539,28 @@ mod tests {
             &mut AnimationState::default(), &mut voices,
         );
         queue.apply(app.world_mut());
-        let entity = voices.active.unwrap().entity;
+        let entity = voices.active.as_ref().unwrap().entity;
         assert!(app.world().get_entity(old).is_err());
         assert!(app.world().get::<crate::scene::audio_runtime::PendingVoice>(entity).is_some());
         assert!(app.world().get::<crate::scene::clock::UiVoiceReplay>(entity).is_some());
         assert_eq!(app.world().get::<VoiceChannel>(entity).unwrap().path, "voices/one.ogg");
-        assert_eq!(app.world().get::<PlaybackSettings>(entity).unwrap().volume, Volume::Linear(0.0625));
+        assert_eq!(app.world().get::<VoiceChannel>(entity).unwrap().character.as_deref(), Some("atr"));
+        assert_eq!(app.world().get::<PlaybackSettings>(entity).unwrap().volume, Volume::Linear(0.03125));
+
+        let muted_anim = crate::script::story::AnimationId::new(ScriptRequestId(9));
+        let mut animations = AnimationState::default();
+        dispatch_audio_command(
+            AudioCommand::PlayVoice {
+                path: "voices/muted.ogg".into(), volume: 1.0, character: Some("muted".into()),
+                mode: VoicePlaybackMode::Exclusive, animation_id: Some(muted_anim),
+            },
+            &mut Commands::new(&mut queue, app.world()), &assets, &settings,
+            &mut StageState::default(), &mut SceneSharedState::default(),
+            &mut animations, &mut voices,
+        );
+        queue.apply(app.world_mut());
+        assert!(animations.completed.contains(&muted_anim));
+        assert_eq!(voices.active.unwrap().entity, entity);
     }
 
     #[test]
@@ -903,12 +925,19 @@ pub(super) fn dispatch_audio_command(
         AudioCommand::PlayVoice {
             path,
             volume,
+            character,
             mode,
             animation_id,
         } => {
+            if character.as_deref().is_some_and(|name| user_settings.character_voice_muted(name)) {
+                if let Some(id) = animation_id {
+                    animations.completed.insert(id);
+                }
+                return;
+            }
             let playback_volume = apply_volume_setting(
                 volume,
-                user_settings.voice_gain(),
+                user_settings.voice_gain_for(character.as_deref()),
             );
             match mode {
                 VoicePlaybackMode::Replay => finish_all_voices(commands, animations, voice_state),
@@ -922,6 +951,7 @@ pub(super) fn dispatch_audio_command(
                     VoiceChannel {
                         path: path.clone(),
                         volume,
+                        character,
                     },
                     crate::scene::audio_runtime::PendingVoice(asset_server.load(path)),
                     tempo,

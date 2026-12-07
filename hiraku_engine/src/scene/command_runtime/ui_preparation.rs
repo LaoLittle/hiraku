@@ -16,6 +16,7 @@ pub(crate) fn initial_dialogue_model(scene: Option<&crate::state::SceneSnapshot>
         ("visible".to_string(), StoredValue::Bool(line.is_some() && scene.is_some_and(|s| s.printer_visible))),
         ("previouslyRead".to_string(), StoredValue::Bool(scene.and_then(|s| s.reading).is_some_and(|p| p.previously_read))),
         ("revealedCharacters".to_string(), StoredValue::Int(hiraku_text::character_count(text) as i64)),
+        ("secondaryRevealedCharacters".to_string(), StoredValue::Int(0)),
         ("fullyRevealed".to_string(), StoredValue::Bool(line.is_some())),
         ("canAdvance".to_string(), StoredValue::Bool(false)),
         ("autoEnabled".to_string(), StoredValue::Bool(scene.is_some_and(|s| s.input_mode.auto))),
@@ -81,6 +82,7 @@ impl UiInput {
                 .with_fonts(models)
                 .with_music(models)
                 .with_localization(models)
+                .with_voice_characters(models)
                 .with_countdowns(
                     runtime
                         .story()

@@ -279,7 +279,7 @@ pub(crate) fn boundary(
             *dialogue = encode(if *new_line { "sayLine" } else { "say" }, &(speaker, text))?;
             None
         }
-        Event::Effect(StoryEffect::ContinueDialogue { text }) => {
+        Event::Effect(StoryEffect::ContinueDialogue { text, .. }) => {
             *dialogue = encode("append", text)?;
             None
         }

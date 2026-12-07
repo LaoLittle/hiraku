@@ -997,7 +997,7 @@ fn contains_commit_type(ty: &crate::ScriptType, builder: &crate::ScriptType) -> 
         return true;
     }
     match ty {
-        Optional(ty) | List(ty) | Binding(ty) => contains_commit_type(ty, builder),
+        Optional(ty) | List(ty) => contains_commit_type(ty, builder),
         Callable { parameters, result } => {
             parameters
                 .iter()
@@ -1033,7 +1033,7 @@ fn concrete_commit_type(ty: &crate::ScriptType) -> bool {
     use crate::ScriptType::*;
     match ty {
         Any | Ellipsis | TypeParameter(_) | Function | Tuple => false,
-        Optional(ty) | List(ty) | Binding(ty) => concrete_commit_type(ty),
+        Optional(ty) | List(ty) => concrete_commit_type(ty),
         Callable { parameters, result } => {
             parameters.iter().all(concrete_commit_type) && concrete_commit_type(result)
         }
@@ -1208,7 +1208,10 @@ impl<T: HksScriptType> HksScriptType for HksBindable<T> {
         let value = T::hks_script_type(registry);
         crate::ScriptType::Union(vec![
             value.clone(),
-            crate::ScriptType::Binding(Box::new(value)),
+            crate::ScriptType::Callable {
+                parameters: Vec::new(),
+                result: Box::new(value),
+            },
         ])
     }
 }
@@ -1245,7 +1248,10 @@ impl<T> FromHksValue for HksBinding<T> {
 
 impl<T: HksScriptType> HksScriptType for HksBinding<T> {
     fn hks_script_type<C>(registry: &mut NativeRegistry<C>) -> crate::ScriptType {
-        crate::ScriptType::Binding(Box::new(T::hks_script_type(registry)))
+        crate::ScriptType::Callable {
+            parameters: Vec::new(),
+            result: Box::new(T::hks_script_type(registry)),
+        }
     }
 }
 

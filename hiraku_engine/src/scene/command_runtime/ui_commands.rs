@@ -115,12 +115,12 @@ pub(super) fn dispatch_ui_command(
     scene: &mut SceneSharedState,
 ) {
     match command {
-        UiCommand::SetPrinterVisible { visible, duration, done } => {
+        UiCommand::SetPrinterVisible { visible, duration, clear, done } => {
             if scene.0.printer_visible != visible {
                 scene.0.printer_visible = visible;
             }
             commands.queue(move |world: &mut World| {
-                crate::scene::screen_ui::printer_visibility::set_visible(world, visible, duration, done);
+                crate::scene::screen_ui::printer_visibility::set_visible(world, visible, duration, clear, done);
             });
         }
         UiCommand::ShowScreen { screen, done, push } => {
@@ -269,7 +269,7 @@ mod tests {
         let printer = crate::scene::screen_ui::printer_visibility::DIALOGUE_OVERLAY;
         run(world, overlay(printer));
         let root = world.resource::<OverlayUiState>().roots[printer];
-        let present = |visible| UiCommand::SetPrinterVisible { visible, duration: Duration::ZERO, done: None };
+        let present = |visible| UiCommand::SetPrinterVisible { visible, duration: Duration::ZERO, clear: false, done: None };
         run(world, present(false));
         run(world, present(true));
         run(world, present(true));
@@ -388,7 +388,7 @@ mod tests {
         story.bind_effect_request(ScriptRequestId(60), first).unwrap();
         assert!(story.step().unwrap().is_none());
         app.world_mut().resource_mut::<ScriptRuntimeState>().start_story(story);
-        printer::set_visible(app.world_mut(), false, Duration::from_millis(500), Some(ScriptRequestId(60)));
+        printer::set_visible(app.world_mut(), false, Duration::from_millis(500), false, Some(ScriptRequestId(60)));
         app.world_mut().resource_mut::<Time>().advance_by(Duration::from_millis(16));
         app.update();
         assert_eq!(*app.world().get::<Visibility>(root).unwrap(), Visibility::Inherited);
@@ -417,16 +417,16 @@ mod tests {
             assert!(story.step().unwrap().is_none());
             instance
         };
-        printer::set_visible(app.world_mut(), true, Duration::ZERO, None);
+        printer::set_visible(app.world_mut(), true, Duration::ZERO, false, None);
         assert_eq!(app.world().resource::<OverlayUiState>().roots[printer::DIALOGUE_OVERLAY], root);
         assert_eq!(*app.world().get::<Visibility>(root).unwrap(), Visibility::Inherited);
         assert_eq!(app.world().get::<crate::scene::widgets::UiLocalState>(root).unwrap().0["counter"], hiraku_script::Value::Int(7));
         assert_eq!(app.world().get::<Text>(text).unwrap().0, "buffered text");
         assert_eq!(app.world().resource::<SceneSharedState>().0.dialogue.as_ref().unwrap().text, "buffered text");
-        printer::set_visible(app.world_mut(), false, Duration::from_secs(1), Some(ScriptRequestId(61)));
+        printer::set_visible(app.world_mut(), false, Duration::from_secs(1), true, Some(ScriptRequestId(61)));
         app.world_mut().resource_mut::<Time>().advance_by(Duration::from_millis(100));
         app.update();
-        printer::set_visible(app.world_mut(), true, Duration::ZERO, None);
+        printer::set_visible(app.world_mut(), true, Duration::ZERO, false, None);
         // The VM records actual operation cancellation, not a fabricated completion.
         {
             let mut runtime = app.world_mut().resource_mut::<ScriptRuntimeState>();
@@ -438,7 +438,7 @@ mod tests {
                 if text == "joined interrupted hide"));
         }
         assert!(cancel_ui_overlay(app.world_mut(), ScriptRequestId(61),
-            &StoryEffect::HidePrinter { duration: Duration::from_secs(1) }));
+            &StoryEffect::HidePrinter { duration: Some(Duration::from_secs(1)), clear: true }));
         app.world_mut().resource_mut::<Time>().advance_by(Duration::from_secs(2));
         app.update();
         assert_eq!(*app.world().get::<Visibility>(root).unwrap(), Visibility::Inherited);

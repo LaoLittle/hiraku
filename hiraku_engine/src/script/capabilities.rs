@@ -38,6 +38,10 @@ mod scoped_api;
 use scoped_api::ScopeEntry;
 use ui_roles::{UiRole, UiTarget};
 
+fn default_hide_printer_clear() -> bool {
+    true
+}
+
 /// Engine-facing effects produced by HKS native functions.
 ///
 /// Engine code dispatches these effects directly to ECS-facing systems.
@@ -46,10 +50,13 @@ pub(crate) enum StoryEffect {
     InputMode(crate::input::policy::InputMode),
     MarkScene { origin: bool },
     SceneTitles(Vec<String>),
-    ReadingPage { section: String, index: u32, voiced: bool, next_voiced: bool },
-    FinishReadingPage { section: String, index: u32 },
     ShowPrinter,
-    HidePrinter { duration: Duration },
+    HidePrinter {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<Duration>,
+        #[serde(default = "default_hide_printer_clear")]
+        clear: bool,
+    },
     /// Armed in the scheduler; dispatched to the printer only once its page starts.
     WaitForReveal { count: u64, page_started: bool },
     ClearDialogueText,
@@ -173,9 +180,17 @@ pub(crate) enum StoryEffect {
         #[serde(default)]
         voice: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice_channel: Option<String>,
+        #[serde(default)]
+        voice_suppressed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reading: Option<crate::scene::speech::Reading>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reading_site: Option<(String, u32)>,
+        #[serde(default)]
+        keep_on_advance: bool,
     },
     PresentDialogue {
         speaker: String,
@@ -183,18 +198,28 @@ pub(crate) enum StoryEffect {
         #[serde(default)]
         voice: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice_channel: Option<String>,
+        #[serde(default)]
+        voice_suppressed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reading: Option<crate::scene::speech::Reading>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
     ContinueDialogue {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reading_site: Option<(String, u32)>,
+        #[serde(default)]
+        keep_on_advance: bool,
     },
     PlayVoice {
         path: String,
         volume: f32,
         #[serde(default)]
         suppressed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
     },
     PlaySfx {
         path: String,
@@ -1283,11 +1308,31 @@ mod native_api {
             context.dialogue.buffer = Some(text.clone());
         }
         let voice = String::new();
+        let keep_on_advance = std::mem::take(&mut context.dialogue.keep_on_advance);
         if wait {
-            context.push_effect(StoryEffect::Say { speaker, text, voice, reading, new_line, summary });
+            context.push_effect(StoryEffect::Say {
+                speaker,
+                text,
+                voice,
+                voice_channel: None,
+                voice_suppressed: false,
+                reading,
+                new_line,
+                summary,
+                reading_site: None,
+                keep_on_advance,
+            });
             context.commands.push(NativeSubmission::Wait(StoryWait::DialogueAdvance));
         } else {
-            context.push_effect(StoryEffect::PresentDialogue { speaker, text, voice, reading, summary });
+            context.push_effect(StoryEffect::PresentDialogue {
+                speaker,
+                text,
+                voice,
+                voice_channel: None,
+                voice_suppressed: false,
+                reading,
+                summary,
+            });
         }
         Ok(())
     }
@@ -1298,12 +1343,18 @@ mod native_api {
         text: TextTemplate,
     ) -> Result<(), NativeError> {
         let text = text.0.source;
+        let keep_on_advance = std::mem::take(&mut context.dialogue.keep_on_advance);
         if let Some(buffer) = context.dialogue.buffer.as_mut() {
             buffer.push_str(&text);
-            context.push_effect(StoryEffect::ContinueDialogue { text: text.clone() });
+            context.push_effect(StoryEffect::ContinueDialogue {
+                text: text.clone(),
+                reading_site: None,
+                keep_on_advance,
+            });
             context.commands.push(NativeSubmission::Wait(StoryWait::DialogueAdvance));
         } else {
             bevy::log::warn!("`...` has no dialogue buffer; treating it as narration");
+            context.dialogue.keep_on_advance = keep_on_advance;
             native_narrate(context, TextTemplate(text.into()))?;
         }
         Ok(())

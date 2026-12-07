@@ -533,8 +533,7 @@ fn expr_with_receiver(value: &Expr, out: &mut Facts, deferred: bool) {
             out.symbols.insert(s.clone());
         }
         ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => expr_with_receiver(object, out, deferred),
-        ExprKind::Binding(v)
-        | ExprKind::UnaryMinus(v)
+        ExprKind::UnaryMinus(v)
         | ExprKind::Not(v)
         | ExprKind::NonNull(v)
         | ExprKind::Cast { value: v, .. } => expr(v, out),

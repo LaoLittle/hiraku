@@ -112,7 +112,7 @@ fn modal_result_loop_reopens_after_back_and_can_navigate_without_falling_through
 #[test]
 fn choice_prompts_and_labels_stay_original_in_the_story_and_translate_on_display() {
     let (_directory, vfs) = crate::localization::tests::project(Some("id,original,zh-TW\nq,去哪？,去哪？呢\na,左边,左邊\n"));
-    let source = "choice(@id(\"q\") \"去哪？\") {\n    option(@id(\"a\") \"左边\") { log(\"left\") }\n    option(\"\") { log(\"none\") }\n}\n";
+    let source = "choice('#id(\"q\")去哪？') {\n    option('#id(\"a\")左边') { log(\"left\") }\n    option(\"\") { log(\"none\") }\n}\n";
     let mut runtime = StoryRuntime::new(compile_story_bytecode("choice.hks", source).expect("choice compiles")).expect("runtime starts");
     let Some(StoryRuntimeEvent::Choice { prompt, options, .. }) = runtime.step().expect("choice suspends") else { panic!("expected a choice") };
     assert_eq!((prompt.as_str(), options.as_slice()), ("去哪？", &["左边".to_owned(), String::new()][..]),
@@ -204,4 +204,315 @@ fn representative_inline_stories_compile_as_whole_programs() {
         compile_story_bytecode(path, source)
             .unwrap_or_else(|error| panic!("`{path}` failed whole-program compilation: {error}"));
     }
+}
+
+#[test]
+fn hiding_actor_cancels_prebaked_placement_sequence_and_prevents_resurrection() {
+    let code = compile_story_bytecode(
+        "hide_cancels_seq.hks",
+        r#"
+            char("tatr02_ll").pose("a").at(.pos(0, 0)).show()
+            seq {
+                char("tatr02_ll").at(.pos(0, 10)).scale(1.1).time(10ms)
+                char("tatr02_ll").at(.pos(0, 20)).scale(1.2).time(10ms)
+                char("tatr02_ll").at(.pos(0, 30)).scale(1.5).time(10ms)
+            }
+            "mid"
+            let cleanup = par {
+                char("tatr02_ll").hide().time(0ms)
+            }
+            cleanup.await()
+            "after"
+        "#,
+    )
+    .expect("story compiles");
+    let mut story = StoryRuntime::new(code).expect("runtime starts");
+    let mut first_step_req = None;
+    loop {
+        match story.step().expect("step before mid") {
+            Some(StoryRuntimeEvent::TaskEffect {
+                task,
+                instance,
+                effect: StoryEffect::ShowCharacter { actor_id, scale, .. },
+            }) if actor_id == "tatr02_ll" => {
+                if task == ExecutionId::MAIN {
+                    story
+                        .complete_task_effect(instance)
+                        .expect("complete initial show");
+                } else {
+                    assert!((scale - 1.1).abs() < 1e-4, "first seq step must be scale 1.1");
+                    let req = ScriptRequestId(101);
+                    story.bind_effect_request(req, instance).expect("bind seq step");
+                    first_step_req = Some(req);
+                }
+            }
+            Some(StoryRuntimeEvent::Wait(StoryWait::DialogueAdvance)) => break,
+            Some(_) => {}
+            None => panic!("expected dialogue pause at mid"),
+        }
+    }
+    let first_step_req = first_step_req.expect("seq step 1 must be in flight");
+
+    story.resume(Value::Unit).expect("advance past mid");
+    let mut saw_cancel = false;
+    let mut saw_hide = false;
+    let mut resurrected = false;
+    loop {
+        match story.step().expect("step after mid") {
+            Some(StoryRuntimeEvent::CancelEffect {
+                request: Some(req),
+                effect: StoryEffect::ShowCharacter { actor_id, .. },
+                ..
+            }) if req == first_step_req && actor_id == "tatr02_ll" => {
+                assert!(!saw_hide, "stale seq step must cancel before HideCharacter");
+                saw_cancel = true;
+            }
+            Some(StoryRuntimeEvent::Effect(StoryEffect::HideCharacter {
+                actor_id: Some(actor_id),
+                ..
+            })) if actor_id == "tatr02_ll" => {
+                saw_hide = true;
+            }
+            Some(StoryRuntimeEvent::TaskEffect {
+                instance,
+                effect: StoryEffect::HideCharacter {
+                    actor_id: Some(actor_id),
+                    ..
+                },
+                ..
+            }) if actor_id == "tatr02_ll" => {
+                saw_hide = true;
+                story
+                    .complete_task_effect(instance)
+                    .expect("complete hide in par");
+            }
+            Some(StoryRuntimeEvent::TaskEffect {
+                task,
+                effect: StoryEffect::ShowCharacter { actor_id, .. },
+                ..
+            }) if task != ExecutionId::MAIN && actor_id == "tatr02_ll" => {
+                resurrected = true;
+            }
+            Some(StoryRuntimeEvent::Wait(StoryWait::DialogueAdvance)) => break,
+            Some(_) => {}
+            None => panic!("expected dialogue pause at after"),
+        }
+    }
+    assert!(saw_cancel, "in-flight seq placement step must be cancelled");
+    assert!(saw_hide, "HideCharacter must be emitted");
+    assert!(!resurrected, "subsequent pre-baked seq steps must never resurrect hidden actor");
+    assert_eq!(
+        story
+            .consume_response(first_step_req, &ScriptResponse::Continue)
+            .expect("stale completion is ignored"),
+        ResponseDisposition::Stale
+    );
+}
+
+#[test]
+fn newer_show_cancels_placement_sequence_without_cancelling_independent_motion() {
+    let code = compile_story_bytecode(
+        "show_vs_motion.hks",
+        r#"
+            let alice = char("alice")
+            alice.pose("sad").show()
+            seq {
+                alice.at(.pos(10, 0)).time(100ms)
+                alice.at(.pos(20, 0)).time(100ms)
+            }
+            seq {
+                alice.offset(.pos(0, 8)).time(100ms)
+                alice.offset(.pos(0, 0)).time(100ms)
+            }
+            "mid"
+            alice.pose("happy").show()
+            "after_show"
+            alice.hide().time(0ms)
+            "after_hide"
+        "#,
+    )
+    .expect("story compiles");
+    let mut story = StoryRuntime::new(code).expect("runtime starts");
+    let mut placement_req = None;
+    let mut motion_req = None;
+    loop {
+        match story.step().expect("step to mid") {
+            Some(StoryRuntimeEvent::TaskEffect {
+                task,
+                instance,
+                effect: StoryEffect::ShowCharacter { actor_id, position, .. },
+            }) if actor_id == "alice" => {
+                if task == ExecutionId::MAIN {
+                    story
+                        .complete_task_effect(instance)
+                        .expect("complete initial show");
+                } else {
+                    assert_eq!(position, [10.0, 0.0]);
+                    let req = ScriptRequestId(201);
+                    story.bind_effect_request(req, instance).expect("bind placement");
+                    placement_req = Some(req);
+                }
+            }
+            Some(StoryRuntimeEvent::TaskEffect {
+                task,
+                instance,
+                effect: StoryEffect::ActorMotion { actor_id, transition, .. },
+            }) if task != ExecutionId::MAIN && actor_id == "alice" => {
+                assert_eq!(transition.target, [0.0, 8.0]);
+                let req = ScriptRequestId(202);
+                story.bind_effect_request(req, instance).expect("bind motion");
+                motion_req = Some(req);
+            }
+            Some(StoryRuntimeEvent::Wait(StoryWait::DialogueAdvance)) => break,
+            Some(_) => {}
+            None => panic!("expected dialogue pause at mid"),
+        }
+    }
+    let placement_req = placement_req.expect("placement step 1 active");
+    let motion_req = motion_req.expect("motion step 1 active");
+
+    story.resume(Value::Unit).expect("advance past mid");
+    let mut placement_cancelled = false;
+    let mut motion_cancelled = false;
+    let mut saw_happy = false;
+    loop {
+        match story.step().expect("step to after_show") {
+            Some(StoryRuntimeEvent::CancelEffect { request: Some(req), .. }) => {
+                if req == placement_req {
+                    placement_cancelled = true;
+                } else if req == motion_req {
+                    motion_cancelled = true;
+                }
+            }
+            Some(
+                StoryRuntimeEvent::Effect(StoryEffect::ShowCharacter {
+                    actor_id,
+                    expressions,
+                    ..
+                })
+                | StoryRuntimeEvent::TaskEffect {
+                    task: ExecutionId::MAIN,
+                    effect: StoryEffect::ShowCharacter {
+                        actor_id,
+                        expressions,
+                        ..
+                    },
+                    ..
+                },
+            ) if actor_id == "alice" && expressions.iter().any(|e| e == "happy") => {
+                saw_happy = true;
+            }
+            Some(StoryRuntimeEvent::TaskEffect {
+                task,
+                effect: StoryEffect::ShowCharacter { actor_id, .. },
+                ..
+            }) if task != ExecutionId::MAIN && actor_id == "alice" => {
+                panic!("stale placement step 2 must not overwrite happy pose");
+            }
+            Some(StoryRuntimeEvent::Wait(StoryWait::DialogueAdvance)) => break,
+            Some(_) => {}
+            None => panic!("expected dialogue pause at after_show"),
+        }
+    }
+    assert!(placement_cancelled, "newer ShowCharacter must cancel stale placement seq");
+    assert!(!motion_cancelled, "same-actor ShowCharacter must not cancel independent motion seq");
+    assert!(saw_happy, "new happy ShowCharacter must be emitted");
+
+    // Completing step 1 of motion_seq still advances to step 2.
+    assert_eq!(
+        story
+            .consume_response(motion_req, &ScriptResponse::Continue)
+            .expect("complete motion step 1"),
+        ResponseDisposition::TaskCompleted
+    );
+    let mut motion_step2_req = None;
+    while let Some(event) = story.step().expect("drain motion step 2") {
+        if let StoryRuntimeEvent::TaskEffect {
+            instance,
+            effect: StoryEffect::ActorMotion { actor_id, transition, .. },
+            ..
+        } = event
+            && actor_id == "alice"
+        {
+            assert_eq!(transition.target, [0.0, 0.0]);
+            let req = ScriptRequestId(203);
+            story.bind_effect_request(req, instance).expect("bind motion step 2");
+            motion_step2_req = Some(req);
+        }
+    }
+    let motion_step2_req = motion_step2_req.expect("motion step 2 must start");
+
+    // Now hiding alice cancels the active motion_seq as well.
+    story.resume(Value::Unit).expect("advance past after_show");
+    let mut step2_cancelled = false;
+    loop {
+        match story.step().expect("step to after_hide") {
+            Some(StoryRuntimeEvent::CancelEffect { request: Some(req), .. })
+                if req == motion_step2_req =>
+            {
+                step2_cancelled = true;
+            }
+            Some(StoryRuntimeEvent::Wait(StoryWait::DialogueAdvance)) => break,
+            Some(_) => {}
+            None => panic!("expected dialogue pause at after_hide"),
+        }
+    }
+    assert!(step2_cancelled, "hide must cancel active motion seq");
+}
+
+#[test]
+fn sequence_containing_its_own_show_and_hide_does_not_cancel_itself() {
+    let code = compile_story_bytecode(
+        "self_hide_seq.hks",
+        r#"
+            let alice = char("alice")
+            let run = seq {
+                alice.at(.pos(10, 0)).time(50ms).show()
+                alice.hide().time(50ms)
+                log("finished")
+            }
+            run.await()
+        "#,
+    )
+    .expect("story compiles");
+    let mut story = StoryRuntime::new(code).expect("runtime starts");
+    let Some(StoryRuntimeEvent::TaskEffect {
+        instance: show_instance,
+        effect: StoryEffect::ShowCharacter { actor_id, .. },
+        ..
+    }) = story.step().expect("step 1")
+    else {
+        panic!("expected ShowCharacter task effect");
+    };
+    assert_eq!(actor_id, "alice");
+    assert_eq!(story.step().expect("wait on step 1"), None);
+
+    story
+        .complete_task_effect(show_instance)
+        .expect("complete show");
+    let Some(StoryRuntimeEvent::TaskEffect {
+        instance: hide_instance,
+        effect: StoryEffect::HideCharacter {
+            actor_id: Some(actor_id),
+            ..
+        },
+        ..
+    }) = story.step().expect("step 2")
+    else {
+        panic!("expected HideCharacter task effect");
+    };
+    assert_eq!(actor_id, "alice");
+    assert_eq!(story.step().expect("wait on step 2"), None);
+
+    story
+        .complete_task_effect(hide_instance)
+        .expect("complete hide");
+    assert_eq!(
+        story.step().expect("log finished"),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log("finished".into())))
+    );
+    assert_eq!(
+        story.step().expect("story completes"),
+        Some(StoryRuntimeEvent::Completed(Value::Unit))
+    );
 }

@@ -35,6 +35,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             external_types: self.external_types,
             external_nominal_origins: self.external_nominal_origins,
             source_origin: self.source_origin,
+            source_path: self.source_path,
             external_globals: self.external_globals,
             external_statement_hooks: self.external_statement_hooks,
             external_type_parameters: self.external_type_parameters,
@@ -75,6 +76,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             entry_slots: self.entry_slots,
             require_text_ids: self.require_text_ids,
             texts: self.texts,
+            text_specs: self.text_specs,
             text_ids: self.text_ids,
         }
     }
@@ -437,7 +439,7 @@ pub(super) fn check_type_with<'a>(
         let (children, bytes, overhead) = match ty {
             ScriptType::Callable { parameters, .. } => (parameters.len().saturating_add(1), 0, 0),
             ScriptType::TupleOf(types) | ScriptType::Union(types) => (types.len(), 0, 0),
-            ScriptType::Binding(_) | ScriptType::Optional(_) | ScriptType::List(_) => (1, 0, 0),
+            ScriptType::Optional(_) | ScriptType::List(_) => (1, 0, 0),
             ScriptType::Enum {
                 arguments,
                 variants,
@@ -519,7 +521,7 @@ pub(super) fn check_type_with<'a>(
             ScriptType::TupleOf(types) | ScriptType::Union(types) => {
                 pending.extend(types.iter().map(|ty| (ty, next, replace)))
             }
-            ScriptType::Binding(ty) | ScriptType::Optional(ty) | ScriptType::List(ty) => {
+            ScriptType::Optional(ty) | ScriptType::List(ty) => {
                 pending.push((ty, next, replace))
             }
             ScriptType::Enum {

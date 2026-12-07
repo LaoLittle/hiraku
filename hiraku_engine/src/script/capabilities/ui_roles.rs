@@ -169,27 +169,6 @@ mod reveal_operation {
 mod printer_api {
     use crate::script::capabilities::ui_roles::{NativeError, PrinterRevealOperation, REVEAL_OPERATION, StoryEffect, StoryHostContext, Value};
 
-    fn page_index(section: &str, index: i64) -> Result<u32, NativeError> {
-        if section.is_empty() { return Err(NativeError::message("reading page expects a section identity")); }
-        u32::try_from(index).ok().filter(|v| *v != 0)
-            .ok_or_else(|| NativeError::message("reading page expects a positive page index"))
-    }
-
-    #[hks(name = "finishReadingPage")]
-    fn finish_reading_page(context: &mut StoryHostContext, section: String, index: i64) -> Result<(), NativeError> {
-        let index = page_index(&section, index)?;
-        context.push_effect(StoryEffect::FinishReadingPage { section, index });
-        Ok(())
-    }
-
-    /// Bind this source page to stable project progress, independently of its translated text.
-    #[hks(name = "readingPage")]
-    fn reading_page(context: &mut StoryHostContext, section: String, index: i64, voiced: bool, next_voiced: bool) -> Result<(), NativeError> {
-        let index = page_index(&section, index)?;
-        context.push_effect(StoryEffect::ReadingPage { section, index, voiced, next_voiced });
-        Ok(())
-    }
-
     #[hks(name = "waitForReveal")]
     fn wait_for_reveal(context: &mut StoryHostContext, count: i64) -> Result<PrinterRevealOperation, NativeError> {
         let count = u64::try_from(count)
@@ -205,10 +184,17 @@ mod printer_api {
         Ok(())
     }
 
+    #[hks(name = "keep")]
+    fn keep(context: &mut StoryHostContext) -> Result<(), NativeError> {
+        context.dialogue.keep_on_advance = true;
+        Ok(())
+    }
+
     #[hks(name = "clear")]
     fn clear(context: &mut StoryHostContext) -> Result<(), NativeError> {
         context.dialogue.speaker = None;
         context.dialogue.buffer = None;
+        context.dialogue.keep_on_advance = false;
         context.push_effect(StoryEffect::ClearDialogueText);
         Ok(())
     }
@@ -218,6 +204,18 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
     register_role(registry);
     printer_api::register_hks(registry).expect("printer effects register once");
     reveal_operation::register_hks(registry).expect("printer reveal operation registers once");
+    registry
+        .removed_function(
+            "printer.readingPage",
+            "read progress and voiced state are now tracked automatically by the engine",
+        )
+        .expect("removed printer.readingPage diagnostic");
+    registry
+        .removed_function(
+            "printer.finishReadingPage",
+            "read progress is now committed automatically on dialogue advance",
+        )
+        .expect("removed printer.finishReadingPage diagnostic");
 }
 
 #[cfg(test)]

@@ -13,22 +13,24 @@ use bevy::{
     core_pipeline::{Core3dSystems, schedule::Core3d},
     prelude::*,
     render::{
-        Render, RenderApp, RenderSystems,
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
         batching::NoAutomaticBatching,
         camera::ExtractedCamera,
-        extract_component::{ExtractComponent, ExtractComponentPlugin},
         render_phase::{SortedRenderPhase, ViewSortedRenderPhases},
         render_resource::*,
         renderer::{RenderContext, RenderDevice, ViewQuery},
+        sync_world::MainEntity,
         view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
     },
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-#[derive(Component, Clone, Copy, ExtractComponent)]
-#[extract_app(RenderApp)]
+#[derive(Component, Clone, Copy)]
 #[require(NoAutomaticBatching)]
 struct BackgroundComposition;
+
+#[derive(Resource, Default)]
+struct BackgroundMembers(HashSet<MainEntity>);
 
 #[derive(Resource, Default)]
 struct BackgroundPhases(HashMap<Entity, SortedRenderPhase<Transparent3d>>);
@@ -59,11 +61,12 @@ fn prepare_composite(
 }
 
 pub(super) fn install(app: &mut App) {
-    app.add_plugins(ExtractComponentPlugin::<BackgroundComposition>::default())
-        .add_systems(Last, inherit_background_view);
+    app.add_systems(Last, inherit_background_view);
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render
+            .init_resource::<BackgroundMembers>()
             .init_resource::<BackgroundPhases>()
+            .add_systems(ExtractSchedule, extract_background_members)
             .add_systems(Render, prepare_composite.in_set(RenderSystems::Prepare))
             .add_systems(
                 Core3d,
@@ -75,6 +78,14 @@ pub(super) fn install(app: &mut App) {
                     .in_set(Core3dSystems::MainPass),
             );
     }
+}
+
+fn extract_background_members(
+    mut members: ResMut<BackgroundMembers>,
+    extracted: Extract<Query<Entity, With<BackgroundComposition>>>,
+) {
+    members.0.clear();
+    members.0.extend(extracted.iter().map(MainEntity::from));
 }
 
 // Video surfaces are children of their story picture. Inherit membership on
@@ -108,27 +119,44 @@ fn inherit_background_view(
     }
 }
 
-fn isolate_background(
-    view: ViewQuery<(&ExtractedView, &PostProcessSettings)>,
-    mut phases: ResMut<ViewSortedRenderPhases<Transparent3d>>,
-    members: Query<(), With<BackgroundComposition>>,
-    mut isolated: ResMut<BackgroundPhases>,
-) {
-    let entity = view.entity();
-    let (extracted, _) = view.into_inner();
-    let Some(phase) = phases.get_mut(&extracted.retained_view_entity) else {
-        return;
-    };
+fn split_background_phase(
+    phase: &mut SortedRenderPhase<Transparent3d>,
+    members: &HashSet<MainEntity>,
+) -> SortedRenderPhase<Transparent3d> {
     let mut background = SortedRenderPhase::default();
     let mut foreground = SortedRenderPhase::default();
     for (key, item) in phase.items.drain(..) {
-        if members.contains(item.entity.0) {
+        // Bevy's mesh queueing populates `entity` as `(Entity::PLACEHOLDER, main_entity)`,
+        // so match against the main-world entity identity.
+        if members.contains(&item.entity.1) {
             background.items.insert(key, item);
         } else {
             foreground.items.insert(key, item);
         }
     }
     phase.items = foreground.items;
+    background
+}
+
+fn isolate_background(
+    view: ViewQuery<(&ExtractedView, &PostProcessSettings, Option<&LayerEffectShaders>)>,
+    mut phases: ResMut<ViewSortedRenderPhases<Transparent3d>>,
+    members: Res<BackgroundMembers>,
+    mut isolated: ResMut<BackgroundPhases>,
+) {
+    let entity = view.entity();
+    let (extracted, settings, programs) = view.into_inner();
+    let effect_active =
+        settings.background.is_enabled() || programs.is_some_and(|p| p.background.is_some());
+    if !effect_active {
+        isolated.0.remove(&entity);
+        return;
+    }
+    let Some(phase) = phases.get_mut(&extracted.retained_view_entity) else {
+        isolated.0.remove(&entity);
+        return;
+    };
+    let background = split_background_phase(phase, &members.0);
     isolated.0.insert(entity, background);
 }
 
@@ -202,6 +230,8 @@ fn draw_background(
     let entity = view.entity();
     let (camera, target, depth, settings, programs, composite, msaa) = view.into_inner();
     let Some(phase) = isolated.0.get(&entity) else {
+        *textures = None;
+        *blur_work = BlurWorkspace::default();
         return;
     };
     if phase.items.is_empty() {
@@ -345,5 +375,35 @@ mod tests {
         app.update();
         assert!(app.world().get::<BackgroundComposition>(mesh).is_none());
         assert!(app.world().get::<Mesh3d>(mesh).is_some());
+    }
+
+    #[test]
+    fn split_background_phase_matches_placeholder_render_items_by_main_entity() {
+        use bevy::core_pipeline::core_3d::TransparentSortingInfo3d;
+        use bevy::render::render_phase::{DrawFunctionId, PhaseItemExtraIndex};
+
+        let bg_main = MainEntity::from(Entity::from_raw_u32(11).unwrap());
+        let scene_main = MainEntity::from(Entity::from_raw_u32(22).unwrap());
+        let item = |main: MainEntity| Transparent3d {
+            sorting_info: TransparentSortingInfo3d::AlwaysOnTop,
+            distance: 0.0,
+            pipeline: CachedRenderPipelineId::INVALID,
+            entity: (Entity::PLACEHOLDER, main),
+            draw_function: DrawFunctionId(0),
+            batch_range: 0..1,
+            extra_index: PhaseItemExtraIndex::None,
+            indexed: true,
+        };
+
+        let mut phase = SortedRenderPhase::default();
+        phase.add_retained(item(bg_main));
+        phase.add_retained(item(scene_main));
+        let members = HashSet::from([bg_main]);
+
+        let background = split_background_phase(&mut phase, &members);
+        assert_eq!(background.items.len(), 1);
+        assert!(background.items.contains_key(&(Entity::PLACEHOLDER, bg_main)));
+        assert_eq!(phase.items.len(), 1);
+        assert!(phase.items.contains_key(&(Entity::PLACEHOLDER, scene_main)));
     }
 }

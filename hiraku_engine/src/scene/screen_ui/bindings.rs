@@ -22,6 +22,7 @@ pub(crate) struct DialogueUiInputs {
     fast_forward: bool,
     auto: bool,
     revealed: usize,
+    secondary_revealed: usize,
     fully_revealed: bool,
     can_advance: bool,
 }
@@ -45,6 +46,10 @@ impl DialogueUiInputs {
                 "revealedCharacters".into(),
                 StoredValue::Int(self.revealed as i64),
             ),
+            (
+                "secondaryRevealedCharacters".into(),
+                StoredValue::Int(self.secondary_revealed as i64),
+            ),
             ("fullyRevealed".into(), StoredValue::Bool(self.fully_revealed)),
             ("canAdvance".into(), StoredValue::Bool(self.can_advance)),
         ]))
@@ -58,6 +63,8 @@ pub(crate) struct BuiltinUiModelInputs {
     seek: [bool; 4],
     scene_titles: Option<std::sync::Arc<[String]>>,
     text_characters: usize,
+    secondary_characters: usize,
+    secondary_utterance_start: usize,
     localization_revision: u64,
     profile: Option<hiraku_storage::CacheStamp>,
     storage: Option<hiraku_storage::CacheStamp>,
@@ -178,6 +185,25 @@ pub(crate) fn update_builtin_ui_models(
     let secondary_text = dialogue
         .filter(|line| dialogue_history.entries.last().is_some_and(|entry| entry.text == line.text))
         .map_or_else(String::new, |_| dialogue_history.secondary_text(dialogue_history.entries.len() - 1, &models.localization));
+    if previous
+        .dialogue
+        .as_ref()
+        .is_none_or(|previous| previous.secondary_text != secondary_text)
+    {
+        let is_append = dialogue_state.utterance_start > 0
+            && previous.dialogue.as_ref().is_some_and(|value| {
+                !value.secondary_text.is_empty() && secondary_text.starts_with(&value.secondary_text)
+            });
+        let prev_chars = previous.secondary_characters;
+        previous.secondary_characters = hiraku_text::character_count(&secondary_text);
+        previous.secondary_utterance_start = if is_append { prev_chars } else { 0 };
+    }
+    let secondary_revealed = secondary_revealed_characters(
+        dialogue_state.reveal.as_ref(),
+        dialogue_state.utterance_start as usize,
+        previous.secondary_characters,
+        previous.secondary_utterance_start,
+    );
     let previously_read = scene.0.reading.is_some_and(|p| p.previously_read);
     let spoken = scene.0.reading.map_or(!voice.is_empty(), |page| page.voiced)
         || (!text.is_empty() && user_settings.speech_available && user_settings.speak_unvoiced);
@@ -192,35 +218,20 @@ pub(crate) fn update_builtin_ui_models(
     let fast_forward = dialogue_state.fast_forward_enabled || dialogue_state.fast_forward_held;
     let auto = dialogue_state.auto_enabled;
     let can_advance = dialogue_state.waiting.is_some();
-    let current = (
-        speaker,
-        text,
-        secondary_text.as_str(),
-        voice,
-        summary,
-        visible,
-        previously_read,
-        fast_forward,
-        auto,
-        revealed,
-        fully_revealed,
-        can_advance,
-    );
     let unchanged = previous.dialogue.as_ref().is_some_and(|value| {
-        (
-            value.speaker.as_str(),
-            value.text.as_str(),
-            value.secondary_text.as_str(),
-            value.voice.as_str(),
-            value.summary.as_str(),
-            value.visible,
-            value.previously_read,
-            value.fast_forward,
-            value.auto,
-            value.revealed,
-            value.fully_revealed,
-            value.can_advance,
-        ) == current
+        value.speaker == speaker
+            && value.text == text
+            && value.secondary_text == secondary_text
+            && value.voice == voice
+            && value.summary == summary
+            && value.visible == visible
+            && value.previously_read == previously_read
+            && value.fast_forward == fast_forward
+            && value.auto == auto
+            && value.revealed == revealed
+            && value.secondary_revealed == secondary_revealed
+            && value.fully_revealed == fully_revealed
+            && value.can_advance == can_advance
     });
     if !unchanged || models.get("dialogue").is_none() {
         let next = DialogueUiInputs {
@@ -234,6 +245,7 @@ pub(crate) fn update_builtin_ui_models(
             fast_forward,
             auto,
             revealed,
+            secondary_revealed,
             fully_revealed,
             can_advance,
         };
@@ -726,4 +738,70 @@ pub(crate) fn expand_model_template(template: &str, models: &UiModels) -> String
     }
     output.push_str(rest);
     output
+}
+
+fn secondary_revealed_characters(
+    reveal: Option<&crate::scene::dialogue::DialogueRevealState>,
+    primary_utterance_start: usize,
+    secondary_total: usize,
+    secondary_utterance_start: usize,
+) -> usize {
+    let Some(reveal) = reveal else {
+        return secondary_total;
+    };
+    if reveal.next_index >= reveal.total_chars {
+        return secondary_total;
+    }
+    let primary_span = reveal.total_chars.saturating_sub(primary_utterance_start);
+    let secondary_start = secondary_utterance_start.min(secondary_total);
+    let secondary_span = secondary_total.saturating_sub(secondary_start);
+    if primary_span == 0 {
+        return secondary_total;
+    }
+    let done = reveal
+        .next_index
+        .saturating_sub(primary_utterance_start)
+        .min(primary_span);
+    let sub = if reveal.interval > 0.0 {
+        (reveal.accumulator / reveal.interval).clamp(0.0, 1.0) as f64
+    } else {
+        0.0
+    };
+    let fraction = ((done as f64 + sub) / primary_span as f64).clamp(0.0, 1.0);
+    secondary_start + ((fraction * secondary_span as f64).floor() as usize).min(secondary_span)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::secondary_revealed_characters;
+    use crate::scene::dialogue::DialogueRevealState;
+
+    #[test]
+    fn secondary_reveal_tracks_primary_proportionally_across_fresh_and_appended_pages() {
+        let reveal = DialogueRevealState {
+            spans: Vec::new(),
+            next_index: 5,
+            total_chars: 20,
+            accumulator: 0.015,
+            interval: 0.03,
+            fade_seconds: 0.0,
+            animation_id: None,
+        };
+        // 5.5 / 20 = 0.275; 0.275 * 60 = 16.5 -> 16 characters revealed smoothly.
+        assert_eq!(secondary_revealed_characters(Some(&reveal), 0, 60, 0), 16);
+        // Retained page append: first 10 primary / 30 secondary already shown;
+        // reveal at 15.0 / 20 -> 50% of the appended 20 secondary chars = 40.
+        let appended = DialogueRevealState {
+            spans: Vec::new(),
+            next_index: 15,
+            total_chars: 20,
+            accumulator: 0.0,
+            interval: 0.03,
+            fade_seconds: 0.0,
+            animation_id: None,
+        };
+        assert_eq!(secondary_revealed_characters(Some(&appended), 10, 50, 30), 40);
+        // Completed or instant reveal exposes the entire secondary line.
+        assert_eq!(secondary_revealed_characters(None, 0, 60, 0), 60);
+    }
 }

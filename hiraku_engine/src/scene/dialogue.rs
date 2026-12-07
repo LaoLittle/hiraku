@@ -23,6 +23,7 @@ pub(crate) struct DialogueState {
     pub(super) reveal_waits: Vec<(ScriptRequestId, u64)>,
     pub(crate) effect: DialogueTextEffect,
     pub(crate) speech: super::speech::DialogueSpeech,
+    pub(crate) keep_on_advance: bool,
 }
 
 impl DialogueState {
@@ -306,6 +307,7 @@ impl DialogueHistoryState {
         save.history_records = self.records[..=index].to_vec();
         Ok(save)
     }
+    #[cfg(test)]
     pub(crate) fn push(&mut self, entry: DialogueSnapshot) {
         let (original, speaker) = (entry.text.clone(), entry.speaker.clone());
         self.push_presented(entry, &original, &speaker);
@@ -468,10 +470,12 @@ pub(crate) fn advance_dialogue_on_input(
     advance_surfaces: Query<(), With<DialogueAdvanceSurface>>,
     text_focus: Option<Res<crate::input::HirakuTextFocus>>,
     clocks: (Res<Time>, Option<Res<Time<super::clock::SceneClock>>>),
-    preferences: Res<UserSettings>,
+    preferences: (Res<UserSettings>, Option<Res<crate::vfs::settings::PrinterSettings>>),
     audio: (Commands, ResMut<VoiceState>),
 ) {
     let (mut commands, mut voices) = audio;
+    let (preferences, printer_settings) = preferences;
+    let clear_on_advance = printer_settings.as_deref().is_some_and(|p| p.clear_on_advance);
     let (time, scene_clock) = clocks;
     let (mut runtime, dependencies, mut scene, mut waits, mut pacing, movies, history) = execution;
     let mut action_advance = false;
@@ -547,7 +551,9 @@ pub(crate) fn advance_dialogue_on_input(
         if !playback_blocked && history.seek.settled.is_some()
             && history.seek.settled == dialogue_state.waiting.as_ref().and_then(|w| w.request) {
             reveal_all_dialogue_chars(&mut dialogue_state, &mut dialogue_chars);
-            advance_dialogue(&mut dialogue_state, &mut animations, &mut dialogue_chars, &mut responses);
+            if advance_dialogue(&mut dialogue_state, &mut animations, &mut dialogue_chars, &mut responses) {
+                finish_dialogue_advance(&mut commands, &mut dialogue_state, scene.as_deref_mut(), runtime.as_deref_mut(), clear_on_advance);
+            }
             redraw.request();
         }
         return;
@@ -556,11 +562,7 @@ pub(crate) fn advance_dialogue_on_input(
         || dialogue_state.fast_forward_enabled || dialogue_state.fast_forward_held,
         |pacing| pacing.active,
     );
-    let wait_for_voice = match preferences.reading.auto_voice {
-        crate::storage::AutoVoice::Always => true,
-        crate::storage::AutoVoice::NextVoiced => scene.as_ref().and_then(|s| s.0.reading).is_some_and(|p| p.next_voiced),
-        crate::storage::AutoVoice::Never => false,
-    };
+    let wait_for_voice = matches!(preferences.reading.auto_voice, crate::storage::AutoVoice::Always);
     let auto_wait = !playback_blocked && !skipping && dialogue_state.auto_enabled
         && dialogue_state.waiting.is_some() && dialogue_state.reveal.is_none();
     let playing = voices.active.is_some() || !voices.concurrent.is_empty() || dialogue_state.speech.playing;
@@ -583,6 +585,16 @@ pub(crate) fn advance_dialogue_on_input(
         }
         if let Some(pacing) = pacing.as_mut() {
             pacing.stop();
+        }
+        if !playback_blocked
+            && dialogue_state.waiting.is_none()
+            && dialogue_state.auto_enabled
+            && preferences.reading.auto_voice == crate::storage::AutoVoice::NextVoiced
+            && playing
+        {
+            super::audio_runtime::finish_all_voices(&mut commands, &mut animations, &mut voices);
+            redraw.request();
+            return;
         }
         if !playback_blocked && runtime.as_mut().and_then(|runtime| runtime.story_mut())
             .is_some_and(|story| story.click_skip_foreground())
@@ -617,12 +629,14 @@ pub(crate) fn advance_dialogue_on_input(
         if dialogue_state.fast_forward_elapsed >= delay {
             dialogue_state.fast_forward_elapsed = 0.0;
             reveal_all_dialogue_chars(&mut dialogue_state, &mut dialogue_chars);
-            advance_dialogue(
+            if advance_dialogue(
                 &mut dialogue_state,
                 &mut animations,
                 &mut dialogue_chars,
                 &mut responses,
-            );
+            ) {
+                finish_dialogue_advance(&mut commands, &mut dialogue_state, scene.as_deref_mut(), runtime.as_deref_mut(), clear_on_advance);
+            }
         }
         return;
     }
@@ -632,17 +646,43 @@ pub(crate) fn advance_dialogue_on_input(
         return;
     }
 
+    let kept = dialogue_state.keep_on_advance;
     let advanced = advance_dialogue(
         &mut dialogue_state,
         &mut animations,
         &mut dialogue_chars,
         &mut responses,
     );
-    // Script-managed reading pages erase themselves explicitly; a completed line may
-    // retain both the page and its voice. Built-in say pages end on full advance.
-    if advanced && scene.as_deref().is_none_or(|s| s.0.reading.is_none())
-        && cut_page_voice(&preferences, dialogue_state.auto_enabled) {
-        super::audio_runtime::finish_all_voices(&mut commands, &mut animations, &mut voices);
+    if advanced {
+        finish_dialogue_advance(&mut commands, &mut dialogue_state, scene.as_deref_mut(), runtime.as_deref_mut(), clear_on_advance);
+        if !kept && cut_page_voice(&preferences, dialogue_state.auto_enabled) {
+            super::audio_runtime::finish_all_voices(&mut commands, &mut animations, &mut voices);
+        }
+    }
+}
+
+pub(super) fn finish_dialogue_advance(
+    commands: &mut Commands,
+    dialogue_state: &mut DialogueState,
+    mut scene: Option<&mut SceneSharedState>,
+    mut runtime: Option<&mut ScriptRuntimeState>,
+    clear_on_advance: bool,
+) {
+    if let Some((section, index)) = scene.as_deref().and_then(|s| s.0.reading_identity.as_ref()) {
+        if let Err(error) = crate::storage::profile::reading_progress(section, *index, true) {
+            warn!("failed to record reading progress for `{section}` #{index}: {error}");
+        }
+    }
+    let kept = std::mem::take(&mut dialogue_state.keep_on_advance);
+    if clear_on_advance && !kept {
+        clear_dialogue_spans(commands, dialogue_state);
+        dialogue_state.utterance_start = 0;
+        if let Some(dialogue) = scene.as_deref_mut().and_then(|s| s.0.dialogue.as_mut()) {
+            dialogue.clear();
+        }
+        if let Some(story) = runtime.as_deref_mut().and_then(|r| r.story_mut()) {
+            story.clear_dialogue_buffer();
+        }
     }
 }
 
@@ -1053,8 +1093,7 @@ mod preference_tests {
     #[test]
     fn auto_voice_wait_replaces_text_timeout_only_for_eligible_pages() {
         use crate::storage::AutoVoice::{Always, Never, NextVoiced};
-        for (mode, next_voiced, wait) in [(Always, false, true), (NextVoiced, true, true),
-            (NextVoiced, false, false), (Never, true, false)] {
+        for (mode, wait) in [(Always, true), (NextVoiced, false), (Never, false)] {
             let mut app = App::new();
             app.init_resource::<Time>().init_resource::<DialogueState>().init_resource::<AnimationState>()
                 .init_resource::<SceneChoiceState>().init_resource::<ScreenUiState>().init_resource::<VoiceState>()
@@ -1063,7 +1102,6 @@ mod preference_tests {
                 .add_message::<ScriptResponseMessage>().add_systems(Update, advance_dialogue_on_input);
             let world = app.world_mut();
             world.resource_mut::<UserSettings>().reading.auto_voice = mode;
-            world.resource_mut::<SceneSharedState>().0.reading = Some(crate::state::ReadingPage { next_voiced, ..Default::default() });
             let mut dialogue = world.resource_mut::<DialogueState>();
             dialogue.auto_enabled = true;
             dialogue.speech.playing = true;

@@ -86,7 +86,7 @@ impl FunctionSignature {
                     }
                     collect(result, out);
                 }
-                Optional(ty) | List(ty) | Binding(ty) => collect(ty, out),
+                Optional(ty) | List(ty) => collect(ty, out),
                 TupleOf(types) | Union(types) => {
                     for ty in types {
                         collect(ty, out);
@@ -623,7 +623,7 @@ impl BuiltinManifest {
                     }
                     walk(result, visit);
                 }
-                T::Optional(ty) | T::List(ty) | T::Binding(ty) => walk(ty, visit),
+                T::Optional(ty) | T::List(ty) => walk(ty, visit),
                 T::TupleOf(types) | T::Union(types) => {
                     for ty in types {
                         walk(ty, visit);
@@ -1142,7 +1142,7 @@ fn hash_byte(hash: u64, byte: u8) -> u64 {
 pub struct TemplateValue {
     pub source: String,
     pub captures: std::sync::Arc<BTreeMap<String, Value>>,
-    /// The author's `@id("...")` translation key. Last, so older encodings
+    /// Resolved translation key (auto-hashed or `#id(...)`). Last, so older encodings
     /// without it still decode.
     #[serde(default)]
     pub id: Option<String>,

@@ -63,8 +63,6 @@ pub(crate) enum RuntimeCommand {
     InputMode(crate::input::policy::InputMode),
     MarkScene { origin: bool },
     SceneTitles(Vec<String>),
-    ReadingPage { section: String, index: u32, voiced: bool, next_voiced: bool },
-    FinishReadingPage { section: String, index: u32 },
     SaveSlot { slot: String, done: ScriptRequestId },
     LoadSlot { slot: String, done: ScriptRequestId },
     DeleteSlot { slot: String, done: ScriptRequestId },
@@ -117,6 +115,7 @@ pub(crate) enum DialogueCommand {
         speaker: String,
         text: String,
         voice: String,
+        voiced: bool,
         reading: Option<crate::scene::speech::Reading>,
         summary: Option<String>,
     },
@@ -125,13 +124,18 @@ pub(crate) enum DialogueCommand {
         speaker: String,
         text: String,
         voice: String,
+        voiced: bool,
         animation_id: Option<crate::script::story::AnimationId>,
         reading: Option<crate::scene::speech::Reading>,
         summary: Option<String>,
+        reading_site: Option<(String, u32)>,
+        keep_on_advance: bool,
     },
     Continue {
         text: String,
         animation_id: Option<crate::script::story::AnimationId>,
+        reading_site: Option<(String, u32)>,
+        keep_on_advance: bool,
     },
     AwaitReveal { count: u64, done: ScriptRequestId },
     AwaitAdvance {
@@ -181,6 +185,7 @@ pub(crate) enum UiCommand {
     SetPrinterVisible {
         visible: bool,
         duration: Duration,
+        clear: bool,
         done: Option<ScriptRequestId>,
     },
     AwaitOverlay {
@@ -335,6 +340,7 @@ pub(crate) enum AudioCommand {
     PlayVoice {
         path: String,
         volume: f32,
+        character: Option<String>,
         mode: VoicePlaybackMode,
         animation_id: Option<crate::script::story::AnimationId>,
     },

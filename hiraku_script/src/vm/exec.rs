@@ -1181,6 +1181,53 @@ impl Vm {
             .collect()
     }
 
+    /// 1-based ordinal of the current call or narration statement site in this module's bytecode.
+    pub fn current_site_ordinal(&self) -> u32 {
+        let target = (self.location, self.pc.saturating_sub(1));
+        let mut ordinal: u32 = 0;
+        let is_site = |instruction: &Instruction| {
+            matches!(
+                instruction,
+                Instruction::Call(_)
+                    | Instruction::CallValue(_)
+                    | Instruction::Statement { string: true, .. }
+            )
+        };
+        let scan = |loc: CodeLocation, code: &[Instruction], ordinal: &mut u32| -> Option<u32> {
+            for (pc, instruction) in code.iter().enumerate() {
+                if is_site(instruction) {
+                    *ordinal = ordinal.saturating_add(1);
+                    if (loc, pc) == target {
+                        return Some(*ordinal);
+                    }
+                }
+            }
+            None
+        };
+        if let Some(found) = scan(CodeLocation::Entry, &self.bytecode.instructions, &mut ordinal) {
+            return found;
+        }
+        for (index, function) in self.bytecode.functions.iter().enumerate() {
+            if let Some(found) = scan(
+                CodeLocation::Function(index as u32),
+                &function.instructions,
+                &mut ordinal,
+            ) {
+                return found;
+            }
+        }
+        for (index, region) in self.bytecode.regions.iter().enumerate() {
+            if let Some(found) = scan(
+                CodeLocation::Region(index as u32),
+                &region.instructions,
+                &mut ordinal,
+            ) {
+                return found;
+            }
+        }
+        ordinal.saturating_add(1)
+    }
+
     /// Borrow source positions without cloning registers, heap, or source text.
     /// Includes suspended callers so hosts can inspect their continuations.
     pub fn source_positions(&self) -> impl Iterator<Item = (&str, crate::Span)> {

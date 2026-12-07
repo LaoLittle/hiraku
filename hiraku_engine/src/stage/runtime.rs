@@ -551,7 +551,7 @@ pub(super) fn sync(
     // Stage cameras render only spatial surfaces. The presentation camera stays
     // in canvas coordinates so curtains, screen pictures and UI keep their size.
     if let (Some(canvas), Ok((mut transform, mut projection))) = (canvas.get(), camera.single_mut()) {
-        transform.set_if_neq(Transform::from_xyz(0.0, 0.0, 1000.0));
+        transform.set_if_neq(Transform::from_xyz(0.0, 0.0, 0.0));
         let mut lens = OrthographicProjection::default_3d();
         lens.scaling_mode = bevy::camera::ScalingMode::FixedVertical {
             viewport_height: canvas.size.y as f32,

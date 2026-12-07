@@ -52,10 +52,6 @@ pub(crate) fn script_command_from_effect(
         StoryEffect::InputMode(mode) => ScriptCommand::Runtime(RuntimeCommand::InputMode(mode)),
         StoryEffect::MarkScene { origin } => ScriptCommand::Runtime(RuntimeCommand::MarkScene { origin }),
         StoryEffect::SceneTitles(titles) => ScriptCommand::Runtime(RuntimeCommand::SceneTitles(titles)),
-        StoryEffect::ReadingPage { section, index, voiced, next_voiced } =>
-            ScriptCommand::Runtime(RuntimeCommand::ReadingPage { section, index, voiced, next_voiced }),
-        StoryEffect::FinishReadingPage { section, index } =>
-            ScriptCommand::Runtime(RuntimeCommand::FinishReadingPage { section, index }),
         StoryEffect::ClearDialogueText => ScriptCommand::Dialogue(DialogueCommand::ClearText),
         StoryEffect::ShakeCamera {
             amplitude,
@@ -99,22 +95,42 @@ pub(crate) fn script_command_from_effect(
             done: None,
             instance: None,
         }),
-        StoryEffect::Say { speaker, text, voice, reading, new_line, summary } => ScriptCommand::Dialogue(DialogueCommand::Say {
-            summary,
-            new_line,
-            reading,
+        StoryEffect::Say {
             speaker,
             text,
             voice,
-            animation_id: None,
-        }),
-        StoryEffect::PresentDialogue { speaker, text, voice, reading, summary } => {
-            ScriptCommand::Dialogue(DialogueCommand::Present { speaker, text, voice, reading, summary })
+            voice_suppressed,
+            reading,
+            new_line,
+            summary,
+            reading_site,
+            keep_on_advance,
+            ..
+        } => {
+            let voiced = !voice.is_empty() && !voice_suppressed;
+            ScriptCommand::Dialogue(DialogueCommand::Say {
+                summary,
+                new_line,
+                reading,
+                speaker,
+                text,
+                voice,
+                voiced,
+                animation_id: None,
+                reading_site,
+                keep_on_advance,
+            })
         }
-        StoryEffect::ContinueDialogue { text } => {
+        StoryEffect::PresentDialogue { speaker, text, voice, voice_suppressed, reading, summary, .. } => {
+            let voiced = !voice.is_empty() && !voice_suppressed;
+            ScriptCommand::Dialogue(DialogueCommand::Present { speaker, text, voice, voiced, reading, summary })
+        }
+        StoryEffect::ContinueDialogue { text, reading_site, keep_on_advance } => {
             ScriptCommand::Dialogue(DialogueCommand::Continue {
                 text,
                 animation_id: None,
+                reading_site,
+                keep_on_advance,
             })
         }
         StoryEffect::PostProcess { scope, parameters } => {

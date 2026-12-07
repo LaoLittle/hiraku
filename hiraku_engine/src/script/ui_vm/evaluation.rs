@@ -321,7 +321,7 @@ impl UiComposition {
 
     pub(crate) fn observes_service(&self, service: &str) -> bool {
         if service == "localization" {
-            // Any text literal may carry an @id; language switches are rare.
+            // Any text literal may have a translation id; language switches are rare.
             return true;
         }
         if service == "profile" {
@@ -986,7 +986,10 @@ fn ui_native_service(name: &str, capability: Option<&str>) -> Option<&'static st
         | "preferences.displayAvailable"
         | "audio.bgmVolume"
         | "audio.voiceVolume"
-        | "audio.sfxVolume" => Some("preferences"),
+        | "audio.sfxVolume"
+        | "audio.characterVoiceVolume"
+        | "audio.characterVoiceMuted"
+        | "audio.voiceEnabled" => Some("preferences"),
         "clock.remaining" => Some("clock"),
         _ => None,
     }

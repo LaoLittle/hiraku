@@ -49,7 +49,7 @@ impl StoryRuntime {
                 ExecutionEvent::Call { execution, call } => {
                     let outcome = self.call_native(execution, &call)?;
                     let events = self.drain_submissions(task, Some(plan))?;
-                    plan.record(events, false);
+                    plan.record(events, false, &self.host);
                     match outcome {
                         StoryCallOutcome::Control(StoryControl::ScopeEntered) => {}
                         StoryCallOutcome::PendingStorage => return Ok(()),
@@ -96,6 +96,7 @@ impl StoryRuntime {
                             plan.record(
                                 vec![StoryRuntimeEvent::Effect(StoryEffect::Navigate(request))],
                                 true,
+                                &self.host,
                             );
                             self.cancel_execution(task);
                             break;
@@ -108,7 +109,7 @@ impl StoryRuntime {
                 ExecutionEvent::Statement { value, .. } => {
                     self.host.handle_statement(&value)?;
                     let events = self.drain_submissions(task, Some(plan))?;
-                    plan.record(events, false);
+                    plan.record(events, false, &self.host);
                 }
                 ExecutionEvent::ScopeExited {
                     execution,
@@ -117,7 +118,7 @@ impl StoryRuntime {
                 } => {
                     let events =
                         self.finish_scoped_call(execution, scope, value, Some(plan))?;
-                    plan.record(events, false);
+                    plan.record(events, false, &self.host);
                 }
                 ExecutionEvent::Completed { .. } => {
                     self.dialogue_voice_cues.remove(&task);
@@ -133,6 +134,10 @@ impl StoryRuntime {
             return Ok(());
         }
         loop {
+            if self.plans.get(&task).is_some_and(|plan| self.plan_is_stale(plan)) {
+                self.cancel_sequence_plan(task)?;
+                return Ok(());
+            }
             if self.execution.mode(task).is_some() && !self.execution.is_waiting_for_host(task) {
                 if self.instruction_allowance == 0 {
                     return Ok(());

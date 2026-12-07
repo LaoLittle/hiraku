@@ -487,7 +487,6 @@ impl<'types> MirBuilder<'types> {
             Some(crate::ScriptType::Callable { parameters, result }) => {
                 (parameters.clone(), result.as_ref().clone())
             }
-            Some(crate::ScriptType::Binding(result)) => (Vec::new(), result.as_ref().clone()),
             // Native trailing blocks currently have an erased Function type,
             // but always have zero parameters.
             Some(crate::ScriptType::Function) => (Vec::new(), crate::ScriptType::Any),

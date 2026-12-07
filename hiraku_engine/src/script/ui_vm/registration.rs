@@ -2032,6 +2032,63 @@ mod settings_actions {
     fn sfx(context: &mut UiVmContext, value: f64) -> Result<UiEffectHandle, NativeError> {
         volume(context, "sfxVolume", value)
     }
+
+    #[hks(name = "characterVoiceVolume", effect = query)]
+    fn character_voice_volume(context: &mut UiVmContext, character: String) -> Result<f64, NativeError> {
+        Ok(context.values.preferences().character_voice_volume(&character).into())
+    }
+
+    #[hks(name = "setCharacterVoiceVolume")]
+    fn set_character_voice_volume(
+        context: &mut UiVmContext,
+        character: String,
+        value: f64,
+    ) -> Result<UiEffectHandle, NativeError> {
+        if character.trim().is_empty() {
+            return Err(NativeError::message("character voice channel must not be empty"));
+        }
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(NativeError::message(
+                "volume must be finite and between 0 and 1",
+            ));
+        }
+        Ok(context.insert_effect(UiEffect::SetPreference(
+            crate::storage::PreferenceChange::CharacterVoiceVolume {
+                character,
+                volume: value as f32,
+            },
+        )))
+    }
+
+    #[hks(name = "characterVoiceMuted", effect = query)]
+    fn character_voice_muted(context: &mut UiVmContext, character: String) -> Result<bool, NativeError> {
+        Ok(context.values.preferences().character_voice_muted(&character))
+    }
+
+    #[hks(name = "setCharacterVoiceMuted")]
+    fn set_character_voice_muted(
+        context: &mut UiVmContext,
+        character: String,
+        muted: bool,
+    ) -> Result<UiEffectHandle, NativeError> {
+        if character.trim().is_empty() {
+            return Err(NativeError::message("character voice channel must not be empty"));
+        }
+        Ok(context.insert_effect(UiEffect::SetPreference(
+            crate::storage::PreferenceChange::CharacterVoiceMuted { character, muted },
+        )))
+    }
+
+    #[hks(name = "voiceEnabled", effect = query)]
+    fn voice_enabled(context: &mut UiVmContext, name: String) -> Result<bool, NativeError> {
+        if name.trim().is_empty() {
+            return Ok(false);
+        }
+        Ok(context
+            .values
+            .voice_character(&name)
+            .is_none_or(|character| !context.values.preferences().character_voice_muted(character)))
+    }
 }
 
 #[hiraku_script::hks_module("story", effect = effect)]
@@ -2411,6 +2468,7 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
                 ("visible".to_string(), ScriptType::Bool),
                 ("previouslyRead".to_string(), ScriptType::Bool),
                 ("revealedCharacters".to_string(), ScriptType::Int),
+                ("secondaryRevealedCharacters".to_string(), ScriptType::Int),
                 ("fullyRevealed".to_string(), ScriptType::Bool),
                 ("canAdvance".to_string(), ScriptType::Bool),
                 ("autoEnabled".to_string(), ScriptType::Bool),

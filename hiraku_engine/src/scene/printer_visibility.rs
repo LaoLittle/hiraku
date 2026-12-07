@@ -29,6 +29,7 @@ impl Default for PrinterUiRoot {
 struct PrinterHide {
     timer: Timer,
     from: f32,
+    clear: bool,
     done: Option<ScriptRequestId>,
 }
 impl PrinterUiRoot {
@@ -55,10 +56,32 @@ fn supersede(world: &mut World, request: Option<ScriptRequestId>) {
     }
 }
 
+fn clear_hidden_dialogue(world: &mut World) {
+    if let Some(mut scene) = world.get_resource_mut::<crate::state::SceneSharedState>()
+        && let Some(dialogue) = &mut scene.0.dialogue
+    {
+        dialogue.clear();
+    }
+    let spans = if let Some(mut dialogue_state) = world.get_resource_mut::<crate::scene::DialogueState>() {
+        dialogue_state.reveal = None;
+        dialogue_state.utterance_start = 0;
+        dialogue_state.keep_on_advance = false;
+        std::mem::take(&mut dialogue_state.span_entities)
+    } else {
+        Vec::new()
+    };
+    for entity in spans {
+        if let Ok(entity) = world.get_entity_mut(entity) {
+            entity.despawn();
+        }
+    }
+}
+
 pub(crate) fn set_visible(
     world: &mut World,
     visible: bool,
     duration: Duration,
+    clear: bool,
     done: Option<ScriptRequestId>,
 ) {
     let root = world
@@ -75,6 +98,9 @@ pub(crate) fn set_visible(
                 .resource_mut::<crate::scene::command_runtime::PendingScriptCommands>()
                 .discard_failed_story_commands();
             return;
+        }
+        if clear {
+            clear_hidden_dialogue(world);
         }
         // Hiding a printer that has never been presented has no fade to wait for.
         if let Some(done) = done {
@@ -140,14 +166,28 @@ pub(crate) fn set_visible(
             printer.admission = Some(admission);
         }
         printer.visible = false;
-        printer.hide = Some(PrinterHide {
-            timer: Timer::new(duration, TimerMode::Once),
-            from: current.unwrap_or(1.0),
-            done,
-        });
-        world
-            .entity_mut(root)
-            .insert(Opacity(current.unwrap_or(1.0)));
+        if duration.is_zero() {
+            world.entity_mut(root).insert((Opacity(0.0), Visibility::Hidden));
+            if clear {
+                clear_hidden_dialogue(world);
+            }
+            if let Some(request) = done {
+                world.write_message(ScriptResponseMessage {
+                    request,
+                    response: ScriptResponse::Continue,
+                });
+            }
+        } else {
+            printer.hide = Some(PrinterHide {
+                timer: Timer::new(duration, TimerMode::Once),
+                from: current.unwrap_or(1.0),
+                clear,
+                done,
+            });
+            world
+                .entity_mut(root)
+                .insert(Opacity(current.unwrap_or(1.0)));
+        }
     }
     if world.contains_resource::<Messages<bevy::window::RequestRedraw>>() {
         world.write_message(bevy::window::RequestRedraw);
@@ -198,6 +238,7 @@ pub(crate) fn retire(world: &mut World) {
 /// A script may await this fade between two lines. Use the same clock as
 /// stage transitions, not the unscaled UI clock used by player menus.
 pub(crate) fn tick(
+    mut commands: Commands,
     time: crate::scene::playback::StoryTime,
     mut printers: Query<(&mut PrinterUiRoot, &mut Opacity, &mut Visibility)>,
     mut responses: MessageWriter<ScriptResponseMessage>,
@@ -210,10 +251,14 @@ pub(crate) fn tick(
         opacity.0 = hide.from * (1.0 - hide.timer.fraction());
         if hide.timer.is_finished() {
             *visibility = Visibility::Hidden;
+            let clear = hide.clear;
             if let Some(request) = hide.done {
                 responses.write(ScriptResponseMessage { request, response: ScriptResponse::Continue });
             }
             printer.hide = None;
+            if clear {
+                commands.queue(clear_hidden_dialogue);
+            }
         }
     }
 }
