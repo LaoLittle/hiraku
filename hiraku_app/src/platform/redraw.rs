@@ -1,5 +1,7 @@
 //! Render work can be queued after the main world's last redraw request.
 //! Wake the host loop from the render thread instead of waiting for user input.
+use std::sync::Arc;
+
 use bevy::{
     prelude::*,
     render::{
@@ -8,33 +10,48 @@ use bevy::{
     winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
 
+/// Platform-agnostic wake hook installed by hosts that replace `WinitPlugin` (such as iOS).
+#[derive(Resource, Clone)]
+pub(crate) struct HostWaker(pub(crate) Arc<dyn Fn() + Send + Sync>);
+
 #[derive(Resource)]
-struct RenderWake(Box<dyn Fn() + Send + Sync>);
+struct RenderWake(Arc<dyn Fn() + Send + Sync>);
 
 fn extract_wake(
     mut commands: Commands,
+    host_waker: Extract<Option<Res<HostWaker>>>,
     proxy: Extract<Option<Res<EventLoopProxyWrapper>>>,
     existing: Option<Res<RenderWake>>,
 ) {
     if existing.is_some() {
         return;
     }
+    if let Some(waker) = host_waker.as_ref() {
+        commands.insert_resource(RenderWake(waker.0.clone()));
+        return;
+    }
     let Some(proxy) = proxy.as_ref() else { return };
     let proxy = (***proxy).clone();
-    commands.insert_resource(RenderWake(Box::new(move || {
+    commands.insert_resource(RenderWake(Arc::new(move || {
         // Closing the application invalidates the proxy; it is not a render error.
         let _ = proxy.send_event(WinitUserEvent::WakeUp);
     })));
 }
 
 fn install_storage_wake(
+    host_waker: Option<Res<HostWaker>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
     mut installed: Local<bool>,
 ) {
     if *installed { return; }
+    if let Some(waker) = host_waker {
+        hiraku_storage::set_runtime_waker(Some(waker.0.clone()));
+        *installed = true;
+        return;
+    }
     let Some(proxy) = proxy else { return };
     let proxy = (**proxy).clone();
-    hiraku_storage::set_runtime_waker(Some(std::sync::Arc::new(move || {
+    hiraku_storage::set_runtime_waker(Some(Arc::new(move || {
         let _ = proxy.send_event(WinitUserEvent::WakeUp);
     })));
     *installed = true;

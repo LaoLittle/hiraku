@@ -10,3 +10,6 @@ pub(crate) use wasm::*;
 pub(crate) mod redraw;
 mod deadline;
 pub(crate) mod exit;
+pub(crate) mod ios_bridge;
+#[cfg(target_os = "ios")]
+pub mod ios;
