@@ -17,21 +17,6 @@ jobs:
   build:
     name: Build ${{ matrix.name }}
     env:
-      CROSS_TARGET_AARCH64_UNKNOWN_LINUX_GNU_PRE_BUILD: >-
-                  dpkg --add-architecture arm64 &&
-                  apt-get update &&
-                  apt-get install -y --no-install-recommends
-                  pkg-config
-                  libasound2-dev:arm64
-                  libfontconfig1-dev:arm64
-                  libwayland-dev:arm64
-                  libudev-dev:arm64
-                  clang:arm64
-                  libclang-dev:arm64
-                  libva-dev:arm64
-                  libgbm-dev:arm64
-                  libdrm-dev:arm64
-      
       CROSS_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_PRE_BUILD: >-
                   dpkg --add-architecture riscv64 &&
                   apt-get update &&
@@ -53,7 +38,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
 
           - name: linux-arm64
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
 
           #- name: linux-riscv64
@@ -116,17 +101,14 @@ jobs:
         uses: ilammy/setup-nasm@v1
 
       - name: Install cross
-        if: |
-          matrix.name == 'linux-arm64' ||
-          matrix.name == 'linux-riscv64'
+        if: matrix.name == 'linux-riscv64'
         run: cargo install cross
 
 
       - name: Build
         shell: bash
         run: |
-          if [[ "${{ matrix.name }}" == "linux-arm64" ||
-                "${{ matrix.name }}" == "linux-riscv64" ]]
+          if [[ "${{ matrix.name }}" == "linux-riscv64" ]]
           then
             cross build \
               --profile app-release \
