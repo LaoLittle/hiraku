@@ -16,8 +16,8 @@ The Android project looks for `arm64-v8a/libhiraku_app.so` and `libc++_shared.so
 ## Run
 
 ```text
-adb install -r hiraku_app/android-launcher/build/outputs/apk/debug/hiraku-launcher-debug.apk
-adb shell am start -n org.galaku.hiraku.launcher/org.hiraku.app.MainActivity
+adb install -r hiraku_app/android-launcher/app/build/outputs/apk/debug/app-debug.apk
+adb shell am start -n org.galaku.hiraku.launcher/org.hiraku.hirakuandroid.MainActivity
 ```
 
 Choose **Import game** in the library, or place an HDP in the application's external files directory and refresh the list. A device that already has a launcher signed with a different key requires an APK signed with its existing key to update in place.
