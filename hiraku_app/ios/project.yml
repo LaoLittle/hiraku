@@ -1,0 +1,53 @@
+name: Hiraku
+options:
+  bundleIdPrefix: org.hiraku
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+
+targets:
+  Hiraku:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+      - path: Bridge
+        buildPhase: none
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hiraku.hirakuios
+        PRODUCT_NAME: Hiraku
+        MARKETING_VERSION: "0.1.6"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: "$(PROJECT_DIR)/../../../hiraku_app/ios/App/Info.plist"
+        SWIFT_VERSION: "5.9"
+        SWIFT_OBJC_BRIDGING_HEADER: "$(PROJECT_DIR)/../../../hiraku_app/ios/Bridge/hiraku_ios.h"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ENABLE_BITCODE: NO
+        ENABLE_DEBUG_DYLIB: NO
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/lib/$(PLATFORM_NAME)"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lhiraku_app"
+          - "-lc++"
+          - "-liconv"
+          - "-lz"
+    dependencies:
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreAudio.framework
+      - sdk: CoreFoundation.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreHaptics.framework
+      - sdk: CoreMotion.framework
+      - sdk: Foundation.framework
+      - sdk: GameController.framework
+      - sdk: Metal.framework
+      - sdk: QuartzCore.framework
+      - sdk: Security.framework
+      - sdk: UIKit.framework
+      - sdk: UniformTypeIdentifiers.framework

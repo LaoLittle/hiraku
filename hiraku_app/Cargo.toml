@@ -5,10 +5,11 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+exclude = ["android/**", "ios/**"]
 
 [lib]
 name = "hiraku_app"
-crate-type = ["lib", "cdylib"]
+crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 bevy = { workspace = true, features = ["android-game-activity"] }

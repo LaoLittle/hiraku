@@ -1,0 +1,95 @@
+name: iOS Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Optional IPA MARKETING_VERSION override (defaults to Cargo.toml version)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-ios:
+    name: Build iOS arm64 IPA
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Resolve iOS version
+        shell: bash
+        env:
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+        run: |
+          if [ -n "$INPUT_VERSION_NAME" ]; then
+            VERSION_NAME="$INPUT_VERSION_NAME"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            BASE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+            VERSION_NAME="${BASE_VERSION:-0.1.0}"
+          fi
+          echo "HIRAKU_IOS_VERSION=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "HIRAKU_IOS_BUILD=${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+
+      - name: Build unsigned iOS IPA
+        shell: bash
+        run: |
+          chmod +x hiraku_app/ios/build_ios.sh
+          ./hiraku_app/ios/build_ios.sh device \
+            --profile app-release \
+            --version "${HIRAKU_IOS_VERSION}" \
+            --build-number "${HIRAKU_IOS_BUILD}"
+
+      - name: Package Artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp \
+            "target/hiraku_build/ios/hiraku-app-ios-arm64.ipa" \
+            "dist/hiraku-app-ios-arm64.ipa"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: hiraku-ios-arm64
+          path: dist/*
+
+  release-ios:
+    name: Upload Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-ios
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            dist/**/*

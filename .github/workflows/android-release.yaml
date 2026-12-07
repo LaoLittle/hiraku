@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Optional APK versionName override (defaults to Cargo.toml version)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -23,7 +29,6 @@ jobs:
           - name: android-arm64
             target: aarch64-linux-android
             arch: arm64-v8a
-            artifact_name: libhiraku_app.so
 
     steps:
       - name: Checkout
@@ -34,24 +39,96 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
 
-      - name: Build with cargo-ndk
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Setup JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        shell: bash
         run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platforms;android-37.0" "build-tools;36.0.0" || true
+
+      - name: Build native library with cargo-ndk
+        shell: bash
+        run: |
+          if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -n "${ANDROID_NDK_LATEST_HOME:-}" ]; then
+            export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          fi
+          rm -rf target/hiraku_build/android/jniLibs
           cargo ndk \
-          -t ${{ matrix.arch }} -P 30 \
-          --link-libcxx-shared \
-          -o android/app/src/main/jniLibs \
-          build \
-          --profile app-release --lib
+            -t ${{ matrix.arch }} -P 30 \
+            --link-libcxx-shared \
+            -o target/hiraku_build/android/jniLibs \
+            build \
+            --profile app-release \
+            -p hiraku-app \
+            --lib
+
+      - name: Resolve APK version
+        shell: bash
+        env:
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+        run: |
+          if [ -n "$INPUT_VERSION_NAME" ]; then
+            VERSION_NAME="$INPUT_VERSION_NAME"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            BASE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+            VERSION_NAME="${BASE_VERSION:-0.1.0}-ci.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "HIRAKU_VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "HIRAKU_VERSION_CODE=${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+
+      - name: Prepare release keystore (if configured)
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/release.keystore"
+            echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/release.keystore" >> "$GITHUB_ENV"
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 is not set; APK will be signed with the debug key."
+          fi
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Build Android APK
+        working-directory: hiraku_app/android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease \
+            -PhirakuVersionName="${HIRAKU_VERSION_NAME}" \
+            -PhirakuVersionCode="${HIRAKU_VERSION_CODE}" \
+            --no-daemon
 
       - name: Package Artifact
         shell: bash
         run: |
           mkdir -p dist
-          cp "android/app/src/main/jniLibs/${{ matrix.arch }}/${{ matrix.artifact_name }}" "dist/hiraku-app-${{ matrix.name }}.so"
-          
+          cp \
+            "target/hiraku_build/android/app/outputs/apk/release/app-release.apk" \
+            "dist/hiraku-app-${{ matrix.name }}.apk"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
@@ -61,6 +138,7 @@ jobs:
 
   release-android:
     name: Upload Release
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build-android
     runs-on: ubuntu-latest
 
@@ -69,7 +147,6 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: dist
-
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v3

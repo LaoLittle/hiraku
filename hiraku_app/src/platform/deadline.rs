@@ -57,10 +57,19 @@ async fn wait_until(deadline: Instant) {
 
 fn schedule(
     deadlines: Option<ResMut<RuntimeRedrawDeadline>>,
+    host_waker: Option<Res<super::redraw::HostWaker>>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
     mut pending: Local<Option<ScheduledWake>>,
 ) {
-    let (Some(mut deadlines), Some(proxy)) = (deadlines, proxy) else { return };
+    let Some(mut deadlines) = deadlines else { return };
+    if let Some(waker) = host_waker {
+        update_pending(&mut pending, deadlines.take(), || {
+            let wake = waker.0.clone();
+            move || wake()
+        });
+        return;
+    }
+    let Some(proxy) = proxy else { return };
     update_pending(&mut pending, deadlines.take(), || {
         let proxy = (**proxy).clone();
         move || { let _ = proxy.send_event(WinitUserEvent::WakeUp); }

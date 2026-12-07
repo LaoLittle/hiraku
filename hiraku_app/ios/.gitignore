@@ -1,0 +1,5 @@
+.DS_Store
+Hiraku.xcodeproj
+build/
+*.xcarchive
+*.ipa
