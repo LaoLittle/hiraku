@@ -4,7 +4,13 @@ pub mod pack;
 pub use analysis::analyze;
 use hiraku_hdp::dependencies::DEPENDENCY_MANIFEST;
 use hiraku_hdp::{FileOptions, PackOptions, StreamPackageBuilder, WrittenPackage};
-use std::{collections::BTreeMap, error::Error, fs, path::Path};
+use hiraku_script::hson::{self, HsonValue};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fs,
+    path::{Component, Path},
+};
 
 pub type ToolError = Box<dyn Error + Send + Sync>;
 
@@ -65,13 +71,15 @@ pub fn analyze_directory(
 
 /// Generates one root manifest without modifying source assets. Asset bytes
 /// still stream through HDP's bounded-memory compression spool.
+/// Referenced textures with identical file contents are deduplicated by BLAKE3 hash.
 pub fn pack_directory(
     source: &Path,
     output: &Path,
     options: PackOptions,
 ) -> Result<WrittenPackage, ToolError> {
+    let source = source.canonicalize()?;
     let mut paths = Vec::new();
-    collect(source, source, &mut paths)?;
+    collect(&source, &source, &mut paths)?;
     paths.sort();
     if paths.iter().any(|p| p == DEPENDENCY_MANIFEST) {
         return Err(format!("{DEPENDENCY_MANIFEST} is generated; remove the source copy").into());
@@ -83,7 +91,17 @@ pub fn pack_directory(
         }
     }
     let mut manifest = analyze(&documents)?;
-    estimate_images(source, &mut manifest)?;
+    estimate_images(&source, &mut manifest)?;
+    let dedup = deduplicate_textures(&source, &paths, &documents)?;
+    if !dedup.remapping.is_empty() {
+        remap_dependencies(&mut manifest, &dedup.remapping);
+    }
+    if !dedup.omitted_files.is_empty() {
+        eprintln!(
+            "[HDP] Deduplicated {} texture file(s) by content hash",
+            dedup.omitted_files.len()
+        );
+    }
     for (script, expressions) in &manifest.conservative {
         eprintln!("[HDP dependencies] {script}: unresolved references {expressions:?} (on-demand)");
     }
@@ -102,17 +120,146 @@ pub fn pack_directory(
         },
     )?;
     for path in paths {
-        builder.add_reader(
-            &path,
-            fs::File::open(source.join(&path))
-                .map_err(|error| format!("opening package input `{path}`: {error}"))?,
-            FileOptions {
-                bootstrap: path.ends_with(".hks") || path.ends_with(".hson"),
-                ..Default::default()
-            },
-        )?;
+        if dedup.omitted_files.contains(&path) {
+            continue;
+        }
+        let file_options = FileOptions {
+            bootstrap: path.ends_with(".hks") || path.ends_with(".hson"),
+            ..Default::default()
+        };
+        if let Some(bytes) = dedup.rewritten_manifests.get(&path) {
+            builder.add_reader(&path, bytes.as_slice(), file_options)?;
+        } else {
+            builder.add_reader(
+                &path,
+                fs::File::open(source.join(&path))
+                    .map_err(|error| format!("opening package input `{path}`: {error}"))?,
+                file_options,
+            )?;
+        }
     }
     Ok(builder.write_to(output)?)
+}
+
+struct TextureDedup {
+    rewritten_manifests: BTreeMap<String, Vec<u8>>,
+    remapping: BTreeMap<String, String>,
+    omitted_files: BTreeSet<String>,
+}
+
+fn hash_file(path: &Path) -> Result<String, ToolError> {
+    let mut hasher = blake3::Hasher::new();
+    let mut file = fs::File::open(path)?;
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn deduplicate_textures(
+    root: &Path,
+    paths: &[String],
+    documents: &BTreeMap<String, String>,
+) -> Result<TextureDedup, ToolError> {
+    let mut hash_by_rel = BTreeMap::<String, String>::new();
+    let mut canonical_by_hash = BTreeMap::<String, String>::new();
+    let mut rewritten_manifests = BTreeMap::new();
+    let mut remapping = BTreeMap::new();
+
+    for path in paths {
+        if !path.ends_with(".texture.hson") {
+            continue;
+        }
+        let Ok(mut value) = hson::from_slice::<HsonValue>(&fs::read(root.join(path))?) else {
+            continue;
+        };
+        let HsonValue::Map(fields) = &mut value else {
+            continue;
+        };
+        let Some(HsonValue::String(image)) = fields.get_mut("image") else {
+            continue;
+        };
+        if image.contains("://") || Path::new(image).is_absolute() {
+            continue;
+        }
+        let manifest_path = Path::new(path);
+        let Ok(resolved) = root
+            .join(manifest_path.parent().unwrap_or(Path::new("")))
+            .join(&*image)
+            .canonicalize()
+        else {
+            continue;
+        };
+        let Ok(relative) = resolved.strip_prefix(root) else {
+            continue;
+        };
+        if !resolved.is_file() {
+            continue;
+        }
+        let rel = relative.to_string_lossy().replace('\\', "/");
+        let content_hash = if let Some(hash) = hash_by_rel.get(&rel) {
+            hash.clone()
+        } else {
+            let hash = hash_file(&resolved)?;
+            hash_by_rel.insert(rel.clone(), hash.clone());
+            hash
+        };
+        let canonical = canonical_by_hash
+            .entry(content_hash)
+            .or_insert_with(|| rel.clone())
+            .clone();
+        if rel != canonical {
+            let depth = manifest_path
+                .parent()
+                .unwrap_or(Path::new(""))
+                .components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count();
+            *image = format!("{}{canonical}", "../".repeat(depth));
+            rewritten_manifests.insert(path.clone(), hson::to_vec(&value)?);
+            remapping.insert(rel, canonical);
+        }
+    }
+
+    let mut omitted_files = BTreeSet::new();
+    for duplicate in remapping.keys() {
+        let referenced_directly = documents.iter().any(|(doc_path, content)| {
+            !doc_path.ends_with(".texture.hson") && content.contains(duplicate.as_str())
+        });
+        if !referenced_directly {
+            omitted_files.insert(duplicate.clone());
+        }
+    }
+
+    Ok(TextureDedup {
+        rewritten_manifests,
+        remapping,
+        omitted_files,
+    })
+}
+
+fn remap_dependencies(
+    manifest: &mut hiraku_hdp::dependencies::DependencyManifest,
+    remapping: &BTreeMap<String, String>,
+) {
+    let map = |path: &String| remapping.get(path).cloned().unwrap_or_else(|| path.clone());
+    for node in manifest
+        .windows
+        .values_mut()
+        .flat_map(|graph| &mut graph.nodes)
+    {
+        node.images = node.images.iter().map(map).collect();
+    }
+    for images in manifest
+        .scripts
+        .values_mut()
+        .chain(std::iter::once(&mut manifest.resident))
+    {
+        *images = images.iter().map(map).collect();
+    }
+    manifest.image_bytes = manifest
+        .image_bytes
+        .iter()
+        .map(|(path, bytes)| (map(path), *bytes))
+        .collect();
 }
 
 fn collect(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), ToolError> {
@@ -218,5 +365,57 @@ mod tests {
             archive.read_file("room.png").expect("original image"),
             b"synthetic image bytes"
         );
+    }
+
+    #[test]
+    fn non_uastc_pack_deduplicates_identical_textures_and_rewrites_manifests() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let source = dir.path().join("source");
+        fs::create_dir_all(source.join("textures/a")).expect("dir a");
+        fs::create_dir_all(source.join("textures/b")).expect("dir b");
+        let payload = b"identical-png-bytes-123456";
+        fs::write(source.join("textures/a/one.png"), payload).expect("one");
+        fs::write(source.join("textures/b/two.png"), payload).expect("two");
+        fs::write(
+            source.join("textures/a/one.texture.hson"),
+            ".{ name: \"one\", image: \"one.png\" }",
+        )
+        .expect("one manifest");
+        fs::write(
+            source.join("textures/b/two.texture.hson"),
+            ".{ name: \"two\", image: \"two.png\" }",
+        )
+        .expect("two manifest");
+        fs::write(source.join("startup.hks"), "bg(\"one\")\nbg(\"two\")").expect("script");
+
+        let output = dir.path().join("dedup.hdp");
+        pack_directory(&source, &output, PackOptions::default()).expect("pack");
+        let archive = hiraku_hdp::Archive::open(&output).expect("open archive");
+        let pngs: Vec<_> = archive.files().filter(|p| p.ends_with(".png")).collect();
+        assert_eq!(pngs, ["textures/a/one.png"]);
+
+        let two_manifest: HsonValue = hson::from_slice(
+            &archive
+                .read_file("textures/b/two.texture.hson")
+                .expect("two manifest"),
+        )
+        .expect("hson");
+        let HsonValue::String(image_ref) = &two_manifest.as_map().expect("map")["image"] else {
+            panic!("image field");
+        };
+        assert_eq!(image_ref, "../../textures/a/one.png");
+
+        let deps: hiraku_hdp::dependencies::DependencyManifest = hiraku_script::bhson::from_slice(
+            &archive
+                .read_file(DEPENDENCY_MANIFEST)
+                .expect("dependency manifest"),
+        )
+        .expect("deps");
+        assert_eq!(
+            deps.scripts["startup.hks"],
+            BTreeSet::from(["textures/a/one.png".to_owned()])
+        );
+        // Source files on disk remain completely untouched.
+        assert!(source.join("textures/b/two.png").is_file());
     }
 }

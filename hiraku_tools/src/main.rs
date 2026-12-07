@@ -1,10 +1,10 @@
 use hiraku_tools::{
     ToolError,
-    pack::{self, Options},
+    pack::{self, CacheMode, Options},
 };
 use std::path::PathBuf;
 
-const HELP: &str = "hiraku-tools pack SOURCE OUTPUT [--uastc|--no-uastc] [--volume-size BYTES] [--chunk-size BYTES] [--compression zstd|none] [--compression-level N]\nUASTC is opt-in and requires --features uastc. Volume size 0 produces a single file. Source files are never modified.";
+const HELP: &str = "hiraku-tools pack SOURCE OUTPUT [--uastc|--no-uastc] [--cache-dir DIR|--no-cache] [--volume-size BYTES] [--chunk-size BYTES] [--compression zstd|none] [--compression-level N]\nUASTC support is enabled by default (pass --uastc to encode referenced textures). UASTC cache lives under target/hiraku_build/uastc (override with --cache-dir or HIRAKU_BUILD_DIR). Volume size 0 produces a single file. Source files are never modified.";
 
 fn main() {
     if let Err(error) = run() {
@@ -26,6 +26,7 @@ fn run() -> Result<(), ToolError> {
     let source = PathBuf::from(args.next().ok_or(HELP)?);
     let output = PathBuf::from(args.next().ok_or(HELP)?);
     let mut options = Options::default();
+    let mut cache_mode = CacheMode::Auto;
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or("option must be UTF-8")?;
         if flag == "--uastc" {
@@ -36,15 +37,23 @@ fn run() -> Result<(), ToolError> {
             options.uastc = false;
             continue;
         }
+        if flag == "--no-cache" {
+            cache_mode = CacheMode::Disabled;
+            continue;
+        }
         if !matches!(
             flag,
-            "--volume-size" | "--chunk-size" | "--compression" | "--compression-level"
+            "--cache-dir" | "--volume-size" | "--chunk-size" | "--compression" | "--compression-level"
         ) {
             return Err(format!("unknown option: {flag}\n{HELP}").into());
         }
         let value = args
             .next()
             .ok_or_else(|| format!("missing value for {flag}"))?;
+        if flag == "--cache-dir" {
+            cache_mode = CacheMode::Dir(PathBuf::from(value));
+            continue;
+        }
         let value = value.to_str().ok_or("option value must be UTF-8")?;
         match flag {
             "--volume-size" => {
@@ -63,6 +72,6 @@ fn run() -> Result<(), ToolError> {
             _ => unreachable!("validated option"),
         }
     }
-    pack::directory(&source, &output, options)?;
+    pack::directory_with_cache(&source, &output, options, cache_mode)?;
     Ok(())
 }
