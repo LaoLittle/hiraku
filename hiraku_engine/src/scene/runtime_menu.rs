@@ -208,10 +208,10 @@ impl RuntimeMenuContext<'_, '_> {
         if self.dialogue_history.seek.forward.is_some() {
             self.dialogue_history.seek.forward = None;
         }
-        super::playback::cancel_fast_forward(
+        super::playback::cancel_latched_fast_forward(
             &mut self.dialogue_state, &mut self.shared_state, &mut self.script_runtime,
         );
-        if let Some(pacing) = self.pacing.as_mut() {
+        if !self.dialogue_state.fast_forward_held && let Some(pacing) = self.pacing.as_mut() {
             pacing.stop();
         }
     }
@@ -830,8 +830,10 @@ fn dispatch_ui_effects(
                     continue;
                 }
                 if *enabled {
-                    ctx.dialogue_state.select_fast_forward(&mut ctx.shared_state.0.input_mode, true);
-                    ctx.script_runtime.synchronize_input_mode(&ctx.shared_state.0.input_mode);
+                    if !ctx.dialogue_state.fast_forward_held {
+                        ctx.dialogue_state.select_fast_forward(&mut ctx.shared_state.0.input_mode, true);
+                        ctx.script_runtime.synchronize_input_mode(&ctx.shared_state.0.input_mode);
+                    }
                 } else {
                     ctx.interrupt_fast_forward();
                 }

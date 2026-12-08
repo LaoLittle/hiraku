@@ -7,8 +7,11 @@ use bevy::ecs::system::SystemParam;
 use std::time::Duration;
 
 #[derive(Resource, Default)]
-pub(crate) struct FastForward {
+pub struct FastForward {
     pub(crate) active: bool,
+    /// True when an interruptible (latched or forward-seek) fast-forward is running.
+    /// Hold-based fast-forward (Ctrl / RT / touch long-press) is never interruptible.
+    pub(crate) interruptible: bool,
     /// Keep the entry world and score presented while a text-only skip is loading.
     pub(crate) text_only: bool,
     pub(super) reveal_dialogue: bool,
@@ -17,6 +20,12 @@ pub(crate) struct FastForward {
 }
 
 impl FastForward {
+    /// Whether an interruptible (latched button/toggle or forward-seek) fast-forward
+    /// is currently active. Hosts only emit `HirakuAction::InterruptFastForward` when true.
+    pub fn is_interruptible(&self) -> bool {
+        self.interruptible
+    }
+
     pub(super) fn stop(&mut self) {
         *self = Self::default();
     }
@@ -66,7 +75,7 @@ impl StoryTime<'_> {
     }
 }
 
-fn clear_fast_forward(
+pub(crate) fn cancel_latched_fast_forward(
     dialogue: &mut DialogueState,
     scene: &mut SceneSharedState,
     runtime: &mut ScriptRuntimeState,
@@ -76,15 +85,6 @@ fn clear_fast_forward(
     if latched {
         runtime.synchronize_input_mode(&scene.0.input_mode);
     }
-}
-
-pub(crate) fn cancel_fast_forward(
-    dialogue: &mut DialogueState,
-    scene: &mut SceneSharedState,
-    runtime: &mut ScriptRuntimeState,
-) {
-    clear_fast_forward(dialogue, scene, runtime);
-    dialogue.interrupt_touch_hold = true;
 }
 
 pub(crate) fn update_fast_forward(
@@ -138,31 +138,39 @@ pub(crate) fn update_fast_forward(
         match event.0 {
             HirakuAction::FastForwardHeld(false) => dialogue.fast_forward_held = false,
             HirakuAction::FastForwardHeld(true) if permitted && !input_captured => {
+                // Hold fast-forward and latched fast-forward are mutually exclusive:
+                // entering hold clears any latched skip and forward seek.
+                cancel_latched_fast_forward(&mut dialogue, &mut scene, &mut runtime);
                 dialogue.fast_forward_held = true;
             }
             HirakuAction::ToggleFastForward if permitted && !input_captured => {
-                let enabled = !scene.0.input_mode.fast_forward;
-                dialogue.select_fast_forward(&mut scene.0.input_mode, enabled);
-                runtime.synchronize_input_mode(&scene.0.input_mode);
-                // A host may report both the physical press and its explicit
-                // toggle. Toggle the pre-press mode, not the cancelled mode.
-                interrupt = false;
-                touch_press = false;
-                dialogue.interrupt_touch_hold = true;
+                // Mutual exclusion: while hold fast-forward is active, do not
+                // latch or interrupt it with button/toggle skip.
+                if !dialogue.fast_forward_held {
+                    let enabled = !scene.0.input_mode.fast_forward;
+                    dialogue.select_fast_forward(&mut scene.0.input_mode, enabled);
+                    runtime.synchronize_input_mode(&scene.0.input_mode);
+                    // A host may report both the physical press and its explicit
+                    // toggle. Toggle the pre-press mode, not the cancelled mode.
+                    interrupt = false;
+                    touch_press = false;
+                }
             }
             HirakuAction::RestoreInterface | HirakuAction::Focus(crate::input::FocusCommand::Release) => (),
             HirakuAction::ToggleFastForward | HirakuAction::FastForwardHeld(true)
             | HirakuAction::NextDialogue | HirakuAction::Back | HirakuAction::Choice(_)
             | HirakuAction::InterruptFastForward | HirakuAction::Focus(_) => {
-                cancel_fast_forward(&mut dialogue, &mut scene, &mut runtime);
+                cancel_latched_fast_forward(&mut dialogue, &mut scene, &mut runtime);
             }
         }
     }
-    if interrupt {
-        cancel_fast_forward(&mut dialogue, &mut scene, &mut runtime);
-    } else if touch_press {
-        // A touch down stops existing pacing but may begin a *new* long press.
-        clear_fast_forward(&mut dialogue, &mut scene, &mut runtime);
+    if interrupt || touch_press {
+        // Any input interrupts latched fast-forward, while never interrupting
+        // hold-based fast-forward (Ctrl / RT / touch long-press).
+        cancel_latched_fast_forward(&mut dialogue, &mut scene, &mut runtime);
+    }
+    if dialogue.fast_forward_held && scene.0.input_mode.fast_forward {
+        cancel_latched_fast_forward(&mut dialogue, &mut scene, &mut runtime);
     }
     if (interrupt || action_interrupt || touch_press || !permitted) && history.as_deref().is_some_and(|h| h.seek.forward.is_some())
         && let Some(history) = history.as_mut() {
@@ -181,6 +189,7 @@ pub(crate) fn update_fast_forward(
     let seek = history.as_deref().is_some_and(|h| h.seek.forward.is_some());
     let requested = permitted && !screens.interface_hidden && !movie_blocks_skip
         && (scene.0.input_mode.fast_forward || dialogue.fast_forward_held || seek && !input_captured);
+    pacing.interruptible = scene.0.input_mode.fast_forward || seek;
     pacing.active = requested && !dependencies.loading;
     pacing.reveal_dialogue = pacing.active && !seek && !input_captured;
     // A dependency wait suspends progress, not a hold already on screen.
@@ -427,5 +436,67 @@ mod tests {
         assert!(animations.completed.contains(&crate::script::story::AnimationId::new(crate::script::story::ScriptRequestId(2))));
         app.update(); // Finishing twice must not submit duplicate responses.
         assert_eq!(app.world().resource::<AnimationState>().completed.len(), 2);
+    }
+
+    #[test]
+    fn hold_and_latched_fast_forward_are_mutually_exclusive_and_only_latched_is_interruptible() {
+        let mut app = app();
+        // Idle: not active, not interruptible.
+        app.update();
+        assert!(!app.world().resource::<FastForward>().active);
+        assert!(!app.world().resource::<FastForward>().is_interruptible());
+
+        // Toggle latched skip ON -> active & interruptible.
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::ToggleFastForward));
+        app.update();
+        assert!(app.world().resource::<FastForward>().active);
+        assert!(app.world().resource::<FastForward>().is_interruptible());
+
+        // Starting hold skip while latched is ON clears latched (mutual exclusion) -> non-interruptible.
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::FastForwardHeld(true)));
+        app.update();
+        assert!(app.world().resource::<FastForward>().active);
+        assert!(!app.world().resource::<FastForward>().is_interruptible());
+        assert!(!app.world().resource::<SceneSharedState>().0.input_mode.fast_forward);
+
+        // Toggle while held is ignored (mutual exclusion: hold wins and is not interrupted).
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::ToggleFastForward));
+        app.update();
+        assert!(app.world().resource::<FastForward>().active);
+        assert!(!app.world().resource::<FastForward>().is_interruptible());
+        assert!(!app.world().resource::<SceneSharedState>().0.input_mode.fast_forward);
+
+        // Unrelated interrupts do not cancel hold fast-forward.
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::InterruptFastForward));
+        app.world_mut().write_message(crate::input::HirakuPointerInput {
+            pointer: crate::input::HirakuPointerId::Pointer(0),
+            uv: Vec2::splat(0.5),
+            phase: crate::input::HirakuPointerPhase::Press,
+        });
+        app.world_mut().write_message(crate::input::HirakuScrollInput {
+            pointer: crate::input::HirakuPointerId::Pointer(0),
+            uv: Vec2::splat(0.5),
+            delta: Vec2::Y,
+            unit: crate::input::HirakuScrollUnit::Line,
+        });
+        app.update();
+        assert!(app.world().resource::<FastForward>().active);
+        assert!(!app.world().resource::<FastForward>().is_interruptible());
+
+        // Releasing hold stops fast-forward cleanly (does not return to latched).
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::FastForwardHeld(false)));
+        app.update();
+        assert!(!app.world().resource::<FastForward>().active);
+        assert!(!app.world().resource::<FastForward>().is_interruptible());
+
+        // Latched skip IS interrupted by InterruptFastForward.
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::ToggleFastForward));
+        app.update();
+        assert!(app.world().resource::<FastForward>().active);
+        assert!(app.world().resource::<FastForward>().is_interruptible());
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::InterruptFastForward));
+        app.update();
+        assert!(!app.world().resource::<FastForward>().active);
+        assert!(!app.world().resource::<FastForward>().is_interruptible());
     }
 }

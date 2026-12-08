@@ -9,8 +9,6 @@ pub(crate) struct DialogueState {
     pub(super) hold_down: bool,
     pub(super) choice_held: bool,
     pub(crate) fast_forward_elapsed: f32,
-    /// Cancel a pending/active long press before input samples start a new one.
-    pub(crate) interrupt_touch_hold: bool,
     pub(crate) auto_enabled: bool,
     pub(crate) auto_elapsed: f32,
     /// A voice-completion wait replaces the text timeout; it does not precede it.
@@ -70,11 +68,12 @@ impl DialogueState {
         mode: &mut crate::input::policy::InputMode,
         enabled: bool,
     ) {
+        if enabled && self.fast_forward_held {
+            return;
+        }
         mode.fast_forward = enabled;
         if enabled {
             mode.auto = false;
-        } else {
-            self.fast_forward_held = false;
         }
         mode.clamp_playback();
         self.apply_input_mode(mode);
@@ -89,7 +88,6 @@ impl DialogueState {
         mode.auto = enabled;
         if enabled {
             mode.fast_forward = false;
-            self.fast_forward_held = false;
         }
         mode.clamp_playback();
         self.apply_input_mode(mode);
@@ -102,7 +100,7 @@ mod playback_control_tests {
     use super::DialogueState;
 
     #[test]
-    fn cancelling_fast_forward_clears_toggle_hold_and_elapsed() {
+    fn cancelling_latched_fast_forward_preserves_hold_and_enforces_mutual_exclusion() {
         let mut state = DialogueState {
             fast_forward_enabled: true,
             fast_forward_held: true,
@@ -115,9 +113,16 @@ mod playback_control_tests {
         };
         state.select_fast_forward(&mut mode, false);
         assert!(!state.fast_forward_enabled);
-        assert!(!state.fast_forward_held);
+        assert!(state.fast_forward_held, "clearing latched skip does not interrupt hold");
         assert_eq!(state.fast_forward_elapsed, 0.0);
         assert!(!mode.fast_forward);
+
+        // Mutual exclusion: latched skip cannot turn on while hold is active.
+        state.select_fast_forward(&mut mode, true);
+        assert!(!state.fast_forward_enabled);
+        assert!(!mode.fast_forward);
+
+        state.fast_forward_held = false;
         mode.auto = true;
         state.select_fast_forward(&mut mode, true);
         assert!(state.fast_forward_enabled);
@@ -581,9 +586,9 @@ pub(crate) fn advance_dialogue_on_input(
 
     if advance {
         if let (Some(scene), Some(runtime)) = (scene.as_mut(), runtime.as_mut()) {
-            super::playback::cancel_fast_forward(&mut dialogue_state, scene, runtime);
+            super::playback::cancel_latched_fast_forward(&mut dialogue_state, scene, runtime);
         }
-        if let Some(pacing) = pacing.as_mut() {
+        if !dialogue_state.fast_forward_held && let Some(pacing) = pacing.as_mut() {
             pacing.stop();
         }
         if !playback_blocked
