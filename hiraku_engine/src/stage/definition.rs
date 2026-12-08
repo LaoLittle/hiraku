@@ -161,9 +161,6 @@ pub struct StageDefinition {
     #[serde(skip)]
     #[dependency]
     pub(super) effect_shaders: Vec<Handle<Shader>>,
-    #[serde(skip)]
-    #[dependency]
-    pub(super) effect_images: Vec<Handle<Image>>,
     /// Named model clips and optional material opacity curves, in seconds.
     #[serde(default)]
     pub animations: BTreeMap<String, super::animation::StageAnimation>,

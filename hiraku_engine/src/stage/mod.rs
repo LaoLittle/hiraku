@@ -131,30 +131,6 @@ impl AssetLoader for StageLoader {
             let shader = context.load(shader);
             stage.effect_shaders.push(shader.clone());
             effect.shader_handle = Some(shader);
-            for path in &effect.textures {
-                let path = context
-                    .path()
-                    .resolve_embed_str(path)
-                    .map_err(|error| StageError::Invalid(error.to_string()))?;
-                let image = context
-                    .load_builder()
-                    .with_settings(|settings: &mut bevy::image::ImageLoaderSettings| {
-                        settings.is_srgb = false;
-                        settings.sampler = bevy::image::ImageSampler::Descriptor(
-                            bevy::image::ImageSamplerDescriptor {
-                                address_mode_u: bevy::image::ImageAddressMode::Repeat,
-                                address_mode_v: bevy::image::ImageAddressMode::Repeat,
-                                mag_filter: bevy::image::ImageFilterMode::Linear,
-                                min_filter: bevy::image::ImageFilterMode::Linear,
-                                mipmap_filter: bevy::image::ImageFilterMode::Linear,
-                                ..default()
-                            },
-                        );
-                    })
-                    .load(path);
-                stage.effect_images.push(image.clone());
-                effect.texture_handles.push(image);
-            }
         }
         Ok(stage)
     }
@@ -182,9 +158,11 @@ impl StageDefinition {
                 "stage scene must be loaded through AssetServer before instantiation".into(),
             ));
         }
-        if self.effects.values().any(|effect| {
-            effect.shader_handle.is_none() || effect.texture_handles.len() != effect.textures.len()
-        }) {
+        if self
+            .effects
+            .values()
+            .any(|effect| effect.shader_handle.is_none())
+        {
             return Err(StageError::Invalid(
                 "stage effect dependencies must be loaded through AssetServer before instantiation"
                     .into(),

@@ -378,6 +378,7 @@ pub(crate) struct StageRuntime {
     instantiated: bool,
     pub error: Option<String>,
     pub definition: Option<StageDefinition>,
+    effect_textures: Option<BTreeMap<String, Vec<Handle<Image>>>>,
     materials: std::collections::HashMap<
         (AssetId<StandardMaterial>, Option<String>),
         Handle<StandardMaterial>,
@@ -410,6 +411,7 @@ pub(super) fn sync(
     spawner: Option<Res<WorldInstanceSpawner>>,
     mut meshes: Option<ResMut<Assets<Mesh>>>,
     mut effect_materials: Option<ResMut<Assets<super::effects::StageEffectMaterial>>>,
+    textures: Option<Res<crate::texture::TextureCatalog>>,
 ) {
     let path = shared
         .0
@@ -423,6 +425,7 @@ pub(super) fn sync(
             commands.entity(root).try_despawn();
         }
         runtime.definition = None;
+        runtime.effect_textures = None;
         runtime.instantiated = false;
         runtime.materials.clear();
         runtime.gamma_materials.clear();
@@ -461,6 +464,34 @@ pub(super) fn sync(
         let Some(definition) = definitions.get(handle) else {
             return;
         };
+        if !definition.effects.is_empty() {
+            if runtime.effect_textures.is_none() {
+                match super::effects::load_textures(definition, textures.as_deref(), &server) {
+                    Ok(handles) => runtime.effect_textures = Some(handles),
+                    Err(error) => {
+                        runtime.error = Some(format!(
+                            "failed to load stage dependencies `{}`: {error}",
+                            stage.path
+                        ));
+                        return;
+                    }
+                }
+            }
+            if let Some(effect_textures) = &runtime.effect_textures {
+                for image in effect_textures.values().flatten() {
+                    if let bevy::asset::LoadState::Failed(error) = server.load_state(image.id()) {
+                        runtime.error = Some(format!(
+                            "failed to load stage dependencies `{}`: {error}",
+                            stage.path
+                        ));
+                        return;
+                    }
+                    if !server.is_loaded(image.id()) {
+                        return;
+                    }
+                }
+            }
+        }
         match definition.spawn(&mut commands) {
             Ok(root) => {
                 if !definition.effects.is_empty() {
@@ -471,7 +502,16 @@ pub(super) fn sync(
                             Some("stage effects require StagePlugin's material resources".into());
                         return;
                     };
-                    super::effects::spawn(definition, root, &mut commands, meshes, materials);
+                    let empty = BTreeMap::new();
+                    let effect_textures = runtime.effect_textures.as_ref().unwrap_or(&empty);
+                    super::effects::spawn(
+                        definition,
+                        effect_textures,
+                        root,
+                        &mut commands,
+                        meshes,
+                        materials,
+                    );
                 }
                 runtime.root = Some(root);
                 runtime.definition = Some(definition.clone());

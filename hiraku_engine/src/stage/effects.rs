@@ -13,12 +13,11 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StageEffect {
     pub shader: String,
+    /// Texture IDs resolved through `TextureCatalog` (`.texture.hson`).
     pub textures: Vec<String>,
     pub quads: Vec<StageEffectQuad>,
     #[serde(skip)]
     pub(super) shader_handle: Option<Handle<Shader>>,
-    #[serde(skip)]
-    pub(super) texture_handles: Vec<Handle<Image>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -204,8 +203,68 @@ pub(super) struct EffectQuad {
     emission: Option<StageEmission>,
 }
 
+pub(super) fn resolve_texture_paths(
+    definition: &super::StageDefinition,
+    catalog: Option<&crate::texture::TextureCatalog>,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    let mut resolved = std::collections::BTreeMap::new();
+    for (effect_name, effect) in &definition.effects {
+        let mut paths = Vec::with_capacity(effect.textures.len());
+        for id in &effect.textures {
+            let def = catalog
+                .and_then(|catalog| catalog.resolve(id))
+                .ok_or_else(|| {
+                    format!("stage effect `{effect_name}` texture `{id}` is not defined")
+                })?;
+            if def.rect.is_some() {
+                return Err(format!(
+                    "stage effect `{effect_name}` texture `{id}` must be a standalone texture"
+                ));
+            }
+            paths.push(def.path.clone());
+        }
+        resolved.insert(effect_name.clone(), paths);
+    }
+    Ok(resolved)
+}
+
+pub(super) fn load_textures(
+    definition: &super::StageDefinition,
+    catalog: Option<&crate::texture::TextureCatalog>,
+    server: &AssetServer,
+) -> Result<std::collections::BTreeMap<String, Vec<Handle<Image>>>, String> {
+    let paths = resolve_texture_paths(definition, catalog)?;
+    let mut handles = std::collections::BTreeMap::new();
+    for (effect_name, list) in paths {
+        let images = list
+            .into_iter()
+            .map(|path| {
+                server
+                    .load_builder()
+                    .with_settings(|settings: &mut bevy::image::ImageLoaderSettings| {
+                        settings.is_srgb = false;
+                        settings.sampler = bevy::image::ImageSampler::Descriptor(
+                            bevy::image::ImageSamplerDescriptor {
+                                address_mode_u: bevy::image::ImageAddressMode::Repeat,
+                                address_mode_v: bevy::image::ImageAddressMode::Repeat,
+                                mag_filter: bevy::image::ImageFilterMode::Linear,
+                                min_filter: bevy::image::ImageFilterMode::Linear,
+                                mipmap_filter: bevy::image::ImageFilterMode::Linear,
+                                ..default()
+                            },
+                        );
+                    })
+                    .load(path)
+            })
+            .collect();
+        handles.insert(effect_name, images);
+    }
+    Ok(handles)
+}
+
 pub(super) fn spawn(
     definition: &super::StageDefinition,
+    effect_textures: &std::collections::BTreeMap<String, Vec<Handle<Image>>>,
     root: Entity,
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -216,6 +275,10 @@ pub(super) fn spawn(
             .shader_handle
             .as_ref()
             .expect("validated loaded effect shader");
+        let handles = effect_textures
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         for quad in &effect.quads {
             let mut mesh = Mesh::from(Rectangle::new(quad.size.0, quad.size.1));
             mesh.translate_by(Vec3::new(
@@ -225,7 +288,7 @@ pub(super) fn spawn(
             ));
             let mesh = meshes.add(mesh);
             for particle in 0..quad.emission.as_ref().map_or(1, StageEmission::capacity) {
-                let texture = |i| effect.texture_handles.get(i).cloned();
+                let texture = |i| handles.get(i).cloned();
                 let material = materials.add(StageEffectMaterial {
                     clock: Vec4::ZERO,
                     color: Vec4::from_array(quad.color),
@@ -387,7 +450,15 @@ mod tests {
                     Visibility::Inherited,
                 ))
                 .id();
-            spawn(&fixture.0, root, &mut commands, &mut meshes, &mut materials);
+            let empty_textures = std::collections::BTreeMap::new();
+            spawn(
+                &fixture.0,
+                &empty_textures,
+                root,
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+            );
         }
         let mut definition: crate::stage::definition::StageDefinition = hiraku_script::hson::from_str(r#".{
             defaultCamera: "wide", cameras: .{ wide: .{
@@ -430,6 +501,71 @@ mod tests {
         );
         world.entity_mut(roots[0]).despawn();
         assert_eq!(world.query::<&EffectQuad>().iter(world).count(), 0);
+    }
+
+    #[test]
+    fn effect_textures_resolve_standalone_catalog_ids_only() {
+        use hiraku_hdp::{Archive, PackOptions, PackageBuilder};
+        use std::{path::PathBuf, sync::Arc};
+        let mut package = PackageBuilder::new();
+        package
+            .add_file("settings.hson", br#".{ texturesDir: "textures" }"#)
+            .expect("settings");
+        package
+            .add_file(
+                "textures/effects/mask.texture.hson",
+                br#".{ name: "effects/court-fire/mask", image: "mask.png" }"#,
+            )
+            .expect("standalone");
+        package
+            .add_file(
+                "textures/effects/atlas.texture.hson",
+                br#".{ image: "atlas.png", regions: .{ "effects/court-fire/slice": (0, 0, 16, 16) } }"#,
+            )
+            .expect("atlas");
+        let built = package.build(PackOptions::default()).expect("package");
+        let archive = Archive::from_bytes(Arc::<[u8]>::from(built.volumes[0].clone()))
+            .expect("archive");
+        let store = crate::vfs::HdpArchiveStore::default();
+        store
+            .publish(Arc::new(archive), PathBuf::from("stage-fixture.hdp"))
+            .expect("publish");
+        let vfs = crate::vfs::HdpVfs::new_with_config_and_store(
+            "unused",
+            "hdp://stage-fixture.hdp/settings.hson",
+            "startup.hks",
+            store,
+        );
+        let catalog = crate::texture::load_texture_catalog(&vfs).expect("load catalog");
+
+        let parse_stage = |textures: &str| -> crate::stage::definition::StageDefinition {
+            hiraku_script::hson::from_str(&format!(
+                r#".{{
+                    defaultCamera: "wide",
+                    cameras: .{{ wide: .{{
+                        pose: .{{ position: (0, 0, 10) }},
+                        projection: .{{ kind: "perspective", fov: 60, near: 0.1, far: 100 }}
+                    }} }},
+                    effects: .{{ fire: .{{ shader: "fire.wesl", textures: [{textures}], quads: [
+                        .{{ pose: .{{ position: (0, 0, 0) }}, size: (2, 2), pivot: (0.5, 0.5), color: [1, 1, 1, 1] }}
+                    ] }} }}
+                }}"#
+            ))
+            .expect("stage hson")
+        };
+
+        let ok_stage = parse_stage(r#""effects/court-fire/mask""#);
+        let paths = resolve_texture_paths(&ok_stage, Some(&catalog)).expect("resolve standalone");
+        assert_eq!(paths["fire"].len(), 1);
+        assert!(paths["fire"][0].ends_with("textures/effects/mask.png"));
+
+        let atlas_stage = parse_stage(r#""effects/court-fire/slice""#);
+        let err = resolve_texture_paths(&atlas_stage, Some(&catalog)).expect_err("reject atlas");
+        assert!(err.contains("standalone texture"));
+
+        let missing_stage = parse_stage(r#""effects/court-fire/missing""#);
+        let err = resolve_texture_paths(&missing_stage, Some(&catalog)).expect_err("reject missing");
+        assert!(err.contains("is not defined"));
     }
 }
 
