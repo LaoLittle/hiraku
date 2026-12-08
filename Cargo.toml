@@ -10,8 +10,7 @@ members = [
     "hiraku_hdp", 
     "hiraku_errors", 
     "hiraku_video", 
-    "hiraku_storage", 
-    "hiraku_codec",
+    "hiraku_storage",
     "hiraku",
     "hiraku_sprite3d",
     "hiraku_ui",
@@ -52,8 +51,8 @@ path = "hiraku_hdp"
 version = "0.1.0"
 
 [workspace.dependencies.hiraku-codec]
-path = "hiraku_codec"
-version = "0.1.0"
+package = "wcodecs"
+git = "https://github.com/LaoLittle/wcodecs"
 
 [workspace.dependencies.hiraku-script]
 path = "hiraku_script"
