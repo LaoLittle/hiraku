@@ -31,6 +31,7 @@ mod scene;
 pub mod display;
 pub use scene::DialogueHistoryState;
 pub use scene::clock::SceneClock;
+pub use scene::playback::FastForward;
 mod script;
 pub mod stage;
 mod state;

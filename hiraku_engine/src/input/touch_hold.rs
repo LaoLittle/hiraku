@@ -78,15 +78,10 @@ pub(crate) fn update(
         Res<HirakuTextFocus>,
         Option<Res<crate::state::SceneSharedState>>,
         Res<crate::script::story::ScriptRuntimeState>,
-        Option<ResMut<crate::scene::DialogueState>>,
     ),
     mut redraw: crate::redraw::Redraw,
 ) {
-    let (focus, scene, runtime, dialogue) = policy;
-    if let Some(mut dialogue) = dialogue && dialogue.interrupt_touch_hold {
-        state.reset_playback();
-        dialogue.interrupt_touch_hold = false;
-    }
+    let (focus, scene, runtime) = policy;
     let now = time.elapsed_secs_f64();
     let forbidden = scene.as_ref().is_some_and(|scene| {
         !scene.0.input_mode.enabled || !scene.0.input_mode.permissions.fast_forward
@@ -450,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_input_disarms_a_pending_long_press_until_the_next_touch() {
+    fn interrupt_fast_forward_does_not_disarm_pending_or_active_long_press() {
         let mut app = app();
         app.init_resource::<crate::scene::DialogueState>()
             .init_resource::<crate::state::SceneSharedState>()
@@ -458,17 +453,31 @@ mod tests {
             .add_message::<HirakuScrollInput>()
             .add_message::<crate::input::HirakuTextInput>()
             .add_systems(PostUpdate, crate::scene::playback::update_fast_forward);
+        // Starting from latched fast-forward, pressing a finger cancels latched
+        // skip (via InterruptFastForward / touch_press) without killing the hold.
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::ToggleFastForward));
+        app.update();
+        assert!(app.world().resource::<crate::scene::playback::FastForward>().is_interruptible());
+
         let finger = HirakuPointerId::Touch(1);
         sample(&mut app, finger, HirakuPointerPhase::Press, Vec2::splat(0.5));
         app.world_mut().write_message(HirakuActionInput(HirakuAction::InterruptFastForward));
         advance(&mut app, 100);
-        advance(&mut app, 701);
-        assert!(app.world().resource::<TouchHold>().hold.is_none());
-        assert!(!app.world().resource::<crate::scene::playback::FastForward>().active);
-        sample(&mut app, finger, HirakuPointerPhase::Release, Vec2::splat(0.5));
-        sample(&mut app, finger, HirakuPointerPhase::Press, Vec2::splat(0.5));
+        assert!(!app.world().resource::<crate::scene::playback::FastForward>().is_interruptible());
+        assert!(app.world().resource::<TouchHold>().hold.is_some());
+
         advance(&mut app, 701);
         assert!(app.world().resource::<crate::scene::playback::FastForward>().active);
+        assert!(!app.world().resource::<crate::scene::playback::FastForward>().is_interruptible());
+
+        // Subsequent InterruptFastForward does not stop an active hold.
+        app.world_mut().write_message(HirakuActionInput(HirakuAction::InterruptFastForward));
+        advance(&mut app, 50);
+        assert!(app.world().resource::<crate::scene::playback::FastForward>().active);
+
+        // Releasing the finger stops hold fast-forward.
+        sample(&mut app, finger, HirakuPointerPhase::Release, Vec2::splat(0.5));
+        assert!(!app.world().resource::<crate::scene::playback::FastForward>().active);
     }
 
     #[test]

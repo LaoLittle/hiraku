@@ -137,11 +137,13 @@ fn bridge_host_actions(
     mut actions: MessageWriter<HirakuActionInput>,
     focus: Res<hiraku_engine::input::HirakuTextFocus>,
     navigation: Option<Res<hiraku_engine::input::HirakuKeyboardFocus>>,
+    pacing: Option<Res<hiraku_engine::FastForward>>,
     mut confirm: Local<gamepad::ConfirmOwners>,
     mut controller: gamepad::ControllerInput,
     windows: Query<&Window>,
     mut was_fast_forward_held: Local<bool>,
 ) {
+    let interruptible = pacing.as_deref().is_some_and(hiraku_engine::FastForward::is_interruptible);
     let ctrl = [KeyCode::ControlLeft, KeyCode::ControlRight];
     let window_focused = windows.iter().any(|window| window.focused);
     let may_hold = focus.0.is_none() && window_focused;
@@ -167,7 +169,7 @@ fn bridge_host_actions(
         return;
     }
     if focus.0.is_some() {
-        if keys.get_just_pressed().next().is_some() {
+        if interruptible && keys.get_just_pressed().next().is_some() {
             actions.write(HirakuActionInput(HirakuAction::InterruptFastForward));
         }
         return;
@@ -220,7 +222,7 @@ fn bridge_host_actions(
             mapped = true;
         }
     }
-    if !mapped && keys.get_just_pressed().any(|key| !ctrl.contains(key)) {
+    if interruptible && !mapped && keys.get_just_pressed().any(|key| !ctrl.contains(key)) {
         actions.write(HirakuActionInput(HirakuAction::InterruptFastForward));
     }
 }
@@ -233,8 +235,13 @@ fn bridge_device_presses(
     touches: Res<Touches>,
     gamepads: Query<&Gamepad>,
     navigation: Option<Res<hiraku_engine::input::HirakuGamepadNavigation>>,
+    pacing: Option<Res<hiraku_engine::FastForward>>,
     mut actions: MessageWriter<HirakuActionInput>,
 ) {
+    let scrolled = wheels.read().fold(false, |moved, wheel| moved || wheel.x != 0.0 || wheel.y != 0.0);
+    if !pacing.as_deref().is_some_and(hiraku_engine::FastForward::is_interruptible) {
+        return;
+    }
     use hiraku_engine::input::shortcut::{Modifiers, ShortcutKey};
     // A bound secondary click decides on release whether to stop skip or hide
     // the printer. Interrupting on press would perform BOTH actions.
@@ -247,7 +254,6 @@ fn bridge_device_presses(
         let mods = keys.as_deref().map(Modifiers::from_keys).unwrap_or_default();
         shortcuts.target(key, mods).is_none()
     });
-    let scrolled = wheels.read().fold(false, |moved, wheel| moved || wheel.x != 0.0 || wheel.y != 0.0);
     if scrolled || interrupted || touches.any_just_pressed()
         || gamepads.iter().any(|pad| pad.get_just_pressed().any(|&button| {
             // Preserve the legacy physical-press interruption policy unless
@@ -550,15 +556,16 @@ mod tests {
         assert_eq!(
             reader.read(app.world().resource::<Messages<HirakuActionInput>>())
                 .map(|event| event.0).collect::<Vec<_>>(),
-            [HirakuAction::InterruptFastForward],
+            Vec::<HirakuAction>::new(),
         );
     }
 
     #[test]
-    fn unmapped_press_interrupts_ctrl_without_rearming_on_focus_return() {
+    fn ctrl_hold_ignores_unmapped_keys_when_not_interruptible_and_does_not_rearm_on_focus_return() {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<hiraku_engine::input::HirakuTextFocus>()
+            .init_resource::<hiraku_engine::FastForward>()
             .add_message::<HirakuActionInput>()
             .add_systems(PreUpdate, bridge_host_actions);
         let window = app.world_mut().spawn(Window { focused: true, ..default() }).id();
@@ -572,8 +579,7 @@ mod tests {
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ControlLeft);
         assert_eq!(frame(&mut app), [HirakuAction::FastForwardHeld(true)]);
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyQ);
-        assert_eq!(frame(&mut app), [HirakuAction::InterruptFastForward]);
-        assert!(frame(&mut app).is_empty());
+        assert!(frame(&mut app).is_empty(), "unrelated keys do not emit InterruptFastForward outside latched skip");
         app.world_mut().resource_mut::<hiraku_engine::input::HirakuTextFocus>().0 = Some(window);
         assert_eq!(frame(&mut app), [HirakuAction::FastForwardHeld(false)]);
         app.world_mut().resource_mut::<hiraku_engine::input::HirakuTextFocus>().0 = None;
@@ -582,6 +588,38 @@ mod tests {
         assert!(frame(&mut app).is_empty());
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ControlRight);
         assert_eq!(frame(&mut app), [HirakuAction::FastForwardHeld(true)]);
+    }
+
+    #[test]
+    fn device_presses_do_not_emit_interrupt_outside_latched_fast_forward() {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Touches>()
+            .init_resource::<hiraku_engine::FastForward>()
+            .add_message::<bevy::input::touch::TouchInput>()
+            .add_message::<bevy::input::mouse::MouseWheel>()
+            .add_message::<HirakuActionInput>()
+            .add_systems(
+                PreUpdate,
+                (bevy::input::touch::touch_screen_input_system, bridge_device_presses).chain(),
+            );
+        let mut reader = bevy::ecs::message::MessageCursor::<HirakuActionInput>::default();
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+        app.world_mut().write_message(bevy::input::touch::TouchInput {
+            phase: bevy::input::touch::TouchPhase::Started,
+            position: Vec2::new(100.0, 100.0),
+            window: Entity::PLACEHOLDER,
+            force: None,
+            id: 1,
+        });
+        app.update();
+        assert!(app.world().resource::<Touches>().any_just_pressed());
+        let emitted: Vec<_> = reader
+            .read(app.world().resource::<Messages<HirakuActionInput>>())
+            .map(|event| event.0)
+            .collect();
+        assert!(emitted.is_empty(), "expected no InterruptFastForward when not in latched skip, got {emitted:?}");
     }
 
     use bevy::{
