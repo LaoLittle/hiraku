@@ -250,6 +250,20 @@ pub(crate) fn push_back_action(world: &mut World) {
     }
 }
 
+pub(crate) fn apply_safe_area(world: &mut World, top: f32, right: f32, bottom: f32, left: f32) {
+    let insets = crate::launcher::SafeAreaInsets {
+        top: if top.is_finite() { top.max(0.0) } else { 0.0 },
+        right: if right.is_finite() { right.max(0.0) } else { 0.0 },
+        bottom: if bottom.is_finite() { bottom.max(0.0) } else { 0.0 },
+        left: if left.is_finite() { left.max(0.0) } else { 0.0 },
+    };
+    world.insert_resource(insets);
+    world.write_message(RequestRedraw);
+    if let Some(mut latch) = world.get_resource_mut::<IosRedrawLatch>() {
+        latch.request_redraw();
+    }
+}
+
 pub(crate) fn decode_touch_phase(phase: u8) -> Option<TouchPhase> {
     match phase {
         0 => Some(TouchPhase::Started),

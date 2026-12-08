@@ -6,7 +6,8 @@
 //! and drives Bevy through this C ABI.
 use std::{
     ffi::{CStr, c_char, c_void},
-    path::Path,
+    fs::File,
+    path::{Path, PathBuf},
     ptr::NonNull,
     sync::Arc,
 };
@@ -26,14 +27,15 @@ use raw_window_handle::{
 
 use super::{
     ios_bridge::{
-        IosRedrawLatch, IosWindowBridgePlugin, apply_resize, attach_raw_handle, decode_lifecycle,
-        decode_touch_phase, launch_config_for_hdp, push_back_action, push_focus, push_lifecycle,
-        push_text_input, push_touch,
+        IosRedrawLatch, IosWindowBridgePlugin, apply_resize, apply_safe_area, attach_raw_handle,
+        decode_lifecycle, decode_touch_phase, launch_config_for_hdp, push_back_action, push_focus,
+        push_lifecycle, push_text_input, push_touch,
     },
     redraw::HostWaker,
 };
 
 pub type HirakuIosWakeFn = extern "C" fn(*mut c_void);
+pub type HirakuIosPickHdpFn = extern "C" fn(*mut c_void, u8);
 
 struct SendWakeContext(*mut c_void);
 // SAFETY: Swift passes an unretained or retained object pointer whose wake
@@ -93,6 +95,7 @@ pub extern "C" fn hiraku_ios_create(
     hdp_path_utf8: *const c_char,
     wake_ctx: *mut c_void,
     wake_fn: Option<HirakuIosWakeFn>,
+    pick_hdp_fn: Option<HirakuIosPickHdpFn>,
 ) -> *mut HirakuIosApp {
     let Some(ui_view) = NonNull::new(ui_view) else {
         return std::ptr::null_mut();
@@ -105,7 +108,12 @@ pub extern "C" fn hiraku_ios_create(
     }
 
     let hdp_path = c_str_opt(hdp_path_utf8).map(Path::new);
-    let config = launch_config_for_hdp(hdp_path);
+    let launcher_mode = hdp_path.is_none();
+    let mut config = launch_config_for_hdp(hdp_path);
+    if launcher_mode {
+        config.defer_hdp_load = true;
+        config.window_title = "Hiraku".to_string();
+    }
     let asset_root = config.asset_root.clone();
     let window_title = config.window_title.clone();
 
@@ -156,6 +164,24 @@ pub extern "C" fn hiraku_ios_create(
     app.add_plugins(HirakuPluginGroup);
     app.add_plugins(crate::HirakuPresentationPlugin);
 
+    if launcher_mode {
+        let picker = pick_hdp_fn.map(|pick_fn| {
+            let ctx = SendWakeContext(wake_ctx);
+            Arc::new(move |intent: crate::launcher::PickerIntent| -> Result<(), String> {
+                let ctx = &ctx;
+                let raw = match intent {
+                    crate::launcher::PickerIntent::Open => 0u8,
+                    crate::launcher::PickerIntent::Import => 1u8,
+                };
+                pick_fn(ctx.0, raw);
+                Ok(())
+            }) as crate::launcher::PlatformPickerFn
+        });
+        app.insert_resource(crate::launcher::LauncherBridge::new(picker));
+        app.insert_resource(crate::launcher::AppStage::Launcher);
+        app.add_plugins(crate::launcher::HirakuLauncherPlugin);
+    }
+
     let wrapper = WindowWrapper::new(IosWindowHandle {
         ui_view,
         ui_view_controller,
@@ -199,6 +225,20 @@ pub extern "C" fn hiraku_ios_resize(
         return;
     };
     apply_resize(ios_app.app.world_mut(), width_px, height_px, scale_factor);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hiraku_ios_set_safe_area(
+    app: *mut HirakuIosApp,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
+) {
+    let Some(ios_app) = (unsafe { app.as_mut() }) else {
+        return;
+    };
+    apply_safe_area(ios_app.app.world_mut(), top, right, bottom, left);
 }
 
 /// Forwards a UIKit touch event in logical points (`touch.location(in: view)`).
@@ -261,6 +301,104 @@ pub extern "C" fn hiraku_ios_back(app: *mut HirakuIosApp) {
         return;
     };
     push_back_action(ios_app.app.world_mut());
+}
+
+/// Returns the HDP volume count (>= 1) for a valid main `.hdp` file, or `-1` on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn hiraku_ios_hdp_volume_count(path_utf8: *const c_char) -> i32 {
+    let Some(path) = c_str_opt(path_utf8) else {
+        return -1;
+    };
+    let Ok(mut file) = File::open(path) else {
+        return -1;
+    };
+    match hiraku_hdp::Archive::read_volume_count(&mut file) {
+        Ok(count) => i32::try_from(count).unwrap_or(-1),
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hiraku_ios_on_hdp_picked(
+    app: *mut HirakuIosApp,
+    intent: u8,
+    display_name_utf8: *const c_char,
+    volume_paths_utf8: *const *const c_char,
+    volume_count: u32,
+) {
+    let Some(ios_app) = (unsafe { app.as_mut() }) else {
+        return;
+    };
+    let intent = if intent == 1 {
+        crate::launcher::PickerIntent::Import
+    } else {
+        crate::launcher::PickerIntent::Open
+    };
+    let display_name = c_str_opt(display_name_utf8)
+        .unwrap_or("game.hdp")
+        .to_string();
+    let mut volumes = Vec::new();
+    if !volume_paths_utf8.is_null() {
+        for index in 0..volume_count as usize {
+            let ptr = unsafe { *volume_paths_utf8.add(index) };
+            if let Some(path) = c_str_opt(ptr) {
+                volumes.push(PathBuf::from(path));
+            }
+        }
+    }
+    let world = ios_app.app.world_mut();
+    if let Some(bridge) = world.get_resource::<crate::launcher::LauncherBridge>() {
+        if volumes.is_empty() {
+            bridge.push_result(crate::launcher::PickerResult::Error(
+                "No HDP volumes selected".to_string(),
+            ));
+        } else {
+            bridge.push_result(crate::launcher::PickerResult::Selected {
+                intent,
+                package: crate::launcher::PickedHdp::Paths {
+                    display_name,
+                    volumes,
+                },
+            });
+        }
+    }
+    world.write_message(bevy::window::RequestRedraw);
+    if let Some(mut latch) = world.get_resource_mut::<IosRedrawLatch>() {
+        latch.request_redraw();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hiraku_ios_on_hdp_pick_cancelled(app: *mut HirakuIosApp) {
+    let Some(ios_app) = (unsafe { app.as_mut() }) else {
+        return;
+    };
+    let world = ios_app.app.world_mut();
+    if let Some(bridge) = world.get_resource::<crate::launcher::LauncherBridge>() {
+        bridge.push_result(crate::launcher::PickerResult::Cancelled);
+    }
+    world.write_message(bevy::window::RequestRedraw);
+    if let Some(mut latch) = world.get_resource_mut::<IosRedrawLatch>() {
+        latch.request_redraw();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hiraku_ios_on_hdp_pick_error(app: *mut HirakuIosApp, message_utf8: *const c_char) {
+    let Some(ios_app) = (unsafe { app.as_mut() }) else {
+        return;
+    };
+    let message = c_str_opt(message_utf8)
+        .unwrap_or("Failed to select HDP package")
+        .to_string();
+    let world = ios_app.app.world_mut();
+    if let Some(bridge) = world.get_resource::<crate::launcher::LauncherBridge>() {
+        bridge.push_result(crate::launcher::PickerResult::Error(message));
+    }
+    world.write_message(bevy::window::RequestRedraw);
+    if let Some(mut latch) = world.get_resource_mut::<IosRedrawLatch>() {
+        latch.request_redraw();
+    }
 }
 
 /// Tears down the Bevy/Hiraku runtime and releases its Rust allocations.

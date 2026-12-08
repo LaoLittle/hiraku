@@ -36,7 +36,10 @@ mod runtime;
 mod slots;
 mod snapshots;
 mod user_settings;
-pub(crate) use runtime::{initialize_runtime_storage, poll_runtime_storage, storage_ready};
+pub(crate) use runtime::{
+    initialize_runtime_storage, initialize_runtime_storage_for_namespace, poll_runtime_storage,
+    storage_ready,
+};
 pub(crate) use slots::{revision as slots_revision, revision_at as slots_revision_at};
 pub(crate) use slots::has_save_thumbnail;
 pub(crate) use slots::{load_save_data, thumbnail_from_root, save_slot_exists, save_slot_error};
@@ -63,8 +66,25 @@ pub enum StorageError {
     SameSlot,
 }
 
+static ACTIVE_STORAGE_BASE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+pub(crate) fn set_storage_base_path(path: Option<PathBuf>) {
+    if let Ok(mut guard) = ACTIVE_STORAGE_BASE.write() {
+        *guard = path;
+    }
+}
+
+pub(crate) fn storage_base_path() -> PathBuf {
+    if let Ok(guard) = ACTIVE_STORAGE_BASE.read()
+        && let Some(path) = guard.as_ref()
+    {
+        return path.clone();
+    }
+    workspace_base_path()
+}
+
 pub(crate) fn save_root_path() -> PathBuf {
-    workspace_base_path().join(SAVE_ROOT)
+    storage_base_path().join(SAVE_ROOT)
 }
 
 fn save_storage(root: &Path) -> PlatformStorage {

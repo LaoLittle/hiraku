@@ -22,6 +22,8 @@ mod localization;
 pub(crate) mod settings;
 #[cfg(target_os = "android")]
 pub(crate) use platform::android_archive;
+#[cfg(target_os = "android")]
+pub use platform::{AndroidPickedPackage, open_android_hdp_picker, set_android_picker_handler};
 pub(crate) use platform::register_asset_source as register_platform_asset_source;
 pub(crate) use settings::LocalizationSettings;
 use settings::{SettingsFile, ensure_empty_data_map, settings_from_data, take_data_string};
@@ -63,6 +65,28 @@ pub(crate) fn workspace_base_path() -> PathBuf {
     {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     }
+}
+
+/// Reads optional launcher metadata (`name`, `icon`, `id`) from `settings.hson` inside an archive.
+pub fn read_hdp_metadata(archive: &Archive) -> settings::HdpMetadata {
+    let Ok(bytes) = archive.read_file("settings.hson") else {
+        return settings::HdpMetadata::default();
+    };
+    let Ok(source) = String::from_utf8(bytes) else {
+        return settings::HdpMetadata::default();
+    };
+    settings::parse_metadata(&source)
+}
+
+/// Reads an icon file declared in `settings.hson` from an archive, returning `None` if absent.
+pub fn read_hdp_icon(archive: &Archive, icon_path: &str) -> Option<Vec<u8>> {
+    let normalized = normalize_relative_path(Path::new(icon_path))
+        .to_string_lossy()
+        .replace('\\', "/");
+    if normalized.is_empty() {
+        return None;
+    }
+    archive.read_file(&normalized).ok()
 }
 
 #[derive(Resource, Clone)]

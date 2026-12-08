@@ -11,18 +11,27 @@ private func hirakuWakeTrampoline(_ ctx: UnsafeMutableRawPointer?) {
     }
 }
 
+private func hirakuPickHdpTrampoline(_ ctx: UnsafeMutableRawPointer?, _ intent: UInt8) {
+    guard let ctx else { return }
+    let controller = Unmanaged<GameViewController>.fromOpaque(ctx).takeUnretainedValue()
+    DispatchQueue.main.async { [weak controller] in
+        controller?.presentHdpPicker(intent: intent)
+    }
+}
+
 final class GameViewController: UIViewController, UIDocumentPickerDelegate {
+    private enum PickerStep {
+        case mainFile(intent: UInt8)
+        case continuationFolder(intent: UInt8, mainName: String, volumeCount: Int)
+    }
+
     private var metalView: MetalView?
     private var displayLink: CADisplayLink?
     private var rustApp: OpaquePointer?
     private var isBackgrounded = false
     private var pendingIncomingURL: URL?
     private var activeSecurityScopedURL: URL?
-
-    private let launcherStack = UIStackView()
-    private let localPackagesStack = UIStackView()
-    private let statusLabel = UILabel()
-    private let pickButton = UIButton(type: .system)
+    private var activePickerStep: PickerStep?
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
@@ -32,7 +41,6 @@ final class GameViewController: UIViewController, UIDocumentPickerDelegate {
         super.viewDidLoad()
         view.backgroundColor = .black
         configureAudioSession()
-        buildLauncherUI()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -40,10 +48,15 @@ final class GameViewController: UIViewController, UIDocumentPickerDelegate {
         if rustApp != nil { return }
         if let incoming = pendingIncomingURL {
             pendingIncomingURL = nil
-            launchSelectedURL(incoming)
+            launchIncomingURL(incoming)
             return
         }
-        refreshLauncher(message: "Select an .hdp package to launch.")
+        startEngine(hdpURL: nil)
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        forwardSafeAreaInsets()
     }
 
     deinit {
@@ -73,100 +86,31 @@ final class GameViewController: UIViewController, UIDocumentPickerDelegate {
         }
     }
 
-    private func buildLauncherUI() {
-        launcherStack.axis = .vertical
-        launcherStack.alignment = .center
-        launcherStack.spacing = 14
-        launcherStack.translatesAutoresizingMaskIntoConstraints = false
-        launcherStack.isHidden = true
-
-        let titleLabel = UILabel()
-        titleLabel.text = "Hiraku"
-        titleLabel.textColor = .white
-        titleLabel.font = .systemFont(ofSize: 28, weight: .semibold)
-
-        statusLabel.textColor = UIColor(white: 0.78, alpha: 1)
-        statusLabel.font = .systemFont(ofSize: 15)
-        statusLabel.numberOfLines = 0
-        statusLabel.textAlignment = .center
-
-        localPackagesStack.axis = .vertical
-        localPackagesStack.alignment = .fill
-        localPackagesStack.spacing = 10
-
-        var config = UIButton.Configuration.filled()
-        config.title = "Choose .hdp from Files..."
-        config.cornerStyle = .medium
-        pickButton.configuration = config
-        pickButton.addTarget(self, action: #selector(openDocumentPicker), for: .touchUpInside)
-
-        launcherStack.addArrangedSubview(titleLabel)
-        launcherStack.addArrangedSubview(statusLabel)
-        launcherStack.addArrangedSubview(localPackagesStack)
-        launcherStack.addArrangedSubview(pickButton)
-
-        view.addSubview(launcherStack)
-        NSLayoutConstraint.activate([
-            launcherStack.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
-            launcherStack.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor),
-            launcherStack.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 32),
-            launcherStack.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -32),
-        ])
-    }
-
     private func documentsDirectory() -> URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
-    private func discoverLocalHdps() -> [URL] {
-        let docs = documentsDirectory()
-        var found: [URL] = []
-        let defaultMain = docs.appendingPathComponent("assets/main.hdp")
-        if FileManager.default.fileExists(atPath: defaultMain.path) {
-            found.append(defaultMain)
-        }
-        if let entries = try? FileManager.default.contentsOfDirectory(
-            at: docs,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) {
-            let topLevel = entries
-                .filter { $0.pathExtension.lowercased() == "hdp" }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            found.append(contentsOf: topLevel)
-        }
-        return found
+    private func forwardSafeAreaInsets() {
+        guard let app = rustApp else { return }
+        let insets = view.safeAreaInsets
+        hiraku_ios_set_safe_area(
+            app,
+            Float(insets.top),
+            Float(insets.right),
+            Float(insets.bottom),
+            Float(insets.left)
+        )
+        wakeDisplayLink()
     }
 
-    private func refreshLauncher(message: String) {
-        statusLabel.text = message
-        for subview in localPackagesStack.arrangedSubviews {
-            localPackagesStack.removeArrangedSubview(subview)
-            subview.removeFromSuperview()
+    private func replaceSecurityScopedURL(_ url: URL?) {
+        if let previous = activeSecurityScopedURL {
+            previous.stopAccessingSecurityScopedResource()
+            activeSecurityScopedURL = nil
         }
-        for url in discoverLocalHdps() {
-            var config = UIButton.Configuration.tinted()
-            config.title = url.lastPathComponent
-            config.cornerStyle = .medium
-            let button = UIButton(configuration: config, primaryAction: UIAction { [weak self] _ in
-                self?.launchSelectedURL(url)
-            })
-            localPackagesStack.addArrangedSubview(button)
+        if let url, url.startAccessingSecurityScopedResource() {
+            activeSecurityScopedURL = url
         }
-        localPackagesStack.isHidden = localPackagesStack.arrangedSubviews.isEmpty
-        launcherStack.isHidden = false
-    }
-
-    @objc private func openDocumentPicker() {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.data], asCopy: false)
-        picker.delegate = self
-        picker.allowsMultipleSelection = false
-        present(picker, animated: true)
-    }
-
-    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        guard let url = urls.first else { return }
-        launchSelectedURL(url)
     }
 
     func handleIncomingURL(_ url: URL) {
@@ -174,26 +118,156 @@ final class GameViewController: UIViewController, UIDocumentPickerDelegate {
             pendingIncomingURL = url
             return
         }
-        launchSelectedURL(url)
+        launchIncomingURL(url)
     }
 
-    private func launchSelectedURL(_ url: URL) {
+    private func launchIncomingURL(_ url: URL) {
         guard url.pathExtension.lowercased() == "hdp" else {
-            refreshLauncher(message: "Please select a valid .hdp package file.")
+            if let app = rustApp {
+                reportPickError(app: app, message: "Please select a main .hdp package file.")
+            }
             return
         }
-        if rustApp != nil {
-            teardownEngine()
+        if rustApp == nil {
+            replaceSecurityScopedURL(url)
+            startEngine(hdpURL: url)
+            return
         }
-        if url.startAccessingSecurityScopedResource() {
-            activeSecurityScopedURL = url
-        }
-        startEngine(hdpURL: url)
+        handlePickedMainFile(url: url, intent: UInt8(HIRAKU_PICK_OPEN))
     }
 
-    private func startEngine(hdpURL: URL) {
-        launcherStack.isHidden = true
+    func presentHdpPicker(intent: UInt8) {
+        activePickerStep = .mainFile(intent: intent)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.data], asCopy: false)
+        picker.delegate = self
+        picker.allowsMultipleSelection = false
+        present(picker, animated: true)
+    }
 
+    private func presentFolderPicker(intent: UInt8, mainName: String, volumeCount: Int) {
+        activePickerStep = .continuationFolder(intent: intent, mainName: mainName, volumeCount: volumeCount)
+        let alert = UIAlertController(
+            title: "Multi-Volume Package",
+            message: "\(mainName) has \(volumeCount) volumes. Select the folder containing \(mainName) and its continuation volumes (.001, .002, ...).",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in
+            self?.activePickerStep = nil
+            if let app = self?.rustApp {
+                hiraku_ios_on_hdp_pick_cancelled(app)
+                self?.wakeDisplayLink()
+            }
+        })
+        alert.addAction(UIAlertAction(title: "Select Folder", style: .default) { [weak self] _ in
+            guard let self else { return }
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.folder], asCopy: false)
+            picker.delegate = self
+            picker.allowsMultipleSelection = false
+            self.present(picker, animated: true)
+        })
+        present(alert, animated: true)
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        activePickerStep = nil
+        if let app = rustApp {
+            hiraku_ios_on_hdp_pick_cancelled(app)
+            wakeDisplayLink()
+        }
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first, let step = activePickerStep else {
+            activePickerStep = nil
+            if let app = rustApp {
+                hiraku_ios_on_hdp_pick_cancelled(app)
+                wakeDisplayLink()
+            }
+            return
+        }
+        activePickerStep = nil
+
+        switch step {
+        case .mainFile(let intent):
+            handlePickedMainFile(url: url, intent: intent)
+        case .continuationFolder(let intent, let mainName, let volumeCount):
+            handlePickedFolder(folderURL: url, intent: intent, mainName: mainName, volumeCount: volumeCount)
+        }
+    }
+
+    private func handlePickedMainFile(url: URL, intent: UInt8) {
+        guard let app = rustApp else { return }
+        let mainName = url.lastPathComponent
+        guard mainName.lowercased().hasSuffix(".hdp") else {
+            reportPickError(app: app, message: "Select the main .hdp file, not a continuation volume.")
+            return
+        }
+
+        let accessed = url.startAccessingSecurityScopedResource()
+        let count = Int(url.path.withCString { hiraku_ios_hdp_volume_count($0) })
+        if count <= 0 {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+            reportPickError(app: app, message: "Selected file is not a valid HDP main volume.")
+            return
+        }
+
+        if count == 1 {
+            if let previous = activeSecurityScopedURL, previous != url {
+                previous.stopAccessingSecurityScopedResource()
+            }
+            activeSecurityScopedURL = accessed ? url : nil
+            deliverPickedVolumes(app: app, intent: intent, displayName: mainName, paths: [url.path])
+        } else {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+            presentFolderPicker(intent: intent, mainName: mainName, volumeCount: count)
+        }
+    }
+
+    private func handlePickedFolder(folderURL: URL, intent: UInt8, mainName: String, volumeCount: Int) {
+        guard let app = rustApp else { return }
+        replaceSecurityScopedURL(folderURL)
+
+        var paths: [String] = []
+        paths.reserveCapacity(volumeCount)
+        for index in 0..<volumeCount {
+            let fileName = index == 0 ? mainName : String(format: "%@.%03d", mainName, index)
+            let fileURL = folderURL.appendingPathComponent(fileName)
+            guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                reportPickError(app: app, message: "Missing volume in selected folder: \(fileName)")
+                return
+            }
+            paths.append(fileURL.path)
+        }
+
+        deliverPickedVolumes(app: app, intent: intent, displayName: mainName, paths: paths)
+    }
+
+    private func deliverPickedVolumes(app: OpaquePointer, intent: UInt8, displayName: String, paths: [String]) {
+        let duplicated = paths.map { strdup($0) }
+        defer { duplicated.forEach { if let p = $0 { free(p) } } }
+        let constPtrs: [UnsafePointer<CChar>?] = duplicated.map { $0.map { UnsafePointer($0) } }
+        displayName.withCString { nameCStr in
+            constPtrs.withUnsafeBufferPointer { buf in
+                hiraku_ios_on_hdp_picked(
+                    app,
+                    intent,
+                    nameCStr,
+                    buf.baseAddress,
+                    UInt32(paths.count)
+                )
+            }
+        }
+        wakeDisplayLink()
+    }
+
+    private func reportPickError(app: OpaquePointer, message: String) {
+        message.withCString { cstr in
+            hiraku_ios_on_hdp_pick_error(app, cstr)
+        }
+        wakeDisplayLink()
+    }
+
+    private func startEngine(hdpURL: URL?) {
         let metal = MetalView(frame: view.bounds)
         metal.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.insertSubview(metal, at: 0)
@@ -202,36 +276,52 @@ final class GameViewController: UIViewController, UIDocumentPickerDelegate {
 
         let metrics = metal.currentDrawableMetrics()
         let dataDir = documentsDirectory().path
-        let hdpPath = hdpURL.path
         let viewPtr = Unmanaged.passUnretained(metal).toOpaque()
         let vcPtr = Unmanaged.passUnretained(self).toOpaque()
 
-        let created = dataDir.withCString { dataDirCStr in
-            hdpPath.withCString { hdpCStr in
-                hiraku_ios_create(
+        let created: OpaquePointer? = dataDir.withCString { dataDirCStr in
+            if let hdpPath = hdpURL?.path {
+                return hdpPath.withCString { hdpCStr in
+                    hiraku_ios_create(
+                        viewPtr,
+                        vcPtr,
+                        metrics.widthPx,
+                        metrics.heightPx,
+                        metrics.scale,
+                        dataDirCStr,
+                        hdpCStr,
+                        vcPtr,
+                        hirakuWakeTrampoline,
+                        hirakuPickHdpTrampoline
+                    )
+                }
+            } else {
+                return hiraku_ios_create(
                     viewPtr,
                     vcPtr,
                     metrics.widthPx,
                     metrics.heightPx,
                     metrics.scale,
                     dataDirCStr,
-                    hdpCStr,
+                    nil,
                     vcPtr,
-                    hirakuWakeTrampoline
+                    hirakuWakeTrampoline,
+                    hirakuPickHdpTrampoline
                 )
             }
         }
 
         guard let created else {
             teardownEngine()
-            refreshLauncher(message: "Failed to initialize Hiraku Metal runtime.")
             return
         }
         self.rustApp = created
+        forwardSafeAreaInsets()
 
         metal.onLayoutChange = { [weak self] widthPx, heightPx, scale in
             guard let self, let app = self.rustApp else { return }
             hiraku_ios_resize(app, widthPx, heightPx, scale)
+            self.forwardSafeAreaInsets()
             self.wakeDisplayLink()
         }
         metal.onTouch = { [weak self] id, phase, x, y in
@@ -253,10 +343,7 @@ final class GameViewController: UIViewController, UIDocumentPickerDelegate {
             hiraku_ios_destroy(app)
             rustApp = nil
         }
-        if let scoped = activeSecurityScopedURL {
-            scoped.stopAccessingSecurityScopedResource()
-            activeSecurityScopedURL = nil
-        }
+        replaceSecurityScopedURL(nil)
         metalView?.removeFromSuperview()
         metalView = nil
     }

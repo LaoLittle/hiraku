@@ -26,6 +26,58 @@ use event_listener::Event;
 use futures_lite::stream;
 use hiraku_hdp::Archive;
 
+#[derive(Debug)]
+pub struct AndroidPickedPackage {
+    pub display_name: String,
+    pub files: Vec<std::fs::File>,
+}
+
+type LauncherPickerHandler =
+    std::sync::Arc<dyn Fn(Result<AndroidPickedPackage, String>) + Send + Sync>;
+
+fn launcher_picker_slot() -> &'static std::sync::Mutex<Option<LauncherPickerHandler>> {
+    static SLOT: OnceLock<std::sync::Mutex<Option<LauncherPickerHandler>>> = OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+pub fn set_android_picker_handler(
+    handler: Option<std::sync::Arc<dyn Fn(Result<AndroidPickedPackage, String>) + Send + Sync>>,
+) {
+    if let Ok(mut guard) = launcher_picker_slot().lock() {
+        *guard = handler;
+    }
+}
+
+pub fn open_android_hdp_picker() -> Result<(), String> {
+    let application = app().map_err(|error| error.to_string())?;
+    let vm = unsafe { jni::JavaVM::from_raw(application.vm_as_ptr().cast()) };
+    vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let activity = unsafe {
+            jni::objects::JObject::from_raw(env, application.activity_as_ptr().cast())
+        };
+        env.call_method(
+            &activity,
+            jni::jni_str!("selectHdpPackage"),
+            jni::jni_sig!("()V"),
+            &[],
+        )?;
+        Ok(())
+    })
+    .map_err(|error| format!("failed to open Android HDP picker: {error}"))
+}
+
+fn dispatch_launcher_picker(result: Result<AndroidPickedPackage, String>) -> bool {
+    let handler = launcher_picker_slot()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let Some(handler) = handler else {
+        return false;
+    };
+    handler(result);
+    true
+}
+
 struct SelectedPackage {
     archive: Archive,
     main: std::fs::File,
@@ -328,38 +380,94 @@ pub(crate) extern "system" fn Java_org_hiraku_app_HdpPicker_volumeCount(
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+fn install_descriptors<'local>(
+    env: &mut jni::Env<'local>,
+    display_name: String,
+    descriptors: jni::objects::JIntArray<'local>,
+) -> jni::errors::Result<jni::objects::JString<'local>> {
+    let mut raw = vec![0; descriptors.len(env)?];
+    descriptors.get_region(env, 0, &mut raw)?;
+    let files_result = raw
+        .into_iter()
+        .map(duplicate_descriptor)
+        .map(|result| result.map(std::fs::File::from))
+        .collect::<io::Result<Vec<_>>>();
+    let files = match files_result {
+        Ok(files) if !files.is_empty() => files,
+        Ok(_) => return env.new_string("No HDP volumes provided"),
+        Err(error) => return env.new_string(error.to_string()),
+    };
+
+    if launcher_picker_slot()
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.is_some())
+    {
+        // Validate the HDP header/volumes before accepting so the picker can display
+        // an error toast and let the user retry if a volume is corrupt or mismatched.
+        let cloned = files
+            .iter()
+            .map(std::fs::File::try_clone)
+            .collect::<io::Result<Vec<_>>>();
+        match cloned
+            .map_err(hiraku_hdp::HdpError::Io)
+            .and_then(Archive::open_volume_files)
+        {
+            Ok(_) => {
+                dispatch_launcher_picker(Ok(AndroidPickedPackage {
+                    display_name,
+                    files,
+                }));
+                return Ok(jni::objects::JString::null());
+            }
+            Err(error) => return env.new_string(error.to_string()),
+        }
+    }
+
+    let result = (|| -> Result<SelectedPackage, hiraku_hdp::HdpError> {
+        let main = files
+            .first()
+            .ok_or(hiraku_hdp::HdpError::MissingVolume(0))?
+            .try_clone()?;
+        let archive = Archive::open_volume_files(files)?;
+        Ok(SelectedPackage { archive, main })
+    })();
+    match result {
+        Ok(package) => {
+            if selection().result.set(Ok(package)).is_err() {
+                return env.new_string("An HDP package is already selected");
+            }
+            selection().changed.notify(usize::MAX);
+            Ok(jni::objects::JString::null())
+        }
+        Err(error) => env.new_string(error.to_string()),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub(crate) extern "system" fn Java_org_hiraku_app_HdpPicker_install<'local>(
     mut env: jni::EnvUnowned<'local>,
     _class: jni::objects::JClass<'local>,
     descriptors: jni::objects::JIntArray<'local>,
 ) -> jni::objects::JString<'local> {
-    env.with_env(|env| -> jni::errors::Result<jni::objects::JString<'_>> {
-        let mut raw = vec![0; descriptors.len(env)?];
-        descriptors.get_region(env, 0, &mut raw)?;
-        let result = (|| -> Result<SelectedPackage, hiraku_hdp::HdpError> {
-            let files = raw
-                .into_iter()
-                .map(duplicate_descriptor)
-                .map(|result| result.map(std::fs::File::from))
-                .collect::<io::Result<Vec<_>>>()?;
-            let main = files
-                .first()
-                .ok_or(hiraku_hdp::HdpError::MissingVolume(0))?
-                .try_clone()?;
-            let archive = Archive::open_volume_files(files)?;
-            Ok(SelectedPackage { archive, main })
-        })();
-        match result {
-            Ok(package) => {
-                if selection().result.set(Ok(package)).is_err() {
-                    return env.new_string("An HDP package is already selected");
-                }
-                selection().changed.notify(usize::MAX);
-                Ok(jni::objects::JString::null())
-            }
-            Err(error) => env.new_string(error.to_string()),
-        }
+    env.with_env(|env| install_descriptors(env, "main.hdp".to_string(), descriptors))
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "system" fn Java_org_hiraku_app_HdpPicker_installNamed<'local>(
+    mut env: jni::EnvUnowned<'local>,
+    _class: jni::objects::JClass<'local>,
+    name: jni::objects::JString<'local>,
+    descriptors: jni::objects::JIntArray<'local>,
+) -> jni::objects::JString<'local> {
+    env.with_env(|env| {
+        let display_name = name
+            .try_to_string(env)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "main.hdp".to_string());
+        install_descriptors(env, display_name, descriptors)
     })
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
@@ -370,6 +478,9 @@ pub(crate) extern "system" fn Java_org_hiraku_app_HdpPicker_cancel(
     _class: jni::objects::JClass<'_>,
 ) {
     env.with_env(|_| -> jni::errors::Result<()> {
+        if dispatch_launcher_picker(Err("cancelled".into())) {
+            return Ok(());
+        }
         let _ = selection()
             .result
             .set(Err("HDP selection was cancelled".into()));

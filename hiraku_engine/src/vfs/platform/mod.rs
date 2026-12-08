@@ -17,6 +17,9 @@ pub(crate) fn android_archive(path: &Path) -> Option<hiraku_hdp::Archive> {
     android::selected_archive(path)
 }
 
+#[cfg(target_os = "android")]
+pub use android::{AndroidPickedPackage, open_android_hdp_picker, set_android_picker_handler};
+
 pub(super) fn exists(root: &Path, path: &Path) -> bool {
     #[cfg(target_os = "android")]
     return android::read(root, path).is_ok();

@@ -18,6 +18,7 @@ const PRESENTATION_LAYER: usize = 31;
 
 mod display;
 mod gamepad;
+pub mod launcher;
 mod mouse_shortcuts;
 mod platform;
 mod shortcuts;
@@ -58,17 +59,18 @@ impl Plugin for HirakuPresentationPlugin {
         .add_plugins(text_input::HirakuTextInputPlugin)
         .init_resource::<shortcuts::CanvasMouse>()
         .init_resource::<hiraku_engine::input::shortcut::ClickModifiers>()
-        .add_systems(First, shortcuts::flush.in_set(hiraku_engine::input::HirakuHostInput))
+        .add_systems(First, shortcuts::flush.in_set(hiraku_engine::input::HirakuHostInput).run_if(launcher::in_game))
         .add_systems(PreUpdate, shortcuts::collect.after(bevy::input::InputSystems)
-            .before(bridge_host_actions).before(bevy::picking::PickingSystems::Hover))
-        .add_systems(Last, shortcuts::wake)
+            .before(bridge_host_actions).before(bevy::picking::PickingSystems::Hover).run_if(launcher::in_game))
+        .add_systems(Last, shortcuts::wake.run_if(launcher::in_game))
         .add_systems(Update, present_hiraku_canvas)
         .add_systems(Last, display::pointer.run_if(resource_exists::<hiraku_engine::UserSettings>))
         .add_systems(PreUpdate, touch_capability::update.run_if(resource_exists::<hiraku_engine::UserSettings>))
-        .add_systems(First, touch::forward.in_set(hiraku_engine::input::HirakuHostInput))
+        .add_systems(First, touch::forward.in_set(hiraku_engine::input::HirakuHostInput).run_if(launcher::in_game))
         .add_systems(PreUpdate, (bridge_host_actions, bridge_device_presses)
             .chain().in_set(hiraku_engine::input::HirakuHostInput)
-            .after(bevy::input::InputSystems))
+            .after(bevy::input::InputSystems)
+            .run_if(launcher::in_game))
         .add_systems(
             Update,
             display::apply_preferences.run_if(resource_exists::<hiraku_engine::UserSettings>),
@@ -81,6 +83,22 @@ impl Plugin for HirakuPresentationPlugin {
 
 pub fn run_app(config: RuntimeLaunchConfig) -> AppExit {
     build_app(config).run()
+}
+
+pub fn run_launcher() -> AppExit {
+    build_launcher_app().run()
+}
+
+pub fn build_launcher_app() -> App {
+    let config = RuntimeLaunchConfig {
+        defer_hdp_load: true,
+        window_title: "Hiraku".to_string(),
+        ..RuntimeLaunchConfig::default()
+    };
+    let mut app = build_app(config);
+    app.insert_resource(launcher::AppStage::Launcher);
+    app.add_plugins(launcher::HirakuLauncherPlugin);
+    app
 }
 
 pub fn build_app(config: RuntimeLaunchConfig) -> App {
@@ -470,9 +488,7 @@ fn android_exit(mut exit_reader: MessageReader<AppExit>) {
 #[cfg(target_os = "android")]
 #[bevy_main]
 pub fn main() {
-    let config = RuntimeLaunchConfig::default();
-
-    let mut app = build_app(config);
+    let mut app = build_launcher_app();
 
     app.insert_resource(bevy::winit::WinitSettings::mobile());
 
