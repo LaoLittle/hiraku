@@ -21,6 +21,7 @@ members = [
     "hiraku_text",
     "hiraku_worker"
 ]
+exclude = ["patches/wgpu-hal"]
 
 [workspace.package]
 version = "0.1.8"
@@ -115,3 +116,6 @@ opt-level = 3
 
 [profile.release.package.basis-universal-sys]
 opt-level = 3
+
+[patch.crates-io]
+wgpu-hal = { path = "patches/wgpu-hal" }
