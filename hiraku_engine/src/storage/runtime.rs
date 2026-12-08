@@ -2,8 +2,12 @@ use bevy::prelude::*;
 use hiraku_storage::RuntimeStorageStatus;
 
 pub(crate) fn initialize_runtime_storage(config: Res<crate::RuntimeLaunchConfig>) {
+    initialize_runtime_storage_for_namespace(&config.storage_namespace);
+}
+
+pub(crate) fn initialize_runtime_storage_for_namespace(namespace: &str) {
     hiraku_storage::initialize_runtime(
-        &config.storage_namespace,
+        namespace,
         vec![
             super::save_storage(&super::save_root_path()),
             super::user_settings::settings_storage(),

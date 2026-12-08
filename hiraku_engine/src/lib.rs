@@ -286,11 +286,19 @@ use script::{story::{ScriptResponseMessage, ScriptRuntimeState, StoryRuntime}};
 use state::SceneSharedState;
 use vfs::{HDP_SOURCE_ID, HdpArchiveStore, VfsResource, hdp_asset_source_builder};
 
+pub use vfs::settings::HdpMetadata;
+pub use vfs::{read_hdp_icon, read_hdp_metadata};
+#[cfg(target_os = "android")]
+pub use vfs::{AndroidPickedPackage, open_android_hdp_picker, set_android_picker_handler};
+
 #[derive(Clone, Debug, Resource)]
 pub struct RuntimeLaunchConfig {
     /// Where runtime content is loaded from. Packaged games normally use HDP,
     /// while examples and development tools can read an ordinary directory.
     pub asset_mode: RuntimeAssetMode,
+    /// When `true` in `RuntimeAssetMode::Hdp`, the engine waits until the host
+    /// calls [`publish_hdp_archive`] instead of immediately loading `main.hdp`.
+    pub defer_hdp_load: bool,
     pub asset_root: String,
     pub settings_path: String,
     pub default_startup_script: String,
@@ -328,6 +336,7 @@ impl Default for RuntimeLaunchConfig {
     fn default() -> Self {
         Self {
             asset_mode: RuntimeAssetMode::Hdp,
+            defer_hdp_load: false,
             asset_root: vfs::DEFAULT_ASSET_ROOT.to_string(),
             settings_path: vfs::DEFAULT_SETTINGS_PATH.to_string(),
             default_startup_script: vfs::DEFAULT_STARTUP_SCRIPT.to_string(),
@@ -496,7 +505,11 @@ impl Plugin for HirakuPlugin {
                 .after(input::HirakuHostInput)
                 .before(bevy::picking::PickingSystems::Input))
             .add_systems(First, storage::poll_runtime_storage)
-            .add_systems(PreStartup, storage::initialize_runtime_storage)
+            .add_systems(
+                PreStartup,
+                storage::initialize_runtime_storage
+                    .run_if(|config: Res<RuntimeLaunchConfig>| !config.defer_hdp_load),
+            )
             .add_systems(Last, (input::cleanup_touch_pointers, input::request_input_redraw))
             .add_systems(Update, stream_requested_hdp_volumes
                 .before(prepare_project_canvas)
@@ -516,11 +529,42 @@ impl Plugin for HirakuPlugin {
             .configure_sets(PostUpdate, HirakuRuntimeSystems.run_if(runtime_initialized));
         register_runtime_frame(app);
 
-        if app.world().resource::<RuntimeLaunchConfig>().asset_mode == RuntimeAssetMode::Hdp {
+        if app.world().resource::<RuntimeLaunchConfig>().asset_mode == RuntimeAssetMode::Hdp
+            && !app.world().resource::<RuntimeLaunchConfig>().defer_hdp_load
+        {
             let archive = app.world().resource::<AssetServer>().load(archive_path);
             app.insert_resource(HdpArchiveHandle(archive));
         }
     }
+}
+
+/// Publishes an already-opened HDP archive into a deferred runtime so the engine
+/// initializes storage, project canvas, scripts, and presentation.
+pub fn publish_hdp_archive(
+    world: &mut World,
+    archive: Arc<hiraku_hdp::Archive>,
+    archive_path: std::path::PathBuf,
+    storage_namespace: Option<String>,
+    storage_root: Option<std::path::PathBuf>,
+) -> Result<(), String> {
+    if let Some(root) = storage_root {
+        let _ = std::fs::create_dir_all(&root);
+        storage::set_storage_base_path(Some(root));
+    }
+    let namespace = {
+        let mut config = world.resource_mut::<RuntimeLaunchConfig>();
+        if let Some(ns) = storage_namespace {
+            config.storage_namespace = ns;
+        }
+        config.storage_namespace.clone()
+    };
+    storage::initialize_runtime_storage_for_namespace(&namespace);
+    let store = world.resource::<HdpArchiveStore>().clone();
+    store
+        .publish(archive, archive_path)
+        .map_err(|_| "an HDP archive is already loaded".to_string())?;
+    world.write_message(bevy::window::RequestRedraw);
+    Ok(())
 }
 
 fn register_runtime_frame(app: &mut App) {

@@ -7,8 +7,22 @@ pub(super) struct BootSection {
     pub(super) startup: Option<String>,
 }
 
+/// Optional launcher metadata declared in `settings.hson`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HdpMetadata {
+    pub name: Option<String>,
+    pub icon: Option<String>,
+    pub id: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct SettingsFile {
+    #[allow(dead_code)]
+    pub(super) name: Option<String>,
+    #[allow(dead_code)]
+    pub(super) icon: Option<String>,
+    #[allow(dead_code)]
+    pub(super) id: Option<String>,
     pub(super) canvas_size: Option<[u32; 2]>,
     pub(super) keyboard_focus: bool,
     pub(super) gamepad_navigation: Option<crate::input::HirakuGamepadNavigation>,
@@ -145,6 +159,9 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
             Some(settings)
         }
     };
+    let name = take_data_string(&mut data, "name", path)?;
+    let icon = take_data_string(&mut data, "icon", path)?;
+    let id = take_data_string(&mut data, "id", path)?;
     let user_preferences = take_data_map(&mut data, "userPreferences", path)?.unwrap_or_default();
     let startup = take_data_string(&mut data, "startup", path)?;
     let _backgrounds_dir = take_data_string(&mut data, "backgroundsDir", path)?;
@@ -210,6 +227,9 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
 
     ensure_empty_data_map(data, path, "settings")?;
     Ok(SettingsFile {
+        name,
+        icon,
+        id,
         canvas_size,
         keyboard_focus,
         gamepad_navigation,
@@ -266,6 +286,24 @@ pub(super) fn ensure_empty_data_map(
         path,
         format!("unknown {section} setting(s): {keys}"),
     ))
+}
+
+pub(crate) fn parse_metadata(source: &str) -> HdpMetadata {
+    let Ok(mut data) = hiraku_script::hson::from_str::<HsonMap>(source) else {
+        return HdpMetadata::default();
+    };
+    let take = |map: &mut HsonMap, key: &str| match map.remove(key) {
+        Some(hiraku_script::hson::HsonValue::String(value)) => {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    };
+    HdpMetadata {
+        name: take(&mut data, "name"),
+        icon: take(&mut data, "icon"),
+        id: take(&mut data, "id"),
+    }
 }
 
 #[cfg(test)]
@@ -334,5 +372,23 @@ mod tests {
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn launcher_metadata_fields_are_accepted_in_settings() {
+        let source = r#".{ name: "ATRI -My Dear Moments-", icon: "ui/icon.png", id: "atri" }"#;
+        let parsed = settings_from_data(hiraku_script::hson::from_str(source).unwrap(), "settings.hson").unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("ATRI -My Dear Moments-"));
+        assert_eq!(parsed.icon.as_deref(), Some("ui/icon.png"));
+        assert_eq!(parsed.id.as_deref(), Some("atri"));
+        let meta = parse_metadata(source);
+        assert_eq!(
+            meta,
+            HdpMetadata {
+                name: Some("ATRI -My Dear Moments-".into()),
+                icon: Some("ui/icon.png".into()),
+                id: Some("atri".into()),
+            }
+        );
     }
 }

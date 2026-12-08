@@ -15,7 +15,7 @@ class HdpPicker(private val activity: Activity) {
         private const val MAIN = 0x4844
         private const val DIRECTORY = 0x4845
         @JvmStatic private external fun volumeCount(fd: Int): Int
-        @JvmStatic private external fun install(descriptors: IntArray): String?
+        @JvmStatic private external fun installNamed(name: String, descriptors: IntArray): String?
         @JvmStatic private external fun cancel()
     }
 
@@ -41,7 +41,6 @@ class HdpPicker(private val activity: Activity) {
         if (result != Activity.RESULT_OK || uri == null) {
             showing = false
             cancel()
-            activity.finish()
             return true
         }
         try {
@@ -108,7 +107,7 @@ class HdpPicker(private val activity: Activity) {
                 if (uri == null) throw IOException("Missing continuation volume: $name")
                 openDescriptor(uri).also { opened.add(it) }.fd
             }
-            install(descriptors)?.let { throw IOException(it) }
+            installNamed(mainName, descriptors)?.let { throw IOException(it) }
             showing = false
         } finally {
             opened.forEach { it.close() }

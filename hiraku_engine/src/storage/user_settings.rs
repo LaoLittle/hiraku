@@ -6,7 +6,7 @@ use hiraku_storage::BufferedStorage as PlatformStorage;
 use serde::{Deserialize, Serialize};
 
 use super::StorageError;
-use crate::vfs::workspace_base_path;
+use super::storage_base_path;
 
 const USER_SETTINGS_PATH: &str = "hiraku.hson";
 const USER_SETTINGS_KEY: &str = "hiraku";
@@ -367,7 +367,7 @@ pub(crate) fn write_user_settings(settings: &UserSettings) -> Result<(), Storage
 
 pub(super) fn settings_storage() -> PlatformStorage {
     PlatformStorage::new(
-        workspace_base_path().join("config"),
+        storage_base_path().join("config"),
         "hiraku.config",
         "hson",
     )
