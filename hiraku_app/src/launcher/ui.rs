@@ -344,114 +344,91 @@ fn build_launcher_content(
     insets: SafeAreaInsets,
     content_size: Vec2,
 ) {
-    // 1. Header bar: top-right "Open" and "Import" buttons with Lucide icons
-    let header = commands
-        .spawn((
-            Node {
-                width: percent(100.0),
-                min_height: px(64.0),
-                padding: UiRect::axes(px(24.0), px(12.0)),
-                flex_direction: FlexDirection::Row,
-                justify_content: JustifyContent::FlexEnd,
-                align_items: AlignItems::Center,
-                border: UiRect::bottom(px(1.0)),
-                flex_shrink: 0.0,
-                ..default()
-            },
-            BackgroundColor(BG_HEADER),
-            BorderColor::all(BORDER_SUBTLE),
-        ))
-        .id();
-
-    let actions_row = commands
-        .spawn(Node {
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            column_gap: px(10.0),
-            ..default()
-        })
-        .id();
-
-    let open_btn = spawn_header_button(
-        commands,
-        icons.external_link.clone(),
-        "Open",
-        BG_BUTTON,
-        BG_BUTTON_HOVER,
-        BORDER_SUBTLE,
-        PickerIntent::Open,
-    );
-    let import_btn = spawn_header_button(
-        commands,
-        icons.circle_plus.clone(),
-        "Import",
-        BG_BUTTON_PRIMARY,
-        BG_BUTTON_PRIMARY_HOVER,
-        BG_BUTTON_PRIMARY,
-        PickerIntent::Import,
-    );
-    commands
-        .entity(actions_row)
-        .add_children(&[open_btn, import_btn]);
-    commands.entity(header).add_child(actions_row);
-    commands.entity(host).add_child(header);
-
-    // 2. Main scrollable area
-    let scroll_area = commands
-        .spawn((
-            LauncherScrollArea,
-            ScrollPosition::default(),
-            Node {
-                width: percent(100.0),
-                flex_grow: 1.0,
-                flex_direction: FlexDirection::Column,
-                overflow: Overflow::scroll_y(),
-                ..default()
-            },
-        ))
-        .id();
-
     if state.entries.is_empty() {
+        // Empty library: omit the top header bar and place a unified Open | Import
+        // control dead-center in the launcher viewport.
         let empty = commands
             .spawn(Node {
                 width: percent(100.0),
                 flex_grow: 1.0,
-                padding: UiRect::all(px(32.0)),
+                padding: UiRect::all(px(24.0)),
                 flex_direction: FlexDirection::Column,
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
-                row_gap: px(10.0),
                 ..default()
             })
             .id();
-        let empty_title = commands
-            .spawn((
-                Text::new("No imported games yet"),
-                ui_font(18.0, FontWeight::MEDIUM),
-                TextColor(TEXT_PRIMARY),
-                TextLayout::justify(Justify::Center),
-                Pickable::IGNORE,
-            ))
-            .id();
-        let hint_str = if cfg!(any(target_os = "android", target_os = "ios")) {
-            "Tap Import to copy an .hdp package into Hiraku, or tap Open to launch directly."
-        } else {
-            "Click Import to copy an .hdp into Hiraku, click Open, or drop an .hdp file onto this window."
-        };
-        let empty_hint = commands
-            .spawn((
-                Text::new(hint_str),
-                ui_font(14.0, FontWeight::NORMAL),
-                TextColor(TEXT_MUTED),
-                TextLayout::justify(Justify::Center),
-                Pickable::IGNORE,
-            ))
-            .id();
-        commands
-            .entity(empty)
-            .add_children(&[empty_title, empty_hint]);
-        commands.entity(scroll_area).add_child(empty);
+        let centered_actions = spawn_centered_picker_bar(commands, icons);
+        commands.entity(empty).add_child(centered_actions);
+        commands.entity(host).add_child(empty);
     } else {
+        // 1. Header bar: top-right "Open" and "Import" buttons with Lucide icons
+        let header = commands
+            .spawn((
+                Node {
+                    width: percent(100.0),
+                    min_height: px(64.0),
+                    padding: UiRect::axes(px(24.0), px(12.0)),
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::FlexEnd,
+                    align_items: AlignItems::Center,
+                    border: UiRect::bottom(px(1.0)),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                BackgroundColor(BG_HEADER),
+                BorderColor::all(BORDER_SUBTLE),
+            ))
+            .id();
+
+        let actions_row = commands
+            .spawn(Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(10.0),
+                ..default()
+            })
+            .id();
+
+        let open_btn = spawn_header_button(
+            commands,
+            icons.external_link.clone(),
+            "Open",
+            BG_BUTTON,
+            BG_BUTTON_HOVER,
+            BORDER_SUBTLE,
+            PickerIntent::Open,
+        );
+        let import_btn = spawn_header_button(
+            commands,
+            icons.circle_plus.clone(),
+            "Import",
+            BG_BUTTON_PRIMARY,
+            BG_BUTTON_PRIMARY_HOVER,
+            BG_BUTTON_PRIMARY,
+            PickerIntent::Import,
+        );
+        commands
+            .entity(actions_row)
+            .add_children(&[open_btn, import_btn]);
+        commands.entity(header).add_child(actions_row);
+        commands.entity(host).add_child(header);
+
+        // 2. Main scrollable game grid
+        let scroll_area = commands
+            .spawn((
+                LauncherScrollArea,
+                ScrollPosition::default(),
+                Node {
+                    width: percent(100.0),
+                    flex_grow: 1.0,
+                    flex_direction: FlexDirection::Column,
+                    overflow: Overflow::scroll_y(),
+                    ..default()
+                },
+            ))
+            .id();
+
         let grid = commands
             .spawn(Node {
                 width: percent(100.0),
@@ -471,8 +448,8 @@ fn build_launcher_content(
             commands.entity(grid).add_child(card);
         }
         commands.entity(scroll_area).add_child(grid);
+        commands.entity(host).add_child(scroll_area);
     }
-    commands.entity(host).add_child(scroll_area);
 
     // 3. Error banner (dismissible)
     if let Some(error) = &state.error_message {
@@ -601,6 +578,87 @@ fn build_launcher_content(
     }
 }
 
+fn spawn_centered_picker_bar(commands: &mut Commands, icons: &LauncherIcons) -> Entity {
+    let group = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Stretch,
+                border: UiRect::all(px(1.0)),
+                border_radius: BorderRadius::all(px(14.0)),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(BG_CARD),
+            BorderColor::all(BORDER_SUBTLE),
+        ))
+        .id();
+
+    let open_btn = spawn_picker_button(
+        commands,
+        Node {
+            min_width: px(144.0),
+            height: px(54.0),
+            padding: UiRect::axes(px(24.0), px(12.0)),
+            border_radius: BorderRadius::left(px(13.0)),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            column_gap: px(9.0),
+            ..default()
+        },
+        icons.external_link.clone(),
+        19.0,
+        "Open",
+        16.0,
+        BG_BUTTON,
+        BG_BUTTON_HOVER,
+        Color::NONE,
+        PickerIntent::Open,
+    );
+
+    let divider = commands
+        .spawn((
+            Node {
+                width: px(1.0),
+                height: px(54.0),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            BackgroundColor(BORDER_SUBTLE),
+            Pickable::IGNORE,
+        ))
+        .id();
+
+    let import_btn = spawn_picker_button(
+        commands,
+        Node {
+            min_width: px(144.0),
+            height: px(54.0),
+            padding: UiRect::axes(px(24.0), px(12.0)),
+            border_radius: BorderRadius::right(px(13.0)),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            column_gap: px(9.0),
+            ..default()
+        },
+        icons.circle_plus.clone(),
+        19.0,
+        "Import",
+        16.0,
+        BG_BUTTON_PRIMARY,
+        BG_BUTTON_PRIMARY_HOVER,
+        Color::NONE,
+        PickerIntent::Import,
+    );
+
+    commands
+        .entity(group)
+        .add_children(&[open_btn, divider, import_btn]);
+    group
+}
+
 fn spawn_header_button(
     commands: &mut Commands,
     icon: Handle<Image>,
@@ -610,19 +668,46 @@ fn spawn_header_button(
     border: Color,
     intent: PickerIntent,
 ) -> Entity {
+    spawn_picker_button(
+        commands,
+        Node {
+            height: px(40.0),
+            padding: UiRect::axes(px(15.0), px(8.0)),
+            border: UiRect::all(px(1.0)),
+            border_radius: BorderRadius::all(px(10.0)),
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            column_gap: px(8.0),
+            ..default()
+        },
+        icon,
+        17.0,
+        label,
+        14.5,
+        bg,
+        bg_hover,
+        border,
+        intent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_picker_button(
+    commands: &mut Commands,
+    node: Node,
+    icon: Handle<Image>,
+    icon_size: f32,
+    label: &str,
+    font_size: f32,
+    bg: Color,
+    bg_hover: Color,
+    border: Color,
+    intent: PickerIntent,
+) -> Entity {
     let button = commands
         .spawn((
-            Node {
-                height: px(40.0),
-                padding: UiRect::axes(px(15.0), px(8.0)),
-                border: UiRect::all(px(1.0)),
-                border_radius: BorderRadius::all(px(10.0)),
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::Center,
-                column_gap: px(8.0),
-                ..default()
-            },
+            node,
             BackgroundColor(bg),
             BorderColor::all(border),
             ActionButtonStyle {
@@ -656,8 +741,8 @@ fn spawn_header_button(
     let icon_node = commands
         .spawn((
             Node {
-                width: px(17.0),
-                height: px(17.0),
+                width: px(icon_size),
+                height: px(icon_size),
                 flex_shrink: 0.0,
                 ..default()
             },
@@ -668,7 +753,7 @@ fn spawn_header_button(
     let text_node = commands
         .spawn((
             Text::new(label),
-            ui_font(14.5, FontWeight::MEDIUM),
+            ui_font(font_size, FontWeight::MEDIUM),
             TextColor(TEXT_PRIMARY),
             Pickable::IGNORE,
         ))
@@ -1744,5 +1829,125 @@ pub(crate) fn handle_escape_key(
         state.error_message = None;
         state.dirty = true;
         redraw.write(RequestRedraw);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn test_icons() -> LauncherIcons {
+        LauncherIcons {
+            external_link: Handle::default(),
+            circle_plus: Handle::default(),
+            play: Handle::default(),
+            trash: Handle::default(),
+            image_placeholder: Handle::default(),
+        }
+    }
+
+    fn sample_entry() -> LibraryEntry {
+        LibraryEntry {
+            entry_id: "sample".into(),
+            file_name: "sample.hdp".into(),
+            display_name: "Sample Game".into(),
+            storage_namespace: "sample".into(),
+            hdp_path: PathBuf::from("/tmp/sample.hdp"),
+            total_bytes: 1024,
+            volume_count: 1,
+            icon_bytes: None,
+        }
+    }
+
+    #[test]
+    fn empty_library_shows_centered_open_import_without_hint_or_header() {
+        let mut world = World::new();
+        let host = world.spawn((LauncherContentHost, Node::default())).id();
+        let state = LauncherState::default();
+        let icons = test_icons();
+        {
+            let mut commands = world.commands();
+            build_launcher_content(
+                &mut commands,
+                host,
+                &state,
+                &icons,
+                SafeAreaInsets::default(),
+                Vec2::new(1280.0, 720.0),
+            );
+        }
+        world.flush();
+
+        let texts: Vec<String> = world
+            .query::<&Text>()
+            .iter(&world)
+            .map(|t| t.0.clone())
+            .collect();
+        assert_eq!(texts, vec!["Open".to_string(), "Import".to_string()]);
+        assert_eq!(
+            world
+                .query_filtered::<Entity, With<LauncherScrollArea>>()
+                .iter(&world)
+                .count(),
+            0
+        );
+        // Host has a single centered container child (no header bar).
+        let host_children = world.get::<Children>(host).expect("host children");
+        assert_eq!(host_children.len(), 1);
+        let centered_node = world
+            .get::<Node>(host_children[0])
+            .expect("centered container node");
+        assert_eq!(centered_node.justify_content, JustifyContent::Center);
+        assert_eq!(centered_node.align_items, AlignItems::Center);
+    }
+
+    #[test]
+    fn non_empty_library_preserves_header_and_game_grid() {
+        let mut world = World::new();
+        let host = world.spawn((LauncherContentHost, Node::default())).id();
+        let state = LauncherState {
+            entries: vec![sample_entry()],
+            ..Default::default()
+        };
+        let icons = test_icons();
+        {
+            let mut commands = world.commands();
+            build_launcher_content(
+                &mut commands,
+                host,
+                &state,
+                &icons,
+                SafeAreaInsets::default(),
+                Vec2::new(1280.0, 720.0),
+            );
+        }
+        world.flush();
+
+        let texts: Vec<String> = world
+            .query::<&Text>()
+            .iter(&world)
+            .map(|t| t.0.clone())
+            .collect();
+        assert!(texts.iter().any(|t| t == "Open"));
+        assert!(texts.iter().any(|t| t == "Import"));
+        assert!(texts.iter().any(|t| t == "Sample Game"));
+        // Host has header bar + scrollable game grid.
+        let host_children = world.get::<Children>(host).expect("host children");
+        assert_eq!(host_children.len(), 2);
+        assert_eq!(
+            world
+                .query_filtered::<Entity, With<LauncherScrollArea>>()
+                .iter(&world)
+                .count(),
+            1
+        );
+        assert_eq!(
+            world
+                .query_filtered::<Entity, With<GameCardNode>>()
+                .iter(&world)
+                .count(),
+            1
+        );
     }
 }
