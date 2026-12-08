@@ -30,6 +30,9 @@ mod touch_capability;
 struct CanvasPresentation;
 
 #[derive(Component)]
+struct CanvasBackdrop;
+
+#[derive(Component)]
 struct PresentationCamera;
 
 /// Presents the fixed-resolution canvas in the primary window and forwards picked
@@ -426,21 +429,56 @@ fn forward_canvas_cancel(
 }
 
 
+fn backdrop_transform(canvas_size: UVec2) -> Transform {
+    let extent = canvas_size.as_vec2().max(Vec2::ONE) * 32.0;
+    Transform::from_xyz(0.0, 0.0, -1.0).with_scale(Vec3::new(extent.x, extent.y, 1.0))
+}
+
 fn present_hiraku_canvas(
     mut commands: Commands,
     canvas: Option<Res<HirakuCanvas>>,
     presentation: Query<(), With<CanvasPresentation>>,
+    mut backdrops: Query<&mut Transform, With<CanvasBackdrop>>,
     mut cameras: Query<&mut Projection, With<PresentationCamera>>,
+    meshes: Option<ResMut<Assets<Mesh>>>,
+    materials: Option<ResMut<Assets<ColorMaterial>>>,
 ) {
     let Some(canvas) = canvas else { return };
     if !presentation.is_empty() {
-        if canvas.is_changed() && let Ok(mut lens) = cameras.single_mut()
-            && let Projection::Orthographic(ortho) = lens.as_mut() {
-            ortho.scaling_mode = ScalingMode::AutoMin { min_width: canvas.size.x as f32, min_height: canvas.size.y as f32 };
+        if canvas.is_changed() {
+            if let Ok(mut lens) = cameras.single_mut()
+                && let Projection::Orthographic(ortho) = lens.as_mut()
+            {
+                ortho.scaling_mode = ScalingMode::AutoMin {
+                    min_width: canvas.size.x as f32,
+                    min_height: canvas.size.y as f32,
+                };
+            }
+            if let Ok(mut transform) = backdrops.single_mut() {
+                *transform = backdrop_transform(canvas.size);
+            }
         }
         return;
     }
     let layer = RenderLayers::layer(PRESENTATION_LAYER);
+    // Opaque full-viewport black backdrop in `Opaque2d` ensures every tile—including
+    // letterbox/pillarbox regions—receives real fragment writes, avoiding Android TBDR
+    // empty clear-pass tile residue alongside `Msaa::Off`.
+    if let (Some(mut meshes), Some(mut materials)) = (meshes, materials) {
+        commands.spawn((
+            CanvasBackdrop,
+            Mesh2d(meshes.add(Rectangle::new(1.0, 1.0))),
+            MeshMaterial2d(materials.add(ColorMaterial {
+                color: Color::BLACK,
+                alpha_mode: bevy::sprite_render::AlphaMode2d::Opaque,
+                ..default()
+            })),
+            backdrop_transform(canvas.size),
+            bevy::camera::visibility::NoFrustumCulling,
+            Pickable::IGNORE,
+            layer.clone(),
+        ));
+    }
     let surface = commands
         .spawn((
             CanvasPresentation,
@@ -466,6 +504,7 @@ fn present_hiraku_canvas(
         PresentationCamera,
         SpritePickingCamera,
         Camera2d,
+        Msaa::Off,
         Camera {
             order: 0,
             ..default()
@@ -726,5 +765,50 @@ mod tests {
         // Custom pointers belong to the embedded canvas and must not be
         // reflected back into the host-to-engine bridge.
         assert_eq!(host_pointer_id(PointerId::Custom(Default::default())), None);
+    }
+
+    #[test]
+    fn presentation_camera_uses_msaa_off_and_opaque_black_backdrop() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<ColorMaterial>>()
+            .insert_resource(HirakuCanvas {
+                image: Handle::default(),
+                size: UVec2::new(1920, 1080),
+            })
+            .add_systems(Update, present_hiraku_canvas);
+
+        app.update();
+
+        let (msaa, cam_layer) = app
+            .world_mut()
+            .query_filtered::<(&Msaa, &RenderLayers), With<PresentationCamera>>()
+            .single(app.world())
+            .expect("presentation camera");
+        assert_eq!(*msaa, Msaa::Off);
+        assert_eq!(*cam_layer, RenderLayers::layer(PRESENTATION_LAYER));
+
+        let (mat_handle, pickable, backdrop_layer, transform) = app
+            .world_mut()
+            .query_filtered::<(
+                &MeshMaterial2d<ColorMaterial>,
+                &Pickable,
+                &RenderLayers,
+                &Transform,
+            ), With<CanvasBackdrop>>()
+            .single(app.world())
+            .expect("opaque black backdrop");
+        let material = app
+            .world()
+            .resource::<Assets<ColorMaterial>>()
+            .get(&mat_handle.0)
+            .expect("backdrop material");
+        assert_eq!(material.color, Color::BLACK);
+        assert_eq!(material.alpha_mode, bevy::sprite_render::AlphaMode2d::Opaque);
+        assert_eq!(*pickable, Pickable::IGNORE);
+        assert_eq!(*backdrop_layer, RenderLayers::layer(PRESENTATION_LAYER));
+        assert!(transform.translation.z < 0.0);
+        assert!(transform.scale.x >= 1920.0 * 32.0);
+        assert!(transform.scale.y >= 1080.0 * 32.0);
     }
 }
