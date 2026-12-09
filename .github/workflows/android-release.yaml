@@ -41,6 +41,9 @@ jobs:
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}-app-release
+          cache-on-failure: true
 
       - name: Install cargo-ndk
         run: cargo install --locked cargo-ndk
