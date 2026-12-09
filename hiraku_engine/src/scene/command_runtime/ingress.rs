@@ -952,6 +952,9 @@ pub(crate) fn drive_story_runtime(
                         | ScriptCommand::Character(CharacterCommand::Tint {
                             animation_id, ..
                         })
+                        | ScriptCommand::Character(CharacterCommand::ColorGrade {
+                            animation_id, ..
+                        })
                         | ScriptCommand::Dialogue(DialogueCommand::Say { animation_id, .. })
                         | ScriptCommand::Dialogue(DialogueCommand::Continue {
                             animation_id, ..

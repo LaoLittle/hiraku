@@ -401,10 +401,7 @@ mod api {
         handle: SceneTransitionHandle,
         position: Point,
     ) -> Result<SceneTransitionHandle, NativeError> {
-        let [x, y] = match position {
-            Point::Relative(x, y) => [x, y],
-            Point::Absolute(x, y) => [(x / 1920.0 + 0.5) * 100.0, (y / 1080.0 + 0.5) * 100.0],
-        };
+        let [x, y] = position.to_relative_percent(context.canvas_size());
         let Some((SceneVisualTarget::Picture(command), _)) =
             context.scene_visuals.pending.get_mut(&handle.0)
         else {

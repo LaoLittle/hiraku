@@ -149,7 +149,8 @@ fn advance_actor_appearance(
 ) {
     let delta = time.transition_delta().as_secs_f32();
     if delta <= 0.0 || (!shared.0.actor_blurs.values().any(|blur| blur.elapsed < blur.animation.duration())
-        && !shared.0.actor_tints.values().any(|tint| tint.elapsed < tint.animation.duration())) {
+        && !shared.0.actor_tints.values().any(|tint| tint.elapsed < tint.animation.duration())
+        && !shared.0.actor_color_grades.values().any(|grade| grade.elapsed < grade.animation.duration())) {
         return;
     }
     let waiting = |id: &str| stage.character_roots.get(id).is_some_and(|root| loading.contains(*root));
@@ -166,6 +167,14 @@ fn advance_actor_appearance(
             redraw.request();
             if tint.advance(delta) {
                 complete_missing_animation(&mut animations, tint.animation_id.take());
+            }
+        }
+    }
+    for (id, grade) in &mut shared.0.actor_color_grades {
+        if !waiting(id) && grade.elapsed < grade.animation.duration() {
+            redraw.request();
+            if grade.advance(delta) {
+                complete_missing_animation(&mut animations, grade.animation_id.take());
             }
         }
     }
@@ -332,6 +341,10 @@ fn advance_group_fades(
                 if let Some(tint) = shared.0.actor_tints.get_mut(actor) {
                     tint.advance(tint.animation.duration());
                     complete_missing_animation(&mut animations, tint.animation_id.take());
+                }
+                if let Some(grade) = shared.0.actor_color_grades.get_mut(actor) {
+                    grade.advance(grade.animation.duration());
+                    complete_missing_animation(&mut animations, grade.animation_id.take());
                 }
                 if let Some(blur) = shared.0.actor_blurs.get_mut(actor) {
                     blur.advance(blur.animation.duration());
@@ -557,8 +570,14 @@ fn compose_groups(
             .actor_tints
             .get(&identity.actor_id)
             .map_or([1.0; 4], |tint| tint.color);
+        let color_grade = shared
+            .0
+            .actor_color_grades
+            .get(&identity.actor_id)
+            .map_or_else(Default::default, |grade| grade.grade.to_sprite_color_grade());
         let sprite = Sprite3d {
             blur,
+            color_grade,
             clip: shared.0.clips.actor(&identity.actor_id),
             dissolve: group.dissolve.as_ref().map(|mask| SpriteDissolve {
                 progress: group.alpha,

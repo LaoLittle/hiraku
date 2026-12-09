@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 type Pending = BTreeMap<ScriptRequestId, Wake>;
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub(super) enum Channel { Placement, Motion, Tint, Blur }
+pub(super) enum Channel { Placement, Motion, Tint, Blur, ColorGrade }
 #[derive(Default)]
 struct Actor {
     target: Option<([f32; 2], f32, f32)>,
@@ -81,6 +81,7 @@ impl Actors {
             }
             E::ActorMotion { actor_id, transition, .. } => (actor_id, Channel::Motion, Some(&transition.animation), true),
             E::ActorTint { actor_id, animation, .. } => (actor_id, Channel::Tint, Some(animation), true),
+            E::ActorColorGrade { actor_id, animation, .. } => (actor_id, Channel::ColorGrade, Some(animation), true),
             E::ActorBlur { actor_id, animation, .. } => (actor_id, Channel::Blur, Some(animation), true),
             E::StopActorMotion { actor_id } => (actor_id, Channel::Motion, None, true),
             _ => return None,

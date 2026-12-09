@@ -305,6 +305,7 @@ impl ScriptRuntimeState {
                 choice_playback: scene.choice_playback,
                 actor_blurs: presentation.actor_blurs,
                 actor_tints: presentation.actor_tints,
+                actor_color_grades: presentation.actor_color_grades,
                 story_loops: presentation.story_loops,
                 ..Default::default()
             });

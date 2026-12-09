@@ -218,6 +218,12 @@ pub(crate) enum CharacterCommand {
         animation: crate::script::animation::AnimationSpec,
         animation_id: Option<crate::script::story::AnimationId>,
     },
+    ColorGrade {
+        actor_id: String,
+        grade: crate::script::actor_color_grade::ColorGradeSpec,
+        animation: crate::script::animation::AnimationSpec,
+        animation_id: Option<crate::script::story::AnimationId>,
+    },
     Blur {
         actor_id: String,
         radius: f32,

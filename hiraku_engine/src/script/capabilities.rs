@@ -22,6 +22,7 @@ pub(crate) use schema::compile_story_bytecode;
 use host::recorded_operation_kind;
 mod actor_patch;
 mod geometry;
+pub(crate) use geometry::DEFAULT_CANVAS_SIZE;
 use geometry::{ActorPlacement, Point};
 #[cfg(test)]
 use geometry::ActorSlot;
@@ -250,6 +251,11 @@ pub(crate) enum StoryEffect {
     ActorTint {
         actor_id: String,
         color: [f32; 4],
+        animation: AnimationSpec,
+    },
+    ActorColorGrade {
+        actor_id: String,
+        grade: crate::script::actor_color_grade::ColorGradeSpec,
         animation: AnimationSpec,
     },
     ShowCharacter {
@@ -892,8 +898,9 @@ mod native_api {
         actor: ActorIdentity,
         position: ActorPlacement,
     ) -> Result<ActorIdentity, NativeError> {
+        let canvas_size = context.canvas_size();
         context
-            .actors.at(actor, position)
+            .actors.at(actor, position, canvas_size)
             .map_err(|error| NativeError::message(error.to_string()))
     }
 

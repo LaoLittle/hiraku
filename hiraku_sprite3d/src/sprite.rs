@@ -13,6 +13,28 @@ pub struct SpriteDissolve {
     pub progress: f32,
 }
 
+/// sRGB-space post-composition color grading applied after layer composition and blur,
+/// before group tint/opacity.
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+pub struct SpriteColorGrade {
+    /// Photoshop-style Overlay color in sRGB `(r, g, b)` `[0, 1]` and opacity `a` `[0, 1]`.
+    pub overlay: [f32; 4],
+    /// Linear brightness offset in `[-1.0, 1.0]` (sRGB space).
+    pub brightness: f32,
+    /// Contrast adjustment in `[-1.0, 1.0]` (`factor = 1.0 + contrast` around mid-gray `0.5`).
+    pub contrast: f32,
+}
+
+impl Default for SpriteColorGrade {
+    fn default() -> Self {
+        Self {
+            overlay: [0.0; 4],
+            brightness: 0.0,
+            contrast: 0.0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 pub enum BlendMode {
     #[default]
@@ -80,6 +102,8 @@ impl Default for SpriteLayer {
 pub struct Sprite3d {
     /// Gaussian radius in the composed quad's local units, before group opacity.
     pub blur: f32,
+    /// sRGB Overlay + brightness/contrast grading applied after layer composition.
+    pub color_grade: SpriteColorGrade,
     /// Optional world-space clipping, applied after the sprite's layer composition.
     pub clip: Option<crate::ClipRect>,
     pub dissolve: Option<SpriteDissolve>,
@@ -100,6 +124,7 @@ impl Default for Sprite3d {
     fn default() -> Self {
         Self {
             blur: 0.0,
+            color_grade: SpriteColorGrade::default(),
             clip: None,
             dissolve: None,
             image: None,
@@ -141,6 +166,15 @@ impl Sprite3d {
         }
         if !self.blur.is_finite()
             || self.blur < 0.0
+            || self
+                .color_grade
+                .overlay
+                .iter()
+                .any(|c| !c.is_finite() || !(0.0..=1.0).contains(c))
+            || !self.color_grade.brightness.is_finite()
+            || !(-1.0..=1.0).contains(&self.color_grade.brightness)
+            || !self.color_grade.contrast.is_finite()
+            || !(-1.0..=1.0).contains(&self.color_grade.contrast)
             || self.custom_size.is_some_and(|v| !valid_size(v))
             || !valid_color(self.color)
             || !valid_color(self.backface_color)

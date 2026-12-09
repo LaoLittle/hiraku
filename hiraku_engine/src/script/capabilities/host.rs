@@ -105,6 +105,14 @@ impl StoryNativeHost {
             .any(|actor| actor.display_instance == display && actor.placement_revision == revision)
     }
 
+    pub(crate) fn set_canvas_size(&mut self, size: [f32; 2]) {
+        self.context.set_canvas_size(size);
+    }
+
+    pub(crate) fn canvas_size(&self) -> [f32; 2] {
+        self.context.canvas_size()
+    }
+
     pub(crate) fn new() -> Self {
         let schema = story_host_schema();
         let mut context = StoryHostContext::default();
@@ -396,6 +404,7 @@ impl StoryNativeHost {
         let schema = story_host_schema();
         Self {
             context: StoryHostContext {
+                canvas_size: None,
                 suspend_slot: snapshot.suspend_slot,
                 origin: None,
                 suppress_screen_effects: false,
@@ -525,6 +534,7 @@ pub(crate) struct PendingCamera {
 
 #[derive(Default)]
 pub(crate) struct StoryHostContext {
+    pub(crate) canvas_size: Option<[f32; 2]>,
     pub(crate) suppress_screen_effects: bool,
     pub(crate) suspend_slot: Option<std::sync::Arc<String>>,
     pub(crate) origin: Option<String>,
@@ -550,6 +560,16 @@ pub(crate) struct StoryHostContext {
 }
 
 impl StoryHostContext {
+    pub(crate) fn set_canvas_size(&mut self, size: [f32; 2]) {
+        if size.into_iter().all(|v| v.is_finite() && v > 0.0) {
+            self.canvas_size = Some(size);
+        }
+    }
+
+    pub(crate) fn canvas_size(&self) -> [f32; 2] {
+        self.canvas_size.unwrap_or(super::geometry::DEFAULT_CANVAS_SIZE)
+    }
+
     pub(crate) fn push_effect(&mut self, effect: StoryEffect) {
         self.commands.push(NativeSubmission::Effect(effect));
     }
@@ -842,8 +862,9 @@ impl ActorHostState {
         &mut self,
         ActorIdentity(handle): ActorIdentity,
         position: ActorPlacement,
+        canvas_size: [f32; 2],
     ) -> Result<ActorIdentity, StoryHostError> {
-        let position = position.resolve();
+        let position = position.resolve_for(canvas_size);
         if !position.into_iter().all(f32::is_finite) {
             return Err(StoryHostError::InvalidArguments(
                 "position must be finite and representable in canvas coordinates",

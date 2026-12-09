@@ -16,6 +16,7 @@ extend Actor {
     global fn focus(self, value: Bool?) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).focus(value) }
     global fn blur(self, radius: Float) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).blur(radius) }
     global fn tint(self, red: Int, green: Int, blue: Int, alpha: Int) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).tint(red, green, blue, alpha) }
+    global fn colorGrade(self, red: Int, green: Int, blue: Int, alpha: Int, brightness: Float, contrast: Float) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).colorGrade(red, green, blue, alpha, brightness, contrast) }
     global fn dissolve(self, mask: String, softness: Float) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).dissolve(mask, softness) }
     global fn show(self) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).show() }
     // Positional fade time was removed: use .hide().time(200ms).

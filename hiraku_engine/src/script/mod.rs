@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use crate::state::StoredValue;
 
 pub(crate) mod actor_blur;
+pub(crate) mod actor_color_grade;
 pub(crate) mod actor_motion;
 pub(crate) mod actor_tint;
 pub(crate) mod animation;

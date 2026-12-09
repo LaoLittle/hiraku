@@ -240,6 +240,9 @@ fn validate_scene(scene: &SceneSnapshot) -> Result<(), StorageError> {
     for tint in scene.actor_tints.values() {
         tint.validate().map_err(invalid)?;
     }
+    for grade in scene.actor_color_grades.values() {
+        grade.validate().map_err(invalid)?;
+    }
     scene.camera.views.validate().map_err(invalid)?;
     scene.camera.timelines.validate().map_err(invalid)?;
     Ok(())

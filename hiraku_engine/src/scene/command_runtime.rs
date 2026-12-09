@@ -795,6 +795,12 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                         complete_missing_animation(&mut animations, tint.animation_id.take());
                     }
                 }
+                for (id, grade) in &mut shared_state.0.actor_color_grades {
+                    if hidden(id) {
+                        grade.advance(grade.animation.duration());
+                        complete_missing_animation(&mut animations, grade.animation_id.take());
+                    }
+                }
                 for (id, blur) in &mut shared_state.0.actor_blurs {
                     if hidden(id) {
                         blur.advance(blur.animation.duration());
@@ -839,6 +845,40 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     complete_missing_animation(&mut animations, tint.animation_id.take());
                 }
                 shared_state.0.actor_tints.insert(actor_id, tint);
+            }
+            ScriptCommand::Character(CharacterCommand::ColorGrade {
+                actor_id,
+                grade,
+                animation,
+                animation_id,
+            }) => {
+                if let Some(existing) = shared_state.0.actor_color_grades.get_mut(&actor_id)
+                    && existing.animation_id.is_none()
+                    && existing.target == grade
+                    && existing.animation == animation
+                    && animation_id.is_some()
+                {
+                    existing.animation_id = animation_id;
+                    if existing.elapsed >= animation.duration() {
+                        complete_missing_animation(&mut animations, existing.animation_id.take());
+                    }
+                    continue;
+                }
+                let previous = shared_state.0.actor_color_grades.remove(&actor_id);
+                if let Some(previous) = &previous {
+                    complete_missing_animation(&mut animations, previous.animation_id);
+                }
+                let mut color_grade = crate::script::actor_color_grade::ActorColorGrade::new(
+                    previous.map_or_else(Default::default, |existing| existing.grade),
+                    grade,
+                    animation,
+                    animation_id,
+                );
+                if animation.duration() <= 0.0 {
+                    color_grade.advance(0.0);
+                    complete_missing_animation(&mut animations, color_grade.animation_id.take());
+                }
+                shared_state.0.actor_color_grades.insert(actor_id, color_grade);
             }
             ScriptCommand::Character(CharacterCommand::Blur {
                 actor_id,
@@ -1139,6 +1179,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                         continue;
                     }
                 };
+                next_story.set_canvas_size(render_assets.canvas.size.as_vec2().to_array());
 
                 if !host_restart
                     && let Some(journal) = script_runtime.replay.as_mut()

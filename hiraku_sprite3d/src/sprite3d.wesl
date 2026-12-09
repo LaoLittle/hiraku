@@ -6,7 +6,7 @@ struct Layer {
     rect: vec4<f32>, bounds: vec4<f32>, tint: vec4<f32>, modes: vec4<f32>, flip: vec4<f32>,
 };
 
-struct Sprite { clip_bounds: vec4<f32>, clip_axes: vec4<f32>, tint: vec4<f32>, backface_tint: vec4<f32>, dissolve: vec4<f32>, blur: vec4<f32>, count: vec4<u32>, layers: array<Layer, 32>, };
+struct Sprite { clip_bounds: vec4<f32>, clip_axes: vec4<f32>, tint: vec4<f32>, backface_tint: vec4<f32>, dissolve: vec4<f32>, blur: vec4<f32>, overlay: vec4<f32>, grade: vec4<f32>, count: vec4<u32>, layers: array<Layer, 32>, };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> sprite: Sprite;
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var atlas: texture_2d<f32>;
@@ -87,6 +87,47 @@ fn composed_color(composed_uv: vec2<f32>) -> vec4<f32> {
     return result;
 }
 
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
+}
+
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
+}
+
+fn apply_color_grade(premul: vec4<f32>, overlay: vec4<f32>, grade: vec4<f32>) -> vec4<f32> {
+    if premul.a <= 0.0001 || (overlay.a <= 0.0 && grade.x == 0.0 && grade.y == 0.0) {
+        return premul;
+    }
+    let linear = max(premul.rgb / premul.a, vec3<f32>(0.0));
+    var srgb = vec3<f32>(
+        linear_to_srgb_channel(linear.r),
+        linear_to_srgb_channel(linear.g),
+        linear_to_srgb_channel(linear.b),
+    );
+    if overlay.a > 0.0 {
+        let src = overlay.rgb;
+        let ov = select(
+            vec3<f32>(1.0) - 2.0 * (vec3<f32>(1.0) - srgb) * (vec3<f32>(1.0) - src),
+            2.0 * srgb * src,
+            srgb < vec3<f32>(0.5),
+        );
+        srgb = mix(srgb, ov, overlay.a);
+    }
+    if grade.x != 0.0 || grade.y != 0.0 {
+        let factor = max(0.0, 1.0 + grade.y);
+        srgb = clamp((srgb - vec3<f32>(0.5)) * factor + vec3<f32>(0.5) + vec3<f32>(grade.x), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let out_linear = vec3<f32>(
+        srgb_to_linear_channel(srgb.r),
+        srgb_to_linear_channel(srgb.g),
+        srgb_to_linear_channel(srgb.b),
+    );
+    return vec4<f32>(out_linear * premul.a, premul.a);
+}
+
 @fragment
 fn fragment(mesh: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let delta = mesh.world_position.xy - sprite.clip_bounds.xy;
@@ -109,6 +150,7 @@ fn fragment(mesh: VertexOutput, @builtin(front_facing) front: bool) -> @location
     } else {
         result = composed_color(mesh.uv);
     }
+    result = apply_color_grade(result, sprite.overlay, sprite.grade);
     // Apply group opacity only after internal overlaps have been resolved.
     let tint = sprite.tint * select(sprite.backface_tint, vec4<f32>(1.0), front);
     if outside { discard; }

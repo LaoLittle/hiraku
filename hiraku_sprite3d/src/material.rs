@@ -27,6 +27,8 @@ pub struct SpriteUniform {
     backface_tint: Vec4,
     dissolve: Vec4,
     blur: Vec4,
+    overlay: Vec4,
+    grade: Vec4,
     count: UVec4,
     layers: [LayerUniform; MAX_LAYERS],
 }
@@ -129,6 +131,13 @@ impl Sprite3dMaterial {
                     let size = sprite.custom_size.unwrap_or(Vec2::ZERO);
                     Vec4::new(sprite.blur, size.x, size.y, 0.0)
                 },
+                overlay: sprite.color_grade.overlay.into(),
+                grade: Vec4::new(
+                    sprite.color_grade.brightness,
+                    sprite.color_grade.contrast,
+                    0.0,
+                    0.0,
+                ),
                 layers,
             },
         }
@@ -255,5 +264,36 @@ mod tests {
             Vec4::new(0.0, 3.0, 1.0, 0.1)
         );
         assert_eq!(material.alpha_mode(), AlphaMode::Premultiplied);
+    }
+
+    #[test]
+    fn color_grade_populates_overlay_and_light_uniforms_and_validates_bounds() {
+        let sprite = Sprite3d {
+            color_grade: crate::SpriteColorGrade {
+                overlay: [0.435, 0.247, 0.247, 0.75],
+                brightness: -0.1,
+                contrast: -0.25,
+            },
+            ..default()
+        };
+        let material = Sprite3dMaterial::try_from(&sprite).expect("valid color grade");
+        assert_eq!(material.uniform.overlay, Vec4::new(0.435, 0.247, 0.247, 0.75));
+        assert_eq!(material.uniform.grade, Vec4::new(-0.1, -0.25, 0.0, 0.0));
+        assert!(Sprite3dMaterial::try_from(&Sprite3d {
+            color_grade: crate::SpriteColorGrade {
+                overlay: [0.0, 0.0, 0.0, 1.5],
+                ..default()
+            },
+            ..default()
+        })
+        .is_err());
+        assert!(Sprite3dMaterial::try_from(&Sprite3d {
+            color_grade: crate::SpriteColorGrade {
+                contrast: -1.5,
+                ..default()
+            },
+            ..default()
+        })
+        .is_err());
     }
 }
