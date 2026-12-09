@@ -119,41 +119,60 @@ pub fn pack_directory_cached_with_progress(
         let HsonValue::Map(fields) = &mut value else {
             return Err(format!("{}: expected texture map", path.display()).into());
         };
-        let Some(HsonValue::String(image)) = fields.get_mut("image") else {
-            return Err(format!("{}: expected image path", path.display()).into());
-        };
-        if image.contains("://") || Path::new(image).is_absolute() {
-            return Err(format!(
-                "{}: texture must use a package-relative path",
-                path.display()
-            )
-            .into());
-        }
-        let source = root
-            .join(path.parent().unwrap_or(Path::new("")))
-            .join(&*image)
-            .canonicalize()?;
-        let _relative = source
-            .strip_prefix(&root)
-            .map_err(|_| "texture escapes package root")?;
-        if !source.is_file() {
-            return Err("texture is not a file".into());
-        }
-        let target = if let Some((_, target)) = source_targets.get(&source) {
-            target.clone()
-        } else {
-            let content_hash = hash_file(&source)?;
-            let target = format!("textures/encoded/{content_hash}.uastc.ktx2");
-            source_targets.insert(source, (content_hash, target.clone()));
-            target
-        };
         let depth = path
             .parent()
             .unwrap_or(Path::new(""))
             .components()
             .filter(|c| matches!(c, Component::Normal(_)))
             .count();
-        *image = format!("{}{target}", "../".repeat(depth));
+        let mut rewrite_image_field = |image: &mut String| -> Result<()> {
+            if image.contains("://") || Path::new(image.as_str()).is_absolute() {
+                return Err(format!(
+                    "{}: texture must use a package-relative path",
+                    path.display()
+                )
+                .into());
+            }
+            let source = root
+                .join(path.parent().unwrap_or(Path::new("")))
+                .join(&*image)
+                .canonicalize()?;
+            let _relative = source
+                .strip_prefix(&root)
+                .map_err(|_| "texture escapes package root")?;
+            if !source.is_file() {
+                return Err("texture is not a file".into());
+            }
+            let target = if let Some((_, target)) = source_targets.get(&source) {
+                target.clone()
+            } else {
+                let content_hash = hash_file(&source)?;
+                let target = format!("textures/encoded/{content_hash}.uastc.ktx2");
+                source_targets.insert(source, (content_hash, target.clone()));
+                target
+            };
+            *image = format!("{}{target}", "../".repeat(depth));
+            Ok(())
+        };
+
+        if let Some(HsonValue::String(image)) = fields.get_mut("image") {
+            rewrite_image_field(image)?;
+        } else if let Some(HsonValue::Array(layers)) = fields.get_mut("layers") {
+            if layers.is_empty() {
+                return Err(format!("{}: composite texture layers must not be empty", path.display()).into());
+            }
+            for (layer_idx, layer) in layers.iter_mut().enumerate() {
+                let HsonValue::Map(layer_fields) = layer else {
+                    return Err(format!("{}: layer {layer_idx} must be an object", path.display()).into());
+                };
+                let Some(HsonValue::String(image)) = layer_fields.get_mut("image") else {
+                    return Err(format!("{}: layer {layer_idx} missing image path", path.display()).into());
+                };
+                rewrite_image_field(image)?;
+            }
+        } else {
+            return Err(format!("{}: expected image path or layers array", path.display()).into());
+        }
         manifests.insert(path.clone(), hson::to_vec(&value)?);
     }
     let mut textures = Vec::new();

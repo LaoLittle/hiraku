@@ -8,7 +8,9 @@ use thiserror::Error;
 use crate::vfs::{HdpVfs, VfsError};
 
 pub(crate) mod artwork;
+pub(crate) mod composite;
 pub(crate) use artwork::ArtworkPlugin;
+pub(crate) use composite::CompositeLayerFile;
 
 /// Immutable artwork keeps its metadata, but transfers pixel ownership to the
 /// renderer. Use the same settings for speculative and demand loads.
@@ -85,24 +87,29 @@ pub(crate) enum TextureCatalogError {
 }
 
 #[derive(Debug, Deserialize)]
-struct TextureFile {
+pub(crate) struct TextureFile {
     #[serde(flatten)]
-    metadata: artwork::TextureMetadata,
+    pub(crate) metadata: artwork::TextureMetadata,
     #[serde(default)]
-    name: Option<String>,
-    image: String,
+    pub(crate) name: Option<String>,
     #[serde(default)]
-    regions: BTreeMap<String, TextureRegionFile>,
+    pub(crate) image: Option<String>,
+    #[serde(default)]
+    pub(crate) size: Option<[u32; 2]>,
+    #[serde(default)]
+    pub(crate) layers: Option<Vec<CompositeLayerFile>>,
+    #[serde(default)]
+    pub(crate) regions: BTreeMap<String, TextureRegionFile>,
     /// This texture replaces `variant_of` while `language` is active.
     #[serde(default, rename = "variantOf")]
-    variant_of: Option<String>,
+    pub(crate) variant_of: Option<String>,
     #[serde(default)]
-    language: Option<String>,
+    pub(crate) language: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum TextureRegionFile {
+pub(crate) enum TextureRegionFile {
     Rect([f64; 4]),
     Definition { rect: [f64; 4] },
 }
@@ -131,7 +138,31 @@ pub(crate) fn load_texture_catalog(vfs: &HdpVfs) -> Result<TextureCatalog, Textu
                     hiraku_script::RenderOptions::terminal(),
                 ),
             })?;
-        let path = vfs.resolve_path(Some(&descriptor_path), &texture.image);
+        let invalid = |message: String| TextureCatalogError::Data { path: descriptor_path.clone(), message };
+        let path = match (&texture.image, &texture.layers) {
+            (Some(_), Some(_)) => {
+                return Err(invalid(
+                    "texture cannot define both `image` and `layers`".into(),
+                ));
+            }
+            (Some(image), None) => {
+                if texture.size.is_some() {
+                    return Err(invalid(
+                        "`size` is only supported on composite textures with `layers`".into(),
+                    ));
+                }
+                vfs.resolve_path(Some(&descriptor_path), image)
+            }
+            (None, Some(layers)) => {
+                composite::validate_composite_definition(texture.size, layers).map_err(invalid)?;
+                descriptor_path.clone()
+            }
+            (None, None) => {
+                return Err(invalid(
+                    "texture must define either `image` or `layers`".into(),
+                ));
+            }
+        };
         if let Some(previous) = metadata.insert(path.clone(), texture.metadata.canonical()) {
             if previous != texture.metadata.canonical() {
                 return Err(TextureCatalogError::Data {
@@ -140,8 +171,6 @@ pub(crate) fn load_texture_catalog(vfs: &HdpVfs) -> Result<TextureCatalog, Textu
                 });
             }
         }
-
-        let invalid = |message: String| TextureCatalogError::Data { path: descriptor_path.clone(), message };
         match (texture.variant_of, texture.language, &texture.name) {
             (Some(base), Some(language), Some(name)) =>
                 crate::localization::declare_variant(&mut variants, base, language, name.clone()).map_err(invalid)?,

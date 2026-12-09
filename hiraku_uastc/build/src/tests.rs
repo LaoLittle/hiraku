@@ -489,3 +489,113 @@ fn uastc_pack_deduplicates_identical_textures_across_different_paths() {
         std::collections::BTreeSet::from([encoded[0].to_owned()])
     );
 }
+
+#[test]
+fn uastc_packer_encodes_and_deduplicates_composite_texture_layers() {
+    let temp = tempfile::tempdir().expect("test directory");
+    let root = temp.path().join("project");
+    fs::create_dir_all(root.join("textures/cg")).unwrap();
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([100, 120, 140, 255]))
+        .save(root.join("textures/cg/base.png"))
+        .unwrap();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 80, 90, 255]))
+        .save(root.join("textures/cg/smile.png"))
+        .unwrap();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([80, 140, 230, 255]))
+        .save(root.join("textures/cg/cry.png"))
+        .unwrap();
+    fs::write(
+        root.join("textures/cg/ev01_smile.texture.hson"),
+        r#".{
+            name: "cg/ev01_smile",
+            layers: [
+                .{ image: "base.png" },
+                .{ image: "smile.png", offset: (2, 1) },
+            ],
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("textures/cg/ev01_cry.texture.hson"),
+        r#".{
+            name: "cg/ev01_cry",
+            layers: [
+                .{ image: "base.png" },
+                .{ image: "cry.png", offset: (2, 1) },
+            ],
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("settings.hson"),
+        r#".{ texturesDir: "textures", startup: "startup.hks" }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("startup.hks"),
+        "bg(\"cg/ev01_smile\")\nbg(\"cg/ev01_cry\")\n",
+    )
+    .unwrap();
+
+    let output = temp.path().join("out.hdp");
+    pack_directory_with_progress(
+        &root,
+        &output,
+        PackOptions::default(),
+        hiraku_hdp::dependencies::DependencyManifest {
+            version: hiraku_hdp::dependencies::DEPENDENCY_VERSION,
+            scripts: BTreeMap::from([(
+                "startup.hks".into(),
+                [
+                    "textures/cg/ev01_smile.texture.hson".into(),
+                    "textures/cg/ev01_cry.texture.hson".into(),
+                ]
+                .into(),
+            )]),
+            windows: BTreeMap::new(),
+            exports: BTreeMap::new(),
+            image_bytes: BTreeMap::new(),
+            resident: Default::default(),
+            conservative: BTreeMap::new(),
+        },
+        |_| {},
+    )
+    .expect("pack composite uastc");
+    let archive = Archive::open(&output).expect("open composite archive");
+    let encoded: Vec<_> = archive
+        .files()
+        .filter(|name| name.ends_with(".uastc.ktx2"))
+        .collect();
+    // Shared base.png is encoded once + smile.png + cry.png = 3 unique UASTC blobs.
+    assert_eq!(encoded.len(), 3, "encoded files: {encoded:?}");
+
+    let read_layer_images = |manifest: &str| -> Vec<String> {
+        let value: HsonValue =
+            hson::from_slice(&archive.read_file(manifest).expect("manifest")).expect("hson");
+        let layers = value
+            .as_map()
+            .and_then(|m| m.get("layers"))
+            .and_then(|l| l.as_array())
+            .expect("layers array");
+        layers
+            .iter()
+            .map(|layer| {
+                layer
+                    .as_map()
+                    .and_then(|m| m.get("image"))
+                    .and_then(|v| v.as_str())
+                    .expect("layer image")
+                    .to_string()
+            })
+            .collect()
+    };
+    let smile_layers = read_layer_images("textures/cg/ev01_smile.texture.hson");
+    let cry_layers = read_layer_images("textures/cg/ev01_cry.texture.hson");
+    assert_eq!(smile_layers.len(), 2);
+    assert_eq!(cry_layers.len(), 2);
+    assert!(smile_layers.iter().all(|p| p.ends_with(".uastc.ktx2")));
+    assert!(cry_layers.iter().all(|p| p.ends_with(".uastc.ktx2")));
+    // Both composite variants share the exact same deduplicated base layer blob.
+    assert_eq!(smile_layers[0], cry_layers[0]);
+    assert_ne!(smile_layers[1], cry_layers[1]);
+}
