@@ -13,7 +13,13 @@ use bevy::{
     window::{PrimaryWindow, RequestRedraw, WindowEvent},
 };
 
-use crate::platform::redraw::HostWaker;
+use crate::{
+    logging::{
+        LogFileContent, LogFileEntry, MAX_LOG_PREVIEW_BYTES, clear_old_log_files_in,
+        current_log_file, delete_log_file, list_log_files_in, logs_dir, read_log_file_preview,
+    },
+    platform::redraw::HostWaker,
+};
 
 use super::{
     LaunchTarget, LauncherBridge, PendingLaunch, PickerIntent, SafeAreaInsets,
@@ -72,6 +78,15 @@ pub(super) struct LauncherContentHost;
 pub(super) struct LauncherScrollArea;
 
 #[derive(Component)]
+pub(super) struct LogViewerScrollArea;
+
+#[derive(Component)]
+struct LogsButtonNode;
+
+#[derive(Component)]
+struct LogViewerModalNode;
+
+#[derive(Component)]
 struct GameCardNode {
     entry_id: String,
 }
@@ -91,6 +106,9 @@ pub(super) struct ProgressTextNode;
 const BG_POPUP_ITEM_HOVER: Color = Color::srgb(0.184, 0.212, 0.286);
 const BG_POPUP_DANGER_HOVER: Color = Color::srgba(0.82, 0.22, 0.25, 0.24);
 const TEXT_DANGER: Color = Color::srgb(0.97, 0.45, 0.47);
+const TEXT_WARN: Color = Color::srgb(0.96, 0.78, 0.36);
+const BG_BADGE_ACCENT: Color = Color::srgba(0.184, 0.435, 0.929, 0.24);
+const BG_LOG_SURFACE: Color = Color::srgb(0.063, 0.071, 0.094);
 const POPUP_MENU_WIDTH: f32 = 216.0;
 const POPUP_MENU_ESTIMATED_HEIGHT: f32 = 132.0;
 const POPUP_EDGE_MARGIN: f32 = 8.0;
@@ -124,11 +142,58 @@ pub(crate) struct TouchScrollState {
     dragging: bool,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct OpenedLogFile {
+    pub(crate) entry: LogFileEntry,
+    pub(crate) content: Result<LogFileContent, String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LogViewerState {
+    pub(crate) files: Vec<LogFileEntry>,
+    pub(crate) opened: Option<OpenedLogFile>,
+    pub(crate) status_note: Option<String>,
+}
+
+impl LogViewerState {
+    pub(crate) fn open_default() -> Self {
+        let current = current_log_file();
+        let files = list_log_files_in(&logs_dir(), current.as_deref());
+        Self {
+            files,
+            opened: None,
+            status_note: None,
+        }
+    }
+
+    pub(crate) fn refresh_list(&mut self) {
+        let current = current_log_file();
+        self.files = list_log_files_in(&logs_dir(), current.as_deref());
+    }
+
+    pub(crate) fn open_file(&mut self, entry: LogFileEntry) {
+        let content = read_log_file_preview(&entry.path, MAX_LOG_PREVIEW_BYTES);
+        self.opened = Some(OpenedLogFile { entry, content });
+        self.status_note = None;
+    }
+
+    pub(crate) fn refresh_opened(&mut self) {
+        self.refresh_list();
+        if let Some(opened) = &mut self.opened {
+            if let Some(updated) = self.files.iter().find(|f| f.path == opened.entry.path) {
+                opened.entry = updated.clone();
+            }
+            opened.content = read_log_file_preview(&opened.entry.path, MAX_LOG_PREVIEW_BYTES);
+        }
+    }
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct LauncherState {
     pub(crate) entries: Vec<LibraryEntry>,
     pub(crate) icon_handles: HashMap<String, Handle<Image>>,
     pub(crate) active_menu: Option<ActiveContextMenu>,
+    pub(crate) log_viewer: Option<LogViewerState>,
     pub(crate) importing: Option<Arc<ImportProgress>>,
     pub(crate) progress_tick: u64,
     pub(crate) error_message: Option<String>,
@@ -258,6 +323,7 @@ pub(crate) fn teardown_launcher(world: &mut World) {
     }
     if let Some(mut state) = world.get_resource_mut::<LauncherState>() {
         state.active_menu = None;
+        state.log_viewer = None;
         state.long_press = None;
         state.drag_hovering = false;
         state.dirty = false;
@@ -451,7 +517,11 @@ fn build_launcher_content(
         commands.entity(host).add_child(scroll_area);
     }
 
-    // 3. Error banner (dismissible)
+    // 3. Floating bottom-right "Logs" entry button (accessible on desktop and mobile)
+    let logs_btn = spawn_logs_button(commands);
+    commands.entity(host).add_child(logs_btn);
+
+    // 4. Error banner (dismissible, sits cleanly above the bottom-right Logs button)
     if let Some(error) = &state.error_message {
         let banner = commands
             .spawn((
@@ -459,7 +529,7 @@ fn build_launcher_content(
                     position_type: PositionType::Absolute,
                     left: px(24.0),
                     right: px(24.0),
-                    bottom: px(20.0),
+                    bottom: px(72.0),
                     padding: UiRect::axes(px(16.0), px(12.0)),
                     border_radius: BorderRadius::all(px(10.0)),
                     flex_direction: FlexDirection::Row,
@@ -576,6 +646,659 @@ fn build_launcher_content(
         let modal = spawn_import_modal(commands, progress);
         commands.entity(host).add_child(modal);
     }
+
+    // 7. Log files list & content viewer modal
+    if let Some(viewer) = &state.log_viewer {
+        let modal = spawn_log_viewer_modal(commands, viewer);
+        commands.entity(host).add_child(modal);
+    }
+}
+
+fn spawn_logs_button(commands: &mut Commands) -> Entity {
+    let button = commands
+        .spawn((
+            LogsButtonNode,
+            Node {
+                position_type: PositionType::Absolute,
+                right: px(20.0),
+                bottom: px(20.0),
+                height: px(40.0),
+                min_width: px(74.0),
+                padding: UiRect::axes(px(16.0), px(8.0)),
+                border: UiRect::all(px(1.0)),
+                border_radius: BorderRadius::all(px(10.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(BG_BUTTON),
+            BorderColor::all(BORDER_SUBTLE),
+            ActionButtonStyle {
+                normal: BG_BUTTON,
+                hovered: BG_BUTTON_HOVER,
+            },
+        ))
+        .observe(on_button_over)
+        .observe(on_button_out)
+        .observe(
+            |mut click: On<PointerClick>,
+             mut state: ResMut<LauncherState>,
+             mut redraw: MessageWriter<RequestRedraw>| {
+                if click.button != PointerButton::Primary || state.importing.is_some() {
+                    return;
+                }
+                click.propagate(false);
+                state.active_menu = None;
+                state.log_viewer = Some(LogViewerState::open_default());
+                state.dirty = true;
+                redraw.write(RequestRedraw);
+            },
+        )
+        .id();
+
+    let label = commands
+        .spawn((
+            Text::new("Logs"),
+            ui_font(14.0, FontWeight::MEDIUM),
+            TextColor(TEXT_PRIMARY),
+            Pickable::IGNORE,
+        ))
+        .id();
+    commands.entity(button).add_child(label);
+    button
+}
+
+fn spawn_modal_action_button(
+    commands: &mut Commands,
+    label: &str,
+    bg: Color,
+    bg_hover: Color,
+    border: Color,
+    text_color: Color,
+) -> Entity {
+    let btn = commands
+        .spawn((
+            Node {
+                height: px(34.0),
+                padding: UiRect::axes(px(12.0), px(6.0)),
+                border: UiRect::all(px(1.0)),
+                border_radius: BorderRadius::all(px(8.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                flex_shrink: 0.0,
+                ..default()
+            },
+            BackgroundColor(bg),
+            BorderColor::all(border),
+            ActionButtonStyle {
+                normal: bg,
+                hovered: bg_hover,
+            },
+        ))
+        .observe(on_button_over)
+        .observe(on_button_out)
+        .id();
+    let txt = commands
+        .spawn((
+            Text::new(label.to_string()),
+            ui_font(13.0, FontWeight::MEDIUM),
+            TextColor(text_color),
+            Pickable::IGNORE,
+        ))
+        .id();
+    commands.entity(btn).add_child(txt);
+    btn
+}
+
+fn spawn_log_viewer_modal(commands: &mut Commands, viewer: &LogViewerState) -> Entity {
+    let backdrop = commands
+        .spawn((
+            LogViewerModalNode,
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0.0),
+                right: px(0.0),
+                top: px(0.0),
+                bottom: px(0.0),
+                padding: UiRect::all(px(16.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(BG_BACKDROP),
+        ))
+        .observe(
+            |mut click: On<PointerClick>,
+             mut state: ResMut<LauncherState>,
+             mut redraw: MessageWriter<RequestRedraw>| {
+                if click.button == PointerButton::Primary {
+                    click.propagate(false);
+                    state.log_viewer = None;
+                    state.dirty = true;
+                    redraw.write(RequestRedraw);
+                }
+            },
+        )
+        .id();
+
+    let card = commands
+        .spawn((
+            Node {
+                width: percent(94.0),
+                max_width: px(840.0),
+                height: percent(86.0),
+                max_height: px(740.0),
+                border: UiRect::all(px(1.0)),
+                border_radius: BorderRadius::all(px(14.0)),
+                flex_direction: FlexDirection::Column,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(BG_MODAL),
+            BorderColor::all(BORDER_SUBTLE),
+        ))
+        .observe(|mut click: On<PointerClick>| {
+            // Prevent clicks inside the modal card from dismissing the backdrop.
+            click.propagate(false);
+        })
+        .id();
+
+    // Header bar
+    let header = commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                min_height: px(54.0),
+                padding: UiRect::axes(px(16.0), px(10.0)),
+                border: UiRect::bottom(px(1.0)),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: px(10.0),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            BackgroundColor(BG_HEADER),
+            BorderColor::all(BORDER_SUBTLE),
+        ))
+        .id();
+
+    let left_group = commands
+        .spawn(Node {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(10.0),
+            flex_shrink: 1.0,
+            min_width: px(0.0),
+            overflow: Overflow::clip(),
+            ..default()
+        })
+        .id();
+
+    if let Some(opened) = &viewer.opened {
+        let back_btn = spawn_modal_action_button(
+            commands,
+            "Back",
+            BG_BUTTON,
+            BG_BUTTON_HOVER,
+            BORDER_SUBTLE,
+            TEXT_PRIMARY,
+        );
+        commands.entity(back_btn).observe(
+            |mut click: On<PointerClick>,
+             mut state: ResMut<LauncherState>,
+             mut redraw: MessageWriter<RequestRedraw>| {
+                if click.button != PointerButton::Primary {
+                    return;
+                }
+                click.propagate(false);
+                if let Some(viewer) = state.log_viewer.as_mut() {
+                    viewer.opened = None;
+                    viewer.refresh_list();
+                    state.dirty = true;
+                    redraw.write(RequestRedraw);
+                }
+            },
+        );
+        let title = commands
+            .spawn((
+                Text::new(opened.entry.file_name.clone()),
+                ui_font(15.0, FontWeight::SEMIBOLD),
+                TextColor(TEXT_PRIMARY),
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands
+            .entity(left_group)
+            .add_children(&[back_btn, title]);
+    } else {
+        let title = commands
+            .spawn((
+                Text::new(format!("Logs ({})", viewer.files.len())),
+                ui_font(16.0, FontWeight::SEMIBOLD),
+                TextColor(TEXT_PRIMARY),
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands.entity(left_group).add_child(title);
+    }
+
+    let right_group = commands
+        .spawn(Node {
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(8.0),
+            flex_shrink: 0.0,
+            ..default()
+        })
+        .id();
+
+    let refresh_btn = spawn_modal_action_button(
+        commands,
+        "Refresh",
+        BG_BUTTON,
+        BG_BUTTON_HOVER,
+        BORDER_SUBTLE,
+        TEXT_PRIMARY,
+    );
+    commands.entity(refresh_btn).observe(
+        |mut click: On<PointerClick>,
+         mut state: ResMut<LauncherState>,
+         mut redraw: MessageWriter<RequestRedraw>| {
+            if click.button != PointerButton::Primary {
+                return;
+            }
+            click.propagate(false);
+            if let Some(viewer) = state.log_viewer.as_mut() {
+                if viewer.opened.is_some() {
+                    viewer.refresh_opened();
+                } else {
+                    viewer.refresh_list();
+                }
+                viewer.status_note = None;
+                state.dirty = true;
+                redraw.write(RequestRedraw);
+            }
+        },
+    );
+    commands.entity(right_group).add_child(refresh_btn);
+
+    if let Some(opened) = &viewer.opened {
+        if !opened.entry.is_current {
+            let delete_path = opened.entry.path.clone();
+            let delete_btn = spawn_modal_action_button(
+                commands,
+                "Delete",
+                BG_BUTTON_DANGER,
+                BG_BUTTON_DANGER_HOVER,
+                BG_BUTTON_DANGER,
+                TEXT_PRIMARY,
+            );
+            commands.entity(delete_btn).observe(
+                move |mut click: On<PointerClick>,
+                      mut state: ResMut<LauncherState>,
+                      mut redraw: MessageWriter<RequestRedraw>| {
+                    if click.button != PointerButton::Primary {
+                        return;
+                    }
+                    click.propagate(false);
+                    let current = current_log_file();
+                    match delete_log_file(&delete_path, current.as_deref()) {
+                        Ok(()) => {
+                            if let Some(viewer) = state.log_viewer.as_mut() {
+                                viewer.opened = None;
+                                viewer.refresh_list();
+                                viewer.status_note = Some("Log file deleted".to_string());
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(viewer) = state.log_viewer.as_mut() {
+                                viewer.status_note = Some(err);
+                            }
+                        }
+                    }
+                    state.dirty = true;
+                    redraw.write(RequestRedraw);
+                },
+            );
+            commands.entity(right_group).add_child(delete_btn);
+        }
+    } else if viewer.files.iter().any(|f| !f.is_current) {
+        let clear_btn = spawn_modal_action_button(
+            commands,
+            "Clear Old",
+            BG_BUTTON,
+            BG_POPUP_DANGER_HOVER,
+            BORDER_SUBTLE,
+            TEXT_DANGER,
+        );
+        commands.entity(clear_btn).observe(
+            |mut click: On<PointerClick>,
+             mut state: ResMut<LauncherState>,
+             mut redraw: MessageWriter<RequestRedraw>| {
+                if click.button != PointerButton::Primary {
+                    return;
+                }
+                click.propagate(false);
+                let current = current_log_file();
+                let removed = clear_old_log_files_in(&logs_dir(), current.as_deref());
+                if let Some(viewer) = state.log_viewer.as_mut() {
+                    viewer.refresh_list();
+                    viewer.status_note = Some(format!("Cleared {removed} old log file(s)"));
+                }
+                state.dirty = true;
+                redraw.write(RequestRedraw);
+            },
+        );
+        commands.entity(right_group).add_child(clear_btn);
+    }
+
+    let close_btn = spawn_modal_action_button(
+        commands,
+        "Close",
+        BG_BUTTON,
+        BG_BUTTON_HOVER,
+        BORDER_SUBTLE,
+        TEXT_PRIMARY,
+    );
+    commands.entity(close_btn).observe(
+        |mut click: On<PointerClick>,
+         mut state: ResMut<LauncherState>,
+         mut redraw: MessageWriter<RequestRedraw>| {
+            if click.button != PointerButton::Primary {
+                return;
+            }
+            click.propagate(false);
+            state.log_viewer = None;
+            state.dirty = true;
+            redraw.write(RequestRedraw);
+        },
+    );
+    commands.entity(right_group).add_child(close_btn);
+
+    commands
+        .entity(header)
+        .add_children(&[left_group, right_group]);
+    commands.entity(card).add_child(header);
+
+    // Optional status note / path subheader
+    let subheader_text = if let Some(note) = &viewer.status_note {
+        note.clone()
+    } else if let Some(opened) = &viewer.opened {
+        match &opened.content {
+            Ok(content) if content.truncated_head_bytes > 0 => format!(
+                "{}  •  Showing latest {} (earlier {} omitted)",
+                format_byte_size(content.total_bytes),
+                format_byte_size(content.total_bytes - content.truncated_head_bytes),
+                format_byte_size(content.truncated_head_bytes),
+            ),
+            Ok(content) => format!(
+                "{}  •  {}",
+                format_byte_size(content.total_bytes),
+                opened.entry.path.display()
+            ),
+            Err(_) => opened.entry.path.display().to_string(),
+        }
+    } else {
+        logs_dir().display().to_string()
+    };
+    let subheader = commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                padding: UiRect::axes(px(16.0), px(7.0)),
+                border: UiRect::bottom(px(1.0)),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            BackgroundColor(BG_LOG_SURFACE),
+            BorderColor::all(BORDER_SUBTLE),
+        ))
+        .id();
+    let subheader_label = commands
+        .spawn((
+            Text::new(subheader_text),
+            ui_font(11.5, FontWeight::NORMAL),
+            TextColor(TEXT_MUTED),
+            Pickable::IGNORE,
+        ))
+        .id();
+    commands.entity(subheader).add_child(subheader_label);
+    commands.entity(card).add_child(subheader);
+
+    // Scrollable body (wheel + touch drag supported)
+    let scroll_area = commands
+        .spawn((
+            LogViewerScrollArea,
+            ScrollPosition::default(),
+            Node {
+                width: percent(100.0),
+                flex_grow: 1.0,
+                min_height: px(0.0),
+                flex_direction: FlexDirection::Column,
+                overflow: Overflow::scroll_y(),
+                ..default()
+            },
+            BackgroundColor(BG_LOG_SURFACE),
+        ))
+        .id();
+
+    let body = commands
+        .spawn(Node {
+            width: percent(100.0),
+            padding: UiRect::all(px(14.0)),
+            flex_direction: FlexDirection::Column,
+            row_gap: px(8.0),
+            ..default()
+        })
+        .id();
+
+    if let Some(opened) = &viewer.opened {
+        match &opened.content {
+            Ok(content) if content.text.trim().is_empty() => {
+                let empty = commands
+                    .spawn((
+                        Text::new("(Log file is currently empty)"),
+                        ui_font(13.0, FontWeight::NORMAL),
+                        TextColor(TEXT_MUTED),
+                    ))
+                    .id();
+                commands.entity(body).add_child(empty);
+            }
+            Ok(content) => {
+                for (chunk, color) in group_log_lines_for_display(&content.text) {
+                    let block = commands
+                        .spawn((
+                            Text::new(chunk),
+                            ui_font(12.0, FontWeight::NORMAL),
+                            TextColor(color),
+                            Pickable::IGNORE,
+                        ))
+                        .id();
+                    commands.entity(body).add_child(block);
+                }
+            }
+            Err(err) => {
+                let err_node = commands
+                    .spawn((
+                        Text::new(err.clone()),
+                        ui_font(13.0, FontWeight::NORMAL),
+                        TextColor(TEXT_DANGER),
+                    ))
+                    .id();
+                commands.entity(body).add_child(err_node);
+            }
+        }
+    } else if viewer.files.is_empty() {
+        let empty = commands
+            .spawn((
+                Text::new("No log files recorded yet."),
+                ui_font(14.0, FontWeight::NORMAL),
+                TextColor(TEXT_MUTED),
+            ))
+            .id();
+        commands.entity(body).add_child(empty);
+    } else {
+        for entry in &viewer.files {
+            let row = spawn_log_file_row(commands, entry);
+            commands.entity(body).add_child(row);
+        }
+    }
+
+    commands.entity(scroll_area).add_child(body);
+    commands.entity(card).add_child(scroll_area);
+    commands.entity(backdrop).add_child(card);
+    backdrop
+}
+
+fn spawn_log_file_row(commands: &mut Commands, entry: &LogFileEntry) -> Entity {
+    let clicked_entry = entry.clone();
+    let row = commands
+        .spawn((
+            Node {
+                width: percent(100.0),
+                min_height: px(50.0),
+                padding: UiRect::axes(px(14.0), px(10.0)),
+                border: UiRect::all(px(1.0)),
+                border_radius: BorderRadius::all(px(10.0)),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: px(10.0),
+                ..default()
+            },
+            BackgroundColor(BG_CARD),
+            BorderColor::all(if entry.is_current {
+                BORDER_ACCENT
+            } else {
+                BORDER_SUBTLE
+            }),
+            ActionButtonStyle {
+                normal: BG_CARD,
+                hovered: BG_CARD_HOVER,
+            },
+        ))
+        .observe(on_button_over)
+        .observe(on_button_out)
+        .observe(
+            move |mut click: On<PointerClick>,
+                  mut state: ResMut<LauncherState>,
+                  mut redraw: MessageWriter<RequestRedraw>| {
+                if click.button != PointerButton::Primary || state.touch_scroll.dragging {
+                    return;
+                }
+                click.propagate(false);
+                if let Some(viewer) = state.log_viewer.as_mut() {
+                    viewer.open_file(clicked_entry.clone());
+                    state.dirty = true;
+                    redraw.write(RequestRedraw);
+                }
+            },
+        )
+        .id();
+
+    let left = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(8.0),
+                flex_shrink: 1.0,
+                min_width: px(0.0),
+                ..default()
+            },
+            Pickable::IGNORE,
+        ))
+        .id();
+
+    let name = commands
+        .spawn((
+            Text::new(entry.file_name.clone()),
+            ui_font(13.5, FontWeight::MEDIUM),
+            TextColor(TEXT_PRIMARY),
+            Pickable::IGNORE,
+        ))
+        .id();
+    commands.entity(left).add_child(name);
+
+    if entry.is_current {
+        let badge = commands
+            .spawn((
+                Node {
+                    padding: UiRect::axes(px(8.0), px(2.0)),
+                    border_radius: BorderRadius::all(px(6.0)),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                BackgroundColor(BG_BADGE_ACCENT),
+                Pickable::IGNORE,
+            ))
+            .id();
+        let badge_txt = commands
+            .spawn((
+                Text::new("Current"),
+                ui_font(11.0, FontWeight::SEMIBOLD),
+                TextColor(BORDER_ACCENT),
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands.entity(badge).add_child(badge_txt);
+        commands.entity(left).add_child(badge);
+    }
+
+    let size_text = commands
+        .spawn((
+            Text::new(format_byte_size(entry.size_bytes)),
+            ui_font(12.5, FontWeight::NORMAL),
+            TextColor(TEXT_MUTED),
+            Pickable::IGNORE,
+        ))
+        .id();
+
+    commands.entity(row).add_children(&[left, size_text]);
+    row
+}
+
+fn log_line_color(line: &str) -> Color {
+    if line.contains(" ERROR ") || line.contains(" PANIC ") {
+        TEXT_DANGER
+    } else if line.contains(" WARN ") {
+        TEXT_WARN
+    } else if line.contains(" DEBUG ") || line.contains(" TRACE ") || line.starts_with("=== ") {
+        TEXT_MUTED
+    } else {
+        TEXT_PRIMARY
+    }
+}
+
+/// Groups consecutive lines sharing the same severity color into bounded chunks
+/// so large logs stay fast to lay out on mobile devices.
+fn group_log_lines_for_display(text: &str) -> Vec<(String, Color)> {
+    const MAX_LINES_PER_CHUNK: usize = 32;
+    let mut chunks: Vec<(String, Color)> = Vec::new();
+    let mut buf = String::new();
+    let mut current_color: Option<Color> = None;
+    let mut line_count = 0usize;
+
+    for line in text.lines() {
+        let color = log_line_color(line);
+        if current_color.is_some_and(|c| c != color) || line_count >= MAX_LINES_PER_CHUNK {
+            if let Some(c) = current_color.take() {
+                chunks.push((std::mem::take(&mut buf), c));
+            }
+            line_count = 0;
+        }
+        if !buf.is_empty() {
+            buf.push('\n');
+        }
+        buf.push_str(line);
+        current_color = Some(color);
+        line_count += 1;
+    }
+    if let Some(c) = current_color {
+        chunks.push((buf, c));
+    }
+    chunks
 }
 
 fn spawn_centered_picker_bar(commands: &mut Commands, icons: &LauncherIcons) -> Entity {
@@ -1736,7 +2459,14 @@ pub(crate) fn update_long_press(
 pub(crate) fn handle_scroll_wheel(
     mut wheels: MessageReader<MouseWheel>,
     state: Res<LauncherState>,
-    mut scrollables: Query<(&ComputedNode, &mut ScrollPosition), With<LauncherScrollArea>>,
+    mut launcher_scrollables: Query<
+        (&ComputedNode, &mut ScrollPosition),
+        (With<LauncherScrollArea>, Without<LogViewerScrollArea>),
+    >,
+    mut log_scrollables: Query<
+        (&ComputedNode, &mut ScrollPosition),
+        (With<LogViewerScrollArea>, Without<LauncherScrollArea>),
+    >,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if state.active_menu.is_some() || state.importing.is_some() {
@@ -1754,18 +2484,34 @@ pub(crate) fn handle_scroll_wheel(
     if delta_y.abs() < f32::EPSILON {
         return;
     }
-    for (computed, mut position) in &mut scrollables {
-        let max_y = (computed.content_size().y - computed.size().y).max(0.0)
-            * computed.inverse_scale_factor();
-        position.y = (position.y - delta_y).clamp(0.0, max_y);
-        redraw.write(RequestRedraw);
+    if state.log_viewer.is_some() {
+        for (computed, mut position) in &mut log_scrollables {
+            let max_y = (computed.content_size().y - computed.size().y).max(0.0)
+                * computed.inverse_scale_factor();
+            position.y = (position.y - delta_y).clamp(0.0, max_y);
+            redraw.write(RequestRedraw);
+        }
+    } else {
+        for (computed, mut position) in &mut launcher_scrollables {
+            let max_y = (computed.content_size().y - computed.size().y).max(0.0)
+                * computed.inverse_scale_factor();
+            position.y = (position.y - delta_y).clamp(0.0, max_y);
+            redraw.write(RequestRedraw);
+        }
     }
 }
 
 pub(crate) fn handle_touch_scroll(
     mut events: MessageReader<WindowEvent>,
     mut state: ResMut<LauncherState>,
-    mut scrollables: Query<(&ComputedNode, &mut ScrollPosition), With<LauncherScrollArea>>,
+    mut launcher_scrollables: Query<
+        (&ComputedNode, &mut ScrollPosition),
+        (With<LauncherScrollArea>, Without<LogViewerScrollArea>),
+    >,
+    mut log_scrollables: Query<
+        (&ComputedNode, &mut ScrollPosition),
+        (With<LogViewerScrollArea>, Without<LauncherScrollArea>),
+    >,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     for event in events.read() {
@@ -1794,11 +2540,22 @@ pub(crate) fn handle_touch_scroll(
                     }
                     if state.touch_scroll.dragging {
                         state.touch_scroll.last_y = touch.position.y;
-                        for (computed, mut position) in &mut scrollables {
-                            let max_y = (computed.content_size().y - computed.size().y).max(0.0)
-                                * computed.inverse_scale_factor();
-                            position.y = (position.y - dy).clamp(0.0, max_y);
-                            redraw.write(RequestRedraw);
+                        if state.log_viewer.is_some() {
+                            for (computed, mut position) in &mut log_scrollables {
+                                let max_y = (computed.content_size().y - computed.size().y)
+                                    .max(0.0)
+                                    * computed.inverse_scale_factor();
+                                position.y = (position.y - dy).clamp(0.0, max_y);
+                                redraw.write(RequestRedraw);
+                            }
+                        } else {
+                            for (computed, mut position) in &mut launcher_scrollables {
+                                let max_y = (computed.content_size().y - computed.size().y)
+                                    .max(0.0)
+                                    * computed.inverse_scale_factor();
+                                position.y = (position.y - dy).clamp(0.0, max_y);
+                                redraw.write(RequestRedraw);
+                            }
                         }
                     }
                 }
@@ -1821,7 +2578,16 @@ pub(crate) fn handle_escape_key(
     if !keys.just_pressed(KeyCode::Escape) {
         return;
     }
-    if state.active_menu.is_some() {
+    if let Some(viewer) = state.log_viewer.as_mut() {
+        if viewer.opened.is_some() {
+            viewer.opened = None;
+            viewer.refresh_list();
+        } else {
+            state.log_viewer = None;
+        }
+        state.dirty = true;
+        redraw.write(RequestRedraw);
+    } else if state.active_menu.is_some() {
         state.active_menu = None;
         state.dirty = true;
         redraw.write(RequestRedraw);
@@ -1884,7 +2650,10 @@ mod tests {
             .iter(&world)
             .map(|t| t.0.clone())
             .collect();
-        assert_eq!(texts, vec!["Open".to_string(), "Import".to_string()]);
+        assert_eq!(
+            texts,
+            vec!["Open".to_string(), "Import".to_string(), "Logs".to_string()]
+        );
         assert_eq!(
             world
                 .query_filtered::<Entity, With<LauncherScrollArea>>()
@@ -1892,14 +2661,21 @@ mod tests {
                 .count(),
             0
         );
-        // Host has a single centered container child (no header bar).
+        // Host has the centered container + bottom-right floating Logs button (no header bar).
         let host_children = world.get::<Children>(host).expect("host children");
-        assert_eq!(host_children.len(), 1);
+        assert_eq!(host_children.len(), 2);
         let centered_node = world
             .get::<Node>(host_children[0])
             .expect("centered container node");
         assert_eq!(centered_node.justify_content, JustifyContent::Center);
         assert_eq!(centered_node.align_items, AlignItems::Center);
+        let logs_node = world
+            .query_filtered::<&Node, With<LogsButtonNode>>()
+            .single(&world)
+            .expect("bottom-right logs button");
+        assert_eq!(logs_node.position_type, PositionType::Absolute);
+        assert_eq!(logs_node.right, px(20.0));
+        assert_eq!(logs_node.bottom, px(20.0));
     }
 
     #[test]
@@ -1932,9 +2708,10 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Open"));
         assert!(texts.iter().any(|t| t == "Import"));
         assert!(texts.iter().any(|t| t == "Sample Game"));
-        // Host has header bar + scrollable game grid.
+        assert!(texts.iter().any(|t| t == "Logs"));
+        // Host has header bar + scrollable game grid + bottom-right floating Logs button.
         let host_children = world.get::<Children>(host).expect("host children");
-        assert_eq!(host_children.len(), 2);
+        assert_eq!(host_children.len(), 3);
         assert_eq!(
             world
                 .query_filtered::<Entity, With<LauncherScrollArea>>()
@@ -1949,5 +2726,88 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn log_viewer_modal_lists_files_and_displays_opened_file_content() {
+        let mut world = World::new();
+        let host = world.spawn((LauncherContentHost, Node::default())).id();
+        let sample_log = LogFileEntry {
+            path: PathBuf::from("/tmp/hiraku-20261208-120000-42.log"),
+            file_name: "hiraku-20261208-120000-42.log".to_string(),
+            size_bytes: 512,
+            modified_secs: 1_700_000_000,
+            is_current: true,
+        };
+        let state = LauncherState {
+            log_viewer: Some(LogViewerState {
+                files: vec![sample_log.clone()],
+                opened: None,
+                status_note: None,
+            }),
+            ..Default::default()
+        };
+        let icons = test_icons();
+        {
+            let mut commands = world.commands();
+            build_launcher_content(
+                &mut commands,
+                host,
+                &state,
+                &icons,
+                SafeAreaInsets::default(),
+                Vec2::new(390.0, 844.0),
+            );
+        }
+        world.flush();
+
+        let list_texts: Vec<String> = world
+            .query::<&Text>()
+            .iter(&world)
+            .map(|t| t.0.clone())
+            .collect();
+        assert!(list_texts.iter().any(|t| t == "Logs (1)"));
+        assert!(list_texts.iter().any(|t| t == "hiraku-20261208-120000-42.log"));
+        assert!(list_texts.iter().any(|t| t == "Current"));
+
+        // Now render opened file content view.
+        let mut world2 = World::new();
+        let host2 = world2.spawn((LauncherContentHost, Node::default())).id();
+        let opened_state = LauncherState {
+            log_viewer: Some(LogViewerState {
+                files: vec![sample_log.clone()],
+                opened: Some(OpenedLogFile {
+                    entry: sample_log,
+                    content: Ok(LogFileContent {
+                        text: "2026-12-08 INFO boot\n2026-12-08 ERROR something failed".into(),
+                        total_bytes: 58,
+                        truncated_head_bytes: 0,
+                    }),
+                }),
+                status_note: None,
+            }),
+            ..Default::default()
+        };
+        {
+            let mut commands = world2.commands();
+            build_launcher_content(
+                &mut commands,
+                host2,
+                &opened_state,
+                &icons,
+                SafeAreaInsets::default(),
+                Vec2::new(390.0, 844.0),
+            );
+        }
+        world2.flush();
+
+        let opened_texts: Vec<String> = world2
+            .query::<&Text>()
+            .iter(&world2)
+            .map(|t| t.0.clone())
+            .collect();
+        assert!(opened_texts.iter().any(|t| t == "Back"));
+        assert!(opened_texts.iter().any(|t| t.contains("INFO boot")));
+        assert!(opened_texts.iter().any(|t| t.contains("ERROR something failed")));
     }
 }
