@@ -60,6 +60,7 @@ pub(super) fn run(vfs: &HdpVfs, entry: &str, textures: &TextureCatalog, terms: &
     let settings = storage::read_user_settings(vfs.user_preferences().map_err(msg)?).map_err(msg)?;
     let printer_settings = vfs.printer_settings().map_err(msg)?;
     let mut story = StoryRuntime::new(compile_story_program(vfs, &startup)?).map_err(msg)?;
+    story.set_canvas_size(crate::script::story::canvas_size_from_vfs(vfs));
     story.set_globals(capabilities::engine_globals(&settings)).map_err(msg)?;
     story.initialize_input_mode(&InputMode::default());
     policy.roles.clear();

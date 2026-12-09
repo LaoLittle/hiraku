@@ -20,6 +20,7 @@ pub(crate) struct ActorPatch {
     focus: Option<bool>,
     blur: Option<f64>,
     tint: Option<[i64; 4]>,
+    color_grade: Option<([i64; 4], f64, f64)>,
     rotation: Option<f64>,
     depth: Option<f64>,
     clip: Option<Option<String>>,
@@ -66,10 +67,10 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
 
 }
 fn apply_patch(context: &mut StoryHostContext, actor: ActorIdentity, patch: ActorPatch) -> Result<(), NativeError> {
-    let ActorPatch { expressions, position, scale, focus, blur, tint, rotation, depth, clip, dissolve_mask, dissolve_softness, showing, hiding, offset, oscillation, jitter, jitter_interval, period_x, period_y, stopping, time, easing } = patch;
+    let ActorPatch { expressions, position, scale, focus, blur, tint, color_grade, rotation, depth, clip, dissolve_mask, dissolve_softness, showing, hiding, offset, oscillation, jitter, jitter_interval, period_x, period_y, stopping, time, easing } = patch;
     let seconds = time.map(|value| value.as_secs_f64());
     // Validate the complete detached patch before touching presentation state.
-    if position.is_some_and(|value| !value.resolve().into_iter().all(f32::is_finite))
+    if position.is_some_and(|value| !value.resolve_for(context.canvas_size()).into_iter().all(f32::is_finite))
         || scale.is_some_and(|value| !value.is_finite() || !(value as f32).is_finite() || value <= 0.0)
         || rotation.is_some_and(|value| !value.is_finite() || !(value as f32).is_finite())
         || depth.is_some_and(|value| !value.is_finite() || !(0.0..=29.0).contains(&value)) {
@@ -94,12 +95,22 @@ fn apply_patch(context: &mut StoryHostContext, actor: ActorIdentity, patch: Acto
     }
 
     let tint = tint.map(|channels| channels.map(|value| value as f32 / 255.0));
+    let color_grade = color_grade.map(|(channels, brightness, contrast)| {
+        crate::script::actor_color_grade::ColorGradeSpec {
+            overlay: channels.map(|value| value as f32 / 255.0),
+            brightness: brightness as f32,
+            contrast: contrast as f32,
+        }
+    });
+    if let Some(grade) = color_grade {
+        grade.validate().map_err(NativeError::message)?;
+    }
     if blur.is_some_and(|radius| !radius.is_finite() || radius < 0.0 || radius > f32::MAX as f64) {
         return Err(NativeError::message(
             "Actor.blur requires a finite, non-negative radius",
         ));
     }
-    let appearance_only = (blur.is_some() || tint.is_some())
+    let appearance_only = (blur.is_some() || tint.is_some() || color_grade.is_some())
         && expressions.is_empty()
         && position.is_none()
         && scale.is_none()
@@ -205,6 +216,21 @@ fn apply_patch(context: &mut StoryHostContext, actor: ActorIdentity, patch: Acto
             animation,
         });
     }
+    if let Some(grade) = color_grade {
+        let animation = AnimationSpec::Linear(0.3, false)
+            .with_time(seconds.unwrap_or(0.3))?
+            .with_easing(easing.unwrap_or(Easing::Linear))?;
+        let actor_id = context
+            .actors.actor_mut(actor.0)
+            .map_err(|error| NativeError::message(error.to_string()))?
+            .display_instance
+            .clone();
+        context.push_effect(StoryEffect::ActorColorGrade {
+            actor_id,
+            grade,
+            animation,
+        });
+    }
     context
         .commit_actor(actor.0)
         .map_err(|error| NativeError::message(error.to_string()))
@@ -224,7 +250,7 @@ mod api {
         Ok(ActorBuilder(id))
     }
     #[hks(name = "at", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_0(context: &mut StoryHostContext, b: ActorBuilder, value: ActorPlacement) -> Result<ActorBuilder, NativeError> { if !value.resolve().into_iter().all(f32::is_finite) { return Err(NativeError::message("invalid actor position")); } patch(context, b)?.position = Some(value); Ok(b) }
+    fn actor_modifier_0(context: &mut StoryHostContext, b: ActorBuilder, value: ActorPlacement) -> Result<ActorBuilder, NativeError> { if !value.resolve_for(context.canvas_size()).into_iter().all(f32::is_finite) { return Err(NativeError::message("invalid actor position")); } patch(context, b)?.position = Some(value); Ok(b) }
     #[hks(name = "scale", selector = "ActorBuilder", receiver)]
     fn actor_modifier_1(context: &mut StoryHostContext, b: ActorBuilder, value: f64) -> Result<ActorBuilder, NativeError> { if !value.is_finite() || !(value as f32).is_finite() || value <= 0.0 { return Err(NativeError::message("invalid actor scale")); } patch(context, b)?.scale = Some(value); Ok(b) }
     #[hks(name = "rotation", selector = "ActorBuilder", receiver)]
@@ -243,6 +269,15 @@ mod api {
     fn actor_modifier_8(context: &mut StoryHostContext, b: ActorBuilder, radius: f64) -> Result<ActorBuilder, NativeError> { if !radius.is_finite() || radius < 0.0 || radius > f32::MAX as f64 { return Err(NativeError::message("Actor.blur requires a finite, non-negative radius")); } patch(context, b)?.blur = Some(radius); Ok(b) }
     #[hks(name = "tint", selector = "ActorBuilder", receiver)]
     fn actor_modifier_9(context: &mut StoryHostContext, b: ActorBuilder, red: i64, green: i64, blue: i64, alpha: i64) -> Result<ActorBuilder, NativeError> { let values = [red, green, blue, alpha]; if values.iter().any(|v| !(0..=255).contains(v)) { return Err(NativeError::message("Actor.tint requires four color bytes in 0..255")); } patch(context, b)?.tint = Some(values); Ok(b) }
+    #[hks(name = "colorGrade", selector = "ActorBuilder", receiver)]
+    fn actor_modifier_color_grade(context: &mut StoryHostContext, b: ActorBuilder, red: i64, green: i64, blue: i64, alpha: i64, brightness: f64, contrast: f64) -> Result<ActorBuilder, NativeError> {
+        let values = [red, green, blue, alpha];
+        if values.iter().any(|v| !(0..=255).contains(v)) || !brightness.is_finite() || !(-1.0..=1.0).contains(&brightness) || !contrast.is_finite() || !(-1.0..=1.0).contains(&contrast) {
+            return Err(NativeError::message("Actor.colorGrade requires four bytes in 0..255 and brightness/contrast in -1..1"));
+        }
+        patch(context, b)?.color_grade = Some((values, brightness, contrast));
+        Ok(b)
+    }
     #[hks(name = "dissolve", selector = "ActorBuilder", receiver)]
     fn actor_modifier_10(context: &mut StoryHostContext, b: ActorBuilder, mask: String, softness: f64) -> Result<ActorBuilder, NativeError> { if mask.is_empty() || !softness.is_finite() || !(0.0..=1.0).contains(&softness) { return Err(NativeError::message("Actor.dissolve needs a texture and softness between 0 and 1")); } let p = patch(context, b)?; p.dissolve_mask = Some(mask); p.dissolve_softness = Some(softness); Ok(b) }
     #[hks(name = "show", selector = "ActorBuilder", receiver)]
@@ -341,6 +376,24 @@ mod tests {
         assert!(
             compile_story_bytecode("test.hks", "char(\"alice\").tint(\"red\", 0, 0, 255)").is_err()
         );
+    }
+
+    #[test]
+    fn color_grade_accepts_int_bytes_and_float_light_adjustments() {
+        for source in [
+            "char(\"thim\").colorGrade(111, 63, 63, 191, 0, 0).blur(0).tint(255, 255, 255, 255).time(0ms)",
+            "char(\"thim\").colorGrade(0, 38, 181, 165, -0.098, -0.25).blur(0).tint(255, 255, 255, 255).time(0ms)",
+        ] {
+            let code = compile_story_bytecode("grade.hks", source).expect("compile colorGrade");
+            let mut runtime = StoryRuntime::new(code).expect("runtime");
+            let mut saw_grade = false;
+            while let Some(ev) = runtime.step().expect("step colorGrade") {
+                if matches!(ev, StoryRuntimeEvent::TaskEffect { effect: StoryEffect::ActorColorGrade { .. }, .. }) {
+                    saw_grade = true;
+                }
+            }
+            assert!(saw_grade, "expected ActorColorGrade effect for {source}");
+        }
     }
 
     #[test]

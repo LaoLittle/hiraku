@@ -10,8 +10,8 @@ pub use billboard::{Billboard, BillboardMode, BillboardPlugin};
 pub use clip::ClipRect;
 pub use material::Sprite3dMaterial;
 pub use sprite::{
-    BlendMode, MAX_LAYERS, MAX_MASKS, MaskMode, Sprite3d, Sprite3dError, SpriteDissolve,
-    SpriteLayer,
+    BlendMode, MAX_LAYERS, MAX_MASKS, MaskMode, Sprite3d, Sprite3dError, SpriteColorGrade,
+    SpriteDissolve, SpriteLayer,
 };
 
 pub struct Sprite3dPlugin;
@@ -33,6 +33,7 @@ impl Plugin for Sprite3dPlugin {
             app.init_asset::<TextureAtlasLayout>();
         }
         app.register_type::<Sprite3d>()
+            .register_type::<SpriteColorGrade>()
             .register_type::<SpriteLayer>()
             .register_type::<BlendMode>()
             .register_type::<MaskMode>();

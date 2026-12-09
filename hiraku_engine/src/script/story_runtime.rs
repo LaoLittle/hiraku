@@ -475,6 +475,14 @@ impl StoryRuntime {
         })
     }
 
+    pub(crate) fn set_canvas_size(&mut self, size: [f32; 2]) {
+        self.host.set_canvas_size(size);
+    }
+
+    pub(crate) fn canvas_size(&self) -> [f32; 2] {
+        self.host.canvas_size()
+    }
+
     pub(crate) fn transfer_globals(&mut self, previous: &Self) -> Result<(), StoryRuntimeError> {
         Ok(self.execution.transfer_globals(&previous.execution)?)
     }
@@ -488,6 +496,9 @@ impl StoryRuntime {
         settings: &crate::storage::UserSettings,
     ) -> Result<Self, StoryRuntimeError> {
         let mut next = Self::new(program)?;
+        if let Some(previous) = previous {
+            next.set_canvas_size(previous.canvas_size());
+        }
         next.preload_calls = request.should_preload(previous);
         if request.reset != crate::script::navigation::NavigationReset::Session && let Some(previous) = previous {
             next.transfer_globals(previous)?;
@@ -905,6 +916,7 @@ fn animation_effect(effect: &StoryEffect) -> bool {
             | StoryEffect::ActorMotion { .. }
             | StoryEffect::ActorBlur { .. }
             | StoryEffect::ActorTint { .. }
+            | StoryEffect::ActorColorGrade { .. }
             | StoryEffect::SetCurtain { .. }
             | StoryEffect::Composition(_)
             | StoryEffect::Picture(_)

@@ -240,6 +240,8 @@ pub struct SceneSnapshotData {
     pub actor_blurs: BTreeMap<String, crate::script::actor_blur::ActorBlur>,
     #[serde(default)]
     pub actor_tints: BTreeMap<String, crate::script::actor_tint::ActorTint>,
+    #[serde(default)]
+    pub actor_color_grades: BTreeMap<String, crate::script::actor_color_grade::ActorColorGrade>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) actor_exits: BTreeMap<String, ActorExitSnapshot>,
     /// Outgoing expression parts are transient and cannot be reconstructed

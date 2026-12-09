@@ -9,6 +9,7 @@ pub(crate) struct Presentation {
     pub printer_visible: Option<bool>,
     pub actor_blurs: std::collections::BTreeMap<String, crate::script::actor_blur::ActorBlur>,
     pub actor_tints: std::collections::BTreeMap<String, crate::script::actor_tint::ActorTint>,
+    pub actor_color_grades: std::collections::BTreeMap<String, crate::script::actor_color_grade::ActorColorGrade>,
     pub story_loops: std::collections::BTreeMap<String, crate::scene::story_loops::LoopSnapshot>,
     pictures: std::collections::BTreeMap<String, crate::scene::pictures::PictureState>,
     camera_shake: Option<crate::render::camera::CameraShakeSpec>,
@@ -85,6 +86,15 @@ impl Presentation {
                     crate::script::actor_tint::ActorTint::new(*color, *color, instant, None);
                 tint.advance(0.0);
                 self.actor_tints.insert(actor_id.clone(), tint);
+                return Ok(());
+            }
+            ActorColorGrade {
+                actor_id, grade, ..
+            } => {
+                let mut color_grade =
+                    crate::script::actor_color_grade::ActorColorGrade::new(*grade, *grade, instant, None);
+                color_grade.advance(0.0);
+                self.actor_color_grades.insert(actor_id.clone(), color_grade);
                 return Ok(());
             }
             SetBackground { fade_in, .. } | PlayBgm { fade_in, .. } => *fade_in = None,

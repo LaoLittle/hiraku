@@ -29,6 +29,7 @@ pub(super) fn prepare(
         Some(program) => StoryRuntime::new(program).map_err(|e| e.to_string())?,
         None => create(vfs, &path)?,
     };
+    story.set_canvas_size(super::story::canvas_size_from_vfs(&vfs.0));
     story
         .set_globals(super::capabilities::engine_globals(settings))
         .map_err(|error| error.to_string())?;

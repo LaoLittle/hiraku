@@ -3,6 +3,9 @@ use hiraku_script::{FunctionSignature, NativeEffect, ScriptType, StaticMemberKin
 use hiraku_script::native::{FromHksValue, HksNativeType, HksScriptType, NativeError, NativeRegistry};
 use serde::{Deserialize, Serialize};
 
+/// Canonical fallback logical canvas dimensions when a project omits `canvasSize`.
+pub(crate) const DEFAULT_CANVAS_SIZE: [f32; 2] = [1920.0, 1080.0];
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Point {
     Absolute(f64, f64),
@@ -24,15 +27,32 @@ impl Point {
         Ok(Self::Relative(x, y))
     }
 
-    pub(crate) fn resolve(self) -> [f32; 2] {
+    /// Resolve onto centered world coordinates for the given logical canvas `[width, height]`.
+    pub(crate) fn resolve_for(self, canvas: [f32; 2]) -> [f32; 2] {
         match self {
             Self::Absolute(x, y) => [x as f32, y as f32],
-            // Bottom-left percentages on the canonical centered 1920x1080 canvas.
+            // Bottom-left percentages on the centered logical canvas.
             Self::Relative(x, y) => [
-                x as f32 / 100.0 * 1920.0 - 960.0,
-                y as f32 / 100.0 * 1080.0 - 540.0,
+                x as f32 / 100.0 * canvas[0] - canvas[0] * 0.5,
+                y as f32 / 100.0 * canvas[1] - canvas[1] * 0.5,
             ],
         }
+    }
+
+    /// Convert either coordinate representation into bottom-left canvas percentages `[0..100]`.
+    pub(crate) fn to_relative_percent(self, canvas: [f32; 2]) -> [f64; 2] {
+        match self {
+            Self::Relative(x, y) => [x, y],
+            Self::Absolute(x, y) => [
+                (x / f64::from(canvas[0]) + 0.5) * 100.0,
+                (y / f64::from(canvas[1]) + 0.5) * 100.0,
+            ],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve(self) -> [f32; 2] {
+        self.resolve_for(DEFAULT_CANVAS_SIZE)
     }
 }
 
@@ -40,11 +60,13 @@ impl Point {
 pub(crate) enum ActorSlot { Left, Center, Right }
 
 impl ActorSlot {
-    pub(crate) fn resolve(self) -> [f32; 2] {
+    pub(crate) fn resolve_for(self, canvas: [f32; 2]) -> [f32; 2] {
+        let x = (600.0 * canvas[0]) / DEFAULT_CANVAS_SIZE[0];
+        let y = (-200.0 * canvas[1]) / DEFAULT_CANVAS_SIZE[1];
         match self {
-            Self::Left => [-600.0, -200.0],
-            Self::Center => [0.0, -200.0],
-            Self::Right => [600.0, -200.0],
+            Self::Left => [-x, y],
+            Self::Center => [0.0, y],
+            Self::Right => [x, y],
         }
     }
 }
@@ -53,8 +75,11 @@ impl ActorSlot {
 pub(crate) enum ActorPlacement { Point(Point), Slot(ActorSlot) }
 
 impl ActorPlacement {
-    pub(crate) fn resolve(self) -> [f32; 2] {
-        match self { Self::Point(point) => point.resolve(), Self::Slot(slot) => slot.resolve() }
+    pub(crate) fn resolve_for(self, canvas: [f32; 2]) -> [f32; 2] {
+        match self {
+            Self::Point(point) => point.resolve_for(canvas),
+            Self::Slot(slot) => slot.resolve_for(canvas),
+        }
     }
 }
 
@@ -191,6 +216,51 @@ mod tests {
         assert!(Point::rel(100000.0, -100000.0).is_ok());
         assert!(Point::rel(100000.1, 0.0).is_err());
         assert!(Point::rel(f64::NAN, 0.0).is_err());
+    }
+
+    #[test]
+    fn relative_points_and_slots_scale_to_declared_canvas_size() {
+        let hd720 = [1280.0, 720.0];
+        assert_eq!(Point::rel(0.0, 0.0).unwrap().resolve_for(hd720), [-640.0, -360.0]);
+        assert_eq!(Point::rel(50.0, 50.0).unwrap().resolve_for(hd720), [0.0, 0.0]);
+        assert_eq!(Point::rel(75.0, 25.0).unwrap().resolve_for(hd720), [320.0, -180.0]);
+        assert_eq!(Point::rel(100.0, 100.0).unwrap().resolve_for(hd720), [640.0, 360.0]);
+        assert_eq!(Point::pos(320.0, -180.0).unwrap().to_relative_percent(hd720), [75.0, 25.0]);
+        assert_eq!(ActorSlot::Left.resolve_for(DEFAULT_CANVAS_SIZE), [-600.0, -200.0]);
+        assert_eq!(ActorSlot::Center.resolve_for(DEFAULT_CANVAS_SIZE), [0.0, -200.0]);
+        assert_eq!(ActorSlot::Right.resolve_for(DEFAULT_CANVAS_SIZE), [600.0, -200.0]);
+        assert_eq!(ActorSlot::Left.resolve_for(hd720), [-400.0, -400.0 / 3.0]);
+        assert_eq!(ActorSlot::Right.resolve_for(hd720), [400.0, -400.0 / 3.0]);
+    }
+
+    #[test]
+    fn story_runtime_uses_configured_canvas_size_for_actor_and_picture_points() {
+        use crate::scene::pictures::PictureCommand;
+        use crate::script::capabilities::{StoryEffect, compile_story_bytecode};
+        use crate::script::story::{StoryRuntime, StoryRuntimeEvent};
+
+        let code = compile_story_bytecode(
+            "canvas720.hks",
+            "char(\"alice\").pose(\"smile\").at(.rel(75, 25)).show().time(0ms)\nscene.picture(\"bg\", \"sky\").at(.pos(320, -180)).time(0ms)\n",
+        ).expect("script compiles");
+        let mut runtime = StoryRuntime::new(code).expect("runtime");
+        runtime.set_canvas_size([1280.0, 720.0]);
+        let mut actor_pos = None;
+        let mut pic_pos = None;
+        for _ in 0..32 {
+            let Some(event) = runtime.step().expect("step") else { break };
+            let effect = match event {
+                StoryRuntimeEvent::Effect(e) | StoryRuntimeEvent::TaskEffect { effect: e, .. } => e,
+                _ => continue,
+            };
+            match effect {
+                StoryEffect::ShowCharacter { position, .. } => actor_pos = Some(position),
+                StoryEffect::Picture(PictureCommand::Show { position, .. }) => pic_pos = Some(position),
+                _ => {}
+            }
+        }
+        assert_eq!(actor_pos, Some([320.0, -180.0]));
+        assert_eq!(pic_pos, Some([75.0, 25.0]));
     }
 
     #[test]

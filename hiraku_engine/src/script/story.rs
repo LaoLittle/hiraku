@@ -258,6 +258,16 @@ pub(crate) fn script_command_from_effect(
             animation,
             animation_id: None,
         }),
+        StoryEffect::ActorColorGrade {
+            actor_id,
+            grade,
+            animation,
+        } => ScriptCommand::Character(CharacterCommand::ColorGrade {
+            actor_id,
+            grade,
+            animation,
+            animation_id: None,
+        }),
         StoryEffect::ShowCharacter {
             rotation,
             placement_animation,
@@ -489,8 +499,16 @@ pub(crate) fn start_story_runtime_with_program(
     Ok(())
 }
 
+pub(crate) fn canvas_size_from_vfs(vfs: &crate::vfs::HdpVfs) -> [f32; 2] {
+    vfs.presentation_settings()
+        .ok()
+        .and_then(|settings| settings.canvas_size)
+        .map(|[width, height]| [width as f32, height as f32])
+        .unwrap_or(capabilities::DEFAULT_CANVAS_SIZE)
+}
+
 pub(super) fn start_checkpoint_runtime(
-    _vfs: &VfsResource,
+    vfs: &VfsResource,
     runtime: &mut ScriptRuntimeState,
     bootstrap: ScriptBootstrap,
     user_settings: &crate::storage::UserSettings,
@@ -520,6 +538,7 @@ pub(super) fn start_checkpoint_runtime(
             .map_err(|error| error.to_string())?;
         story
     };
+    story.set_canvas_size(canvas_size_from_vfs(&vfs.0));
     // Rewinding a checkpoint must not recycle identities from its discarded future.
     if let Some(previous) = runtime.retained_story() {
         story.preserve_operation_counter(previous);

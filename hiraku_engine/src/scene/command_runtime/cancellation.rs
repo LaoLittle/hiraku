@@ -66,6 +66,13 @@ pub(super) fn cancel(world: &mut World, request: ScriptRequestId, effect: StoryE
                 tint.animation_id = None;
             }
         }
+        StoryEffect::ActorColorGrade { actor_id, .. } => {
+            if let Some(grade) = world.resource_mut::<SceneSharedState>().0.actor_color_grades.get_mut(&actor_id)
+                && grade.animation_id.as_ref() == Some(&id) {
+                grade.animation = crate::script::animation::AnimationSpec::Linear(f64::from(grade.elapsed), false);
+                grade.animation_id = None;
+            }
+        }
         StoryEffect::ShowCharacter { .. } => {
             for mut group in world.query::<&mut crate::scene::character_composite::CharacterGroup>().iter_mut(world) {
                 group.cancel_animation(&id);
