@@ -132,6 +132,7 @@ pub extern "C" fn hiraku_ios_create(
             .build()
             .disable::<WinitPlugin>()
             .disable::<PipelinedRenderingPlugin>()
+            .set(crate::logging::log_plugin())
             .set(AssetPlugin {
                 file_path: asset_root,
                 meta_check: AssetMetaCheck::Never,

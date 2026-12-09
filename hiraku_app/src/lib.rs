@@ -19,6 +19,7 @@ const PRESENTATION_LAYER: usize = 31;
 mod display;
 mod gamepad;
 pub mod launcher;
+pub(crate) mod logging;
 mod mouse_shortcuts;
 mod platform;
 mod shortcuts;
@@ -112,6 +113,7 @@ pub fn build_app(config: RuntimeLaunchConfig) -> App {
     configure_runtime_app(&mut app, config);
     app.add_plugins(
         DefaultPlugins
+            .set(logging::log_plugin())
             .set(AssetPlugin {
                 file_path: asset_root,
                 meta_check: AssetMetaCheck::Never,
