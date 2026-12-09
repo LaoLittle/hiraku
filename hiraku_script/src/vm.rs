@@ -391,11 +391,18 @@ impl SymbolCall {
     /// Apply the contextual literal conversion accepted by the static linker.
     /// Already-bound integers are never coerced by this operation.
     pub fn resolve_literal_arguments(&mut self, signature: &crate::runtime::FunctionSignature) {
+        let skip_receiver = usize::from(self.receiver.is_some());
+        let expected_types = signature
+            .receiver
+            .iter()
+            .skip(skip_receiver)
+            .chain(&signature.parameters);
+        let evidence_types = self.argument_types.iter().skip(skip_receiver);
         for ((argument, evidence), expected) in self
             .arguments
             .iter_mut()
-            .zip(&self.argument_types)
-            .zip(&signature.parameters)
+            .zip(evidence_types)
+            .zip(expected_types)
         {
             if evidence.numeric_literal
                 && expected == &crate::ScriptType::Float
