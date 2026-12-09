@@ -43,6 +43,8 @@ pub(super) enum AtlasSourceError {
     Image(#[from] ImageLoaderError),
     #[error(transparent)]
     Uastc(#[from] hiraku_uastc::UastcError),
+    #[error(transparent)]
+    Composite(#[from] crate::texture::composite::CompositeTextureError),
     #[error("failed to read character atlas source: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -60,12 +62,13 @@ impl AssetLoader for AtlasSourceLoader {
     ) -> Result<Self::Asset, Self::Error> {
         let mut settings = settings.clone();
         settings.asset_usage = RenderAssetUsages::MAIN_WORLD;
-        if context
-            .path()
-            .path()
-            .to_string_lossy()
-            .ends_with(".uastc.ktx2")
-        {
+        let path_str = context.path().path().to_string_lossy();
+        if path_str.ends_with(".texture.hson") {
+            return Ok(AtlasSource(
+                crate::texture::composite::load_composite_image(reader, &settings, context).await?,
+            ));
+        }
+        if path_str.ends_with(".uastc.ktx2") {
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).await?;
             return Ok(AtlasSource(hiraku_uastc::decode_with_settings(

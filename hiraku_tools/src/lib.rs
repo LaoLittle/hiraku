@@ -14,11 +14,49 @@ use std::{
 
 pub type ToolError = Box<dyn Error + Send + Sync>;
 
+fn estimate_png_bytes(path: &Path) -> Option<u64> {
+    use std::io::Read;
+    let mut header = [0; 24];
+    let mut file = fs::File::open(path).ok()?;
+    if file.read_exact(&mut header).is_err()
+        || &header[..8] != b"\x89PNG\r\n\x1a\n"
+        || &header[12..16] != b"IHDR"
+    {
+        return None;
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().expect("PNG width")) as u64;
+    let height = u32::from_be_bytes(header[20..24].try_into().expect("PNG height")) as u64;
+    width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|n| *n > 0)
+}
+
+fn estimate_composite_bytes(source: &Path, descriptor_rel: &str) -> Option<u64> {
+    let text = fs::read_to_string(source.join(descriptor_rel)).ok()?;
+    let value = hson::parse(&text).ok()?;
+    let map = value.as_map()?;
+    if let Some(HsonValue::Array(size)) = map.get("size")
+        && size.len() == 2
+        && let (Some(w), Some(h)) = (size[0].as_i64(), size[1].as_i64())
+        && w > 0
+        && h > 0
+    {
+        return (w as u64).checked_mul(h as u64)?.checked_mul(4);
+    }
+    let HsonValue::Array(layers) = map.get("layers")? else {
+        return None;
+    };
+    let first = layers.first()?.as_map()?;
+    let image = first.get("image")?.as_str()?;
+    let parent = Path::new(descriptor_rel).parent().unwrap_or(Path::new(""));
+    estimate_png_bytes(&source.join(parent).join(image))
+}
+
 fn estimate_images(
     source: &Path,
     manifest: &mut hiraku_hdp::dependencies::DependencyManifest,
 ) -> Result<(), ToolError> {
-    use std::io::Read;
     let paths: std::collections::BTreeSet<_> = manifest
         .scripts
         .values()
@@ -26,26 +64,14 @@ fn estimate_images(
         .chain(manifest.resident.iter())
         .collect();
     for path in paths {
-        if !path.to_ascii_lowercase().ends_with(".png") {
-            continue;
-        }
-        let mut header = [0; 24];
-        let Ok(mut file) = fs::File::open(source.join(path)) else {
-            continue;
+        let bytes = if path.to_ascii_lowercase().ends_with(".png") {
+            estimate_png_bytes(&source.join(path))
+        } else if path.ends_with(".texture.hson") {
+            estimate_composite_bytes(source, path)
+        } else {
+            None
         };
-        if file.read_exact(&mut header).is_err()
-            || &header[..8] != b"\x89PNG\r\n\x1a\n"
-            || &header[12..16] != b"IHDR"
-        {
-            continue;
-        }
-        let width = u32::from_be_bytes(header[16..20].try_into().expect("PNG width")) as u64;
-        let height = u32::from_be_bytes(header[20..24].try_into().expect("PNG height")) as u64;
-        if let Some(bytes) = width
-            .checked_mul(height)
-            .and_then(|n| n.checked_mul(4))
-            .filter(|n| *n > 0)
-        {
+        if let Some(bytes) = bytes {
             manifest.image_bytes.insert(path.clone(), bytes);
         }
     }
@@ -174,48 +200,64 @@ fn deduplicate_textures(
         let HsonValue::Map(fields) = &mut value else {
             continue;
         };
-        let Some(HsonValue::String(image)) = fields.get_mut("image") else {
-            continue;
-        };
-        if image.contains("://") || Path::new(image).is_absolute() {
-            continue;
-        }
         let manifest_path = Path::new(path);
-        let Ok(resolved) = root
-            .join(manifest_path.parent().unwrap_or(Path::new("")))
-            .join(&*image)
-            .canonicalize()
-        else {
-            continue;
+        let mut modified = false;
+        let mut dedup_image_field = |image: &mut String| -> Result<bool, ToolError> {
+            if image.contains("://") || Path::new(image.as_str()).is_absolute() {
+                return Ok(false);
+            }
+            let Ok(resolved) = root
+                .join(manifest_path.parent().unwrap_or(Path::new("")))
+                .join(&*image)
+                .canonicalize()
+            else {
+                return Ok(false);
+            };
+            let Ok(relative) = resolved.strip_prefix(root) else {
+                return Ok(false);
+            };
+            if !resolved.is_file() {
+                return Ok(false);
+            }
+            let rel = relative.to_string_lossy().replace('\\', "/");
+            let content_hash = if let Some(hash) = hash_by_rel.get(&rel) {
+                hash.clone()
+            } else {
+                let hash = hash_file(&resolved)?;
+                hash_by_rel.insert(rel.clone(), hash.clone());
+                hash
+            };
+            let canonical = canonical_by_hash
+                .entry(content_hash)
+                .or_insert_with(|| rel.clone())
+                .clone();
+            if rel != canonical {
+                let depth = manifest_path
+                    .parent()
+                    .unwrap_or(Path::new(""))
+                    .components()
+                    .filter(|c| matches!(c, Component::Normal(_)))
+                    .count();
+                *image = format!("{}{canonical}", "../".repeat(depth));
+                remapping.insert(rel, canonical);
+                return Ok(true);
+            }
+            Ok(false)
         };
-        let Ok(relative) = resolved.strip_prefix(root) else {
-            continue;
-        };
-        if !resolved.is_file() {
-            continue;
+
+        if let Some(HsonValue::String(image)) = fields.get_mut("image") {
+            modified |= dedup_image_field(image)?;
+        } else if let Some(HsonValue::Array(layers)) = fields.get_mut("layers") {
+            for layer in layers {
+                if let HsonValue::Map(layer_fields) = layer
+                    && let Some(HsonValue::String(image)) = layer_fields.get_mut("image")
+                {
+                    modified |= dedup_image_field(image)?;
+                }
+            }
         }
-        let rel = relative.to_string_lossy().replace('\\', "/");
-        let content_hash = if let Some(hash) = hash_by_rel.get(&rel) {
-            hash.clone()
-        } else {
-            let hash = hash_file(&resolved)?;
-            hash_by_rel.insert(rel.clone(), hash.clone());
-            hash
-        };
-        let canonical = canonical_by_hash
-            .entry(content_hash)
-            .or_insert_with(|| rel.clone())
-            .clone();
-        if rel != canonical {
-            let depth = manifest_path
-                .parent()
-                .unwrap_or(Path::new(""))
-                .components()
-                .filter(|c| matches!(c, Component::Normal(_)))
-                .count();
-            *image = format!("{}{canonical}", "../".repeat(depth));
+        if modified {
             rewritten_manifests.insert(path.clone(), hson::to_vec(&value)?);
-            remapping.insert(rel, canonical);
         }
     }
 

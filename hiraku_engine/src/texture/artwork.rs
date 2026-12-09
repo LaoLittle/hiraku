@@ -59,7 +59,8 @@ impl TextureMetadata {
 pub(crate) struct ArtworkPlugin;
 impl Plugin for ArtworkPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ImageSampling>()
+        app.register_asset_loader(super::composite::CompositeTextureLoader)
+            .init_resource::<ImageSampling>()
             .add_plugins(ExtractResourcePlugin::<ImageSampling>::default())
             .add_systems(
                 PostUpdate,

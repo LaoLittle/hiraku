@@ -45,23 +45,51 @@ pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifes
         let map = value
             .as_map()
             .ok_or_else(|| format!("{path}: expected object"))?;
-        let image = map
-            .get("image")
-            .and_then(HsonValue::as_str)
-            .ok_or_else(|| format!("{path}: missing image"))?;
-        let image = resolve(path, image)?;
+        let target_asset = match (map.get("image"), map.get("layers")) {
+            (Some(_), Some(_)) => {
+                return Err(format!("{path}: cannot specify both image and layers").into());
+            }
+            (Some(image_val), None) => {
+                let image = image_val
+                    .as_str()
+                    .ok_or_else(|| format!("{path}: expected image string"))?;
+                resolve(path, image)?
+            }
+            (None, Some(layers_val)) => {
+                let HsonValue::Array(layers) = layers_val else {
+                    return Err(format!("{path}: expected layers array").into());
+                };
+                if layers.is_empty() {
+                    return Err(format!("{path}: layers must not be empty").into());
+                }
+                for (idx, layer) in layers.iter().enumerate() {
+                    let layer_map = layer
+                        .as_map()
+                        .ok_or_else(|| format!("{path}: layer {idx} must be an object"))?;
+                    let image = layer_map
+                        .get("image")
+                        .and_then(HsonValue::as_str)
+                        .ok_or_else(|| format!("{path}: layer {idx} missing image"))?;
+                    let _ = resolve(path, image)?;
+                }
+                path.clone()
+            }
+            (None, None) => {
+                return Err(format!("{path}: missing image or layers").into());
+            }
+        };
         if let Some(name) = map.get("name").and_then(HsonValue::as_str) {
             textures
                 .entry(name.into())
                 .or_default()
-                .insert(image.clone());
+                .insert(target_asset.clone());
         }
         if let Some(regions) = map.get("regions").and_then(HsonValue::as_map) {
             for name in regions.keys() {
                 textures
                     .entry(name.clone())
                     .or_default()
-                    .insert(image.clone());
+                    .insert(target_asset.clone());
             }
         }
     }
