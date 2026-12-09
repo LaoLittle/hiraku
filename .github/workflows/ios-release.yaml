@@ -33,6 +33,9 @@ jobs:
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-arm64-app-release
+          cache-on-failure: true
 
       - name: Install XcodeGen
         run: brew install xcodegen
