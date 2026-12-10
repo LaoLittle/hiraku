@@ -384,6 +384,34 @@ pub fn setup_stage_cameras(
     ));
 }
 
+pub(crate) fn resize_stage_canvas(
+    new_size: UVec2,
+    canvas: &mut HirakuCanvas,
+    config: &mut RuntimeLaunchConfig,
+    images: &mut Assets<Image>,
+    world_cameras: &mut Query<(&mut Projection, &mut WorldCamera3d), With<WorldCamera>>,
+) {
+    let target_size = new_size.max(UVec2::ONE);
+    config.canvas_size = target_size;
+    if canvas.size == target_size {
+        return;
+    }
+    if let Some(mut image) = images.get_mut(&canvas.image) {
+        let mut extent = image.texture_descriptor.size;
+        extent.width = target_size.x;
+        extent.height = target_size.y;
+        image.resize(extent);
+    }
+    canvas.size = target_size;
+    for (mut projection, mut cam3d) in world_cameras.iter_mut() {
+        if let Projection::Orthographic(ortho) = projection.as_mut() {
+            ortho.scaling_mode = ScalingMode::FixedVertical {
+                viewport_height: target_size.y as f32,
+            };
+        }
+        cam3d.orthographic_height = target_size.y as f32;
+    }
+}
 /// Assigns engine visual entities to their semantic render layer.
 ///
 /// Centralizing this rule keeps command handlers and snapshot restoration from

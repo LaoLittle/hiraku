@@ -432,13 +432,24 @@ impl StoryRuntime {
         self.navigation = None;
     }
 
-    pub(crate) fn suspend_navigation(&mut self, event: &StoryRuntimeEvent) {
+    pub(crate) fn suspend_navigation_for(
+        &mut self,
+        event: &StoryRuntimeEvent,
+        execution: ExecutionId,
+    ) {
         if let StoryRuntimeEvent::Effect(StoryEffect::Navigate(request)) = event {
             self.navigation = Some(PendingNavigation {
                 request: request.clone(),
+                execution,
                 failed: false,
                 retry: false,
             });
+        }
+    }
+
+    pub(crate) fn suspend_navigation(&mut self, event: &StoryRuntimeEvent) {
+        if self.navigation.is_none() {
+            self.suspend_navigation_for(event, ExecutionId::MAIN);
         }
     }
 
@@ -531,6 +542,7 @@ impl StoryRuntime {
             return Ok(None);
         };
         self.mark_host_boundary(&event, execution)?;
+        self.suspend_navigation_for(&event, execution);
         Ok(Some(event))
     }
 }

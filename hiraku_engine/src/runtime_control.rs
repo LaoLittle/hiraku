@@ -3,19 +3,46 @@
 //! Restart reads saved project sources; it never owns or modifies editor drafts.
 //! Compilation happens off the main thread. A failed compile leaves the running
 //! story, globals, scene, input waits and pending commands untouched.
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
-use crate::{scene::{PendingScriptCommands, process_script_commands}, script::{navigation::{NavigationKind, NavigationRequest, NavigationReset}, story::{RuntimeCommand, ScriptCommand, ScriptRuntimeState, StoryProgram}}, storage::StorageTask, vfs::{HdpVfs, VfsResource}};
+use crate::{
+    HirakuCanvas, RuntimeLaunchConfig,
+    audio::AudioCatalog,
+    character::CharacterCatalog,
+    glossary::TermCatalog,
+    movie::MovieCatalog,
+    render::camera::{WorldCamera, WorldCamera3d},
+    scene::{
+        FrontendState, PendingScriptCommands, UiFonts, frontend::PreparedFrontend,
+        process_script_commands,
+    },
+    script::{
+        navigation::{NavigationKind, NavigationRequest, NavigationReset},
+        story::{RuntimeCommand, ScriptCommand, ScriptRuntimeState, StoryProgram},
+    },
+    storage::StorageTask,
+    texture::TextureCatalog,
+    vfs::{HdpVfs, PresentationSettings, VfsResource},
+};
 
 mod exit;
 pub use exit::RuntimeExitSystems;
 pub(crate) use exit::ExitDrain;
 
-#[derive(Clone, Copy, Debug, Message)]
+#[derive(Clone, Debug, Message)]
 pub enum RuntimeControl {
-    /// Re-read the startup path from settings and compile the project on disk.
+    /// Re-read settings, catalogs, and startup script on disk and compile the project.
     /// Does not save source files, settings, or the currently running game.
     RestartSavedProject,
+    /// Switch a `RuntimeAssetMode::Directory` runtime to another project directory on disk,
+    /// reloading settings, catalogs, canvas dimensions, and compiling its startup script.
+    SwitchProject(PathBuf),
+    /// Reload saved catalogs and launch directly into a specific project-relative `.hks` script.
+    PlayScript { path: String },
 }
 
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,8 +74,19 @@ pub enum RestartState {
     Applying,
     Restarted,
     /// The diagnostic has been printed through the normal script diagnostic
-    /// boundary. The previous runtime remains active after a compile failure.
+    /// boundary and recorded in [`RuntimeControlStatus::diagnostics`].
+    /// The previous runtime remains active after a compile failure.
     Failed,
+}
+
+/// Structured diagnostic reported by host compile/reload/switch requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeDiagnostic {
+    pub path: String,
+    pub span: Option<std::ops::Range<usize>>,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub message: String,
 }
 
 #[derive(Resource, Default)]
@@ -57,14 +95,32 @@ pub struct RuntimeControlStatus {
     pub ready: bool,
     pub restart: RestartState,
     pub current_script: Option<String>,
+    /// 1-based line number of the currently active/paused statement in [`Self::current_script`].
+    pub current_line: Option<usize>,
+    /// Structured diagnostics from the most recent host compile/reload/switch attempt.
+    pub diagnostics: Vec<RuntimeDiagnostic>,
+    /// Human-readable error summary when [`Self::restart`] is [`RestartState::Failed`].
+    pub last_error: Option<String>,
 }
 
-type Restart = (String, StoryProgram, std::sync::Arc<HdpVfs>);
-type PreparedRestart = Result<Restart, String>;
+struct PreparedRestartData {
+    path: String,
+    program: StoryProgram,
+    vfs: Arc<HdpVfs>,
+    frontend: PreparedFrontend,
+    presentation: PresentationSettings,
+    new_root: Option<PathBuf>,
+}
+
+struct RestartFailure {
+    rendered: String,
+    diagnostics: Vec<RuntimeDiagnostic>,
+}
+
+type PreparedRestart = Result<PreparedRestartData, RestartFailure>;
 
 #[derive(Resource, Default)]
-struct RestartTask(Option<StorageTask<Restart>>);
-
+struct RestartTask(Option<StorageTask<PreparedRestart>>);
 pub(crate) fn install(app: &mut App) {
     exit::install(app);
     app.add_message::<RuntimeControl>()
@@ -83,17 +139,89 @@ pub(crate) fn install(app: &mut App) {
             .in_set(crate::RuntimePhase::Reconcile).before(crate::scene::update_builtin_ui_models));
 }
 
-fn compile_restart(current: &HdpVfs) -> PreparedRestart {
+fn compile_request(current: &HdpVfs, request: RuntimeControl) -> PreparedRestart {
     // Build in isolation. Old workers and failed restarts retain the running source snapshot.
-    let mut vfs = current.clone();
-    vfs.scripts = Default::default();
-    let path = vfs
-        .load_startup_script_path()
-        .map_err(|error| error.to_string())?;
-    let program = crate::script::story::compile_story_program(&vfs, &path)?;
-    Ok((path, program, vfs.into()))
+    let (vfs, target_override, new_root) = match request {
+        RuntimeControl::RestartSavedProject => {
+            let mut vfs = current.clone();
+            vfs.scripts = Default::default();
+            (vfs, None, None)
+        }
+        RuntimeControl::SwitchProject(root) => (current.with_root(root.clone()), None, Some(root)),
+        RuntimeControl::PlayScript { path } => {
+            let mut vfs = current.clone();
+            vfs.scripts = Default::default();
+            (vfs, Some(path), None)
+        }
+    };
+
+    let path = match target_override {
+        Some(target) => vfs.resolve_path(Some(""), &target),
+        None => vfs.load_startup_script_path().map_err(|error| {
+            let msg = error.to_string();
+            RestartFailure {
+                rendered: msg.clone(),
+                diagnostics: vec![RuntimeDiagnostic {
+                    path: vfs.settings_path().to_string(),
+                    span: None,
+                    line: None,
+                    column: None,
+                    message: msg,
+                }],
+            }
+        })?,
+    };
+
+    let program = crate::script::project::compile_story_program_detailed(&vfs, &path)
+        .map_err(|(rendered, diagnostics)| RestartFailure {
+            rendered,
+            diagnostics,
+        })?;
+
+    let frontend = crate::scene::frontend::prepare_from_vfs(&vfs);
+    let presentation = vfs.presentation_settings().unwrap_or_default();
+
+    Ok(PreparedRestartData {
+        path,
+        program,
+        vfs: vfs.into(),
+        frontend,
+        presentation,
+        new_root,
+    })
 }
 
+#[cfg(test)]
+fn compile_restart(current: &HdpVfs) -> Result<(String, StoryProgram, Arc<HdpVfs>), String> {
+    compile_request(current, RuntimeControl::RestartSavedProject)
+        .map(|data| (data.path, data.program, data.vfs))
+        .map_err(|err| err.rendered)
+}
+
+#[derive(SystemParam)]
+struct ReloadWorldContext<'w, 's> {
+    commands: Commands<'w, 's>,
+    asset_server: Res<'w, AssetServer>,
+    #[cfg(not(target_os = "android"))]
+    dynamic_root: Option<Res<'w, crate::vfs::DynamicAssetRoot>>,
+    config: Option<ResMut<'w, RuntimeLaunchConfig>>,
+    canvas: Option<ResMut<'w, HirakuCanvas>>,
+    images: Option<ResMut<'w, Assets<Image>>>,
+    world_cameras: Query<'w, 's, (&'static mut Projection, &'static mut WorldCamera3d), With<WorldCamera>>,
+    frontend_state: Option<ResMut<'w, FrontendState>>,
+    models: Option<ResMut<'w, crate::ui::UiModels>>,
+    dependencies: Option<ResMut<'w, crate::dependencies::ScriptDependencies>>,
+    textures: Option<ResMut<'w, TextureCatalog>>,
+    audio: Option<ResMut<'w, AudioCatalog>>,
+    movies: Option<ResMut<'w, MovieCatalog>>,
+    terms: Option<ResMut<'w, TermCatalog>>,
+    characters: Option<ResMut<'w, CharacterCatalog>>,
+    localization: Option<ResMut<'w, crate::localization::Localization>>,
+    printer: Option<ResMut<'w, crate::vfs::settings::PrinterSettings>>,
+    ui_fonts: Option<ResMut<'w, UiFonts>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_control(
     mut requests: MessageReader<RuntimeControl>,
     mut vfs: ResMut<VfsResource>,
@@ -102,28 +230,56 @@ fn process_control(
     mut queue: ResMut<PendingScriptCommands>,
     mut redraw: crate::redraw::Redraw,
     exit: Option<Res<ExitDrain>>,
+    mut reload: ReloadWorldContext,
 ) {
     if exit.as_ref().is_some_and(|exit| exit.is_pending()) {
         requests.clear();
         task.0 = None;
         return;
     }
-    // Multiple clicks during the same compile coalesce. Never race two source
-    // snapshots against each other or queue a second restart accidentally.
-    if requests.read().count() > 0 && task.0.is_none() {
+    // Multiple requests during the same compile coalesce; keep the latest request when idle.
+    if let Some(request) = requests.read().cloned().last()
+        && task.0.is_none()
+    {
         let vfs = vfs.0.clone();
-        task.0 = Some(StorageTask::spawn(async move { compile_restart(&vfs) }));
+        task.0 = Some(StorageTask::spawn(async move {
+            Ok(compile_request(&vfs, request))
+        }));
         status.restart = RestartState::Compiling;
+        status.last_error = None;
     }
     let Some(running) = task.0.as_mut() else {
         return;
     };
-    if !hiraku_storage::has_runtime_waker() { redraw.request(); }
-    let Some(result) = running.take() else {
+    if !hiraku_storage::has_runtime_waker() {
+        redraw.request();
+    }
+    let Some(outer) = running.take() else {
         return;
     };
     task.0 = None;
-    apply_compilation(result, &mut vfs, &mut queue, &mut status);
+    let result = match outer {
+        Ok(inner) => inner,
+        Err(err) => Err(RestartFailure {
+            rendered: err.clone(),
+            diagnostics: vec![RuntimeDiagnostic {
+                path: String::new(),
+                span: None,
+                line: None,
+                column: None,
+                message: err,
+            }],
+        }),
+    };
+    if let Some(world_data) = apply_compilation(result, &mut vfs, &mut queue, &mut status) {
+        apply_reloaded_world(world_data, &mut reload, &mut status);
+    }
+}
+
+struct ReloadedWorldData {
+    frontend: PreparedFrontend,
+    presentation: PresentationSettings,
+    new_root: Option<PathBuf>,
 }
 
 fn apply_compilation(
@@ -131,14 +287,14 @@ fn apply_compilation(
     vfs: &mut VfsResource,
     queue: &mut PendingScriptCommands,
     status: &mut RuntimeControlStatus,
-) {
+) -> Option<ReloadedWorldData> {
     match result {
-        Ok((path, program, snapshot)) => {
-            vfs.0 = snapshot;
+        Ok(prepared) => {
+            vfs.0 = prepared.vfs;
             queue.clear();
             queue.enqueue_host(ScriptCommand::Runtime(RuntimeCommand::Navigate {
                 request: NavigationRequest {
-                    path,
+                    path: prepared.path,
                     kind: NavigationKind::Goto,
                     reset: NavigationReset::Session,
                     // A development restart uses normal on-demand asset
@@ -148,14 +304,147 @@ fn apply_compilation(
                     // happened to be playing when Restart was clicked.
                     origin: Some(String::new()),
                 },
-                program: Some(Box::new(program)),
+                program: Some(Box::new(prepared.program)),
             }));
             status.restart = RestartState::Applying;
+            status.diagnostics.clear();
+            status.last_error = None;
+            Some(ReloadedWorldData {
+                frontend: prepared.frontend,
+                presentation: prepared.presentation,
+                new_root: prepared.new_root,
+            })
         }
-        Err(error) => {
+        Err(failure) => {
             status.restart = RestartState::Failed;
-            crate::script::emit_script_diagnostic("failed to restart saved project:", &error);
+            status.diagnostics = failure.diagnostics;
+            status.last_error = Some(failure.rendered.clone());
+            crate::script::emit_script_diagnostic(
+                "failed to restart saved project:",
+                &failure.rendered,
+            );
+            None
         }
+    }
+}
+
+fn apply_reloaded_world(
+    data: ReloadedWorldData,
+    ctx: &mut ReloadWorldContext,
+    status: &mut RuntimeControlStatus,
+) {
+    let ReloadedWorldData {
+        frontend: prepared,
+        presentation,
+        new_root,
+    } = data;
+
+    let switched_project = new_root.is_some();
+    if let Some(root) = new_root {
+        #[cfg(not(target_os = "android"))]
+        if let Some(dynamic) = &ctx.dynamic_root {
+            dynamic.set(root.clone());
+        }
+        if let Some(config) = ctx.config.as_deref_mut() {
+            config.asset_root = root.to_string_lossy().into_owned();
+        }
+    }
+
+    for (label, message) in prepared.diagnostics {
+        crate::script::emit_script_diagnostic(label, &message);
+        status.diagnostics.push(RuntimeDiagnostic {
+            path: String::new(),
+            span: None,
+            line: None,
+            column: None,
+            message: format!("{label}: {message}"),
+        });
+    }
+
+    if let Some(frontend) = ctx.frontend_state.as_deref_mut() {
+        frontend.startup_script = prepared.startup;
+        frontend.notice = None;
+    }
+    if let Some(models) = ctx.models.as_deref_mut() {
+        models.set_localization(prepared.localization.clone());
+        models.set_voice_characters(prepared.audio.voice_characters());
+    }
+    if let Some(deps) = ctx.dependencies.as_deref_mut() {
+        deps.finish();
+        let cpu_sources = prepared
+            .characters
+            .characters
+            .values()
+            .flat_map(|character| &character.parts)
+            .filter(|part| part.pack_source)
+            .map(|part| part.path.clone())
+            .collect();
+        deps.set_cpu_sources(cpu_sources);
+    }
+
+    let font_handles: Vec<Handle<Font>> = prepared
+        .fonts
+        .into_iter()
+        .map(|path| {
+            let handle = ctx.asset_server.load(path.clone());
+            if switched_project {
+                ctx.asset_server.reload(path);
+            }
+            handle
+        })
+        .collect();
+    let new_fonts = UiFonts {
+        regular: font_handles.first().cloned().unwrap_or_default(),
+        _fonts: font_handles,
+    };
+    if let Some(ui_fonts) = ctx.ui_fonts.as_deref_mut() {
+        *ui_fonts = new_fonts;
+    } else {
+        ctx.commands.insert_resource(new_fonts);
+    }
+
+    if let Some(textures) = ctx.textures.as_deref_mut() {
+        *textures = prepared.textures;
+    }
+    if let Some(audio) = ctx.audio.as_deref_mut() {
+        *audio = prepared.audio;
+    }
+    if let Some(movies) = ctx.movies.as_deref_mut() {
+        *movies = prepared.movies;
+    }
+    if let Some(terms) = ctx.terms.as_deref_mut() {
+        *terms = prepared.terms;
+    }
+    if let Some(characters) = ctx.characters.as_deref_mut() {
+        *characters = prepared.characters;
+    }
+    if let Some(localization) = ctx.localization.as_deref_mut() {
+        *localization = prepared.localization;
+    }
+    if let Some(printer) = ctx.printer.as_deref_mut() {
+        *printer = prepared.printer;
+    }
+
+    if presentation.keyboard_focus {
+        ctx.commands.insert_resource(crate::input::HirakuKeyboardFocus);
+    }
+    if let Some(navigation) = presentation.gamepad_navigation {
+        ctx.commands.insert_resource(navigation);
+    }
+    if let Some([width, height]) = presentation.canvas_size
+        && let (Some(canvas), Some(config), Some(images)) = (
+            ctx.canvas.as_deref_mut(),
+            ctx.config.as_deref_mut(),
+            ctx.images.as_deref_mut(),
+        )
+    {
+        crate::render::camera::resize_stage_canvas(
+            UVec2::new(width, height),
+            canvas,
+            config,
+            images,
+            &mut ctx.world_cameras,
+        );
     }
 }
 
@@ -169,6 +458,10 @@ fn report_current_script(
     }
     if status.current_script != runtime.current_script {
         status.current_script.clone_from(&runtime.current_script);
+    }
+    let line = runtime.story().and_then(|story| story.current_line());
+    if status.current_line != line {
+        status.current_line = line;
     }
 }
 
@@ -219,12 +512,24 @@ mod tests {
         let before = format!("{queue:?}");
         let mut status = RuntimeControlStatus::default();
         apply_compilation(
-            Err("synthetic compile error".into()),
+            Err(RestartFailure {
+                rendered: "synthetic compile error".into(),
+                diagnostics: vec![RuntimeDiagnostic {
+                    path: "startup.hks".into(),
+                    span: Some(0..3),
+                    line: Some(1),
+                    column: Some(1),
+                    message: "synthetic compile error".into(),
+                }],
+            }),
             &mut VfsResource(HdpVfs::new("unused").into()),
             &mut queue,
             &mut status,
         );
         assert_eq!(status.restart, RestartState::Failed);
+        assert_eq!(status.diagnostics.len(), 1);
+        assert_eq!(status.diagnostics[0].path, "startup.hks");
+        assert_eq!(status.diagnostics[0].line, Some(1));
         assert_eq!(format!("{queue:?}"), before);
     }
 
@@ -282,9 +587,60 @@ mod tests {
                     if value == message));
         }
         std::fs::write(&source, "let broken =").expect("write incomplete source");
+        let failed = compile_request(&vfs, RuntimeControl::RestartSavedProject);
+        let err = failed.err().expect("broken source must fail");
         assert!(
-            compile_restart(&vfs).is_err(),
-            "must not silently reuse the last valid program"
+            !err.diagnostics.is_empty(),
+            "failed restart must expose structured diagnostics"
         );
+        assert_eq!(err.diagnostics[0].path, "startup.hks");
+        assert!(err.diagnostics[0].line.is_some());
+    }
+
+    #[test]
+    fn switch_project_and_play_script_compile_isolated_roots_and_targets() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root_a = Fixture(std::env::temp_dir().join(format!("hiraku-sw-a-{}", uuid::Uuid::new_v4())));
+        let root_b = Fixture(std::env::temp_dir().join(format!("hiraku-sw-b-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(root_b.0.join("scripts")).expect("create fixture b");
+        std::fs::create_dir_all(&root_a.0).expect("create fixture a");
+        std::fs::write(root_a.0.join("startup.hks"), "log(\"from-a\")\n").unwrap();
+        std::fs::write(
+            root_b.0.join("settings.hson"),
+            ".{ startup: \"boot.hks\", canvasSize: (2560, 1440) }\n",
+        )
+        .unwrap();
+        std::fs::write(root_b.0.join("boot.hks"), "log(\"from-b-boot\")\n").unwrap();
+        std::fs::write(root_b.0.join("scripts/scene.hks"), "log(\"from-b-scene\")\n").unwrap();
+
+        let vfs_a = HdpVfs::new_with_config(&root_a.0, "settings.hson", "startup.hks");
+        let switched = compile_request(&vfs_a, RuntimeControl::SwitchProject(root_b.0.clone()))
+            .ok()
+            .expect("switch project compile");
+        assert_eq!(switched.path, "boot.hks");
+        assert_eq!(switched.presentation.canvas_size, Some([2560, 1440]));
+        assert_eq!(switched.new_root.as_deref(), Some(root_b.0.as_path()));
+
+        let direct = compile_request(
+            &switched.vfs,
+            RuntimeControl::PlayScript {
+                path: "scripts/scene.hks".into(),
+            },
+        )
+        .ok()
+        .expect("play specific script");
+        assert_eq!(direct.path, "scripts/scene.hks");
+        let mut story = crate::script::story::StoryRuntime::new(direct.program).expect("link scene");
+        assert!(matches!(
+            story.step().expect("step scene"),
+            Some(crate::script::story::StoryRuntimeEvent::Effect(
+                crate::script::capabilities::StoryEffect::Log(msg)
+            )) if msg == "from-b-scene"
+        ));
     }
 }

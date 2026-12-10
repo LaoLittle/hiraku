@@ -1250,9 +1250,11 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                         dialogue_history.restore(Vec::new());
                     }
                     if host_restart {
-                        // Restart re-executes startup, unlike an in-story
-                        // session reset which keeps project UI registration.
-                        script_runtime.ui_registry.clear();
+                        // Full project restart/switch re-executes startup; direct PlayScript
+                        // into a scene preserves project UI registrations (dialogue/choice).
+                        if target == frontend.startup_script {
+                            script_runtime.ui_registry.clear();
+                        }
                         video_player.stop_all();
                         *movie_waits = PendingMovieWaits::default();
                     }

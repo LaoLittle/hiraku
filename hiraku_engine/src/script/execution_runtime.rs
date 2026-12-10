@@ -268,12 +268,23 @@ impl ExecutionRuntime {
         self.program.modules[module.0 as usize].bytecode.debug.source.as_ref().map(|s| s.path.as_str())
     }
 
+    fn is_user_story_module(&self, module: hiraku_script::ModuleId) -> bool {
+        let module = &self.program.modules[module.0 as usize];
+        module.name.is_none()
+            && !module
+                .bytecode
+                .debug
+                .source
+                .as_ref()
+                .is_some_and(|source| source.path.starts_with("embedded://"))
+    }
+
     pub(crate) fn story_module_for_execution(&self, execution: ExecutionId) -> Option<hiraku_script::ModuleId> {
         let state = self.executions.get(&execution)?;
         std::iter::once(state.module)
             .chain(state.callers.iter().rev().map(|(module, _)| *module))
             .chain(state.initializer.iter().map(|(_, module, _, _)| *module))
-            .find(|module| self.program.modules[module.0 as usize].name.is_none())
+            .find(|module| self.is_user_story_module(*module))
     }
 
     pub(crate) fn script_for_execution(&self, execution: ExecutionId) -> Option<&str> {
@@ -283,12 +294,28 @@ impl ExecutionRuntime {
             .or_else(|| self.executions.get(&execution)?.story_origin.as_deref())
     }
 
+    pub(crate) fn current_source_line_for_execution(&self, execution: ExecutionId) -> Option<usize> {
+        let state = self.executions.get(&execution)?;
+        let (module, vm) = std::iter::once((state.module, &state.vm))
+            .chain(state.callers.iter().rev().map(|(m, vm)| (*m, vm)))
+            .chain(state.initializer.iter().map(|(_, m, _, vm)| (*m, vm)))
+            .find(|(module, _)| self.is_user_story_module(*module))?;
+        let source = self.program.modules[module.0 as usize]
+            .bytecode
+            .debug
+            .source
+            .as_ref()?;
+        let (_, span) = vm.source_positions().into_iter().next()?;
+        let clamped = span.start.min(source.text.len());
+        Some(source.text[..clamped].bytes().filter(|&b| b == b'\n').count() + 1)
+    }
+
     pub(crate) fn story_site_for_execution(&self, execution: ExecutionId) -> Option<(String, u32)> {
         let state = self.executions.get(&execution)?;
         let (module, vm) = std::iter::once((state.module, &state.vm))
             .chain(state.callers.iter().rev().map(|(m, vm)| (*m, vm)))
             .chain(state.initializer.iter().map(|(_, m, _, vm)| (*m, vm)))
-            .find(|(module, _)| self.program.modules[module.0 as usize].name.is_none())?;
+            .find(|(module, _)| self.is_user_story_module(*module))?;
         let section = self.program.modules[module.0 as usize]
             .bytecode
             .debug
@@ -306,8 +333,8 @@ impl ExecutionRuntime {
         let mut story_path = None;
         if let Some(state) = self.executions.get(&ExecutionId::MAIN) {
             for (module, vm) in &state.callers {
-                let module = &self.program.modules[module.0 as usize];
-                if module.name.is_none() {
+                if self.is_user_story_module(*module) {
+                    let module = &self.program.modules[module.0 as usize];
                     story_path = module.bytecode.debug.source.as_ref().map(|source| source.path.as_str());
                 }
                 if matches!(vm.status(), VmStatus::Ready) && let Some(path) = story_path {
@@ -330,15 +357,31 @@ impl ExecutionRuntime {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn enter_call(&mut self, path: &str) -> Result<(), ExecutionRuntimeError> {
-        let module = self.program.modules.iter().find(|module| module.name.is_none()
-            && module.bytecode.debug.source.as_ref().is_some_and(|source| source.path == path))
-            .ok_or_else(|| VmError::InvalidSnapshot("called story is not in the linked project".into()))?;
+        self.enter_call_on(ExecutionId::MAIN, path)
+    }
+
+    pub(crate) fn enter_call_on(
+        &mut self,
+        execution: ExecutionId,
+        path: &str,
+    ) -> Result<(), ExecutionRuntimeError> {
+        let module = self.program.modules.iter().find(|module| {
+            self.is_user_story_module(module.id)
+                && module
+                    .bytecode
+                    .debug
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.path == path)
+        })
+        .ok_or_else(|| VmError::InvalidSnapshot("called story is not in the linked project".into()))?;
         let vm = Vm::new(module.execution_bytecode().clone())?;
         let usage = self.usage.add(ExecutionUsage::vm(&vm));
         usage.validate(ExecutionUsage::shared(&self.objects, &self.globals))?;
-        let state = self.executions.get_mut(&ExecutionId::MAIN)
-            .ok_or(ExecutionRuntimeError::UnknownExecution(ExecutionId::MAIN))?;
+        let state = self.executions.get_mut(&execution)
+            .ok_or(ExecutionRuntimeError::UnknownExecution(execution))?;
         let caller = std::mem::replace(&mut state.vm, vm);
         state.callers.push((state.module, caller));
         state.module = module.id;

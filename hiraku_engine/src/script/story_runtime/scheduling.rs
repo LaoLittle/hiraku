@@ -415,6 +415,9 @@ impl StoryRuntime {
                 if let Some(event) = self.handle_task_event(event)? {
                     return Ok(Some(event));
                 }
+                if let Some(event) = self.pop_pending()? {
+                    return Ok(Some(event));
+                }
             }
         }
         loop {

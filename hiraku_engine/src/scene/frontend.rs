@@ -13,17 +13,17 @@ pub(crate) enum FrontendPreparation {
 }
 
 pub(crate) struct PreparedFrontend {
-    textures: TextureCatalog,
-    audio: AudioCatalog,
-    movies: MovieCatalog,
-    terms: TermCatalog,
-    characters: CharacterCatalog,
-    fonts: Vec<String>,
-    startup: String,
-    settings: UserSettings,
-    printer: crate::vfs::settings::PrinterSettings,
-    localization: crate::localization::Localization,
-    diagnostics: Vec<(&'static str, String)>,
+    pub(crate) textures: TextureCatalog,
+    pub(crate) audio: AudioCatalog,
+    pub(crate) movies: MovieCatalog,
+    pub(crate) terms: TermCatalog,
+    pub(crate) characters: CharacterCatalog,
+    pub(crate) fonts: Vec<String>,
+    pub(crate) startup: String,
+    pub(crate) settings: UserSettings,
+    pub(crate) printer: crate::vfs::settings::PrinterSettings,
+    pub(crate) localization: crate::localization::Localization,
+    pub(crate) diagnostics: Vec<(&'static str, String)>,
 }
 
 fn recover<T: Default>(
@@ -40,23 +40,27 @@ fn recover<T: Default>(
     }
 }
 
-fn prepare(vfs: VfsResource) -> PreparedFrontend {
+pub(crate) fn prepare_from_vfs(vfs: &crate::vfs::HdpVfs) -> PreparedFrontend {
     let mut diagnostics = Vec::new();
-    let textures = recover(crate::texture::load_texture_catalog(&vfs.0), "failed to load texture catalog", &mut diagnostics);
-    let audio = recover(load_audio_catalog(&vfs.0), "failed to load audio catalog", &mut diagnostics);
-    let movies = recover(load_movie_catalog(&vfs.0), "failed to load movie catalog", &mut diagnostics);
-    let terms = recover(load_term_catalog(&vfs.0), "failed to load glossary", &mut diagnostics);
-    let startup = recover(vfs.0.load_startup_script_path(), "failed to resolve startup script", &mut diagnostics);
-    let defaults = recover(vfs.0.user_preferences(), "failed to read project preferences", &mut diagnostics);
+    let textures = recover(crate::texture::load_texture_catalog(vfs), "failed to load texture catalog", &mut diagnostics);
+    let audio = recover(load_audio_catalog(vfs), "failed to load audio catalog", &mut diagnostics);
+    let movies = recover(load_movie_catalog(vfs), "failed to load movie catalog", &mut diagnostics);
+    let terms = recover(load_term_catalog(vfs), "failed to load glossary", &mut diagnostics);
+    let startup = recover(vfs.load_startup_script_path(), "failed to resolve startup script", &mut diagnostics);
+    let defaults = recover(vfs.user_preferences(), "failed to read project preferences", &mut diagnostics);
     let settings = recover(read_user_settings(defaults), "failed to read user settings", &mut diagnostics);
-    let printer = recover(vfs.0.printer_settings(), "failed to read printer settings", &mut diagnostics);
-    let fonts = recover(vfs.0.load_font_paths(), "failed to enumerate fonts directory:", &mut diagnostics);
-    let characters = recover(load_character_catalog(&vfs.0), "failed to load character catalog", &mut diagnostics);
+    let printer = recover(vfs.printer_settings(), "failed to read printer settings", &mut diagnostics);
+    let fonts = recover(vfs.load_font_paths(), "failed to enumerate fonts directory:", &mut diagnostics);
+    let characters = recover(load_character_catalog(vfs), "failed to load character catalog", &mut diagnostics);
     if let Err(error) = crate::storage::profile::warm() {
         diagnostics.push(("failed to prepare profile document", error.to_string()));
     }
-    let localization = recover(crate::localization::Localization::load(&vfs.0, settings.language.as_deref(), settings.secondary_language.as_deref()), "failed to load localization", &mut diagnostics);
+    let localization = recover(crate::localization::Localization::load(vfs, settings.language.as_deref(), settings.secondary_language.as_deref()), "failed to load localization", &mut diagnostics);
     PreparedFrontend { textures, audio, movies, terms, characters, fonts, startup, settings, printer, localization, diagnostics }
+}
+
+fn prepare(vfs: VfsResource) -> PreparedFrontend {
+    prepare_from_vfs(&vfs.0)
 }
 
 pub(crate) fn install(app: &mut App) {
