@@ -599,3 +599,44 @@ fn uastc_packer_encodes_and_deduplicates_composite_texture_layers() {
     assert_eq!(smile_layers[0], cry_layers[0]);
     assert_ne!(smile_layers[1], cry_layers[1]);
 }
+
+#[test]
+fn uastc_pack_preserves_settings_icon_verbatim() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("src");
+    fs::create_dir_all(&root).unwrap();
+    let icon_path = root.join("icon.png");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([220, 40, 120, 255]))
+        .save(&icon_path)
+        .unwrap();
+    let expected_icon = fs::read(&icon_path).unwrap();
+    fs::write(
+        root.join("settings.hson"),
+        r#".{ name: "Icon Test", icon: "icon.png", startup: "startup.hks" }"#,
+    )
+    .unwrap();
+    fs::write(root.join("startup.hks"), "").unwrap();
+
+    let output = temp.path().join("out.hdp");
+    pack_directory_with_progress(
+        &root,
+        &output,
+        PackOptions::default(),
+        hiraku_hdp::dependencies::DependencyManifest {
+            version: hiraku_hdp::dependencies::DEPENDENCY_VERSION,
+            scripts: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            exports: BTreeMap::new(),
+            image_bytes: BTreeMap::new(),
+            resident: Default::default(),
+            conservative: BTreeMap::new(),
+        },
+        |_| {},
+    )
+    .expect("pack with launcher icon");
+    let archive = Archive::open(&output).expect("open archive");
+    assert_eq!(
+        archive.read_file("icon.png").expect("icon.png must be packaged"),
+        expected_icon
+    );
+}

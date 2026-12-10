@@ -95,6 +95,35 @@ pub fn analyze_directory(
     Ok(manifest)
 }
 
+fn normalize_package_relative(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for component in Path::new(&trimmed.replace('\\', "/")).components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn settings_icon_path(root: &Path) -> Option<String> {
+    let bytes = fs::read(root.join("settings.hson")).ok()?;
+    let HsonValue::Map(fields) = hson::from_slice(&bytes).ok()? else {
+        return None;
+    };
+    let HsonValue::String(raw) = fields.get("icon")? else {
+        return None;
+    };
+    normalize_package_relative(raw)
+}
+
 /// Generates one root manifest without modifying source assets. Asset bytes
 /// still stream through HDP's bounded-memory compression spool.
 /// Referenced textures with identical file contents are deduplicated by BLAKE3 hash.
@@ -145,12 +174,14 @@ pub fn pack_directory(
             ..Default::default()
         },
     )?;
+    let settings_icon = settings_icon_path(&source);
     for path in paths {
-        if dedup.omitted_files.contains(&path) {
+        let is_icon = settings_icon.as_deref() == Some(path.as_str());
+        if !is_icon && dedup.omitted_files.contains(&path) {
             continue;
         }
         let file_options = FileOptions {
-            bootstrap: path.ends_with(".hks") || path.ends_with(".hson"),
+            bootstrap: path.ends_with(".hks") || path.ends_with(".hson") || is_icon,
             ..Default::default()
         };
         if let Some(bytes) = dedup.rewritten_manifests.get(&path) {
