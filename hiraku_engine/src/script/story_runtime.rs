@@ -242,11 +242,17 @@ struct PreparedUiReply {
     value: Value,
 }
 
+fn default_main_execution() -> ExecutionId {
+    ExecutionId::MAIN
+}
+
 /// A terminal native call remains suspended until the destination is ready.
 /// Retrying re-emits the request, never re-executes the call or returns from Never.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct PendingNavigation {
     request: crate::script::navigation::NavigationRequest,
+    #[serde(default = "default_main_execution")]
+    execution: ExecutionId,
     failed: bool,
     retry: bool,
 }
@@ -429,14 +435,34 @@ impl StoryRuntime {
     }
 
     pub(crate) fn entry_path(&self) -> Option<&str> { self.execution.entry_path() }
-    pub(crate) fn current_script(&self) -> Option<&str> { self.execution.current_script() }
+    pub(crate) fn current_script(&self) -> Option<&str> {
+        if let Some(ChoiceBuildState::RunningBranch { task, .. }) = self.choice
+            && let Some(path) = self.execution.script_for_execution(task)
+        {
+            return Some(path);
+        }
+        self.execution.current_script()
+    }
+    pub(crate) fn current_line(&self) -> Option<usize> {
+        if let Some(ChoiceBuildState::RunningBranch { task, .. }) = self.choice
+            && let Some(line) = self.execution.current_source_line_for_execution(task)
+        {
+            return Some(line);
+        }
+        self.execution
+            .current_source_line_for_execution(ExecutionId::MAIN)
+    }
     #[cfg(test)]
     pub(crate) fn narrative_path(&self) -> Option<&str> { self.execution.narrative_path() }
     #[cfg(test)]
     pub(crate) fn call_paths(&self) -> Vec<String> { self.execution.call_paths() }
     pub(crate) fn entry_program(&self) -> crate::script::story::StoryProgram { self.execution.entry_program() }
     pub(crate) fn enter_call(&mut self, path: &str) -> Result<(), StoryRuntimeError> {
-        self.execution.enter_call(path)?;
+        let target = self
+            .navigation
+            .as_ref()
+            .map_or(ExecutionId::MAIN, |nav| nav.execution);
+        self.execution.enter_call_on(target, path)?;
         self.navigation = None;
         Ok(())
     }

@@ -77,6 +77,36 @@ impl ProjectCatalog {
         hiraku_script::render_diagnostics(&diagnostics, &map, hiraku_script::RenderOptions::terminal())
     }
 
+    fn structured_diagnostics(
+        &self,
+        errors: &[ProjectError],
+    ) -> Vec<crate::runtime_control::RuntimeDiagnostic> {
+        errors
+            .iter()
+            .map(|error| {
+                let id = hiraku_script::SourceId::new(&error.path);
+                let diag = error.error.diagnostic(id);
+                let span = diag.labels.first().map(|label| label.span.clone());
+                let (line, column) = span
+                    .as_ref()
+                    .and_then(|span| {
+                        self.sources
+                            .binary_search_by(|s| s.path.cmp(&error.path))
+                            .ok()
+                            .map(|idx| line_and_column(&self.sources[idx].source, span.start))
+                    })
+                    .map_or((None, None), |(l, c)| (Some(l), Some(c)));
+                crate::runtime_control::RuntimeDiagnostic {
+                    path: error.path.clone(),
+                    span,
+                    line,
+                    column,
+                    message: diag.message,
+                }
+            })
+            .collect()
+    }
+
     fn compile(&self, vfs: &HdpVfs, entry: &str, libraries: &[String]) -> Result<StoryProgram, String> {
         let selected = self.story.sources_for(&self.sources, entry, libraries, |origin, target| vfs.resolve_path(Some(origin), target))?;
         let manifest = self.ui.lock().unwrap_or_else(|e| e.into_inner())
@@ -86,6 +116,75 @@ impl ProjectCatalog {
         let project = super::compile_library_project_with_manifest(sources, None, &manifest)
             .map_err(|errors| self.diagnostics(errors))?;
         story_entry(&project, entry)
+    }
+
+    fn compile_detailed(
+        &self,
+        vfs: &HdpVfs,
+        entry: &str,
+    ) -> Result<StoryProgram, (String, Vec<crate::runtime_control::RuntimeDiagnostic>)> {
+        let selected = self
+            .story
+            .sources_for(&self.sources, entry, &[], |origin, target| {
+                vfs.resolve_path(Some(origin), target)
+            })
+            .map_err(|err| {
+                let mut structured = Vec::new();
+                for src in &self.sources {
+                    if src.path == entry || err.contains(&src.path) {
+                        if let Err(parse_errors) = hiraku_script::parse_program(&src.source) {
+                            for parse_err in parse_errors {
+                                let span = parse_err.span.range();
+                                let (line, column) = line_and_column(&src.source, span.start);
+                                structured.push(crate::runtime_control::RuntimeDiagnostic {
+                                    path: src.path.clone(),
+                                    span: Some(span),
+                                    line: Some(line),
+                                    column: Some(column),
+                                    message: parse_err.message,
+                                });
+                            }
+                        }
+                    }
+                }
+                if structured.is_empty() {
+                    structured.push(crate::runtime_control::RuntimeDiagnostic {
+                        path: entry.to_string(),
+                        span: None,
+                        line: None,
+                        column: None,
+                        message: err.clone(),
+                    });
+                }
+                (err, structured)
+            })?;
+        let manifest = self
+            .ui
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .story_manifest(&self.sources, &selected, crate::script::capabilities::story_manifest())
+            .map_err(|errors| {
+                let structured = self.structured_diagnostics(&errors);
+                let rendered = self.diagnostics(errors);
+                (rendered, structured)
+            })?;
+        let sources = selected.into_iter().map(|i| self.sources[i].clone()).collect();
+        let project = super::compile_library_project_with_manifest(sources, None, &manifest)
+            .map_err(|errors| {
+                let structured = self.structured_diagnostics(&errors);
+                let rendered = self.diagnostics(errors);
+                (rendered, structured)
+            })?;
+        story_entry(&project, entry).map_err(|err| {
+            let diag = crate::runtime_control::RuntimeDiagnostic {
+                path: entry.to_string(),
+                span: None,
+                line: None,
+                column: None,
+                message: err.clone(),
+            };
+            (err, vec![diag])
+        })
     }
     fn entry_slot(&self, entry: &str) -> EntrySlot {
         const KEPT_ENTRIES: usize = 3;
@@ -123,6 +222,33 @@ pub(crate) fn compile_story_program(vfs: &HdpVfs, entry: &str) -> Result<StoryPr
     slot.get_or_init(|| project.compile(vfs, entry, &[])).clone()
 }
 
+pub(crate) fn compile_story_program_detailed(
+    vfs: &HdpVfs,
+    entry: &str,
+) -> Result<StoryProgram, (String, Vec<crate::runtime_control::RuntimeDiagnostic>)> {
+    let project = catalog(vfs, entry).map_err(|err| {
+        let diag = crate::runtime_control::RuntimeDiagnostic {
+            path: entry.to_string(),
+            span: None,
+            line: None,
+            column: None,
+            message: err.clone(),
+        };
+        (err, vec![diag])
+    })?;
+    project.compile_detailed(vfs, entry)
+}
+
+fn line_and_column(source: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(source.len());
+    let prefix = &source[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix
+        .rsplit_once('\n')
+        .map_or(prefix.chars().count(), |(_, tail)| tail.chars().count())
+        + 1;
+    (line, col)
+}
 /// `entry` linked together with libraries whose code or types the departing
 /// session still holds in retained values. Far smaller than the full layout:
 /// only the libraries the session actually used, not every chapter.

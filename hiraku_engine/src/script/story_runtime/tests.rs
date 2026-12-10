@@ -516,3 +516,102 @@ fn sequence_containing_its_own_show_and_hide_does_not_cancel_itself() {
         Some(StoryRuntimeEvent::Completed(Value::Unit))
     );
 }
+
+#[test]
+fn choice_branch_story_call_runs_callee_dialogue_and_preserves_user_script_origin() {
+    let dir = std::env::temp_dir().join(format!(
+        "hiraku-choice-call-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::write(
+        dir.join("scripts/entry.hks"),
+        r#"
+choice {
+    option("Secret") {
+        story.call("secret_route.hks")
+        story.goto("entry.hks")
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("scripts/secret_route.hks"),
+        r#"
+"Guide": "You discovered the Secret Route!"
+"Narrator": "Returning to Entry."
+"#,
+    )
+    .unwrap();
+
+    let vfs = crate::vfs::HdpVfs::new_with_config(&dir, "settings.hson", "scripts/entry.hks");
+    let program = crate::script::project::compile_story_program(&vfs, "scripts/entry.hks")
+        .expect("compile entry + secret_route");
+    let mut story = StoryRuntime::new(program).expect("start story");
+
+    // 1. Reach the choice boundary.
+    loop {
+        match story.step().expect("step to choice") {
+            Some(StoryRuntimeEvent::Choice { .. }) => break,
+            Some(_) => {}
+            None => panic!("expected choice boundary"),
+        }
+    }
+    story.resume(Value::Int(0)).expect("select secret route option");
+
+    // 2. Option runs `story.call("secret_route.hks")` first (NOT `story.goto`!).
+    let call_req = loop {
+        match story.step().expect("step to story.call") {
+            Some(StoryRuntimeEvent::Effect(StoryEffect::Navigate(req))) => break req,
+            Some(_) => {}
+            None => panic!("expected story.call navigation"),
+        }
+    };
+    assert_eq!(call_req.kind, crate::script::navigation::NavigationKind::Call);
+    assert_eq!(story.current_script(), Some("scripts/entry.hks"));
+    let target = vfs.resolve_path(story.current_script(), &call_req.path);
+    assert_eq!(target, "scripts/secret_route.hks");
+    story.enter_call(&target).expect("enter secret_route call");
+
+    // 3. Step through both dialogue lines of `secret_route.hks`; `current_script()` must
+    // NEVER report `embedded://hiraku_engine/std/dialogue.hks`.
+    let mut seen_dialogue = Vec::new();
+    let goto_req = loop {
+        match story.step().expect("step inside callee") {
+            Some(StoryRuntimeEvent::Effect(StoryEffect::Say { text, .. })) => {
+                assert_eq!(
+                    story.current_script(),
+                    Some("scripts/secret_route.hks"),
+                    "current_script must stay on user callee script during dialogue"
+                );
+                seen_dialogue.push(text);
+            }
+            Some(StoryRuntimeEvent::Wait(StoryWait::DialogueAdvance)) => {
+                assert_eq!(
+                    story.current_script(),
+                    Some("scripts/secret_route.hks"),
+                    "current_script must never leak embedded dialogue.hks"
+                );
+                story.resume(Value::Unit).expect("advance dialogue");
+            }
+            Some(StoryRuntimeEvent::Effect(StoryEffect::Navigate(req))) => break req,
+            Some(_) => {}
+            None => panic!("expected return + story.goto after callee finishes"),
+        }
+    };
+    assert_eq!(
+        seen_dialogue,
+        vec![
+            "You discovered the Secret Route!".to_string(),
+            "Returning to Entry.".to_string(),
+        ]
+    );
+    assert_eq!(goto_req.kind, crate::script::navigation::NavigationKind::Goto);
+    assert_eq!(story.current_script(), Some("scripts/entry.hks"));
+    assert_eq!(
+        vfs.resolve_path(story.current_script(), &goto_req.path),
+        "scripts/entry.hks"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

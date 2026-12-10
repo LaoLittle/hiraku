@@ -130,7 +130,7 @@ impl ScriptDependencies {
             .retain(|path, _| self.cpu_sources.contains(path) == paths.contains(path));
         self.cpu_sources = paths;
     }
-    fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         self.closed = true;
         self.handles.clear();
         self.history.clear();

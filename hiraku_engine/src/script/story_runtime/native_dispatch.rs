@@ -389,9 +389,9 @@ impl StoryRuntime {
                     {
                         request.preload.get_or_insert(false);
                     }
-                    return Ok(Some(StoryRuntimeEvent::Effect(StoryEffect::Navigate(
-                        request,
-                    ))));
+                    let event = StoryRuntimeEvent::Effect(StoryEffect::Navigate(request));
+                    self.suspend_navigation_for(&event, task);
+                    return Ok(Some(event));
                 }
                 StoryCallOutcome::Return(value) => {
                     self.execution.resume(task, value)?;

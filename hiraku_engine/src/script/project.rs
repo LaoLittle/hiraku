@@ -5,8 +5,9 @@ use hiraku_script::{Bytecode, LinkedProgram, ModuleId, ScriptSource};
 mod index;
 mod catalog;
 pub(crate) use catalog::{
-    ProjectCatalogs, compile_full_story_program, compile_story_program, compile_story_program_beside,
-    project_sources, ui_project_sources, validate_full_story_project,
+    ProjectCatalogs, compile_full_story_program, compile_story_program,
+    compile_story_program_beside, compile_story_program_detailed, project_sources,
+    ui_project_sources, validate_full_story_project,
 };
 
 #[derive(Clone, Debug)]

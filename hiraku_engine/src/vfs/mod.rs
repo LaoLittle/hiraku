@@ -24,6 +24,8 @@ pub(crate) mod settings;
 pub(crate) use platform::android_archive;
 #[cfg(target_os = "android")]
 pub use platform::{AndroidPickedPackage, open_android_hdp_picker, set_android_picker_handler};
+#[cfg(not(target_os = "android"))]
+pub(crate) use platform::DynamicAssetRoot;
 pub(crate) use platform::register_asset_source as register_platform_asset_source;
 pub(crate) use settings::LocalizationSettings;
 use settings::{SettingsFile, ensure_empty_data_map, settings_from_data, take_data_string};
@@ -276,6 +278,16 @@ impl HdpVfs {
             settings_path: settings_path.into(),
             default_startup_script: default_startup_script.into(),
             archive_store,
+            scripts: Default::default(),
+        }
+    }
+
+    pub(crate) fn with_root(&self, root: PathBuf) -> Self {
+        Self {
+            root,
+            settings_path: self.settings_path.clone(),
+            default_startup_script: self.default_startup_script.clone(),
+            archive_store: self.archive_store.clone(),
             scripts: Default::default(),
         }
     }
