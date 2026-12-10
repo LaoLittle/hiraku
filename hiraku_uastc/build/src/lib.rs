@@ -42,6 +42,35 @@ fn collect(root: &Path, at: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn normalize_package_relative(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for component in Path::new(&trimmed.replace('\\', "/")).components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn settings_icon_path(root: &Path) -> Option<String> {
+    let bytes = fs::read(root.join("settings.hson")).ok()?;
+    let HsonValue::Map(fields) = hson::from_slice(&bytes).ok()? else {
+        return None;
+    };
+    let HsonValue::String(raw) = fields.get("icon")? else {
+        return None;
+    };
+    normalize_package_relative(raw)
+}
+
 fn image_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -221,16 +250,18 @@ pub fn pack_directory_cached_with_progress(
             ..Default::default()
         },
     )?;
+    let settings_icon = settings_icon_path(&root);
     for (index, path) in paths.iter().enumerate() {
         let name = path.to_string_lossy().replace('\\', "/");
+        let is_icon = settings_icon.as_deref() == Some(name.as_str());
         let options = FileOptions {
-            bootstrap: name.ends_with(".hks") || name.ends_with(".hson"),
+            bootstrap: name.ends_with(".hks") || name.ends_with(".hson") || is_icon,
             ..Default::default()
         };
         if let Some(bytes) = manifests.get(path) {
             report(PackProgress::new("assets", index, paths.len(), &name));
             writer.add_reader(&name, bytes.as_slice(), options)?;
-        } else if !image_path(path) {
+        } else if is_icon || !image_path(path) {
             report(PackProgress::new("assets", index, paths.len(), &name));
             writer.add_reader(&name, fs::File::open(root.join(path))?, options)?;
         }
