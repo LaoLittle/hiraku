@@ -26,7 +26,7 @@ use crate::{
     },
     storage::StorageTask,
     texture::TextureCatalog,
-    vfs::{HdpVfs, PresentationSettings, VfsResource},
+    vfs::{HdpVfs, PresentationSettings, VfsOverlay, VfsResource},
 };
 
 mod exit;
@@ -36,13 +36,20 @@ pub(crate) use exit::ExitDrain;
 #[derive(Clone, Debug, Message)]
 pub enum RuntimeControl {
     /// Re-read settings, catalogs, and startup script on disk and compile the project.
-    /// Does not save source files, settings, or the currently running game.
+    /// Clears any active [`VfsOverlay`].
     RestartSavedProject,
     /// Switch a `RuntimeAssetMode::Directory` runtime to another project directory on disk,
     /// reloading settings, catalogs, canvas dimensions, and compiling its startup script.
     SwitchProject(PathBuf),
     /// Reload saved catalogs and launch directly into a specific project-relative `.hks` script.
+    /// Clears any active [`VfsOverlay`].
     PlayScript { path: String },
+    /// Apply an in-memory / path-redirected [`VfsOverlay`] on top of the current project root
+    /// and restart the runtime (optionally launching directly into `entry_script`).
+    RestartWithOverlay {
+        overlay: VfsOverlay,
+        entry_script: Option<String>,
+    },
 }
 
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -143,15 +150,20 @@ fn compile_request(current: &HdpVfs, request: RuntimeControl) -> PreparedRestart
     // Build in isolation. Old workers and failed restarts retain the running source snapshot.
     let (vfs, target_override, new_root) = match request {
         RuntimeControl::RestartSavedProject => {
-            let mut vfs = current.clone();
-            vfs.scripts = Default::default();
+            let vfs = current.with_overlay(VfsOverlay::default());
             (vfs, None, None)
         }
         RuntimeControl::SwitchProject(root) => (current.with_root(root.clone()), None, Some(root)),
         RuntimeControl::PlayScript { path } => {
-            let mut vfs = current.clone();
-            vfs.scripts = Default::default();
+            let vfs = current.with_overlay(VfsOverlay::default());
             (vfs, Some(path), None)
+        }
+        RuntimeControl::RestartWithOverlay {
+            overlay,
+            entry_script,
+        } => {
+            let vfs = current.with_overlay(overlay);
+            (vfs, entry_script, None)
         }
     };
 
@@ -641,6 +653,69 @@ mod tests {
             Some(crate::script::story::StoryRuntimeEvent::Effect(
                 crate::script::capabilities::StoryEffect::Log(msg)
             )) if msg == "from-b-scene"
+        ));
+    }
+
+    #[test]
+    fn restart_with_overlay_supports_virtual_files_redirects_and_deletions() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Fixture(std::env::temp_dir().join(format!("hiraku-ov-{}", uuid::Uuid::new_v4())));
+        let ext_dir = Fixture(std::env::temp_dir().join(format!("hiraku-ov-ext-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&root.0).unwrap();
+        std::fs::create_dir_all(&ext_dir.0).unwrap();
+        std::fs::write(root.0.join("startup.hks"), "log(\"disk-startup\")\n").unwrap();
+        std::fs::write(root.0.join("obsolete.hks"), "log(\"obsolete\")\n").unwrap();
+        let redirected_file = ext_dir.0.join("draft_redirect.hks");
+        std::fs::write(&redirected_file, "log(\"from-redirect\")\n").unwrap();
+
+        let vfs = HdpVfs::new_with_config(&root.0, "settings.hson", "startup.hks");
+        let mut overlay = VfsOverlay::default();
+        overlay.insert_text("scripts/new_folder/scene_1.hks", "log(\"from-virtual\")\n");
+        overlay.redirect_file("scripts/redirected.hks", redirected_file);
+        overlay.hide_path("obsolete.hks");
+
+        // 1. Run a virtual script in a brand-new folder that does not exist on disk.
+        let virtual_run = compile_request(
+            &vfs,
+            RuntimeControl::RestartWithOverlay {
+                overlay: overlay.clone(),
+                entry_script: Some("scripts/new_folder/scene_1.hks".into()),
+            },
+        )
+        .ok()
+        .expect("virtual overlay script should compile");
+        assert!(!virtual_run.vfs.exists("obsolete.hks"));
+        let mut story =
+            crate::script::story::StoryRuntime::new(virtual_run.program).expect("link virtual");
+        assert!(matches!(
+            story.step().expect("step virtual"),
+            Some(crate::script::story::StoryRuntimeEvent::Effect(
+                crate::script::capabilities::StoryEffect::Log(msg)
+            )) if msg == "from-virtual"
+        ));
+
+        // 2. Run a file-redirected script stored outside the project root.
+        let redir_run = compile_request(
+            &vfs,
+            RuntimeControl::RestartWithOverlay {
+                overlay,
+                entry_script: Some("scripts/redirected.hks".into()),
+            },
+        )
+        .ok()
+        .expect("redirected overlay script should compile");
+        let mut story =
+            crate::script::story::StoryRuntime::new(redir_run.program).expect("link redirect");
+        assert!(matches!(
+            story.step().expect("step redirect"),
+            Some(crate::script::story::StoryRuntimeEvent::Effect(
+                crate::script::capabilities::StoryEffect::Log(msg)
+            )) if msg == "from-redirect"
         ));
     }
 }

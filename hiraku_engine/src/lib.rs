@@ -64,6 +64,8 @@ pub fn validate_story_project(
     crate::script::project::validate_full_story_project(&vfs, entry)
 }
 
+pub use vfs::VfsOverlay;
+
 /// Validate the entry the desktop runtime would actually start. The fallback
 /// is consulted only when the project settings do not select a startup script.
 pub fn validate_configured_story_project(
@@ -73,6 +75,25 @@ pub fn validate_configured_story_project(
 ) -> Result<(), String> {
     let vfs = vfs::HdpVfs::new_with_config(root, settings, fallback);
     let entry = vfs.load_startup_script_path().map_err(|error| error.to_string())?;
+    crate::script::project::validate_full_story_project(&vfs, &entry)
+}
+
+/// Validate a story project with an in-memory [`VfsOverlay`] applied on top of `root`
+/// (optionally checking an explicit `entry_override` script instead of the configured startup).
+pub fn validate_configured_story_project_with_overlay(
+    root: &std::path::Path,
+    settings: &str,
+    fallback: &str,
+    overlay: VfsOverlay,
+    entry_override: Option<&str>,
+) -> Result<(), String> {
+    let vfs = vfs::HdpVfs::new_with_config(root, settings, fallback).with_overlay(overlay);
+    let entry = match entry_override {
+        Some(target) => vfs.resolve_path(Some(""), target),
+        None => vfs
+            .load_startup_script_path()
+            .map_err(|error| error.to_string())?,
+    };
     crate::script::project::validate_full_story_project(&vfs, &entry)
 }
 
