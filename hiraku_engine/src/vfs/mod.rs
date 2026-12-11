@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
     sync::{
         Arc, OnceLock,
@@ -217,12 +218,111 @@ impl HdpArchiveStore {
     }
 }
 
+/// In-memory file overlay and path redirection table layered on top of [`HdpVfs`].
+///
+/// Lookup priority for project-relative paths:
+/// 1. [`Self::deleted`] — hides the path from `exists`, `read_*`, and `list_files_*`
+/// 2. [`Self::files`] — serves virtual/unsaved file contents directly from memory
+/// 3. [`Self::redirects`] — redirects reads to an alternate host file path on disk
+/// 4. underlying project directory or HDP archive
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VfsOverlay {
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub redirects: BTreeMap<String, PathBuf>,
+    pub deleted: BTreeSet<String>,
+}
+
+impl VfsOverlay {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.redirects.is_empty() && self.deleted.is_empty()
+    }
+
+    pub fn insert_bytes(&mut self, path: impl AsRef<str>, bytes: Vec<u8>) {
+        let key = normalize_overlay_key(path.as_ref());
+        if !key.is_empty() {
+            self.deleted.remove(&key);
+            self.redirects.remove(&key);
+            self.files.insert(key, bytes);
+        }
+    }
+
+    pub fn insert_text(&mut self, path: impl AsRef<str>, text: impl Into<String>) {
+        self.insert_bytes(path, text.into().into_bytes());
+    }
+
+    pub fn redirect_file(&mut self, path: impl AsRef<str>, target: PathBuf) {
+        let key = normalize_overlay_key(path.as_ref());
+        if !key.is_empty() {
+            self.deleted.remove(&key);
+            self.files.remove(&key);
+            self.redirects.insert(key, target);
+        }
+    }
+
+    pub fn hide_path(&mut self, path: impl AsRef<str>) {
+        let key = normalize_overlay_key(path.as_ref());
+        if !key.is_empty() {
+            self.files.remove(&key);
+            self.redirects.remove(&key);
+            self.deleted.insert(key);
+        }
+    }
+
+    fn normalized(mut self) -> Self {
+        let files = std::mem::take(&mut self.files)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let norm = normalize_overlay_key(&k);
+                (!norm.is_empty()).then_some((norm, v))
+            })
+            .collect();
+        let redirects = std::mem::take(&mut self.redirects)
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let norm = normalize_overlay_key(&k);
+                (!norm.is_empty()).then_some((norm, v))
+            })
+            .collect();
+        let deleted = std::mem::take(&mut self.deleted)
+            .into_iter()
+            .filter_map(|k| {
+                let norm = normalize_overlay_key(&k);
+                (!norm.is_empty()).then_some(norm)
+            })
+            .collect();
+        Self {
+            files,
+            redirects,
+            deleted,
+        }
+    }
+}
+
+fn normalize_overlay_key(raw: &str) -> String {
+    let cleaned = raw.trim().replace('\\', "/");
+    let trimmed = cleaned.trim_start_matches('/');
+    normalize_relative_path(Path::new(trimmed))
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn overlay_key_matches_dir(key: &str, norm_dir: &str) -> bool {
+    if norm_dir.is_empty() {
+        return true;
+    }
+    key == norm_dir
+        || key
+            .strip_prefix(norm_dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HdpVfs {
     root: PathBuf,
     settings_path: String,
     default_startup_script: String,
     archive_store: HdpArchiveStore,
+    overlay: Arc<VfsOverlay>,
     pub(crate) scripts: Arc<crate::script::project::ProjectCatalogs>,
 }
 
@@ -263,6 +363,7 @@ impl HdpVfs {
             settings_path: settings_path.into(),
             default_startup_script: default_startup_script.into(),
             archive_store: HdpArchiveStore::default(),
+            overlay: Arc::default(),
             scripts: Default::default(),
         }
     }
@@ -278,6 +379,7 @@ impl HdpVfs {
             settings_path: settings_path.into(),
             default_startup_script: default_startup_script.into(),
             archive_store,
+            overlay: Arc::default(),
             scripts: Default::default(),
         }
     }
@@ -288,6 +390,18 @@ impl HdpVfs {
             settings_path: self.settings_path.clone(),
             default_startup_script: self.default_startup_script.clone(),
             archive_store: self.archive_store.clone(),
+            overlay: Arc::default(),
+            scripts: Default::default(),
+        }
+    }
+
+    pub(crate) fn with_overlay(&self, overlay: VfsOverlay) -> Self {
+        Self {
+            root: self.root.clone(),
+            settings_path: self.settings_path.clone(),
+            default_startup_script: self.default_startup_script.clone(),
+            archive_store: self.archive_store.clone(),
+            overlay: Arc::new(overlay.normalized()),
             scripts: Default::default(),
         }
     }
@@ -612,6 +726,18 @@ impl HdpVfs {
     }
 
     pub(crate) fn exists(&self, path: &str) -> bool {
+        if !self.overlay.is_empty() && split_hdp_asset_path(path).is_none() {
+            let key = normalize_overlay_key(path);
+            if self.overlay.deleted.contains(&key) {
+                return false;
+            }
+            if self.overlay.files.contains_key(&key) {
+                return true;
+            }
+            if let Some(target) = self.overlay.redirects.get(&key) {
+                return target.is_file();
+            }
+        }
         if let Some((_, entry)) = split_hdp_asset_path(path) {
             return self
                 .archive_store
@@ -626,6 +752,19 @@ impl HdpVfs {
     }
 
     pub(crate) fn read_bytes(&self, path: &str) -> Result<Vec<u8>, VfsError> {
+        if !self.overlay.is_empty() && split_hdp_asset_path(path).is_none() {
+            let key = normalize_overlay_key(path);
+            if self.overlay.deleted.contains(&key) {
+                return Err(VfsError::NotFound(path.to_string()));
+            }
+            if let Some(bytes) = self.overlay.files.get(&key) {
+                return Ok(bytes.clone());
+            }
+            if let Some(target) = self.overlay.redirects.get(&key) {
+                return std::fs::read(target)
+                    .map_err(|err| map_fs_not_found(err, target.display().to_string()));
+            }
+        }
         if let Some((archive_name, entry)) = split_hdp_asset_path(path) {
             if let Some(archive) = self.archive_store.archive() {
                 return archive
@@ -673,15 +812,43 @@ impl HdpVfs {
             return Err(VfsError::NotFound(archive_name));
         }
 
-        platform::list_files(&self.root, Path::new(path), true)
+        let disk_res = platform::list_files(&self.root, Path::new(path), true)
             .map(|paths| {
                 paths
                     .into_iter()
-                    .filter(|path| path.as_os_str().as_encoded_bytes().ends_with(suffix.as_bytes()))
-                    .map(|path| path.to_string_lossy().replace('\\', "/"))
-                    .collect()
+                    .filter(|p| p.as_os_str().as_encoded_bytes().ends_with(suffix.as_bytes()))
+                    .map(|p| normalize_overlay_key(&p.to_string_lossy()))
+                    .collect::<Vec<_>>()
             })
-            .map_err(|err| map_fs_not_found(err, self.root.join(path).display().to_string()))
+            .map_err(|err| map_fs_not_found(err, self.root.join(path).display().to_string()));
+
+        if self.overlay.is_empty() {
+            return disk_res;
+        }
+
+        let norm_dir = normalize_overlay_key(path);
+        let mut merged: BTreeSet<String> = match disk_res {
+            Ok(paths) => paths
+                .into_iter()
+                .filter(|p| !self.overlay.deleted.contains(p))
+                .collect(),
+            Err(VfsError::NotFound(_)) => BTreeSet::new(),
+            Err(err) => return Err(err),
+        };
+        for key in self
+            .overlay
+            .files
+            .keys()
+            .chain(self.overlay.redirects.keys())
+        {
+            if overlay_key_matches_dir(key, &norm_dir)
+                && key.as_bytes().ends_with(suffix.as_bytes())
+                && !self.overlay.deleted.contains(key)
+            {
+                merged.insert(key.clone());
+            }
+        }
+        Ok(merged.into_iter().collect())
     }
 
     fn list_virtual_directory(&self, path: &Path) -> Result<Vec<PathBuf>, AssetReaderError> {
