@@ -890,7 +890,12 @@ fn ensure_grid_material(
 }
 
 fn on_new_script_node(_: On<Activate>, mut project: ResMut<EditorProject>) {
-    project.create_new_script(None);
+    let target_folder = match &project.graph_scope {
+        GraphScope::Folder(folder) => Some(folder.clone()),
+        GraphScope::Script(path) => nested_story_folder(path),
+        GraphScope::Root => None,
+    };
+    project.create_new_script(target_folder.as_deref());
 }
 
 fn on_new_folder_node(_: On<Activate>, mut project: ResMut<EditorProject>) {

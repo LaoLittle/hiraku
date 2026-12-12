@@ -1152,11 +1152,12 @@ impl EditorProject {
         let preferred_bgm = (preset == NewCommandPreset::Audio)
             .then(|| self.assets.engine_catalog.music.first().map(|m| m.id.clone()))
             .flatten();
-        let next_source = {
+        let (next_source, target_sel_after_insert) = {
             let Some(doc) = self.documents.get(&path) else {
                 return;
             };
             let after = sel.and_then(|i| doc.commands.get(i));
+            let target_sel = sel.map(|i| super::command_subtree_end(&doc.commands, i));
             let mut src = insert_command_after(&doc.source, after, preset);
             if let Some(bg_id) = preferred_bg {
                 let escaped = bg_id.replace('\\', "\\\\").replace('"', "\\\"");
@@ -1176,12 +1177,12 @@ impl EditorProject {
                 let escaped = bgm_id.replace('\\', "\\\\").replace('"', "\\\"");
                 src = src.replacen("bgm(\"theme\")", &format!("bgm(\"{escaped}\")"), 1);
             }
-            src
+            (src, target_sel)
         };
         if let Some(doc) = self.documents.get_mut(&path) {
             doc.apply_new_source(next_source);
-            let next_sel = sel
-                .map(|i| (i + 1).min(doc.commands.len().saturating_sub(1)))
+            let next_sel = target_sel_after_insert
+                .map(|i| i.min(doc.commands.len().saturating_sub(1)))
                 .unwrap_or_else(|| doc.commands.len().saturating_sub(1));
             self.selected_command = (!doc.commands.is_empty()).then_some(next_sel);
         }
@@ -1330,21 +1331,21 @@ impl EditorProject {
         let Some(sel) = self.selected_command else {
             return;
         };
-        let next_source = {
+        let (next_source, target_sel) = {
             let Some(doc) = self.documents.get(&path) else {
                 return;
             };
             let Some(item) = doc.commands.get(sel) else {
                 return;
             };
-            insert_command_into_block(&doc.source, item, preset)
-        };
-        let Some(next_source) = next_source else {
-            return;
+            let Some(src) = insert_command_into_block(&doc.source, item, preset) else {
+                return;
+            };
+            (src, super::command_subtree_end(&doc.commands, sel))
         };
         if let Some(doc) = self.documents.get_mut(&path) {
             doc.apply_new_source(next_source);
-            let next_sel = (sel + 1).min(doc.commands.len().saturating_sub(1));
+            let next_sel = target_sel.min(doc.commands.len().saturating_sub(1));
             self.selected_command = (!doc.commands.is_empty()).then_some(next_sel);
         }
         self.refresh_script_cache(&path);
