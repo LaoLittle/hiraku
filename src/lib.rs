@@ -29,7 +29,9 @@ use crate::model::{
 };
 use crate::theme::editor_theme;
 use crate::ui::{
+    asset_browser::AssetBrowserPlugin,
     autocomplete::AutocompletePlugin,
+    character_preview::CharacterPreviewPlugin,
     command_list::CommandListPlugin,
     inspector::InspectorPlugin,
     log_window::LogWindowPlugin,
@@ -155,6 +157,8 @@ pub fn build_editor_app_with_script(
         EditorLayoutPlugin,
         StartScreenPlugin,
         ToolbarPlugin,
+        AssetBrowserPlugin,
+        CharacterPreviewPlugin,
         LogWindowPlugin,
         AutocompletePlugin,
         QuickJumpPlugin,

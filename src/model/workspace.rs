@@ -704,7 +704,20 @@ pub fn scaffold_new_project(
     }
     let folder_slug = sanitize_folder_name(clean_name);
     let project_root = parent_dir.join(&folder_slug);
-    if project_root.exists() && fs::read_dir(&project_root).is_ok_and(|mut it| it.next().is_some()) {
+    scaffold_new_project_at(&project_root, clean_name, canvas_size)
+}
+
+/// Scaffolds a brand-new Hiraku Editor project directly at `project_root` with display name `project_name`.
+pub fn scaffold_new_project_at(
+    project_root: &Path,
+    project_name: &str,
+    canvas_size: (u32, u32),
+) -> Result<PathBuf, String> {
+    let clean_name = project_name.trim();
+    if clean_name.is_empty() {
+        return Err("Project name cannot be empty".to_string());
+    }
+    if project_root.exists() && fs::read_dir(project_root).is_ok_and(|mut it| it.next().is_some()) {
         return Err(format!(
             "Target directory already exists and is not empty: {}",
             project_root.display()
@@ -718,15 +731,18 @@ pub fn scaffold_new_project(
     let build_dir = project_root.join("build");
 
     for dir in [
-        &project_root,
+        project_root,
         &assets_dir,
         &scripts_dir,
         &ui_dir,
         &assets_dir.join("fonts"),
         &assets_dir.join("textures"),
+        &assets_dir.join("textures").join("backgrounds"),
+        &assets_dir.join("textures").join("transitions"),
+        &assets_dir.join("textures").join("characters"),
         &assets_dir.join("characters"),
         &assets_dir.join("bgm"),
-        &assets_dir.join("sounds"),
+        &assets_dir.join("sfx"),
         &assets_dir.join("voices"),
         &temp_dir,
         &build_dir,
@@ -752,7 +768,7 @@ pub fn scaffold_new_project(
     // 3. project/settings.hson (game runtime configuration — single source of truth)
     let escaped_name = escape_hson_str(clean_name);
     let settings_body = format!(
-        ".{{\n    name: \"{escaped_name}\",\n    canvasSize: ({}, {}),\n    startup: \"startup.hks\",\n    fonts: .{{ path: \"fonts\" }},\n    texturesDir: \"textures\",\n    charactersDir: \"characters\",\n    bgmDir: \"bgm\",\n    soundeffectsDir: \"sounds\",\n    voiceDir: \"voices\",\n}}\n",
+        ".{{\n    name: \"{escaped_name}\",\n    canvasSize: ({}, {}),\n    keyboardFocus: true,\n    startup: \"startup.hks\",\n    fonts: .{{ path: \"fonts\" }},\n    texturesDir: \"textures\",\n    charactersDir: \"characters\",\n    bgmDir: \"bgm\",\n    soundeffectsDir: \"sfx\",\n    voiceDir: \"voices\",\n}}\n",
         canvas_size.0, canvas_size.1
     );
     fs::write(assets_dir.join("settings.hson"), settings_body)
@@ -773,12 +789,12 @@ pub fn scaffold_new_project(
 
     fs::write(
         ui_dir.join("dialogue.ui.hks"),
-        DEFAULT_DIALOGUE_UI_HKS,
+        default_dialogue_ui_hks(canvas_size),
     )
     .map_err(|e| format!("Failed writing ui/dialogue.ui.hks: {e}"))?;
     fs::write(
         ui_dir.join("choice.ui.hks"),
-        DEFAULT_CHOICE_UI_HKS,
+        default_choice_ui_hks(canvas_size),
     )
     .map_err(|e| format!("Failed writing ui/choice.ui.hks: {e}"))?;
 
@@ -790,7 +806,7 @@ pub fn scaffold_new_project(
     };
     let _ = save_workspace_session(&temp_dir.join(WORKSPACE_SESSION_FILE), &session);
 
-    Ok(canonicalize_clean(&project_root))
+    Ok(canonicalize_clean(project_root))
 }
 
 pub fn load_project_metadata(path: &Path) -> Option<ProjectMetadata> {
@@ -1131,47 +1147,61 @@ fn sanitize_folder_name(name: &str) -> String {
     }
 }
 
-const DEFAULT_DIALOGUE_UI_HKS: &str = r#"import ui.widgets.*
-
-type Result = Unit
-
-@ui
-global fn main(args: .{}) -> UiNode {
-    canvas {
-        column {
-            text(dialogue.speaker).fontSize(24).color(0.45, 0.78, 1.0, 1.0)
-                .visible(dialogue.speaker != "")
-            text(dialogue.text).reveal(dialogue.revealedCharacters)
-                .fontSize(26).color(0.95, 0.96, 0.98, 1.0)
-        }.at(.rel(6, 66)).size(.rel(88, 28))
-            .padding(20).gap(10).surface(0.10, 0.11, 0.13, 0.94)
-            .visible(dialogue.visible)
-    }
+fn default_dialogue_ui_hks(canvas_size: (u32, u32)) -> String {
+    let scale = (canvas_size.1.max(720) as f32 / 1080.0).clamp(0.67, 2.0);
+    let speaker_size = (34.0 * scale).round() as u32;
+    let body_size = (36.0 * scale).round() as u32;
+    let pad = (30.0 * scale).round() as u32;
+    let gap = (14.0 * scale).round() as u32;
+    format!(
+        "import ui.widgets.*\n\n\
+         type Result = Unit\n\n\
+         @ui\n\
+         global fn main(args: .{{}}) -> UiNode {{\n\
+             canvas {{\n\
+                 column {{\n\
+                     text(dialogue.speaker).fontSize({speaker_size}).color(0.55, 0.80, 1.0, 1.0)\n\
+                         .visible(dialogue.speaker != \"\")\n\
+                     text(dialogue.text).reveal(dialogue.revealedCharacters)\n\
+                         .fontSize({body_size}).color(0.96, 0.97, 0.99, 1.0)\n\
+                 }}.at(.rel(6, 68)).size(.rel(88, 27))\n\
+                     .padding({pad}).gap({gap}).surface(0.08, 0.09, 0.12, 0.92)\n\
+                     .visible(dialogue.visible)\n\
+             }}\n\
+         }}\n"
+    )
 }
-"#;
 
-const DEFAULT_CHOICE_UI_HKS: &str = r#"import ui.widgets.*
-
-type Result = Unit
-
-@ui
-global fn main(args: .{}) -> UiNode {
-    canvas {
-        column {
-            if choice.prompt != "" {
-                text(choice.prompt)
-                    .fontSize(28)
-                    .color(0.95, 0.96, 0.98, 0.95)
-            }
-            choiceOptions { index: Int, label: String ->
-                button(index) { text(label).fontSize(24).color(0.95, 0.96, 0.98, 1.0) }
-                    .size(.abs(560, 56))
-                    .surface(0.15, 0.17, 0.21, 0.95)
-            }.gap(14)
-        }.gap(20).size(.rel(100, 100)).centered()
-    }.overlay(0, 0, 0, 0.45)
+fn default_choice_ui_hks(canvas_size: (u32, u32)) -> String {
+    let scale = (canvas_size.1.max(720) as f32 / 1080.0).clamp(0.67, 2.0);
+    let prompt_size = (36.0 * scale).round() as u32;
+    let option_size = (30.0 * scale).round() as u32;
+    let btn_w = (720.0 * scale).round() as u32;
+    let btn_h = (72.0 * scale).round() as u32;
+    let gap = (18.0 * scale).round() as u32;
+    let outer_gap = (28.0 * scale).round() as u32;
+    format!(
+        "import ui.widgets.*\n\n\
+         type Result = Unit\n\n\
+         @ui\n\
+         global fn main(args: .{{}}) -> UiNode {{\n\
+             canvas {{\n\
+                 column {{\n\
+                     if choice.prompt != \"\" {{\n\
+                         text(choice.prompt)\n\
+                             .fontSize({prompt_size})\n\
+                             .color(0.96, 0.97, 0.99, 0.96)\n\
+                     }}\n\
+                     choiceOptions {{ index: Int, label: String ->\n\
+                         button(index) {{ text(label).fontSize({option_size}).color(0.96, 0.97, 0.99, 1.0) }}\n\
+                             .size(.abs({btn_w}, {btn_h}))\n\
+                             .surface(0.14, 0.16, 0.21, 0.95)\n\
+                     }}.gap({gap})\n\
+                 }}.gap({outer_gap}).size(.rel(100, 100)).centered()\n\
+             }}.overlay(0, 0, 0, 0.48)\n\
+         }}\n"
+    )
 }
-"#;
 
 #[cfg(test)]
 mod tests {

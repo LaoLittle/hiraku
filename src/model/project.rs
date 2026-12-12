@@ -130,6 +130,7 @@ pub struct AssetCatalogIndex {
     pub textures: Vec<String>,
     pub characters: Vec<String>,
     pub audio: Vec<String>,
+    pub fonts: Vec<String>,
     pub ui_scripts: Vec<String>,
     /// Engine-resolved asset catalog loaded via `hiraku_engine::authoring::project_asset_catalog`
     /// (preserves descriptor `name`, atlas regions, variants, and runtime audio IDs).
@@ -177,6 +178,14 @@ impl AssetCatalogIndex {
             .find(|e| e.id.starts_with("bg/"))
             .or_else(|| self.engine_catalog.textures.first())
             .map(|e| e.id.clone())
+    }
+
+    /// Returns true if `id` is defined in the engine-resolved character catalog.
+    pub fn has_character_id(&self, id: &str) -> bool {
+        self.engine_catalog
+            .characters
+            .iter()
+            .any(|c| c.id == id)
     }
 
     /// Returns `(character_id, display_name)` pairs for all defined characters.
@@ -431,6 +440,7 @@ impl EditorProject {
         assets.textures.sort();
         assets.characters.sort();
         assets.audio.sort();
+        assets.fonts.sort();
         assets.ui_scripts.sort();
         assets.refresh_engine_catalog(&root);
 
@@ -1744,6 +1754,72 @@ impl EditorProject {
         Ok(saved)
     }
 
+    /// Collects all `<var_name> -> <character_id>` bindings from `let`, `var`, `global let`, and
+    /// `global var` declarations initialized with `char("<id>")` across all loaded non-UI scripts.
+    ///
+    /// Parses directly from `doc.source` (only for scripts containing `char(`) so lazily-unparsed
+    /// shared modules (such as `scripts/characters.hks`) are always discovered.
+    pub fn collect_actor_bindings(&self) -> BTreeMap<String, String> {
+        let mut bindings = BTreeMap::new();
+        for (path, doc) in &self.documents {
+            if hiraku_ui::is_ui_source_path(path) {
+                continue;
+            }
+            collect_actor_bindings_from_source(&doc.source, &mut bindings);
+        }
+        bindings
+    }
+
+    /// Resolves the character ID for a fluent call receiver (`char("<id>")` or an actor variable
+    /// bound via `let` / `var` / `global let` / `global var <var> = char("<id>")` locally or in any
+    /// loaded project module), falling back to a case-insensitive character catalog ID/display name match.
+    pub fn resolve_actor_character_id(
+        &self,
+        current_script: Option<&str>,
+        root_callee: &str,
+        receiver_is_var: bool,
+        root_args: &[String],
+    ) -> Option<String> {
+        if !receiver_is_var && root_callee == "char" {
+            return root_args.first().and_then(|s| unquote_hks_literal(s));
+        }
+        if receiver_is_var {
+            if let Some(script_path) = current_script
+                && let Some(doc) = self.documents.get(script_path)
+            {
+                let mut local = BTreeMap::new();
+                collect_actor_bindings_from_source(&doc.source, &mut local);
+                if let Some(id) = local.get(root_callee) {
+                    return Some(id.clone());
+                }
+            }
+            let global = self.collect_actor_bindings();
+            if let Some(id) = global.get(root_callee) {
+                return Some(id.clone());
+            }
+            if let Some(ch) = self.assets.engine_catalog.characters.iter().find(|c| {
+                c.id.eq_ignore_ascii_case(root_callee)
+                    || c.display_name.eq_ignore_ascii_case(root_callee)
+            }) {
+                return Some(ch.id.clone());
+            }
+        }
+        None
+    }
+
+    /// Re-scans the project's asset files on disk and refreshes the engine-resolved asset catalog.
+    pub fn refresh_assets(&mut self) {
+        let mut assets = AssetCatalogIndex::default();
+        collect_project_assets_only(&self.root, &self.root, &mut assets);
+        assets.textures.sort();
+        assets.characters.sort();
+        assets.audio.sort();
+        assets.fonts.sort();
+        assets.ui_scripts.sort();
+        assets.refresh_engine_catalog(&self.root);
+        self.assets = assets;
+    }
+
     pub fn run_diagnostics(&mut self) {
         // Refresh the engine-resolved asset catalog so newly copied/edited descriptors are recognized.
         self.assets.refresh_engine_catalog(&self.root);
@@ -1783,14 +1859,18 @@ impl EditorProject {
             })
             .collect();
 
-        // Static asset-reference & bound Choice UI `.params(...)` diagnostics across story scripts.
+        // Static asset-reference, character pose, & bound Choice UI `.params(...)` diagnostics across story scripts.
         let choice_param_req = self.detect_choice_param_requirement();
         let has_engine_textures = !self.assets.engine_catalog.textures.is_empty()
+            || self.assets.engine_catalog.warnings.is_empty();
+        let has_engine_characters = !self.assets.engine_catalog.characters.is_empty()
             || self.assets.engine_catalog.warnings.is_empty();
         let has_engine_audio = !self.assets.engine_catalog.music.is_empty()
             || !self.assets.engine_catalog.sfx.is_empty()
             || !self.assets.engine_catalog.voices.is_empty()
             || self.assets.engine_catalog.warnings.is_empty();
+        let preview_catalog = hiraku_engine::authoring::AuthoringPreviewCatalog::load(&self.root).ok();
+        let global_actor_bindings = self.collect_actor_bindings();
         let mut static_diags = Vec::new();
         for (path, doc) in &self.documents {
             if hiraku_ui::is_ui_source_path(path) {
@@ -1803,12 +1883,24 @@ impl EditorProject {
                 || doc.source.contains("bgm(")
                 || doc.source.contains("sfx(")
                 || doc.source.contains("voice(")
+                || doc.source.contains("char(")
+                || doc.source.contains(".pose(")
                 || (choice_param_req.is_some() && doc.source.contains("option("))
             {
                 parsed_items = parse_command_list(&doc.source).0;
                 &parsed_items
             } else {
                 continue;
+            };
+
+            let mut local_actor_bindings = BTreeMap::new();
+            collect_actor_bindings_from_source(&doc.source, &mut local_actor_bindings);
+
+            let resolve_bound_actor = |var_name: &str| -> Option<&str> {
+                local_actor_bindings
+                    .get(var_name)
+                    .or_else(|| global_actor_bindings.get(var_name))
+                    .map(String::as_str)
             };
 
             for item in commands {
@@ -1823,6 +1915,29 @@ impl EditorProject {
                                 column: None,
                                 message: format!("texture `{}` is not defined", asset.trim()),
                             });
+                        }
+                    }
+                    CommandFields::Character { name, pose, .. }
+                        if has_engine_characters && !name.trim().is_empty() =>
+                    {
+                        let char_id = name.trim();
+                        if !self.assets.has_character_id(char_id) {
+                            static_diags.push(EditorDiagnostic {
+                                path: path.clone(),
+                                line: Some(item.line),
+                                column: None,
+                                message: format!("character `{char_id}` is not defined"),
+                            });
+                        } else if !pose.trim().is_empty() {
+                            validate_character_pose_diag(
+                                &self.assets,
+                                preview_catalog.as_ref(),
+                                path,
+                                item.line,
+                                char_id,
+                                pose.trim(),
+                                &mut static_diags,
+                            );
                         }
                     }
                     CommandFields::Audio { kind, track, .. }
@@ -1877,6 +1992,15 @@ impl EditorProject {
                     } => {
                         use hiraku_engine::authoring::{AssetHint, FluentParamKind};
                         let schema = crate::model::story_fluent_schema();
+                        let resolved_actor_id: Option<String> =
+                            if !*receiver_is_var && root_callee == "char" {
+                                root_args.first().and_then(|a| unquote_hks_literal(a))
+                            } else if *receiver_is_var {
+                                resolve_bound_actor(root_callee).map(str::to_string)
+                            } else {
+                                None
+                            };
+
                         let mut check_param = |hint: AssetHint, raw_arg: &str| {
                             let Some(id) = unquote_hks_literal(raw_arg) else {
                                 return;
@@ -1892,6 +2016,29 @@ impl EditorProject {
                                         column: None,
                                         message: format!("texture `{id}` is not defined"),
                                     });
+                                }
+                                AssetHint::Character if has_engine_characters && !self.assets.has_character_id(&id) => {
+                                    static_diags.push(EditorDiagnostic {
+                                        path: path.clone(),
+                                        line: Some(item.line),
+                                        column: None,
+                                        message: format!("character `{id}` is not defined"),
+                                    });
+                                }
+                                AssetHint::CharacterPose if has_engine_characters => {
+                                    if let Some(char_id) = resolved_actor_id.as_deref()
+                                        && self.assets.has_character_id(char_id)
+                                    {
+                                        validate_character_pose_diag(
+                                            &self.assets,
+                                            preview_catalog.as_ref(),
+                                            path,
+                                            item.line,
+                                            char_id,
+                                            &id,
+                                            &mut static_diags,
+                                        );
+                                    }
                                 }
                                 AssetHint::Music if has_engine_audio && !self.assets.has_audio_id("bgm", &id) => {
                                     static_diags.push(EditorDiagnostic {
@@ -1943,6 +2090,26 @@ impl EditorProject {
                                 }
                             }
                             cur_builder = method.return_type.as_str();
+                        }
+                    }
+                    CommandFields::Raw { code }
+                        if has_engine_characters && code.contains(".pose(") =>
+                    {
+                        for (rel_line, char_id, pose_name) in
+                            extract_pose_calls_from_source(code, &local_actor_bindings, &global_actor_bindings)
+                        {
+                            let line = item.line + rel_line.saturating_sub(1);
+                            if self.assets.has_character_id(&char_id) {
+                                validate_character_pose_diag(
+                                    &self.assets,
+                                    preview_catalog.as_ref(),
+                                    path,
+                                    line,
+                                    &char_id,
+                                    &pose_name,
+                                    &mut static_diags,
+                                );
+                            }
                         }
                     }
                     _ => {}
@@ -2909,8 +3076,360 @@ fn collect_project_files(
             || rel_str.ends_with(".wav")
             || rel_str.ends_with(".flac")
             || rel_str.ends_with(".mp3")
+            || rel_str.ends_with(".opus")
         {
             assets.audio.push(rel_str);
+        } else if rel_str.ends_with(".ttf")
+            || rel_str.ends_with(".otf")
+            || rel_str.ends_with(".ttc")
+        {
+            assets.fonts.push(rel_str);
+        }
+    }
+}
+
+fn collect_project_assets_only(root: &Path, dir: &Path, assets: &mut AssetCatalogIndex) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if name.starts_with('.') || name == "target" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_project_assets_only(root, &path, assets);
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+
+        if rel_str.ends_with(".hks") {
+            if hiraku_ui::is_ui_source_path(&rel_str) {
+                assets.ui_scripts.push(rel_str);
+            }
+        } else if rel_str.ends_with(".texture.hson") {
+            assets.textures.push(rel_str);
+        } else if rel_str.ends_with(".char.hson") {
+            assets.characters.push(rel_str);
+        } else if rel_str.ends_with(".ogg")
+            || rel_str.ends_with(".wav")
+            || rel_str.ends_with(".flac")
+            || rel_str.ends_with(".mp3")
+            || rel_str.ends_with(".opus")
+        {
+            assets.audio.push(rel_str);
+        } else if rel_str.ends_with(".ttf")
+            || rel_str.ends_with(".otf")
+            || rel_str.ends_with(".ttc")
+        {
+            assets.fonts.push(rel_str);
+        }
+    }
+}
+
+fn validate_character_pose_diag(
+    assets: &AssetCatalogIndex,
+    preview_catalog: Option<&hiraku_engine::authoring::AuthoringPreviewCatalog>,
+    path: &str,
+    line: usize,
+    char_id: &str,
+    pose_name: &str,
+    out: &mut Vec<EditorDiagnostic>,
+) {
+    if let Some(catalog) = preview_catalog {
+        if let Err(err) = catalog.compose_character(char_id, &[pose_name.to_string()]) {
+            out.push(EditorDiagnostic {
+                path: path.to_string(),
+                line: Some(line),
+                column: None,
+                message: err,
+            });
+        }
+        return;
+    }
+    if let Some(ch) = assets
+        .engine_catalog
+        .characters
+        .iter()
+        .find(|c| c.id == char_id)
+        && !ch.poses.iter().any(|p| p == pose_name)
+    {
+        out.push(EditorDiagnostic {
+            path: path.to_string(),
+            line: Some(line),
+            column: None,
+            message: format!("character `{char_id}` has no pose named `{pose_name}`"),
+        });
+    }
+}
+
+fn collect_actor_bindings_from_source(source: &str, out: &mut BTreeMap<String, String>) {
+    if !source.contains("char(") {
+        return;
+    }
+    let Ok(program) = hiraku_script::parse_program(source) else {
+        return;
+    };
+    collect_actor_bindings_from_stmts(&program.statements, out);
+}
+
+fn collect_actor_bindings_from_stmts(
+    stmts: &[hiraku_script::ast::Stmt],
+    out: &mut BTreeMap<String, String>,
+) {
+    use hiraku_script::ast::{ExprKind, Stmt};
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                if let Some(char_id) = extract_char_call_id(value) {
+                    out.insert(name.clone(), char_id);
+                }
+            }
+            Stmt::Global {
+                name,
+                value: Some(value),
+                ..
+            } => {
+                if let Some(char_id) = extract_char_call_id(value) {
+                    out.insert(name.clone(), char_id);
+                }
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_actor_bindings_from_stmts(&then_block.statements, out);
+                if let Some(eb) = else_block {
+                    collect_actor_bindings_from_stmts(&eb.statements, out);
+                }
+            }
+            Stmt::While { body, .. } => {
+                collect_actor_bindings_from_stmts(&body.statements, out);
+            }
+            Stmt::Expr(expr) => match &expr.kind {
+                ExprKind::Call {
+                    trailing_block: Some(block),
+                    ..
+                }
+                | ExprKind::Block(block) => {
+                    collect_actor_bindings_from_stmts(&block.statements, out);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn extract_char_call_id(expr: &hiraku_script::ast::Expr) -> Option<String> {
+    use hiraku_script::ast::ExprKind;
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::Call {
+                callee, arguments, ..
+            } => match &callee.kind {
+                ExprKind::Ident(name) if name == "char" => {
+                    if let Some(arg) = arguments.first()
+                        && let ExprKind::String { value, .. } = &arg.value.kind
+                        && !value.trim().is_empty()
+                    {
+                        return Some(value.trim().to_string());
+                    }
+                    return None;
+                }
+                ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => {
+                    cur = object;
+                }
+                _ => return None,
+            },
+            ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => {
+                cur = object;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn extract_pose_calls_from_source(
+    source: &str,
+    local_bindings: &BTreeMap<String, String>,
+    global_bindings: &BTreeMap<String, String>,
+) -> Vec<(usize, String, String)> {
+    let Ok(program) = hiraku_script::parse_program(source) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_pose_calls_from_stmts(
+        source,
+        &program.statements,
+        local_bindings,
+        global_bindings,
+        &mut out,
+    );
+    out
+}
+
+fn collect_pose_calls_from_stmts(
+    source: &str,
+    stmts: &[hiraku_script::ast::Stmt],
+    local_bindings: &BTreeMap<String, String>,
+    global_bindings: &BTreeMap<String, String>,
+    out: &mut Vec<(usize, String, String)>,
+) {
+    use hiraku_script::ast::Stmt;
+    for stmt in stmts {
+        match stmt {
+            Stmt::Expr(expr) => {
+                collect_pose_calls_from_expr(source, expr, local_bindings, global_bindings, out);
+            }
+            Stmt::Let { value, .. } => {
+                collect_pose_calls_from_expr(source, value, local_bindings, global_bindings, out);
+            }
+            Stmt::Global {
+                value: Some(value), ..
+            } => {
+                collect_pose_calls_from_expr(source, value, local_bindings, global_bindings, out);
+            }
+            Stmt::Assign { value, .. } => {
+                collect_pose_calls_from_expr(source, value, local_bindings, global_bindings, out);
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_pose_calls_from_stmts(
+                    source,
+                    &then_block.statements,
+                    local_bindings,
+                    global_bindings,
+                    out,
+                );
+                if let Some(eb) = else_block {
+                    collect_pose_calls_from_stmts(
+                        source,
+                        &eb.statements,
+                        local_bindings,
+                        global_bindings,
+                        out,
+                    );
+                }
+            }
+            Stmt::While { body, .. } => {
+                collect_pose_calls_from_stmts(
+                    source,
+                    &body.statements,
+                    local_bindings,
+                    global_bindings,
+                    out,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_pose_calls_from_expr(
+    source: &str,
+    expr: &hiraku_script::ast::Expr,
+    local_bindings: &BTreeMap<String, String>,
+    global_bindings: &BTreeMap<String, String>,
+    out: &mut Vec<(usize, String, String)>,
+) {
+    use hiraku_script::ast::ExprKind;
+    match &expr.kind {
+        ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block,
+            ..
+        } => {
+            if let ExprKind::Member { object, name } = &callee.kind {
+                if name == "pose"
+                    && let Some(arg) = arguments.first()
+                    && let ExprKind::String { value: pose, .. } = &arg.value.kind
+                    && !pose.trim().is_empty()
+                    && let Some(char_id) =
+                        resolve_expr_actor_id(object, local_bindings, global_bindings)
+                {
+                    let (line, _) = byte_offset_to_line_col(source, arg.value.span.start);
+                    out.push((line, char_id, pose.trim().to_string()));
+                }
+                collect_pose_calls_from_expr(source, object, local_bindings, global_bindings, out);
+            } else {
+                collect_pose_calls_from_expr(source, callee, local_bindings, global_bindings, out);
+            }
+            for arg in arguments {
+                collect_pose_calls_from_expr(
+                    source,
+                    &arg.value,
+                    local_bindings,
+                    global_bindings,
+                    out,
+                );
+            }
+            if let Some(block) = trailing_block {
+                collect_pose_calls_from_stmts(
+                    source,
+                    &block.statements,
+                    local_bindings,
+                    global_bindings,
+                    out,
+                );
+            }
+        }
+        ExprKind::Block(block) => {
+            collect_pose_calls_from_stmts(
+                source,
+                &block.statements,
+                local_bindings,
+                global_bindings,
+                out,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn resolve_expr_actor_id(
+    expr: &hiraku_script::ast::Expr,
+    local_bindings: &BTreeMap<String, String>,
+    global_bindings: &BTreeMap<String, String>,
+) -> Option<String> {
+    use hiraku_script::ast::ExprKind;
+    if let Some(id) = extract_char_call_id(expr) {
+        return Some(id);
+    }
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::Ident(var_name) => {
+                return local_bindings
+                    .get(var_name)
+                    .or_else(|| global_bindings.get(var_name))
+                    .cloned();
+            }
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => {
+                    cur = object;
+                }
+                _ => return None,
+            },
+            ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => {
+                cur = object;
+            }
+            _ => return None,
         }
     }
 }
@@ -3417,6 +3936,122 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|d| d.message.contains("missing `.params(...)`"))
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cross_module_actor_pose_diagnostics_catch_typos_and_allow_valid_poses() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_editor_pose_diag_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let ws = super::super::workspace::scaffold_new_project(&tmp, "PoseDiagTest", (1920, 1080))
+            .expect("scaffold");
+        let assets = ws.join("project");
+
+        // Define a synthetic character "alpha" with one expression ("Default") and one direct part ("part_wink").
+        let tex_dir = assets.join("textures/characters");
+        fs::create_dir_all(&tex_dir).unwrap();
+        fs::write(tex_dir.join("AlphaAtlas.png"), b"").unwrap();
+        fs::write(
+            tex_dir.join("alpha.texture.hson"),
+            ".{\n    image: \"AlphaAtlas.png\",\n    regions: .{\n        \"alpha/body\": (0, 0, 1, 1),\n        \"alpha/wink\": (0, 0, 1, 1),\n    },\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            assets.join("characters/Alpha.char.hson"),
+            ".{\n    name: \"alpha\",\n    slots: [\"body\", \"eyes\"],\n    parts: .{\n        \"body\": .{ texture: \"alpha/body\", slot: \"body\", offset: (0, 0), layer: 1 },\n        \"part_wink\": .{ texture: \"alpha/wink\", slot: \"eyes\", offset: (0, 0), layer: 2 },\n    },\n    expressions: .{\n        \"Default\": .{ parts: [\"body\"] },\n    },\n    basis: [\"Default\"],\n}\n",
+        )
+        .unwrap();
+
+        // Shared actor module (remains unopened / lazily unparsed at load time).
+        fs::write(
+            assets.join("scripts/actors.hks"),
+            "module actors\nglobal let hero = char(\"alpha\")\n",
+        )
+        .unwrap();
+
+        // Entry script uses valid expression pose, valid direct part pose, and invalid typos across
+        // Character, FluentCall, and Raw (`seq { ... }`) commands.
+        fs::write(
+            assets.join("scripts/entry.hks"),
+            "import actors.*\n\
+             hero.pose(\"Default\").pose(\"part_wink\").show()\n\
+             char(\"alpha\").pose(\"Default\").show()\n\
+             char(\"alpha\").pose(\"TypoCharPose\").show()\n\
+             hero.pose(\"Default\").pose(\"TypoFluentPose\").show()\n\
+             seq {\n\
+                 hero.pose(\"TypoRawPose\").show()\n\
+             }\n\
+             \"Narrator\": \"Done\"\n",
+        )
+        .unwrap();
+
+        let mut project = EditorProject::load_directory(&ws);
+        // Verify cross-module actor lookup works even before `scripts/actors.hks` is opened/parsed.
+        assert_eq!(
+            project
+                .resolve_actor_character_id(Some("scripts/entry.hks"), "hero", true, &[])
+                .as_deref(),
+            Some("alpha")
+        );
+
+        project.run_diagnostics();
+        assert!(
+            project.diagnostics.iter().any(|d| d.path == "scripts/entry.hks"
+                && d.line == Some(4)
+                && d.message.contains("TypoCharPose")),
+            "expected invalid Character pose diagnostic at line 4, got: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            project.diagnostics.iter().any(|d| d.path == "scripts/entry.hks"
+                && d.line == Some(5)
+                && d.message.contains("TypoFluentPose")),
+            "expected invalid FluentCall pose diagnostic at line 5, got: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            project.diagnostics.iter().any(|d| d.path == "scripts/entry.hks"
+                && d.line == Some(7)
+                && d.message.contains("TypoRawPose")),
+            "expected invalid Raw-block pose diagnostic at line 7, got: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            !project
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("Default") || d.message.contains("part_wink")),
+            "valid expression & part poses must not be flagged: {:?}",
+            project.diagnostics
+        );
+
+        // Replacing typos with valid cross-module poses clears all diagnostics.
+        project
+            .documents
+            .get_mut("scripts/entry.hks")
+            .unwrap()
+            .apply_new_source(
+                "import actors.*\n\
+                 hero.pose(\"Default\").pose(\"part_wink\").show()\n\
+                 char(\"alpha\").pose(\"Default\").show()\n\
+                 \"Narrator\": \"Clean\"\n"
+                    .into(),
+            );
+        project.run_diagnostics();
+        assert!(
+            project.diagnostics.is_empty(),
+            "valid cross-module poses should pass with 0 diagnostics, got: {:?}",
+            project.diagnostics
         );
 
         let _ = fs::remove_dir_all(&tmp);

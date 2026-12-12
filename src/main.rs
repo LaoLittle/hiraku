@@ -6,11 +6,17 @@ fn print_usage(bin: &str) {
     eprintln!(
         "Usage: {bin} [OPTIONS] [PROJECT_DIR]\n\
          \n\
-         Launches the Hiraku Editor Start Screen when no project directory is specified.\n\
+         Launches the Hiraku Editor Start Screen when no project directory is specified,\n\
+         or executes headless project scaffolding / asset import when CLI flags are given.\n\
          \n\
          Options:\n\
-           -p, --project-dir <DIR>    Open a Hiraku Editor project directory containing project.hson\n\
+           -p, --project-dir <DIR>    Open or target a Hiraku Editor project directory containing project.hson\n\
            -s, --open-script <PATH>   Open a specific script relative to project/\n\
+               --new-project <DIR>    Scaffold a new Hiraku Editor project at <DIR> (headless)\n\
+               --name <TITLE>         Display title for --new-project (defaults to folder name)\n\
+               --canvas <W>x<H>       Canvas size for --new-project (default: 1920x1080)\n\
+               --import-asset <FILE>  Import an asset into the target project via asset_import (repeatable, headless)\n\
+               --check                Validate project asset catalog and story scripts (headless)\n\
            -h, --help                 Print this help message"
     );
 }
@@ -18,6 +24,18 @@ fn print_usage(bin: &str) {
 struct CliArgs {
     project_dir: Option<PathBuf>,
     open_script: Option<String>,
+    new_project: Option<PathBuf>,
+    project_name: Option<String>,
+    canvas_size: (u32, u32),
+    import_assets: Vec<PathBuf>,
+    run_check: bool,
+}
+
+fn parse_canvas_size(raw: &str) -> Option<(u32, u32)> {
+    let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
+    let w = w.trim().parse::<u32>().ok()?;
+    let h = h.trim().parse::<u32>().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
@@ -29,6 +47,11 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
 
     let mut project_dir: Option<PathBuf> = None;
     let mut open_script: Option<String> = None;
+    let mut new_project: Option<PathBuf> = None;
+    let mut project_name: Option<String> = None;
+    let mut canvas_size: (u32, u32) = (1920, 1080);
+    let mut import_assets: Vec<PathBuf> = Vec::new();
+    let mut run_check = false;
 
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
@@ -49,6 +72,41 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
             open_script = Some(val.to_string_lossy().into_owned());
         } else if let Some(val) = s.strip_prefix("--open-script=") {
             open_script = Some(val.to_string());
+        } else if s == "--new-project" {
+            let Some(val) = args.next() else {
+                return Err((2, "error: `--new-project` requires a directory path".into()));
+            };
+            new_project = Some(PathBuf::from(val));
+        } else if let Some(val) = s.strip_prefix("--new-project=") {
+            new_project = Some(PathBuf::from(val));
+        } else if s == "--name" {
+            let Some(val) = args.next() else {
+                return Err((2, "error: `--name` requires a project title".into()));
+            };
+            project_name = Some(val.to_string_lossy().into_owned());
+        } else if let Some(val) = s.strip_prefix("--name=") {
+            project_name = Some(val.to_string());
+        } else if s == "--canvas" {
+            let Some(val) = args.next() else {
+                return Err((2, "error: `--canvas` requires <W>x<H>".into()));
+            };
+            let raw = val.to_string_lossy();
+            canvas_size = parse_canvas_size(&raw).ok_or_else(|| {
+                (2, format!("error: invalid `--canvas` value `{raw}` (expected e.g. 2560x1440)"))
+            })?;
+        } else if let Some(val) = s.strip_prefix("--canvas=") {
+            canvas_size = parse_canvas_size(val).ok_or_else(|| {
+                (2, format!("error: invalid `--canvas` value `{val}` (expected e.g. 2560x1440)"))
+            })?;
+        } else if s == "--import-asset" {
+            let Some(val) = args.next() else {
+                return Err((2, "error: `--import-asset` requires a file path".into()));
+            };
+            import_assets.push(PathBuf::from(val));
+        } else if let Some(val) = s.strip_prefix("--import-asset=") {
+            import_assets.push(PathBuf::from(val));
+        } else if s == "--check" {
+            run_check = true;
         } else if s.starts_with('-') {
             return Err((2, format!("error: unknown option `{s}`")));
         } else if project_dir.is_none() {
@@ -58,7 +116,8 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
         }
     }
 
-    if let Some(dir) = project_dir {
+    let headless = new_project.is_some() || !import_assets.is_empty() || run_check;
+    if !headless && let Some(dir) = project_dir {
         if !dir.is_dir() {
             return Err((
                 1,
@@ -78,13 +137,108 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
         return Ok(CliArgs {
             project_dir: Some(abs),
             open_script,
+            new_project,
+            project_name,
+            canvas_size,
+            import_assets,
+            run_check,
         });
     }
 
     Ok(CliArgs {
-        project_dir: None,
+        project_dir,
         open_script,
+        new_project,
+        project_name,
+        canvas_size,
+        import_assets,
+        run_check,
     })
+}
+
+fn run_headless(cli: &CliArgs) -> Result<(), String> {
+    let target_ws = if let Some(new_dir) = &cli.new_project {
+        let title = cli
+            .project_name
+            .clone()
+            .or_else(|| {
+                new_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| "Untitled Project".to_string());
+        let created =
+            hiraku_editor::model::scaffold_new_project_at(new_dir, &title, cli.canvas_size)?;
+        println!(
+            "Scaffolded Hiraku project \"{title}\" ({}x{}) at {}",
+            cli.canvas_size.0,
+            cli.canvas_size.1,
+            created.display()
+        );
+        created
+    } else if let Some(dir) = &cli.project_dir {
+        if !dir.is_dir() {
+            return Err(format!("project directory does not exist: {}", dir.display()));
+        }
+        hiraku_editor::model::canonicalize_clean(dir)
+    } else {
+        return Err("headless command requires `--project-dir <DIR>` or `--new-project <DIR>`".into());
+    };
+
+    let structure = hiraku_editor::model::ProjectStructure::detect(&target_ws).ok_or_else(|| {
+        format!(
+            "`{}` is not a Hiraku Editor project (expected project.hson and project/settings.hson)",
+            target_ws.display()
+        )
+    })?;
+
+    if !cli.import_assets.is_empty() {
+        for src in &cli.import_assets {
+            let report = hiraku_editor::model::import_asset_auto(structure.assets_dir(), src)?;
+            println!("{}", report.summary_line());
+            for warn in &report.warnings {
+                eprintln!("warning: {warn}");
+            }
+        }
+    }
+
+    if cli.run_check || !cli.import_assets.is_empty() {
+        let mut project = hiraku_editor::model::EditorProject::load_directory(&target_ws);
+        project.run_diagnostics();
+        let cat = &project.assets.engine_catalog;
+        println!(
+            "Catalog: {} characters, {} textures, {} music, {} sfx, {} fonts ({} catalog warnings, {} editor diagnostics)",
+            cat.characters.len(),
+            cat.textures.len(),
+            cat.music.len(),
+            cat.sfx.len(),
+            project.assets.fonts.len(),
+            cat.warnings.len(),
+            project.diagnostics.len(),
+        );
+        if !cat.warnings.is_empty() {
+            return Err(format!("Asset catalog warnings: {}", cat.warnings.join("; ")));
+        }
+        if !project.diagnostics.is_empty() {
+            let lines = project
+                .diagnostics
+                .iter()
+                .map(|d| format!("  {}: {}", d.display_location(), d.message))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(format!("Editor diagnostics failed:\n{lines}"));
+        }
+        hiraku_engine::validate_configured_story_project(
+            structure.assets_dir(),
+            "settings.hson",
+            &project.startup_script,
+        )
+        .map_err(|e| format!("Engine validation failed: {e}"))?;
+        println!("Engine validation: OK");
+    }
+
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -97,6 +251,15 @@ fn main() -> ExitCode {
             return ExitCode::from(code as u8);
         }
     };
+    if cli.new_project.is_some() || !cli.import_assets.is_empty() || cli.run_check {
+        return match run_headless(&cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
     match hiraku_editor::run_editor_with_script(cli.project_dir, cli.open_script) {
         bevy::prelude::AppExit::Success => ExitCode::SUCCESS,
         bevy::prelude::AppExit::Error(code) => ExitCode::from(code.get()),

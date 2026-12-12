@@ -3105,35 +3105,12 @@ fn infer_actor_character_id(
     receiver_is_var: bool,
     root_args: &[String],
 ) -> Option<String> {
-    if !receiver_is_var && root_callee == "char" {
-        return root_args
-            .first()
-            .and_then(|s| s.trim().strip_prefix('"')?.strip_suffix('"'))
-            .map(str::to_string);
-    }
-    if receiver_is_var {
-        for doc in project.documents.values() {
-            for cmd in &doc.commands {
-                if let CommandFields::Variable { name, expr, .. } = &cmd.fields
-                    && name == root_callee
-                    && let Some(inner) = expr.trim().strip_prefix("char(\"")
-                    && let Some(id) = inner.strip_suffix("\")")
-                {
-                    return Some(id.to_string());
-                }
-            }
-        }
-        if let Some(ch) = project
-            .assets
-            .engine_catalog
-            .characters
-            .iter()
-            .find(|c| c.id.eq_ignore_ascii_case(root_callee) || c.display_name.eq_ignore_ascii_case(root_callee))
-        {
-            return Some(ch.id.clone());
-        }
-    }
-    None
+    project.resolve_actor_character_id(
+        project.active_tab.as_deref(),
+        root_callee,
+        receiver_is_var,
+        root_args,
+    )
 }
 
 fn default_expr_for_kind(

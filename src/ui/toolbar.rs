@@ -29,6 +29,8 @@ use crate::icons::{self, Icon};
 use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard};
 use crate::model::{EditorProject, LayoutPreset};
 use crate::theme::colors;
+use crate::ui::asset_browser::AssetBrowserToggle;
+use crate::ui::character_preview::PreviewRequest;
 use crate::ui::node_graph::{GraphCanvasView, GraphViewport};
 use crate::ui::start_screen::{AppViewMode, OpenProjectRequest, ReturnToHubRequest};
 use crate::ui::viewport::ViewportPlaybackState;
@@ -264,6 +266,20 @@ pub fn toolbar_scene() -> impl Scene {
                 on(on_focus_played_clicked)
                 --
                 @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::FolderTree, 14.0)} },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Asset Browser & Importer")
+                on(on_toggle_asset_browser_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Sparkles, 14.0)} },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Character & Asset Preview")
+                on(on_toggle_char_preview_clicked)
+                --
+                @FeathersToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::CircleCheck, 14.0)} },
                     @variant: ButtonVariant::Normal,
                 }
@@ -496,6 +512,20 @@ fn on_focus_played_clicked(
         project.log_warn("No active script running");
         project.bump();
     }
+}
+
+fn on_toggle_asset_browser_clicked(
+    _: On<Activate>,
+    mut toggle: MessageWriter<AssetBrowserToggle>,
+) {
+    toggle.write(AssetBrowserToggle);
+}
+
+fn on_toggle_char_preview_clicked(
+    _: On<Activate>,
+    mut preview: MessageWriter<PreviewRequest>,
+) {
+    preview.write(PreviewRequest::Toggle);
 }
 
 fn on_check_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {

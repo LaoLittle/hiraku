@@ -28,7 +28,8 @@ use crate::icons::{self, Icon, LucideIconGlyph};
 use crate::model::{AsyncDraftWorker, EditorProject, LayoutPreset};
 use crate::theme::colors;
 use crate::ui::{
-    autocomplete, command_list, inspector, log_window, node_graph, quick_jump,
+    asset_browser, autocomplete, character_preview, command_list, inspector, log_window,
+    node_graph, quick_jump,
     start_screen::{self, AppViewMode, HubRootNode, ReturnToHubRequest},
     toolbar, viewport,
 };
@@ -333,6 +334,10 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                         @inspector::inspector_panel_scene()
                     ]
                 ]
+                --
+                @asset_browser::asset_browser_overlay_scene()
+                --
+                @character_preview::character_preview_overlay_scene()
                 --
                 @log_window::log_window_overlay_scene()
                 --

@@ -1,9 +1,16 @@
+pub mod asset_import;
 pub mod command_list;
 pub mod graph;
 pub mod layout_engine;
 pub mod project;
 pub mod workspace;
 
+pub use asset_import::{
+    AssetImportKind, AudioCategory, AudioImportOptions, ImportReport, ProjectAssetDirs,
+    TextureCategory, TextureImportOptions, build_audio_id, build_texture_id, import_asset_auto,
+    import_audio, import_character_bundle, import_font, import_texture, normalize_asset_slug,
+    refresh_project_after_import, resolve_project_asset_dirs,
+};
 pub use command_list::{
     CommandFields, CommandItem, CommandKind, FluentModifierCall, NewCommandPreset,
     apply_command_edit, command_subtree_end, delete_command, insert_command_after,
@@ -24,5 +31,5 @@ pub use workspace::{
     ProjectMetadata, ProjectStructure, WorkspaceSession, canonicalize_clean, clear_draft_snapshot,
     ensure_silent_standby_project, format_relative_time, hub_config_file, load_draft_snapshot,
     load_project_metadata, load_workspace_session, save_draft_snapshot, save_project_metadata,
-    save_workspace_session, scaffold_new_project, scope_key,
+    save_workspace_session, scaffold_new_project, scaffold_new_project_at, scope_key,
 };
