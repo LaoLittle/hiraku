@@ -137,7 +137,7 @@ fn auto_protocols_enforce_bounds_across_modules_at_compile_time() {
                 path: "main.hks".into(),
                 namespace: None,
                 source: r#"
-                    import store
+                    let store = @store
                     struct Profile { score: Int, name: String }
                     let encoded = store.save(Profile.{ score: 7, name: "alice" })
                     let restored: Profile = store.load(encoded)
@@ -162,7 +162,7 @@ fn auto_protocols_enforce_bounds_across_modules_at_compile_time() {
                 path: "main.hks".into(),
                 namespace: None,
                 source: r#"
-                    import store
+                    let store = @store
                     let cb: () -> Int = { 1 }
                     store.save(.{ callback: cb })
                 "#
@@ -182,7 +182,7 @@ fn auto_protocols_enforce_bounds_across_modules_at_compile_time() {
                 path: "main.hks".into(),
                 namespace: None,
                 source: r#"
-                    import store
+                    let store = @store
                     struct Actor { id: OpaqueHandle, name: String }
                     store.save(Actor.{ id: makeHandle(), name: "alice" })
                 "#
@@ -202,7 +202,7 @@ fn auto_protocols_enforce_bounds_across_modules_at_compile_time() {
                 path: "main.hks".into(),
                 namespace: None,
                 source: r#"
-                    import store
+                    let store = @store
                     enum Mood { happy, calm }
                     let _: Mood = store.empty()
                 "#
@@ -322,7 +322,7 @@ fn elvis_infers_optional_generic_source_from_expected_type_or_fallback() {
                 path: "main.hks".into(),
                 namespace: None,
                 source: r#"
-                    import store
+                    let store = @store
                     struct Stats { hp: Int, name: String }
                     let from_expected: Stats = store.missing() ?: default()
                     let from_explicit = store.missing<Int>() ?: default()

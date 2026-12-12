@@ -19,6 +19,7 @@ const UINT64: u16 = 14;
 const PERCENT: u16 = 15;
 const TASK: u16 = 16;
 const DURATION64: u16 = 18;
+const MODULE: u16 = 19;
 
 // Record keys share their UTF-8 payload when a checkpointed map is edited.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -36,6 +37,7 @@ enum Node {
     String(Arc<String>),
     Symbol(Arc<String>),
     Selector(Arc<String>),
+    Module(Arc<String>),
     Optional(Slot),
     Typed(SymbolId, Slot),
     Tuple(Arc<Vec<Slot>>),
@@ -66,7 +68,7 @@ impl Node {
     fn bytes(&self, heap: &ValueHeap) -> usize {
         let immediate = |slot: &Slot| heap.immediate_bytes(*slot);
         match self {
-            Node::String(text) | Node::Symbol(text) | Node::Selector(text) => text.len() + crate::objects::graph::STRING_OVERHEAD,
+            Node::String(text) | Node::Symbol(text) | Node::Selector(text) | Node::Module(text) => text.len() + crate::objects::graph::STRING_OVERHEAD,
             Node::Optional(value) | Node::Typed(_, value) => immediate(value),
             Node::Tuple(values) | Node::List(values) => crate::objects::graph::packed_vec_bytes(values.len()) + values.iter().map(immediate).sum::<usize>(),
             Node::Map(fields) => crate::objects::graph::packed_map_bytes(fields.len()) + fields.iter().map(|(key, value)| key.len() + immediate(value)).sum::<usize>(),
@@ -357,6 +359,12 @@ impl ValueHeap {
                 }
                 Node::Selector(Arc::new(s))
             }
+            Value::Module(s) => {
+                if let Some(key) = self.strings.intern(&s) {
+                    return Slot::tagged(MODULE, key.into_usize() as u32);
+                }
+                Node::Module(Arc::new(s))
+            }
             Value::Optional(Some(v)) => Node::Optional(self.pack_inner(*v)),
             Value::Typed { type_id, value } => Node::Typed(type_id, self.pack_inner(*value)),
             Value::Tuple(v) => Node::Tuple(Arc::new(self.pack_many(v))),
@@ -430,7 +438,7 @@ impl ValueHeap {
     pub(crate) fn unpack(&self, slot: Slot) -> Value {
         let index = slot.payload() as usize;
         match slot.tag() {
-            Some(STRING | SYMBOL | SELECTOR) => {
+            Some(STRING | SYMBOL | SELECTOR | MODULE) => {
                 let text = self
                     .strings
                     .resolve(Spur::try_from_usize(index).expect("interned key"))
@@ -438,7 +446,8 @@ impl ValueHeap {
                 match slot.tag() {
                     Some(STRING) => Value::String(text),
                     Some(SYMBOL) => Value::Symbol(text),
-                    _ => Value::Selector(text),
+                    Some(SELECTOR) => Value::Selector(text),
+                    _ => Value::Module(text),
                 }
             }
             Some(INT64) => Value::Int(self.numbers[index] as i64),
@@ -450,6 +459,7 @@ impl ValueHeap {
                 Node::String(v) => Value::String(v.as_ref().clone()),
                 Node::Symbol(v) => Value::Symbol(v.as_ref().clone()),
                 Node::Selector(v) => Value::Selector(v.as_ref().clone()),
+                Node::Module(v) => Value::Module(v.as_ref().clone()),
                 Node::Optional(v) => Value::Optional(Some(Box::new(self.unpack(*v)))),
                 Node::Typed(type_id, v) => Value::Typed {
                     type_id: *type_id,
@@ -498,7 +508,7 @@ impl ValueHeap {
 
     pub(crate) fn immediate_bytes(&self, slot: Slot) -> usize {
         match slot.tag() {
-            Some(STRING | SYMBOL | SELECTOR) => self.strings.resolve(Spur::try_from_usize(slot.payload() as usize).expect("interned key")).len() + crate::objects::graph::STRING_OVERHEAD,
+            Some(STRING | SYMBOL | SELECTOR | MODULE) => self.strings.resolve(Spur::try_from_usize(slot.payload() as usize).expect("interned key")).len() + crate::objects::graph::STRING_OVERHEAD,
             _ => 0,
         }
     }

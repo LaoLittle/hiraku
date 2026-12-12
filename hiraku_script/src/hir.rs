@@ -250,6 +250,12 @@ fn enqueue_statement<'a>(statement: &'a Stmt, work: &mut Vec<SymbolWork<'a>>) {
             }
             work.push(SymbolWork::Expression(value));
         }
+        Stmt::LetDestructure { names, value, .. } => {
+            for (name, _) in names {
+                work.push(SymbolWork::Name(std::borrow::Cow::Borrowed(name)));
+            }
+            work.push(SymbolWork::Expression(value));
+        }
         Stmt::Global {
             name,
             type_annotation,
@@ -438,7 +444,9 @@ fn intern_expression<'a>(expression: &'a Expr, work: &mut Vec<SymbolWork<'a>>) {
         | ExprKind::Bool(_)
         | ExprKind::Number { .. }
         | ExprKind::Integer(_)
-        | ExprKind::Duration(_) => {}
+        | ExprKind::Duration(_)
+        | ExprKind::ModuleRef { .. }
+        | ExprKind::ModuleValue(_) => {}
     }
 }
 

@@ -333,6 +333,7 @@ fn relocate_bytecode_symbols(
                 | crate::vm::Constant::Number(_)
                 | crate::vm::Constant::Percent(_)
                 | crate::vm::Constant::String(_)
+                | crate::vm::Constant::Module(_)
                 | crate::vm::Constant::Unit => {}
             },
             Instruction::GetMember { member: id, .. }

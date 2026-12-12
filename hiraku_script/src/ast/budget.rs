@@ -53,6 +53,7 @@ impl<'a> Admission<'a> {
                 | Stmt::TypeAlias { span, .. }
                 | Stmt::Function { span, .. }
                 | Stmt::Let { span, .. }
+                | Stmt::LetDestructure { span, .. }
                 | Stmt::Global { span, .. }
                 | Stmt::Assign { span, .. }
                 | Stmt::If { span, .. }
@@ -207,6 +208,12 @@ impl<'a> Admission<'a> {
                         }
                         push!(Expression, value);
                     }
+                    Stmt::LetDestructure { names, value, .. } => {
+                        for (name, span) in names {
+                            self.push(Node::LocatedText(name, *span), depth)?;
+                        }
+                        push!(Expression, value);
+                    }
                     Stmt::Global {
                         name,
                         type_annotation,
@@ -250,7 +257,9 @@ impl<'a> Admission<'a> {
                         push!(Expression, value);
                         many!(Arm, arms);
                     }
-                    ExprKind::Ident(text) | ExprKind::Symbol(text) => push!(Text, text),
+                    ExprKind::Ident(text) | ExprKind::Symbol(text) | ExprKind::ModuleValue(text) => push!(Text, text),
+                    ExprKind::ModuleRef { name: Some(text), .. } => push!(Text, text),
+                    ExprKind::ModuleRef { name: None, .. } => {}
                     ExprKind::String { value, env } => {
                         push!(Text, value);
                         for reference in env {

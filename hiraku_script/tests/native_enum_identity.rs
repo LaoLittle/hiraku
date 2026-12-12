@@ -72,7 +72,7 @@ fn bare_native_enum_name_is_reserved_for_every_nominal_declaration_kind() {
         "enum WireRole { ready }", "struct WireRole {}", "type WireRole = Int",
         "global enum WireRole { ready }", "global struct WireRole {}", "global type WireRole = Int",
     ] {
-        let sources = vec![source("main.hks", declaration)];
+        let sources = vec![source("embedded://test/main.hks", declaration)];
         compile_project(sources.clone(), &manifest).expect_err("native enum identity is reserved");
         resolve_project_metadata(&sources, &manifest).expect_err("declaration metadata reserves the same identity");
     }
@@ -84,13 +84,13 @@ fn other_enums_including_namespaced_homonyms_cannot_be_passed_as_native() {
     let manifest = registry.manifest();
     for text in [
         "enum Other { ready }\nlet role = Other.ready\ntakeRole(role)",
-        "module authored\nenum WireRole { ready }\nlet role = WireRole.ready\ntakeRole(role)",
+        "enum WireRole { ready }\nlet role = WireRole.ready\ntakeRole(role)",
     ] {
         compile_project(vec![source("main.hks", text)], &manifest)
             .expect_err("an unrelated enum cannot satisfy the native parameter");
     }
     let output = run(vec![source("main.hks",
-        "module authored\nenum WireRole { ready }\nlet role = WireRole.ready\nremember(31)")], &manifest, &registry);
+        "enum WireRole { ready }\nlet role = WireRole.ready\nremember(31)")], &manifest, &registry);
     assert_eq!(output, [Value::Int(31)]);
 }
 
@@ -122,7 +122,7 @@ fn imported_authored_result_and_neutral_contracts_remain_authorable() {
         Ok(Value::Unit)
     }).unwrap();
     registry.set_signature(accept, signature(vec![T::Int], T::Unit)).unwrap();
-    let declarations = source("form.hks", "module form
+    let declarations = source("form.hks", "
         global enum Mode { neutral }
         global enum Result { accepted(Mode), cancelled }
         global fn consume(value: Result) -> () { () }
@@ -136,8 +136,7 @@ fn imported_authored_result_and_neutral_contracts_remain_authorable() {
     let decoded: BuiltinManifest = hiraku_script::hson::from_slice(
         &hiraku_script::hson::to_vec(&manifest).unwrap()).unwrap();
     let output = run(vec![declarations, source("main.hks", "
-        import form.Result
-        import form.Mode
+        let .{ Result, Mode } = @form
         let reply: Result = .accepted(.neutral)
         acceptReply(reply)
     ")], &decoded, &registry);

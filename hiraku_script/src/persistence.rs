@@ -113,7 +113,8 @@ fn transform(
         | Value::UInt(_)
         | Value::Duration(_)
         | Value::String(_)
-        | Value::Symbol(_) => value.clone(),
+        | Value::Symbol(_)
+        | Value::Module(_) => value.clone(),
         Value::Number(n) | Value::Percent(n) if n.is_finite() => value.clone(),
         Value::Optional(value) => Value::Optional(
             value

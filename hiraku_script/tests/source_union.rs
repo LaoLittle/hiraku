@@ -43,13 +43,12 @@ fn variant(value: &Value) -> &str {
 fn imported_union_aliases_preserve_disjoint_constructors_and_reordered_return_types() {
     let values = run(vec![
         source("shapes.hks", r#"
-            module shapes
             global enum Left { left }
             global enum Right { right }
             global type Placement = Left | Right
             global fn pass(value: Placement) -> Right | Left { value }
         "#),
-        source("main.hks", "import shapes.*\nobserve(pass(.left))\nobserve(pass(.right))"),
+        source("main.hks", "let .{ pass } = @shapes\nobserve(pass(.left))\nobserve(pass(.right))"),
     ], &registry());
     assert_eq!(values.iter().map(variant).collect::<Vec<_>>(), ["left", "right"]);
     let Value::Typed { type_id: left, .. } = &values[0] else { unreachable!() };

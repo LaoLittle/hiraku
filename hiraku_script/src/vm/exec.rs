@@ -515,6 +515,7 @@ impl Vm {
                         Value::Duration(value) => value.to_string(),
                         Value::Bool(value) => value.to_string(),
                         Value::String(value) => value,
+                        Value::Module(value) => format!("@{value}"),
                         _ => {
                             return Err(VmError::TypeMismatch(
                                 "toString expects a primitive value",
@@ -1104,6 +1105,7 @@ impl Vm {
             Constant::Duration(value) => Value::Duration(value),
             Constant::Percent(value) => Value::Percent(value),
             Constant::String(id) => Value::String(self.string(id)?.to_owned()),
+            Constant::Module(id) => Value::Module(self.string(id)?.to_owned()),
             Constant::Symbol(symbol) => Value::Symbol(self.symbol(symbol)?.to_string()),
             Constant::Selector(symbol) => Value::Selector(self.symbol(symbol)?.to_string()),
             Constant::Function(symbol) => Value::Function {

@@ -276,6 +276,7 @@ pub enum MirConstant {
     Number(f64),
     Percent(f64),
     String(String),
+    Module(String),
     Symbol(SymbolId),
     Selector(SymbolId),
     Function(ResolvedFunction),
@@ -802,6 +803,7 @@ impl<'types> MirBuilder<'types> {
                     unit: NumberUnit::Percent,
                 } => MirConstant::Percent(value),
                 HirLiteral::String(value) => MirConstant::String(value.to_string()),
+                HirLiteral::Module(value) => MirConstant::Module(value.to_string()),
             })),
             HirExprKind::Local(local) => {
                 let dst = self.register();

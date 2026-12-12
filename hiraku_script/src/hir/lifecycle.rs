@@ -189,6 +189,7 @@ impl<'a, 'hir> Validator<'a, 'hir> {
             | ScriptType::TextTemplate
             | ScriptType::Symbol
             | ScriptType::Selector
+            | ScriptType::Module
             | ScriptType::Function
             | ScriptType::Task
             | ScriptType::TypeParameter(_)

@@ -726,13 +726,7 @@ impl Parser {
     fn parse_program(mut self) -> Result<Program, Vec<ParseError>> {
         let mut statements = Vec::new();
         self.skip_separators();
-        let module = if matches!(&self.current().kind, TokenKind::Ident(name) if name == "module") {
-            let declaration = self.parse_module();
-            self.skip_separators();
-            Some(declaration)
-        } else {
-            None
-        };
+        let module = None;
         while !self.at(TokenKind::Eof) && self.budget_error.is_none() {
             statements.push(self.parse_statement());
             self.skip_separators();
@@ -766,12 +760,12 @@ impl Parser {
     fn parse_statement_budgeted(&mut self) -> Stmt {
         // Select before calling: declaration-specific scratch must not remain
         // on every nested expression/block's native stack.
-        let parse: fn(&mut Self) -> Stmt = if self.at(TokenKind::At) && !self.at_text_id() {
+        let parse: fn(&mut Self) -> Stmt = if self.at_attributed_declaration() {
             Self::parse_attributed_statement
         } else if let TokenKind::Ident(name) = &self.current().kind {
             match name.as_str() {
-                "module" => Self::parse_misplaced_module,
-                "import" => Self::parse_import,
+                "module" => Self::parse_removed_module,
+                "import" => Self::parse_removed_import,
                 "fn" => |parser| parser.parse_function(false),
                 "extend" => Self::parse_extend,
                 "auto"
@@ -797,13 +791,76 @@ impl Parser {
         parse(self)
     }
 
-    fn parse_misplaced_module(&mut self) -> Stmt {
-        self.error_here("module declaration must be the first statement and may appear only once");
+    fn at_attributed_declaration(&self) -> bool {
+        if !self.at(TokenKind::At) || self.at_text_id() {
+            return false;
+        }
+        let Some(Token {
+            kind: TokenKind::Ident(first),
+            ..
+        }) = self.tokens.get(self.index + 1)
+        else {
+            return false;
+        };
+        if first == "getter" {
+            return true;
+        }
+        let mut pos = self.index + 2;
+        // `@mod.member` or `@mod(...)` is always an expression, never an attribute.
+        if matches!(
+            self.tokens.get(pos).map(|token| &token.kind),
+            Some(TokenKind::Dot | TokenKind::LParen)
+        ) {
+            return false;
+        }
+        loop {
+            while matches!(
+                self.tokens.get(pos).map(|token| &token.kind),
+                Some(TokenKind::Newline | TokenKind::Semi)
+            ) {
+                pos += 1;
+            }
+            if matches!(
+                self.tokens.get(pos).map(|token| &token.kind),
+                Some(TokenKind::At)
+            ) && matches!(
+                self.tokens.get(pos + 1).map(|token| &token.kind),
+                Some(TokenKind::Ident(_))
+            ) && !matches!(
+                self.tokens.get(pos + 2).map(|token| &token.kind),
+                Some(TokenKind::Dot | TokenKind::LParen)
+            ) {
+                pos += 2;
+                continue;
+            }
+            break;
+        }
+        matches!(
+            self.tokens.get(pos).map(|token| &token.kind),
+            Some(TokenKind::Ident(kw))
+                if matches!(
+                    kw.as_str(),
+                    "fn" | "global" | "struct" | "enum" | "protocol" | "extend" | "type"
+                )
+        )
+    }
+
+    fn parse_removed_module(&mut self) -> Stmt {
+        self.error_here(
+            "`module` declarations have been removed; module names are derived from file and folder paths",
+        );
         let declaration = self.parse_module();
         Stmt::Expr(Expr {
             kind: ExprKind::Unit,
             span: declaration.span,
         })
+    }
+
+    fn parse_removed_import(&mut self) -> Stmt {
+        self.error_here(
+            "`import` has been removed; bind a module with `let name = @module` or `let .{ member } = @module` instead",
+        );
+        self.parse_import()
     }
 
     fn parse_legacy_extend(&mut self) -> Stmt {
@@ -1704,6 +1761,44 @@ impl Parser {
         self.charge_syntax(1);
         let start = self.advance();
         let mutable = matches!(start.kind, TokenKind::Ident(ref name) if name == "var");
+        if self.at(TokenKind::Dot) && matches!(self.peek().kind, TokenKind::LBrace) {
+            if mutable {
+                self.error_here("module destructuring requires `let`, not `var`");
+            }
+            self.advance();
+            self.advance();
+            let mut names = Vec::new();
+            self.skip_newlines();
+            while !self.at(TokenKind::RBrace) && !self.at(TokenKind::Eof) {
+                let token = self.advance();
+                match token.kind {
+                    TokenKind::Ident(name) => {
+                        self.charge_syntax(1);
+                        names.push((name, token.span));
+                    }
+                    _ => {
+                        self.errors.push(ParseError {
+                            kind: ParseErrorKind::Syntax,
+                            message: "expected member name in destructuring pattern".to_string(),
+                            span: token.span,
+                        });
+                        break;
+                    }
+                }
+                self.skip_newlines();
+                if self.at(TokenKind::Comma) {
+                    self.advance();
+                    self.skip_newlines();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RBrace, "expected `}` after destructuring pattern");
+            self.expect(TokenKind::Equal, "expected `=` after destructuring pattern");
+            let value = self.parse_expression();
+            let span = Span::join(&start.span, &value.span);
+            return Stmt::LetDestructure { names, value, span };
+        }
         let name = match self.advance().kind {
             TokenKind::Ident(name) => name,
             _ => {
@@ -1888,6 +1983,30 @@ impl Parser {
         let start = self.current().span;
         if self.at(TokenKind::LParen) {
             self.parse_parenthesized_type(start)
+        } else if matches!(&self.current().kind, TokenKind::Ident(name) if name == "Fn")
+            && matches!(self.peek().kind, TokenKind::LParen)
+        {
+            self.advance();
+            let ty = self.parse_parenthesized_type(start);
+            if !matches!(ty.kind, TypeExprKind::Function { .. }) {
+                self.error_here("expected `-> ReturnType` after `Fn(...)` parameter list");
+            }
+            ty
+        } else if self.at(TokenKind::At) {
+            self.advance();
+            let token = self.advance();
+            let TokenKind::Ident(name) = token.kind else {
+                self.error_here("expected module or anchor name after `@` in type");
+                return TypeExpr {
+                    kind: TypeExprKind::Named("<error>".into()),
+                    span: Span::join(&start, &token.span),
+                };
+            };
+            self.wrap_syntax(1);
+            TypeExpr {
+                kind: TypeExprKind::Named(format!("@{name}")),
+                span: Span::join(&start, &token.span),
+            }
         } else if self.at(TokenKind::Dot) && matches!(self.peek().kind, TokenKind::LBrace) {
             self.advance();
             self.advance();
@@ -2299,6 +2418,21 @@ impl Parser {
         fn append_name(expression: &Expr, name: &mut String) -> bool {
             match &expression.kind {
                 ExprKind::Ident(segment) => name.push_str(segment),
+                ExprKind::ModuleRef {
+                    anchor,
+                    name: segment,
+                } => {
+                    name.push('@');
+                    match anchor {
+                        ModuleAnchor::Root => name.push_str("root"),
+                        ModuleAnchor::Super => name.push_str("super"),
+                        ModuleAnchor::Local => {
+                            if let Some(segment) = segment {
+                                name.push_str(segment);
+                            }
+                        }
+                    }
+                }
                 ExprKind::Member {
                     object,
                     name: segment,
@@ -2509,7 +2643,15 @@ impl Parser {
         let token = self.advance();
         match &token.kind {
             TokenKind::Ident(name) if name == "when" => self.parse_when(token.span),
-            TokenKind::At => self.parse_text_id(token.span),
+            TokenKind::At => {
+                if matches!(&self.current().kind, TokenKind::Ident(name) if name == "id")
+                    && matches!(self.peek().kind, TokenKind::LParen)
+                {
+                    self.parse_text_id(token.span)
+                } else {
+                    self.parse_module_ref(token.span)
+                }
+            }
             TokenKind::Dollar => self.parse_binding(token.span),
             TokenKind::Dot if self.at(TokenKind::LBrace) => self.parse_map(token.span.start),
             TokenKind::Dot => self.parse_symbol(token.span),
@@ -2556,6 +2698,26 @@ impl Parser {
                 self.tokens.get(self.index + 2).map(|token| &token.kind),
                 Some(TokenKind::LParen)
             )
+    }
+
+    fn parse_module_ref(&mut self, start: Span) -> Expr {
+        let token = self.advance();
+        let TokenKind::Ident(ident) = token.kind else {
+            return self.bad_expression(
+                Span::join(&start, &token.span),
+                "expected module name, `root`, or `super` after `@`",
+            );
+        };
+        self.wrap_syntax(1);
+        let (anchor, name) = match ident.as_str() {
+            "root" => (ModuleAnchor::Root, None),
+            "super" => (ModuleAnchor::Super, None),
+            _ => (ModuleAnchor::Local, Some(ident)),
+        };
+        Expr {
+            kind: ExprKind::ModuleRef { anchor, name },
+            span: Span::join(&start, &token.span),
+        }
     }
 
     fn parse_text_id(&mut self, start: Span) -> Expr {

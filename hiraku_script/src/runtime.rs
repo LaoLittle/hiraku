@@ -1200,6 +1200,7 @@ pub enum Value {
     TextTemplate(TemplateValue),
     Symbol(String),
     Selector(String),
+    Module(String),
     Function {
         /// Linker module owning this function. Constants start unbound and are
         /// qualified when they cross a linked VM/native boundary.

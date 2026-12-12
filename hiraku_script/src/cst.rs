@@ -202,6 +202,7 @@ pub fn statement_span(statement: &Stmt) -> Span {
         | Stmt::TypeAlias { span, .. }
         | Stmt::Function { span, .. }
         | Stmt::Let { span, .. }
+        | Stmt::LetDestructure { span, .. }
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::If { span, .. }

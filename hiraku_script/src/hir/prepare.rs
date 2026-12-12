@@ -374,10 +374,14 @@ mod tests {
     #[test]
     fn library_extensions_namespace_generated_names_but_not_receiver_types() {
         for module in ["first", "second"] {
-            let source = crate::parse_program(&format!(
-                "module {module}\nextend Int {{ let zero: Int = 0\nfn identity(self) {{ self }} }}"
-            ))
+            let mut source = crate::parse_program(
+                "extend Int { let zero: Int = 0\nfn identity(self) { self } }",
+            )
             .unwrap();
+            source.module = Some(crate::ModuleDeclaration {
+                name: module.into(),
+                span: crate::Span { start: 0, end: 0 },
+            });
             let prepared = prepare(&source).unwrap();
             let method = format!("{module}.__extend#Int::identity");
             assert!(prepared.statements.iter().any(|statement| matches!(
@@ -399,8 +403,12 @@ mod tests {
             )));
         }
         let mut source =
-            crate::parse_program("module own\nextend Local { fn identity(self) { self } }")
+            crate::parse_program("extend Local { fn identity(self) { self } }")
                 .unwrap();
+        source.module = Some(crate::ModuleDeclaration {
+            name: "own".into(),
+            span: crate::Span { start: 0, end: 0 },
+        });
         let Stmt::Extend { target, .. } = &mut source.statements[0] else {
             panic!("expected extension");
         };

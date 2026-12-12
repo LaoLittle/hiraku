@@ -1,5 +1,8 @@
-//! Lexical module imports are resolved before HIR construction. Runtime names are canonical.
-use crate::{CompileError, Expr, ExprKind, Program, Span, Stmt, TypeExpr, TypeExprKind};
+//! Lexical module resolution (`@` paths and static `let` module bindings)
+//! runs before HIR construction. Runtime names are canonical.
+use crate::{
+    CompileError, Expr, ExprKind, Program, Span, Stmt, TypeExpr, TypeExprKind, ast::ModuleAnchor,
+};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -20,29 +23,64 @@ pub(crate) fn declaration(statement: &Stmt) -> Option<(&str, bool)> {
     }
 }
 
+#[derive(Clone, Debug)]
+enum StaticBinding {
+    /// `let m = @ch01.adv01` or `let dir = @root.common`
+    Module { canonical: String },
+    /// `let .{ alice } = @root.common.char`
+    Member {
+        canonical: String,
+        module_id: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum ResolvedChain {
+    FileModule {
+        canonical: String,
+        module_id: usize,
+    },
+    FolderNamespace {
+        canonical: String,
+    },
+    ExportedMember {
+        module_id: usize,
+        canonical_symbol: String,
+        trailing_members: Vec<String>,
+    },
+}
+
 pub(crate) struct Scope<'a> {
+    current_dir: Option<String>,
     own: BTreeMap<String, String>,
-    aliases: BTreeMap<&'a str, BTreeSet<&'a str>>,
     visible: BTreeSet<Arc<str>>,
+    exports: &'a [BTreeSet<Arc<str>>],
     namespaces: &'a BTreeMap<String, usize>,
+    folders: &'a BTreeSet<String>,
     native_functions: &'a BTreeSet<String>,
+    dependencies: BTreeSet<usize>,
     locals: Vec<BTreeSet<String>>,
+    /// Lexical stack of static module/member bindings. `None` shadows an outer
+    /// static binding with a runtime local/parameter/var of the same name.
+    static_bindings: Vec<BTreeMap<String, Option<StaticBinding>>>,
     errors: Vec<CompileError>,
     budget: &'a Budget,
     exhausted: bool,
 }
 
 impl<'a> Scope<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         program: &Program,
         namespace: Option<&str>,
         exports: &'a [BTreeSet<Arc<str>>],
         names: &'a BTreeMap<String, usize>,
-        natives: &crate::BuiltinManifest,
+        folders: &'a BTreeSet<String>,
         native_functions: &'a BTreeSet<String>,
-        native_globals: &'a BTreeSet<Arc<str>>,
+        prelude_visible: &'a BTreeSet<Arc<str>>,
+        prelude_deps: &'a [usize],
         budget: &'a Budget,
-    ) -> Result<(Self, Vec<usize>), Vec<CompileError>> {
+    ) -> Result<Self, Vec<CompileError>> {
         let initial =
             program
                 .statements
@@ -57,7 +95,7 @@ impl<'a> Scope<'a> {
             .bytes(initial, Span { start: 0, end: 0 })
             .map_err(|error| vec![error])?;
         budget
-            .work(native_globals.len(), Span { start: 0, end: 0 })
+            .work(prelude_visible.len(), Span { start: 0, end: 0 })
             .map_err(|error| vec![error])?;
         let own = program
             .statements
@@ -70,124 +108,27 @@ impl<'a> Scope<'a> {
                 )
             })
             .collect::<BTreeMap<_, _>>();
-        let mut scope = Self {
+        let current_dir = namespace.map(|ns| {
+            ns.rsplit_once('.')
+                .map(|(dir, _)| dir.to_owned())
+                .unwrap_or_default()
+        });
+        let dependencies = prelude_deps.iter().copied().collect();
+        Ok(Self {
+            current_dir,
             own,
-            aliases: BTreeMap::new(),
-            visible: native_globals.clone(),
+            visible: prelude_visible.clone(),
+            exports,
             namespaces: names,
+            folders,
             native_functions,
+            dependencies,
             locals: Vec::new(),
+            static_bindings: Vec::new(),
             errors: Vec::new(),
             budget,
             exhausted: false,
-        };
-        let mut dependencies = BTreeSet::new();
-        for statement in &program.statements {
-            let Stmt::Import {
-                path,
-                wildcard,
-                span,
-            } = statement
-            else {
-                continue;
-            };
-            let path_bytes = path
-                .iter()
-                .fold(path.len(), |bytes, part| bytes.saturating_add(part.len()));
-            if !scope.charge_bytes(path_bytes.saturating_mul(2).saturating_add(1), *span) {
-                return Err(scope.errors);
-            }
-            let imported = path.join(".");
-            let prefix = format!("{imported}.");
-            let native_exact = native_functions.get(&imported);
-            // The catalog is ordered: visit only this namespace, not every
-            // native name again for every import in every source module.
-            let native_descendants = native_functions
-                .range::<str, _>((
-                    std::ops::Bound::Included(prefix.as_str()),
-                    std::ops::Bound::Unbounded,
-                ))
-                .take_while(|name| name.starts_with(&prefix));
-            let has_native = native_exact.is_some() || native_descendants.clone().next().is_some();
-            if let Some((&id, member)) = crate::project::import_owner(names, &imported, *wildcard) {
-                if member.is_some() {
-                    if let Some(canonical) = exports[id].get(imported.as_str()) {
-                        dependencies.insert(id);
-                        scope.visible.insert(Arc::clone(canonical));
-                        let local = canonical.rsplit('.').next().unwrap();
-                        scope
-                            .aliases
-                            .entry(local)
-                            .or_default()
-                            .insert(canonical.as_ref());
-                    } else if native_exact.is_none() {
-                        scope.error(format!("module does not export `{imported}`"), *span);
-                    }
-                } else {
-                    dependencies.insert(id);
-                    let per_name = if *wildcard { 3 } else { 1 };
-                    if !scope.charge(exports[id].len().saturating_mul(per_name), *span)
-                        || (*wildcard
-                            && !scope.charge_bytes(
-                                exports[id].len().saturating_mul(prefix.len()),
-                                *span,
-                            ))
-                    {
-                        return Err(scope.errors);
-                    }
-                    scope.visible.extend(exports[id].iter().cloned());
-                    if *wildcard {
-                        for name in &exports[id] {
-                            if let Some(local) = name.strip_prefix(&prefix) {
-                                scope
-                                    .aliases
-                                    .entry(local)
-                                    .or_default()
-                                    .insert(name.as_ref());
-                            }
-                        }
-                    }
-                }
-            } else if !has_native {
-                if let Some(replacement) = natives.removed_function(&imported) {
-                    scope.error(
-                        format!("removed function `{imported}`; use {replacement}"),
-                        *span,
-                    );
-                } else {
-                    scope.error(
-                        format!(
-                            "unknown module `{imported}`; only declared libraries can be imported"
-                        ),
-                        *span,
-                    );
-                }
-            }
-            let native_names = native_exact
-                .into_iter()
-                .chain(native_descendants.take(if *wildcard { usize::MAX } else { 0 }));
-            for name in native_names {
-                if !scope.charge(2, *span) || !scope.charge_bytes(prefix.len(), *span) {
-                    return Err(scope.errors);
-                }
-                if *wildcard {
-                    if let Some(local) = name.strip_prefix(&prefix) {
-                        scope
-                            .aliases
-                            .entry(local)
-                            .or_default()
-                            .insert(name.as_str());
-                    }
-                } else if name == &imported {
-                    scope
-                        .aliases
-                        .entry(name.rsplit('.').next().unwrap())
-                        .or_default()
-                        .insert(name.as_str());
-                }
-            }
-        }
-        Ok((scope, dependencies.into_iter().collect()))
+        })
     }
 
     fn charge(&mut self, cost: usize, span: Span) -> bool {
@@ -215,15 +156,325 @@ impl<'a> Scope<'a> {
             true
         }
     }
+
     fn error(&mut self, message: String, span: Span) {
         self.errors.push(CompileError {
             message,
             span: Some(span),
         });
     }
+
     fn local(&self, name: &str) -> bool {
         self.locals.iter().rev().any(|scope| scope.contains(name))
     }
+
+    fn lookup_static(&self, name: &str) -> Option<&StaticBinding> {
+        for frame in self.static_bindings.iter().rev() {
+            if let Some(entry) = frame.get(name) {
+                return entry.as_ref();
+            }
+        }
+        None
+    }
+
+    fn bind_runtime(&mut self, name: &str) {
+        if !self.charge_bytes(name.len().saturating_add(1), Span { start: 0, end: 0 }) {
+            return;
+        }
+        if let Some(scope) = self.locals.last_mut() {
+            scope.insert(name.into());
+        }
+        if let Some(frame) = self.static_bindings.last_mut() {
+            frame.insert(name.into(), None);
+        }
+    }
+
+    fn bind_static(&mut self, name: &str, binding: StaticBinding) {
+        if !self.charge_bytes(name.len().saturating_add(1), Span { start: 0, end: 0 }) {
+            return;
+        }
+        if let Some(frame) = self.static_bindings.last_mut() {
+            frame.insert(name.into(), Some(binding));
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.locals.push(BTreeSet::new());
+        self.static_bindings.push(BTreeMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.locals.pop();
+        self.static_bindings.pop();
+    }
+
+    /// Resolve a `@` module path or a continuation off a static module binding.
+    fn resolve_chain(
+        &mut self,
+        anchor: Option<ModuleAnchor>,
+        base_canonical: Option<&str>,
+        segments: &[&str],
+        span: Span,
+    ) -> Option<ResolvedChain> {
+        // Enforce `super` / `root` placement rules.
+        if anchor == Some(ModuleAnchor::Super) && segments.first().copied() == Some("super") {
+            self.error(
+                "`super` may only appear once at the start of a module path; use `@root....` for distant modules"
+                    .into(),
+                span,
+            );
+            return None;
+        }
+        if segments.contains(&"super") {
+            self.error(
+                "`super` may only appear at the start of a module path".into(),
+                span,
+            );
+            return None;
+        }
+        if segments.contains(&"root") {
+            self.error(
+                "`root` may only appear at the start of a module path".into(),
+                span,
+            );
+            return None;
+        }
+
+        let prefix: String = if let Some(base) = base_canonical {
+            base.to_owned()
+        } else {
+            match anchor {
+                Some(ModuleAnchor::Root) => String::new(),
+                Some(ModuleAnchor::Local) => self.current_dir.clone().unwrap_or_default(),
+                Some(ModuleAnchor::Super) => match self.current_dir.as_deref() {
+                    None | Some("") => {
+                        self.error(
+                            "`@super` cannot be used in a root-level module".into(),
+                            span,
+                        );
+                        return None;
+                    }
+                    Some(dir) => dir
+                        .rsplit_once('.')
+                        .map(|(parent, _)| parent.to_owned())
+                        .unwrap_or_default(),
+                },
+                None => String::new(),
+            }
+        };
+
+        let mut all_parts: Vec<&str> = Vec::new();
+        if !prefix.is_empty() {
+            all_parts.extend(prefix.split('.'));
+        }
+        all_parts.extend(segments.iter().copied());
+
+        if all_parts.is_empty() {
+            return Some(ResolvedChain::FolderNamespace {
+                canonical: String::new(),
+            });
+        }
+
+        let full = all_parts.join(".");
+        if !self.charge_bytes(full.len().saturating_add(1), span) {
+            return None;
+        }
+
+        // Exact file module match takes priority over pure folder check
+        // (in Rust 2018 coexistence `foo.hks` + `foo/`, `@foo` is both a file
+        // module and has child modules under `foo.*`).
+        if let Some(&module_id) = self.namespaces.get(&full) {
+            return Some(ResolvedChain::FileModule {
+                canonical: full,
+                module_id,
+            });
+        }
+        if self.folders.contains(&full) {
+            return Some(ResolvedChain::FolderNamespace { canonical: full });
+        }
+
+        // Walk from longest prefix down to find an owning file module whose
+        // exported member matches the next segment.
+        for split in (1..all_parts.len()).rev() {
+            let candidate_mod = all_parts[..split].join(".");
+            if let Some(&module_id) = self.namespaces.get(&candidate_mod) {
+                let member = all_parts[split];
+                let canonical_symbol = format!("{candidate_mod}.{member}");
+                if self.exports[module_id].contains(canonical_symbol.as_str()) {
+                    let trailing_members = all_parts[split + 1..]
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect();
+                    return Some(ResolvedChain::ExportedMember {
+                        module_id,
+                        canonical_symbol,
+                        trailing_members,
+                    });
+                }
+                // Check if `candidate_mod.member` is a folder (meaning a missing child inside it)
+                if self.folders.contains(&canonical_symbol) {
+                    self.error(format!("unknown module `{full}`"), span);
+                    return None;
+                }
+                self.error(
+                    format!("module `{candidate_mod}` does not export `{member}`"),
+                    span,
+                );
+                return None;
+            }
+        }
+
+        // Helpful hint when an unprefixed `@foo` in a subdirectory meant `@root.foo` or `@super.foo`.
+        if anchor == Some(ModuleAnchor::Local) && !prefix.is_empty() {
+            let relative = segments.join(".");
+            let exists_at_root =
+                self.namespaces.contains_key(&relative) || self.folders.contains(&relative);
+            if exists_at_root {
+                self.error(
+                    format!(
+                        "unknown module `{full}` in current directory `{prefix}`; use `@root.{relative}` or `@super.{relative}`"
+                    ),
+                    span,
+                );
+                return None;
+            }
+        }
+
+        self.error(format!("unknown module `{full}`"), span);
+        None
+    }
+
+    fn resolve_module_expr(&mut self, expr: &Expr) -> Option<Option<ResolvedChain>> {
+        // Unpack a `Member` chain rooted at either `ExprKind::ModuleRef` or a
+        // static `StaticBinding::Module` identifier.
+        let mut tail: Vec<&str> = Vec::new();
+        let mut cursor = expr;
+        loop {
+            match &cursor.kind {
+                ExprKind::ModuleRef { anchor, name } => {
+                    let mut segments: Vec<&str> = Vec::with_capacity(tail.len() + 1);
+                    if let Some(first) = name.as_deref() {
+                        segments.push(first);
+                    }
+                    segments.extend(tail.into_iter().rev());
+                    return Some(self.resolve_chain(Some(*anchor), None, &segments, expr.span));
+                }
+                ExprKind::Ident(name) => {
+                    if let Some(StaticBinding::Module { canonical, .. }) = self.lookup_static(name)
+                    {
+                        let base = canonical.clone();
+                        let segments: Vec<&str> = tail.into_iter().rev().collect();
+                        return Some(self.resolve_chain(None, Some(&base), &segments, expr.span));
+                    }
+                    return None;
+                }
+                ExprKind::Member { object, name } => {
+                    tail.push(name.as_str());
+                    cursor = object;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn resolve_at_type_path(&mut self, path: &str, span: Span) -> Option<String> {
+        if let Some(rest) = path.strip_prefix('@') {
+            let mut parts = rest.split('.');
+            let first = parts.next()?;
+            let (anchor, mut segments): (ModuleAnchor, Vec<&str>) = match first {
+                "root" => (ModuleAnchor::Root, Vec::new()),
+                "super" => (ModuleAnchor::Super, Vec::new()),
+                other => (ModuleAnchor::Local, vec![other]),
+            };
+            segments.extend(parts);
+            match self.resolve_chain(Some(anchor), None, &segments, span)? {
+                ResolvedChain::ExportedMember {
+                    module_id,
+                    canonical_symbol,
+                    trailing_members,
+                } if trailing_members.is_empty() => {
+                    self.record_member_use(module_id, &canonical_symbol);
+                    return Some(canonical_symbol);
+                }
+                ResolvedChain::ExportedMember {
+                    module_id,
+                    canonical_symbol,
+                    trailing_members,
+                } => {
+                    self.record_member_use(module_id, &canonical_symbol);
+                    let mut full = canonical_symbol;
+                    for member in trailing_members {
+                        full.push('.');
+                        full.push_str(&member);
+                    }
+                    return Some(full);
+                }
+                ResolvedChain::FileModule { canonical, .. }
+                | ResolvedChain::FolderNamespace { canonical } => {
+                    self.error(
+                        format!("`{canonical}` is a module, not a type"),
+                        span,
+                    );
+                    return None;
+                }
+            }
+        }
+        let mut parts = path.split('.');
+        let root = parts.next()?;
+        if let Some(binding) = self.lookup_static(root).cloned() {
+            let rest: Vec<&str> = parts.collect();
+            match binding {
+                StaticBinding::Module { canonical, .. } => {
+                    match self.resolve_chain(None, Some(&canonical), &rest, span)? {
+                        ResolvedChain::ExportedMember {
+                            module_id,
+                            canonical_symbol,
+                            trailing_members,
+                        } => {
+                            self.record_member_use(module_id, &canonical_symbol);
+                            let mut full = canonical_symbol;
+                            for member in trailing_members {
+                                full.push('.');
+                                full.push_str(&member);
+                            }
+                            return Some(full);
+                        }
+                        ResolvedChain::FileModule { canonical, .. }
+                        | ResolvedChain::FolderNamespace { canonical } => {
+                            self.error(
+                                format!("`{canonical}` is a module, not a type"),
+                                span,
+                            );
+                            return None;
+                        }
+                    }
+                }
+                StaticBinding::Member {
+                    canonical,
+                    module_id,
+                } => {
+                    self.record_member_use(module_id, &canonical);
+                    let mut full = canonical;
+                    for member in rest {
+                        full.push('.');
+                        full.push_str(member);
+                    }
+                    return Some(full);
+                }
+            }
+        }
+        None
+    }
+
+    fn record_member_use(&mut self, module_id: usize, canonical_symbol: &str) {
+        self.dependencies.insert(module_id);
+        if let Some(arc) = self.exports[module_id].get(canonical_symbol) {
+            self.visible.insert(Arc::clone(arc));
+        } else {
+            self.visible.insert(Arc::from(canonical_symbol));
+        }
+    }
+
     fn resolve<'n>(&mut self, name: &'n str, span: Span) -> Cow<'n, str> {
         if !self.charge_bytes(name.len().saturating_add(1), span) {
             return Cow::Borrowed(name);
@@ -231,6 +482,14 @@ impl<'a> Scope<'a> {
         let root = name.split('.').next().unwrap_or(name);
         if self.local(root) {
             return Cow::Borrowed(name);
+        }
+        if let Some(StaticBinding::Member {
+            canonical,
+            module_id,
+        }) = self.lookup_static(name).cloned()
+        {
+            self.record_member_use(module_id, &canonical);
+            return Cow::Owned(canonical);
         }
         if let Some(own) = self.own.get(name) {
             if own == name {
@@ -242,25 +501,6 @@ impl<'a> Scope<'a> {
                 return Cow::Borrowed(name);
             }
             return Cow::Owned(own.clone());
-        }
-        if let Some(candidates) = self.aliases.get(name) {
-            if candidates.len() == 1 {
-                let resolved = candidates.first().unwrap();
-                if *resolved == name {
-                    return Cow::Borrowed(name);
-                }
-                if let Err(error) = self.budget.bytes(resolved.len(), span) {
-                    self.errors.push(error);
-                    self.exhausted = true;
-                    return Cow::Borrowed(name);
-                }
-                return Cow::Owned((*resolved).to_owned());
-            }
-            self.error(
-                format!("ambiguous imported name `{name}`; qualify its module"),
-                span,
-            );
-            return Cow::Borrowed(name);
         }
         if self.visible.contains(name)
             || self.native_functions.contains(name)
@@ -277,7 +517,9 @@ impl<'a> Scope<'a> {
             .any(|(dot, _)| self.namespaces.contains_key(&name[..dot]))
         {
             self.error(
-                format!("`{name}` is not visible; import its module and use an exported member"),
+                format!(
+                    "`{name}` is not visible; reference modules with `@...` or bind with `let m = @...`"
+                ),
                 span,
             );
         }
@@ -299,7 +541,7 @@ impl<'a> Scope<'a> {
         {
             let mut parts = resolved.split('.');
             let mut value = Expr {
-                kind: ExprKind::Ident(parts.next().unwrap().into()),
+                kind: ExprKind::Ident(parts.next().unwrap_or_default().into()),
                 span,
             };
             for member in parts {
@@ -320,53 +562,203 @@ impl<'a> Scope<'a> {
         }
     }
 
+    /// Try to handle `let name = @mod` or `let .{ a, b } = @mod` as a static
+    /// compile-time binding. Returns `true` if the statement was consumed as a
+    /// static binding (and should be stripped from runtime statements).
+    fn try_bind_static_statement(&mut self, statement: &Stmt) -> bool {
+        match statement {
+            Stmt::Let {
+                mutable: false,
+                name,
+                type_annotation: None,
+                value,
+                ..
+            } => {
+                let Some(resolved) = self.resolve_module_expr(value) else {
+                    return false;
+                };
+                match resolved {
+                    Some(ResolvedChain::FileModule { canonical, .. }) => {
+                        self.bind_static(name, StaticBinding::Module { canonical });
+                        true
+                    }
+                    Some(ResolvedChain::FolderNamespace { canonical }) => {
+                        self.bind_static(name, StaticBinding::Module { canonical });
+                        true
+                    }
+                    // `let x = @mod.exported_value` is a regular runtime binding.
+                    Some(ResolvedChain::ExportedMember { .. }) => false,
+                    // Resolution already emitted an error; consume to avoid duplicate error.
+                    None => true,
+                }
+            }
+            Stmt::LetDestructure { names, value, span } => {
+                let Some(resolved) = self.resolve_module_expr(value) else {
+                    self.error(
+                        "destructuring `let .{ ... } = ...` requires a static module reference"
+                            .into(),
+                        *span,
+                    );
+                    return true;
+                };
+                let Some(resolved) = resolved else {
+                    return true;
+                };
+                match resolved {
+                    ResolvedChain::FileModule {
+                        canonical,
+                        module_id,
+                    } => {
+                        for (member_name, member_span) in names {
+                            let canonical_member = format!("{canonical}.{member_name}");
+                            if self.exports[module_id].contains(canonical_member.as_str()) {
+                                self.record_member_use(module_id, &canonical_member);
+                                self.bind_static(
+                                    member_name,
+                                    StaticBinding::Member {
+                                        canonical: canonical_member,
+                                        module_id,
+                                    },
+                                );
+                            } else if self.namespaces.contains_key(&canonical_member) {
+                                self.bind_static(
+                                    member_name,
+                                    StaticBinding::Module {
+                                        canonical: canonical_member,
+                                    },
+                                );
+                            } else if self.folders.contains(&canonical_member) {
+                                self.bind_static(
+                                    member_name,
+                                    StaticBinding::Module {
+                                        canonical: canonical_member,
+                                    },
+                                );
+                            } else {
+                                self.error(
+                                    format!(
+                                        "module `{canonical}` does not export `{member_name}`"
+                                    ),
+                                    *member_span,
+                                );
+                            }
+                        }
+                    }
+                    ResolvedChain::FolderNamespace { canonical } => {
+                        for (child_name, child_span) in names {
+                            let child_canonical = if canonical.is_empty() {
+                                child_name.clone()
+                            } else {
+                                format!("{canonical}.{child_name}")
+                            };
+                            if self.namespaces.contains_key(&child_canonical) {
+                                self.bind_static(
+                                    child_name,
+                                    StaticBinding::Module {
+                                        canonical: child_canonical,
+                                    },
+                                );
+                            } else if self.folders.contains(&child_canonical) {
+                                self.bind_static(
+                                    child_name,
+                                    StaticBinding::Module {
+                                        canonical: child_canonical,
+                                    },
+                                );
+                            } else {
+                                self.error(
+                                    format!(
+                                        "folder `{canonical}` has no submodule `{child_name}`"
+                                    ),
+                                    *child_span,
+                                );
+                            }
+                        }
+                    }
+                    ResolvedChain::ExportedMember {
+                        canonical_symbol, ..
+                    } => {
+                        self.error(
+                            format!(
+                                "`{canonical_symbol}` is a member, not a module; cannot destructure with `let .{{ ... }}`"
+                            ),
+                            *span,
+                        );
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn normalize(
         mut self,
         program: &mut Program,
-    ) -> Result<BTreeSet<Arc<str>>, Vec<CompileError>> {
-        self.locals.push(BTreeSet::new());
+    ) -> Result<(BTreeSet<Arc<str>>, Vec<usize>), Vec<CompileError>> {
+        self.push_scope();
         program
             .statements
             .retain(|stmt| !matches!(stmt, Stmt::Import { .. }));
+        // Pre-pass: collect top-level static module bindings (`let m = @...` and
+        // `let .{ ... } = @...`) so functions declared anywhere in the file can
+        // reference them with zero runtime cost.
+        let mut consumed = vec![false; program.statements.len()];
+        for (index, statement) in program.statements.iter().enumerate() {
+            if self.try_bind_static_statement(statement) {
+                consumed[index] = true;
+            }
+        }
+        let mut idx = 0usize;
+        program.statements.retain(|_| {
+            let keep = !consumed[idx];
+            idx += 1;
+            keep
+        });
         for statement in &mut program.statements {
             self.statement(statement, true);
         }
         if self.errors.is_empty() {
-            Ok(self.visible)
+            Ok((self.visible, self.dependencies.into_iter().collect()))
         } else {
             Err(self.errors)
         }
     }
 
     fn block(&mut self, block: &mut crate::Block) {
-        self.locals.push(BTreeSet::new());
-        for statement in &mut block.statements {
-            self.statement(statement, false);
+        self.push_scope();
+        let mut consumed = vec![false; block.statements.len()];
+        for (index, statement) in block.statements.iter_mut().enumerate() {
+            if self.try_bind_static_statement(statement) {
+                consumed[index] = true;
+            } else {
+                self.statement(statement, false);
+            }
         }
-        self.locals.pop();
+        let mut idx = 0usize;
+        block.statements.retain(|_| {
+            let keep = !consumed[idx];
+            idx += 1;
+            keep
+        });
+        self.pop_scope();
     }
-    fn bind(&mut self, name: &str) {
-        if !self.charge_bytes(name.len().saturating_add(1), Span { start: 0, end: 0 }) {
-            return;
-        }
-        if let Some(scope) = self.locals.last_mut() {
-            scope.insert(name.into());
-        }
-    }
+
     fn parameters(&mut self, parameters: &mut [crate::FunctionParameter]) {
         for parameter in parameters {
             if let Some(ty) = &mut parameter.ty {
                 self.ty(ty);
             }
-            self.bind(&parameter.name);
+            self.bind_runtime(&parameter.name);
         }
     }
+
     fn statement(&mut self, statement: &mut Stmt, top: bool) {
         if !self.charge(1, crate::cst::statement_span(statement)) {
             return;
         }
         match statement {
-            Stmt::Import { .. } => {}
+            Stmt::Import { .. } | Stmt::LetDestructure { .. } => {}
             Stmt::Global {
                 name,
                 type_annotation,
@@ -392,7 +784,7 @@ impl<'a> Scope<'a> {
                     self.ty(ty);
                 }
                 self.expr(value);
-                self.bind(name);
+                self.bind_runtime(name);
             }
             Stmt::Function {
                 name,
@@ -408,7 +800,10 @@ impl<'a> Scope<'a> {
                 if top {
                     self.rename(name, *span);
                 }
-                self.locals.push(type_parameters.iter().cloned().collect());
+                self.push_scope();
+                for tp in type_parameters.iter() {
+                    self.bind_runtime(tp);
+                }
                 for bound in bounds {
                     self.ty(&mut bound.protocol);
                 }
@@ -423,7 +818,7 @@ impl<'a> Scope<'a> {
                     self.ty(ty);
                 }
                 self.block(body);
-                self.locals.pop();
+                self.pop_scope();
             }
             Stmt::Struct {
                 name,
@@ -440,9 +835,12 @@ impl<'a> Scope<'a> {
                 ..
             } => {
                 self.rename(name, *span);
-                self.locals.push(type_parameters.iter().cloned().collect());
+                self.push_scope();
+                for tp in type_parameters.iter() {
+                    self.bind_runtime(tp);
+                }
                 self.ty(ty);
-                self.locals.pop();
+                self.pop_scope();
             }
             Stmt::Enum {
                 name,
@@ -452,13 +850,16 @@ impl<'a> Scope<'a> {
                 ..
             } => {
                 self.rename(name, *span);
-                self.locals.push(type_parameters.iter().cloned().collect());
+                self.push_scope();
+                for tp in type_parameters.iter() {
+                    self.bind_runtime(tp);
+                }
                 for variant in variants {
                     for field in &mut variant.fields {
                         self.ty(field);
                     }
                 }
-                self.locals.pop();
+                self.pop_scope();
             }
             Stmt::Extend {
                 target,
@@ -482,11 +883,14 @@ impl<'a> Scope<'a> {
                 ..
             } => {
                 self.rename(name, *span);
-                self.locals.push(type_parameters.iter().cloned().collect());
+                self.push_scope();
+                for tp in type_parameters.iter() {
+                    self.bind_runtime(tp);
+                }
                 for method in methods {
                     self.statement(method, false);
                 }
-                self.locals.pop();
+                self.pop_scope();
             }
             Stmt::Property {
                 name,
@@ -501,16 +905,16 @@ impl<'a> Scope<'a> {
                     self.rename(name, *span);
                 }
                 self.ty(ty);
-                self.locals.push(BTreeSet::new());
+                self.push_scope();
                 if *instance {
-                    self.bind("self");
+                    self.bind_runtime("self");
                 }
                 self.block(getter);
                 if let Some((name, body)) = setter {
-                    self.bind(name);
+                    self.bind_runtime(name);
                     self.block(body);
                 }
-                self.locals.pop();
+                self.pop_scope();
             }
             Stmt::Assign { target, value, .. } => {
                 self.expr(target);
@@ -542,6 +946,7 @@ impl<'a> Scope<'a> {
             }
         }
     }
+
     fn ty(&mut self, ty: &mut TypeExpr) {
         if !self.charge(1, ty.span) {
             return;
@@ -553,12 +958,14 @@ impl<'a> Scope<'a> {
             return;
         }
         if let Some(mut path) = path {
+            if let Some(resolved) = self.resolve_at_type_path(&path, ty.span) {
+                ty.kind = TypeExprKind::Named(resolved);
+                return;
+            }
             if path.contains('.') && !self.local(path.split('.').next().unwrap_or(&path)) {
                 self.resolve(&path, ty.span);
             }
-            if (self.own.contains_key(&path)
-                || self.aliases.contains_key(path.as_str())
-                || self.visible.contains(path.as_str()))
+            if (self.own.contains_key(&path) || self.visible.contains(path.as_str()))
                 && !self.local(path.split('.').next().unwrap_or(&path))
             {
                 self.rename(&mut path, ty.span);
@@ -567,9 +974,19 @@ impl<'a> Scope<'a> {
             }
         }
         match &mut ty.kind {
-            TypeExprKind::Named(name) => self.rename(name, ty.span),
+            TypeExprKind::Named(name) => {
+                if let Some(resolved) = self.resolve_at_type_path(name, ty.span) {
+                    *name = resolved;
+                } else {
+                    self.rename(name, ty.span);
+                }
+            }
             TypeExprKind::Applied { name, arguments } => {
-                self.rename(name, ty.span);
+                if let Some(resolved) = self.resolve_at_type_path(name, ty.span) {
+                    *name = resolved;
+                } else {
+                    self.rename(name, ty.span);
+                }
                 for argument in arguments {
                     self.ty(argument);
                 }
@@ -599,12 +1016,66 @@ impl<'a> Scope<'a> {
             TypeExprKind::Unit => {}
         }
     }
+
     fn expr(&mut self, expr: &mut Expr) {
         if !self.charge(1, expr.span) {
             return;
         }
-        // Identifiers already own their spelling. Resolve once and replace only
-        // an actual alias, instead of copying a path and resolving it twice.
+        // Check `@...` module references and static `let m = @...` module bindings first.
+        if let Some(resolved) = self.resolve_module_expr(expr) {
+            match resolved {
+                Some(ResolvedChain::FileModule { canonical, .. }) => {
+                    *expr = Expr {
+                        kind: ExprKind::ModuleValue(canonical),
+                        span: expr.span,
+                    };
+                }
+                Some(ResolvedChain::FolderNamespace { canonical }) => {
+                    if canonical.is_empty() {
+                        self.error(
+                            "cannot use `@root` namespace as a Module value".into(),
+                            expr.span,
+                        );
+                    } else {
+                        self.error(
+                            format!(
+                                "cannot use folder namespace `{canonical}` as a Module value; reference a `.hks` module file instead"
+                            ),
+                            expr.span,
+                        );
+                    }
+                    *expr = Expr {
+                        kind: ExprKind::Unit,
+                        span: expr.span,
+                    };
+                }
+                Some(ResolvedChain::ExportedMember {
+                    module_id,
+                    canonical_symbol,
+                    trailing_members,
+                }) => {
+                    self.record_member_use(module_id, &canonical_symbol);
+                    let mut value = self.canonical_expression(canonical_symbol, expr.span);
+                    for member in trailing_members {
+                        value = Expr {
+                            kind: ExprKind::Member {
+                                object: Box::new(value),
+                                name: member,
+                            },
+                            span: expr.span,
+                        };
+                    }
+                    *expr = value;
+                }
+                None => {
+                    *expr = Expr {
+                        kind: ExprKind::Unit,
+                        span: expr.span,
+                    };
+                }
+            }
+            return;
+        }
         if let ExprKind::Ident(name) = &mut expr.kind {
             if let Cow::Owned(resolved) = self.resolve(name, expr.span) {
                 *expr = self.canonical_expression(resolved, expr.span);
@@ -618,13 +1089,33 @@ impl<'a> Scope<'a> {
             return;
         }
         if let Some(path) = path {
+            // Check destructured static member root (`let .{ alice } = @char; alice.say(...)`).
+            let root = path.split('.').next().unwrap_or(&path);
+            if !self.local(root) {
+                if let Some(StaticBinding::Member {
+                    canonical,
+                    module_id,
+                }) = self.lookup_static(root).cloned()
+                {
+                    self.record_member_use(module_id, &canonical);
+                    let mut value = self.canonical_expression(canonical, expr.span);
+                    for member in path[root.len()..].split('.').filter(|s| !s.is_empty()) {
+                        value = Expr {
+                            kind: ExprKind::Member {
+                                object: Box::new(value),
+                                name: member.into(),
+                            },
+                            span: expr.span,
+                        };
+                    }
+                    *expr = value;
+                    return;
+                }
+            }
             // Resolve the longest declared prefix, leaving object members as members.
             let mut prefix = path.as_str();
             loop {
-                if self.own.contains_key(prefix)
-                    || self.aliases.contains_key(prefix)
-                    || self.visible.contains(prefix)
-                {
+                if self.own.contains_key(prefix) || self.visible.contains(prefix) {
                     let root = prefix.split('.').next().unwrap_or(prefix);
                     if !self.local(root) {
                         let mut resolved = prefix.to_owned();
@@ -648,12 +1139,12 @@ impl<'a> Scope<'a> {
                 };
                 prefix = shorter;
             }
-            if !self.local(path.split('.').next().unwrap_or(&path)) {
+            if !self.local(root) {
                 self.resolve(&path, expr.span);
             }
         }
         match &mut expr.kind {
-            ExprKind::String { value, env, .. } => {
+            ExprKind::String { value, env } => {
                 if let Some(rewritten) = self.template(value, expr.span) {
                     *value = rewritten;
                 }
@@ -690,7 +1181,11 @@ impl<'a> Scope<'a> {
                 }
             }
             ExprKind::TypedStructLiteral { type_name, fields } => {
-                self.rename(type_name, expr.span);
+                if let Some(resolved) = self.resolve_at_type_path(type_name, expr.span) {
+                    *type_name = resolved;
+                } else {
+                    self.rename(type_name, expr.span);
+                }
                 for field in fields {
                     self.expr(&mut field.value);
                 }
@@ -713,26 +1208,28 @@ impl<'a> Scope<'a> {
                 }
             }
             ExprKind::Lambda { parameters, body } => {
-                self.locals.push(BTreeSet::new());
+                self.push_scope();
                 self.parameters(parameters);
                 self.block(body);
-                self.locals.pop();
+                self.pop_scope();
             }
             ExprKind::Block(block) => self.block(block),
             ExprKind::When { value, arms } => {
                 self.expr(value);
                 for arm in arms {
-                    self.locals.push(arm.bindings.iter().cloned().collect());
+                    self.push_scope();
+                    for binding in &arm.bindings {
+                        self.bind_runtime(binding);
+                    }
                     self.block(&mut arm.body);
-                    self.locals.pop();
+                    self.pop_scope();
                 }
             }
             _ => {}
         }
     }
+
     fn template(&mut self, text: &str, span: Span) -> Option<String> {
-        // Literal text is already source-byte admitted. Do not copy it merely
-        // because its enclosing program needs namespace normalization.
         if !text.contains("${") {
             return None;
         }
@@ -759,8 +1256,6 @@ impl<'a> Scope<'a> {
                 return Some(result);
             };
             let source = &expression[..end];
-            // Lexical rewriting preserves authored formatting and string literals. Only roots
-            // are rewritten; member labels and argument labels are never imported names.
             let mut offset = 0;
             let mut previous_dot = false;
             let mut tokens = Vec::new();
@@ -822,6 +1317,7 @@ pub(crate) fn type_path(ty: &TypeExpr) -> Option<String> {
     parts.reverse();
     Some(parts.join("."))
 }
+
 pub(crate) fn expression_path(expr: &Expr) -> Option<String> {
     if let ExprKind::Ident(name) = &expr.kind {
         return Some(name.clone());

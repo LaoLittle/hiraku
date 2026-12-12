@@ -9,6 +9,57 @@ use std::{collections::BTreeMap, sync::Arc};
 mod metadata;
 pub mod references;
 
+/// Reserved segment names that cannot be used as script or folder names.
+pub const RESERVED_MODULE_SEGMENTS: &[&str] = &["root", "super", "self", "id"];
+
+/// Validate a single module path segment (script stem or folder name).
+pub fn is_valid_module_segment(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Derive a canonical dot-separated module name from a script path
+/// (e.g. `ch01/adv01.hks` -> `ch01.adv01`, `hdp://main/scripts/entry.hks` -> `scripts.entry`).
+pub fn canonical_module_name(path: &str) -> Result<String, String> {
+    let normalized = path.replace('\\', "/");
+    let stripped = if let Some(rest) = normalized.strip_prefix("hdp://") {
+        rest.find('/').map_or(rest, |slash| &rest[slash + 1..])
+    } else {
+        normalized.as_str()
+    };
+    let stripped = stripped
+        .trim_start_matches('/')
+        .trim_start_matches("./");
+    let without_ext = stripped.strip_suffix(".hks").unwrap_or(stripped);
+    if without_ext.is_empty() {
+        return Err(format!("empty script path `{path}`"));
+    }
+    let mut segments = Vec::new();
+    for (index, segment) in without_ext.split('/').enumerate() {
+        if !is_valid_module_segment(segment) {
+            return Err(format!(
+                "invalid module segment `{segment}` in `{path}`; script and folder names must be valid identifiers (letters, digits, `_`, not starting with a digit)"
+            ));
+        }
+        if RESERVED_MODULE_SEGMENTS.contains(&segment) {
+            return Err(format!(
+                "reserved name `{segment}` cannot be used as a script or folder name in `{path}`"
+            ));
+        }
+        if index == 0 && segment == "intrinsics" {
+            return Err(format!(
+                "module prefix `intrinsics` is reserved for compiler intrinsics in `{path}`"
+            ));
+        }
+        segments.push(segment);
+    }
+    Ok(segments.join("."))
+}
+
 /// HKS gives exact module names priority over a single imported member.
 pub fn import_owner<'a, 'm, T>(
     modules: &'m BTreeMap<String, T>,
@@ -53,6 +104,8 @@ pub struct ProjectInterface {
 #[derive(Clone, Debug)]
 pub struct CompiledProject {
     pub paths: BTreeMap<String, ModuleId>,
+    /// Canonical dot-separated module name (e.g. `ch01.adv01`) -> `ModuleId`.
+    pub modules: BTreeMap<String, ModuleId>,
     pub program: LinkedProgram,
     /// Nominal declaration provenance, scoped to each compiled module.
     /// Libraries use declared module names; bare scripts use source paths.
@@ -364,6 +417,7 @@ pub fn resolve_project_metadata_borrowed<S: std::borrow::Borrow<ScriptSource>>(
 struct ResolvedSource<'source> {
     path: String,
     namespace: Option<String>,
+    explicit_namespace: bool,
     source: &'source str,
 }
 
@@ -371,6 +425,7 @@ struct PreparedProject<'source> {
     sources: Vec<ResolvedSource<'source>>,
     parsed: Vec<Program>,
     paths: BTreeMap<String, ModuleId>,
+    module_ids: BTreeMap<String, ModuleId>,
     exports: Vec<std::collections::BTreeSet<std::sync::Arc<str>>>,
     dependencies: Vec<Vec<usize>>,
     visible: Vec<std::collections::BTreeSet<std::sync::Arc<str>>>,
@@ -418,48 +473,35 @@ fn prepare_project<'source, S: std::borrow::Borrow<ScriptSource>>(
     let mut units = Vec::new();
     for original in sources {
         let original = original.borrow();
-        let mut source = ResolvedSource {
+        let is_embedded = original.path.starts_with("embedded://");
+        let explicit_namespace = original.namespace.is_some();
+        let derived_namespace = if let Some(ns) = &original.namespace {
+            Some(ns.clone())
+        } else if is_embedded {
+            None
+        } else {
+            match canonical_module_name(&original.path) {
+                Ok(name) => Some(name),
+                Err(message) => {
+                    errors.push(ProjectError {
+                        path: original.path.clone(),
+                        error: CompileError {
+                            message,
+                            span: None,
+                        },
+                    });
+                    None
+                }
+            }
+        };
+        let source = ResolvedSource {
             path: original.path.clone(),
-            namespace: original.namespace.clone(),
+            namespace: derived_namespace,
+            explicit_namespace,
             source: &original.source,
         };
         match crate::parse_program(&source.source) {
             Ok(program) => {
-                if let Some(header) = &program.module {
-                    if source
-                        .namespace
-                        .as_ref()
-                        .is_some_and(|name| name != &header.name)
-                    {
-                        errors.push(ProjectError {
-                            path: source.path.clone(),
-                            error: CompileError {
-                                message:
-                                    "module declaration conflicts with the embedding namespace"
-                                        .into(),
-                                span: Some(header.span),
-                            },
-                        });
-                    }
-                    if source.namespace.is_none()
-                        && matches!(
-                            header.name.split('.').next(),
-                            Some("intrinsics" | "ui" | "profile")
-                        )
-                    {
-                        errors.push(ProjectError {
-                            path: source.path.clone(),
-                            error: CompileError {
-                                message: format!(
-                                    "module prefix `{}` is reserved for the embedding",
-                                    header.name
-                                ),
-                                span: Some(header.span),
-                            },
-                        });
-                    }
-                    source.namespace = Some(header.name.clone());
-                }
                 units.push((source, program));
             }
             Err(parse_errors) => {
@@ -495,7 +537,12 @@ fn prepare_project<'source, S: std::borrow::Borrow<ScriptSource>>(
         }
     }
     let mut paths = BTreeMap::new();
+    let mut module_ids = BTreeMap::new();
     let mut names = BTreeMap::new();
+    let mut lower_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut folders = std::collections::BTreeSet::new();
+    // Map folder prefix -> (lowercase child segment -> original child segment)
+    let mut folder_children: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (index, source) in sources.iter().enumerate() {
         if paths
             .insert(source.path.clone(), ModuleId(index as u32))
@@ -518,8 +565,85 @@ fn prepare_project<'source, S: std::borrow::Borrow<ScriptSource>>(
                         span: parsed[index].module.as_ref().map(|header| header.span),
                     },
                 });
+            } else {
+                module_ids.insert(name.clone(), ModuleId(index as u32));
+                let lower = name.to_ascii_lowercase();
+                if let Some(previous) = lower_names.insert(lower, name.clone()) {
+                    errors.push(ProjectError {
+                        path: source.path.clone(),
+                        error: CompileError {
+                            message: format!(
+                                "module `{name}` conflicts with `{previous}` (case-insensitive collision)"
+                            ),
+                            span: None,
+                        },
+                    });
+                }
+            }
+            if !source.path.starts_with("embedded://") {
+                let parts: Vec<&str> = name.split('.').collect();
+                for depth in 0..parts.len() {
+                    let parent = if depth == 0 {
+                        String::new()
+                    } else {
+                        parts[..depth].join(".")
+                    };
+                    if depth > 0 {
+                        folders.insert(parent.clone());
+                    }
+                    let child = parts[depth];
+                    let child_lower = child.to_ascii_lowercase();
+                    let siblings = folder_children.entry(parent.clone()).or_default();
+                    if let Some(existing) = siblings.get(&child_lower) {
+                        if existing != child {
+                            errors.push(ProjectError {
+                                path: source.path.clone(),
+                                error: CompileError {
+                                    message: format!(
+                                        "module or folder `{child}` conflicts with `{existing}` (case-insensitive collision)"
+                                    ),
+                                    span: None,
+                                },
+                            });
+                        }
+                    } else {
+                        siblings.insert(child_lower, child.to_owned());
+                    }
+                }
             }
         }
+    }
+    // Rust 2018-style `foo.hks` + `foo/` coexistence: reject any export in `foo.hks`
+    // whose name collides with a direct child module or subfolder in `foo/`.
+    for (index, (source, program)) in sources.iter().zip(&parsed).enumerate() {
+        let Some(mod_name) = &source.namespace else {
+            continue;
+        };
+        if source.path.starts_with("embedded://") {
+            continue;
+        }
+        let Some(children) = folder_children.get(mod_name) else {
+            continue;
+        };
+        let _ = index;
+        for statement in &program.statements {
+            if let Some((decl_name, true)) = crate::named::declaration(statement) {
+                if children.values().any(|child| child == decl_name) {
+                    errors.push(ProjectError {
+                        path: source.path.clone(),
+                        error: CompileError {
+                            message: format!(
+                                "exported member `{decl_name}` in module `{mod_name}` conflicts with submodule `{mod_name}.{decl_name}`"
+                            ),
+                            span: Some(crate::cst::statement_span(statement)),
+                        },
+                    });
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
     }
     let namespace_bytes = sources
         .iter()
@@ -574,20 +698,33 @@ fn prepare_project<'source, S: std::borrow::Borrow<ScriptSource>>(
         .callable_name_candidates()
         .map(|(name, _)| name)
         .collect();
-    let native_globals = natives
+    let mut prelude_visible: std::collections::BTreeSet<std::sync::Arc<str>> = natives
         .globals()
         .keys()
         .map(|name| std::sync::Arc::<str>::from(name.as_str()))
         .collect();
-    for (source, program) in sources.iter().zip(&mut parsed) {
-        let (scope, imports) = crate::named::Scope::new(
+    let mut prelude_deps: Vec<usize> = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        if source.path.starts_with("embedded://") && source.namespace.is_some() {
+            prelude_deps.push(index);
+            prelude_visible.extend(exports[index].iter().cloned());
+        }
+    }
+    for (index, (source, program)) in sources.iter().zip(&mut parsed).enumerate() {
+        let local_prelude_deps: Vec<usize> = prelude_deps
+            .iter()
+            .copied()
+            .filter(|&dep| dep != index)
+            .collect();
+        let scope = crate::named::Scope::new(
             program,
             source.namespace.as_deref(),
             &exports,
             &names,
-            natives,
+            &folders,
             &native_functions,
-            &native_globals,
+            &prelude_visible,
+            &local_prelude_deps,
             &namespace_budget,
         )
         .map_err(|compilation| {
@@ -599,13 +736,18 @@ fn prepare_project<'source, S: std::borrow::Borrow<ScriptSource>>(
                 })
                 .collect::<Vec<_>>()
         })?;
-        dependencies.push(imports);
         match scope.normalize(program) {
-            Ok(names) => visible.push(names),
-            Err(compilation) => errors.extend(compilation.into_iter().map(|error| ProjectError {
-                path: source.path.clone(),
-                error,
-            })),
+            Ok((names, imports)) => {
+                visible.push(names);
+                dependencies.push(imports);
+            }
+            Err(compilation) => {
+                dependencies.push(Vec::new());
+                errors.extend(compilation.into_iter().map(|error| ProjectError {
+                    path: source.path.clone(),
+                    error,
+                }));
+            }
         }
     }
     if !errors.is_empty() {
@@ -771,6 +913,7 @@ fn prepare_project<'source, S: std::borrow::Borrow<ScriptSource>>(
         sources,
         parsed,
         paths,
+        module_ids,
         exports,
         dependencies,
         visible,
@@ -792,6 +935,7 @@ fn compile_project_impl(
         sources,
         parsed,
         paths,
+        module_ids,
         mut exports,
         dependencies,
         mut visible,
@@ -833,8 +977,24 @@ fn compile_project_impl(
         .iter()
         .map(|source| source.namespace.clone())
         .collect::<Vec<_>>();
-    let (neutral, effect_errors) =
-        crate::module_effects::analyze(&parsed, &namespaces, &dependencies, natives);
+    let mut require_library_init = sources
+        .iter()
+        .map(|source| source.explicit_namespace)
+        .collect::<Vec<_>>();
+    for (owner, deps) in dependencies.iter().enumerate() {
+        for &dep in deps {
+            if dep != owner {
+                require_library_init[dep] = true;
+            }
+        }
+    }
+    let (neutral, effect_errors) = crate::module_effects::analyze_with_init_requirements(
+        &parsed,
+        &namespaces,
+        &dependencies,
+        &require_library_init,
+        natives,
+    );
     errors.extend(
         effect_errors
             .into_iter()
@@ -1121,6 +1281,7 @@ fn compile_project_impl(
     }
     Ok(CompiledProject {
         paths,
+        modules: module_ids,
         program,
         type_origins,
     })

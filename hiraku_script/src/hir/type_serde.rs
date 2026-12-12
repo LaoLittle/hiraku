@@ -160,6 +160,7 @@ impl Serialize for ScriptType {
             Self::TextTemplate => serialize_unit(serializer, 11, "TextTemplate"),
             Self::Symbol => serialize_unit(serializer, 12, "Symbol"),
             Self::Selector => serialize_unit(serializer, 13, "Selector"),
+            Self::Module => serialize_unit(serializer, 30, "Module"),
             Self::Function => serialize_unit(serializer, 14, "Function"),
             Self::Callable { parameters, result } => {
                 serialize_callable(serializer, parameters, result)
@@ -362,6 +363,7 @@ enum WireType {
     Record,
     PartialRecord,
     Map,
+    Module,
 }
 
 const TYPE_VARIANTS: &[&str] = &[
@@ -395,6 +397,7 @@ const TYPE_VARIANTS: &[&str] = &[
     "Record",
     "PartialRecord",
     "Map",
+    "Module",
 ];
 
 struct TypeVisitor;
@@ -439,6 +442,7 @@ impl<'de> Visitor<'de> for TypeVisitor {
             WireType::Record => deserialize_record,
             WireType::PartialRecord => deserialize_partial_record,
             WireType::Map => deserialize_map,
+            WireType::Module => deserialize_module,
         };
         decode(variant)
     }
@@ -473,6 +477,7 @@ unit_deserializers! {
     deserialize_text_template => TextTemplate;
     deserialize_symbol => Symbol;
     deserialize_selector => Selector;
+    deserialize_module => Module;
     deserialize_function => Function;
     deserialize_task => Task;
     deserialize_tuple => Tuple;

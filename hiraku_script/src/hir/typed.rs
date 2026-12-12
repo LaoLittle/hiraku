@@ -220,6 +220,7 @@ pub enum HirLiteral<'hir> {
     Bool(bool),
     Number { value: f64, unit: NumberUnit },
     String(&'hir str),
+    Module(&'hir str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1657,6 +1658,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 self.error("imports are only allowed at module scope", *span);
                 return None;
             }
+            Stmt::LetDestructure { span, .. } => {
+                self.error(
+                    "module destructuring requires project compilation",
+                    *span,
+                );
+                return None;
+            }
             Stmt::Enum { .. } | Stmt::TypeAlias { .. } | Stmt::Struct { .. } => return None,
             Stmt::Extend { span, .. }
             | Stmt::Protocol { span, .. }
@@ -2182,6 +2190,17 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     NumberUnit::Percent => ScriptType::Percent,
                     NumberUnit::Scalar => ScriptType::Float,
                 },
+            ),
+            ExprKind::ModuleRef { .. } => {
+                self.error(
+                    "module references (`@`) require project compilation",
+                    expression.span,
+                );
+                (HirExprKind::Literal(HirLiteral::Unit), ScriptType::Never)
+            }
+            ExprKind::ModuleValue(canonical) => (
+                HirExprKind::Literal(HirLiteral::Module(self.arena.alloc_str(canonical))),
+                ScriptType::Module,
             ),
             ExprKind::String { value, .. } => {
                 return self.lower_plain_string(value, expression.span);
@@ -5873,6 +5892,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             "Ellipsis" => Some(ScriptType::Ellipsis),
             "Symbol" => Some(ScriptType::Symbol),
             "Selector" => Some(ScriptType::Selector),
+            "Module" => Some(ScriptType::Module),
             "Function" => Some(ScriptType::Function),
             "Task" => Some(ScriptType::Task),
             _ => None,
@@ -6250,6 +6270,7 @@ fn stable_cast_evidence(ty: &ScriptType) -> bool {
             | ScriptType::TextTemplate
             | ScriptType::Symbol
             | ScriptType::Selector
+            | ScriptType::Module
             | ScriptType::Callable { .. }
     )
 }
@@ -6629,10 +6650,15 @@ pub(crate) fn satisfies_auto_protocol(
             | ScriptType::Duration
             | ScriptType::String
             | ScriptType::TextTemplate => Ok(()),
-            ScriptType::Symbol => {
+            ScriptType::Symbol | ScriptType::Module => {
                 if protocol == "Default" {
+                    let name = if matches!(ty, ScriptType::Module) {
+                        "Module"
+                    } else {
+                        "Symbol"
+                    };
                     Err(format!(
-                        "{path}: `Symbol` does not satisfy auto protocol `Default`"
+                        "{path}: `{name}` does not satisfy auto protocol `Default`"
                     ))
                 } else {
                     Ok(())
@@ -6766,6 +6792,7 @@ fn statement_span(statement: &Stmt) -> Span {
         | Stmt::Property { span, .. }
         | Stmt::Function { span, .. }
         | Stmt::Let { span, .. }
+        | Stmt::LetDestructure { span, .. }
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::If { span, .. }

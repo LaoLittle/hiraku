@@ -185,8 +185,8 @@ fn portable_contracts_and_linked_helpers_retain_presence_and_nominal_schemas() {
     manifest = manifest.with_signatures([(take, imported.clone())]);
     assert_ne!(ordinary_hash, manifest.hash());
     let project = compile_project(vec![
-        source("helpers.hks", "module helpers\nglobal fn apply() { take(.{enabled: false, mode: .yes}); let patch = .{permissions: .{advance: true}}; take(patch) }"),
-        source("main.hks", "import helpers\nhelpers.apply()"),
+        source("helpers.hks", "global fn apply() { take(.{enabled: false, mode: .yes}); let patch = .{permissions: .{advance: true}}; take(patch) }"),
+        source("main.hks", "let helpers = @helpers\nhelpers.apply()"),
     ], &manifest).unwrap();
     let mut vm = LinkedVm::new(project.program, project.paths["main.hks"]).unwrap();
     assert_eq!(vm.source_path(), Some("main.hks"));

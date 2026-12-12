@@ -63,12 +63,14 @@ mod tests {
     #[test]
     fn alternating_modules_share_one_restorable_call_depth_budget() {
         let natives = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
-        for (argument, succeeds) in [(1022, true), (1023, false)] {
+        for (argument, succeeds) in [(1021, true), (1022, false)] {
             let project = crate::compile_project(vec![
                 crate::ScriptSource { path: "library.hks".into(), namespace: None,
-                    source: "global fn bounce(n: Int) -> Int { if n == 0 { return 7 }\n descend(n - 1) }".into() },
+                    source: "global fn bounce(n: Int) -> Int { if n == 0 { return 7 }\n @helper.descend(n - 1) }".into() },
+                crate::ScriptSource { path: "helper.hks".into(), namespace: None,
+                    source: "global fn descend(n: Int) -> Int { if n == 0 { return 7 }\n @library.bounce(n - 1) }".into() },
                 crate::ScriptSource { path: "main.hks".into(), namespace: None,
-                    source: format!("global fn descend(n: Int) -> Int {{ if n == 0 {{ return 7 }}\n bounce(n - 1) }}\nglobal let answer = descend({argument})") },
+                    source: format!("global let answer = @helper.descend({argument})") },
             ], &natives).unwrap();
             let mut vm = LinkedVm::new(project.program.clone(), project.paths["main.hks"]).unwrap();
             let outcome = loop {
@@ -80,7 +82,7 @@ mod tests {
             };
             if succeeds {
                 outcome.unwrap();
-                assert_eq!(vm.current_globals().unwrap()["answer"], Value::Int(7));
+                assert_eq!(vm.current_globals().unwrap()["main.answer"], Value::Int(7));
             } else {
                 assert!(matches!(outcome, Err(LinkedVmError::Vm(VmError::ResourceLimit(_)))));
                 assert_eq!(vm.frame_usage().0, MAX_CALL_FRAMES);

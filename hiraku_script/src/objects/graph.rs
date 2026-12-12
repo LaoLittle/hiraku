@@ -59,7 +59,7 @@ pub(crate) fn copy_metadata(value: &Value) -> usize {
 /// Payload owned by this node, excluding child Values and separately scoped heaps.
 pub(crate) fn shallow_bytes(value: &Value) -> Result<usize, VmError> {
     let bytes = match value {
-        Value::String(text) | Value::Symbol(text) | Value::Selector(text) => text.len().saturating_add(STRING_OVERHEAD),
+        Value::String(text) | Value::Symbol(text) | Value::Selector(text) | Value::Module(text) => text.len().saturating_add(STRING_OVERHEAD),
         Value::Map(fields) => fields.keys().fold(packed_map_bytes(fields.len()), |bytes, key| bytes.saturating_add(key.len())),
         Value::Tuple(values) | Value::List(values) => packed_vec_bytes(values.len()),
         Value::TextTemplate(template) => template.captures.keys().fold(template.source.len().saturating_add(template.id.as_ref().map_or(0, String::len)).saturating_add(STRING_OVERHEAD).saturating_add(packed_map_bytes(template.captures.len())), |bytes, key| bytes.saturating_add(key.len())),

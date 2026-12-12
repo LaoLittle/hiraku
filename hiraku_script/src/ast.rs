@@ -142,6 +142,11 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    LetDestructure {
+        names: Vec<(String, Span)>,
+        value: Expr,
+        span: Span,
+    },
     Global {
         mutable: bool,
         name: String,
@@ -245,8 +250,20 @@ pub struct Expr {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ModuleAnchor {
+    Local,
+    Root,
+    Super,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
+    ModuleRef {
+        anchor: ModuleAnchor,
+        name: Option<String>,
+    },
+    ModuleValue(String),
     When {
         value: Box<Expr>,
         arms: Vec<WhenArm>,

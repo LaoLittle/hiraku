@@ -713,7 +713,7 @@ mod tests {
         let project = crate::compile_project(
             [
                 ("library.hks", "global fn answer() -> Int { 17 }"),
-                ("main.hks", "global let callback = answer"),
+                ("main.hks", "global let callback = @library.answer"),
             ]
             .into_iter()
             .map(|(path, source)| crate::ScriptSource {
@@ -737,7 +737,7 @@ mod tests {
         let callback = vm
             .current_globals()
             .expect("export")
-            .remove("callback")
+            .remove("main.callback")
             .expect("callback");
         let mut invocation = LinkedVm::from_callable(project.program, &callback, vec![])
             .expect("linked function entry");

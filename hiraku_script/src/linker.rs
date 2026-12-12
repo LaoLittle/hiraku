@@ -924,45 +924,45 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_imports_resolve_namespaced_exports() {
-        for already_qualified in [false, true] {
-            let mut provider = compile("global fn button(label: String) { label }");
-            if already_qualified {
-                let mut symbols = crate::SymbolInterner::default();
-                for name in provider.symbols.symbols() {
-                    symbols.intern(if name.as_str() == "button" {
-                        "ui.widgets.button"
-                    } else {
-                        name.as_str()
-                    });
-                }
-                provider.symbols = symbols.manifest();
-            }
-            let consumer = compile("import ui.widgets.*\nbutton(\"Continue\")");
-            let manifest = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
-            let linked = link_named_modules(
-                vec![(Some("ui.widgets".to_string()), provider), (None, consumer)],
-                &manifest,
-            )
-            .expect("raw and canonical provider symbols link identically");
-            assert_eq!(linked.modules[0].name.as_deref(), Some("ui.widgets"));
-            assert!(linked.modules[0].initialization_order.is_empty());
-            assert!(!linked.modules[0].neutral);
-            assert_eq!(linked.modules[1].name, None);
-            let consumer = &linked.modules[1];
-            let symbol = consumer
-                .bytecode
-                .symbols
-                .find("ui.widgets.button")
-                .expect("import normalizes the qualified symbol");
-            assert_eq!(
-                consumer.resolve(symbol),
-                Some(LinkedFunction::Script {
-                    module: ModuleId(0),
-                    function: 0,
-                })
-            );
-        }
+    fn module_references_resolve_namespaced_exports() {
+        let manifest = BuiltinManifest::new(Vec::<(String, BuiltinId)>::new());
+        let project = crate::compile_project(
+            vec![
+                crate::ScriptSource {
+                    path: "ui/widgets.hks".into(),
+                    namespace: None,
+                    source: "global fn button(label: String) { label }".into(),
+                },
+                crate::ScriptSource {
+                    path: "entry.hks".into(),
+                    namespace: None,
+                    source: "let .{ button } = @ui.widgets\nbutton(\"Continue\")".into(),
+                },
+            ],
+            &manifest,
+        )
+        .expect("project compiles with module destructuring");
+        let widgets_id = project.modules["ui.widgets"];
+        let entry_id = project.modules["entry"];
+        let linked = &project.program;
+        assert_eq!(linked.modules[widgets_id.0 as usize].name.as_deref(), Some("ui.widgets"));
+        assert_eq!(
+            linked.modules[widgets_id.0 as usize].initialization_order.as_ref(),
+            &[widgets_id]
+        );
+        let consumer = &linked.modules[entry_id.0 as usize];
+        let symbol = consumer
+            .bytecode
+            .symbols
+            .find("ui.widgets.button")
+            .expect("module reference normalizes the qualified symbol");
+        assert_eq!(
+            consumer.resolve(symbol),
+            Some(LinkedFunction::Script {
+                module: widgets_id,
+                function: 0,
+            })
+        );
     }
 }
 

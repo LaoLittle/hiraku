@@ -106,11 +106,15 @@ impl Serialize for Value {
                 serialize_newtype(serializer, index, name, value)
             }
             Value::Duration(value) => serialize_newtype(serializer, 11, "Duration", value),
-            Value::String(value) | Value::Symbol(value) | Value::Selector(value) => {
+            Value::String(value)
+            | Value::Symbol(value)
+            | Value::Selector(value)
+            | Value::Module(value) => {
                 let (index, name) = match self {
                     Value::String(_) => (12, "String"),
                     Value::Symbol(_) => (14, "Symbol"),
-                    _ => (15, "Selector"),
+                    Value::Selector(_) => (15, "Selector"),
+                    _ => (24, "Module"),
                 };
                 serialize_newtype(serializer, index, name, value)
             }

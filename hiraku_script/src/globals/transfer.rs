@@ -123,7 +123,7 @@ impl<'a> Coordinates<'a> {
             // host type ids, not the linked nominal symbol table.
             Value::Object(_) | Value::Unit | Value::Optional(None) | Value::Null | Value::Uninitialized | Value::Ellipsis
             | Value::Bool(_) | Value::Int(_) | Value::UInt(_) | Value::Number(_) | Value::Percent(_) | Value::Duration(_)
-            | Value::String(_) | Value::Symbol(_) | Value::Selector(_) | Value::Handle { .. } | Value::Task(_) => (),
+            | Value::String(_) | Value::Symbol(_) | Value::Selector(_) | Value::Module(_) | Value::Handle { .. } | Value::Task(_) => (),
         }
         Ok(changed)
     }

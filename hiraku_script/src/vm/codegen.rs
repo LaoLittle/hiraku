@@ -769,6 +769,7 @@ fn constant(value: MirConstant, strings: &mut StringPoolBuilder) -> Constant {
         MirConstant::Duration(value) => Constant::Duration(value),
         MirConstant::Percent(value) => Constant::Percent(value),
         MirConstant::String(value) => Constant::String(strings.intern(value)),
+        MirConstant::Module(value) => Constant::Module(strings.intern(value)),
         MirConstant::Symbol(value) => Constant::Symbol(value),
         MirConstant::Selector(value) => Constant::Selector(value),
         MirConstant::Function(_) => unreachable!("function constants require symbol resolution"),

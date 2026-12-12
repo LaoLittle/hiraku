@@ -28,6 +28,7 @@ pub enum ScriptType {
     TextTemplate,
     Symbol,
     Selector,
+    Module,
     Function,
     Callable {
         parameters: Vec<ScriptType>,

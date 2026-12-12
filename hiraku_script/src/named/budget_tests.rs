@@ -7,14 +7,14 @@ use std::fmt::Write;
 #[test]
 fn amplified_export_names_reject_before_copying_and_later_execution_recovers() {
     let natives = BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
-    let mut text = format!("module {}\n", "a".repeat(16 * 1024));
+    let mut text = String::new();
     for index in 0..4096 {
         writeln!(text, "global let v{index}: Int = 0").unwrap();
     }
     let errors = compile_project(
         vec![ScriptSource {
             path: "amplified.hks".into(),
-            namespace: None,
+            namespace: Some("a".repeat(16 * 1024)),
             source: text,
         }],
         &natives,
@@ -42,7 +42,7 @@ fn amplified_export_names_reject_before_copying_and_later_execution_recovers() {
             vm.step().expect("healthy execution"),
             Some(LinkedVmEvent::Completed(_))
         ) {
-            assert_eq!(vm.current_globals().unwrap()["answer"], Value::Int(42));
+            assert_eq!(vm.current_globals().unwrap()["healthy.answer"], Value::Int(42));
             return;
         }
     }

@@ -1081,6 +1081,31 @@ impl FromHksValue for SelectorValue {
     }
 }
 
+/// First-class module reference carrying a canonical fully-qualified module name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ModuleValue(pub String);
+
+impl FromHksValue for ModuleValue {
+    fn from_hks_value(value: &Value) -> Result<Self, NativeError> {
+        match value {
+            Value::Module(name) => Ok(Self(name.clone())),
+            _ => Err(NativeError::TypeMismatch("Module")),
+        }
+    }
+}
+
+impl IntoHksValue for ModuleValue {
+    fn into_hks_value(self) -> Value {
+        Value::Module(self.0)
+    }
+}
+
+impl HksScriptType for ModuleValue {
+    fn hks_script_type<C>(_registry: &mut NativeRegistry<C>) -> crate::ScriptType {
+        crate::ScriptType::Module
+    }
+}
+
 /// A save-safe script closure passed to embedding functions.
 ///
 /// It contains bytecode region identifiers and captured script values; no Rust

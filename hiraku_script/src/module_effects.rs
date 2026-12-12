@@ -68,6 +68,23 @@ pub(crate) fn analyze(
     dependencies: &[Vec<usize>],
     natives: &BuiltinManifest,
 ) -> (Vec<bool>, Vec<(usize, CompileError)>) {
+    let require_library_init = namespaces.iter().map(Option::is_some).collect::<Vec<_>>();
+    analyze_with_init_requirements(
+        programs,
+        namespaces,
+        dependencies,
+        &require_library_init,
+        natives,
+    )
+}
+
+pub(crate) fn analyze_with_init_requirements(
+    programs: &[Program],
+    namespaces: &[Option<String>],
+    dependencies: &[Vec<usize>],
+    require_library_init: &[bool],
+    natives: &BuiltinManifest,
+) -> (Vec<bool>, Vec<(usize, CompileError)>) {
     static CORE: std::sync::LazyLock<Program> = std::sync::LazyLock::new(|| {
         crate::parse_program(include_str!("std/core.hks")).expect("bundled core library parses")
     });
@@ -169,7 +186,7 @@ pub(crate) fn analyze(
             scanner.statement(statement, true);
             let forbidden = scanner.summary.effects.forbidden || scanner.summary.calls.iter()
                 .any(|&(callee, executes)| executes && summaries[callee].effects.forbidden);
-            if forbidden {
+            if forbidden && require_library_init.get(module).copied().unwrap_or(false) {
                 errors.push((module, CompileError {
                     message: "library initializer cannot execute control flow, a suspending native, or an unknown/indirect call (including through script helpers)".into(),
                     span: Some(statement_span(statement)),
@@ -585,7 +602,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
             }
             Stmt::Function { .. } | Stmt::Property { .. } | Stmt::Protocol { .. }
             | Stmt::Import { .. } | Stmt::Struct { .. } | Stmt::Enum { .. }
-            | Stmt::TypeAlias { .. } => {}
+            | Stmt::TypeAlias { .. } | Stmt::LetDestructure { .. } => {}
         }
     }
 
@@ -707,7 +724,8 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 }
             }
             ExprKind::Unit | ExprKind::Null | ExprKind::Ellipsis | ExprKind::Symbol(_)
-            | ExprKind::Bool(_) | ExprKind::Integer(_) | ExprKind::Duration(_) | ExprKind::Number { .. } => {}
+            | ExprKind::Bool(_) | ExprKind::Integer(_) | ExprKind::Duration(_) | ExprKind::Number { .. }
+            | ExprKind::ModuleRef { .. } | ExprKind::ModuleValue(_) => {}
         }
     }
 
@@ -816,6 +834,7 @@ fn native_type_name(ty: &ScriptType, natives: &BuiltinManifest) -> Option<String
         ScriptType::Bool => Some("Bool".into()),
         ScriptType::String => Some("String".into()),
         ScriptType::TextTemplate => Some("TextTemplate".into()),
+        ScriptType::Module => Some("Module".into()),
         ScriptType::Unit => Some("Unit".into()),
         _ => None,
     }
@@ -826,7 +845,7 @@ fn statement_span(statement: &Stmt) -> Span {
         Stmt::Return { span, .. } | Stmt::Property { span, .. } | Stmt::Extend { span, .. }
         | Stmt::Protocol { span, .. } | Stmt::Import { span, .. } | Stmt::Enum { span, .. }
         | Stmt::Struct { span, .. } | Stmt::TypeAlias { span, .. } | Stmt::Function { span, .. }
-        | Stmt::Let { span, .. } | Stmt::Global { span, .. } | Stmt::Assign { span, .. }
+        | Stmt::Let { span, .. } | Stmt::LetDestructure { span, .. } | Stmt::Global { span, .. } | Stmt::Assign { span, .. }
         | Stmt::If { span, .. } | Stmt::While { span, .. } => *span,
         Stmt::Expr(expression) => expression.span,
     }

@@ -33,6 +33,7 @@ enum Variant {
     Tuple,
     List,
     Map,
+    Module,
 }
 
 const VARIANTS: &[&str] = &[
@@ -60,6 +61,7 @@ const VARIANTS: &[&str] = &[
     "Tuple",
     "List",
     "Map",
+    "Module",
 ];
 
 // Each helper owns only the active variant's decode state. Keep these call
@@ -108,6 +110,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
             Variant::Tuple => |variant| newtype(variant, Value::Tuple),
             Variant::List => |variant| newtype(variant, Value::List),
             Variant::Map => |variant| newtype(variant, Value::Map),
+            Variant::Module => |variant| newtype(variant, Value::Module),
         };
         decode(variant)
     }

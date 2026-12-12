@@ -263,7 +263,8 @@ impl Canonicalizer<'_> {
             | T::Percent
             | T::String
             | T::TextTemplate
-            | T::Symbol => ty.clone(),
+            | T::Symbol
+            | T::Module => ty.clone(),
         })
     }
 }

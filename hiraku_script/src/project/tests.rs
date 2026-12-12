@@ -13,7 +13,7 @@ fn shared_project_metadata_is_not_multiplied_by_module_count() {
     let mut sources = (0..512)
         .map(|index| {
             source(
-                &format!("module-{index:04}.hks"),
+                &format!("module_{index:04}.hks"),
                 &format!(
                     "global fn number_module_{index:04}_with_shared_signature() -> Int {{ 42 }}"
                 ),
@@ -22,7 +22,7 @@ fn shared_project_metadata_is_not_multiplied_by_module_count() {
         .collect::<Vec<_>>();
     sources.push(source(
         "entry.hks",
-        "number_module_0000_with_shared_signature()",
+        "@module_0000.number_module_0000_with_shared_signature()",
     ));
     let project =
         compile_project(sources, &natives).expect("shared metadata has no source-count multiplier");
@@ -141,7 +141,7 @@ fn call_contract_respects_callable_binding_shadowing_and_globals() {
             .expect("restore callable bindings");
         if matches!(event, Some(crate::LinkedVmEvent::Completed(_))) {
             assert_eq!(
-                vm.current_globals().expect("globals")["result"],
+                vm.current_globals().expect("globals")["main.result"],
                 crate::Value::Int(18)
             );
             return;
@@ -233,11 +233,11 @@ fn surviving_script_selector_hints_only_decorate_signature_failures() {
             let consumer = format!("let alice = Actor.{{ name: \"alice\" }}\n{body}");
             if external {
                 vec![
-                    source("library.hks", library),
+                    source("embedded://test/library.hks", library),
                     source("entry.hks", &consumer),
                 ]
             } else {
-                vec![source("entry.hks", &format!("{library}\n{consumer}"))]
+                vec![source("embedded://test/entry.hks", &format!("{library}\n{consumer}"))]
             }
         };
         compile_project(sources("alice.hide().time(200ms)"), &manifest)
@@ -298,4 +298,171 @@ fn secondary_literals_cannot_reuse_another_calls_contract() {
             "a selected signature must not authorize dynamic sibling arguments: {errors:?}"
         );
     }
+}
+
+#[test]
+fn first_class_modules_and_at_resolution_rules() {
+    let mut registry = crate::native::NativeRegistry::<Vec<String>>::new();
+    registry
+        .register_fn(
+            "goto",
+            crate::NativeEffect::Effect,
+            |log: &mut Vec<String>, target: crate::native::ModuleValue| {
+                log.push(target.0);
+                Ok(())
+            },
+        )
+        .expect("register goto");
+    let manifest = registry.manifest();
+
+    // 1. Directory-derived module names, @root, @super, local-only @adv02,
+    //    Rust 2018 foo.hks + foo/ coexistence, static `let m = @...` usable
+    //    inside functions, destructuring `let .{ ... } = @...`, typed struct
+    //    literals, `var next: Module`, `==`/`!=`, `List<Module>`, `Fn(...) -> ...`.
+    let project = compile_project(
+        vec![
+            source(
+                "entry.hks",
+                r#"
+                let c1 = @ch01
+                let f = @foo
+                let .{ greet } = @foo
+                let .{ sub_val } = @foo.sub
+
+                fn pick(flag: Bool, cb: Fn(Int) -> Int) -> Module {
+                    let _ = cb(sub_val())
+                    if flag { return c1.adv01 } else { return @ch01.adv02 }
+                }
+
+                var next: Module = pick(true, { x: Int -> x + 1 })
+                if next == @ch01.adv01 {
+                    next = @ch01.adv02
+                }
+                let route: List<Module> = [@ch01.adv01, next, f]
+                let p: f.Point = f.Point.{ x: greet() }
+                if p.x != 10 { panic("bad point") }
+                goto(next)
+                goto(@foo.sub)
+                "#,
+            ),
+            source(
+                "ch01/adv01.hks",
+                r#"
+                goto(@adv02)
+                goto(@super.entry)
+                goto(@root.foo.sub)
+                "#,
+            ),
+            source("ch01/adv02.hks", "goto(@super.entry)"),
+            source(
+                "foo.hks",
+                r#"
+                global struct Point { x: Int }
+                global fn greet() -> Int { 10 }
+                "#,
+            ),
+            source("foo/sub.hks", "global fn sub_val() -> Int { 42 }"),
+        ],
+        &manifest,
+    )
+    .expect("first-class modules project compiles");
+
+    assert!(project.modules.contains_key("entry"));
+    assert!(project.modules.contains_key("ch01.adv01"));
+    assert!(project.modules.contains_key("foo"));
+    assert!(project.modules.contains_key("foo.sub"));
+
+    let mut log = Vec::new();
+    let mut vm =
+        crate::LinkedVm::new(project.program.clone(), project.modules["entry"]).expect("vm");
+    loop {
+        match vm.step().expect("step") {
+            Some(crate::LinkedVmEvent::Call(call)) => {
+                let value = registry.call(&mut log, &call).expect("native call");
+                vm.resume(value).expect("resume");
+            }
+            Some(crate::LinkedVmEvent::Completed(_)) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(log, vec!["ch01.adv02", "foo.sub"]);
+
+    // Verify Value::Module persists cleanly as canonical module string via BHSON.
+    let val = crate::Value::Module("ch01.adv01".into());
+    let encoded = crate::bhson::to_vec(&val).expect("encode module value");
+    let decoded: crate::Value = crate::bhson::from_slice(&encoded).expect("decode module value");
+    assert_eq!(decoded, val);
+
+    // 2. Reject `@super.super` and `@super` at root.
+    let err = compile_project(
+        vec![
+            source("entry.hks", "goto(@a.b.c)"),
+            source("a/b/c.hks", "goto(@super.super.entry)"),
+        ],
+        &manifest,
+    )
+    .expect_err("@super.super must be rejected");
+    assert!(err.iter().any(|e| e.error.message.contains("only appear once")));
+
+    let err = compile_project(vec![source("entry.hks", "goto(@super.other)")], &manifest)
+        .expect_err("@super at root must be rejected");
+    assert!(err.iter().any(|e| e.error.message.contains("root-level")));
+
+    // 3. Reject local `@entry` in subdirectory (no implicit fallback to root).
+    let err = compile_project(
+        vec![
+            source("entry.hks", "goto(@ch01.adv01)"),
+            source("ch01/adv01.hks", "goto(@entry)"),
+        ],
+        &manifest,
+    )
+    .expect_err("unprefixed @entry in ch01 must not fall back to root");
+    assert!(err.iter().any(|e| e.error.message.contains("@root.entry")));
+
+    // 4. Reject pure folder passed as Module value.
+    let err = compile_project(
+        vec![
+            source("entry.hks", "goto(@ch01)"),
+            source("ch01/adv01.hks", "let x = 1"),
+        ],
+        &manifest,
+    )
+    .expect_err("pure folder cannot be used as Module value");
+    assert!(err.iter().any(|e| e.error.message.contains("folder namespace")));
+
+    // 5. Reject reserved folder/file names (`root`, `super`, `self`, `id`, `intrinsics`).
+    for bad in ["root/a.hks", "ch01/super.hks", "self.hks", "id.hks", "intrinsics/a.hks"] {
+        assert!(
+            compile_project(vec![source(bad, "let x = 1")], &manifest).is_err(),
+            "{bad} must be rejected"
+        );
+    }
+
+    // 6. Reject case-insensitive module/folder collisions.
+    let err = compile_project(
+        vec![
+            source("ch01/Adv01.hks", "let x = 1"),
+            source("ch01/adv01.hks", "let y = 2"),
+        ],
+        &manifest,
+    )
+    .expect_err("case-insensitive duplicate must fail");
+    assert!(err.iter().any(|e| e.error.message.contains("case-insensitive")));
+
+    // 7. Reject Rust 2018 export-vs-submodule collision (`foo.hks` exports `sub` while `foo/sub.hks` exists).
+    let err = compile_project(
+        vec![
+            source("foo.hks", "global let sub = 1"),
+            source("foo/sub.hks", "global let x = 2"),
+        ],
+        &manifest,
+    )
+    .expect_err("export colliding with submodule must fail");
+    assert!(err.iter().any(|e| e.error.message.contains("conflicts with submodule")));
+
+    // 8. Reject legacy `module` and `import` declarations with clear errors.
+    let err = crate::parse_program("module foo").expect_err("module removed");
+    assert!(err[0].message.contains("removed"));
+    let err = crate::parse_program("import foo").expect_err("import removed");
+    assert!(err[0].message.contains("removed"));
 }

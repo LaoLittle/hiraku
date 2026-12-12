@@ -35,6 +35,8 @@ impl SourceExports {
 #[derive(Default)]
 pub struct SourceReferences {
     pub imports: Vec<(String, bool)>,
+    /// Static `@` module paths referenced anywhere in the file, with their anchor and trailing segments.
+    pub module_refs: Vec<(crate::ast::ModuleAnchor, Vec<String>)>,
     /// Unbound root names and qualified paths (not strings, labels, or locals).
     pub names: BTreeSet<String>,
     /// Receivers need not have a syntactically apparent type before inference.
@@ -42,6 +44,8 @@ pub struct SourceReferences {
     /// References to the watched callable or its possible unqualified import alias.
     /// None means the first argument is dynamic, or the callable escaped as a value.
     pub calls: BTreeSet<(String, Option<String>)>,
+    /// Static `@` module arguments passed to the watched callable (e.g. `story.call(@ch01.adv01)`).
+    pub module_calls: BTreeSet<(String, Option<(crate::ast::ModuleAnchor, Vec<String>)>)>,
 }
 
 impl SourceReferences {
@@ -108,6 +112,12 @@ impl Walker<'_> {
                 self.expr(value);
                 self.bind(name);
             }
+            Stmt::LetDestructure { names, value, .. } => {
+                self.expr(value);
+                for (name, _) in names {
+                    self.bind(name);
+                }
+            }
             Stmt::Global { type_annotation, value, .. } => {
                 if let Some(ty) = type_annotation { self.ty(ty); }
                 if let Some(value) = value { self.expr(value); }
@@ -159,6 +169,12 @@ impl Walker<'_> {
     }
 
     fn ty(&mut self, ty: &TypeExpr) {
+        if let Some(path) = crate::named::type_path(ty) {
+            if let Some(parsed) = parse_at_path(&path) {
+                self.facts.module_refs.push(parsed);
+                return;
+            }
+        }
         match &ty.kind {
             TypeExprKind::Unit => {}
             TypeExprKind::Named(name) => self.name(name),
@@ -166,7 +182,11 @@ impl Walker<'_> {
                 if let Some(path) = crate::named::type_path(ty) { self.name(&path); } else { self.ty(object); }
             }
             TypeExprKind::Applied { name, arguments } => {
-                self.name(name);
+                if let Some(parsed) = parse_at_path(name) {
+                    self.facts.module_refs.push(parsed);
+                } else {
+                    self.name(name);
+                }
                 for arg in arguments { self.ty(arg); }
             }
             TypeExprKind::Qualified { owner, protocol } => { self.ty(owner); self.ty(protocol); }
@@ -183,7 +203,12 @@ impl Walker<'_> {
     fn expr(&mut self, expr: &Expr) { self.use_expr(expr, None); }
 
     fn use_expr(&mut self, expr: &Expr, arguments: Option<&[Argument]>) {
+        if let Some(parsed) = module_ref_chain(expr) {
+            self.facts.module_refs.push(parsed);
+            return;
+        }
         match &expr.kind {
+            ExprKind::ModuleRef { .. } | ExprKind::ModuleValue(_) => {}
             ExprKind::Ident(name) => { self.reference(name, arguments); }
             ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
                 if let Some(path) = crate::named::expression_path(expr) {
@@ -229,7 +254,11 @@ impl Walker<'_> {
             }
             ExprKind::Tuple(values) | ExprKind::List(values) => for value in values { self.expr(value); },
             ExprKind::TypedStructLiteral { type_name, fields } => {
-                self.name(type_name);
+                if let Some(parsed) = parse_at_path(type_name) {
+                    self.facts.module_refs.push(parsed);
+                } else {
+                    self.name(type_name);
+                }
                 for field in fields { self.expr(&field.value); }
             }
             ExprKind::StructLiteral(fields) => for field in fields { self.expr(&field.value); },
@@ -261,6 +290,45 @@ impl Walker<'_> {
                 _ => None,
             });
             self.facts.calls.insert((name.to_owned(), literal));
+            let module_arg = arguments
+                .and_then(|args| args.first())
+                .and_then(|arg| module_ref_chain(&arg.value));
+            self.facts.module_calls.insert((name.to_owned(), module_arg));
+        }
+    }
+}
+
+fn parse_at_path(path: &str) -> Option<(crate::ast::ModuleAnchor, Vec<String>)> {
+    let rest = path.strip_prefix('@')?;
+    let mut parts = rest.split('.');
+    let first = parts.next()?;
+    let (anchor, mut segments) = match first {
+        "root" => (crate::ast::ModuleAnchor::Root, Vec::new()),
+        "super" => (crate::ast::ModuleAnchor::Super, Vec::new()),
+        other => (crate::ast::ModuleAnchor::Local, vec![other.to_owned()]),
+    };
+    segments.extend(parts.map(str::to_owned));
+    Some((anchor, segments))
+}
+
+fn module_ref_chain(expr: &Expr) -> Option<(crate::ast::ModuleAnchor, Vec<String>)> {
+    let mut tail = Vec::new();
+    let mut current = expr;
+    loop {
+        match &current.kind {
+            ExprKind::ModuleRef { anchor, name } => {
+                let mut segments = Vec::with_capacity(tail.len() + usize::from(name.is_some()));
+                if let Some(name) = name {
+                    segments.push(name.clone());
+                }
+                segments.extend(tail.into_iter().rev());
+                return Some((*anchor, segments));
+            }
+            ExprKind::Member { object, name } => {
+                tail.push(name.clone());
+                current = object;
+            }
+            _ => return None,
         }
     }
 }

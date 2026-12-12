@@ -323,6 +323,7 @@ pub enum Constant {
     Number(f64),
     Percent(f64),
     String(StringId),
+    Module(StringId),
     Symbol(SymbolId),
     Selector(SymbolId),
     Function(SymbolId),
@@ -785,6 +786,7 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
         ScriptType::TextTemplate if matches!(value, Value::TextTemplate(_)) => Ok(value.clone()),
         ScriptType::Symbol if matches!(value, Value::Symbol(_)) => Ok(value.clone()),
         ScriptType::Selector if matches!(value, Value::Selector(_)) => Ok(value.clone()),
+        ScriptType::Module if matches!(value, Value::Module(_)) => Ok(value.clone()),
         ScriptType::Function if matches!(value, Value::Function { .. } | Value::Closure { .. }) => {
             Ok(value.clone())
         }
@@ -1002,6 +1004,7 @@ fn deserialize_value(
         ScriptType::String if matches!(value, Value::String(_)) => Ok(value.clone()),
         ScriptType::TextTemplate if matches!(value, Value::TextTemplate(_)) => Ok(value.clone()),
         ScriptType::Symbol if matches!(value, Value::Symbol(_)) => Ok(value.clone()),
+        ScriptType::Module if matches!(value, Value::Module(_)) => Ok(value.clone()),
         ScriptType::Optional(inner) => match value {
             Value::Optional(None) | Value::Null => Ok(Value::Optional(None)),
             Value::Optional(Some(inner_val)) => {
