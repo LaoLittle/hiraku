@@ -2,6 +2,7 @@ pub mod asset_browser;
 pub mod autocomplete;
 pub mod character_preview;
 pub mod command_list;
+pub mod file_dialog;
 pub mod inspector;
 pub mod log_window;
 pub mod node_graph;

@@ -43,6 +43,9 @@ use crate::model::{
     format_relative_time, hub_config_file, scaffold_new_project,
 };
 use crate::theme::colors;
+use crate::ui::file_dialog::{
+    FileDialogMode, FileDialogPurpose, FileDialogResult, FileDialogState, OpenFileDialogRequest,
+};
 use crate::ui::window_chrome::{
     MACOS_TRAFFIC_LIGHT_PADDING, WindowDragRegion, on_titlebar_drag_press, window_controls_scene,
 };
@@ -269,6 +272,7 @@ impl Plugin for StartScreenPlugin {
                 (
                     handle_open_project_requests,
                     handle_return_to_hub_requests,
+                    handle_hub_file_dialog_results,
                     rebuild_hub_on_change,
                     seed_new_project_name_input,
                     handle_hub_scroll_and_keys,
@@ -970,31 +974,19 @@ fn on_hub_search_changed(
 
 fn on_import_project_clicked(
     _: On<Activate>,
-    mut hub: ResMut<HubState>,
-    mut open_writer: MessageWriter<OpenProjectRequest>,
+    hub: Res<HubState>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
-    let mut dialog = rfd::FileDialog::new().set_title("Import Hiraku Project Folder");
-    if hub.config.default_projects_dir.is_dir() {
-        dialog = dialog.set_directory(&hub.config.default_projects_dir);
-    }
-    let Some(dir) = dialog.pick_folder() else {
-        return;
-    };
-    let Some(structure) = ProjectStructure::detect(&dir) else {
-        hub.set_error(format!(
-            "Selected folder is not a Hiraku Editor project (missing project.hson or project/settings.hson): {}",
-            dir.display()
-        ));
-        return;
-    };
-    let root = structure.display_root().to_path_buf();
-    hub.config.register_project(&root);
-    let _ = hub.config.save();
-    hub.status_message = None;
-    hub.bump();
-    open_writer.write(OpenProjectRequest {
-        dir: root,
-        initial_script: None,
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Hiraku Project Folder".to_string(),
+        mode: FileDialogMode::PickFolder,
+        initial_dir: hub
+            .config
+            .default_projects_dir
+            .is_dir()
+            .then(|| hub.config.default_projects_dir.clone()),
+        filters: Vec::new(),
+        purpose: FileDialogPurpose::HubImportProject,
     });
 }
 
@@ -1021,18 +1013,26 @@ fn on_new_name_changed(
     }
 }
 
-fn on_browse_new_location_clicked(_: On<Activate>, mut hub: ResMut<HubState>) {
-    let mut dialog = rfd::FileDialog::new().set_title("Choose Parent Directory for New Project");
-    if hub.new_location.is_dir() {
-        dialog = dialog.set_directory(&hub.new_location);
-    } else if let Some(parent) = hub.new_location.parent().filter(|p| p.is_dir()) {
-        dialog = dialog.set_directory(parent);
-    }
-    if let Some(dir) = dialog.pick_folder() {
-        hub.new_location = dir;
-        hub.status_message = None;
-        hub.bump();
-    }
+fn on_browse_new_location_clicked(
+    _: On<Activate>,
+    hub: Res<HubState>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    let initial_dir = if hub.new_location.is_dir() {
+        Some(hub.new_location.clone())
+    } else {
+        hub.new_location
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+    };
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Choose Parent Directory for New Project".to_string(),
+        mode: FileDialogMode::PickFolder,
+        initial_dir,
+        filters: Vec::new(),
+        purpose: FileDialogPurpose::HubNewProjectParent,
+    });
 }
 
 fn on_modal_resolution_press(
@@ -1161,15 +1161,64 @@ fn on_remove_button_press(
     }
 }
 
-fn on_settings_browse_dir_clicked(_: On<Activate>, mut hub: ResMut<HubState>) {
-    let mut dialog = rfd::FileDialog::new().set_title("Choose Default Projects Directory");
-    if hub.config.default_projects_dir.is_dir() {
-        dialog = dialog.set_directory(&hub.config.default_projects_dir);
-    }
-    if let Some(dir) = dialog.pick_folder() {
-        hub.config.default_projects_dir = dir;
-        let _ = hub.config.save();
-        hub.bump();
+fn on_settings_browse_dir_clicked(
+    _: On<Activate>,
+    hub: Res<HubState>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Choose Default Projects Directory".to_string(),
+        mode: FileDialogMode::PickFolder,
+        initial_dir: hub
+            .config
+            .default_projects_dir
+            .is_dir()
+            .then(|| hub.config.default_projects_dir.clone()),
+        filters: Vec::new(),
+        purpose: FileDialogPurpose::HubDefaultProjectsDir,
+    });
+}
+
+fn handle_hub_file_dialog_results(
+    mut results: MessageReader<FileDialogResult>,
+    mut hub: ResMut<HubState>,
+    mut open_writer: MessageWriter<OpenProjectRequest>,
+) {
+    for res in results.read() {
+        let Some(dir) = res.paths.first().cloned() else {
+            continue;
+        };
+        match res.purpose {
+            FileDialogPurpose::HubImportProject => {
+                let Some(structure) = ProjectStructure::detect(&dir) else {
+                    hub.set_error(format!(
+                        "Selected folder is not a Hiraku Editor project (missing project.hson or project/settings.hson): {}",
+                        dir.display()
+                    ));
+                    continue;
+                };
+                let root = structure.display_root().to_path_buf();
+                hub.config.register_project(&root);
+                let _ = hub.config.save();
+                hub.status_message = None;
+                hub.bump();
+                open_writer.write(OpenProjectRequest {
+                    dir: root,
+                    initial_script: None,
+                });
+            }
+            FileDialogPurpose::HubNewProjectParent => {
+                hub.new_location = dir;
+                hub.status_message = None;
+                hub.bump();
+            }
+            FileDialogPurpose::HubDefaultProjectsDir => {
+                hub.config.default_projects_dir = dir;
+                let _ = hub.config.save();
+                hub.bump();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1369,12 +1418,13 @@ fn handle_hub_scroll_and_keys(
     mut wheel: MessageReader<MouseWheel>,
     hover_map: Res<HoverMap>,
     parents: Query<&ChildOf>,
+    file_dialog: Res<FileDialogState>,
     mut hub: ResMut<HubState>,
     mut open_writer: MessageWriter<OpenProjectRequest>,
     mut q_scroll: Query<(Entity, &mut ScrollPosition, &ComputedNode), With<HubProjectsScrollArea>>,
     q_list: Query<&ComputedNode, With<HubProjectsListContainer>>,
 ) {
-    if *view_mode != AppViewMode::Hub {
+    if *view_mode != AppViewMode::Hub || file_dialog.open {
         wheel.clear();
         return;
     }

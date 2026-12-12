@@ -1,5 +1,5 @@
 //! Docked bottom-left Asset Browser & Importer panel built with Bevy 0.20 `bsn!`,
-//! official `bevy_feathers` controls, Lucide icons, and native `rfd` file pickers.
+//! official `bevy_feathers` controls, Lucide icons, and the in-app File Dialog.
 //!
 //! Displays categorized project assets (Characters, Textures, BGM, SFX, Fonts),
 //! supports importing raw images/audio/fonts and `.texture.hson`/`.char.hson`/`.music.hson`/
@@ -38,6 +38,9 @@ use crate::model::{
 };
 use crate::theme::colors;
 use crate::ui::character_preview::PreviewRequest;
+use crate::ui::file_dialog::{
+    FileDialogFilter, FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest,
+};
 use crate::ui::start_screen::AppViewMode;
 
 const MAX_VISIBLE_ROWS: usize = 250;
@@ -140,7 +143,11 @@ impl Plugin for AssetBrowserPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AssetBrowserState>().add_systems(
             Update,
-            (handle_asset_browser_scroll, sync_asset_browser_ui),
+            (
+                handle_asset_browser_file_dialog_results,
+                handle_asset_browser_scroll,
+                sync_asset_browser_ui,
+            ),
         );
     }
 }
@@ -519,92 +526,136 @@ fn run_batch_import<F>(
 
 fn on_import_texture_clicked(
     _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<AssetBrowserState>,
+    project: Res<EditorProject>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
-    let files = rfd::FileDialog::new()
-        .set_title("Import Texture (.texture.hson or Image)")
-        .add_filter(
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Texture (.texture.hson or Image)".to_string(),
+        mode: FileDialogMode::OpenFiles,
+        initial_dir: project.workspace_root.parent().map(|p| p.to_path_buf()),
+        filters: vec![FileDialogFilter::new(
             "Textures & Images",
-            &["hson", "png", "jpg", "jpeg", "webp", "bmp", "tga"],
-        )
-        .pick_files();
-    let opts = TextureImportOptions {
-        category: TextureCategory::Background,
-        target_subdir: None,
-        custom_id: None,
-    };
-    run_batch_import(files, &mut project, &mut state, AssetTab::Textures, |root, p| {
-        import_texture(root, p, &opts)
+            &["texture.hson", "png", "jpg", "jpeg", "webp", "bmp", "tga"],
+        )],
+        purpose: FileDialogPurpose::AssetImportTexture,
     });
 }
 
 fn on_import_character_clicked(
     _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<AssetBrowserState>,
+    project: Res<EditorProject>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
-    let files = rfd::FileDialog::new()
-        .set_title("Import Character Bundle (.char.hson)")
-        .add_filter("Character Descriptor", &["hson"])
-        .pick_files();
-    run_batch_import(
-        files,
-        &mut project,
-        &mut state,
-        AssetTab::Characters,
-        import_character_bundle,
-    );
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Character Bundle (.char.hson)".to_string(),
+        mode: FileDialogMode::OpenFiles,
+        initial_dir: project.workspace_root.parent().map(|p| p.to_path_buf()),
+        filters: vec![FileDialogFilter::new("Character (.char.hson)", &["char.hson"])],
+        purpose: FileDialogPurpose::AssetImportCharacter,
+    });
 }
 
 fn on_import_music_clicked(
     _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<AssetBrowserState>,
+    project: Res<EditorProject>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
-    let files = rfd::FileDialog::new()
-        .set_title("Import Music / BGM (.music.hson or Audio)")
-        .add_filter("Music & Audio", &["hson", "ogg", "wav", "flac", "mp3", "opus"])
-        .pick_files();
-    let opts = AudioImportOptions {
-        category: Some(AudioCategory::Music),
-        target_subdir: None,
-        custom_id: None,
-    };
-    run_batch_import(files, &mut project, &mut state, AssetTab::Music, |root, p| {
-        import_audio(root, p, &opts)
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Music / BGM (.music.hson or Audio)".to_string(),
+        mode: FileDialogMode::OpenFiles,
+        initial_dir: project.workspace_root.parent().map(|p| p.to_path_buf()),
+        filters: vec![FileDialogFilter::new(
+            "Music & Audio",
+            &["music.hson", "ogg", "wav", "flac", "mp3", "opus"],
+        )],
+        purpose: FileDialogPurpose::AssetImportBgm,
     });
 }
 
 fn on_import_sfx_clicked(
     _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<AssetBrowserState>,
+    project: Res<EditorProject>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
-    let files = rfd::FileDialog::new()
-        .set_title("Import Sound Effect (.sfx.hson or Audio)")
-        .add_filter("SFX & Audio", &["hson", "ogg", "wav", "flac", "mp3", "opus"])
-        .pick_files();
-    let opts = AudioImportOptions {
-        category: Some(AudioCategory::Sfx),
-        target_subdir: None,
-        custom_id: None,
-    };
-    run_batch_import(files, &mut project, &mut state, AssetTab::Sfx, |root, p| {
-        import_audio(root, p, &opts)
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Sound Effect (.sfx.hson or Audio)".to_string(),
+        mode: FileDialogMode::OpenFiles,
+        initial_dir: project.workspace_root.parent().map(|p| p.to_path_buf()),
+        filters: vec![FileDialogFilter::new(
+            "SFX & Audio",
+            &["sfx.hson", "ogg", "wav", "flac", "mp3", "opus"],
+        )],
+        purpose: FileDialogPurpose::AssetImportSfx,
     });
 }
 
 fn on_import_font_clicked(
     _: On<Activate>,
+    project: Res<EditorProject>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Font (.font.hson or .ttf / .otf)".to_string(),
+        mode: FileDialogMode::OpenFiles,
+        initial_dir: project.workspace_root.parent().map(|p| p.to_path_buf()),
+        filters: vec![FileDialogFilter::new("Fonts", &["font.hson", "ttf", "otf", "ttc"])],
+        purpose: FileDialogPurpose::AssetImportFont,
+    });
+}
+
+fn handle_asset_browser_file_dialog_results(
+    mut results: MessageReader<FileDialogResult>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<AssetBrowserState>,
 ) {
-    let files = rfd::FileDialog::new()
-        .set_title("Import Font (.font.hson or .ttf / .otf)")
-        .add_filter("Fonts", &["hson", "ttf", "otf", "ttc"])
-        .pick_files();
-    run_batch_import(files, &mut project, &mut state, AssetTab::Fonts, import_font);
+    for res in results.read() {
+        let files = Some(res.paths.clone());
+        match res.purpose {
+            FileDialogPurpose::AssetImportTexture => {
+                let opts = TextureImportOptions {
+                    category: TextureCategory::Background,
+                    target_subdir: None,
+                    custom_id: None,
+                };
+                run_batch_import(files, &mut project, &mut state, AssetTab::Textures, |root, p| {
+                    import_texture(root, p, &opts)
+                });
+            }
+            FileDialogPurpose::AssetImportCharacter => {
+                run_batch_import(
+                    files,
+                    &mut project,
+                    &mut state,
+                    AssetTab::Characters,
+                    import_character_bundle,
+                );
+            }
+            FileDialogPurpose::AssetImportBgm => {
+                let opts = AudioImportOptions {
+                    category: Some(AudioCategory::Music),
+                    target_subdir: None,
+                    custom_id: None,
+                };
+                run_batch_import(files, &mut project, &mut state, AssetTab::Music, |root, p| {
+                    import_audio(root, p, &opts)
+                });
+            }
+            FileDialogPurpose::AssetImportSfx => {
+                let opts = AudioImportOptions {
+                    category: Some(AudioCategory::Sfx),
+                    target_subdir: None,
+                    custom_id: None,
+                };
+                run_batch_import(files, &mut project, &mut state, AssetTab::Sfx, |root, p| {
+                    import_audio(root, p, &opts)
+                });
+            }
+            FileDialogPurpose::AssetImportFont => {
+                run_batch_import(files, &mut project, &mut state, AssetTab::Fonts, import_font);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn handle_asset_browser_scroll(

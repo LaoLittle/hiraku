@@ -44,6 +44,10 @@ use hiraku_engine::authoring::{
     TexturePreviewSpec,
 };
 
+use crate::ui::file_dialog::{
+    FileDialogFilter, FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest,
+};
+
 use crate::icons::{self, Icon};
 use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
 use crate::model::{
@@ -479,6 +483,7 @@ impl Plugin for CharacterPreviewPlugin {
                 Update,
                 (
                     consume_preview_requests,
+                    handle_character_preview_file_dialog_results,
                     handle_preview_shortcuts,
                     handle_preview_pan_zoom_and_scroll,
                     sync_characters_workspace_ui,
@@ -1234,35 +1239,50 @@ fn on_cycle_opt_scale(_: On<Activate>, mut state: ResMut<CharacterPreviewState>)
 
 fn on_import_character_clicked(
     _: On<Activate>,
+    project: Res<EditorProject>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Character (.char.hson)".to_string(),
+        mode: FileDialogMode::OpenFiles,
+        initial_dir: project.workspace_root.parent().map(|p| p.to_path_buf()),
+        filters: vec![FileDialogFilter::new(
+            "Hiraku Character (.char.hson)",
+            &["char.hson"],
+        )],
+        purpose: FileDialogPurpose::CharacterPreviewImport,
+    });
+}
+
+fn handle_character_preview_file_dialog_results(
+    mut results: MessageReader<FileDialogResult>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<CharacterPreviewState>,
 ) {
-    let picked = rfd::FileDialog::new()
-        .set_title("Import Character (.char.hson)")
-        .add_filter("Hiraku Character", &["hson"])
-        .pick_files();
-    let Some(files) = picked else {
-        return;
-    };
-    let mut imported_last: Option<String> = None;
-    for file in files {
-        match import_character_bundle(&project.root, &file) {
-            Ok(report) => {
-                if let Some(id) = report.asset_ids.first().cloned() {
-                    imported_last = Some(id);
+    for res in results.read() {
+        if res.purpose != FileDialogPurpose::CharacterPreviewImport {
+            continue;
+        }
+        let mut imported_last: Option<String> = None;
+        for file in &res.paths {
+            match import_character_bundle(&project.root, file) {
+                Ok(report) => {
+                    if let Some(id) = report.asset_ids.first().cloned() {
+                        imported_last = Some(id);
+                    }
+                    refresh_project_after_import(&mut project, &report);
                 }
-                refresh_project_after_import(&mut project, &report);
-            }
-            Err(err) => {
-                project.log_error(format!("Character import failed: {err}"));
+                Err(err) => {
+                    project.log_error(format!("Character import failed: {err}"));
+                }
             }
         }
-    }
-    state.invalidate_catalog();
-    if let Some(id) = imported_last {
-        state.selected_character = Some(id);
-        state.selected_poses.clear();
-        state.selected_pose_category = "All".to_string();
+        state.invalidate_catalog();
+        if let Some(id) = imported_last {
+            state.selected_character = Some(id);
+            state.selected_poses.clear();
+            state.selected_pose_category = "All".to_string();
+        }
     }
 }
 

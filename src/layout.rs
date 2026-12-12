@@ -28,8 +28,8 @@ use crate::icons::{self, Icon, LucideIconGlyph};
 use crate::model::{AsyncDraftWorker, EditorProject, LayoutPreset};
 use crate::theme::colors;
 use crate::ui::{
-    asset_browser, autocomplete, character_preview, command_list, inspector, log_window,
-    node_graph, quick_jump,
+    asset_browser, autocomplete, character_preview, command_list, file_dialog, inspector,
+    log_window, node_graph, quick_jump,
     start_screen::{self, AppViewMode, HubRootNode, ReturnToHubRequest},
     toolbar, viewport,
 };
@@ -493,6 +493,9 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                     ]
                 ]
             ]
+            --
+            // Global in-app File & Directory Dialog (shared across Hub & Workbench)
+            @file_dialog::file_dialog_overlay_scene()
             --
             // Global hover tooltip for icon-only controls (shared across Hub & Workbench)
             Node {

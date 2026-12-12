@@ -31,6 +31,7 @@ use crate::icons::{self, Icon};
 use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard, WorkbenchWorkspaceTab};
 use crate::model::{EditorProject, LayoutPreset};
 use crate::theme::colors;
+use crate::ui::file_dialog::{FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest};
 use crate::ui::node_graph::{GraphCanvasView, GraphViewport};
 use crate::ui::start_screen::{AppViewMode, OpenProjectRequest, ReturnToHubRequest};
 use crate::ui::viewport::ViewportPlaybackState;
@@ -85,6 +86,7 @@ impl Plugin for ToolbarPlugin {
                 Update,
                 (
                     handle_preview_launch_requests,
+                    handle_toolbar_file_dialog_results,
                     handle_editor_shortcuts,
                     sync_runtime_feedback,
                     sync_toolbar_labels,
@@ -421,17 +423,30 @@ fn on_back_to_hub_clicked(
 fn on_open_project_clicked(
     _: On<Activate>,
     project: Res<EditorProject>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Open Hiraku Project Directory".to_string(),
+        mode: FileDialogMode::PickFolder,
+        initial_dir: Some(project.workspace_root.clone()),
+        filters: Vec::new(),
+        purpose: FileDialogPurpose::ToolbarOpenProject,
+    });
+}
+
+fn handle_toolbar_file_dialog_results(
+    mut results: MessageReader<FileDialogResult>,
     mut open_writer: MessageWriter<OpenProjectRequest>,
 ) {
-    if let Some(dir) = rfd::FileDialog::new()
-        .set_title("Open Hiraku Project Directory")
-        .set_directory(&project.workspace_root)
-        .pick_folder()
-    {
-        open_writer.write(OpenProjectRequest {
-            dir,
-            initial_script: None,
-        });
+    for res in results.read() {
+        if res.purpose == FileDialogPurpose::ToolbarOpenProject
+            && let Some(dir) = res.paths.first().cloned()
+        {
+            open_writer.write(OpenProjectRequest {
+                dir,
+                initial_script: None,
+            });
+        }
     }
 }
 
