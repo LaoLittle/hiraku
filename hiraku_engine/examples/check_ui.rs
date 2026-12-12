@@ -33,6 +33,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let StoredValue::Map(_) = &arguments else {
         return Err("arguments must be an HSON map record".into());
     };
+    bevy::tasks::IoTaskPool::get_or_init(|| {
+        bevy::tasks::TaskPoolBuilder::new().num_threads(2).build()
+    });
     hiraku_engine::validate_ui_document_with_arguments(
         std::path::Path::new(root),
         settings,

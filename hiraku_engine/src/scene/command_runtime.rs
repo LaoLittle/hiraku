@@ -406,12 +406,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
             ScriptCommand::Stage(StageCommand::SetActorDepth { id, depth }) => {
                 shared_state.0.actor_depths.insert(id, depth);
             }
-            ScriptCommand::Stage(StageCommand::Spatial(mut command)) => {
-                if let crate::stage::runtime::StageRuntimeCommand::Open { path, .. } = &mut command {
-                    *path = vfs
-                        .0
-                        .resolve_path(script_runtime.current_script.as_deref(), path);
-                }
+            ScriptCommand::Stage(StageCommand::Spatial(command)) => {
                 if let Err(error) = crate::stage::runtime::StageSnapshot::apply(
                     &mut shared_state.0.spatial_stage,
                     command,
@@ -1552,6 +1547,101 @@ mod tests {
         assert!(!runtime.is_failed());
         assert!(runtime.story().unwrap().call_paths().is_empty());
         assert!(!runtime.owns_request(callee_request));
+    }
+
+    #[test]
+    fn stage_open_relative_path_is_not_double_resolved_in_loose_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "hiraku-stage-open-rel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let script_path = root.join("scripts/chapter01/trial00.hks");
+        std::fs::create_dir_all(script_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &script_path,
+            "let court = stage.open(\"../../stages/court.stage.hson\").await()\n",
+        )
+        .unwrap();
+
+        let vfs = crate::vfs::HdpVfs::new(&root);
+        let entry = "scripts/chapter01/trial00.hks";
+        let program = crate::script::story::compile_story_program(&vfs, entry).unwrap();
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(StoryRuntime::new(program).unwrap());
+        runtime.current_script = Some(entry.into());
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin {
+                file_path: root.to_string_lossy().into_owned(),
+                ..default()
+            },
+        ))
+        .init_asset::<Image>()
+        .init_asset::<Mesh>()
+        .init_asset::<AlphaMaskMaterial>()
+        .init_asset::<MultiplyMaterial>()
+        .init_asset::<WorldSpriteMaterial>()
+        .init_asset::<crate::audio::EngineAudioSource>()
+        .init_asset::<hiraku_video::VideoAsset>()
+        .insert_resource(VfsResource(std::sync::Arc::new(vfs)))
+        .insert_resource(runtime)
+        .init_resource::<crate::dependencies::ScriptDependencies>()
+        .init_resource::<PendingScriptCommands>()
+        .init_resource::<SceneSharedState>()
+        .init_resource::<UserSettings>()
+        .init_resource::<crate::ui::UiModels>()
+        .init_resource::<DialogueHistoryState>()
+        .init_resource::<DialogueState>()
+        .init_resource::<SceneChoiceState>()
+        .init_resource::<ScreenUiState>()
+        .init_resource::<OverlayUiState>()
+        .init_resource::<UiStyle>()
+        .insert_resource(UiFonts {
+            regular: Handle::default(),
+            _fonts: vec![],
+        })
+        .init_resource::<FrontendState>()
+        .init_resource::<StageState>()
+        .init_resource::<AnimationState>()
+        .init_resource::<PendingAnimationCancels>()
+        .init_resource::<VideoPlayer>()
+        .init_resource::<PendingMovieWaits>()
+        .init_resource::<crate::runtime_control::RuntimeControlStatus>()
+        .init_resource::<crate::runtime_control::RuntimeExitPolicy>()
+        .init_resource::<crate::scene::save_preview::SavePreview>()
+        .init_resource::<CharacterCatalog>()
+        .init_resource::<CameraState>()
+        .init_resource::<CameraTweenState>()
+        .init_resource::<CameraShakeState>()
+        .init_resource::<VoiceState>()
+        .init_resource::<PendingCharacterShows>()
+        .init_resource::<PendingWaits>()
+        .init_resource::<crate::scene::effect_wait::SceneEffectOwners>()
+        .add_message::<AppExit>()
+        .add_message::<crate::runtime_control::RuntimeExitRequested>()
+        .add_message::<ScriptResponseMessage>()
+        .add_systems(
+            Update,
+            (poll_story_completions, drive_story_runtime, process_script_commands).chain(),
+        );
+
+        app.update();
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        let shared = app.world().resource::<SceneSharedState>();
+        let stage = shared
+            .0
+            .spatial_stage
+            .as_ref()
+            .expect("stage.open should populate spatial_stage snapshot");
+        assert_eq!(stage.path, "stages/court.stage.hson");
     }
 
 }

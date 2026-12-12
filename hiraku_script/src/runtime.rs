@@ -596,7 +596,7 @@ impl BuiltinManifest {
         self.native_enums.get(name).copied()
     }
 
-    pub(crate) fn visit_enum_schemas<'a>(&'a self, mut visit: impl FnMut(&'a ScriptType)) {
+    pub fn visit_enum_schemas<'a>(&'a self, mut visit: impl FnMut(&'a ScriptType)) {
         fn walk<'a>(ty: &'a ScriptType, visit: &mut impl FnMut(&'a ScriptType)) {
             use ScriptType as T;
             match ty {
@@ -819,6 +819,9 @@ impl BuiltinManifest {
     pub fn globals(&self) -> &BTreeMap<String, ScriptType> {
         &self.globals
     }
+    pub fn static_members(&self) -> &[StaticMember] {
+        &self.static_members
+    }
     pub fn hash(&self) -> u64 {
         self.hash
     }
@@ -830,6 +833,17 @@ impl BuiltinManifest {
     }
     pub fn has_selector(&self, selector: &str) -> bool {
         self.selectors.contains_key(selector)
+    }
+    pub fn names(&self) -> impl Iterator<Item = (&str, BuiltinId)> {
+        self.names.iter().map(|(name, &id)| (name.as_str(), id))
+    }
+    pub fn selectors(&self) -> impl Iterator<Item = &str> {
+        self.selectors.keys().map(String::as_str)
+    }
+    pub fn selectors_for(&self, selector: &str) -> Option<impl Iterator<Item = (&str, BuiltinId)>> {
+        self.selectors
+            .get(selector)
+            .map(|methods| methods.iter().map(|(name, &id)| (name.as_str(), id)))
     }
     pub fn resolve_operator(&self, operator: &str) -> Option<BuiltinId> {
         self.operators.get(operator).copied()

@@ -671,7 +671,7 @@ fn ui_library_catalog(
 pub(crate) fn check_ui_project_sources(
     sources: Vec<hiraku_script::ScriptSource>,
 ) -> Vec<hiraku_script::Diagnostic> {
-    let mut catalog = match ui_library_catalog(sources) {
+    let catalog = match ui_library_catalog(sources.clone()) {
         Ok(catalog) => catalog,
         Err(message) => {
             return vec![
@@ -683,42 +683,96 @@ pub(crate) fn check_ui_project_sources(
             ];
         }
     };
-    let manifest = ui_registry(&UiContext::default()).manifest();
-    // Service schemas win; session snapshots never redefine host models.
-    catalog.models.extend(manifest.globals().clone());
-    let manifest = match catalog.contracts.manifest(
-        manifest.with_globals(catalog.models),
-        crate::authoring::ScriptDomain::Ui,
-    ) {
-        Ok(manifest) => manifest,
-        Err(errors) => {
-            return errors
-                .into_iter()
-                .map(|error| {
+    let story_models = catalog.models;
+    let mut index = crate::script::ui_contracts::RuntimeUiContracts::from_sources(&sources);
+    let values = UiContext::default();
+    let mut diagnostics = Vec::new();
+    let mut checked_libraries = std::collections::BTreeSet::new();
+
+    for entry in catalog.entries {
+        let project = match index.ui_project_sources(&sources, &entry.path) {
+            Ok(project) => project,
+            Err(message) => {
+                diagnostics.push(
+                    hiraku_script::CompileError {
+                        message,
+                        span: None,
+                    }
+                    .diagnostic(hiraku_script::SourceId::new(&entry.path)),
+                );
+                continue;
+            }
+        };
+        for src in &project.sources {
+            checked_libraries.insert(src.path.clone());
+        }
+        let manifest = project.registry(&values).manifest();
+        let mut globals: BTreeMap<String, ScriptType> = story_models
+            .iter()
+            .filter(|(name, _)| {
+                name.rsplit_once('.')
+                    .is_none_or(|(owner, _)| !project.namespaces.contains(owner))
+            })
+            .map(|(name, ty)| (name.clone(), ty.clone()))
+            .collect();
+        // Service schemas win; session snapshots never redefine host models.
+        globals.extend(manifest.globals().clone());
+        let manifest = match project.contracts.manifest(
+            manifest.with_globals(globals),
+            crate::authoring::ScriptDomain::Ui,
+        ) {
+            Ok(manifest) => manifest,
+            Err(errors) => {
+                diagnostics.extend(errors.into_iter().map(|error| {
                     error
                         .error
                         .diagnostic(hiraku_script::SourceId::new(error.path))
-                })
-                .collect();
-        }
-    };
-    let mut diagnostics = Vec::new();
-    for entry in catalog.entries {
-        let mut sources = ui_sources(&entry.path, &entry.source);
-        sources.extend(catalog.libraries.iter().cloned());
-        let manifest = catalog
-            .contracts
-            .entry_manifest(manifest.clone(), &entry.path);
-        let policy = ui_project_policy(&entry.path, &sources);
+                }));
+                continue;
+            }
+        };
+        let manifest = project.contracts.entry_manifest(manifest, &entry.path);
+        let policy = ui_project_policy(&entry.path, &project.sources);
         if let Err(errors) = hiraku_ui::UiDocument::compile_checked_with_policy(
             &entry.path,
-            sources,
+            project.sources.clone(),
             &manifest,
             &policy,
         ) {
             diagnostics.extend(errors);
         }
     }
+
+    // Also validate any UI library module not imported by any UI entry so orphan UI modules
+    // still surface syntax/type diagnostics without colliding with unrelated entry contracts.
+    let base_manifest = ui_registry(&values).manifest();
+    let mut base_globals = story_models;
+    base_globals.extend(base_manifest.globals().clone());
+    if let Ok(base_manifest) = catalog.contracts.manifest(
+        base_manifest.with_globals(base_globals),
+        crate::authoring::ScriptDomain::Ui,
+    ) {
+        for lib in &catalog.libraries {
+            if checked_libraries.contains(&lib.path)
+                || crate::authoring::script_domain(&lib.path)
+                    != Some(crate::authoring::ScriptDomain::Ui)
+            {
+                continue;
+            }
+            let lib_sources = ui_sources(&lib.path, &lib.source);
+            let policy = ui_project_policy(&lib.path, &lib_sources);
+            if let Err(errors) =
+                hiraku_script::compile_project_with_policy(lib_sources, &base_manifest, &policy)
+            {
+                diagnostics.extend(errors.into_iter().map(|error| {
+                    error
+                        .error
+                        .diagnostic(hiraku_script::SourceId::new(error.path))
+                }));
+            }
+        }
+    }
+
     diagnostics
 }
 

@@ -23,6 +23,29 @@ pub(crate) struct AudioCatalog {
     sfx: BTreeMap<String, AudioDefinition>,
 }
 
+impl AudioCatalog {
+    pub(crate) fn music_entries(&self) -> Vec<(String, String)> {
+        self.music
+            .iter()
+            .map(|(id, def)| (id.clone(), def.path.clone()))
+            .collect()
+    }
+
+    pub(crate) fn sfx_entries(&self) -> Vec<(String, String)> {
+        self.sfx
+            .iter()
+            .map(|(id, def)| (id.clone(), def.path.clone()))
+            .collect()
+    }
+
+    pub(crate) fn voice_entries(&self) -> Vec<(String, String)> {
+        self.voices
+            .iter()
+            .map(|(id, def)| (id.clone(), def.path.clone()))
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AudioDefinition {
     pub path: String,
