@@ -1,16 +1,20 @@
 pub mod asset_import;
 pub mod command_list;
 pub mod graph;
+pub mod hdp_build;
 pub mod layout_engine;
 pub mod project;
+pub mod psd;
 pub mod workspace;
 
 pub use asset_import::{
     AssetImportKind, AudioCategory, AudioImportOptions, ImportReport, ProjectAssetDirs,
     TextureCategory, TextureImportOptions, build_audio_id, build_texture_id, import_asset_auto,
-    import_audio, import_character_bundle, import_font, import_texture, normalize_asset_slug,
-    refresh_project_after_import, resolve_project_asset_dirs,
+    import_audio, import_character_bundle, import_font, import_movie, import_psd, import_texture,
+    normalize_asset_slug, refresh_project_after_import, resolve_project_asset_dirs,
 };
+pub use hdp_build::{HdpBuildOptions, HdpBuildReport, build_hdp_package};
+pub use psd::{PsdCacheSyncResult, sync_project_psd_caches};
 pub use command_list::{
     CommandFields, CommandItem, CommandKind, FluentModifierCall, NewCommandPreset,
     apply_command_edit, command_subtree_end, delete_command, insert_command_after,

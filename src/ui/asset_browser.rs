@@ -32,8 +32,8 @@ use crate::model::{
     EditorProject,
     asset_import::{
         AudioCategory, AudioImportOptions, ImportReport, TextureCategory, TextureImportOptions,
-        import_audio, import_character_bundle, import_font, import_texture,
-        refresh_project_after_import,
+        import_audio, import_character_bundle, import_font, import_movie, import_psd,
+        import_texture, refresh_project_after_import,
     },
 };
 use crate::theme::colors;
@@ -52,15 +52,17 @@ enum AssetTab {
     Textures,
     Music,
     Sfx,
+    Movies,
     Fonts,
 }
 
 impl AssetTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Characters,
         Self::Textures,
         Self::Music,
         Self::Sfx,
+        Self::Movies,
         Self::Fonts,
     ];
 
@@ -70,6 +72,7 @@ impl AssetTab {
             Self::Textures => "Tex",
             Self::Music => "BGM",
             Self::Sfx => "SFX",
+            Self::Movies => "Mov",
             Self::Fonts => "Fonts",
         }
     }
@@ -80,6 +83,7 @@ impl AssetTab {
             Self::Textures => "textures",
             Self::Music => "music tracks",
             Self::Sfx => "sound effects",
+            Self::Movies => "movies",
             Self::Fonts => "fonts",
         }
     }
@@ -236,14 +240,14 @@ pub fn asset_browser_panel_scene() -> impl Scene {
                         @caption: bsn! { @{icons::button_icon(Icon::User, 12.5)} },
                         @variant: ButtonVariant::Plain,
                     }
-                    Tooltip("Import Character Bundle (.char.hson)")
+                    Tooltip("Import Character (.char.hson or .psd)")
                     on(on_import_character_clicked)
                     --
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::Image, 12.5)} },
                         @variant: ButtonVariant::Plain,
                     }
-                    Tooltip("Import Texture (.texture.hson or PNG/JPG/WebP)")
+                    Tooltip("Import Texture (.texture.hson, Image, or .psd)")
                     on(on_import_texture_clicked)
                     --
                     @FeathersToolButton {
@@ -259,6 +263,13 @@ pub fn asset_browser_panel_scene() -> impl Scene {
                     }
                     Tooltip("Import SFX (.sfx.hson or Audio)")
                     on(on_import_sfx_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon(Icon::Film, 12.5)} },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Import Movie (.movie.hson, WebM, MKV, MP4, MOV)")
+                    on(on_import_movie_clicked)
                     --
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::FileText, 12.5)} },
@@ -529,12 +540,12 @@ fn on_import_texture_clicked(
     mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
     file_dialog.write(OpenFileDialogRequest {
-        title: "Import Texture (.texture.hson or Image)".to_string(),
+        title: "Import Texture (.texture.hson, Image, or .psd)".to_string(),
         mode: FileDialogMode::OpenFiles,
         initial_dir: None,
         filters: vec![FileDialogFilter::new(
-            "Textures & Images",
-            &["texture.hson", "png", "jpg", "jpeg", "webp", "bmp", "tga"],
+            "Textures, Images & PSD",
+            &["texture.hson", "png", "jpg", "jpeg", "webp", "bmp", "tga", "psd"],
         )],
         purpose: FileDialogPurpose::AssetImportTexture,
     });
@@ -545,10 +556,13 @@ fn on_import_character_clicked(
     mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
     file_dialog.write(OpenFileDialogRequest {
-        title: "Import Character Bundle (.char.hson)".to_string(),
+        title: "Import Character (.char.hson or .psd)".to_string(),
         mode: FileDialogMode::OpenFiles,
         initial_dir: None,
-        filters: vec![FileDialogFilter::new("Character (.char.hson)", &["char.hson"])],
+        filters: vec![FileDialogFilter::new(
+            "Character (.char.hson, .psd)",
+            &["char.hson", "psd"],
+        )],
         purpose: FileDialogPurpose::AssetImportCharacter,
     });
 }
@@ -598,6 +612,22 @@ fn on_import_font_clicked(
     });
 }
 
+fn on_import_movie_clicked(
+    _: On<Activate>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Movie (.movie.hson, WebM, MKV, MP4, MOV)".to_string(),
+        mode: FileDialogMode::OpenFiles,
+        initial_dir: None,
+        filters: vec![FileDialogFilter::new(
+            "Movies & Videos",
+            &["movie.hson", "webm", "mkv", "webma", "mkva", "mp4", "mov", "m4v"],
+        )],
+        purpose: FileDialogPurpose::AssetImportMovie,
+    });
+}
+
 fn handle_asset_browser_file_dialog_results(
     mut results: MessageReader<FileDialogResult>,
     mut project: ResMut<EditorProject>,
@@ -613,7 +643,11 @@ fn handle_asset_browser_file_dialog_results(
                     custom_id: None,
                 };
                 run_batch_import(files, &mut project, &mut state, AssetTab::Textures, |root, p| {
-                    import_texture(root, p, &opts)
+                    if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("psd")) {
+                        import_psd(root, p, false)
+                    } else {
+                        import_texture(root, p, &opts)
+                    }
                 });
             }
             FileDialogPurpose::AssetImportCharacter => {
@@ -622,7 +656,13 @@ fn handle_asset_browser_file_dialog_results(
                     &mut project,
                     &mut state,
                     AssetTab::Characters,
-                    import_character_bundle,
+                    |root, p| {
+                        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("psd")) {
+                            import_psd(root, p, true)
+                        } else {
+                            import_character_bundle(root, p)
+                        }
+                    },
                 );
             }
             FileDialogPurpose::AssetImportBgm => {
@@ -644,6 +684,9 @@ fn handle_asset_browser_file_dialog_results(
                 run_batch_import(files, &mut project, &mut state, AssetTab::Sfx, |root, p| {
                     import_audio(root, p, &opts)
                 });
+            }
+            FileDialogPurpose::AssetImportMovie => {
+                run_batch_import(files, &mut project, &mut state, AssetTab::Movies, import_movie);
             }
             FileDialogPurpose::AssetImportFont => {
                 run_batch_import(files, &mut project, &mut state, AssetTab::Fonts, import_font);
@@ -742,6 +785,7 @@ fn sync_asset_browser_ui(
         + standalone_tex_count
         + catalog.music.len()
         + catalog.sfx.len()
+        + catalog.movies.len()
         + project.assets.fonts.len();
 
     if let Ok(mut badge) = q_badge.single_mut() {
@@ -772,6 +816,7 @@ fn sync_asset_browser_ui(
                 }
                 AssetTab::Music => catalog.music.len(),
                 AssetTab::Sfx => catalog.sfx.len(),
+                AssetTab::Movies => catalog.movies.len(),
                 AssetTab::Fonts => project.assets.fonts.len(),
             };
             let active = state.active_tab == tab;
@@ -949,6 +994,32 @@ fn sync_asset_browser_ui(
                     Color::srgb(0.44, 0.84, 0.78),
                     entry.id.clone(),
                     entry.source_path.clone(),
+                    None,
+                );
+                commands.entity(body_entity).add_child(row);
+                rendered += 1;
+            }
+        }
+        AssetTab::Movies => {
+            for mov in &catalog.movies {
+                if !query.is_empty()
+                    && !mov.id.to_ascii_lowercase().contains(&query)
+                    && !mov.source_path.to_ascii_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                let lower = mov.source_path.to_ascii_lowercase();
+                let tag = if lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".m4v") {
+                    format!("{} · HW preview (AV1 on Build)", mov.source_path)
+                } else {
+                    mov.source_path.clone()
+                };
+                let row = spawn_asset_row(
+                    &mut commands,
+                    Icon::Film,
+                    Color::srgb(0.84, 0.56, 0.98),
+                    mov.id.clone(),
+                    tag,
                     None,
                 );
                 commands.entity(body_entity).add_child(row);

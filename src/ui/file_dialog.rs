@@ -83,6 +83,7 @@ pub enum FileDialogPurpose {
     AssetImportBgm,
     AssetImportSfx,
     AssetImportFont,
+    AssetImportMovie,
     CharacterPreviewImport,
 }
 

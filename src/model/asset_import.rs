@@ -135,6 +135,8 @@ pub enum AssetImportKind {
     Sfx,
     Voice,
     Font,
+    Movie,
+    Psd,
 }
 
 impl AssetImportKind {
@@ -146,6 +148,8 @@ impl AssetImportKind {
             Self::Sfx => "sfx",
             Self::Voice => "voice",
             Self::Font => "font",
+            Self::Movie => "movie",
+            Self::Psd => "psd",
         }
     }
 }
@@ -724,6 +728,171 @@ pub fn import_font(target_assets_root: &Path, source_path: &Path) -> Result<Impo
         asset_ids: vec![file_name.to_string()],
         written_files: written_files.into_iter().collect(),
         warnings: Vec::new(),
+    })
+}
+
+const VIDEO_EXTENSIONS: &[&str] = &["webm", "mkv", "webma", "mkva", "mp4", "mov", "m4v"];
+
+/// Import a movie descriptor (`.movie.hson` + referenced video file) OR a raw video file
+/// (`.webm`/`.mkv`/`.mp4`/`.mov`/`.m4v`). Non-standard videos play in real time via `wcodecs`
+/// hardware decoding during editing and automatically transcode to AV1+Opus via `ffmpeg` on HDP build.
+pub fn import_movie(target_assets_root: &Path, source_path: &Path) -> Result<ImportReport, String> {
+    ensure_source_file(source_path)?;
+    let target_movies_root = target_assets_root.join("movies");
+    let file_name = file_name_str(source_path)?;
+    let lower = file_name.to_ascii_lowercase();
+    let mut written_files = BTreeSet::<String>::new();
+    let mut warnings = Vec::new();
+
+    if lower.ends_with(".movie.hson") {
+        let raw = fs::read_to_string(source_path)
+            .map_err(|e| format!("Failed reading {}: {e}", source_path.display()))?;
+        let map = hson::from_str::<HsonMap>(&raw)
+            .map_err(|e| format!("Invalid HSON in {}: {e}", source_path.display()))?;
+        let movie_id = map_str(&map, "name")
+            .ok_or_else(|| format!("Movie descriptor `{file_name}` is missing `name`"))?;
+        let video_rel = map_str(&map, "video")
+            .ok_or_else(|| format!("Movie descriptor `{file_name}` is missing `video`"))?;
+        let src_dir = source_path
+            .parent()
+            .ok_or_else(|| "Movie descriptor has no parent directory".to_string())?;
+        let src_video = normalize_lexical(&src_dir.join(&video_rel));
+        if !src_video.is_file() {
+            return Err(format!(
+                "Movie descriptor `{file_name}` references missing video `{video_rel}` (resolved `{}`)",
+                src_video.display()
+            ));
+        }
+
+        let rel_sub = detect_source_subdir(source_path, &["movies"]).unwrap_or_default();
+        let dest_dir = if rel_sub.is_empty() {
+            target_movies_root
+        } else {
+            target_movies_root.join(rel_sub)
+        };
+        let dest_desc = dest_dir.join(file_name);
+        let dest_video = normalize_lexical(&dest_dir.join(&video_rel));
+        ensure_within_root(target_assets_root, &dest_video)?;
+
+        copy_file_checked(&src_video, &dest_video)?;
+        copy_file_checked(source_path, &dest_desc)?;
+        written_files.insert(rel_to_root(target_assets_root, &dest_video)?);
+        written_files.insert(rel_to_root(target_assets_root, &dest_desc)?);
+
+        inspect_imported_video_warning(&dest_video, &mut warnings);
+
+        return Ok(ImportReport {
+            kind: AssetImportKind::Movie,
+            asset_ids: vec![movie_id],
+            written_files: written_files.into_iter().collect(),
+            warnings,
+        });
+    }
+
+    if !has_extension_in(source_path, VIDEO_EXTENSIONS) {
+        return Err(format!(
+            "Unsupported video file `{file_name}` (expected .movie.hson, .webm, .mkv, .mp4, .mov, or .m4v)"
+        ));
+    }
+
+    let dest_video = target_movies_root.join(file_name);
+    copy_file_checked(source_path, &dest_video)?;
+    written_files.insert(rel_to_root(target_assets_root, &dest_video)?);
+
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("movie");
+    let slug = normalize_asset_slug(stem);
+    let movie_id = format!("movie/{slug}");
+    let desc_name = format!("{slug}.movie.hson");
+    let dest_desc = target_movies_root.join(&desc_name);
+    let desc_body = format!(
+        ".{{ name: \"{}\", video: \"{}\" }}\n",
+        escape_hson_str(&movie_id),
+        escape_hson_str(file_name)
+    );
+    write_text_checked(&dest_desc, &desc_body)?;
+    written_files.insert(rel_to_root(target_assets_root, &dest_desc)?);
+
+    inspect_imported_video_warning(&dest_video, &mut warnings);
+
+    Ok(ImportReport {
+        kind: AssetImportKind::Movie,
+        asset_ids: vec![movie_id],
+        written_files: written_files.into_iter().collect(),
+        warnings,
+    })
+}
+
+fn inspect_imported_video_warning(video_path: &Path, warnings: &mut Vec<String>) {
+    let ext = video_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mkv");
+    if let Ok(bytes) = fs::read(video_path) {
+        match hiraku_video::inspect_video_stream(hiraku_video::container::MediaBytes::new(bytes), ext) {
+            Ok(info) if !info.is_standard_hiraku => {
+                warnings.push(format!(
+                    "Non-standard video ({}/{}) will play via hardware wcodecs preview and auto-transcode to AV1+Opus WebM on HDP build.",
+                    info.video_codec,
+                    info.audio_codec.as_deref().unwrap_or("silent")
+                ));
+            }
+            Err(err) => {
+                warnings.push(format!("Video inspection warning: {err}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Import a Photoshop `.psd` file into `project/characters/` (when `as_character == true`) or
+/// `project/textures/`. Exported PNGs and `.hson` descriptors are generated into `temp/psd_cache/`
+/// when the project refreshes, and raw `.psd` files are automatically excluded from `.hdp` builds.
+pub fn import_psd(
+    target_assets_root: &Path,
+    source_path: &Path,
+    as_character: bool,
+) -> Result<ImportReport, String> {
+    ensure_source_file(source_path)?;
+    let file_name = file_name_str(source_path)?;
+    if !has_extension_in(source_path, &["psd"]) {
+        return Err(format!("Unsupported PSD file `{file_name}` (expected .psd)"));
+    }
+
+    // Validate PSD header/structure up front before copying.
+    let bytes = fs::read(source_path)
+        .map_err(|e| format!("Failed reading {}: {e}", source_path.display()))?;
+    let doc = crate::model::psd::parse_psd(&bytes)?;
+
+    let target_dirs = resolve_project_asset_dirs(target_assets_root);
+    let dest_dir = if as_character {
+        join_asset_dir(target_assets_root, &target_dirs.characters)
+    } else {
+        join_asset_dir(target_assets_root, &target_dirs.textures)
+    };
+    let dest_psd = dest_dir.join(file_name);
+    copy_file_checked(source_path, &dest_psd)?;
+
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("psd_asset");
+    let slug = normalize_asset_slug(stem);
+    let mut warnings = Vec::new();
+    warnings.push(format!(
+        "PSD {}x{} ({} layers) cached to temp/psd_cache/ (raw .psd excluded from HDP build).",
+        doc.width,
+        doc.height,
+        doc.layers.len()
+    ));
+
+    Ok(ImportReport {
+        kind: AssetImportKind::Psd,
+        asset_ids: vec![slug],
+        written_files: vec![rel_to_root(target_assets_root, &dest_psd)?],
+        warnings,
     })
 }
 

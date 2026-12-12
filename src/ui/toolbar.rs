@@ -78,15 +78,22 @@ pub struct PreviewLaunchRequest {
 
 pub struct ToolbarPlugin;
 
+#[derive(Resource, Default)]
+struct HdpBuildJob {
+    rx: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Result<crate::model::HdpBuildReport, String>>>>,
+}
+
 impl Plugin for ToolbarPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<PreviewLaunchRequest>()
             .init_resource::<RuntimeFeedbackTracker>()
+            .init_resource::<HdpBuildJob>()
             .add_systems(
                 Update,
                 (
                     handle_preview_launch_requests,
                     handle_toolbar_file_dialog_results,
+                    poll_hdp_build_job,
                     handle_editor_shortcuts,
                     sync_runtime_feedback,
                     sync_toolbar_labels,
@@ -373,6 +380,13 @@ pub fn toolbar_scene() -> impl Scene {
                 on(on_check_clicked)
                 --
                 @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Package, 14.0)} },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Build Release HDP Package (excludes PSD, transcodes videos via ffmpeg)")
+                on(on_build_hdp_clicked)
+                --
+                @FeathersToolButton {
                     @caption: bsn! {
                         @{icons::button_icon(Icon::Columns3, 14.0)}
                         LayoutButtonIcon
@@ -629,6 +643,95 @@ fn on_workspace_tab_pressed(
 
 fn on_check_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
     project.run_diagnostics();
+}
+
+fn on_build_hdp_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut build_job: ResMut<HdpBuildJob>,
+) {
+    if build_job.rx.is_some() {
+        project.log_warn("HDP build is already running in background...");
+        project.set_log_window_open(true);
+        return;
+    }
+    if project.has_unsaved_changes()
+        && let Err(err) = project.save_all_dirty()
+    {
+        project.log_error(format!("Save before HDP build failed: {err}"));
+        project.set_log_window_open(true);
+        return;
+    }
+    let project_root = project.root.clone();
+    let temp_dir = project.structure.temp_dir.clone();
+    let build_dir = project.structure.build_dir.clone();
+    let name = project.name.clone();
+
+    project.log_info(format!(
+        "Building release HDP package for \"{name}\" (excluding .psd, transcoding non-AV1 videos via ffmpeg)..."
+    ));
+    project.set_log_window_open(true);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    build_job.rx = Some(std::sync::Mutex::new(rx));
+    std::thread::spawn(move || {
+        let res = crate::model::build_hdp_package(
+            &project_root,
+            &temp_dir,
+            &build_dir,
+            &name,
+            &crate::model::HdpBuildOptions::default(),
+        );
+        let _ = tx.send(res);
+    });
+}
+
+fn poll_hdp_build_job(
+    mut build_job: ResMut<HdpBuildJob>,
+    mut project: ResMut<EditorProject>,
+) {
+    let result = {
+        let Some(rx_mutex) = build_job.rx.as_ref() else {
+            return;
+        };
+        let Ok(rx) = rx_mutex.lock() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("HDP build worker exited unexpectedly".to_string()))
+            }
+        }
+    };
+    let Some(res) = result else {
+        return;
+    };
+    build_job.rx = None;
+    match res {
+        Ok(report) => {
+            let kb = (report.archive_bytes as f64) / 1024.0;
+            project.log_info(format!(
+                "HDP build complete: {} ({} files, {:.1} KB, {} PSD excluded, {} PSD outputs packed, {} video(s) transcoded to AV1+Opus, {}ms)",
+                report.output_path.display(),
+                report.total_files,
+                kb,
+                report.excluded_psd_files.len(),
+                report.included_psd_outputs,
+                report.transcoded_videos.len(),
+                report.elapsed_ms,
+            ));
+            for warn in &report.warnings {
+                project.log_warn(warn.clone());
+            }
+        }
+        Err(err) => {
+            project.log_error(format!("HDP build failed: {err}"));
+        }
+    }
+    project.set_log_window_open(true);
+    project.bump();
 }
 
 fn on_layout_cycle_clicked(

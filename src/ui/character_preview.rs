@@ -375,11 +375,15 @@ impl CharacterPreviewState {
         }
     }
 
-    fn ensure_catalog(&mut self, asset_root: &Path) -> Result<&AuthoringPreviewCatalog, String> {
+    fn ensure_catalog(
+        &mut self,
+        asset_root: &Path,
+        overlay: &hiraku_engine::VfsOverlay,
+    ) -> Result<&AuthoringPreviewCatalog, String> {
         let needs_reload =
             self.catalog.is_none() || self.catalog_root.as_deref() != Some(asset_root);
         if needs_reload {
-            let loaded = AuthoringPreviewCatalog::load(asset_root)?;
+            let loaded = AuthoringPreviewCatalog::load_with_overlay(asset_root, overlay)?;
             self.catalog = Some(loaded);
             self.catalog_root = Some(asset_root.to_path_buf());
         }
@@ -1243,12 +1247,12 @@ fn on_import_character_clicked(
     mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
     file_dialog.write(OpenFileDialogRequest {
-        title: "Import Character (.char.hson)".to_string(),
+        title: "Import Character (.char.hson or .psd)".to_string(),
         mode: FileDialogMode::OpenFiles,
         initial_dir: None,
         filters: vec![FileDialogFilter::new(
-            "Hiraku Character (.char.hson)",
-            &["char.hson"],
+            "Hiraku Character (.char.hson, .psd)",
+            &["char.hson", "psd"],
         )],
         purpose: FileDialogPurpose::CharacterPreviewImport,
     });
@@ -1265,7 +1269,16 @@ fn handle_character_preview_file_dialog_results(
         }
         let mut imported_last: Option<String> = None;
         for file in &res.paths {
-            match import_character_bundle(&project.root, file) {
+            let import_res = if file
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("psd"))
+            {
+                crate::model::import_psd(&project.root, file, true)
+            } else {
+                import_character_bundle(&project.root, file)
+            };
+            match import_res {
                 Ok(report) => {
                     if let Some(id) = report.asset_ids.first().cloned() {
                         imported_last = Some(id);
@@ -1910,7 +1923,9 @@ fn sync_characters_workspace_ui(
     if let Some(char_id) = state.selected_character.clone() {
         let poses = state.selected_poses.clone();
         let backdrop = state.backdrop;
-        let catalog_res = state.ensure_catalog(&project.root).cloned();
+        let catalog_res = state
+            .ensure_catalog(&project.root, &project.psd_overlay)
+            .cloned();
         match catalog_res {
             Ok(catalog) => match catalog.compose_character(&char_id, &poses) {
                 Ok(spec) => {
@@ -2177,7 +2192,9 @@ fn sync_texture_lightbox_ui(
     if let Some(tex_id) = state.selected_texture.clone() {
         let backdrop = state.backdrop;
         state.texture_snippet = format_texture_hks_snippet(&tex_id);
-        let catalog_res = state.ensure_catalog(&project.root).cloned();
+        let catalog_res = state
+            .ensure_catalog(&project.root, &project.psd_overlay)
+            .cloned();
         match catalog_res {
             Ok(catalog) => match catalog.resolve_texture(&tex_id) {
                 Ok(spec) => {

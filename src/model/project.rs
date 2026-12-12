@@ -138,8 +138,26 @@ pub struct AssetCatalogIndex {
 }
 
 impl AssetCatalogIndex {
+    pub fn refresh_engine_catalog_with_overlay(
+        &mut self,
+        asset_root: &Path,
+        overlay: &hiraku_engine::VfsOverlay,
+    ) {
+        self.engine_catalog =
+            hiraku_engine::authoring::project_asset_catalog_with_overlay(asset_root, overlay);
+    }
+
     pub fn refresh_engine_catalog(&mut self, asset_root: &Path) {
         self.engine_catalog = hiraku_engine::authoring::project_asset_catalog(asset_root);
+    }
+
+    /// Returns `(movie_id, source_path)` pairs for all defined movies.
+    pub fn movie_candidates(&self) -> Vec<(String, String)> {
+        self.engine_catalog
+            .movies
+            .iter()
+            .map(|e| (e.id.clone(), e.source_path.clone()))
+            .collect()
     }
 
     /// Returns `(engine_id, source_path)` pairs for all defined textures.
@@ -385,6 +403,10 @@ pub struct EditorProject {
     pub preview_draft_revision: u64,
     /// Unsaved drafts recovered from `temp/drafts/` on project open (awaiting user restore/discard).
     pub pending_recovery_drafts: Option<DraftSnapshot>,
+    /// VFS redirect overlay pointing PSD-derived virtual paths to generated files inside `temp/psd_cache/`.
+    pub psd_overlay: hiraku_engine::VfsOverlay,
+    /// Relative paths of `.psd` source files discovered under `project/`.
+    pub psd_sources: Vec<String>,
     pub assets: AssetCatalogIndex,
     pub diagnostics: Vec<EditorDiagnostic>,
     pub logs: Vec<LogEntry>,
@@ -434,6 +456,10 @@ impl EditorProject {
             .startup
             .unwrap_or_else(|| "startup.hks".into());
 
+        let psd_sync = super::psd::sync_project_psd_caches(&root, &structure.temp_dir);
+        let psd_overlay = psd_sync.to_vfs_overlay();
+        let psd_sources = psd_sync.source_psds;
+
         let mut documents = BTreeMap::new();
         let mut assets = AssetCatalogIndex::default();
         collect_project_files(&root, &root, &mut documents, &mut assets);
@@ -442,7 +468,7 @@ impl EditorProject {
         assets.audio.sort();
         assets.fonts.sort();
         assets.ui_scripts.sort();
-        assets.refresh_engine_catalog(&root);
+        assets.refresh_engine_catalog_with_overlay(&root, &psd_overlay);
 
         // Restore previously open tabs from `temp/workspace.hson` when still valid;
         // otherwise open startup + first non-module story script.
@@ -580,6 +606,8 @@ impl EditorProject {
             draft_revision: 0,
             preview_draft_revision: 0,
             pending_recovery_drafts,
+            psd_overlay,
+            psd_sources,
             assets,
             diagnostics: Vec::new(),
             logs: vec![initial_log],
@@ -853,10 +881,11 @@ impl EditorProject {
         self.bump();
     }
 
-    /// Builds an in-memory `hiraku_engine::VfsOverlay` containing all unsaved/new scripts
-    /// and pending deletions so live preview runs directly against `project/` with zero disk I/O.
+    /// Builds an in-memory `hiraku_engine::VfsOverlay` containing PSD cache redirects,
+    /// unsaved/new scripts, and pending deletions so live preview runs directly against `project/`
+    /// with zero disk I/O to `project/`.
     pub fn build_vfs_overlay(&self) -> hiraku_engine::VfsOverlay {
-        let mut overlay = hiraku_engine::VfsOverlay::default();
+        let mut overlay = self.psd_overlay.clone();
         for (rel, doc) in &self.documents {
             if doc.dirty || !self.root.join(rel).is_file() {
                 overlay.insert_text(rel, doc.source.clone());
@@ -1807,8 +1836,13 @@ impl EditorProject {
         None
     }
 
-    /// Re-scans the project's asset files on disk and refreshes the engine-resolved asset catalog.
+    /// Re-scans the project's asset files on disk, refreshes `temp/psd_cache/`, and refreshes
+    /// the engine-resolved asset catalog.
     pub fn refresh_assets(&mut self) {
+        let psd_sync = super::psd::sync_project_psd_caches(&self.root, &self.structure.temp_dir);
+        self.psd_overlay = psd_sync.to_vfs_overlay();
+        self.psd_sources = psd_sync.source_psds;
+
         let mut assets = AssetCatalogIndex::default();
         collect_project_assets_only(&self.root, &self.root, &mut assets);
         assets.textures.sort();
@@ -1816,13 +1850,14 @@ impl EditorProject {
         assets.audio.sort();
         assets.fonts.sort();
         assets.ui_scripts.sort();
-        assets.refresh_engine_catalog(&self.root);
+        assets.refresh_engine_catalog_with_overlay(&self.root, &self.psd_overlay);
         self.assets = assets;
     }
 
     pub fn run_diagnostics(&mut self) {
         // Refresh the engine-resolved asset catalog so newly copied/edited descriptors are recognized.
-        self.assets.refresh_engine_catalog(&self.root);
+        self.assets
+            .refresh_engine_catalog_with_overlay(&self.root, &self.psd_overlay);
 
         let all_sources: Vec<ScriptSource> = self
             .documents
@@ -1869,7 +1904,11 @@ impl EditorProject {
             || !self.assets.engine_catalog.sfx.is_empty()
             || !self.assets.engine_catalog.voices.is_empty()
             || self.assets.engine_catalog.warnings.is_empty();
-        let preview_catalog = hiraku_engine::authoring::AuthoringPreviewCatalog::load(&self.root).ok();
+        let preview_catalog = hiraku_engine::authoring::AuthoringPreviewCatalog::load_with_overlay(
+            &self.root,
+            &self.psd_overlay,
+        )
+        .ok();
         let global_actor_bindings = self.collect_actor_bindings();
         let mut static_diags = Vec::new();
         for (path, doc) in &self.documents {
