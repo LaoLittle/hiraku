@@ -27,6 +27,7 @@ use bevy::{
     },
     image::{CompressedImageFormats, ImageSampler, ImageType},
     input::mouse::{MouseScrollUnit, MouseWheel},
+    input_focus::{FocusCause, InputFocus},
     picking::{cursor::EntityCursor, hover::HoverMap},
     prelude::*,
     text::{EditableText, FontSourceTemplate, TextEdit, TextEditChange},
@@ -134,9 +135,7 @@ impl HubState {
     pub fn open_new_modal(&mut self) {
         self.new_location = self.config.default_projects_dir.clone();
         self.new_canvas = self.config.default_canvas_size;
-        if self.new_name.trim().is_empty() {
-            self.new_name = "My Visual Novel".to_string();
-        }
+        self.new_name = next_available_project_name(&self.new_location, "My Visual Novel");
         self.status_message = None;
         self.new_modal_open = true;
         self.pending_name_seed = true;
@@ -843,13 +842,19 @@ fn new_project_modal_scene() -> impl Scene {
                 ]
                 --
                 // Error label (hidden unless non-empty)
-                Text("")
-                HubNewModalErrorLabel
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::REGULAR),
-                    font_size: FontSize::Px(11.5),
+                Node {
+                    width: percent(100),
+                    display: Display::None,
                 }
-                TextColor({colors::ERROR_RED})
+                HubNewModalErrorLabel
+                Children [
+                    Text("")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.5),
+                    }
+                    TextColor({colors::ERROR_RED})
+                ]
                 --
                 // Action footer
                 Node {
@@ -1020,9 +1025,12 @@ fn on_browse_new_location_clicked(_: On<Activate>, mut hub: ResMut<HubState>) {
     let mut dialog = rfd::FileDialog::new().set_title("Choose Parent Directory for New Project");
     if hub.new_location.is_dir() {
         dialog = dialog.set_directory(&hub.new_location);
+    } else if let Some(parent) = hub.new_location.parent().filter(|p| p.is_dir()) {
+        dialog = dialog.set_directory(parent);
     }
     if let Some(dir) = dialog.pick_folder() {
         hub.new_location = dir;
+        hub.status_message = None;
         hub.bump();
     }
 }
@@ -1042,10 +1050,9 @@ fn on_modal_resolution_press(
     }
 }
 
-fn on_confirm_create_project_clicked(
-    _: On<Activate>,
-    mut hub: ResMut<HubState>,
-    mut open_writer: MessageWriter<OpenProjectRequest>,
+fn create_new_project_from_hub(
+    hub: &mut HubState,
+    open_writer: &mut MessageWriter<OpenProjectRequest>,
 ) {
     let name = hub.new_name.trim().to_string();
     let location = hub.new_location.clone();
@@ -1067,6 +1074,14 @@ fn on_confirm_create_project_clicked(
             hub.set_error(err);
         }
     }
+}
+
+fn on_confirm_create_project_clicked(
+    _: On<Activate>,
+    mut hub: ResMut<HubState>,
+    mut open_writer: MessageWriter<OpenProjectRequest>,
+) {
+    create_new_project_from_hub(&mut hub, &mut open_writer);
 }
 
 fn on_project_row_press(
@@ -1332,15 +1347,17 @@ fn handle_return_to_hub_requests(
 
 fn seed_new_project_name_input(
     mut hub: ResMut<HubState>,
-    mut q_input: Query<&mut EditableText, With<HubNewNameInput>>,
+    mut focus: ResMut<InputFocus>,
+    mut q_input: Query<(Entity, &mut EditableText), With<HubNewNameInput>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if !hub.pending_name_seed || !hub.new_modal_open {
         return;
     }
-    if let Ok(mut editable) = q_input.single_mut() {
+    if let Ok((entity, mut editable)) = q_input.single_mut() {
         editable.queue_edit(TextEdit::SelectAll);
         editable.queue_edit(TextEdit::Insert(hub.new_name.clone().into()));
+        focus.set(entity, FocusCause::Navigated);
         hub.pending_name_seed = false;
         redraw.write(RequestRedraw);
     }
@@ -1353,6 +1370,7 @@ fn handle_hub_scroll_and_keys(
     hover_map: Res<HoverMap>,
     parents: Query<&ChildOf>,
     mut hub: ResMut<HubState>,
+    mut open_writer: MessageWriter<OpenProjectRequest>,
     mut q_scroll: Query<(Entity, &mut ScrollPosition, &ComputedNode), With<HubProjectsScrollArea>>,
     q_list: Query<&ComputedNode, With<HubProjectsListContainer>>,
 ) {
@@ -1360,11 +1378,17 @@ fn handle_hub_scroll_and_keys(
         wheel.clear();
         return;
     }
-    if hub.new_modal_open && keys.just_pressed(KeyCode::Escape) {
-        hub.new_modal_open = false;
-        hub.status_message = None;
-        hub.bump();
-        return;
+    if hub.new_modal_open {
+        if keys.just_pressed(KeyCode::Escape) {
+            hub.new_modal_open = false;
+            hub.status_message = None;
+            hub.bump();
+            return;
+        }
+        if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+            create_new_project_from_hub(&mut hub, &mut open_writer);
+            return;
+        }
     }
 
     let mut dy = 0.0f32;
@@ -1411,6 +1435,7 @@ struct HubRebuildQueries<'w, 's> {
             Without<HubNewProjectModal>,
             Without<HubStatusBanner>,
             Without<HubProjectsTableHeader>,
+            Without<HubNewModalErrorLabel>,
         ),
     >,
     q_settings_view: Query<
@@ -1423,6 +1448,7 @@ struct HubRebuildQueries<'w, 's> {
             Without<HubNewProjectModal>,
             Without<HubStatusBanner>,
             Without<HubProjectsTableHeader>,
+            Without<HubNewModalErrorLabel>,
         ),
     >,
     q_modal: Query<
@@ -1435,6 +1461,7 @@ struct HubRebuildQueries<'w, 's> {
             Without<HubSettingsView>,
             Without<HubStatusBanner>,
             Without<HubProjectsTableHeader>,
+            Without<HubNewModalErrorLabel>,
         ),
     >,
     q_banner: Query<
@@ -1452,6 +1479,7 @@ struct HubRebuildQueries<'w, 's> {
             Without<HubSettingsView>,
             Without<HubNewProjectModal>,
             Without<HubProjectsTableHeader>,
+            Without<HubNewModalErrorLabel>,
             Without<ModalResolutionChip>,
         ),
     >,
@@ -1465,6 +1493,7 @@ struct HubRebuildQueries<'w, 's> {
             Without<HubSettingsView>,
             Without<HubNewProjectModal>,
             Without<HubStatusBanner>,
+            Without<HubNewModalErrorLabel>,
         ),
     >,
     q_banner_lbl: Query<
@@ -1503,9 +1532,21 @@ struct HubRebuildQueries<'w, 's> {
     q_modal_err: Query<
         'w,
         's,
-        &'static mut Text,
+        (&'static mut Node, &'static Children),
         (
             With<HubNewModalErrorLabel>,
+            Without<HubProjectsView>,
+            Without<HubSettingsView>,
+            Without<HubNewProjectModal>,
+            Without<HubStatusBanner>,
+            Without<HubProjectsTableHeader>,
+        ),
+    >,
+    q_any_text: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
             Without<HubStatusBannerLabel>,
             Without<HubNewLocationLabel>,
             Without<HubNewPreviewLabel>,
@@ -1621,15 +1662,27 @@ fn rebuild_hub_on_change(
         if let Ok(mut preview_lbl) = ui.q_modal_preview.single_mut() {
             let slug = preview_slug(&hub.new_name);
             preview_lbl.0 = format!(
-                "{}/{slug}/\n  ├── project.hson   (editor metadata & graph layout)\n  ├── project/       (runtime assets & HDP root)\n  ├── temp/          (local session, gitignored)\n  └── build/         (exported HDP outputs, gitignored)",
-                hub.new_location.display()
+                "{}/{slug}/  ({} × {})\n  ├── project.hson   (editor metadata & graph layout)\n  ├── project/       (scripts, textures, characters, bgm, sfx, fonts, ui)\n  ├── temp/          (local session, gitignored)\n  └── build/         (exported HDP outputs, gitignored)",
+                hub.new_location.display(),
+                hub.new_canvas.0,
+                hub.new_canvas.1,
             );
         }
-        if let Ok(mut err_lbl) = ui.q_modal_err.single_mut() {
-            err_lbl.0 = match &hub.status_message {
+        if let Ok((mut err_node, children)) = ui.q_modal_err.single_mut() {
+            let msg = match &hub.status_message {
                 Some((true, msg)) => msg.clone(),
                 _ => String::new(),
             };
+            err_node.display = if msg.is_empty() {
+                Display::None
+            } else {
+                Display::Flex
+            };
+            for child in children.iter() {
+                if let Ok(mut err_lbl) = ui.q_any_text.get_mut(child) {
+                    err_lbl.0 = msg.clone();
+                }
+            }
         }
         for (&ModalResolutionChip(w, h), mut bg, mut border) in &mut ui.q_modal_chips {
             let active = hub.new_canvas == (w, h);
@@ -2327,6 +2380,25 @@ fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConf
     commands.entity(parent).add_child(about);
 }
 
+fn next_available_project_name(parent_dir: &Path, base_name: &str) -> String {
+    let base = base_name.trim();
+    let base = if base.is_empty() {
+        "My Visual Novel"
+    } else {
+        base
+    };
+    if !parent_dir.join(preview_slug(base)).exists() {
+        return base.to_string();
+    }
+    for idx in 2..=999 {
+        let candidate = format!("{base} {idx}");
+        if !parent_dir.join(preview_slug(&candidate)).exists() {
+            return candidate;
+        }
+    }
+    base.to_string()
+}
+
 fn preview_slug(name: &str) -> String {
     let mut out = String::new();
     for ch in name.trim().chars() {
@@ -2341,5 +2413,38 @@ fn preview_slug(name: &str) -> String {
         "hiraku_project".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_available_project_name_avoids_existing_folder_collisions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_start_screen_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        assert_eq!(
+            next_available_project_name(&tmp, "My Visual Novel"),
+            "My Visual Novel"
+        );
+        std::fs::create_dir_all(tmp.join("My_Visual_Novel")).unwrap();
+        assert_eq!(
+            next_available_project_name(&tmp, "My Visual Novel"),
+            "My Visual Novel 2"
+        );
+        std::fs::create_dir_all(tmp.join("My_Visual_Novel_2")).unwrap();
+        assert_eq!(
+            next_available_project_name(&tmp, "My Visual Novel"),
+            "My Visual Novel 3"
+        );
+        assert_eq!(preview_slug("星光物语 01"), "星光物语_01");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

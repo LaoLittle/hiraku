@@ -1,13 +1,19 @@
-//! Floating, draggable **Character & Asset Preview** panel (standing-art立绘 & texture previewer).
+//! Full-window **Characters** workspace tab (standing-art立绘 & pose editor) plus compact
+//! **Texture Preview Lightbox** invoked from the docked Asset Browser.
 //!
 //! Built with Bevy 0.20 `bsn!`, `bevy_feathers`, and `ImageNode`.
 //! - Uses `hiraku_engine::authoring::AuthoringPreviewCatalog` so pose composition (`basis`,
 //!   recursive `expressions`, slot overrides/clears, `offset`, `layer`, `mask`, `blend`, `color`,
 //!   and atlas `rect`) matches runtime rendering 1:1.
-//! - Supports stacking multiple `.pose(...)` layers in order, live CPU alpha/multiply/mask
-//!   compositing with bounded decoded-atlas caching, zoom/fit & backdrop controls,
-//!   live HKS snippet generation with Copy + Insert into Script, and standalone Texture/Background
-//!   previewing (invokable from the Asset Browser via `PreviewRequest`).
+//! - Left pane: Character roster (`+ Import`) + structured Expression/Pose Editor (category tabs,
+//!   ordered multi-pose stacking, remove/reset).
+//! - Center pane: Full-height interactive Standing-Art Preview canvas (Fit / Zoom / Click-Drag Pan,
+//!   Checker / Dark / Light backdrop, bounded LRU decoded-atlas cache).
+//! - Right pane: Resolved Active Layers inspector (`layer`, `slot`, `offset`, `texture_id`, blend/mask
+//!   badges) + live HKS Fluent Chain Builder (cross-module actor variable discovery, optional
+//!   `.at(...)` / `.scale(...)` / `.show()` toggles, Copy HKS & Insert into Story Script).
+//! - Compact Texture Preview Lightbox: pops open when `PreviewRequest::Texture` is emitted from
+//!   the docked Asset Browser without forcing a workspace tab switch.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -16,6 +22,7 @@ use std::sync::OnceLock;
 use bevy::{
     asset::RenderAssetUsages,
     clipboard::Clipboard,
+    ecs::system::SystemParam,
     feathers::{
         constants::{fonts, size},
         controls::{ButtonVariant, FeathersButton, FeathersToolButton},
@@ -29,7 +36,7 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     text::{EditableText, FontSourceTemplate},
     ui_widgets::Activate,
-    window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
+    window::{RequestRedraw, SystemCursorIcon},
 };
 use hiraku_engine::authoring::{
     AuthoringPreviewCatalog, CharacterPoseGroup, CharacterPreviewLayer, CharacterPreviewMask,
@@ -38,36 +45,33 @@ use hiraku_engine::authoring::{
 };
 
 use crate::icons::{self, Icon};
-use crate::layout::Tooltip;
-use crate::model::{CommandItem, EditorProject};
+use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
+use crate::model::{
+    CommandItem, EditorProject,
+    asset_import::{import_character_bundle, refresh_project_after_import},
+};
 use crate::theme::colors;
 
-const PREVIEW_WIN_W: f32 = 860.0;
-const PREVIEW_WIN_H: f32 = 620.0;
-const PREVIEW_STAGE_W: f32 = 430.0;
-const PREVIEW_STAGE_H: f32 = 470.0;
-const MAX_COMPOSITE_DIM: u32 = 1024;
+const MAX_COMPOSITE_DIM: u32 = 1400;
+const MAX_TEXTURE_LIGHTBOX_DIM: u32 = 1024;
 const MAX_CACHED_SOURCE_IMAGES: usize = 6;
+const LIGHTBOX_W: f32 = 680.0;
+const LIGHTBOX_H: f32 = 520.0;
+const LIGHTBOX_STAGE_W: f32 = 640.0;
+const LIGHTBOX_STAGE_H: f32 = 370.0;
 
-/// Cross-panel message allowing the toolbar or Asset Browser to open the Character & Asset Previewer.
+/// Cross-panel message allowing the docked Asset Browser or other views to request a preview.
 #[derive(Message, Clone, Debug)]
 pub enum PreviewRequest {
-    /// Open the previewer focused on a character ID with an optional initial pose stack.
+    /// Switch to the `Characters` workspace tab and focus a character with an optional pose stack.
     Character {
         character_id: String,
         poses: Vec<String>,
     },
-    /// Open the previewer focused on a texture/background/CG catalog ID.
+    /// Open the compact Texture Preview Lightbox for a background / CG / still texture ID.
     Texture { texture_id: String },
-    /// Toggle preview window visibility.
+    /// Toggle between the `Story` and `Characters` workspace tabs.
     Toggle,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PreviewMode {
-    #[default]
-    Character,
-    Texture,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,6 +96,102 @@ impl PreviewBackdrop {
             Self::Checker => "Checker",
             Self::Dark => "Dark",
             Self::Light => "Light",
+        }
+    }
+}
+
+/// Optional `.at(...)` placement preset for the live HKS fluent chain builder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HksPlacementPreset {
+    #[default]
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+impl HksPlacementPreset {
+    fn next(self) -> Self {
+        match self {
+            Self::None => Self::Center,
+            Self::Center => Self::Left,
+            Self::Left => Self::Right,
+            Self::Right => Self::None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "At: Off",
+            Self::Left => "At: .left",
+            Self::Center => "At: .center",
+            Self::Right => "At: .right",
+        }
+    }
+
+    fn hks_arg(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Left => Some(".left"),
+            Self::Center => Some(".center"),
+            Self::Right => Some(".right"),
+        }
+    }
+}
+
+/// Optional `.scale(...)` preset for the live HKS fluent chain builder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HksScalePreset {
+    #[default]
+    None,
+    S060,
+    S075,
+    S100,
+}
+
+impl HksScalePreset {
+    fn next(self) -> Self {
+        match self {
+            Self::None => Self::S060,
+            Self::S060 => Self::S075,
+            Self::S075 => Self::S100,
+            Self::S100 => Self::None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::None => "Scale: Off",
+            Self::S060 => "Scale: 0.6",
+            Self::S075 => "Scale: 0.75",
+            Self::S100 => "Scale: 1.0",
+        }
+    }
+
+    fn hks_value(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::S060 => Some("0.6"),
+            Self::S075 => Some("0.75"),
+            Self::S100 => Some("1.0"),
+        }
+    }
+}
+
+/// Configuration options for the live HKS fluent chain builder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HksChainOptions {
+    pub include_show: bool,
+    pub placement: HksPlacementPreset,
+    pub scale: HksScalePreset,
+}
+
+impl Default for HksChainOptions {
+    fn default() -> Self {
+        Self {
+            include_show: true,
+            placement: HksPlacementPreset::None,
+            scale: HksScalePreset::None,
         }
     }
 }
@@ -176,62 +276,85 @@ impl DecodedImageCache {
     }
 }
 
-/// Persistent editor state for the floating Character & Asset Preview window.
+/// Persistent editor state for the `Characters` workspace tab and the Texture Preview Lightbox.
 #[derive(Resource)]
 pub struct CharacterPreviewState {
-    pub open: bool,
-    pub mode: PreviewMode,
     pub selected_character: Option<String>,
     pub selected_poses: Vec<String>,
     pub selected_pose_category: String,
-    pub selected_texture: Option<String>,
     pub backdrop: PreviewBackdrop,
     pub fit_to_stage: bool,
     pub zoom: f32,
+    pub pan: Vec2,
+    pub chain_options: HksChainOptions,
     pub composite_handle: Option<Handle<Image>>,
     pub composite_size: UVec2,
     pub composite_source_size: UVec2,
     pub composite_layer_count: usize,
     pub status_message: Option<String>,
     pub current_snippet: String,
+
+    // Compact Texture Lightbox state (invoked by `PreviewRequest::Texture`)
+    pub texture_lightbox_open: bool,
+    pub selected_texture: Option<String>,
+    pub texture_handle: Option<Handle<Image>>,
+    pub texture_size: UVec2,
+    pub texture_source_size: UVec2,
+    pub texture_meta_path: String,
+    pub texture_snippet: String,
+    pub texture_error: Option<String>,
+
     catalog: Option<AuthoringPreviewCatalog>,
     catalog_root: Option<PathBuf>,
     image_cache: DecodedImageCache,
-    dragging: bool,
-    position: Option<Vec2>,
+    panning: bool,
     last_project_revision: u64,
+    last_stage_size: Vec2,
     ui_dirty: bool,
     render_dirty: bool,
+    lightbox_dirty: bool,
     copied_feedback_frames: u32,
+    lightbox_copied_frames: u32,
 }
 
 impl Default for CharacterPreviewState {
     fn default() -> Self {
         Self {
-            open: false,
-            mode: PreviewMode::Character,
             selected_character: None,
             selected_poses: Vec::new(),
             selected_pose_category: "All".to_string(),
-            selected_texture: None,
             backdrop: PreviewBackdrop::Checker,
             fit_to_stage: true,
             zoom: 1.0,
+            pan: Vec2::ZERO,
+            chain_options: HksChainOptions::default(),
             composite_handle: None,
             composite_size: UVec2::ZERO,
             composite_source_size: UVec2::ZERO,
             composite_layer_count: 0,
             status_message: None,
             current_snippet: String::new(),
+
+            texture_lightbox_open: false,
+            selected_texture: None,
+            texture_handle: None,
+            texture_size: UVec2::ZERO,
+            texture_source_size: UVec2::ZERO,
+            texture_meta_path: String::new(),
+            texture_snippet: String::new(),
+            texture_error: None,
+
             catalog: None,
             catalog_root: None,
             image_cache: DecodedImageCache::default(),
-            dragging: false,
-            position: None,
+            panning: false,
             last_project_revision: u64::MAX,
+            last_stage_size: Vec2::ZERO,
             ui_dirty: true,
             render_dirty: true,
+            lightbox_dirty: false,
             copied_feedback_frames: 0,
+            lightbox_copied_frames: 0,
         }
     }
 }
@@ -243,11 +366,14 @@ impl CharacterPreviewState {
         self.image_cache.clear();
         self.ui_dirty = true;
         self.render_dirty = true;
+        if self.texture_lightbox_open {
+            self.lightbox_dirty = true;
+        }
     }
 
     fn ensure_catalog(&mut self, asset_root: &Path) -> Result<&AuthoringPreviewCatalog, String> {
-        let needs_reload = self.catalog.is_none()
-            || self.catalog_root.as_deref() != Some(asset_root);
+        let needs_reload =
+            self.catalog.is_none() || self.catalog_root.as_deref() != Some(asset_root);
         if needs_reload {
             let loaded = AuthoringPreviewCatalog::load(asset_root)?;
             self.catalog = Some(loaded);
@@ -257,47 +383,57 @@ impl CharacterPreviewState {
     }
 }
 
-#[derive(Component, Default, Clone, Copy)]
-pub struct FloatingCharacterPreviewWindow;
+// ---------------------------------------------------------------------------
+// Marker Components
+// ---------------------------------------------------------------------------
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewWindowHeader;
+struct CharLeftScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewModeCharBtn;
+struct CharLeftBody;
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewModeTexBtn;
+struct CharStageViewport;
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewBackdropLabel;
+struct CharCanvasImage;
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewStageViewport;
+struct CharEmptyLabel;
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewCanvasImage;
+struct CharMetaLabel;
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewEmptyLabel;
+struct CharBackdropLabel;
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewMetaLabel;
+struct CharZoomLabel;
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewZoomLabel;
+struct CharLayersScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewSnippetLabel;
+struct CharLayersBody;
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewCopyBtnLabel;
+struct CharLayersHeaderLabel;
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewRightScrollArea;
+struct CharSnippetLabel;
 
 #[derive(Component, Default, Clone, Copy)]
-struct PreviewRightBody;
+struct CharCopyBtnLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CharOptShowLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CharOptAtLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CharOptScaleLabel;
 
 #[derive(Component, Clone)]
 struct SelectCharacterChip(String);
@@ -311,8 +447,27 @@ struct TogglePoseChip(String);
 #[derive(Component, Clone)]
 struct RemovePoseAtIndex(usize);
 
-#[derive(Component, Clone)]
-struct SelectTextureRow(String);
+// Compact Texture Lightbox markers
+#[derive(Component, Default, Clone, Copy)]
+pub struct TexturePreviewLightbox;
+
+#[derive(Component, Default, Clone, Copy)]
+struct LightboxTitleLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct LightboxMetaLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct LightboxImageNode;
+
+#[derive(Component, Default, Clone, Copy)]
+struct LightboxEmptyLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct LightboxSnippetLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct LightboxCopyBtnLabel;
 
 pub struct CharacterPreviewPlugin;
 
@@ -325,362 +480,99 @@ impl Plugin for CharacterPreviewPlugin {
                 (
                     consume_preview_requests,
                     handle_preview_shortcuts,
-                    handle_preview_drag_and_scroll,
-                    sync_character_preview_ui,
+                    handle_preview_pan_zoom_and_scroll,
+                    sync_characters_workspace_ui,
+                    sync_texture_lightbox_ui,
                 )
                     .chain(),
             );
     }
 }
 
-pub fn character_preview_overlay_scene() -> impl Scene {
+// ---------------------------------------------------------------------------
+// Full-Window Characters Workspace Tab Scene
+// ---------------------------------------------------------------------------
+
+pub fn characters_workspace_scene() -> impl Scene {
     bsn! {
         Node {
-            position_type: PositionType::Absolute,
-            right: px(28),
-            top: px(52),
-            width: px(PREVIEW_WIN_W),
-            height: px(PREVIEW_WIN_H),
-            display: Display::None,
-            flex_direction: FlexDirection::Column,
+            width: percent(100),
+            height: percent(100),
+            min_height: px(0),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
             align_items: AlignItems::Stretch,
-            border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(8)),
+            column_gap: px(6),
             overflow: Overflow::clip(),
         }
-        ZIndex(85)
-        FloatingCharacterPreviewWindow
-        BackgroundColor({colors::PANEL_BG.with_alpha(0.98)})
-        BorderColor::all(colors::ROW_SELECTED_BORDER.with_alpha(0.65))
-        Pickable::default()
-        on(on_window_absorb_press)
         Children [
-            // Draggable Header Bar
+            // =================================================================
+            // Left Pane: Character Roster (+ Import) & Expression / Pose Editor
+            // =================================================================
             Node {
-                width: percent(100),
-                height: px(36),
+                width: px(330),
                 flex_shrink: 0.0,
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                padding: UiRect::horizontal(px(10)),
-                column_gap: px(8),
-                border: UiRect::bottom(px(1)),
-            }
-            PreviewWindowHeader
-            BackgroundColor({colors::PANEL_HEADER_BG})
-            BorderColor::all(colors::PANEL_BORDER)
-            EntityCursor::System(SystemCursorIcon::Grab)
-            on(on_header_press)
-            Children [
-                Node {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: px(7),
-                }
-                Children [
-                    @{icons::icon(Icon::Sparkles, 14.0, colors::GRAPH_NODE_SELECTED_BORDER)}
-                    --
-                    Text("Character & Asset Preview")
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::BOLD),
-                        font_size: size::MEDIUM_FONT,
-                    }
-                    TextColor({colors::TEXT_PRIMARY})
-                    Pickable::IGNORE
-                    --
-                    Node {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
-                        column_gap: px(4),
-                        margin: UiRect::left(px(8)),
-                    }
-                    Children [
-                        Node {
-                            padding: UiRect::axes(px(8), px(4)),
-                            display: Display::Flex,
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            column_gap: px(5),
-                            border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(5)),
-                        }
-                        PreviewModeCharBtn
-                        BackgroundColor({colors::ROW_SELECTED_BG})
-                        BorderColor::all(colors::ROW_SELECTED_BORDER)
-                        EntityCursor::System(SystemCursorIcon::Pointer)
-                        Tooltip("Standing-Art Character Preview")
-                        on(on_mode_characters_press)
-                        Children [
-                            @{icons::icon(Icon::User, 12.5, colors::TEXT_PRIMARY)}
-                            --
-                            Text("Characters")
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::REGULAR),
-                                font_size: size::COMPACT_FONT,
-                            }
-                            TextColor({colors::TEXT_PRIMARY})
-                            Pickable::IGNORE
-                        ]
-                        --
-                        Node {
-                            padding: UiRect::axes(px(8), px(4)),
-                            display: Display::Flex,
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            column_gap: px(5),
-                            border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(5)),
-                        }
-                        PreviewModeTexBtn
-                        BackgroundColor({colors::GRAPH_PORT_BG})
-                        BorderColor::all(colors::PANEL_BORDER)
-                        EntityCursor::System(SystemCursorIcon::Pointer)
-                        Tooltip("Background & Texture Preview")
-                        on(on_mode_textures_press)
-                        Children [
-                            @{icons::icon(Icon::Image, 12.5, colors::TEXT_MUTED)}
-                            --
-                            Text("Textures")
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::REGULAR),
-                                font_size: size::COMPACT_FONT,
-                            }
-                            TextColor({colors::TEXT_PRIMARY})
-                            Pickable::IGNORE
-                        ]
-                    ]
-                ]
-                --
-                Node {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: px(4),
-                }
-                Children [
-                    @FeathersToolButton {
-                        @caption: bsn_list! {
-                            @{icons::button_icon(Icon::LayoutGrid, 12.5)}
-                            --
-                            Node { margin: UiRect::left(px(4)) }
-                            @caption("Checker")
-                            PreviewBackdropLabel
-                        },
-                        @variant: ButtonVariant::Plain,
-                    }
-                    Tooltip("Cycle Backdrop (Checker / Dark / Light)")
-                    on(on_cycle_backdrop)
-                    --
-                    @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::RotateCcw, 13.0)} },
-                        @variant: ButtonVariant::Plain,
-                    }
-                    Tooltip("Reload Assets from Disk")
-                    on(on_reload_catalog)
-                    --
-                    @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::X, 13.5)} },
-                        @variant: ButtonVariant::Plain,
-                    }
-                    Tooltip("Close (Esc)")
-                    on(on_close_preview)
-                ]
-            ]
-            --
-            // Main 2-column content area
-            Node {
-                width: percent(100),
-                flex_grow: 1.0,
-                flex_basis: px(0),
+                height: percent(100),
                 min_height: px(0),
                 display: Display::Flex,
-                flex_direction: FlexDirection::Row,
+                flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Stretch,
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(6)),
+                overflow: Overflow::clip(),
             }
+            BackgroundColor({colors::PANEL_BG})
+            BorderColor::all(colors::PANEL_BORDER)
             Children [
-                // Left column: Preview Stage + Zoom Controls + HKS Snippet Bar
                 Node {
-                    width: px(452),
+                    width: percent(100),
+                    height: px(34),
                     flex_shrink: 0.0,
-                    height: percent(100),
                     display: Display::Flex,
-                    flex_direction: FlexDirection::Column,
-                    align_items: AlignItems::Stretch,
-                    border: UiRect::right(px(1)),
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect::horizontal(px(10)),
+                    border: UiRect::bottom(px(1)),
                 }
+                BackgroundColor({colors::PANEL_HEADER_BG})
                 BorderColor::all(colors::PANEL_BORDER)
                 Children [
-                    // Image stage container
                     Node {
-                        width: percent(100),
-                        flex_grow: 1.0,
-                        flex_basis: px(0),
-                        min_height: px(0),
-                        display: Display::Flex,
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        overflow: Overflow::clip(),
-                        padding: UiRect::all(px(10)),
-                    }
-                    PreviewStageViewport
-                    BackgroundColor({colors::WORKSPACE_BG})
-                    Pickable::default()
-                    Children [
-                        Node {
-                            width: px(0),
-                            height: px(0),
-                            display: Display::None,
-                        }
-                        ImageNode::default()
-                        PreviewCanvasImage
-                        Pickable::IGNORE
-                        --
-                        Text("Select a character or texture to preview.")
-                        PreviewEmptyLabel
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::REGULAR),
-                            font_size: size::COMPACT_FONT,
-                        }
-                        TextColor({colors::TEXT_MUTED})
-                        Pickable::IGNORE
-                    ]
-                    --
-                    // Zoom & Metadata bar
-                    Node {
-                        width: percent(100),
-                        height: px(30),
-                        flex_shrink: 0.0,
                         display: Display::Flex,
                         flex_direction: FlexDirection::Row,
                         align_items: AlignItems::Center,
-                        justify_content: JustifyContent::SpaceBetween,
-                        padding: UiRect::horizontal(px(10)),
-                        border: UiRect::top(px(1)),
+                        column_gap: px(6),
                     }
-                    BackgroundColor({colors::PANEL_HEADER_BG})
-                    BorderColor::all(colors::PANEL_BORDER)
                     Children [
-                        Text("No asset loaded")
-                        PreviewMetaLabel
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(10.5),
-                        }
-                        TextColor({colors::TEXT_MUTED})
-                        Pickable::IGNORE
+                        @{icons::icon(Icon::User, 13.5, colors::GRAPH_NODE_SELECTED_BORDER)}
                         --
-                        Node {
-                            display: Display::Flex,
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            column_gap: px(3),
+                        Text("Characters & Poses")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: size::COMPACT_FONT,
                         }
-                        Children [
-                            @FeathersToolButton {
-                                @caption: bsn! { @{icons::button_icon(Icon::ZoomOut, 12.5)} },
-                                @variant: ButtonVariant::Plain,
-                            }
-                            Tooltip("Zoom Out")
-                            on(on_zoom_out)
-                            --
-                            @FeathersToolButton {
-                                @caption: bsn! {
-                                    @caption("Fit")
-                                    PreviewZoomLabel
-                                },
-                                @variant: ButtonVariant::Plain,
-                            }
-                            Tooltip("Reset Zoom to Fit")
-                            on(on_zoom_fit)
-                            --
-                            @FeathersToolButton {
-                                @caption: bsn! { @{icons::button_icon(Icon::ZoomIn, 12.5)} },
-                                @variant: ButtonVariant::Plain,
-                            }
-                            Tooltip("Zoom In")
-                            on(on_zoom_in)
-                        ]
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
                     ]
                     --
-                    // Live HKS Snippet + Copy / Insert into Script bar
-                    Node {
-                        width: percent(100),
-                        flex_shrink: 0.0,
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Column,
-                        padding: UiRect::all(px(10)),
-                        row_gap: px(7),
-                        border: UiRect::top(px(1)),
-                    }
-                    BackgroundColor({colors::TOOLBAR_BG})
-                    BorderColor::all(colors::PANEL_BORDER)
-                    Children [
-                        Node {
-                            width: percent(100),
-                            padding: UiRect::axes(px(8), px(6)),
-                            border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(4)),
-                            overflow: Overflow::clip(),
-                        }
-                        BackgroundColor({colors::WORKSPACE_BG})
-                        BorderColor::all(colors::PANEL_BORDER)
-                        Children [
-                            Text("// Select an asset to generate HKS")
-                            PreviewSnippetLabel
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::MONO),
-                                font_size: FontSize::Px(11.0),
-                            }
-                            TextColor({colors::CALL_CYAN})
-                        ]
-                        --
-                        Node {
-                            width: percent(100),
-                            display: Display::Flex,
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            justify_content: JustifyContent::FlexEnd,
-                            column_gap: px(6),
-                        }
-                        Children [
-                            @FeathersButton {
-                                @caption: bsn_list! {
-                                    @{icons::button_icon(Icon::Copy, 12.5)}
-                                    --
-                                    Node { margin: UiRect::left(px(5)) }
-                                    @caption("Copy HKS")
-                                    PreviewCopyBtnLabel
-                                },
-                                @variant: ButtonVariant::Normal,
-                            }
-                            Tooltip("Copy HKS snippet to clipboard")
-                            on(on_copy_snippet)
+                    @FeathersToolButton {
+                        @caption: bsn_list! {
+                            @{icons::button_icon(Icon::Plus, 12.5)}
                             --
-                            @FeathersButton {
-                                @caption: bsn_list! {
-                                    @{icons::button_icon(Icon::Plus, 12.5)}
-                                    --
-                                    Node { margin: UiRect::left(px(5)) }
-                                    @caption("Insert into Script")
-                                },
-                                @variant: ButtonVariant::Primary,
-                            }
-                            Tooltip("Insert HKS snippet after the selected command")
-                            on(on_insert_snippet)
-                        ]
-                    ]
+                            Node { margin: UiRect::left(px(4)) }
+                            @caption("Import")
+                        },
+                        @variant: ButtonVariant::Normal,
+                    }
+                    Tooltip("Import .char.hson character bundle")
+                    on(on_import_character_clicked)
                 ]
                 --
-                // Right column: Scrollable Character / Pose / Texture selector controls
                 Node {
+                    width: percent(100),
                     flex_grow: 1.0,
                     flex_basis: px(0),
-                    min_width: px(0),
-                    height: percent(100),
                     min_height: px(0),
                     display: Display::Flex,
                     flex_direction: FlexDirection::Column,
@@ -690,7 +582,7 @@ pub fn character_preview_overlay_scene() -> impl Scene {
                     },
                     padding: UiRect::all(px(10)),
                 }
-                PreviewRightScrollArea
+                CharLeftScrollArea
                 ScrollPosition::default()
                 Pickable::default()
                 Children [
@@ -701,7 +593,346 @@ pub fn character_preview_overlay_scene() -> impl Scene {
                         flex_direction: FlexDirection::Column,
                         row_gap: px(10),
                     }
-                    PreviewRightBody
+                    CharLeftBody
+                ]
+            ]
+            --
+            // =================================================================
+            // Center Pane: Large Interactive Standing-Art Canvas
+            // =================================================================
+            Node {
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_width: px(300),
+                height: percent(100),
+                min_height: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Stretch,
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(6)),
+                overflow: Overflow::clip(),
+            }
+            BackgroundColor({colors::PANEL_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                // Canvas top bar: character metadata + backdrop/zoom/reload controls
+                Node {
+                    width: percent(100),
+                    height: px(34),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect::horizontal(px(10)),
+                    column_gap: px(8),
+                    border: UiRect::bottom(px(1)),
+                }
+                BackgroundColor({colors::PANEL_HEADER_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(7),
+                        overflow: Overflow::clip(),
+                    }
+                    Children [
+                        @{icons::icon(Icon::Sparkles, 13.5, colors::GRAPH_NODE_SELECTED_BORDER)}
+                        --
+                        Text("Standing-Art Canvas")
+                        CharMetaLabel
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                        flex_shrink: 0.0,
+                    }
+                    Children [
+                        @FeathersToolButton {
+                            @caption: bsn_list! {
+                                @{icons::button_icon(Icon::LayoutGrid, 12.5)}
+                                --
+                                Node { margin: UiRect::left(px(4)) }
+                                @caption("Checker")
+                                CharBackdropLabel
+                            },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        Tooltip("Cycle Backdrop (Checker / Dark / Light)")
+                        on(on_cycle_backdrop)
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn! { @{icons::button_icon(Icon::ZoomOut, 12.5)} },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        Tooltip("Zoom Out")
+                        on(on_zoom_out)
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn! {
+                                @caption("Fit")
+                                CharZoomLabel
+                            },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        Tooltip("Reset Zoom & Pan to Fit")
+                        on(on_zoom_fit)
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn! { @{icons::button_icon(Icon::ZoomIn, 12.5)} },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        Tooltip("Zoom In")
+                        on(on_zoom_in)
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn! { @{icons::button_icon(Icon::RotateCcw, 12.5)} },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        Tooltip("Reload Character Assets from Disk")
+                        on(on_reload_catalog)
+                    ]
+                ]
+                --
+                // Interactive pan/zoom canvas stage
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_height: px(0),
+                    display: Display::Flex,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    overflow: Overflow::clip(),
+                    padding: UiRect::all(px(14)),
+                }
+                CharStageViewport
+                BackgroundColor({colors::WORKSPACE_BG})
+                EntityCursor::System(SystemCursorIcon::Grab)
+                Pickable::default()
+                on(on_stage_pan_press)
+                Children [
+                    Node {
+                        width: px(0),
+                        height: px(0),
+                        display: Display::None,
+                    }
+                    ImageNode::default()
+                    CharCanvasImage
+                    Pickable::IGNORE
+                    --
+                    Text("No characters in project. Click + Import to add a .char.hson bundle.")
+                    CharEmptyLabel
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: size::COMPACT_FONT,
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    Pickable::IGNORE
+                ]
+            ]
+            --
+            // =================================================================
+            // Right Pane: Resolved Active Layers Inspector & HKS Chain Builder
+            // =================================================================
+            Node {
+                width: px(340),
+                flex_shrink: 0.0,
+                height: percent(100),
+                min_height: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Stretch,
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(6)),
+                overflow: Overflow::clip(),
+            }
+            BackgroundColor({colors::PANEL_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                // Resolved Layers header
+                Node {
+                    width: percent(100),
+                    height: px(34),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::horizontal(px(10)),
+                    column_gap: px(6),
+                    border: UiRect::bottom(px(1)),
+                }
+                BackgroundColor({colors::PANEL_HEADER_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    @{icons::icon(Icon::Layers, 13.5, colors::CALL_CYAN)}
+                    --
+                    Text("Resolved Active Layers (0)")
+                    CharLayersHeaderLabel
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: size::COMPACT_FONT,
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+                --
+                // Scrollable resolved layer stack
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_height: px(0),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    overflow: Overflow {
+                        x: OverflowAxis::Clip,
+                        y: OverflowAxis::Scroll,
+                    },
+                    padding: UiRect::all(px(8)),
+                }
+                CharLayersScrollArea
+                ScrollPosition::default()
+                Pickable::default()
+                Children [
+                    Node {
+                        width: percent(100),
+                        flex_shrink: 0.0,
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(5),
+                    }
+                    CharLayersBody
+                ]
+                --
+                // Live HKS Fluent Chain Builder
+                Node {
+                    width: percent(100),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(px(10)),
+                    row_gap: px(8),
+                    border: UiRect::top(px(1)),
+                }
+                BackgroundColor({colors::TOOLBAR_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    Text("LIVE HKS FLUENT CHAIN")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    // Chain modifier toggles (.show, .at, .scale)
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: px(5),
+                        row_gap: px(5),
+                    }
+                    Children [
+                        @FeathersToolButton {
+                            @caption: bsn! {
+                                @caption(".show(): On")
+                                CharOptShowLabel
+                            },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        Tooltip("Toggle appending .show() to the HKS snippet")
+                        on(on_toggle_opt_show)
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn! {
+                                @caption("At: Off")
+                                CharOptAtLabel
+                            },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        Tooltip("Cycle .at(...) placement preset")
+                        on(on_cycle_opt_at)
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn! {
+                                @caption("Scale: Off")
+                                CharOptScaleLabel
+                            },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        Tooltip("Cycle .scale(...) preset")
+                        on(on_cycle_opt_scale)
+                    ]
+                    --
+                    // Monospace HKS readout
+                    Node {
+                        width: percent(100),
+                        padding: UiRect::axes(px(8), px(7)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                        overflow: Overflow::clip(),
+                    }
+                    BackgroundColor({colors::WORKSPACE_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        Text("// Select a character to build HKS")
+                        CharSnippetLabel
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({colors::CALL_CYAN})
+                    ]
+                    --
+                    // Copy & Insert actions
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::FlexEnd,
+                        column_gap: px(6),
+                    }
+                    Children [
+                        @FeathersButton {
+                            @caption: bsn_list! {
+                                @{icons::button_icon(Icon::Copy, 12.5)}
+                                --
+                                Node { margin: UiRect::left(px(5)) }
+                                @caption("Copy HKS")
+                                CharCopyBtnLabel
+                            },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        Tooltip("Copy HKS snippet to clipboard")
+                        on(on_copy_char_snippet)
+                        --
+                        @FeathersButton {
+                            @caption: bsn_list! {
+                                @{icons::button_icon(Icon::Plus, 12.5)}
+                                --
+                                Node { margin: UiRect::left(px(5)) }
+                                @caption("Insert into Story Script")
+                            },
+                            @variant: ButtonVariant::Primary,
+                        }
+                        Tooltip("Insert HKS chain after the selected command in the active script")
+                        on(on_insert_char_snippet)
+                    ]
                 ]
             ]
         ]
@@ -709,60 +940,250 @@ pub fn character_preview_overlay_scene() -> impl Scene {
 }
 
 // ---------------------------------------------------------------------------
-// Pointer / Button Observers
+// Compact Texture Preview Lightbox Scene (for PreviewRequest::Texture)
 // ---------------------------------------------------------------------------
 
-fn on_window_absorb_press(mut press: On<PointerPress>) {
-    press.propagate(false);
-}
-
-fn on_header_press(mut press: On<PointerPress>, mut state: ResMut<CharacterPreviewState>) {
-    press.propagate(false);
-    if press.button != PointerButton::Primary {
-        return;
+pub fn texture_preview_lightbox_scene() -> impl Scene {
+    bsn! {
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            top: px(0),
+            width: percent(100),
+            height: percent(100),
+            display: Display::None,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+        }
+        ZIndex(95)
+        TexturePreviewLightbox
+        BackgroundColor({Color::srgba(0.03, 0.035, 0.045, 0.68)})
+        Pickable::default()
+        on(on_lightbox_backdrop_press)
+        Children [
+            Node {
+                width: px(LIGHTBOX_W),
+                height: px(LIGHTBOX_H),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Stretch,
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(8)),
+                overflow: Overflow::clip(),
+            }
+            BackgroundColor({colors::PANEL_BG})
+            BorderColor::all(colors::ROW_SELECTED_BORDER.with_alpha(0.75))
+            Pickable::default()
+            on(on_absorb_press)
+            Children [
+                // Header
+                Node {
+                    width: percent(100),
+                    height: px(34),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect::horizontal(px(10)),
+                    border: UiRect::bottom(px(1)),
+                }
+                BackgroundColor({colors::PANEL_HEADER_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(7),
+                    }
+                    Children [
+                        @{icons::icon(Icon::Image, 13.5, colors::PAUSE_AMBER)}
+                        --
+                        Text("Texture Preview")
+                        LightboxTitleLabel
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                    }
+                    Children [
+                        @FeathersToolButton {
+                            @caption: bsn! { @{icons::button_icon(Icon::LayoutGrid, 12.5)} },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        Tooltip("Cycle Backdrop (Checker / Dark / Light)")
+                        on(on_cycle_backdrop)
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn! { @{icons::button_icon(Icon::X, 13.5)} },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        Tooltip("Close Texture Preview (Esc)")
+                        on(on_close_lightbox)
+                    ]
+                ]
+                --
+                // Image stage
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_height: px(0),
+                    display: Display::Flex,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::all(px(10)),
+                    overflow: Overflow::clip(),
+                }
+                BackgroundColor({colors::WORKSPACE_BG})
+                Children [
+                    Node {
+                        width: px(0),
+                        height: px(0),
+                        display: Display::None,
+                    }
+                    ImageNode::default()
+                    LightboxImageNode
+                    Pickable::IGNORE
+                    --
+                    Text("Loading texture...")
+                    LightboxEmptyLabel
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: size::COMPACT_FONT,
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    Pickable::IGNORE
+                ]
+                --
+                // Footer with path/dimensions + Copy/Insert HKS
+                Node {
+                    width: percent(100),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(px(10)),
+                    row_gap: px(6),
+                    border: UiRect::top(px(1)),
+                }
+                BackgroundColor({colors::TOOLBAR_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    Text("")
+                    LightboxMetaLabel
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        column_gap: px(8),
+                    }
+                    Children [
+                        Node {
+                            flex_grow: 1.0,
+                            min_width: px(0),
+                            padding: UiRect::axes(px(8), px(5)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                            overflow: Overflow::clip(),
+                        }
+                        BackgroundColor({colors::WORKSPACE_BG})
+                        BorderColor::all(colors::PANEL_BORDER)
+                        Children [
+                            Text("")
+                            LightboxSnippetLabel
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(11.0),
+                            }
+                            TextColor({colors::CALL_CYAN})
+                        ]
+                        --
+                        @FeathersButton {
+                            @caption: bsn_list! {
+                                @{icons::button_icon(Icon::Copy, 12.5)}
+                                --
+                                Node { margin: UiRect::left(px(5)) }
+                                @caption("Copy HKS")
+                                LightboxCopyBtnLabel
+                            },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        on(on_copy_lightbox_snippet)
+                        --
+                        @FeathersButton {
+                            @caption: bsn_list! {
+                                @{icons::button_icon(Icon::Plus, 12.5)}
+                                --
+                                Node { margin: UiRect::left(px(5)) }
+                                @caption("Insert")
+                            },
+                            @variant: ButtonVariant::Primary,
+                        }
+                        on(on_insert_lightbox_snippet)
+                    ]
+                ]
+            ]
+        ]
     }
-    state.dragging = true;
 }
 
-fn on_close_preview(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
-    state.open = false;
-    state.ui_dirty = true;
+// ---------------------------------------------------------------------------
+// Observers
+// ---------------------------------------------------------------------------
+
+fn on_absorb_press(mut press: On<PointerPress>) {
+    press.propagate(false);
 }
 
-fn on_mode_characters_press(
+fn on_lightbox_backdrop_press(
     mut press: On<PointerPress>,
     mut state: ResMut<CharacterPreviewState>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
     press.propagate(false);
-    if state.mode != PreviewMode::Character {
-        state.mode = PreviewMode::Character;
-        state.ui_dirty = true;
-        state.render_dirty = true;
+    if press.button == PointerButton::Primary {
+        state.texture_lightbox_open = false;
+        state.lightbox_dirty = true;
     }
 }
 
-fn on_mode_textures_press(
-    mut press: On<PointerPress>,
-    mut state: ResMut<CharacterPreviewState>,
-) {
+fn on_close_lightbox(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
+    state.texture_lightbox_open = false;
+    state.lightbox_dirty = true;
+}
+
+fn on_stage_pan_press(mut press: On<PointerPress>, mut state: ResMut<CharacterPreviewState>) {
     if press.button != PointerButton::Primary {
         return;
     }
+    state.panning = true;
     press.propagate(false);
-    if state.mode != PreviewMode::Texture {
-        state.mode = PreviewMode::Texture;
-        state.ui_dirty = true;
-        state.render_dirty = true;
-    }
 }
 
 fn on_cycle_backdrop(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
     state.backdrop = state.backdrop.next();
     state.ui_dirty = true;
     state.render_dirty = true;
+    if state.texture_lightbox_open {
+        state.lightbox_dirty = true;
+    }
 }
 
 fn on_reload_catalog(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
@@ -771,19 +1192,20 @@ fn on_reload_catalog(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) 
 
 fn on_zoom_out(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
     state.fit_to_stage = false;
-    state.zoom = (state.zoom / 1.25).clamp(0.25, 3.0);
+    state.zoom = (state.zoom / 1.25).clamp(0.25, 4.0);
     state.ui_dirty = true;
 }
 
 fn on_zoom_in(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
     state.fit_to_stage = false;
-    state.zoom = (state.zoom * 1.25).clamp(0.25, 3.0);
+    state.zoom = (state.zoom * 1.25).clamp(0.25, 4.0);
     state.ui_dirty = true;
 }
 
 fn on_zoom_fit(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
     state.fit_to_stage = true;
     state.zoom = 1.0;
+    state.pan = Vec2::ZERO;
     state.ui_dirty = true;
 }
 
@@ -792,6 +1214,55 @@ fn on_reset_poses(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
         state.selected_poses.clear();
         state.ui_dirty = true;
         state.render_dirty = true;
+    }
+}
+
+fn on_toggle_opt_show(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
+    state.chain_options.include_show = !state.chain_options.include_show;
+    state.ui_dirty = true;
+}
+
+fn on_cycle_opt_at(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
+    state.chain_options.placement = state.chain_options.placement.next();
+    state.ui_dirty = true;
+}
+
+fn on_cycle_opt_scale(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
+    state.chain_options.scale = state.chain_options.scale.next();
+    state.ui_dirty = true;
+}
+
+fn on_import_character_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<CharacterPreviewState>,
+) {
+    let picked = rfd::FileDialog::new()
+        .set_title("Import Character (.char.hson)")
+        .add_filter("Hiraku Character", &["hson"])
+        .pick_files();
+    let Some(files) = picked else {
+        return;
+    };
+    let mut imported_last: Option<String> = None;
+    for file in files {
+        match import_character_bundle(&project.root, &file) {
+            Ok(report) => {
+                if let Some(id) = report.asset_ids.first().cloned() {
+                    imported_last = Some(id);
+                }
+                refresh_project_after_import(&mut project, &report);
+            }
+            Err(err) => {
+                project.log_error(format!("Character import failed: {err}"));
+            }
+        }
+    }
+    state.invalidate_catalog();
+    if let Some(id) = imported_last {
+        state.selected_character = Some(id);
+        state.selected_poses.clear();
+        state.selected_pose_category = "All".to_string();
     }
 }
 
@@ -808,6 +1279,9 @@ fn on_select_character_press(
             state.selected_character = Some(chip.0.clone());
             state.selected_poses.clear();
             state.selected_pose_category = "All".to_string();
+            state.pan = Vec2::ZERO;
+            state.fit_to_stage = true;
+            state.zoom = 1.0;
             state.ui_dirty = true;
             state.render_dirty = true;
         }
@@ -870,41 +1344,21 @@ fn on_remove_pose_chip_press(
     }
 }
 
-fn on_select_texture_press(
-    mut press: On<PointerPress>,
-    rows: Query<&SelectTextureRow>,
-    mut state: ResMut<CharacterPreviewState>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
+fn copy_snippet_to_clipboard(
+    snippet: &str,
+    project: &mut EditorProject,
+    clipboard: Option<&mut Clipboard>,
+) -> bool {
+    let trimmed = snippet.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        project.log_warn("Nothing to copy from preview");
+        return false;
     }
-    if let Ok(row) = rows.get(press.event_target()) {
-        if state.selected_texture.as_deref() != Some(row.0.as_str()) {
-            state.selected_texture = Some(row.0.clone());
-            state.ui_dirty = true;
-            state.render_dirty = true;
-        }
-        press.propagate(false);
-    }
-}
-
-fn on_copy_snippet(
-    _: On<Activate>,
-    mut state: ResMut<CharacterPreviewState>,
-    mut project: ResMut<EditorProject>,
-    mut clipboard: Option<ResMut<Clipboard>>,
-) {
-    let snippet = state.current_snippet.trim().to_string();
-    if snippet.is_empty() || snippet.starts_with("//") {
-        project.log_warn("Nothing to copy from Character & Asset Preview");
-        return;
-    }
-    if let Some(cb) = clipboard.as_deref_mut() {
-        match cb.set_text(snippet.clone()) {
+    if let Some(cb) = clipboard {
+        match cb.set_text(trimmed.to_string()) {
             Ok(()) => {
-                state.copied_feedback_frames = 90;
-                state.ui_dirty = true;
-                project.log_info(format!("Copied HKS snippet: {snippet}"));
+                project.log_info(format!("Copied HKS snippet: {trimmed}"));
+                return true;
             }
             Err(err) => {
                 project.log_warn(format!("Failed to copy HKS snippet to clipboard: {err}"));
@@ -913,20 +1367,17 @@ fn on_copy_snippet(
     } else {
         project.log_warn("Clipboard resource unavailable in this environment");
     }
+    false
 }
 
-fn on_insert_snippet(
-    _: On<Activate>,
-    state: Res<CharacterPreviewState>,
-    mut project: ResMut<EditorProject>,
-) {
-    let snippet = state.current_snippet.trim();
-    if snippet.is_empty() || snippet.starts_with("//") {
+fn insert_snippet_into_active_script(snippet: &str, project: &mut EditorProject) {
+    let trimmed = snippet.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
         project.log_warn("Select a character or texture before inserting into script");
         return;
     }
     let Some(path) = project.active_tab.clone() else {
-        project.log_warn("Open a script tab before inserting a preview snippet");
+        project.log_warn("Open a script tab in the Story workspace before inserting a snippet");
         return;
     };
     let sel = project.selected_command;
@@ -935,7 +1386,7 @@ fn on_insert_snippet(
             return;
         };
         let after = sel.and_then(|i| doc.commands.get(i));
-        insert_raw_snippet_after(&doc.source, after, snippet)
+        insert_raw_snippet_after(&doc.source, after, trimmed)
     };
     project.replace_active_source(next_source);
     let next_sel = project.documents.get(&path).and_then(|doc| {
@@ -947,7 +1398,47 @@ fn on_insert_snippet(
     if next_sel.is_some() {
         project.select_command(next_sel);
     }
-    project.log_info(format!("Inserted `{snippet}` into {path}"));
+    project.log_info(format!("Inserted `{trimmed}` into {path}"));
+}
+
+fn on_copy_char_snippet(
+    _: On<Activate>,
+    mut state: ResMut<CharacterPreviewState>,
+    mut project: ResMut<EditorProject>,
+    mut clipboard: Option<ResMut<Clipboard>>,
+) {
+    if copy_snippet_to_clipboard(&state.current_snippet, &mut project, clipboard.as_deref_mut()) {
+        state.copied_feedback_frames = 90;
+        state.ui_dirty = true;
+    }
+}
+
+fn on_insert_char_snippet(
+    _: On<Activate>,
+    state: Res<CharacterPreviewState>,
+    mut project: ResMut<EditorProject>,
+) {
+    insert_snippet_into_active_script(&state.current_snippet, &mut project);
+}
+
+fn on_copy_lightbox_snippet(
+    _: On<Activate>,
+    mut state: ResMut<CharacterPreviewState>,
+    mut project: ResMut<EditorProject>,
+    mut clipboard: Option<ResMut<Clipboard>>,
+) {
+    if copy_snippet_to_clipboard(&state.texture_snippet, &mut project, clipboard.as_deref_mut()) {
+        state.lightbox_copied_frames = 90;
+        state.lightbox_dirty = true;
+    }
+}
+
+fn on_insert_lightbox_snippet(
+    _: On<Activate>,
+    state: Res<CharacterPreviewState>,
+    mut project: ResMut<EditorProject>,
+) {
+    insert_snippet_into_active_script(&state.texture_snippet, &mut project);
 }
 
 // ---------------------------------------------------------------------------
@@ -956,14 +1447,18 @@ fn on_insert_snippet(
 
 fn consume_preview_requests(
     mut requests: MessageReader<PreviewRequest>,
+    mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
     mut state: ResMut<CharacterPreviewState>,
 ) {
     for req in requests.read() {
         match req {
             PreviewRequest::Toggle => {
-                state.open = !state.open;
-                state.ui_dirty = true;
-                if state.open {
+                *workspace_tab = match *workspace_tab {
+                    WorkbenchWorkspaceTab::Story => WorkbenchWorkspaceTab::Characters,
+                    WorkbenchWorkspaceTab::Characters => WorkbenchWorkspaceTab::Story,
+                };
+                if *workspace_tab == WorkbenchWorkspaceTab::Characters {
+                    state.ui_dirty = true;
                     state.render_dirty = true;
                 }
             }
@@ -971,20 +1466,21 @@ fn consume_preview_requests(
                 character_id,
                 poses,
             } => {
-                state.open = true;
-                state.mode = PreviewMode::Character;
+                *workspace_tab = WorkbenchWorkspaceTab::Characters;
+                state.texture_lightbox_open = false;
                 state.selected_character = Some(character_id.clone());
                 state.selected_poses = poses.clone();
                 state.selected_pose_category = "All".to_string();
+                state.pan = Vec2::ZERO;
+                state.fit_to_stage = true;
+                state.zoom = 1.0;
                 state.ui_dirty = true;
                 state.render_dirty = true;
             }
             PreviewRequest::Texture { texture_id } => {
-                state.open = true;
-                state.mode = PreviewMode::Texture;
                 state.selected_texture = Some(texture_id.clone());
-                state.ui_dirty = true;
-                state.render_dirty = true;
+                state.texture_lightbox_open = true;
+                state.lightbox_dirty = true;
             }
         }
     }
@@ -996,34 +1492,51 @@ fn handle_preview_shortcuts(
     editable: Query<(), With<EditableText>>,
     mut state: ResMut<CharacterPreviewState>,
 ) {
-    if !state.open {
+    if !state.texture_lightbox_open {
         return;
     }
     if focus.get().is_some_and(|e| editable.contains(e)) {
         return;
     }
     if keys.just_pressed(KeyCode::Escape) {
-        state.open = false;
-        state.ui_dirty = true;
+        state.texture_lightbox_open = false;
+        state.lightbox_dirty = true;
     }
 }
 
-fn handle_preview_drag_and_scroll(
+fn handle_preview_pan_zoom_and_scroll(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut motion: MessageReader<MouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
     hover_map: Res<HoverMap>,
     parents: Query<&ChildOf>,
-    windows: Query<&Window, With<PrimaryWindow>>,
     mut state: ResMut<CharacterPreviewState>,
-    mut q_win: Query<&mut Node, With<FloatingCharacterPreviewWindow>>,
-    mut q_header: Query<&mut EntityCursor, With<PreviewWindowHeader>>,
-    q_stage: Query<Entity, With<PreviewStageViewport>>,
-    mut q_scroll: Query<
+    mut q_stage: Query<(Entity, &mut EntityCursor), With<CharStageViewport>>,
+    mut q_left_scroll: Query<
         (Entity, &ComputedNode, &mut ScrollPosition),
-        With<PreviewRightScrollArea>,
+        (With<CharLeftScrollArea>, Without<CharLayersScrollArea>),
     >,
-    q_body: Query<&ComputedNode, (With<PreviewRightBody>, Without<PreviewRightScrollArea>)>,
+    q_left_body: Query<
+        &ComputedNode,
+        (
+            With<CharLeftBody>,
+            Without<CharLeftScrollArea>,
+            Without<CharLayersScrollArea>,
+        ),
+    >,
+    mut q_layers_scroll: Query<
+        (Entity, &ComputedNode, &mut ScrollPosition),
+        (With<CharLayersScrollArea>, Without<CharLeftScrollArea>),
+    >,
+    q_layers_body: Query<
+        &ComputedNode,
+        (
+            With<CharLayersBody>,
+            Without<CharLayersScrollArea>,
+            Without<CharLeftScrollArea>,
+        ),
+    >,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let mut mouse_delta = Vec2::ZERO;
@@ -1031,38 +1544,27 @@ fn handle_preview_drag_and_scroll(
         mouse_delta += ev.delta;
     }
 
-    if !state.open || !mouse_buttons.pressed(MouseButton::Left) {
-        if state.dragging {
-            state.dragging = false;
-            if let Ok(mut cursor) = q_header.single_mut() {
+    if *workspace_tab != WorkbenchWorkspaceTab::Characters || !mouse_buttons.pressed(MouseButton::Left)
+    {
+        if state.panning {
+            state.panning = false;
+            if let Ok((_, mut cursor)) = q_stage.single_mut() {
                 *cursor = EntityCursor::System(SystemCursorIcon::Grab);
             }
         }
-    } else if state.dragging {
-        if let Ok(mut cursor) = q_header.single_mut() {
+    } else if state.panning {
+        if let Ok((_, mut cursor)) = q_stage.single_mut() {
             *cursor = EntityCursor::System(SystemCursorIcon::Grabbing);
         }
         if mouse_delta != Vec2::ZERO {
-            let (win_w, win_h) = windows
-                .single()
-                .map(|w| (w.width(), w.height()))
-                .unwrap_or((1540.0, 920.0));
-            let pos = state
-                .position
-                .get_or_insert_with(|| Vec2::new((win_w - PREVIEW_WIN_W - 28.0).max(12.0), 52.0));
-            *pos += mouse_delta;
-            pos.x = pos.x.clamp(8.0, (win_w - PREVIEW_WIN_W - 8.0).max(8.0));
-            pos.y = pos.y.clamp(42.0, (win_h - PREVIEW_WIN_H - 8.0).max(42.0));
-            if let Ok(mut node) = q_win.single_mut() {
-                node.right = Val::Auto;
-                node.left = px(pos.x);
-                node.top = px(pos.y);
-            }
+            state.pan += mouse_delta;
+            state.pan = state.pan.clamp(Vec2::splat(-1200.0), Vec2::splat(1200.0));
+            state.ui_dirty = true;
             redraw.write(RequestRedraw);
         }
     }
 
-    if !state.open {
+    if *workspace_tab != WorkbenchWorkspaceTab::Characters {
         wheel.clear();
         return;
     }
@@ -1078,36 +1580,52 @@ fn handle_preview_drag_and_scroll(
         return;
     }
 
-    // Zoom preview canvas when scrolling over the image stage
-    if let Ok(stage_entity) = q_stage.single() {
-        let stage_hovered = hover_map.values().any(|map| {
-            map.keys().any(|&ent| {
-                ent == stage_entity || parents.iter_ancestors(ent).any(|a| a == stage_entity)
-            })
-        });
-        if stage_hovered {
-            let factor = if delta_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
-            state.fit_to_stage = false;
-            state.zoom = (state.zoom * factor).clamp(0.25, 3.0);
-            state.ui_dirty = true;
-            redraw.write(RequestRedraw);
-            return;
-        }
+    let is_hovered = |target: Entity| {
+        hover_map.values().any(|map| {
+            map.keys()
+                .any(|&ent| ent == target || parents.iter_ancestors(ent).any(|a| a == target))
+        })
+    };
+
+    // Wheel zoom when hovering the center standing-art stage
+    if let Ok((stage_entity, _)) = q_stage.single()
+        && is_hovered(stage_entity)
+    {
+        let factor = if delta_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+        state.fit_to_stage = false;
+        state.zoom = (state.zoom * factor).clamp(0.25, 4.0);
+        state.ui_dirty = true;
+        redraw.write(RequestRedraw);
+        return;
     }
 
-    // Otherwise scroll the right selector pane
-    let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = q_scroll.single_mut() else {
-        return;
-    };
-    let hovered = hover_map.values().any(|map| {
-        map.keys().any(|&ent| {
-            ent == scroll_entity || parents.iter_ancestors(ent).any(|a| a == scroll_entity)
-        })
-    });
-    if hovered {
+    // Scroll left roster/pose pane
+    if let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = q_left_scroll.single_mut()
+        && is_hovered(scroll_entity)
+    {
         let viewport_h =
             (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 20.0).max(1.0);
-        let content_h = q_body
+        let content_h = q_left_body
+            .single()
+            .ok()
+            .map(|b| b.size().y * b.inverse_scale_factor())
+            .unwrap_or(0.0);
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
+        if (next_y - scroll_pos.y).abs() > 0.01 {
+            scroll_pos.y = next_y;
+            redraw.write(RequestRedraw);
+        }
+        return;
+    }
+
+    // Scroll right resolved layers pane
+    if let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = q_layers_scroll.single_mut()
+        && is_hovered(scroll_entity)
+    {
+        let viewport_h =
+            (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 16.0).max(1.0);
+        let content_h = q_layers_body
             .single()
             .ok()
             .map(|b| b.size().y * b.inverse_scale_factor())
@@ -1121,92 +1639,189 @@ fn handle_preview_drag_and_scroll(
     }
 }
 
-fn sync_character_preview_ui(
+#[derive(SystemParam)]
+struct CharWorkspaceLabels<'w, 's> {
+    meta: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<CharMetaLabel>,
+            Without<CharEmptyLabel>,
+            Without<CharBackdropLabel>,
+            Without<CharZoomLabel>,
+            Without<CharLayersHeaderLabel>,
+            Without<CharSnippetLabel>,
+            Without<CharCopyBtnLabel>,
+            Without<CharOptShowLabel>,
+            Without<CharOptAtLabel>,
+            Without<CharOptScaleLabel>,
+        ),
+    >,
+    backdrop: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<CharBackdropLabel>,
+            Without<CharEmptyLabel>,
+            Without<CharMetaLabel>,
+            Without<CharZoomLabel>,
+            Without<CharLayersHeaderLabel>,
+            Without<CharSnippetLabel>,
+            Without<CharCopyBtnLabel>,
+            Without<CharOptShowLabel>,
+            Without<CharOptAtLabel>,
+            Without<CharOptScaleLabel>,
+        ),
+    >,
+    zoom: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<CharZoomLabel>,
+            Without<CharEmptyLabel>,
+            Without<CharMetaLabel>,
+            Without<CharBackdropLabel>,
+            Without<CharLayersHeaderLabel>,
+            Without<CharSnippetLabel>,
+            Without<CharCopyBtnLabel>,
+            Without<CharOptShowLabel>,
+            Without<CharOptAtLabel>,
+            Without<CharOptScaleLabel>,
+        ),
+    >,
+    layers_hdr: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<CharLayersHeaderLabel>,
+            Without<CharEmptyLabel>,
+            Without<CharMetaLabel>,
+            Without<CharBackdropLabel>,
+            Without<CharZoomLabel>,
+            Without<CharSnippetLabel>,
+            Without<CharCopyBtnLabel>,
+            Without<CharOptShowLabel>,
+            Without<CharOptAtLabel>,
+            Without<CharOptScaleLabel>,
+        ),
+    >,
+    snippet: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<CharSnippetLabel>,
+            Without<CharEmptyLabel>,
+            Without<CharMetaLabel>,
+            Without<CharBackdropLabel>,
+            Without<CharZoomLabel>,
+            Without<CharLayersHeaderLabel>,
+            Without<CharCopyBtnLabel>,
+            Without<CharOptShowLabel>,
+            Without<CharOptAtLabel>,
+            Without<CharOptScaleLabel>,
+        ),
+    >,
+    copy_lbl: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<CharCopyBtnLabel>,
+            Without<CharEmptyLabel>,
+            Without<CharMetaLabel>,
+            Without<CharBackdropLabel>,
+            Without<CharZoomLabel>,
+            Without<CharLayersHeaderLabel>,
+            Without<CharSnippetLabel>,
+            Without<CharOptShowLabel>,
+            Without<CharOptAtLabel>,
+            Without<CharOptScaleLabel>,
+        ),
+    >,
+    opt_show: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<CharOptShowLabel>,
+            Without<CharEmptyLabel>,
+            Without<CharMetaLabel>,
+            Without<CharBackdropLabel>,
+            Without<CharZoomLabel>,
+            Without<CharLayersHeaderLabel>,
+            Without<CharSnippetLabel>,
+            Without<CharCopyBtnLabel>,
+            Without<CharOptAtLabel>,
+            Without<CharOptScaleLabel>,
+        ),
+    >,
+    opt_at: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<CharOptAtLabel>,
+            Without<CharEmptyLabel>,
+            Without<CharMetaLabel>,
+            Without<CharBackdropLabel>,
+            Without<CharZoomLabel>,
+            Without<CharLayersHeaderLabel>,
+            Without<CharSnippetLabel>,
+            Without<CharCopyBtnLabel>,
+            Without<CharOptShowLabel>,
+            Without<CharOptScaleLabel>,
+        ),
+    >,
+    opt_scale: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<CharOptScaleLabel>,
+            Without<CharEmptyLabel>,
+            Without<CharMetaLabel>,
+            Without<CharBackdropLabel>,
+            Without<CharZoomLabel>,
+            Without<CharLayersHeaderLabel>,
+            Without<CharSnippetLabel>,
+            Without<CharCopyBtnLabel>,
+            Without<CharOptShowLabel>,
+            Without<CharOptAtLabel>,
+        ),
+    >,
+}
+
+fn sync_characters_workspace_ui(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
     project: Res<EditorProject>,
     mut state: ResMut<CharacterPreviewState>,
     mut images: ResMut<Assets<Image>>,
-    mut q_win: Query<&mut Node, With<FloatingCharacterPreviewWindow>>,
-    mut q_img: Query<
-        (&mut ImageNode, &mut Node),
-        (With<PreviewCanvasImage>, Without<FloatingCharacterPreviewWindow>),
-    >,
+    q_stage_computed: Query<&ComputedNode, With<CharStageViewport>>,
+    mut q_img: Query<(&mut ImageNode, &mut Node), With<CharCanvasImage>>,
     mut q_empty: Query<
         (&mut Text, &mut Node),
         (
-            With<PreviewEmptyLabel>,
-            Without<FloatingCharacterPreviewWindow>,
-            Without<PreviewCanvasImage>,
-            Without<PreviewMetaLabel>,
-            Without<PreviewZoomLabel>,
-            Without<PreviewSnippetLabel>,
-            Without<PreviewBackdropLabel>,
-            Without<PreviewCopyBtnLabel>,
+            With<CharEmptyLabel>,
+            Without<CharCanvasImage>,
+            Without<CharMetaLabel>,
+            Without<CharBackdropLabel>,
+            Without<CharZoomLabel>,
+            Without<CharLayersHeaderLabel>,
+            Without<CharSnippetLabel>,
+            Without<CharCopyBtnLabel>,
+            Without<CharOptShowLabel>,
+            Without<CharOptAtLabel>,
+            Without<CharOptScaleLabel>,
         ),
     >,
-    mut q_meta: Query<
-        &mut Text,
-        (
-            With<PreviewMetaLabel>,
-            Without<PreviewEmptyLabel>,
-            Without<PreviewZoomLabel>,
-            Without<PreviewSnippetLabel>,
-            Without<PreviewBackdropLabel>,
-            Without<PreviewCopyBtnLabel>,
-        ),
-    >,
-    mut q_zoom: Query<
-        &mut Text,
-        (
-            With<PreviewZoomLabel>,
-            Without<PreviewEmptyLabel>,
-            Without<PreviewMetaLabel>,
-            Without<PreviewSnippetLabel>,
-            Without<PreviewBackdropLabel>,
-            Without<PreviewCopyBtnLabel>,
-        ),
-    >,
-    mut q_snippet: Query<
-        &mut Text,
-        (
-            With<PreviewSnippetLabel>,
-            Without<PreviewEmptyLabel>,
-            Without<PreviewMetaLabel>,
-            Without<PreviewZoomLabel>,
-            Without<PreviewBackdropLabel>,
-            Without<PreviewCopyBtnLabel>,
-        ),
-    >,
-    mut q_backdrop: Query<
-        &mut Text,
-        (
-            With<PreviewBackdropLabel>,
-            Without<PreviewEmptyLabel>,
-            Without<PreviewMetaLabel>,
-            Without<PreviewZoomLabel>,
-            Without<PreviewSnippetLabel>,
-            Without<PreviewCopyBtnLabel>,
-        ),
-    >,
-    mut q_copy_lbl: Query<
-        &mut Text,
-        (
-            With<PreviewCopyBtnLabel>,
-            Without<PreviewEmptyLabel>,
-            Without<PreviewMetaLabel>,
-            Without<PreviewZoomLabel>,
-            Without<PreviewSnippetLabel>,
-            Without<PreviewBackdropLabel>,
-        ),
-    >,
-    mut q_mode_char: Query<
-        (&mut BackgroundColor, &mut BorderColor),
-        (With<PreviewModeCharBtn>, Without<PreviewModeTexBtn>),
-    >,
-    mut q_mode_tex: Query<
-        (&mut BackgroundColor, &mut BorderColor),
-        (With<PreviewModeTexBtn>, Without<PreviewModeCharBtn>),
-    >,
-    q_body: Query<Entity, With<PreviewRightBody>>,
+    mut labels: CharWorkspaceLabels,
+    q_left_body: Query<Entity, (With<CharLeftBody>, Without<CharLayersBody>)>,
+    q_layers_body: Query<Entity, (With<CharLayersBody>, Without<CharLeftBody>)>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
@@ -1225,161 +1840,116 @@ fn sync_character_preview_ui(
             state.selected_character = None;
             state.selected_poses.clear();
             state.selected_texture = None;
-        } else if state.open {
-            // Re-sync catalog in case assets were imported or active script changed.
+            state.texture_lightbox_open = false;
+        } else {
             state.catalog = None;
             state.ui_dirty = true;
             state.render_dirty = true;
         }
     }
 
+    if workspace_tab.is_changed() && *workspace_tab == WorkbenchWorkspaceTab::Characters {
+        state.ui_dirty = true;
+        if state.composite_handle.is_none() {
+            state.render_dirty = true;
+        }
+    }
+
+    if *workspace_tab != WorkbenchWorkspaceTab::Characters {
+        return;
+    }
+
+    // Track stage viewport resizes so Fit mode always scales crisply to fill the window.
+    let stage_size = q_stage_computed
+        .single()
+        .ok()
+        .map(|c| (c.size() * c.inverse_scale_factor() - Vec2::splat(28.0)).max(Vec2::splat(160.0)))
+        .unwrap_or(Vec2::new(620.0, 620.0));
+    if (stage_size - state.last_stage_size).length_squared() > 4.0 {
+        state.last_stage_size = stage_size;
+        state.ui_dirty = true;
+    }
+
     if !state.ui_dirty && !state.render_dirty {
         return;
     }
-
     redraw.write(RequestRedraw);
-    if let Ok(mut win_node) = q_win.single_mut() {
-        win_node.display = if state.open {
-            Display::Flex
-        } else {
-            Display::None
-        };
-    }
 
-    if !state.open {
-        state.ui_dirty = false;
-        return;
-    }
-
-    // Ensure default selections exist from current project catalog.
+    // Ensure a default character is selected when project has characters.
     if state.selected_character.is_none()
         && let Some(first) = project.assets.engine_catalog.characters.first()
     {
         state.selected_character = Some(first.id.clone());
         state.render_dirty = true;
     }
-    if state.selected_texture.is_none()
-        && let Some(first) = preferred_preview_texture(&project)
-    {
-        state.selected_texture = Some(first);
-        state.render_dirty = true;
-    }
 
-    // Recompute preview image if needed.
     let mut active_pose_groups: Vec<CharacterPoseGroup> = Vec::new();
-    let mut active_spec_info: Option<(String, usize)> = None;
+    let mut active_layers: Vec<CharacterPreviewLayer> = Vec::new();
+    let mut active_display_name: Option<String> = None;
 
-    match state.mode {
-        PreviewMode::Character => {
-            if let Some(char_id) = state.selected_character.clone() {
-                let poses = state.selected_poses.clone();
-                let backdrop = state.backdrop;
-                let catalog_res = state.ensure_catalog(&project.root).cloned();
-                match catalog_res {
-                    Ok(catalog) => match catalog.compose_character(&char_id, &poses) {
-                        Ok(spec) => {
-                            active_pose_groups = spec.pose_groups.clone();
-                            active_spec_info = Some((spec.display_name.clone(), spec.layers.len()));
-                            if state.render_dirty {
-                                match render_character_preview_image(
-                                    &spec,
-                                    backdrop,
-                                    &mut state.image_cache,
-                                ) {
-                                    Ok((img, src_size)) => {
-                                        let out_size = img.size();
-                                        let handle = images.add(img);
-                                        if let Some(old) = state.composite_handle.replace(handle) {
-                                            images.remove(&old);
-                                        }
-                                        state.composite_size = out_size;
-                                        state.composite_source_size = src_size;
-                                        state.composite_layer_count = spec.layers.len();
-                                        state.status_message = None;
-                                    }
-                                    Err(err) => {
-                                        state.status_message = Some(err);
-                                    }
+    if let Some(char_id) = state.selected_character.clone() {
+        let poses = state.selected_poses.clone();
+        let backdrop = state.backdrop;
+        let catalog_res = state.ensure_catalog(&project.root).cloned();
+        match catalog_res {
+            Ok(catalog) => match catalog.compose_character(&char_id, &poses) {
+                Ok(spec) => {
+                    active_pose_groups = spec.pose_groups.clone();
+                    active_layers = spec.layers.clone();
+                    active_display_name = Some(spec.display_name.clone());
+                    if state.render_dirty {
+                        match render_character_preview_image(
+                            &spec,
+                            backdrop,
+                            &mut state.image_cache,
+                        ) {
+                            Ok((img, src_size)) => {
+                                let out_size = img.size();
+                                let handle = images.add(img);
+                                if let Some(old) = state.composite_handle.replace(handle) {
+                                    images.remove(&old);
                                 }
+                                state.composite_size = out_size;
+                                state.composite_source_size = src_size;
+                                state.composite_layer_count = spec.layers.len();
+                                state.status_message = None;
+                            }
+                            Err(err) => {
+                                state.status_message = Some(err);
                             }
                         }
-                        Err(err) => {
-                            state.status_message = Some(err);
-                        }
-                    },
-                    Err(err) => {
-                        state.status_message = Some(err);
                     }
                 }
-            } else {
-                state.status_message =
-                    Some("No characters found in project (add .char.hson in characters/).".into());
-                state.composite_handle = None;
-            }
-        }
-        PreviewMode::Texture => {
-            if let Some(tex_id) = state.selected_texture.clone() {
-                let backdrop = state.backdrop;
-                let catalog_res = state.ensure_catalog(&project.root).cloned();
-                match catalog_res {
-                    Ok(catalog) => match catalog.resolve_texture(&tex_id) {
-                        Ok(spec) => {
-                            if state.render_dirty {
-                                match render_texture_preview_image(
-                                    &spec,
-                                    backdrop,
-                                    &mut state.image_cache,
-                                ) {
-                                    Ok((img, src_size)) => {
-                                        let out_size = img.size();
-                                        let handle = images.add(img);
-                                        if let Some(old) = state.composite_handle.replace(handle) {
-                                            images.remove(&old);
-                                        }
-                                        state.composite_size = out_size;
-                                        state.composite_source_size = src_size;
-                                        state.composite_layer_count = 1;
-                                        state.status_message = None;
-                                    }
-                                    Err(err) => {
-                                        state.status_message = Some(err);
-                                    }
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            state.status_message = Some(err);
-                        }
-                    },
-                    Err(err) => {
-                        state.status_message = Some(err);
-                    }
+                Err(err) => {
+                    state.status_message = Some(err);
                 }
-            } else {
-                state.status_message =
-                    Some("No textures found in project (add .texture.hson in textures/).".into());
-                state.composite_handle = None;
+            },
+            Err(err) => {
+                state.status_message = Some(err);
             }
         }
+    } else {
+        state.status_message =
+            Some("No characters found in project. Click + Import to add a .char.hson bundle.".into());
+        state.composite_handle = None;
     }
     state.render_dirty = false;
 
-    // Update live HKS snippet based on active script or global project bindings.
-    state.current_snippet = match state.mode {
-        PreviewMode::Character => match state.selected_character.as_deref() {
-            Some(char_id) => {
-                let bound_var = find_bound_actor_var_in_project(&project, char_id);
-                format_character_hks_snippet(char_id, bound_var.as_deref(), &state.selected_poses)
-            }
-            None => "// No character selected".to_string(),
-        },
-        PreviewMode::Texture => match state.selected_texture.as_deref() {
-            Some(tex_id) => format_texture_hks_snippet(tex_id),
-            None => "// No texture selected".to_string(),
-        },
+    // Generate live HKS fluent chain
+    state.current_snippet = match state.selected_character.as_deref() {
+        Some(char_id) => {
+            let bound_var = find_bound_actor_var_in_project(&project, char_id);
+            format_character_hks_chain(
+                char_id,
+                bound_var.as_deref(),
+                &state.selected_poses,
+                state.chain_options,
+            )
+        }
+        None => "// No character selected".to_string(),
     };
 
-    // Update Canvas ImageNode + empty/error message
+    // Update Canvas ImageNode
     if let Ok((mut img_node, mut img_style)) = q_img.single_mut() {
         if let Some(handle) = state.composite_handle.clone()
             && state.composite_size.x > 0
@@ -1388,7 +1958,7 @@ fn sync_character_preview_ui(
         {
             let (disp_w, disp_h) = compute_display_dimensions(
                 state.composite_size,
-                Vec2::new(PREVIEW_STAGE_W, PREVIEW_STAGE_H),
+                stage_size,
                 state.fit_to_stage,
                 state.zoom,
             );
@@ -1396,6 +1966,8 @@ fn sync_character_preview_ui(
             img_style.display = Display::Flex;
             img_style.width = px(disp_w);
             img_style.height = px(disp_h);
+            img_style.left = px(state.pan.x);
+            img_style.top = px(state.pan.y);
         } else {
             img_style.display = Display::None;
         }
@@ -1406,60 +1978,53 @@ fn sync_character_preview_ui(
             empty_txt.0 = msg.clone();
             empty_style.display = Display::Flex;
         } else if state.composite_handle.is_none() {
-            empty_txt.0 = "Select a character or texture to preview.".to_string();
+            empty_txt.0 = "Select a character from the roster to preview.".to_string();
             empty_style.display = Display::Flex;
         } else {
             empty_style.display = Display::None;
         }
     }
 
-    if let Ok(mut meta_txt) = q_meta.single_mut() {
+    if let Ok(mut meta_txt) = labels.meta.single_mut() {
         meta_txt.0 = if let Some(msg) = state.status_message.as_ref() {
-            format!("Error: {}", truncate_chars(msg, 44))
+            format!("Error: {}", truncate_chars(msg, 48))
         } else if state.composite_source_size.x > 0 {
-            match state.mode {
-                PreviewMode::Character => {
-                    let name = active_spec_info
-                        .as_ref()
-                        .map(|(n, _)| n.as_str())
-                        .or(state.selected_character.as_deref())
-                        .unwrap_or("character");
-                    format!(
-                        "{name} · {}×{} · {} layers",
-                        state.composite_source_size.x,
-                        state.composite_source_size.y,
-                        state.composite_layer_count
-                    )
-                }
-                PreviewMode::Texture => format!(
-                    "{} · {}×{}",
-                    state.selected_texture.as_deref().unwrap_or("texture"),
-                    state.composite_source_size.x,
-                    state.composite_source_size.y
-                ),
-            }
+            let name = active_display_name
+                .as_deref()
+                .or(state.selected_character.as_deref())
+                .unwrap_or("character");
+            format!(
+                "{name} · {}×{} · {} layers",
+                state.composite_source_size.x,
+                state.composite_source_size.y,
+                state.composite_layer_count
+            )
         } else {
-            "No asset loaded".to_string()
+            "Standing-Art Canvas".to_string()
         };
     }
 
-    if let Ok(mut zoom_txt) = q_zoom.single_mut() {
-        zoom_txt.0 = if state.fit_to_stage {
+    if let Ok(mut backdrop_txt) = labels.backdrop.single_mut() {
+        backdrop_txt.0 = state.backdrop.label().to_string();
+    }
+
+    if let Ok(mut zoom_txt) = labels.zoom.single_mut() {
+        zoom_txt.0 = if state.fit_to_stage && state.pan == Vec2::ZERO {
             "Fit".to_string()
         } else {
             format!("{}%", (state.zoom * 100.0).round() as i32)
         };
     }
 
-    if let Ok(mut snippet_txt) = q_snippet.single_mut() {
+    if let Ok(mut hdr) = labels.layers_hdr.single_mut() {
+        hdr.0 = format!("Resolved Active Layers ({})", active_layers.len());
+    }
+
+    if let Ok(mut snippet_txt) = labels.snippet.single_mut() {
         snippet_txt.0 = state.current_snippet.clone();
     }
 
-    if let Ok(mut backdrop_txt) = q_backdrop.single_mut() {
-        backdrop_txt.0 = state.backdrop.label().to_string();
-    }
-
-    if let Ok(mut copy_txt) = q_copy_lbl.single_mut() {
+    if let Ok(mut copy_txt) = labels.copy_lbl.single_mut() {
         copy_txt.0 = if state.copied_feedback_frames > 0 {
             "Copied!".to_string()
         } else {
@@ -1467,54 +2032,224 @@ fn sync_character_preview_ui(
         };
     }
 
-    if let Ok((mut bg, mut border)) = q_mode_char.single_mut() {
-        let active = state.mode == PreviewMode::Character;
-        bg.0 = if active {
-            colors::ROW_SELECTED_BG
+    if let Ok(mut txt) = labels.opt_show.single_mut() {
+        txt.0 = if state.chain_options.include_show {
+            ".show(): On".to_string()
         } else {
-            colors::GRAPH_PORT_BG
+            ".show(): Off".to_string()
         };
-        *border = BorderColor::all(if active {
-            colors::ROW_SELECTED_BORDER
-        } else {
-            colors::PANEL_BORDER
-        });
     }
-    if let Ok((mut bg, mut border)) = q_mode_tex.single_mut() {
-        let active = state.mode == PreviewMode::Texture;
-        bg.0 = if active {
-            colors::ROW_SELECTED_BG
-        } else {
-            colors::GRAPH_PORT_BG
-        };
-        *border = BorderColor::all(if active {
-            colors::ROW_SELECTED_BORDER
-        } else {
-            colors::PANEL_BORDER
-        });
+    if let Ok(mut txt) = labels.opt_at.single_mut() {
+        txt.0 = state.chain_options.placement.label().to_string();
+    }
+    if let Ok(mut txt) = labels.opt_scale.single_mut() {
+        txt.0 = state.chain_options.scale.label().to_string();
     }
 
-    // Rebuild right pane selector UI
-    if let Ok(body_entity) = q_body.single() {
-        commands.entity(body_entity).despawn_children();
-        match state.mode {
-            PreviewMode::Character => {
-                rebuild_character_selector_ui(
-                    &mut commands,
-                    body_entity,
-                    &project,
-                    &state,
-                    &active_pose_groups,
-                );
-            }
-            PreviewMode::Texture => {
-                rebuild_texture_selector_ui(&mut commands, body_entity, &project, &state);
-            }
-        }
+    // Rebuild left pane (Character Roster + Pose Stack + Categories + Grid)
+    if let Ok(left_entity) = q_left_body.single() {
+        commands.entity(left_entity).despawn_children();
+        rebuild_character_selector_ui(
+            &mut commands,
+            left_entity,
+            &project,
+            &state,
+            &active_pose_groups,
+        );
+    }
+
+    // Rebuild right pane (Resolved Active Layers Inspector)
+    if let Ok(layers_entity) = q_layers_body.single() {
+        commands.entity(layers_entity).despawn_children();
+        rebuild_resolved_layers_ui(&mut commands, layers_entity, &active_layers);
     }
 
     state.ui_dirty = false;
 }
+
+fn sync_texture_lightbox_ui(
+    project: Res<EditorProject>,
+    mut state: ResMut<CharacterPreviewState>,
+    mut images: ResMut<Assets<Image>>,
+    mut q_modal: Query<&mut Node, With<TexturePreviewLightbox>>,
+    mut q_img: Query<
+        (&mut ImageNode, &mut Node),
+        (With<LightboxImageNode>, Without<TexturePreviewLightbox>),
+    >,
+    mut q_empty: Query<
+        (&mut Text, &mut Node),
+        (
+            With<LightboxEmptyLabel>,
+            Without<TexturePreviewLightbox>,
+            Without<LightboxImageNode>,
+            Without<LightboxTitleLabel>,
+            Without<LightboxMetaLabel>,
+            Without<LightboxSnippetLabel>,
+            Without<LightboxCopyBtnLabel>,
+        ),
+    >,
+    mut q_title: Query<
+        &mut Text,
+        (
+            With<LightboxTitleLabel>,
+            Without<LightboxEmptyLabel>,
+            Without<LightboxMetaLabel>,
+            Without<LightboxSnippetLabel>,
+            Without<LightboxCopyBtnLabel>,
+        ),
+    >,
+    mut q_meta: Query<
+        &mut Text,
+        (
+            With<LightboxMetaLabel>,
+            Without<LightboxEmptyLabel>,
+            Without<LightboxTitleLabel>,
+            Without<LightboxSnippetLabel>,
+            Without<LightboxCopyBtnLabel>,
+        ),
+    >,
+    mut q_snippet: Query<
+        &mut Text,
+        (
+            With<LightboxSnippetLabel>,
+            Without<LightboxEmptyLabel>,
+            Without<LightboxTitleLabel>,
+            Without<LightboxMetaLabel>,
+            Without<LightboxCopyBtnLabel>,
+        ),
+    >,
+    mut q_copy: Query<
+        &mut Text,
+        (
+            With<LightboxCopyBtnLabel>,
+            Without<LightboxEmptyLabel>,
+            Without<LightboxTitleLabel>,
+            Without<LightboxMetaLabel>,
+            Without<LightboxSnippetLabel>,
+        ),
+    >,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if state.lightbox_copied_frames > 0 {
+        state.lightbox_copied_frames -= 1;
+        if state.lightbox_copied_frames == 0 {
+            state.lightbox_dirty = true;
+        }
+    }
+
+    if !state.lightbox_dirty {
+        return;
+    }
+    state.lightbox_dirty = false;
+    redraw.write(RequestRedraw);
+
+    if let Ok(mut modal_node) = q_modal.single_mut() {
+        modal_node.display = if state.texture_lightbox_open {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    if !state.texture_lightbox_open {
+        return;
+    }
+
+    if let Some(tex_id) = state.selected_texture.clone() {
+        let backdrop = state.backdrop;
+        state.texture_snippet = format_texture_hks_snippet(&tex_id);
+        let catalog_res = state.ensure_catalog(&project.root).cloned();
+        match catalog_res {
+            Ok(catalog) => match catalog.resolve_texture(&tex_id) {
+                Ok(spec) => {
+                    state.texture_meta_path = spec.virtual_path.clone();
+                    match render_texture_preview_image(&spec, backdrop, &mut state.image_cache) {
+                        Ok((img, src_size)) => {
+                            let out_size = img.size();
+                            let handle = images.add(img);
+                            if let Some(old) = state.texture_handle.replace(handle) {
+                                images.remove(&old);
+                            }
+                            state.texture_size = out_size;
+                            state.texture_source_size = src_size;
+                            state.texture_error = None;
+                        }
+                        Err(err) => {
+                            state.texture_error = Some(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    state.texture_error = Some(err);
+                }
+            },
+            Err(err) => {
+                state.texture_error = Some(err);
+            }
+        }
+    }
+
+    if let Ok(mut title) = q_title.single_mut() {
+        title.0 = format!(
+            "Texture Preview — {}",
+            state.selected_texture.as_deref().unwrap_or("")
+        );
+    }
+    if let Ok(mut meta) = q_meta.single_mut() {
+        meta.0 = if let Some(err) = state.texture_error.as_ref() {
+            format!("Error: {err}")
+        } else {
+            format!(
+                "{}×{} · {}",
+                state.texture_source_size.x, state.texture_source_size.y, state.texture_meta_path
+            )
+        };
+    }
+    if let Ok(mut snippet) = q_snippet.single_mut() {
+        snippet.0 = state.texture_snippet.clone();
+    }
+    if let Ok(mut copy_lbl) = q_copy.single_mut() {
+        copy_lbl.0 = if state.lightbox_copied_frames > 0 {
+            "Copied!".to_string()
+        } else {
+            "Copy HKS".to_string()
+        };
+    }
+    if let Ok((mut img_node, mut img_style)) = q_img.single_mut() {
+        if let Some(handle) = state.texture_handle.clone()
+            && state.texture_size.x > 0
+            && state.texture_size.y > 0
+            && state.texture_error.is_none()
+        {
+            let (dw, dh) = compute_display_dimensions(
+                state.texture_size,
+                Vec2::new(LIGHTBOX_STAGE_W, LIGHTBOX_STAGE_H),
+                true,
+                1.0,
+            );
+            img_node.image = handle;
+            img_style.display = Display::Flex;
+            img_style.width = px(dw);
+            img_style.height = px(dh);
+        } else {
+            img_style.display = Display::None;
+        }
+    }
+    if let Ok((mut empty_txt, mut empty_style)) = q_empty.single_mut() {
+        if let Some(err) = state.texture_error.as_ref() {
+            empty_txt.0 = err.clone();
+            empty_style.display = Display::Flex;
+        } else if state.texture_handle.is_none() {
+            empty_txt.0 = "No texture loaded.".to_string();
+            empty_style.display = Display::Flex;
+        } else {
+            empty_style.display = Display::None;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic UI Builders (Left Roster/Poses & Right Resolved Layers)
+// ---------------------------------------------------------------------------
 
 fn rebuild_character_selector_ui(
     commands: &mut Commands,
@@ -1523,12 +2258,12 @@ fn rebuild_character_selector_ui(
     state: &CharacterPreviewState,
     pose_groups: &[CharacterPoseGroup],
 ) {
-    // 1. Character Selector Section
+    // 1. Character Roster
     spawn_section_header(
         commands,
         body_entity,
         &format!(
-            "CHARACTERS ({})",
+            "CHARACTER ROSTER ({})",
             project.assets.engine_catalog.characters.len()
         ),
     );
@@ -1549,7 +2284,7 @@ fn rebuild_character_selector_ui(
     if project.assets.engine_catalog.characters.is_empty() {
         let empty = commands
             .spawn_scene(bsn! {
-                Text("No .char.hson characters in project.")
+                Text("No .char.hson characters in project yet.")
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::REGULAR),
                     font_size: size::COMPACT_FONT,
@@ -1562,9 +2297,9 @@ fn rebuild_character_selector_ui(
         for entry in &project.assets.engine_catalog.characters {
             let selected = state.selected_character.as_deref() == Some(entry.id.as_str());
             let label = if entry.display_name.is_empty() || entry.display_name == entry.id {
-                entry.id.clone()
+                format!("{} ({})", entry.id, entry.poses.len())
             } else {
-                format!("{} ({})", entry.display_name, entry.id)
+                format!("{} · {} ({})", entry.display_name, entry.id, entry.poses.len())
             };
             let bg = if selected {
                 colors::ROW_SELECTED_BG
@@ -1583,7 +2318,7 @@ fn rebuild_character_selector_ui(
             };
             let mut chip = commands.spawn_scene(bsn! {
                 Node {
-                    padding: UiRect::axes(px(9), px(4)),
+                    padding: UiRect::axes(px(9), px(5)),
                     border: UiRect::all(px(1)),
                     border_radius: BorderRadius::all(px(5)),
                 }
@@ -1607,7 +2342,7 @@ fn rebuild_character_selector_ui(
         }
     }
 
-    // 2. Active Pose Stack Section
+    // 2. Active Pose Stack
     let stack_header = commands
         .spawn_scene(bsn! {
             Node {
@@ -1631,7 +2366,7 @@ fn rebuild_character_selector_ui(
                         @{icons::button_icon(Icon::RotateCcw, 11.5)}
                         --
                         Node { margin: UiRect::left(px(4)) }
-                        @caption("Reset Default")
+                        @caption("Reset")
                     },
                     @variant: ButtonVariant::Plain,
                 }
@@ -1666,10 +2401,10 @@ fn rebuild_character_selector_ui(
     if state.selected_poses.is_empty() {
         let basis_note = commands
             .spawn_scene(bsn! {
-                Text("Default basis (click poses below to stack .pose(...) layers)")
+                Text("Default basis — click poses below to stack .pose(...) layers")
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::REGULAR),
-                    font_size: FontSize::Px(11.0),
+                    font_size: FontSize::Px(10.5),
                 }
                 TextColor({colors::TEXT_MUTED})
             })
@@ -1704,7 +2439,7 @@ fn rebuild_character_selector_ui(
         }
     }
 
-    // 3. Pose Categories Strip
+    // 3. Pose Categories & Pose Toggle Grid
     if !pose_groups.is_empty() {
         spawn_section_header(commands, body_entity, "POSE CATEGORIES");
         let cat_wrap = commands
@@ -1768,7 +2503,6 @@ fn rebuild_character_selector_ui(
             commands.entity(cat_wrap).add_child(chip_id);
         }
 
-        // 4. Pose Toggle Grid
         for group in pose_groups {
             if state.selected_pose_category != "All"
                 && state.selected_pose_category != group.category
@@ -1839,95 +2573,116 @@ fn rebuild_character_selector_ui(
     }
 }
 
-fn rebuild_texture_selector_ui(
+fn rebuild_resolved_layers_ui(
     commands: &mut Commands,
-    body_entity: Entity,
-    project: &EditorProject,
-    state: &CharacterPreviewState,
+    layers_entity: Entity,
+    layers: &[CharacterPreviewLayer],
 ) {
-    let textures = &project.assets.engine_catalog.textures;
-    spawn_section_header(
-        commands,
-        body_entity,
-        &format!("TEXTURES & BACKGROUNDS ({})", textures.len()),
-    );
-    if textures.is_empty() {
+    if layers.is_empty() {
         let empty = commands
             .spawn_scene(bsn! {
-                Text("No .texture.hson textures found in project.")
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::REGULAR),
-                    font_size: size::COMPACT_FONT,
+                Node {
+                    width: percent(100),
+                    padding: UiRect::all(px(12)),
                 }
-                TextColor({colors::TEXT_MUTED})
+                Children [
+                    Text("No active layers resolved.")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: size::COMPACT_FONT,
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                ]
             })
             .id();
-        commands.entity(body_entity).add_child(empty);
+        commands.entity(layers_entity).add_child(empty);
         return;
     }
 
-    // Prioritize standalone backgrounds/CGs/transitions ahead of dense character atlas regions.
-    let mut ordered: Vec<&hiraku_engine::authoring::ProjectAssetEntry> = textures.iter().collect();
-    ordered.sort_by_key(|entry| {
-        let priority = if entry.id.starts_with("bg/") {
-            0
-        } else if entry.id.starts_with("cg/") || entry.id.starts_with("still") {
-            1
-        } else if !entry.source_path.contains("/characters/") {
-            2
+    // Show top-most drawn layers first (front-to-back) just like Photoshop/Blender layer stacks,
+    // displaying exact runtime `layer` number, `slot`, `offset`, `texture_id`, and blend/mask info.
+    for layer in layers.iter().rev() {
+        let slot_str = layer.slot_name.as_deref().unwrap_or("unslotted");
+        let mut flags = Vec::new();
+        if layer.blend == PreviewBlendMode::Multiply {
+            flags.push("MUL".to_string());
+        }
+        if let Some(m) = layer.mask {
+            let k = match m.kind {
+                PreviewMaskKind::Write => "MASK:W",
+                PreviewMaskKind::Read => "MASK:R",
+            };
+            flags.push(format!("{k}#{}", m.reference));
+        }
+        if layer.color[3] < 255 {
+            flags.push(format!("a={}", layer.color[3]));
+        }
+        let header_right = if flags.is_empty() {
+            format!("z={:.0}", layer.layer)
         } else {
-            3
+            format!("{} · z={:.0}", flags.join(" "), layer.layer)
         };
-        (priority, entry.id.as_str())
-    });
+        let detail = format!(
+            "slot: {} · offset: ({:.1}, {:.1})",
+            slot_str, layer.offset[0], layer.offset[1]
+        );
+        let tex_line = format!("tex: {}", layer.texture_id);
 
-    for entry in ordered.into_iter().take(240) {
-        let active = state.selected_texture.as_deref() == Some(entry.id.as_str());
-        let bg = if active {
-            colors::ROW_SELECTED_BG
-        } else {
-            colors::GRAPH_PORT_BG.with_alpha(0.55)
-        };
-        let border = if active {
-            colors::ROW_SELECTED_BORDER
-        } else {
-            colors::PANEL_BORDER.with_alpha(0.65)
-        };
-        let mut row = commands.spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                padding: UiRect::axes(px(8), px(5)),
-                row_gap: px(2),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
-            }
-            BackgroundColor({bg})
-            BorderColor::all(border)
-            EntityCursor::System(SystemCursorIcon::Pointer)
-            Children [
-                Text({entry.id.clone()})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::MONO),
-                    font_size: FontSize::Px(11.0),
+        let card = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::axes(px(8), px(5)),
+                    row_gap: px(2),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
                 }
-                TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_PRIMARY.with_alpha(0.85) }})
-                Pickable::IGNORE
-                --
-                Text({entry.source_path.clone()})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::MONO),
-                    font_size: FontSize::Px(9.5),
-                }
-                TextColor({colors::TEXT_MUTED})
-                Pickable::IGNORE
-            ]
-        });
-        row.insert(SelectTextureRow(entry.id.clone()));
-        row.observe(on_select_texture_press);
-        let row_id = row.id();
-        commands.entity(body_entity).add_child(row_id);
+                BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.65)})
+                BorderColor::all(colors::PANEL_BORDER.with_alpha(0.75))
+                Children [
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        column_gap: px(6),
+                    }
+                    Children [
+                        Text({layer.part_id.clone()})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        --
+                        Text({header_right})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(9.5),
+                        }
+                        TextColor({colors::CALL_CYAN})
+                    ]
+                    --
+                    Text({detail})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    Text({tex_line})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({colors::TEXT_COMMENT})
+                ]
+            })
+            .id();
+        commands.entity(layers_entity).add_child(card);
     }
 }
 
@@ -1943,25 +2698,6 @@ fn spawn_section_header(commands: &mut Commands, parent: Entity, title: &str) {
         })
         .id();
     commands.entity(parent).add_child(hdr);
-}
-
-fn preferred_preview_texture(project: &EditorProject) -> Option<String> {
-    project
-        .assets
-        .engine_catalog
-        .textures
-        .iter()
-        .find(|e| e.id.starts_with("bg/"))
-        .or_else(|| {
-            project
-                .assets
-                .engine_catalog
-                .textures
-                .iter()
-                .find(|e| !e.source_path.contains("/characters/"))
-        })
-        .or_else(|| project.assets.engine_catalog.textures.first())
-        .map(|e| e.id.clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -2044,11 +2780,11 @@ pub fn compute_display_dimensions(
     }
     let iw = image_size.x as f32;
     let ih = image_size.y as f32;
-    let fit_scale = (stage_size.x / iw).min(stage_size.y / ih).min(1.0);
+    let fit_scale = (stage_size.x / iw).min(stage_size.y / ih);
     let scale = if fit_to_stage {
-        (stage_size.x / iw).min(stage_size.y / ih)
+        fit_scale
     } else {
-        fit_scale * zoom.clamp(0.25, 3.0)
+        fit_scale * zoom.clamp(0.25, 4.0)
     };
     ((iw * scale).max(1.0), (ih * scale).max(1.0))
 }
@@ -2103,7 +2839,8 @@ fn sample_premul_linear(
     let x0 = (fx.floor() as i32).clamp(0, src.width.saturating_sub(1) as i32) as u32;
     let y0 = (fy.floor() as i32).clamp(0, src.height.saturating_sub(1) as i32) as u32;
     let max_x = ((rx + rw - 1.0).floor() as i32).clamp(0, src.width.saturating_sub(1) as i32) as u32;
-    let max_y = ((ry + rh - 1.0).floor() as i32).clamp(0, src.height.saturating_sub(1) as i32) as u32;
+    let max_y =
+        ((ry + rh - 1.0).floor() as i32).clamp(0, src.height.saturating_sub(1) as i32) as u32;
     let x1 = (x0 + 1).min(max_x);
     let y1 = (y0 + 1).min(max_y);
 
@@ -2306,7 +3043,7 @@ fn finalize_with_backdrop(
     lut: &[f32; 256],
 ) -> Vec<u8> {
     let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
-    let tile = 12u32;
+    let tile = 14u32;
     let checker_a = lut[42];
     let checker_b = lut[58];
     let dark = lut[22];
@@ -2347,7 +3084,6 @@ fn render_character_preview_image(
     backdrop: PreviewBackdrop,
     cache: &mut DecodedImageCache,
 ) -> Result<(Image, UVec2), String> {
-    // Load unique image paths into cache first so we can borrow them simultaneously.
     for layer in &spec.layers {
         let _ = cache.get_or_load(&layer.image_path)?;
     }
@@ -2390,7 +3126,7 @@ fn render_texture_preview_image(
         color: [255, 255, 255, 255],
     };
     let (rgba, out_size, src_size) =
-        composite_layers_rgba(&[(&single_layer, src)], MAX_COMPOSITE_DIM, backdrop)?;
+        composite_layers_rgba(&[(&single_layer, src)], MAX_TEXTURE_LIGHTBOX_DIM, backdrop)?;
     Ok((make_bevy_ui_image(rgba, out_size), src_size))
 }
 
@@ -2411,7 +3147,7 @@ fn make_bevy_ui_image(rgba: Vec<u8>, size: UVec2) -> Image {
 }
 
 // ---------------------------------------------------------------------------
-// HKS Snippet Generation & Script Insertion Helpers
+// HKS Snippet Generation & Cross-Module Actor Discovery
 // ---------------------------------------------------------------------------
 
 fn escape_hks_string(value: &str) -> String {
@@ -2431,8 +3167,14 @@ fn find_bound_actor_var_in_project(project: &EditorProject, character_id: &str) 
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ParsedImport {
-    Wildcard { module: String },
-    Symbol { module: String, symbol: String, alias: Option<String> },
+    Wildcard {
+        module: String,
+    },
+    Symbol {
+        module: String,
+        symbol: String,
+        alias: Option<String>,
+    },
 }
 
 fn parse_module_declaration(source: &str) -> Option<String> {
@@ -2528,11 +3270,7 @@ fn match_char_binding_line(line: &str, character_id: &str, exported_only: bool) 
 }
 
 /// Resolves an actor variable name bound to `char("<character_id>")` across the active script
-/// and all loaded project modules:
-/// 1. Direct local or global binding in `active_source`.
-/// 2. Binding (`global let`/`global var`/`export let`/`let`/`var`) in a module imported by
-///    `active_source` (honoring `import mod.*`, `import mod.sym`, and `import mod.sym as alias`).
-/// 3. Exported (`global let`/`global var`/`export let`) binding in any loaded project module.
+/// and all loaded project modules.
 pub fn find_bound_actor_var_in_sources<'a>(
     active_source: Option<&str>,
     project_sources: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -2546,7 +3284,6 @@ pub fn find_bound_actor_var_in_sources<'a>(
 
     let docs: Vec<(&str, &str)> = project_sources.into_iter().collect();
 
-    // 2. Check modules explicitly imported by the active script (matches both `global let` and `let`).
     if let Some(src) = active_source {
         let imports = parse_imports(src);
         if !imports.is_empty() {
@@ -2579,7 +3316,6 @@ pub fn find_bound_actor_var_in_sources<'a>(
         }
     }
 
-    // 3. Fallback: any global/exported actor binding declared across loaded project documents.
     for &(_path, doc_src) in &docs {
         for line in doc_src.lines() {
             if let Some(var) = match_char_binding_line(line, character_id, true) {
@@ -2591,9 +3327,8 @@ pub fn find_bound_actor_var_in_sources<'a>(
     None
 }
 
-/// Scans `script_source` for a binding like `let hero = char("hero_id")`,
-/// `global let hero = char("hero_id")`, or `global var hero = char("hero_id")`
-/// and returns the bound identifier (`"hero"`).
+/// Scans `script_source` for a binding like `let hero = char("hero_id")` or
+/// `global let hero = char("hero_id")` and returns the bound identifier (`"hero"`).
 pub fn find_bound_actor_var(script_source: &str, character_id: &str) -> Option<String> {
     for line in script_source.lines() {
         if let Some(var) = match_char_binding_line(line, character_id, false) {
@@ -2609,6 +3344,16 @@ pub fn format_character_hks_snippet(
     bound_var: Option<&str>,
     poses: &[String],
 ) -> String {
+    format_character_hks_chain(character_id, bound_var, poses, HksChainOptions::default())
+}
+
+/// Generates a full fluent HKS chain with optional `.at(...)`, `.scale(...)`, and `.show()`.
+pub fn format_character_hks_chain(
+    character_id: &str,
+    bound_var: Option<&str>,
+    poses: &[String],
+    opts: HksChainOptions,
+) -> String {
     let mut out = match bound_var {
         Some(var) if !var.is_empty() => var.to_string(),
         _ => format!("char(\"{}\")", escape_hks_string(character_id)),
@@ -2616,7 +3361,15 @@ pub fn format_character_hks_snippet(
     for pose in poses {
         out.push_str(&format!(".pose(\"{}\")", escape_hks_string(pose)));
     }
-    out.push_str(".show()");
+    if let Some(slot) = opts.placement.hks_arg() {
+        out.push_str(&format!(".at({slot})"));
+    }
+    if let Some(scale) = opts.scale.hks_value() {
+        out.push_str(&format!(".scale({scale})"));
+    }
+    if opts.include_show || (poses.is_empty() && opts.placement == HksPlacementPreset::None && opts.scale == HksScalePreset::None) {
+        out.push_str(".show()");
+    }
     out
 }
 
@@ -2725,9 +3478,11 @@ mod tests {
 
     #[test]
     fn compute_composite_bounds_maps_y_up_offsets_to_top_left_canvas() {
-        // Head is at y=+100 (size 40x40 -> y in [80, 120]), body is at y=0 (size 100x200 -> y in [-100, 100]).
-        let bounds = compute_composite_bounds(&[([0.0, 0.0], [100.0, 200.0]), ([10.0, 100.0], [40.0, 40.0])])
-            .expect("valid bounds");
+        let bounds = compute_composite_bounds(&[
+            ([0.0, 0.0], [100.0, 200.0]),
+            ([10.0, 100.0], [40.0, 40.0]),
+        ])
+        .expect("valid bounds");
         assert_eq!(bounds.min_x, -50.0);
         assert_eq!(bounds.max_x, 50.0);
         assert_eq!(bounds.min_y, -100.0);
@@ -2735,18 +3490,15 @@ mod tests {
         assert_eq!(bounds.width(), 100.0);
         assert_eq!(bounds.height(), 220.0);
 
-        // Head's max_y (120) maps to canvas top y=0!
         let head_rect = bounds.layer_canvas_rect([10.0, 100.0], [40.0, 40.0]);
         assert_eq!(head_rect, [40.0, 0.0, 40.0, 40.0]);
 
-        // Body's max_y (100) maps to canvas top y=20!
         let body_rect = bounds.layer_canvas_rect([0.0, 0.0], [100.0, 200.0]);
         assert_eq!(body_rect, [0.0, 20.0, 100.0, 200.0]);
     }
 
     #[test]
     fn composite_layers_applies_atlas_rect_stencil_mask_and_multiply_blend() {
-        // 8x8 white base layer covering entire canvas
         let base_img = solid_rgba(8, 8, [255, 255, 255, 255]);
         let base_layer = make_layer(
             "base",
@@ -2758,7 +3510,6 @@ mod tests {
             [255, 255, 255, 255],
         );
 
-        // 8x8 atlas where left half (x 0..4) is opaque red, right half (x 4..8) is transparent
         let mut mask_writer_img = solid_rgba(8, 8, [0, 0, 0, 0]);
         for y in 0..8 {
             for x in 0..4 {
@@ -2781,7 +3532,6 @@ mod tests {
             [255, 255, 255, 255],
         );
 
-        // 8x8 blue reader layer masked by ref 1 -> must ONLY appear on x 0..4, leaving x 4..8 pure white!
         let reader_img = solid_rgba(8, 8, [0, 0, 255, 255]);
         let reader_layer = make_layer(
             "hair_clip",
@@ -2811,11 +3561,9 @@ mod tests {
         assert_eq!(out_size, UVec2::new(8, 8));
         assert_eq!(src_size, UVec2::new(8, 8));
 
-        // Left pixel (x=1, y=4): masked blue overwrites red!
         let left_px = ((4 * 8 + 1) * 4) as usize;
         assert_eq!(&rgba[left_px..left_px + 4], &[0, 0, 255, 255]);
 
-        // Right pixel (x=6, y=4): outside mask ref 1 -> remains white base!
         let right_px = ((4 * 8 + 6) * 4) as usize;
         assert_eq!(&rgba[right_px..right_px + 4], &[255, 255, 255, 255]);
     }
@@ -2843,6 +3591,19 @@ bg("bg/room").show()
                 &["Smile".into(), "ArmR2".into()]
             ),
             r#"speaker.pose("Smile").pose("ArmR2").show()"#
+        );
+        assert_eq!(
+            format_character_hks_chain(
+                "actor_a",
+                Some("speaker"),
+                &["Smile".into()],
+                HksChainOptions {
+                    include_show: false,
+                    placement: HksPlacementPreset::Left,
+                    scale: HksScalePreset::S075,
+                }
+            ),
+            r#"speaker.pose("Smile").at(.left).scale(0.75)"#
         );
         assert_eq!(
             format_character_hks_snippet("actor_b", None, &["Default".into()]),
@@ -2890,7 +3651,6 @@ bg("bg/room").show()
             ("scripts/other.hks", unrelated_script),
         ];
 
-        // 1. Wildcard import resolves both `global let` and `let` inside the imported module.
         assert_eq!(
             find_bound_actor_var_in_sources(Some(active_wildcard), project_docs, "actor_a")
                 .as_deref(),
@@ -2901,23 +3661,16 @@ bg("bg/room").show()
                 .as_deref(),
             Some("sidekick")
         );
-
-        // 2. Explicit aliased import resolves to the alias name.
         assert_eq!(
             find_bound_actor_var_in_sources(Some(active_alias), project_docs, "actor_b")
                 .as_deref(),
             Some("ally")
         );
-
-        // 3. Active script's own local binding takes precedence over imported module binding.
         assert_eq!(
             find_bound_actor_var_in_sources(Some(active_local_override), project_docs, "actor_a")
                 .as_deref(),
             Some("custom_ref")
         );
-
-        // 4. Without an explicit import, `global let` is still discovered, while private `let` in
-        //    non-imported scripts does not leak.
         assert_eq!(
             find_bound_actor_var_in_sources(Some(active_no_import), project_docs, "actor_a")
                 .as_deref(),
@@ -2939,9 +3692,15 @@ bg("bg/room").show()
                 c.kind == crate::model::CommandKind::Dialogue && c.raw_source.contains("Line 1")
             })
             .expect("dialogue command");
-        let next = insert_raw_snippet_after(src, Some(dialogue), r#"char("actor_a").pose("Smile").show()"#);
+        let next = insert_raw_snippet_after(
+            src,
+            Some(dialogue),
+            r#"char("actor_a").pose("Smile").show()"#,
+        );
         assert!(
-            next.contains("        \"Narrator\": \"Line 1\"\n        char(\"actor_a\").pose(\"Smile\").show()\n"),
+            next.contains(
+                "        \"Narrator\": \"Line 1\"\n        char(\"actor_a\").pose(\"Smile\").show()\n"
+            ),
             "unexpected inserted source:\n{next}"
         );
     }

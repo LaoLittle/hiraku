@@ -40,12 +40,21 @@ pub const EDITOR_RENDER_LAYER: usize = 31;
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct EditorCamera(pub Entity);
 
+/// Top-level Blender-style workspace tab shared across the editor workbench.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkbenchWorkspaceTab {
+    #[default]
+    Story,
+    Characters,
+}
+
 /// Resizable split pane geometry and layout presets.
 #[derive(Resource, Clone, Debug)]
 pub struct EditorLayoutState {
     pub left_width: f32,
     pub right_width: f32,
     pub viewport_ratio: f32,
+    pub left_split_ratio: f32,
     pub viewport_maximized: bool,
     pub active_drag: Option<SplitHandle>,
 }
@@ -56,6 +65,7 @@ impl Default for EditorLayoutState {
             left_width: 340.0,
             right_width: 330.0,
             viewport_ratio: 0.50,
+            left_split_ratio: 0.62,
             viewport_maximized: false,
             active_drag: None,
         }
@@ -67,13 +77,26 @@ pub enum SplitHandle {
     Left,
     Right,
     CenterHorizontal,
+    LeftHorizontal,
 }
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct WorkbenchRootNode;
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct WorkbenchStoryBody;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct WorkbenchCharactersBody;
+
+#[derive(Component, Default, Clone, Copy)]
 pub struct LeftColumnPane;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct LeftTopCommandSlot;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct LeftBottomAssetSlot;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct CenterColumnPane;
@@ -123,7 +146,8 @@ pub struct EditorLayoutPlugin;
 
 impl Plugin for EditorLayoutPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<EditorLayoutState>()
+        app.init_resource::<WorkbenchWorkspaceTab>()
+            .init_resource::<EditorLayoutState>()
             .init_resource::<DraftAutosaveWorkerRes>()
             .init_resource::<UnsavedLeaveGuard>()
             .add_systems(Startup, setup_editor_shell)
@@ -131,6 +155,7 @@ impl Plugin for EditorLayoutPlugin {
                 Update,
                 (
                     sync_app_view_mode_visibility,
+                    sync_workspace_tab_visibility,
                     attach_editor_ui_camera,
                     attach_editor_cjk_fallback_fonts,
                     handle_split_handle_drag,
@@ -245,7 +270,7 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                     ]
                 ]
                 --
-                // Main 3-column workbench area
+                // Main 3-column Story workbench area (visible when WorkbenchWorkspaceTab::Story)
                 Node {
                     width: percent(100),
                     flex_grow: 1.0,
@@ -256,10 +281,12 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                     align_items: AlignItems::Stretch,
                     padding: UiRect::all(px(6)),
                     column_gap: px(0),
+                    overflow: Overflow::clip(),
                 }
+                WorkbenchStoryBody
                 BackgroundColor({colors::WORKSPACE_BG})
                 Children [
-                    // Left column: Script tabs & Command List
+                    // Left column: Top Command List + draggable splitter + Bottom docked Asset Browser
                     Node {
                         width: px(340),
                         min_width: px(220),
@@ -267,10 +294,40 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                         min_height: px(0),
                         display: Display::Flex,
                         flex_direction: FlexDirection::Column,
+                        align_items: AlignItems::Stretch,
+                        overflow: Overflow::clip(),
                     }
                     LeftColumnPane
                     Children [
-                        @command_list::command_list_panel_scene()
+                        Node {
+                            width: percent(100),
+                            height: percent(62),
+                            min_height: px(140),
+                            flex_shrink: 1.0,
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            overflow: Overflow::clip(),
+                        }
+                        LeftTopCommandSlot
+                        Children [
+                            @command_list::command_list_panel_scene()
+                        ]
+                        --
+                        @horizontal_splitter(SplitHandle::LeftHorizontal)
+                        --
+                        Node {
+                            width: percent(100),
+                            flex_grow: 1.0,
+                            flex_basis: px(0),
+                            min_height: px(140),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            overflow: Overflow::clip(),
+                        }
+                        LeftBottomAssetSlot
+                        Children [
+                            @asset_browser::asset_browser_panel_scene()
+                        ]
                     ]
                     --
                     // Left | Center vertical drag splitter
@@ -335,9 +392,25 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                     ]
                 ]
                 --
-                @asset_browser::asset_browser_overlay_scene()
+                // Full-window Characters workspace tab (visible when WorkbenchWorkspaceTab::Characters)
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_height: px(0),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Stretch,
+                    padding: UiRect::all(px(6)),
+                    overflow: Overflow::clip(),
+                }
+                WorkbenchCharactersBody
+                BackgroundColor({colors::WORKSPACE_BG})
+                Children [
+                    @character_preview::characters_workspace_scene()
+                ]
                 --
-                @character_preview::character_preview_overlay_scene()
+                @character_preview::texture_preview_lightbox_scene()
                 --
                 @log_window::log_window_overlay_scene()
                 --
@@ -552,8 +625,12 @@ fn handle_split_handle_drag(
             layout.right_width = (w - cursor.x).clamp(240.0, (w * 0.45).max(280.0));
         }
         SplitHandle::CenterHorizontal => {
-            let local_y = (cursor.y - 46.0).clamp(160.0, h - 160.0);
+            let local_y = (cursor.y - 46.0).clamp(160.0, (h - 160.0).max(160.0));
             layout.viewport_ratio = (local_y / h).clamp(0.22, 0.78);
+        }
+        SplitHandle::LeftHorizontal => {
+            let local_y = (cursor.y - 46.0).clamp(140.0, (h - 140.0).max(140.0));
+            layout.left_split_ratio = (local_y / h).clamp(0.25, 0.78);
         }
     }
 }
@@ -561,11 +638,71 @@ fn handle_split_handle_drag(
 fn apply_layout_dimensions(
     layout: Res<EditorLayoutState>,
     project: Res<EditorProject>,
-    mut left: Query<&mut Node, (With<LeftColumnPane>, Without<RightColumnPane>, Without<CenterTopViewportSlot>, Without<CenterBottomGraphSlot>)>,
-    mut right: Query<&mut Node, (With<RightColumnPane>, Without<LeftColumnPane>, Without<CenterTopViewportSlot>, Without<CenterBottomGraphSlot>)>,
-    mut top: Query<&mut Node, (With<CenterTopViewportSlot>, Without<LeftColumnPane>, Without<RightColumnPane>, Without<CenterBottomGraphSlot>)>,
-    mut bottom: Query<&mut Node, (With<CenterBottomGraphSlot>, Without<LeftColumnPane>, Without<RightColumnPane>, Without<CenterTopViewportSlot>)>,
-    mut splitters: Query<(&SplitHandle, &mut Node), (Without<LeftColumnPane>, Without<RightColumnPane>, Without<CenterTopViewportSlot>, Without<CenterBottomGraphSlot>)>,
+    mut left: Query<
+        &mut Node,
+        (
+            With<LeftColumnPane>,
+            Without<RightColumnPane>,
+            Without<CenterTopViewportSlot>,
+            Without<CenterBottomGraphSlot>,
+            Without<LeftTopCommandSlot>,
+            Without<SplitHandle>,
+        ),
+    >,
+    mut left_top: Query<
+        &mut Node,
+        (
+            With<LeftTopCommandSlot>,
+            Without<LeftColumnPane>,
+            Without<RightColumnPane>,
+            Without<CenterTopViewportSlot>,
+            Without<CenterBottomGraphSlot>,
+            Without<SplitHandle>,
+        ),
+    >,
+    mut right: Query<
+        &mut Node,
+        (
+            With<RightColumnPane>,
+            Without<LeftColumnPane>,
+            Without<CenterTopViewportSlot>,
+            Without<CenterBottomGraphSlot>,
+            Without<LeftTopCommandSlot>,
+            Without<SplitHandle>,
+        ),
+    >,
+    mut top: Query<
+        &mut Node,
+        (
+            With<CenterTopViewportSlot>,
+            Without<LeftColumnPane>,
+            Without<RightColumnPane>,
+            Without<CenterBottomGraphSlot>,
+            Without<LeftTopCommandSlot>,
+            Without<SplitHandle>,
+        ),
+    >,
+    mut bottom: Query<
+        &mut Node,
+        (
+            With<CenterBottomGraphSlot>,
+            Without<LeftColumnPane>,
+            Without<RightColumnPane>,
+            Without<CenterTopViewportSlot>,
+            Without<LeftTopCommandSlot>,
+            Without<SplitHandle>,
+        ),
+    >,
+    mut splitters: Query<
+        (&SplitHandle, &mut Node),
+        (
+            Without<LeftColumnPane>,
+            Without<RightColumnPane>,
+            Without<CenterTopViewportSlot>,
+            Without<CenterBottomGraphSlot>,
+            Without<LeftTopCommandSlot>,
+        ),
+    >,
 ) {
     let maximized = layout.viewport_maximized || project.layout_preset == LayoutPreset::ViewportFocus;
     let graph_focus = !layout.viewport_maximized && project.layout_preset == LayoutPreset::GraphFocus;
@@ -578,6 +715,12 @@ fn apply_layout_dimensions(
         }
         if node.width != w {
             node.width = w;
+        }
+    }
+    if let Ok(mut node) = left_top.single_mut() {
+        let h = percent(layout.left_split_ratio * 100.0);
+        if node.height != h {
+            node.height = h;
         }
     }
     if let Ok(mut node) = right.single_mut() {
@@ -612,7 +755,7 @@ fn apply_layout_dimensions(
     }
     for (handle, mut node) in &mut splitters {
         let d = match handle {
-            SplitHandle::Left | SplitHandle::Right => {
+            SplitHandle::Left | SplitHandle::Right | SplitHandle::LeftHorizontal => {
                 if maximized { Display::None } else { Display::Flex }
             }
             SplitHandle::CenterHorizontal => {
@@ -622,6 +765,37 @@ fn apply_layout_dimensions(
         if node.display != d {
             node.display = d;
         }
+    }
+}
+
+fn sync_workspace_tab_visibility(
+    view_mode: Res<AppViewMode>,
+    mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
+    mut q_story: Query<&mut Node, (With<WorkbenchStoryBody>, Without<WorkbenchCharactersBody>)>,
+    mut q_chars: Query<&mut Node, (With<WorkbenchCharactersBody>, Without<WorkbenchStoryBody>)>,
+) {
+    if *view_mode == AppViewMode::Hub && *workspace_tab != WorkbenchWorkspaceTab::Story {
+        *workspace_tab = WorkbenchWorkspaceTab::Story;
+    }
+    let story_disp = if *workspace_tab == WorkbenchWorkspaceTab::Story {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    let chars_disp = if *workspace_tab == WorkbenchWorkspaceTab::Characters {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    if let Ok(mut node) = q_story.single_mut()
+        && node.display != story_disp
+    {
+        node.display = story_disp;
+    }
+    if let Ok(mut node) = q_chars.single_mut()
+        && node.display != chars_disp
+    {
+        node.display = chars_disp;
     }
 }
 

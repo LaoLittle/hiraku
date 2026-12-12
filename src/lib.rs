@@ -107,6 +107,7 @@ pub fn build_editor_app_with_script(
         left_width: project.initial_session.left_width,
         right_width: project.initial_session.right_width,
         viewport_ratio: project.initial_session.viewport_ratio,
+        left_split_ratio: 0.62,
         viewport_maximized: false,
         active_drag: None,
     };

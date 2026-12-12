@@ -1,10 +1,10 @@
-//! Floating, draggable Asset Browser & Importer panel built with Bevy 0.20 `bsn!`,
+//! Docked bottom-left Asset Browser & Importer panel built with Bevy 0.20 `bsn!`,
 //! official `bevy_feathers` controls, Lucide icons, and native `rfd` file pickers.
 //!
-//! Displays categorized project assets (Characters, Textures, Music, SFX, Fonts),
-//! supports importing raw images/audio/fonts and `.texture.hson`/`.char.hson`/`.music.hson`/`.sfx.hson`/`.font.hson`
-//! bundles via `crate::model::asset_import`, and emits `PreviewRequest` when clicking a Character
-//! or Texture row to open the Character & Asset Previewer.
+//! Displays categorized project assets (Characters, Textures, BGM, SFX, Fonts),
+//! supports importing raw images/audio/fonts and `.texture.hson`/`.char.hson`/`.music.hson`/
+//! `.sfx.hson`/`.font.hson` bundles via `crate::model::asset_import`, and emits `PreviewRequest`
+//! when clicking a Character (auto-switching to the `Characters` workspace tab) or Texture.
 
 use std::path::PathBuf;
 
@@ -18,13 +18,12 @@ use bevy::{
         display::caption,
         font_styles::InheritableFont,
     },
-    input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel},
-    input_focus::InputFocus,
+    input::mouse::{MouseScrollUnit, MouseWheel},
     picking::{cursor::EntityCursor, hover::HoverMap},
     prelude::*,
     text::{EditableText, FontSourceTemplate, TextEditChange},
     ui_widgets::Activate,
-    window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
+    window::{RequestRedraw, SystemCursorIcon},
 };
 
 use crate::icons::{self, Icon};
@@ -32,20 +31,16 @@ use crate::layout::Tooltip;
 use crate::model::{
     EditorProject,
     asset_import::{
-        AudioCategory, AudioImportOptions, TextureCategory, TextureImportOptions, import_audio,
-        import_character_bundle, import_font, import_texture, refresh_project_after_import,
+        AudioCategory, AudioImportOptions, ImportReport, TextureCategory, TextureImportOptions,
+        import_audio, import_character_bundle, import_font, import_texture,
+        refresh_project_after_import,
     },
 };
 use crate::theme::colors;
 use crate::ui::character_preview::PreviewRequest;
+use crate::ui::start_screen::AppViewMode;
 
-const BROWSER_WINDOW_W: f32 = 580.0;
-const BROWSER_WINDOW_H: f32 = 500.0;
 const MAX_VISIBLE_ROWS: usize = 250;
-
-/// Requests toggling or opening the floating Asset Browser panel.
-#[derive(Message, Clone, Copy, Debug, Default)]
-pub struct AssetBrowserToggle;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AssetTab {
@@ -66,27 +61,34 @@ impl AssetTab {
         Self::Fonts,
     ];
 
-    fn label(self) -> &'static str {
+    fn short_label(self) -> &'static str {
         match self {
-            Self::Characters => "Characters",
-            Self::Textures => "Textures",
-            Self::Music => "Music",
+            Self::Characters => "Chars",
+            Self::Textures => "Tex",
+            Self::Music => "BGM",
             Self::Sfx => "SFX",
             Self::Fonts => "Fonts",
+        }
+    }
+
+    fn empty_label(self) -> &'static str {
+        match self {
+            Self::Characters => "characters",
+            Self::Textures => "textures",
+            Self::Music => "music tracks",
+            Self::Sfx => "sound effects",
+            Self::Fonts => "fonts",
         }
     }
 }
 
 #[derive(Resource)]
 struct AssetBrowserState {
-    open: bool,
     active_tab: AssetTab,
     filter: String,
     show_character_atlas_parts: bool,
     status_message: String,
     status_is_error: bool,
-    dragging: bool,
-    position: Option<Vec2>,
     dirty: bool,
     last_project_revision: u64,
 }
@@ -94,26 +96,16 @@ struct AssetBrowserState {
 impl Default for AssetBrowserState {
     fn default() -> Self {
         Self {
-            open: false,
             active_tab: AssetTab::Characters,
             filter: String::new(),
             show_character_atlas_parts: false,
-            status_message: "Click a Character or Texture to preview, or use Import buttons above."
-                .to_string(),
+            status_message: "Click a character or texture to preview".to_string(),
             status_is_error: false,
-            dragging: false,
-            position: None,
             dirty: true,
             last_project_revision: u64::MAX,
         }
     }
 }
-
-#[derive(Component, Default, Clone, Copy)]
-pub struct FloatingAssetBrowserWindow;
-
-#[derive(Component, Default, Clone, Copy)]
-struct AssetBrowserHeader;
 
 #[derive(Component, Default, Clone, Copy)]
 struct AssetBrowserCountBadge;
@@ -146,81 +138,69 @@ pub struct AssetBrowserPlugin;
 
 impl Plugin for AssetBrowserPlugin {
     fn build(&self, app: &mut App) {
-        app.add_message::<AssetBrowserToggle>()
-            .init_resource::<AssetBrowserState>()
-            .add_systems(
-                Update,
-                (
-                    handle_asset_browser_toggle,
-                    handle_asset_browser_shortcuts,
-                    handle_asset_browser_drag_and_scroll,
-                    sync_asset_browser_ui,
-                ),
-            );
+        app.init_resource::<AssetBrowserState>().add_systems(
+            Update,
+            (handle_asset_browser_scroll, sync_asset_browser_ui),
+        );
     }
 }
 
-pub fn asset_browser_overlay_scene() -> impl Scene {
+/// Docked bottom-left Asset Browser & Importer panel intended for `LeftColumnPane`.
+pub fn asset_browser_panel_scene() -> impl Scene {
     bsn! {
         Node {
-            position_type: PositionType::Absolute,
-            left: px(28),
-            top: px(52),
-            width: px(BROWSER_WINDOW_W),
-            height: px(BROWSER_WINDOW_H),
-            display: Display::None,
+            width: percent(100),
+            height: percent(100),
+            min_width: px(0),
+            min_height: px(0),
+            display: Display::Flex,
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Stretch,
-            border: UiRect::all(px(1)),
-            border_radius: BorderRadius::all(px(8)),
             overflow: Overflow::clip(),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(6)),
         }
-        ZIndex(82)
-        FloatingAssetBrowserWindow
-        BackgroundColor({colors::PANEL_BG.with_alpha(0.98)})
-        BorderColor::all(colors::ROW_SELECTED_BORDER.with_alpha(0.65))
-        Pickable::default()
-        on(on_browser_absorb_press)
+        BackgroundColor({colors::PANEL_BG})
+        BorderColor::all(colors::PANEL_BORDER)
         Children [
-            // Draggable header bar
+            // Compact header bar: title + count badge + quick import icon buttons
             Node {
                 width: percent(100),
-                height: px(34),
+                height: px(32),
                 flex_shrink: 0.0,
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::SpaceBetween,
-                padding: UiRect::horizontal(px(10)),
-                column_gap: px(8),
+                padding: UiRect::horizontal(px(8)),
+                column_gap: px(4),
                 border: UiRect::bottom(px(1)),
+                overflow: Overflow::clip(),
             }
-            AssetBrowserHeader
             BackgroundColor({colors::PANEL_HEADER_BG})
             BorderColor::all(colors::PANEL_BORDER)
-            EntityCursor::System(SystemCursorIcon::Grab)
-            on(on_header_press)
             Children [
                 Node {
                     display: Display::Flex,
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
-                    column_gap: px(7),
+                    column_gap: px(5),
+                    flex_shrink: 0.0,
                 }
                 Children [
-                    @{icons::icon(Icon::FolderTree, 14.0, colors::GRAPH_NODE_SELECTED_BORDER)}
+                    @{icons::icon(Icon::FolderTree, 13.0, colors::GRAPH_NODE_SELECTED_BORDER)}
                     --
-                    Text("Asset Browser")
+                    Text("Assets")
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::BOLD),
-                        font_size: size::MEDIUM_FONT,
+                        font_size: size::COMPACT_FONT,
                     }
                     TextColor({colors::TEXT_PRIMARY})
                     Pickable::IGNORE
                     --
                     Node {
-                        padding: UiRect::axes(px(6), px(1)),
-                        border_radius: BorderRadius::all(px(10)),
+                        padding: UiRect::axes(px(5), px(1)),
+                        border_radius: BorderRadius::all(px(8)),
                     }
                     BackgroundColor({colors::GRAPH_PORT_BG})
                     Pickable::IGNORE
@@ -229,158 +209,111 @@ pub fn asset_browser_overlay_scene() -> impl Scene {
                         AssetBrowserCountBadge
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(10.5),
+                            font_size: FontSize::Px(10.0),
                         }
                         TextColor({colors::TEXT_MUTED})
                         Pickable::IGNORE
                     ]
                 ]
                 --
+                // Compact +Import actions cluster
                 Node {
                     display: Display::Flex,
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
-                    column_gap: px(4),
+                    column_gap: px(2),
+                    flex_shrink: 0.0,
                 }
                 Children [
                     @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::RefreshCw, 13.0)} },
+                        @caption: bsn! { @{icons::button_icon(Icon::User, 12.5)} },
+                        @variant: ButtonVariant::Primary,
+                    }
+                    Tooltip("Import Character Bundle (.char.hson)")
+                    on(on_import_character_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon(Icon::Image, 12.5)} },
+                        @variant: ButtonVariant::Normal,
+                    }
+                    Tooltip("Import Texture (.texture.hson or PNG/JPG/WebP)")
+                    on(on_import_texture_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon(Icon::Music, 12.5)} },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Import Music / BGM (.music.hson or Audio)")
+                    on(on_import_music_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon(Icon::Sparkles, 12.5)} },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Import SFX (.sfx.hson or Audio)")
+                    on(on_import_sfx_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon(Icon::FileText, 12.5)} },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Import Font (.font.hson or .ttf/.otf)")
+                    on(on_import_font_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon(Icon::RefreshCw, 12.0)} },
                         @variant: ButtonVariant::Plain,
                     }
                     Tooltip("Refresh Asset Catalog")
                     on(on_refresh_assets_clicked)
-                    --
-                    @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::X, 13.5)} },
-                        @variant: ButtonVariant::Plain,
-                    }
-                    Tooltip("Close (Esc)")
-                    on(on_close_browser_clicked)
                 ]
             ]
             --
-            // Import action toolbar
+            // Category filter pills + search box
             Node {
                 width: percent(100),
                 flex_shrink: 0.0,
                 display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                align_items: AlignItems::Center,
-                padding: UiRect::axes(px(10), px(7)),
-                column_gap: px(6),
-                row_gap: px(6),
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::axes(px(7), px(5)),
+                row_gap: px(5),
                 border: UiRect::bottom(px(1)),
             }
             BackgroundColor({colors::TOOLBAR_BG})
             BorderColor::all(colors::PANEL_BORDER)
             Children [
-                @FeathersButton {
-                    @caption: bsn_list! {
-                        @{icons::button_icon(Icon::Image, 12.5)}
-                        --
-                        Node { margin: UiRect::left(px(4)) }
-                        @caption("Texture")
-                    },
-                    @variant: ButtonVariant::Normal,
-                }
-                Tooltip("Import .texture.hson or raw PNG/JPG/WebP image")
-                on(on_import_texture_clicked)
-                --
-                @FeathersButton {
-                    @caption: bsn_list! {
-                        @{icons::button_icon(Icon::User, 12.5)}
-                        --
-                        Node { margin: UiRect::left(px(4)) }
-                        @caption("Character")
-                    },
-                    @variant: ButtonVariant::Primary,
-                }
-                Tooltip("Import .char.hson bundle + referenced part textures")
-                on(on_import_character_clicked)
-                --
-                @FeathersButton {
-                    @caption: bsn_list! {
-                        @{icons::button_icon(Icon::Music, 12.5)}
-                        --
-                        Node { margin: UiRect::left(px(4)) }
-                        @caption("BGM")
-                    },
-                    @variant: ButtonVariant::Normal,
-                }
-                Tooltip("Import .music.hson or raw BGM audio file")
-                on(on_import_music_clicked)
-                --
-                @FeathersButton {
-                    @caption: bsn_list! {
-                        @{icons::button_icon(Icon::Sparkles, 12.5)}
-                        --
-                        Node { margin: UiRect::left(px(4)) }
-                        @caption("SFX")
-                    },
-                    @variant: ButtonVariant::Normal,
-                }
-                Tooltip("Import .sfx.hson or raw sound effect audio file")
-                on(on_import_sfx_clicked)
-                --
-                @FeathersButton {
-                    @caption: bsn_list! {
-                        @{icons::button_icon(Icon::FileText, 12.5)}
-                        --
-                        Node { margin: UiRect::left(px(4)) }
-                        @caption("Font")
-                    },
-                    @variant: ButtonVariant::Normal,
-                }
-                Tooltip("Import .font.hson or .ttf/.otf font into project/fonts/")
-                on(on_import_font_clicked)
-            ]
-            --
-            // Category tabs + filter bar
-            Node {
-                width: percent(100),
-                flex_shrink: 0.0,
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                padding: UiRect::axes(px(10), px(6)),
-                column_gap: px(8),
-                border: UiRect::bottom(px(1)),
-            }
-            BackgroundColor({colors::PANEL_HEADER_BG.with_alpha(0.75)})
-            BorderColor::all(colors::PANEL_BORDER)
-            Children [
                 Node {
+                    width: percent(100),
                     display: Display::Flex,
                     flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
                     align_items: AlignItems::Center,
-                    column_gap: px(4),
+                    column_gap: px(3),
+                    row_gap: px(3),
                 }
                 AssetBrowserTabsBar
                 --
                 @FeathersTextInputContainer
                 Node {
-                    width: px(155),
-                    height: px(24),
-                    flex_grow: 0.0,
+                    width: percent(100),
+                    height: px(22),
                     align_items: AlignItems::Center,
                     column_gap: px(4),
                 }
                 Children [
-                    @{icons::icon(Icon::Search, 11.5, colors::TEXT_MUTED)}
+                    @{icons::icon(Icon::Search, 11.0, colors::TEXT_MUTED)}
                     --
                     @FeathersTextInput
                     AssetBrowserFilterInput
                     InheritableFont {
                         font: fonts::REGULAR,
-                        font_size: size::COMPACT_FONT,
+                        font_size: FontSize::Px(11.0),
                     }
                     on(on_filter_changed)
                 ]
             ]
             --
-            // Scrollable asset rows
+            // Scrollable asset list body
             Node {
                 width: percent(100),
                 flex_grow: 1.0,
@@ -388,11 +321,8 @@ pub fn asset_browser_overlay_scene() -> impl Scene {
                 min_height: px(0),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
-                overflow: Overflow {
-                    x: OverflowAxis::Clip,
-                    y: OverflowAxis::Scroll,
-                },
-                padding: UiRect::all(px(8)),
+                overflow: Overflow::scroll_y(),
+                padding: UiRect::all(px(6)),
             }
             AssetBrowserScrollArea
             ScrollPosition::default()
@@ -403,20 +333,20 @@ pub fn asset_browser_overlay_scene() -> impl Scene {
                     flex_shrink: 0.0,
                     display: Display::Flex,
                     flex_direction: FlexDirection::Column,
-                    row_gap: px(4),
+                    row_gap: px(3),
                 }
                 AssetBrowserListBody
             ]
             --
-            // Status footer
+            // Compact status footer
             Node {
                 width: percent(100),
-                height: px(28),
+                height: px(22),
                 flex_shrink: 0.0,
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
-                padding: UiRect::horizontal(px(10)),
+                padding: UiRect::horizontal(px(8)),
                 border: UiRect::top(px(1)),
                 overflow: Overflow::clip(),
             }
@@ -427,29 +357,12 @@ pub fn asset_browser_overlay_scene() -> impl Scene {
                 AssetBrowserStatusLabel
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::REGULAR),
-                    font_size: FontSize::Px(11.0),
+                    font_size: FontSize::Px(10.0),
                 }
                 TextColor({colors::TEXT_MUTED})
             ]
         ]
     }
-}
-
-fn on_browser_absorb_press(mut press: On<PointerPress>) {
-    press.propagate(false);
-}
-
-fn on_header_press(mut press: On<PointerPress>, mut state: ResMut<AssetBrowserState>) {
-    press.propagate(false);
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    state.dragging = true;
-}
-
-fn on_close_browser_clicked(_: On<Activate>, mut state: ResMut<AssetBrowserState>) {
-    state.open = false;
-    state.dirty = true;
 }
 
 fn on_refresh_assets_clicked(
@@ -461,7 +374,7 @@ fn on_refresh_assets_clicked(
     project.run_diagnostics();
     project.bump();
     state.status_message = format!(
-        "Refreshed catalog: {} characters, {} textures, {} bgm, {} sfx, {} fonts",
+        "Refreshed: {} chars, {} tex, {} bgm, {} sfx, {} fonts",
         project.assets.engine_catalog.characters.len(),
         project.assets.engine_catalog.textures.len(),
         project.assets.engine_catalog.music.len(),
@@ -488,6 +401,7 @@ fn on_tab_clicked(
     mut press: On<PointerPress>,
     tabs: Query<&AssetTabButton>,
     mut state: ResMut<AssetBrowserState>,
+    mut q_scroll: Query<&mut ScrollPosition, With<AssetBrowserScrollArea>>,
 ) {
     if press.button != PointerButton::Primary {
         return;
@@ -496,6 +410,9 @@ fn on_tab_clicked(
         if state.active_tab != tab {
             state.active_tab = tab;
             state.dirty = true;
+            if let Ok(mut scroll) = q_scroll.single_mut() {
+                scroll.y = 0.0;
+            }
         }
         press.propagate(false);
     }
@@ -532,6 +449,24 @@ fn on_asset_row_pressed(
     }
 }
 
+fn on_asset_row_over(
+    over: On<PointerOver>,
+    mut q_bg: Query<&mut BackgroundColor, With<AssetPreviewAction>>,
+) {
+    if let Ok(mut bg) = q_bg.get_mut(over.event_target()) {
+        bg.0 = colors::ROW_HOVER;
+    }
+}
+
+fn on_asset_row_out(
+    out: On<PointerOut>,
+    mut q_bg: Query<&mut BackgroundColor, With<AssetPreviewAction>>,
+) {
+    if let Ok(mut bg) = q_bg.get_mut(out.event_target()) {
+        bg.0 = colors::GRAPH_PORT_BG.with_alpha(0.65);
+    }
+}
+
 fn run_batch_import<F>(
     files: Option<Vec<PathBuf>>,
     project: &mut EditorProject,
@@ -539,7 +474,7 @@ fn run_batch_import<F>(
     tab_after: AssetTab,
     mut importer: F,
 ) where
-    F: FnMut(&std::path::Path, &std::path::Path) -> Result<crate::model::asset_import::ImportReport, String>,
+    F: FnMut(&std::path::Path, &std::path::Path) -> Result<ImportReport, String>,
 {
     let Some(paths) = files else {
         return;
@@ -572,7 +507,7 @@ fn run_batch_import<F>(
         state.status_message = if imported_count == 1 {
             last_summary
         } else {
-            format!("Imported {imported_count} assets successfully")
+            format!("Imported {imported_count} assets")
         };
         state.status_is_error = false;
     } else {
@@ -672,48 +607,11 @@ fn on_import_font_clicked(
     run_batch_import(files, &mut project, &mut state, AssetTab::Fonts, import_font);
 }
 
-fn handle_asset_browser_toggle(
-    mut toggle_reader: MessageReader<AssetBrowserToggle>,
-    mut state: ResMut<AssetBrowserState>,
-) {
-    let mut toggled = false;
-    for _ in toggle_reader.read() {
-        state.open = !state.open;
-        toggled = true;
-    }
-    if toggled {
-        state.dirty = true;
-    }
-}
-
-fn handle_asset_browser_shortcuts(
-    keys: Res<ButtonInput<KeyCode>>,
-    focus: Res<InputFocus>,
-    editable: Query<(), With<EditableText>>,
-    mut state: ResMut<AssetBrowserState>,
-) {
-    if !state.open {
-        return;
-    }
-    if focus.get().is_some_and(|e| editable.contains(e)) {
-        return;
-    }
-    if keys.just_pressed(KeyCode::Escape) {
-        state.open = false;
-        state.dirty = true;
-    }
-}
-
-fn handle_asset_browser_drag_and_scroll(
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
-    mut motion: MessageReader<MouseMotion>,
+fn handle_asset_browser_scroll(
+    view_mode: Res<AppViewMode>,
     mut wheel: MessageReader<MouseWheel>,
     hover_map: Res<HoverMap>,
     parents: Query<&ChildOf>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    mut state: ResMut<AssetBrowserState>,
-    mut q_win: Query<&mut Node, With<FloatingAssetBrowserWindow>>,
-    mut q_header: Query<&mut EntityCursor, With<AssetBrowserHeader>>,
     mut q_scroll: Query<
         (Entity, &ComputedNode, &mut ScrollPosition),
         With<AssetBrowserScrollArea>,
@@ -721,39 +619,7 @@ fn handle_asset_browser_drag_and_scroll(
     q_body: Query<&ComputedNode, (With<AssetBrowserListBody>, Without<AssetBrowserScrollArea>)>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let mut mouse_delta = Vec2::ZERO;
-    for ev in motion.read() {
-        mouse_delta += ev.delta;
-    }
-
-    if !state.open || !mouse_buttons.pressed(MouseButton::Left) {
-        if state.dragging {
-            state.dragging = false;
-            if let Ok(mut cursor) = q_header.single_mut() {
-                *cursor = EntityCursor::System(SystemCursorIcon::Grab);
-            }
-        }
-    } else if state.dragging {
-        if let Ok(mut cursor) = q_header.single_mut() {
-            *cursor = EntityCursor::System(SystemCursorIcon::Grabbing);
-        }
-        if mouse_delta != Vec2::ZERO {
-            let (win_w, win_h) = windows
-                .single()
-                .map(|w| (w.width(), w.height()))
-                .unwrap_or((1540.0, 920.0));
-            let pos = state.position.get_or_insert_with(|| Vec2::new(28.0, 52.0));
-            *pos += mouse_delta;
-            pos.x = pos.x.clamp(8.0, (win_w - BROWSER_WINDOW_W - 8.0).max(8.0));
-            pos.y = pos.y.clamp(42.0, (win_h - BROWSER_WINDOW_H - 8.0).max(42.0));
-            if let Ok(mut node) = q_win.single_mut() {
-                node.left = px(pos.x);
-                node.top = px(pos.y);
-            }
-        }
-    }
-
-    if !state.open {
+    if *view_mode != AppViewMode::Workbench {
         wheel.clear();
         return;
     }
@@ -778,7 +644,7 @@ fn handle_asset_browser_drag_and_scroll(
     });
     if hovered {
         let viewport_h =
-            (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 16.0).max(1.0);
+            (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 12.0).max(1.0);
         let content_h = q_body
             .single()
             .ok()
@@ -794,9 +660,9 @@ fn handle_asset_browser_drag_and_scroll(
 }
 
 fn sync_asset_browser_ui(
+    view_mode: Res<AppViewMode>,
     project: Res<EditorProject>,
     mut state: ResMut<AssetBrowserState>,
-    mut q_win: Query<&mut Node, With<FloatingAssetBrowserWindow>>,
     mut q_badge: Query<
         &mut Text,
         (With<AssetBrowserCountBadge>, Without<AssetBrowserStatusLabel>),
@@ -810,20 +676,15 @@ fn sync_asset_browser_ui(
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
+    if *view_mode != AppViewMode::Workbench {
+        return;
+    }
     if !state.dirty && state.last_project_revision == project.revision {
         return;
     }
     state.dirty = false;
     state.last_project_revision = project.revision;
     redraw.write(RequestRedraw);
-
-    if let Ok(mut win_node) = q_win.single_mut() {
-        win_node.display = if state.open {
-            Display::Flex
-        } else {
-            Display::None
-        };
-    }
 
     let catalog = &project.assets.engine_catalog;
     let standalone_tex_count = catalog
@@ -850,11 +711,7 @@ fn sync_asset_browser_ui(
         };
     }
 
-    if !state.open {
-        return;
-    }
-
-    // Rebuild category tabs with live counts
+    // Rebuild compact category pills with live counts
     if let Ok(tabs_entity) = q_tabs.single() {
         commands.entity(tabs_entity).despawn_children();
         for tab in AssetTab::ALL {
@@ -887,12 +744,12 @@ fn sync_asset_browser_ui(
             } else {
                 colors::TEXT_MUTED
             };
-            let label = format!("{} ({count})", tab.label());
+            let label = format!("{} {count}", tab.short_label());
 
             let tab_id = commands
                 .spawn_scene(bsn! {
                     Node {
-                        padding: UiRect::axes(px(7), px(3)),
+                        padding: UiRect::axes(px(5), px(2)),
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(4)),
                     }
@@ -903,7 +760,7 @@ fn sync_asset_browser_ui(
                         Text({label})
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::REGULAR),
-                            font_size: FontSize::Px(11.0),
+                            font_size: FontSize::Px(10.0),
                         }
                         TextColor({label_color})
                         Pickable::IGNORE
@@ -916,7 +773,7 @@ fn sync_asset_browser_ui(
         }
     }
 
-    // Rebuild asset list rows
+    // Rebuild scrollable asset rows
     let Ok(body_entity) = q_body.single() else {
         return;
     };
@@ -935,7 +792,7 @@ fn sync_asset_browser_ui(
                 {
                     continue;
                 }
-                let subtitle = format!("{} ({} poses)", ch.display_name, ch.poses.len());
+                let subtitle = format!("{} · {} poses", ch.display_name, ch.poses.len());
                 let row = spawn_asset_row(
                     &mut commands,
                     Icon::User,
@@ -950,13 +807,12 @@ fn sync_asset_browser_ui(
         }
         AssetTab::Textures => {
             let show_parts = state.show_character_atlas_parts || !query.is_empty();
-            // Compact toggle bar for character atlas sub-textures
             let hidden_parts = catalog.textures.len().saturating_sub(standalone_tex_count);
             if hidden_parts > 0 {
                 let toggle_label = if state.show_character_atlas_parts {
-                    format!("Hide {hidden_parts} character part textures")
+                    format!("Hide {hidden_parts} char parts")
                 } else {
-                    format!("Show {hidden_parts} character part textures")
+                    format!("+{hidden_parts} char parts")
                 };
                 let bar = commands
                     .spawn_scene(bsn! {
@@ -965,7 +821,7 @@ fn sync_asset_browser_ui(
                             display: Display::Flex,
                             flex_direction: FlexDirection::Row,
                             justify_content: JustifyContent::FlexEnd,
-                            margin: UiRect::bottom(px(2)),
+                            margin: UiRect::bottom(px(1)),
                         }
                         Children [
                             @FeathersButton {
@@ -1080,17 +936,17 @@ fn sync_asset_browser_ui(
     if rendered == 0 {
         let empty_msg = if query.is_empty() {
             format!(
-                "No {} imported yet. Use the Import buttons above to add assets.",
-                state.active_tab.label().to_ascii_lowercase()
+                "No {} yet — use header import buttons.",
+                state.active_tab.empty_label()
             )
         } else {
-            format!("No matching assets for \"{}\".", state.filter.trim())
+            format!("No matches for \"{}\"", state.filter.trim())
         };
         let empty = commands
             .spawn_scene(bsn! {
                 Node {
                     width: percent(100),
-                    padding: UiRect::all(px(18)),
+                    padding: UiRect::all(px(12)),
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
                 }
@@ -1098,7 +954,7 @@ fn sync_asset_browser_ui(
                     Text({empty_msg})
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: size::COMPACT_FONT,
+                        font_size: FontSize::Px(11.0),
                     }
                     TextColor({colors::TEXT_MUTED})
                 ]
@@ -1110,14 +966,14 @@ fn sync_asset_browser_ui(
             .spawn_scene(bsn! {
                 Node {
                     width: percent(100),
-                    padding: UiRect::axes(px(8), px(6)),
+                    padding: UiRect::axes(px(6), px(4)),
                     justify_content: JustifyContent::Center,
                 }
                 Children [
-                    Text({format!("+ {truncated_total} more items — type in Search to filter")})
+                    Text({format!("+{truncated_total} more — filter to narrow")})
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(11.0),
+                        font_size: FontSize::Px(10.5),
                     }
                     TextColor({colors::TEXT_MUTED})
                 ]
@@ -1135,50 +991,58 @@ fn spawn_asset_row(
     secondary_label: String,
     preview_action: Option<AssetPreviewAction>,
 ) -> Entity {
-    let previewable = preview_action.is_some();
-    let badge_text = if previewable { "Preview" } else { "" };
+    let trailing_text = match &preview_action {
+        Some(AssetPreviewAction::Character(_)) => "Open",
+        Some(AssetPreviewAction::Texture(_)) => "View",
+        None => "",
+    };
 
     let mut cmd = commands.spawn_scene(bsn! {
         Node {
             width: percent(100),
+            min_width: px(0),
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::Center,
             justify_content: JustifyContent::SpaceBetween,
-            column_gap: px(8),
-            padding: UiRect::axes(px(9), px(6)),
+            column_gap: px(6),
+            padding: UiRect::axes(px(7), px(4)),
             border: UiRect::all(px(1)),
             border_radius: BorderRadius::all(px(4)),
+            overflow: Overflow::clip(),
         }
         BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.65)})
-        BorderColor::all(colors::PANEL_BORDER.with_alpha(0.75))
+        BorderColor::all(colors::PANEL_BORDER.with_alpha(0.70))
         Children [
             Node {
                 flex_grow: 1.0,
+                flex_basis: px(0),
                 min_width: px(0),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
-                column_gap: px(8),
+                column_gap: px(6),
                 overflow: Overflow::clip(),
             }
             Pickable::IGNORE
             Children [
-                @{icons::icon(glyph, 13.0, accent)}
+                @{icons::icon(glyph, 12.0, accent)}
                 --
                 Node {
                     flex_grow: 1.0,
+                    flex_basis: px(0),
                     min_width: px(0),
                     display: Display::Flex,
                     flex_direction: FlexDirection::Column,
                     row_gap: px(1),
+                    overflow: Overflow::clip(),
                 }
                 Pickable::IGNORE
                 Children [
                     Text({primary_label})
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(11.5),
+                        font_size: FontSize::Px(11.0),
                     }
                     TextColor({colors::TEXT_PRIMARY})
                     Pickable::IGNORE
@@ -1186,17 +1050,17 @@ fn spawn_asset_row(
                     Text({secondary_label})
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(10.5),
+                        font_size: FontSize::Px(9.5),
                     }
                     TextColor({colors::TEXT_MUTED})
                     Pickable::IGNORE
                 ]
             ]
             --
-            Text({badge_text.to_string()})
+            Text({trailing_text.to_string()})
             TextFont {
                 font: FontSourceTemplate::Handle(fonts::REGULAR),
-                font_size: FontSize::Px(10.5),
+                font_size: FontSize::Px(10.0),
             }
             TextColor({colors::GRAPH_NODE_SELECTED_BORDER})
             Pickable::IGNORE
@@ -1206,6 +1070,8 @@ fn spawn_asset_row(
     if let Some(action) = preview_action {
         cmd.insert((action, EntityCursor::System(SystemCursorIcon::Pointer)));
         cmd.observe(on_asset_row_pressed);
+        cmd.observe(on_asset_row_over);
+        cmd.observe(on_asset_row_out);
     }
 
     cmd.id()

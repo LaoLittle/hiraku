@@ -1,10 +1,10 @@
 //! Top IDE toolbar built with Bevy 0.20 `bsn!`, official `bevy_feathers` controls,
 //! and Lucide icons.
 //!
-//! Layout mirrors Naninovel Editor:
-//! - Left: Project switcher (`Open...`) + Search filter input
-//! - Center: Transport controls (`Play/Pause`, `Step`, `Run File`, `Restart`)
-//! - Right: `Undo`, `Redo`, `Save`, `Focus`, `Check`, `Layout` preset toggle, and `Log` window toggle
+//! Blender-style workspace top bar:
+//! - Left: Hub Home, Project switcher, Workspace Tabs (`Story` | `Characters`), and Search filter
+//! - Right: Right-aligned Playback Transport (`Play/Pause`, `Step`, `Run File`, `Restart`),
+//!   followed by `Undo`, `Redo`, `Save`, `Focus`, `Check`, `Layout`, `Log`, and OS window controls
 
 use bevy::{
     feathers::{
@@ -16,9 +16,11 @@ use bevy::{
         font_styles::InheritableFont,
     },
     input_focus::InputFocus,
+    picking::cursor::EntityCursor,
     prelude::*,
-    text::{EditableText, TextEditChange},
+    text::{EditableText, FontSourceTemplate, TextEditChange},
     ui_widgets::Activate,
+    window::SystemCursorIcon,
 };
 use hiraku_engine::{
     input::{HirakuAction, HirakuActionInput},
@@ -26,11 +28,9 @@ use hiraku_engine::{
 };
 
 use crate::icons::{self, Icon};
-use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard};
+use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard, WorkbenchWorkspaceTab};
 use crate::model::{EditorProject, LayoutPreset};
 use crate::theme::colors;
-use crate::ui::asset_browser::AssetBrowserToggle;
-use crate::ui::character_preview::PreviewRequest;
 use crate::ui::node_graph::{GraphCanvasView, GraphViewport};
 use crate::ui::start_screen::{AppViewMode, OpenProjectRequest, ReturnToHubRequest};
 use crate::ui::viewport::ViewportPlaybackState;
@@ -55,6 +55,12 @@ pub struct LayoutButtonIcon;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct LogStatusDot;
+
+#[derive(Component, Default, Clone, Copy, PartialEq, Eq)]
+struct WorkspaceTabButton(WorkbenchWorkspaceTab);
+
+#[derive(Component, Default, Clone, Copy, PartialEq, Eq)]
+struct WorkspaceTabLabel(WorkbenchWorkspaceTab);
 
 #[derive(Resource, Default)]
 struct RuntimeFeedbackTracker {
@@ -106,7 +112,7 @@ pub fn toolbar_scene() -> impl Scene {
         WindowDragRegion
         on(on_titlebar_drag_press)
         Children [
-            // Left group: Hub Home + Project title / Open + Search (equal flex half for true centering)
+            // Left group: Hub Home + Project title + Blender-style Workspace Tabs + Search
             Node {
                 flex_grow: 1.0,
                 flex_basis: px(0),
@@ -143,11 +149,95 @@ pub fn toolbar_scene() -> impl Scene {
                 Tooltip("Open Project Directory")
                 on(on_open_project_clicked)
                 --
+                // Subtle separator
+                Node {
+                    width: px(1),
+                    height: px(18),
+                    flex_shrink: 0.0,
+                    margin: UiRect::horizontal(px(2)),
+                }
+                BackgroundColor({colors::PANEL_BORDER})
+                Pickable::IGNORE
+                --
+                // Blender-style top-level Workspace Tabs (Story | Characters)
+                Node {
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::all(px(2)),
+                    column_gap: px(2),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(6)),
+                }
+                BackgroundColor({colors::WORKSPACE_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        padding: UiRect::axes(px(10), px(3)),
+                        column_gap: px(5),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    WorkspaceTabButton(WorkbenchWorkspaceTab::Story)
+                    BackgroundColor({colors::TAB_ACTIVE_BG})
+                    BorderColor::all(colors::TAB_ACTIVE_BORDER)
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    Tooltip("Story Workbench (Cmd+1)")
+                    on(on_workspace_tab_pressed)
+                    Children [
+                        @{icons::icon(Icon::Workflow, 12.5, colors::TEXT_PRIMARY)}
+                        WorkspaceTabLabel(WorkbenchWorkspaceTab::Story)
+                        --
+                        Text("Story")
+                        WorkspaceTabLabel(WorkbenchWorkspaceTab::Story)
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        padding: UiRect::axes(px(10), px(3)),
+                        column_gap: px(5),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    WorkspaceTabButton(WorkbenchWorkspaceTab::Characters)
+                    BackgroundColor({Color::NONE})
+                    BorderColor::all(Color::NONE)
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    Tooltip("Characters & Standing-Art Preview (Cmd+2)")
+                    on(on_workspace_tab_pressed)
+                    Children [
+                        @{icons::icon(Icon::Sparkles, 12.5, colors::TEXT_MUTED)}
+                        WorkspaceTabLabel(WorkbenchWorkspaceTab::Characters)
+                        --
+                        Text("Characters")
+                        WorkspaceTabLabel(WorkbenchWorkspaceTab::Characters)
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        Pickable::IGNORE
+                    ]
+                ]
+                --
                 @FeathersTextInputContainer
                 Node {
-                    width: px(196),
+                    width: px(164),
                     height: px(24),
                     flex_grow: 0.0,
+                    flex_shrink: 1.0,
                     align_items: AlignItems::Center,
                     column_gap: px(4),
                 }
@@ -164,57 +254,9 @@ pub fn toolbar_scene() -> impl Scene {
                 ]
             ]
             --
-            // Center group: Play / Pause / Step / Run File / Restart transport cluster (pinned at exact 50%)
+            // Right group: Right-aligned Playback Transport + Utility Actions + Log + OS Window Controls
             Node {
                 flex_shrink: 0.0,
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: px(4),
-                padding: UiRect::axes(px(6), px(3)),
-                border_radius: BorderRadius::all(px(6)),
-                border: UiRect::all(px(1)),
-            }
-            BackgroundColor({colors::PANEL_HEADER_BG})
-            BorderColor::all(colors::PANEL_BORDER)
-            Children [
-                @FeathersToolButton {
-                    @caption: bsn! {
-                        @{icons::button_icon(Icon::Pause, 14.0)}
-                        PlayPauseIcon
-                    },
-                    @variant: ButtonVariant::Primary,
-                }
-                Tooltip("Play / Pause Preview")
-                on(on_play_pause_clicked)
-                --
-                @FeathersToolButton {
-                    @caption: bsn! { @{icons::button_icon(Icon::StepForward, 14.0)} },
-                    @variant: ButtonVariant::Normal,
-                }
-                Tooltip("Step Next Dialogue")
-                on(on_step_clicked)
-                --
-                @FeathersToolButton {
-                    @caption: bsn! { @{icons::button_icon(Icon::FilePlay, 14.0)} },
-                    @variant: ButtonVariant::Normal,
-                }
-                Tooltip("Run Active Script")
-                on(on_run_active_script_clicked)
-                --
-                @FeathersToolButton {
-                    @caption: bsn! { @{icons::button_icon(Icon::RotateCcw, 13.5)} },
-                    @variant: ButtonVariant::Normal,
-                }
-                Tooltip("Restart Project (F5)")
-                on(on_restart_clicked)
-            ]
-            --
-            // Right group: icon-only actions + Log popup trigger + Windows/Linux window controls
-            Node {
-                flex_grow: 1.0,
-                flex_basis: px(0),
-                min_width: px(0),
                 height: percent(100),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
@@ -225,6 +267,62 @@ pub fn toolbar_scene() -> impl Scene {
             WindowDragRegion
             on(on_titlebar_drag_press)
             Children [
+                // Right-aligned playback transport cluster (Play/Pause, Step, Run File, Restart)
+                Node {
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(3),
+                    padding: UiRect::axes(px(5), px(2)),
+                    border_radius: BorderRadius::all(px(6)),
+                    border: UiRect::all(px(1)),
+                }
+                BackgroundColor({colors::PANEL_HEADER_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    @FeathersToolButton {
+                        @caption: bsn! {
+                            @{icons::button_icon(Icon::Pause, 13.5)}
+                            PlayPauseIcon
+                        },
+                        @variant: ButtonVariant::Primary,
+                    }
+                    Tooltip("Play / Pause Preview")
+                    on(on_play_pause_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon(Icon::StepForward, 13.5)} },
+                        @variant: ButtonVariant::Normal,
+                    }
+                    Tooltip("Step Next Dialogue")
+                    on(on_step_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon(Icon::FilePlay, 13.5)} },
+                        @variant: ButtonVariant::Normal,
+                    }
+                    Tooltip("Run Active Script")
+                    on(on_run_active_script_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon(Icon::RotateCcw, 13.0)} },
+                        @variant: ButtonVariant::Normal,
+                    }
+                    Tooltip("Restart Project (F5)")
+                    on(on_restart_clicked)
+                ]
+                --
+                // Subtle separator
+                Node {
+                    width: px(1),
+                    height: px(18),
+                    flex_shrink: 0.0,
+                    margin: UiRect::horizontal(px(2)),
+                }
+                BackgroundColor({colors::PANEL_BORDER})
+                Pickable::IGNORE
+                --
                 @FeathersToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::Undo2, 14.0)} },
                     @variant: ButtonVariant::Plain,
@@ -264,20 +362,6 @@ pub fn toolbar_scene() -> impl Scene {
                 }
                 Tooltip("Focus Playing Line (Cmd+X)")
                 on(on_focus_played_clicked)
-                --
-                @FeathersToolButton {
-                    @caption: bsn! { @{icons::button_icon(Icon::FolderTree, 14.0)} },
-                    @variant: ButtonVariant::Normal,
-                }
-                Tooltip("Asset Browser & Importer")
-                on(on_toggle_asset_browser_clicked)
-                --
-                @FeathersToolButton {
-                    @caption: bsn! { @{icons::button_icon(Icon::Sparkles, 14.0)} },
-                    @variant: ButtonVariant::Normal,
-                }
-                Tooltip("Character & Asset Preview")
-                on(on_toggle_char_preview_clicked)
                 --
                 @FeathersToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::CircleCheck, 14.0)} },
@@ -514,18 +598,18 @@ fn on_focus_played_clicked(
     }
 }
 
-fn on_toggle_asset_browser_clicked(
-    _: On<Activate>,
-    mut toggle: MessageWriter<AssetBrowserToggle>,
+fn on_workspace_tab_pressed(
+    mut press: On<PointerPress>,
+    tabs: Query<&WorkspaceTabButton>,
+    mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
 ) {
-    toggle.write(AssetBrowserToggle);
-}
-
-fn on_toggle_char_preview_clicked(
-    _: On<Activate>,
-    mut preview: MessageWriter<PreviewRequest>,
-) {
-    preview.write(PreviewRequest::Toggle);
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(btn) = tabs.get(press.event_target()) {
+        *workspace_tab = btn.0;
+        press.propagate(false);
+    }
 }
 
 fn on_check_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
@@ -554,6 +638,7 @@ fn handle_editor_shortcuts(
     editable: Query<(), With<EditableText>>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     layout: Res<EditorLayoutState>,
+    mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
     mut playback: ResMut<ViewportPlaybackState>,
     mut project: ResMut<EditorProject>,
     mut control: MessageWriter<RuntimeControl>,
@@ -589,6 +674,15 @@ fn handle_editor_shortcuts(
 
     // Don't hijack editing shortcuts while typing inside a FeathersTextInput.
     if focus.get().is_some_and(|e| editable.contains(e)) {
+        return;
+    }
+
+    if cmd && keys.just_pressed(KeyCode::Digit1) {
+        *workspace_tab = WorkbenchWorkspaceTab::Story;
+        return;
+    }
+    if cmd && keys.just_pressed(KeyCode::Digit2) {
+        *workspace_tab = WorkbenchWorkspaceTab::Characters;
         return;
     }
 
@@ -681,6 +775,7 @@ fn sync_runtime_feedback(
 fn sync_toolbar_labels(
     project: Res<EditorProject>,
     playback: Res<ViewportPlaybackState>,
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     mut q_title: Query<
         &mut Text,
@@ -688,6 +783,7 @@ fn sync_toolbar_labels(
             With<ProjectTitleLabel>,
             Without<PlayPauseIcon>,
             Without<LayoutButtonIcon>,
+            Without<WorkspaceTabLabel>,
         ),
     >,
     mut q_play_icon: Query<
@@ -696,6 +792,7 @@ fn sync_toolbar_labels(
             With<PlayPauseIcon>,
             Without<ProjectTitleLabel>,
             Without<LayoutButtonIcon>,
+            Without<WorkspaceTabLabel>,
         ),
     >,
     mut q_layout_icon: Query<
@@ -704,10 +801,30 @@ fn sync_toolbar_labels(
             With<LayoutButtonIcon>,
             Without<ProjectTitleLabel>,
             Without<PlayPauseIcon>,
+            Without<WorkspaceTabLabel>,
         ),
     >,
-    mut q_save_dot: Query<&mut BackgroundColor, (With<SaveDirtyDot>, Without<LogStatusDot>)>,
-    mut q_log_dot: Query<&mut BackgroundColor, (With<LogStatusDot>, Without<SaveDirtyDot>)>,
+    mut q_save_dot: Query<
+        &mut BackgroundColor,
+        (
+            With<SaveDirtyDot>,
+            Without<LogStatusDot>,
+            Without<WorkspaceTabButton>,
+        ),
+    >,
+    mut q_log_dot: Query<
+        &mut BackgroundColor,
+        (
+            With<LogStatusDot>,
+            Without<SaveDirtyDot>,
+            Without<WorkspaceTabButton>,
+        ),
+    >,
+    mut q_tab_btns: Query<
+        (&WorkspaceTabButton, &mut BackgroundColor, &mut BorderColor),
+        (Without<SaveDirtyDot>, Without<LogStatusDot>),
+    >,
+    mut q_tab_labels: Query<(&WorkspaceTabLabel, &mut TextColor)>,
 ) {
     let dirty = project.has_unsaved_changes();
     if let Ok(mut text) = q_title.single_mut() {
@@ -759,6 +876,36 @@ fn sync_toolbar_labels(
         };
         if dot_bg.0 != color {
             dot_bg.0 = color;
+        }
+    }
+    for (btn, mut bg, mut border) in &mut q_tab_btns {
+        let active = btn.0 == *workspace_tab;
+        let next_bg = if active {
+            colors::TAB_ACTIVE_BG
+        } else {
+            Color::NONE
+        };
+        let next_border = if active {
+            colors::TAB_ACTIVE_BORDER
+        } else {
+            Color::NONE
+        };
+        if bg.0 != next_bg {
+            bg.0 = next_bg;
+        }
+        let next_bc = BorderColor::all(next_border);
+        if *border != next_bc {
+            *border = next_bc;
+        }
+    }
+    for (lbl, mut color) in &mut q_tab_labels {
+        let next = if lbl.0 == *workspace_tab {
+            colors::TEXT_PRIMARY
+        } else {
+            colors::TEXT_MUTED
+        };
+        if color.0 != next {
+            color.0 = next;
         }
     }
 }
