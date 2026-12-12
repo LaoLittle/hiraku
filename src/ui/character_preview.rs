@@ -901,6 +901,7 @@ pub fn characters_workspace_scene() -> impl Scene {
                             font_size: FontSize::Px(11.0),
                         }
                         TextColor({colors::CALL_CYAN})
+                        TextLayout::new(Justify::Left, LineBreak::AnyCharacter)
                     ]
                     --
                     // Copy & Insert actions
@@ -1239,13 +1240,12 @@ fn on_cycle_opt_scale(_: On<Activate>, mut state: ResMut<CharacterPreviewState>)
 
 fn on_import_character_clicked(
     _: On<Activate>,
-    project: Res<EditorProject>,
     mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
     file_dialog.write(OpenFileDialogRequest {
         title: "Import Character (.char.hson)".to_string(),
         mode: FileDialogMode::OpenFiles,
-        initial_dir: project.workspace_root.parent().map(|p| p.to_path_buf()),
+        initial_dir: None,
         filters: vec![FileDialogFilter::new(
             "Hiraku Character (.char.hson)",
             &["char.hson"],

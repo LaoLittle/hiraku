@@ -234,14 +234,14 @@ pub fn asset_browser_panel_scene() -> impl Scene {
                 Children [
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::User, 12.5)} },
-                        @variant: ButtonVariant::Primary,
+                        @variant: ButtonVariant::Plain,
                     }
                     Tooltip("Import Character Bundle (.char.hson)")
                     on(on_import_character_clicked)
                     --
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::Image, 12.5)} },
-                        @variant: ButtonVariant::Normal,
+                        @variant: ButtonVariant::Plain,
                     }
                     Tooltip("Import Texture (.texture.hson or PNG/JPG/WebP)")
                     on(on_import_texture_clicked)
@@ -526,13 +526,12 @@ fn run_batch_import<F>(
 
 fn on_import_texture_clicked(
     _: On<Activate>,
-    project: Res<EditorProject>,
     mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
     file_dialog.write(OpenFileDialogRequest {
         title: "Import Texture (.texture.hson or Image)".to_string(),
         mode: FileDialogMode::OpenFiles,
-        initial_dir: project.workspace_root.parent().map(|p| p.to_path_buf()),
+        initial_dir: None,
         filters: vec![FileDialogFilter::new(
             "Textures & Images",
             &["texture.hson", "png", "jpg", "jpeg", "webp", "bmp", "tga"],
@@ -543,13 +542,12 @@ fn on_import_texture_clicked(
 
 fn on_import_character_clicked(
     _: On<Activate>,
-    project: Res<EditorProject>,
     mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
     file_dialog.write(OpenFileDialogRequest {
         title: "Import Character Bundle (.char.hson)".to_string(),
         mode: FileDialogMode::OpenFiles,
-        initial_dir: project.workspace_root.parent().map(|p| p.to_path_buf()),
+        initial_dir: None,
         filters: vec![FileDialogFilter::new("Character (.char.hson)", &["char.hson"])],
         purpose: FileDialogPurpose::AssetImportCharacter,
     });
@@ -557,13 +555,12 @@ fn on_import_character_clicked(
 
 fn on_import_music_clicked(
     _: On<Activate>,
-    project: Res<EditorProject>,
     mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
     file_dialog.write(OpenFileDialogRequest {
         title: "Import Music / BGM (.music.hson or Audio)".to_string(),
         mode: FileDialogMode::OpenFiles,
-        initial_dir: project.workspace_root.parent().map(|p| p.to_path_buf()),
+        initial_dir: None,
         filters: vec![FileDialogFilter::new(
             "Music & Audio",
             &["music.hson", "ogg", "wav", "flac", "mp3", "opus"],
@@ -574,13 +571,12 @@ fn on_import_music_clicked(
 
 fn on_import_sfx_clicked(
     _: On<Activate>,
-    project: Res<EditorProject>,
     mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
     file_dialog.write(OpenFileDialogRequest {
         title: "Import Sound Effect (.sfx.hson or Audio)".to_string(),
         mode: FileDialogMode::OpenFiles,
-        initial_dir: project.workspace_root.parent().map(|p| p.to_path_buf()),
+        initial_dir: None,
         filters: vec![FileDialogFilter::new(
             "SFX & Audio",
             &["sfx.hson", "ogg", "wav", "flac", "mp3", "opus"],
@@ -591,13 +587,12 @@ fn on_import_sfx_clicked(
 
 fn on_import_font_clicked(
     _: On<Activate>,
-    project: Res<EditorProject>,
     mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
     file_dialog.write(OpenFileDialogRequest {
         title: "Import Font (.font.hson or .ttf / .otf)".to_string(),
         mode: FileDialogMode::OpenFiles,
-        initial_dir: project.workspace_root.parent().map(|p| p.to_path_buf()),
+        initial_dir: None,
         filters: vec![FileDialogFilter::new("Fonts", &["font.hson", "ttf", "otf", "ttc"])],
         purpose: FileDialogPurpose::AssetImportFont,
     });

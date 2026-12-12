@@ -1780,12 +1780,15 @@ fn spawn_command_row(
                 Text({line_str})
                 Node {
                     display: {if show_line_numbers { Display::Flex } else { Display::None }},
+                    flex_shrink: 0.0,
+                    min_width: px(24),
                 }
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::MONO),
                     font_size: FontSize::Px(10.5),
                 }
                 TextColor({if playing { colors::ROW_PLAYING_BORDER } else { colors::TEXT_MUTED }})
+                TextLayout { linebreak: LineBreak::NoWrap }
                 --
                 // Colored command type icon badge
                 Node {

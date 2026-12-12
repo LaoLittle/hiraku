@@ -657,7 +657,7 @@ fn new_project_modal_scene() -> impl Scene {
         Pickable::default()
         Children [
             Node {
-                width: px(500),
+                width: px(548),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
                 padding: UiRect::all(px(22)),
@@ -1712,7 +1712,7 @@ fn rebuild_hub_on_change(
         if let Ok(mut preview_lbl) = ui.q_modal_preview.single_mut() {
             let slug = preview_slug(&hub.new_name);
             preview_lbl.0 = format!(
-                "{}/{slug}/  ({} × {})\n  ├── project.hson   (editor metadata & graph layout)\n  ├── project/       (scripts, textures, characters, bgm, sfx, fonts, ui)\n  ├── temp/          (local session, gitignored)\n  └── build/         (exported HDP outputs, gitignored)",
+                "{}/{slug}/  ({} × {})\n  ├── project.hson   (editor metadata & graph layout)\n  ├── project/       (scripts, textures, characters, audio, fonts, ui)\n  ├── temp/          (local session, gitignored)\n  └── build/         (exported HDP outputs, gitignored)",
                 hub.new_location.display(),
                 hub.new_canvas.0,
                 hub.new_canvas.1,

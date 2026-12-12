@@ -117,6 +117,7 @@ struct DropdownOption {
 #[derive(Resource, Default)]
 struct InspectorDropdownState {
     open: bool,
+    just_opened: bool,
     revision: u64,
     last_built_revision: u64,
     anchor_below: Vec2,
@@ -198,7 +199,7 @@ pub fn inspector_dropdown_overlay_scene() -> impl Scene {
         ZIndex(135)
         InspectorDropdownRoot
         ScrollPosition::default()
-        BackgroundColor({Color::srgba(0.105, 0.118, 0.138, 0.98)})
+        BackgroundColor({Color::srgb(0.105, 0.118, 0.138)})
         BorderColor::all(colors::GRAPH_NODE_SELECTED_BORDER.with_alpha(0.65))
         Pickable::default()
     }
@@ -615,6 +616,7 @@ fn seed_initial_text_inputs(
     for (ent, init, mut editable) in &mut q_inputs {
         editable.queue_edit(TextEdit::SelectAll);
         editable.queue_edit(TextEdit::Insert(init.0.clone().into()));
+        editable.queue_edit(TextEdit::LineStart(false));
         commands.entity(ent).remove::<InitialFieldValue>();
         seeded_any = true;
     }
@@ -2755,6 +2757,7 @@ fn on_dropdown_trigger_press(
     let (_, _, center) = tf.to_scale_angle_translation();
     let half = computed.size() * 0.5;
     dropdown.open = true;
+    dropdown.just_opened = true;
     dropdown.target = trigger.target.clone();
     dropdown.items = options;
     dropdown.anchor_below = Vec2::new((center.x - half.x) * inv, (center.y + half.y) * inv + 4.0);
@@ -3178,6 +3181,11 @@ fn dismiss_dropdown_on_context_or_input(
     mut dropdown: ResMut<InspectorDropdownState>,
 ) {
     if !dropdown.open {
+        dropdown.just_opened = false;
+        return;
+    }
+    if dropdown.just_opened {
+        dropdown.just_opened = false;
         return;
     }
     let context_changed = dropdown.last_tab != state.tab

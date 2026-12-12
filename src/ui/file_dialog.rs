@@ -116,6 +116,7 @@ pub struct FileDialogState {
     pub mode: FileDialogMode,
     pub purpose: Option<FileDialogPurpose>,
     pub current_dir: PathBuf,
+    last_import_dir: Option<PathBuf>,
     history: Vec<PathBuf>,
     filters: Vec<FileDialogFilter>,
     active_filter: usize,
@@ -145,6 +146,7 @@ impl Default for FileDialogState {
             purpose: None,
             path_input_text: initial.to_string_lossy().into_owned(),
             current_dir: initial,
+            last_import_dir: None,
             history: Vec::new(),
             filters: Vec::new(),
             active_filter: 0,
@@ -267,6 +269,11 @@ impl FileDialogState {
                 files
             }
         };
+        if matches!(self.mode, FileDialogMode::OpenFile | FileDialogMode::OpenFiles)
+            && self.current_dir.is_dir()
+        {
+            self.last_import_dir = Some(self.current_dir.clone());
+        }
         self.close();
         Some((purpose, chosen))
     }
@@ -796,8 +803,20 @@ fn consume_open_file_dialog_requests(
             }
         })
         .or_else(|| {
-            if *view_mode == AppViewMode::Workbench && project.workspace_root.is_dir() {
-                Some(project.workspace_root.clone())
+            state
+                .last_import_dir
+                .as_ref()
+                .filter(|p| p.is_dir())
+                .cloned()
+        })
+        .or_else(|| {
+            if *view_mode == AppViewMode::Workbench {
+                project
+                    .workspace_root
+                    .parent()
+                    .filter(|p| p.is_dir())
+                    .map(Path::to_path_buf)
+                    .or_else(|| project.workspace_root.is_dir().then(|| project.workspace_root.clone()))
             } else {
                 None
             }

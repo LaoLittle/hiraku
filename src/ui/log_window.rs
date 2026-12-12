@@ -539,6 +539,7 @@ fn sync_log_window_ui(
                         font_size: FontSize::Px(11.0),
                     }
                     TextColor({msg_color})
+                    TextLayout::new(Justify::Left, LineBreak::AnyCharacter)
                 ]
             ]
         });
