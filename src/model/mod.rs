@@ -5,6 +5,7 @@ pub mod hdp_build;
 pub mod layout_engine;
 pub mod project;
 pub mod psd;
+pub mod ui_document;
 pub mod workspace;
 
 pub use asset_import::{

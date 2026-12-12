@@ -239,6 +239,35 @@ pub fn toolbar_scene() -> impl Scene {
                         TextColor({colors::TEXT_MUTED})
                         Pickable::IGNORE
                     ]
+                    --
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        padding: UiRect::axes(px(10), px(3)),
+                        column_gap: px(5),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    WorkspaceTabButton(WorkbenchWorkspaceTab::Ui)
+                    BackgroundColor({Color::NONE})
+                    BorderColor::all(Color::NONE)
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    Tooltip("UI Layout & Screen Editor (Cmd+3)")
+                    on(on_workspace_tab_pressed)
+                    Children [
+                        @{icons::icon(Icon::LayoutGrid, 12.5, colors::TEXT_MUTED)}
+                        WorkspaceTabLabel(WorkbenchWorkspaceTab::Ui)
+                        --
+                        Text("UI")
+                        WorkspaceTabLabel(WorkbenchWorkspaceTab::Ui)
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        Pickable::IGNORE
+                    ]
                 ]
                 --
                 @FeathersTextInputContainer
@@ -801,6 +830,10 @@ fn handle_editor_shortcuts(
     }
     if cmd && keys.just_pressed(KeyCode::Digit2) {
         *workspace_tab = WorkbenchWorkspaceTab::Characters;
+        return;
+    }
+    if cmd && keys.just_pressed(KeyCode::Digit3) {
+        *workspace_tab = WorkbenchWorkspaceTab::Ui;
         return;
     }
 

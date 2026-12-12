@@ -9,5 +9,6 @@ pub mod node_graph;
 pub mod quick_jump;
 pub mod start_screen;
 pub mod toolbar;
+pub mod ui_editor;
 pub mod viewport;
 pub mod window_chrome;

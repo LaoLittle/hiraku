@@ -31,7 +31,7 @@ use crate::ui::{
     asset_browser, autocomplete, character_preview, command_list, file_dialog, inspector,
     log_window, node_graph, quick_jump,
     start_screen::{self, AppViewMode, HubRootNode, ReturnToHubRequest},
-    toolbar, viewport,
+    toolbar, ui_editor, viewport,
 };
 
 pub const EDITOR_RENDER_LAYER: usize = 31;
@@ -46,6 +46,7 @@ pub enum WorkbenchWorkspaceTab {
     #[default]
     Story,
     Characters,
+    Ui,
 }
 
 /// Resizable split pane geometry and layout presets.
@@ -88,6 +89,9 @@ pub struct WorkbenchStoryBody;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct WorkbenchCharactersBody;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct WorkbenchUiBody;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct LeftColumnPane;
@@ -413,6 +417,24 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                 BackgroundColor({colors::WORKSPACE_BG})
                 Children [
                     @character_preview::characters_workspace_scene()
+                ]
+                --
+                // Full-window UI Editor workspace tab (visible when WorkbenchWorkspaceTab::Ui)
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_height: px(0),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Stretch,
+                    padding: UiRect::all(px(6)),
+                    overflow: Overflow::clip(),
+                }
+                WorkbenchUiBody
+                BackgroundColor({colors::WORKSPACE_BG})
+                Children [
+                    @ui_editor::ui_editor_workspace_scene()
                 ]
                 --
                 @character_preview::texture_preview_lightbox_scene()
@@ -779,8 +801,30 @@ fn apply_layout_dimensions(
 fn sync_workspace_tab_visibility(
     view_mode: Res<AppViewMode>,
     mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
-    mut q_story: Query<&mut Node, (With<WorkbenchStoryBody>, Without<WorkbenchCharactersBody>)>,
-    mut q_chars: Query<&mut Node, (With<WorkbenchCharactersBody>, Without<WorkbenchStoryBody>)>,
+    mut q_story: Query<
+        &mut Node,
+        (
+            With<WorkbenchStoryBody>,
+            Without<WorkbenchCharactersBody>,
+            Without<WorkbenchUiBody>,
+        ),
+    >,
+    mut q_chars: Query<
+        &mut Node,
+        (
+            With<WorkbenchCharactersBody>,
+            Without<WorkbenchStoryBody>,
+            Without<WorkbenchUiBody>,
+        ),
+    >,
+    mut q_ui: Query<
+        &mut Node,
+        (
+            With<WorkbenchUiBody>,
+            Without<WorkbenchStoryBody>,
+            Without<WorkbenchCharactersBody>,
+        ),
+    >,
 ) {
     if *view_mode == AppViewMode::Hub && *workspace_tab != WorkbenchWorkspaceTab::Story {
         *workspace_tab = WorkbenchWorkspaceTab::Story;
@@ -795,6 +839,11 @@ fn sync_workspace_tab_visibility(
     } else {
         Display::None
     };
+    let ui_disp = if *workspace_tab == WorkbenchWorkspaceTab::Ui {
+        Display::Flex
+    } else {
+        Display::None
+    };
     if let Ok(mut node) = q_story.single_mut()
         && node.display != story_disp
     {
@@ -804,6 +853,11 @@ fn sync_workspace_tab_visibility(
         && node.display != chars_disp
     {
         node.display = chars_disp;
+    }
+    if let Ok(mut node) = q_ui.single_mut()
+        && node.display != ui_disp
+    {
+        node.display = ui_disp;
     }
 }
 

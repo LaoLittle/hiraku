@@ -1485,6 +1485,47 @@ impl EditorProject {
         }
     }
 
+    /// Creates a new script (such as a `.ui.hks` screen) with explicit initial source in memory.
+    pub fn create_script_with_source(&mut self, path: &str, source: String) -> Result<String, String> {
+        let rel = path.trim().replace('\\', "/").trim_start_matches('/').to_string();
+        if rel.is_empty() || rel.contains("..") {
+            return Err(format!("invalid script path `{path}`"));
+        }
+        self.pending_deletes.remove(&rel);
+        self.documents.insert(
+            rel.clone(),
+            ScriptDocument::from_source(rel.clone(), source, true),
+        );
+        if hiraku_ui::is_ui_source_path(&rel) && !self.assets.ui_scripts.contains(&rel) {
+            self.assets.ui_scripts.push(rel.clone());
+            self.assets.ui_scripts.sort();
+        }
+        self.mark_draft_dirty();
+        self.log_info(format!("Created {rel} (unsaved)"));
+        self.bump();
+        Ok(rel)
+    }
+
+    /// Updates a specific script document's raw source text with Undo/Redo support.
+    pub fn update_raw_source(&mut self, path: &str, new_source: String) {
+        let Some(doc) = self.documents.get_mut(path) else {
+            return;
+        };
+        if doc.source == new_source {
+            return;
+        }
+        let prev = std::mem::replace(&mut doc.source, new_source);
+        doc.undo_stack.push(prev);
+        if doc.undo_stack.len() > 80 {
+            doc.undo_stack.remove(0);
+        }
+        doc.redo_stack.clear();
+        doc.dirty = true;
+        doc.parsed = false;
+        self.mark_draft_dirty();
+        self.bump();
+    }
+
     pub fn create_new_script(&mut self, folder: Option<&str>) {
         self.create_new_script_at(folder, None);
     }

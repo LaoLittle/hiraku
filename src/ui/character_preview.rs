@@ -1487,8 +1487,10 @@ fn consume_preview_requests(
         match req {
             PreviewRequest::Toggle => {
                 *workspace_tab = match *workspace_tab {
-                    WorkbenchWorkspaceTab::Story => WorkbenchWorkspaceTab::Characters,
                     WorkbenchWorkspaceTab::Characters => WorkbenchWorkspaceTab::Story,
+                    WorkbenchWorkspaceTab::Story | WorkbenchWorkspaceTab::Ui => {
+                        WorkbenchWorkspaceTab::Characters
+                    }
                 };
                 if *workspace_tab == WorkbenchWorkspaceTab::Characters {
                     state.ui_dirty = true;
