@@ -154,13 +154,24 @@ pub struct ProjectAssetCatalog {
     pub music: Vec<ProjectAssetEntry>,
     pub sfx: Vec<ProjectAssetEntry>,
     pub voices: Vec<ProjectAssetEntry>,
+    pub movies: Vec<ProjectAssetEntry>,
     pub warnings: Vec<String>,
 }
 
-/// Inspect a project directory and resolve all runtime texture, character, and audio IDs
+/// Inspect a project directory and resolve all runtime texture, character, audio, and movie IDs
 /// using the same VFS descriptors and naming rules as execution.
 pub fn project_asset_catalog(asset_root: &std::path::Path) -> ProjectAssetCatalog {
-    let vfs = crate::vfs::HdpVfs::new_with_config(asset_root, "settings.hson", "startup.hks");
+    project_asset_catalog_with_overlay(asset_root, &crate::vfs::VfsOverlay::default())
+}
+
+/// Inspect a project directory with an active [`VfsOverlay`] (such as editor-generated PSD caches
+/// stored under `temp/`), resolving all runtime texture, character, audio, and movie IDs.
+pub fn project_asset_catalog_with_overlay(
+    asset_root: &std::path::Path,
+    overlay: &crate::vfs::VfsOverlay,
+) -> ProjectAssetCatalog {
+    let vfs = crate::vfs::HdpVfs::new_with_config(asset_root, "settings.hson", "startup.hks")
+        .with_overlay(overlay.clone());
     let mut out = ProjectAssetCatalog::default();
 
     match crate::texture::load_texture_catalog(&vfs) {
@@ -212,6 +223,17 @@ pub fn project_asset_catalog(asset_root: &std::path::Path) -> ProjectAssetCatalo
                 .collect();
         }
         Err(err) => out.warnings.push(format!("audio: {err}")),
+    }
+
+    match crate::movie::load_movie_catalog(&vfs) {
+        Ok(catalog) => {
+            out.movies = catalog
+                .entries()
+                .into_iter()
+                .map(|(id, source_path)| ProjectAssetEntry { id, source_path })
+                .collect();
+        }
+        Err(err) => out.warnings.push(format!("movies: {err}")),
     }
 
     out
@@ -299,6 +321,7 @@ pub struct TexturePreviewSpec {
 #[derive(Clone, Debug)]
 pub struct AuthoringPreviewCatalog {
     asset_root: std::path::PathBuf,
+    overlay: crate::vfs::VfsOverlay,
     textures: crate::texture::TextureCatalog,
     characters: crate::character::CharacterCatalog,
 }
@@ -306,13 +329,24 @@ pub struct AuthoringPreviewCatalog {
 impl AuthoringPreviewCatalog {
     /// Load both texture and character catalogs from `asset_root` using the exact runtime VFS rules.
     pub fn load(asset_root: &std::path::Path) -> Result<Self, String> {
-        let vfs = crate::vfs::HdpVfs::new_with_config(asset_root, "settings.hson", "startup.hks");
+        Self::load_with_overlay(asset_root, &crate::vfs::VfsOverlay::default())
+    }
+
+    /// Load texture and character catalogs with an active [`VfsOverlay`] so redirected assets
+    /// (such as PSD layers cached under `temp/`) resolve identically to runtime playback.
+    pub fn load_with_overlay(
+        asset_root: &std::path::Path,
+        overlay: &crate::vfs::VfsOverlay,
+    ) -> Result<Self, String> {
+        let vfs = crate::vfs::HdpVfs::new_with_config(asset_root, "settings.hson", "startup.hks")
+            .with_overlay(overlay.clone());
         let textures = crate::texture::load_texture_catalog(&vfs)
             .map_err(|err| format!("failed to load texture catalog: {err}"))?;
         let characters = crate::character::load_character_catalog(&vfs)
             .map_err(|err| format!("failed to load character catalog: {err}"))?;
         Ok(Self {
             asset_root: asset_root.to_path_buf(),
+            overlay: overlay.clone(),
             textures,
             characters,
         })
@@ -366,7 +400,8 @@ impl AuthoringPreviewCatalog {
                     .get(&part.id)
                     .cloned()
                     .unwrap_or_else(|| part.path.clone());
-                let image_path = resolve_virtual_image_path(&self.asset_root, &part.path);
+                let image_path =
+                    resolve_virtual_image_path(&self.asset_root, &self.overlay, &part.path);
                 let rect = part
                     .rect
                     .map(|[l, t, r, b]| [l, t, (r - l).max(0.0), (b - t).max(0.0)]);
@@ -428,10 +463,11 @@ impl AuthoringPreviewCatalog {
             .textures
             .resolve(texture_id)
             .ok_or_else(|| format!("texture `{texture_id}` is not defined"))?;
-        let (virtual_path, rect) = resolve_texture_preview_target(&self.asset_root, &def.path, def.rect);
+        let (virtual_path, rect) =
+            resolve_texture_preview_target(&self.asset_root, &self.overlay, &def.path, def.rect);
         Ok(TexturePreviewSpec {
             texture_id: texture_id.to_string(),
-            image_path: resolve_virtual_image_path(&self.asset_root, &virtual_path),
+            image_path: resolve_virtual_image_path(&self.asset_root, &self.overlay, &virtual_path),
             virtual_path,
             rect,
         })
@@ -443,11 +479,19 @@ impl AuthoringPreviewCatalog {
             .entries_with_rects()
             .into_iter()
             .map(|(texture_id, raw_path, raw_rect)| {
-                let (virtual_path, rect) =
-                    resolve_texture_preview_target(&self.asset_root, &raw_path, raw_rect);
+                let (virtual_path, rect) = resolve_texture_preview_target(
+                    &self.asset_root,
+                    &self.overlay,
+                    &raw_path,
+                    raw_rect,
+                );
                 TexturePreviewSpec {
                     texture_id,
-                    image_path: resolve_virtual_image_path(&self.asset_root, &virtual_path),
+                    image_path: resolve_virtual_image_path(
+                        &self.asset_root,
+                        &self.overlay,
+                        &virtual_path,
+                    ),
                     virtual_path,
                     rect,
                 }
@@ -456,20 +500,29 @@ impl AuthoringPreviewCatalog {
     }
 }
 
-fn resolve_virtual_image_path(asset_root: &std::path::Path, virtual_path: &str) -> std::path::PathBuf {
-    let trimmed = virtual_path.trim_start_matches('/');
+fn resolve_virtual_image_path(
+    asset_root: &std::path::Path,
+    overlay: &crate::vfs::VfsOverlay,
+    virtual_path: &str,
+) -> std::path::PathBuf {
+    let trimmed = virtual_path.trim_start_matches('/').replace('\\', "/");
+    if let Some(target) = overlay.redirects.get(&trimmed) {
+        return target.clone();
+    }
     asset_root.join(trimmed)
 }
 
 fn resolve_texture_preview_target(
     asset_root: &std::path::Path,
+    overlay: &crate::vfs::VfsOverlay,
     virtual_path: &str,
     rect: Option<[f32; 4]>,
 ) -> (String, Option<[f32; 4]>) {
     // Composite `.texture.hson` textures store the descriptor path itself; resolve their
     // base layer image for static preview when possible.
     if virtual_path.ends_with(".texture.hson") {
-        let vfs = crate::vfs::HdpVfs::new_with_config(asset_root, "settings.hson", "startup.hks");
+        let vfs = crate::vfs::HdpVfs::new_with_config(asset_root, "settings.hson", "startup.hks")
+            .with_overlay(overlay.clone());
         if let Ok(source) = vfs.read_text(virtual_path)
             && let Ok(file) = hiraku_script::hson::from_str::<crate::texture::TextureFile>(&source)
             && let Some(layers) = file.layers

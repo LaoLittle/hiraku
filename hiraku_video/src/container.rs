@@ -16,7 +16,6 @@ mod codec;
 mod mp4_tests;
 
 use symphonia::core::{
-    codecs::audio::well_known as audio_codecs,
     formats::{FormatOptions, probe::Hint},
     io::MediaSourceStream,
     meta::MetadataOptions,
@@ -25,7 +24,7 @@ use thiserror::Error;
 
 use crate::asset::VideoMetadata as MediaMetadata;
 use hiraku_codec::{
-    AudioDecoderConfig, ChunkType, EncodedAudioChunk, EncodedChunk, EncodedVideoChunk,
+    AudioDecoderConfig, ChunkType, Codec, EncodedAudioChunk, EncodedChunk, EncodedVideoChunk,
     VideoDecoderConfig,
 };
 
@@ -67,26 +66,21 @@ impl MediaDemuxer {
                     .is_some()
             })
             .ok_or(MediaError::MissingVideo)?;
-        let audio = format.tracks().iter().find(|track| {
-            track
-                .codec_params
-                .as_ref()
-                .and_then(|p| p.audio())
-                .is_some_and(|p| p.codec == audio_codecs::CODEC_ID_OPUS)
-        });
+        let audio = format
+            .tracks()
+            .iter()
+            .find(|track| {
+                track
+                    .codec_params
+                    .as_ref()
+                    .and_then(|p| p.audio())
+                    .is_some()
+            });
         let vp = video
             .codec_params
             .as_ref()
             .and_then(|p| p.video())
             .ok_or(MediaError::MissingVideo)?;
-        if audio.is_none()
-            && format
-                .tracks()
-                .iter()
-                .any(|t| t.codec_params.as_ref().and_then(|p| p.audio()).is_some())
-        {
-            return Err(MediaError::MissingOpus);
-        }
         let width = vp
             .width
             .filter(|v| *v != 0)
@@ -100,20 +94,7 @@ impl MediaDemuxer {
             .and_then(|t| t.codec_params.as_ref())
             .and_then(|p| p.audio())
         {
-            let channels = ap.channels.as_ref().map_or(2, |c| c.count());
-            let channels =
-                u16::try_from(channels).map_err(|_| MediaError::UnsupportedChannels(channels))?;
-            let rate = ap.sample_rate.unwrap_or(48000);
-            if channels == 0 {
-                return Err(MediaError::UnsupportedChannels(0));
-            }
-            if rate == 0 {
-                return Err(MediaError::InvalidSampleRate);
-            }
-            Some(
-                AudioDecoderConfig::new("opus", rate, channels)
-                    .map_err(|e| MediaError::Container(e.to_string()))?,
-            )
+            Some(codec::audio_config(ap)?)
         } else {
             None
         };
@@ -199,12 +180,36 @@ pub enum MediaError {
     UnsupportedVideo(String),
     #[error("video track must declare non-zero coded dimensions")]
     MissingDimensions,
-    #[error("unsupported audio track: only Opus is currently supported")]
-    MissingOpus,
-    #[error("Opus channel count {0} is unsupported")]
+    #[error("unsupported audio codec: {0}")]
+    UnsupportedAudio(String),
+    #[error("audio channel count {0} is unsupported")]
     UnsupportedChannels(usize),
-    #[error("Opus sample rate must be non-zero")]
+    #[error("audio sample rate must be non-zero")]
     InvalidSampleRate,
+}
+
+/// Summary of container and codec streams inside a media file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoStreamInfo {
+    pub container: String,
+    pub video_codec: String,
+    pub audio_codec: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// True when the file already conforms to the standard Hiraku release format
+    /// (`webm`/`mkv`/`webma`/`mkva` container + `AV1` video + optional `Opus` audio).
+    pub is_standard_hiraku: bool,
+}
+
+pub(crate) fn normalize_container_extension(extension: &str) -> &str {
+    match extension.to_ascii_lowercase().as_str() {
+        "mkva" | "mkv" => "mkv",
+        "webma" | "webm" => "webm",
+        "mov" | "m4v" | "mp4" => "mp4",
+        _ => extension,
+    }
 }
 
 pub(crate) fn open_container(
@@ -213,7 +218,7 @@ pub(crate) fn open_container(
 ) -> Result<Box<dyn symphonia::core::formats::FormatReader>, MediaError> {
     let source = MediaSourceStream::new(Box::new(Cursor::new(SharedBytes(bytes))), Default::default());
     let mut hint = Hint::new();
-    hint.with_extension(extension);
+    hint.with_extension(normalize_container_extension(extension));
     symphonia::default::get_probe()
         .probe(
             &hint,
@@ -222,6 +227,33 @@ pub(crate) fn open_container(
             MetadataOptions::default(),
         )
         .map_err(|error| MediaError::Container(error.to_string()))
+}
+
+pub fn inspect_video_stream(
+    bytes: MediaBytes,
+    extension: &str,
+) -> Result<VideoStreamInfo, MediaError> {
+    let lower_ext = extension.to_ascii_lowercase();
+    let demuxer = MediaDemuxer::new(bytes, &lower_ext)?;
+    let standard_container = matches!(lower_ext.as_str(), "webm" | "mkv" | "webma" | "mkva");
+    let standard_video = matches!(demuxer.video_config.codec, Codec::Av1(_));
+    let standard_audio = demuxer
+        .audio_config
+        .as_ref()
+        .is_none_or(|a| matches!(a.codec, Codec::Opus));
+    Ok(VideoStreamInfo {
+        container: lower_ext,
+        video_codec: demuxer.video_config.codec.to_string(),
+        audio_codec: demuxer.audio_config.as_ref().map(|a| a.codec.to_string()),
+        width: demuxer.video_config.coded_width,
+        height: demuxer.video_config.coded_height,
+        sample_rate: demuxer.audio_config.as_ref().map_or(0, |a| a.sample_rate),
+        channels: demuxer
+            .audio_config
+            .as_ref()
+            .map_or(0, |a| a.number_of_channels),
+        is_standard_hiraku: standard_container && standard_video && standard_audio,
+    })
 }
 
 pub fn inspect_media(bytes: MediaBytes, extension: &str) -> Result<MediaMetadata, MediaError> {

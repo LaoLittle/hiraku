@@ -22,4 +22,5 @@ pub use player::{
     HirakuVideoPlugin, MovieAudioTrack, VideoDecodeSettings, VideoEvent, VideoPlaybackId, VideoPlaybackState,
     VideoPlaybackSystems, VideoPlayer, VideoWorldView, VideoHeldFrameState,
 };
+pub use container::{VideoStreamInfo, inspect_video_stream};
 pub use upload::VideoFirstFrame;

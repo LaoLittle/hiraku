@@ -93,11 +93,7 @@ impl AssetLoader for VideoAssetLoader {
             .and_then(|extension| extension.to_str())
             .unwrap_or("mkv");
         let alpha_layout = matches!(extension, "mkva" | "webma").then_some(settings.layout);
-        let container = match extension {
-            "mkva" => "mkv",
-            "webma" => "webm",
-            other => other,
-        };
+        let container = crate::container::normalize_container_extension(extension);
         let metadata = crate::container::inspect_media(bytes.clone(), container)?;
         if let Some(layout) = alpha_layout {
             layout
@@ -116,7 +112,7 @@ impl AssetLoader for VideoAssetLoader {
     }
 
     fn extensions(&self) -> &[&str] {
-        &["mkv", "webm", "mkva", "webma", "mp4"]
+        &["mkv", "webm", "mkva", "webma", "mp4", "mov", "m4v"]
     }
 }
 
@@ -145,7 +141,7 @@ mod tests {
         let loader = VideoAssetLoader;
         assert_eq!(
             loader.extensions(),
-            &["mkv", "webm", "mkva", "webma", "mp4"]
+            &["mkv", "webm", "mkva", "webma", "mp4", "mov", "m4v"]
         );
     }
 }

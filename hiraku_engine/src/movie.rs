@@ -29,6 +29,13 @@ impl MovieCatalog {
             .or_else(|| self.movies.get(name))
     }
 
+    pub(crate) fn entries(&self) -> Vec<(String, String)> {
+        self.movies
+            .iter()
+            .map(|(id, def)| (id.clone(), def.path.clone()))
+            .collect()
+    }
+
     /// Follow the active language; true when it changed.
     pub(crate) fn set_languages(&mut self, chain: &[&str]) -> bool {
         if self.languages.iter().map(|id| &**id).eq(chain.iter().copied()) {
@@ -89,13 +96,13 @@ pub(crate) fn load_movie_catalog(vfs: &HdpVfs) -> Result<MovieCatalog, MovieCata
             });
         }
         let lower = file.video.to_ascii_lowercase();
-        if ![".mkv", ".webm", ".mkva", ".webma", ".mp4"]
+        if ![".mkv", ".webm", ".mkva", ".webma", ".mp4", ".mov", ".m4v"]
             .iter()
             .any(|ext| lower.ends_with(ext))
         {
             return Err(MovieCatalogError::Data {
                 path: descriptor_path,
-                message: "movie video must be a `.mkv`, `.webm`, `.mkva`, `.webma` or `.mp4` asset with a supported video codec and optional Opus audio".into(),
+                message: "movie video must be a `.mkv`, `.webm`, `.mkva`, `.webma`, `.mp4`, `.mov`, or `.m4v` asset with a supported video codec".into(),
             });
         }
         match (file.variant_of, file.language) {
