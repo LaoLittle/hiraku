@@ -21,6 +21,9 @@ hiraku-engine = { git = "https://github.com/LaoLittle/hiraku.git" }
 hiraku-script = { git = "https://github.com/LaoLittle/hiraku.git" }
 hiraku-ui = { git = "https://github.com/LaoLittle/hiraku.git" }
 lucide-icons = "0.563"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [profile.app-release]
 inherits = "release"

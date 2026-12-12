@@ -17,6 +17,8 @@ fn print_usage(bin: &str) {
                --canvas <W>x<H>       Canvas size for --new-project (default: 1920x1080)\n\
                --import-asset <FILE>  Import an asset into the target project via asset_import (repeatable, headless)\n\
                --check                Validate project asset catalog and story scripts (headless)\n\
+               --headless             Render editor UI offscreen to a GPU texture without opening a native OS window\n\
+               --automation-socket <P> Start local JSONL RPC server on Unix socket <P> for GUI automation & screenshots\n\
            -h, --help                 Print this help message"
     );
 }
@@ -29,6 +31,8 @@ struct CliArgs {
     canvas_size: (u32, u32),
     import_assets: Vec<PathBuf>,
     run_check: bool,
+    headless_render: bool,
+    automation_socket: Option<PathBuf>,
 }
 
 fn parse_canvas_size(raw: &str) -> Option<(u32, u32)> {
@@ -52,6 +56,8 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
     let mut canvas_size: (u32, u32) = (1920, 1080);
     let mut import_assets: Vec<PathBuf> = Vec::new();
     let mut run_check = false;
+    let mut headless_render = false;
+    let mut automation_socket: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
@@ -107,6 +113,15 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
             import_assets.push(PathBuf::from(val));
         } else if s == "--check" {
             run_check = true;
+        } else if s == "--headless" {
+            headless_render = true;
+        } else if s == "--automation-socket" {
+            let Some(val) = args.next() else {
+                return Err((2, "error: `--automation-socket` requires a socket path".into()));
+            };
+            automation_socket = Some(PathBuf::from(val));
+        } else if let Some(val) = s.strip_prefix("--automation-socket=") {
+            automation_socket = Some(PathBuf::from(val));
         } else if s.starts_with('-') {
             return Err((2, format!("error: unknown option `{s}`")));
         } else if project_dir.is_none() {
@@ -142,6 +157,8 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
             canvas_size,
             import_assets,
             run_check,
+            headless_render,
+            automation_socket,
         });
     }
 
@@ -153,6 +170,8 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
         canvas_size,
         import_assets,
         run_check,
+        headless_render,
+        automation_socket,
     })
 }
 
@@ -260,7 +279,12 @@ fn main() -> ExitCode {
             }
         };
     }
-    match hiraku_editor::run_editor_with_script(cli.project_dir, cli.open_script) {
+    match hiraku_editor::run_editor_with_options(hiraku_editor::EditorLaunchOptions {
+        project_root: cli.project_dir,
+        initial_script: cli.open_script,
+        headless: cli.headless_render,
+        automation_socket: cli.automation_socket,
+    }) {
         bevy::prelude::AppExit::Success => ExitCode::SUCCESS,
         bevy::prelude::AppExit::Error(code) => ExitCode::from(code.get()),
     }

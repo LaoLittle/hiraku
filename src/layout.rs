@@ -170,17 +170,22 @@ impl Plugin for EditorLayoutPlugin {
     }
 }
 
-fn setup_editor_shell(mut commands: Commands) {
-    let editor_camera = commands
-        .spawn((
-            Camera2d,
-            Camera {
-                order: 10,
-                ..default()
-            },
-            RenderLayers::layer(EDITOR_RENDER_LAYER),
-        ))
-        .id();
+fn setup_editor_shell(
+    mut commands: Commands,
+    headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
+) {
+    let mut cam = commands.spawn((
+        Camera2d,
+        Camera {
+            order: 10,
+            ..default()
+        },
+        RenderLayers::layer(EDITOR_RENDER_LAYER),
+    ));
+    if let Some(rt) = headless {
+        cam.insert(bevy::camera::RenderTarget::Image(rt.image.clone().into()));
+    }
+    let editor_camera = cam.id();
     commands.insert_resource(EditorCamera(editor_camera));
 
     commands.spawn_scene(editor_root_scene(editor_camera));

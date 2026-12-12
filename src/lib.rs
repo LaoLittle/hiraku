@@ -3,6 +3,7 @@
 //! Built with Bevy 0.20, official `bevy_feathers` widgets & theming, `bsn!` declarative UI,
 //! and GPU-accelerated cubic Bezier node-graph wires adapted from Jackdaw.
 
+pub mod automation;
 pub mod icons;
 pub mod layout;
 pub mod model;
@@ -10,18 +11,22 @@ pub mod theme;
 pub mod ui;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use bevy::{
+    app::ScheduleRunnerPlugin,
     asset::{AssetMetaCheck, AssetPlugin},
     feathers::{FeathersPlugins, theme::UiTheme},
     prelude::*,
-    window::WindowPlugin,
-    winit::WinitSettings,
+    window::{ExitCondition, WindowPlugin},
+    winit::{WinitPlugin, WinitSettings},
 };
 use hiraku_engine::{
     HirakuPluginGroup, RuntimeLaunchConfig, configure_runtime_app,
     runtime_control::RuntimeExitPolicy,
 };
+
+use crate::automation::{AutomationConfig, AutomationPlugin, HeadlessRenderTarget};
 
 use crate::layout::{EditorLayoutPlugin, EditorLayoutState};
 use crate::model::{
@@ -57,6 +62,14 @@ pub fn build_editor_app(project_root: PathBuf) -> App {
     build_editor_app_with_script(Some(project_root), None)
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct EditorLaunchOptions {
+    pub project_root: Option<PathBuf>,
+    pub initial_script: Option<String>,
+    pub headless: bool,
+    pub automation_socket: Option<PathBuf>,
+}
+
 /// Builds the configured Bevy `App` for `hiraku_editor`.
 ///
 /// - When `project_root` is `None`, launches into the Unity Hub-style **Hiraku Hub** Start Screen.
@@ -66,6 +79,19 @@ pub fn build_editor_app_with_script(
     project_root: Option<PathBuf>,
     initial_script: Option<String>,
 ) -> App {
+    build_editor_app_with_options(EditorLaunchOptions {
+        project_root,
+        initial_script,
+        headless: false,
+        automation_socket: None,
+    })
+}
+
+pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
+    let project_root = opts.project_root;
+    let initial_script = opts.initial_script;
+    let headless = opts.headless;
+    let automation_socket = opts.automation_socket;
     let mut hub_state = HubState::load();
     let load_start = std::time::Instant::now();
 
@@ -125,25 +151,61 @@ pub fn build_editor_app_with_script(
         AppViewMode::Workbench => WORKBENCH_WINDOW_SIZE,
     };
 
-    app.add_plugins((
-        DefaultPlugins
-            .set(AssetPlugin {
-                file_path: asset_root,
-                meta_check: AssetMetaCheck::Never,
-                ..default()
-            })
-            .set(WindowPlugin {
-                primary_window: Some(configure_editor_window(window_title, initial_resolution)),
-                ..default()
-            }),
-        FeathersPlugins,
-    ))
-    .insert_resource(WinitSettings::desktop_app())
-    .insert_resource(UiTheme(editor_theme()))
-    .insert_resource(RuntimeExitPolicy::NotifyHost)
-    .insert_resource(initial_view_mode)
-    .insert_resource(hub_state)
-    .insert_resource(project);
+    if headless {
+        let mut virtual_window = configure_editor_window(window_title, initial_resolution);
+        virtual_window.resolution.set_scale_factor_override(Some(1.0));
+        app.add_plugins((
+            DefaultPlugins
+                .build()
+                .disable::<WinitPlugin>()
+                .set(AssetPlugin {
+                    file_path: asset_root,
+                    meta_check: AssetMetaCheck::Never,
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: Some(virtual_window),
+                    exit_condition: ExitCondition::DontExit,
+                    ..default()
+                }),
+            ScheduleRunnerPlugin::run_loop(Duration::from_millis(16)),
+            FeathersPlugins,
+        ));
+        let rt = {
+            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+            HeadlessRenderTarget::allocate(&mut images, initial_resolution.0, initial_resolution.1)
+        };
+        app.insert_resource(rt);
+    } else {
+        app.add_plugins((
+            DefaultPlugins
+                .set(AssetPlugin {
+                    file_path: asset_root,
+                    meta_check: AssetMetaCheck::Never,
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: Some(configure_editor_window(window_title, initial_resolution)),
+                    ..default()
+                }),
+            FeathersPlugins,
+        ))
+        .insert_resource(WinitSettings::desktop_app());
+    }
+
+    app.insert_resource(UiTheme(editor_theme()))
+        .insert_resource(RuntimeExitPolicy::NotifyHost)
+        .insert_resource(initial_view_mode)
+        .insert_resource(hub_state)
+        .insert_resource(project);
+
+    if headless || automation_socket.is_some() {
+        app.insert_resource(AutomationConfig {
+            headless,
+            socket_path: automation_socket,
+        })
+        .add_plugins(AutomationPlugin);
+    }
 
     // Embedded live Hiraku runtime rendering to `HirakuCanvas`.
     app.add_plugins(HirakuPluginGroup);
@@ -197,4 +259,8 @@ pub fn run_editor_with_script(
     initial_script: Option<String>,
 ) -> AppExit {
     build_editor_app_with_script(project_root, initial_script).run()
+}
+
+pub fn run_editor_with_options(opts: EditorLaunchOptions) -> AppExit {
+    build_editor_app_with_options(opts).run()
 }
