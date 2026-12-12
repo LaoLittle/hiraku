@@ -2188,7 +2188,7 @@ fn spawn_dialogue_speaker_controls(
     project: &EditorProject,
 ) {
     let mode_lbl = if speaker_is_ident {
-        "Mode: Identifier (alice: ...)"
+        "Mode: Identifier (actor: ...)"
     } else {
         "Mode: String (\"Speaker\": ...)"
     };

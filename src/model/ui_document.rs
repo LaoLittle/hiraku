@@ -167,6 +167,7 @@ pub struct UiWidgetNode {
     pub button_image: Option<UiExprProp>,
     pub hovered_button_image: Option<UiExprProp>,
     pub background_image: Option<UiExprProp>,
+    pub gap: f32,
     pub on_click_raw: Option<String>,
     pub helper_art: Option<UiHelperArtSpans>,
     /// Resolved logical canvas rectangle `[x, y, width, height]` in project canvas coordinates.
@@ -192,6 +193,25 @@ impl UiDocumentModel {
             .copied()
             .find(|&id| self.nodes.get(id).is_some_and(|n| n.kind.is_container()))
             .or_else(|| self.nodes.iter().find(|n| n.kind.is_container()).map(|n| n.id))
+    }
+
+    /// Coordinate-space reference rectangle for a widget's `.at(...)` / `.size(...)` modifiers.
+    /// Transparent wrapper buttons without explicit `.at`/`.size` pass through their enclosing
+    /// sized container's bounds (e.g. `button { image(...).at(.rel(x, y)) }`).
+    pub fn coord_reference_rect(&self, node_id: usize, canvas_size: (u32, u32)) -> [f32; 4] {
+        let mut cur = self.nodes.get(node_id).and_then(|n| n.parent_id);
+        while let Some(pid) = cur {
+            let Some(p) = self.nodes.get(pid) else {
+                break;
+            };
+            let is_transparent_wrapper =
+                p.kind == UiWidgetKind::Button && p.position.is_none() && p.size.is_none();
+            if !is_transparent_wrapper {
+                return p.resolved_rect;
+            }
+            cur = p.parent_id;
+        }
+        [0.0, 0.0, canvas_size.0.max(1) as f32, canvas_size.1.max(1) as f32]
     }
 }
 
@@ -361,6 +381,7 @@ impl<'a> ParseCtx<'a> {
         let mut button_image: Option<UiExprProp> = None;
         let mut hovered_button_image: Option<UiExprProp> = None;
         let mut background_image: Option<UiExprProp> = None;
+        let mut gap: f32 = 0.0;
         let mut on_click_raw: Option<String> = None;
         let mut helper_art: Option<UiHelperArtSpans> = None;
 
@@ -488,6 +509,11 @@ impl<'a> ParseCtx<'a> {
                         arg_span: arg.span.range(),
                     });
                 }
+                "gap" if !m.args.is_empty() => {
+                    if let Some(g) = eval_f32(&m.args[0].value) {
+                        gap = g.max(0.0);
+                    }
+                }
                 "onClick" => {
                     if let Some(tb) = m.trailing_block {
                         on_click_raw = Some(self.slice(tb.span).trim().to_string());
@@ -532,6 +558,8 @@ impl<'a> ParseCtx<'a> {
         };
         let resolved_rect = [lx, ly, lw, lh];
 
+        let has_position = position.is_some();
+        let has_size = size.is_some();
         let label = build_widget_label(kind, content_literal.as_deref(), content_raw.as_deref());
         let id = self.nodes.len();
         self.nodes.push(UiWidgetNode {
@@ -555,6 +583,7 @@ impl<'a> ParseCtx<'a> {
             button_image,
             hovered_button_image,
             background_image,
+            gap,
             on_click_raw,
             helper_art,
             resolved_rect,
@@ -567,9 +596,71 @@ impl<'a> ParseCtx<'a> {
             self.root_ids.push(id);
         }
 
+        let is_unsized_button_wrapper =
+            kind == UiWidgetKind::Button && !has_size && chain.trailing_block.is_some();
+        let child_parent_rect = if is_unsized_button_wrapper {
+            if !has_position {
+                parent_rect
+            } else {
+                [lx, ly, parent_rect[2], parent_rect[3]]
+            }
+        } else {
+            resolved_rect
+        };
+
         if let Some(tb) = chain.trailing_block {
-            self.walk_block(tb, Some(id), depth + 1, resolved_rect);
+            self.walk_block(tb, Some(id), depth + 1, child_parent_rect);
+            // Shrink-wrap unsized button wrappers (e.g. `button { image(...).at(.rel(...)) }`)
+            // to the union bounding box of their laid-out children.
+            if is_unsized_button_wrapper && !self.nodes[id].children.is_empty() {
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for &cid in &self.nodes[id].children {
+                    let cr = self.nodes[cid].resolved_rect;
+                    min_x = min_x.min(cr[0]);
+                    min_y = min_y.min(cr[1]);
+                    max_x = max_x.max(cr[0] + cr[2]);
+                    max_y = max_y.max(cr[1] + cr[3]);
+                }
+                if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
+                    self.nodes[id].resolved_rect = [min_x, min_y, max_x - min_x, max_y - min_y];
+                }
+            }
+            // Flow-stack direct children inside Column / Row / ChoiceOptions when they omit explicit `.at(...)`.
+            if matches!(kind, UiWidgetKind::Column | UiWidgetKind::Row | UiWidgetKind::ChoiceOptions) {
+                let child_ids = self.nodes[id].children.clone();
+                let mut cursor_x = resolved_rect[0];
+                let mut cursor_y = resolved_rect[1];
+                let is_row = kind == UiWidgetKind::Row;
+                for cid in child_ids {
+                    if self.nodes[cid].position.is_some() {
+                        continue;
+                    }
+                    let old = self.nodes[cid].resolved_rect;
+                    let dx = cursor_x - old[0];
+                    let dy = cursor_y - old[1];
+                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                        offset_subtree(&mut self.nodes, cid, dx, dy);
+                    }
+                    if is_row {
+                        cursor_x += old[2] + gap;
+                    } else {
+                        cursor_y += old[3] + gap;
+                    }
+                }
+            }
         }
+    }
+}
+
+fn offset_subtree(nodes: &mut [UiWidgetNode], id: usize, dx: f32, dy: f32) {
+    nodes[id].resolved_rect[0] += dx;
+    nodes[id].resolved_rect[1] += dy;
+    let children = nodes[id].children.clone();
+    for cid in children {
+        offset_subtree(nodes, cid, dx, dy);
     }
 }
 
@@ -1047,7 +1138,7 @@ pub fn ui_screen_template(template: UiScreenTemplate, canvas_size: (u32, u32)) -
              \x20           }}.size(.abs({}, {})).overlay(0.16, 0.20, 0.28, 0.90)\n\
              \x20           button(\"settings\") {{\n\
              \x20               text(\"Settings\").fontSize({}).color(0.92, 0.94, 0.98, 1.0)\n\
-             \x20           }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.85).onClick {{ ui.open(.settings, .{{}}) }}\n\
+             \x20           }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.85)\n\
              \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
              \x20   }}.overlay(0.04, 0.05, 0.08, 0.92)\n\
              }}\n",

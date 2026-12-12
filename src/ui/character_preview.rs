@@ -216,6 +216,14 @@ struct DecodedImageCache {
 
 impl DecodedImageCache {
     fn get_or_load(&mut self, path: &Path) -> Result<&DecodedRgbaImage, String> {
+        self.get_or_load_with_capacity(path, MAX_CACHED_SOURCE_IMAGES)
+    }
+
+    fn get_or_load_with_capacity(
+        &mut self,
+        path: &Path,
+        max_entries: usize,
+    ) -> Result<&DecodedRgbaImage, String> {
         let key = path.to_path_buf();
         if self.entries.contains_key(&key) {
             if let Some(pos) = self.lru.iter().position(|p| p == &key) {
@@ -257,7 +265,8 @@ impl DecodedImageCache {
             .data
             .ok_or_else(|| format!("decoded image `{}` has no CPU pixel data", path.display()))?;
 
-        while self.lru.len() >= MAX_CACHED_SOURCE_IMAGES {
+        let cap = max_entries.max(MAX_CACHED_SOURCE_IMAGES);
+        while self.lru.len() >= cap {
             if let Some(evict) = self.lru.pop_front() {
                 self.entries.remove(&evict);
             }
@@ -310,6 +319,7 @@ pub struct CharacterPreviewState {
 
     catalog: Option<AuthoringPreviewCatalog>,
     catalog_root: Option<PathBuf>,
+    auto_pose_checked_for: Option<String>,
     image_cache: DecodedImageCache,
     panning: bool,
     last_project_revision: u64,
@@ -350,6 +360,7 @@ impl Default for CharacterPreviewState {
 
             catalog: None,
             catalog_root: None,
+            auto_pose_checked_for: None,
             image_cache: DecodedImageCache::default(),
             panning: false,
             last_project_revision: u64::MAX,
@@ -397,6 +408,12 @@ impl CharacterPreviewState {
 
 #[derive(Component, Default, Clone, Copy)]
 struct CharLeftScrollArea;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CharRosterScrollArea;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CharRosterBody;
 
 #[derive(Component, Default, Clone, Copy)]
 struct CharLeftBody;
@@ -1294,6 +1311,7 @@ fn handle_character_preview_file_dialog_results(
         if let Some(id) = imported_last {
             state.selected_character = Some(id);
             state.selected_poses.clear();
+            state.auto_pose_checked_for = None;
             state.selected_pose_category = "All".to_string();
         }
     }
@@ -1311,6 +1329,7 @@ fn on_select_character_press(
         if state.selected_character.as_deref() != Some(chip.0.as_str()) {
             state.selected_character = Some(chip.0.clone());
             state.selected_poses.clear();
+            state.auto_pose_checked_for = None;
             state.selected_pose_category = "All".to_string();
             state.pan = Vec2::ZERO;
             state.fit_to_stage = true;
@@ -1548,26 +1567,53 @@ fn handle_preview_pan_zoom_and_scroll(
     parents: Query<&ChildOf>,
     mut state: ResMut<CharacterPreviewState>,
     mut q_stage: Query<(Entity, &mut EntityCursor), With<CharStageViewport>>,
+    mut q_roster_scroll: Query<
+        (Entity, &ComputedNode, &mut ScrollPosition),
+        (
+            With<CharRosterScrollArea>,
+            Without<CharLeftScrollArea>,
+            Without<CharLayersScrollArea>,
+        ),
+    >,
+    q_roster_body: Query<
+        &ComputedNode,
+        (
+            With<CharRosterBody>,
+            Without<CharRosterScrollArea>,
+            Without<CharLeftScrollArea>,
+            Without<CharLayersScrollArea>,
+        ),
+    >,
     mut q_left_scroll: Query<
         (Entity, &ComputedNode, &mut ScrollPosition),
-        (With<CharLeftScrollArea>, Without<CharLayersScrollArea>),
+        (
+            With<CharLeftScrollArea>,
+            Without<CharRosterScrollArea>,
+            Without<CharLayersScrollArea>,
+        ),
     >,
     q_left_body: Query<
         &ComputedNode,
         (
             With<CharLeftBody>,
+            Without<CharRosterScrollArea>,
             Without<CharLeftScrollArea>,
             Without<CharLayersScrollArea>,
         ),
     >,
     mut q_layers_scroll: Query<
         (Entity, &ComputedNode, &mut ScrollPosition),
-        (With<CharLayersScrollArea>, Without<CharLeftScrollArea>),
+        (
+            With<CharLayersScrollArea>,
+            Without<CharRosterScrollArea>,
+            Without<CharLeftScrollArea>,
+        ),
     >,
     q_layers_body: Query<
         &ComputedNode,
         (
             With<CharLayersBody>,
+            Without<CharRosterScrollArea>,
             Without<CharLayersScrollArea>,
             Without<CharLeftScrollArea>,
         ),
@@ -1632,6 +1678,28 @@ fn handle_preview_pan_zoom_and_scroll(
         state.ui_dirty = true;
         redraw.write(RequestRedraw);
         return;
+    }
+
+    // Scroll compact character roster box first when hovered
+    if let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = q_roster_scroll.single_mut()
+        && is_hovered(scroll_entity)
+    {
+        let viewport_h =
+            (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 8.0).max(1.0);
+        let content_h = q_roster_body
+            .single()
+            .ok()
+            .map(|b| b.size().y * b.inverse_scale_factor())
+            .unwrap_or(0.0);
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        if max_scroll > 0.5 {
+            let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
+            if (next_y - scroll_pos.y).abs() > 0.01 {
+                scroll_pos.y = next_y;
+                redraw.write(RequestRedraw);
+            }
+            return;
+        }
     }
 
     // Scroll left roster/pose pane
@@ -1930,7 +1998,44 @@ fn sync_characters_workspace_ui(
             .cloned();
         match catalog_res {
             Ok(catalog) => match catalog.compose_character(&char_id, &poses) {
-                Ok(spec) => {
+                Ok(mut spec) => {
+                    // When opening a character with empty `basis` (causing all parts across
+                    // shared slots to stack simultaneously), automatically select its first
+                    // real preset pose once so multi-layer characters render cleanly on click.
+                    if state.selected_poses.is_empty()
+                        && state.auto_pose_checked_for.as_deref() != Some(char_id.as_str())
+                    {
+                        state.auto_pose_checked_for = Some(char_id.clone());
+                        let unique_slots: std::collections::HashSet<&str> = spec
+                            .layers
+                            .iter()
+                            .filter_map(|l| l.slot_name.as_deref())
+                            .collect();
+                        let has_slot_collision =
+                            !unique_slots.is_empty() && spec.layers.len() > unique_slots.len();
+                        if has_slot_collision || spec.layers.len() > 24 {
+                            let default_pose = spec
+                                .pose_groups
+                                .iter()
+                                .flat_map(|g| g.poses.iter())
+                                .find(|p| p.eq_ignore_ascii_case("default"))
+                                .or_else(|| {
+                                    spec.pose_groups
+                                        .iter()
+                                        .filter(|g| !g.category.eq_ignore_ascii_case("clear"))
+                                        .flat_map(|g| g.poses.iter())
+                                        .find(|p| !p.starts_with("clear/"))
+                                })
+                                .cloned();
+                            if let Some(pose_name) = default_pose
+                                && let Ok(composed) =
+                                    catalog.compose_character(&char_id, std::slice::from_ref(&pose_name))
+                            {
+                                state.selected_poses = vec![pose_name];
+                                spec = composed;
+                            }
+                        }
+                    }
                     active_pose_groups = spec.pose_groups.clone();
                     active_layers = spec.layers.clone();
                     active_display_name = Some(spec.display_name.clone());
@@ -2297,7 +2402,7 @@ fn rebuild_character_selector_ui(
     state: &CharacterPreviewState,
     pose_groups: &[CharacterPoseGroup],
 ) {
-    // 1. Character Roster
+    // 1. Character Roster (compact scrollable box so Pose controls stay visible on large casts)
     spawn_section_header(
         commands,
         body_entity,
@@ -2306,6 +2411,29 @@ fn rebuild_character_selector_ui(
             project.assets.engine_catalog.characters.len()
         ),
     );
+    let roster_scroll = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                max_height: px(152),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                overflow: Overflow {
+                    x: OverflowAxis::Clip,
+                    y: OverflowAxis::Scroll,
+                },
+                padding: UiRect::all(px(4)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+            }
+            BackgroundColor({colors::WORKSPACE_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            ScrollPosition::default()
+        })
+        .id();
+    commands.entity(roster_scroll).insert(CharRosterScrollArea);
+    commands.entity(body_entity).add_child(roster_scroll);
+
     let char_wrap = commands
         .spawn_scene(bsn! {
             Node {
@@ -2318,7 +2446,8 @@ fn rebuild_character_selector_ui(
             }
         })
         .id();
-    commands.entity(body_entity).add_child(char_wrap);
+    commands.entity(char_wrap).insert(CharRosterBody);
+    commands.entity(roster_scroll).add_child(char_wrap);
 
     if project.assets.engine_catalog.characters.is_empty() {
         let empty = commands
@@ -3123,20 +3252,21 @@ fn render_character_preview_image(
     backdrop: PreviewBackdrop,
     cache: &mut DecodedImageCache,
 ) -> Result<(Image, UVec2), String> {
+    let needed = spec.layers.len().max(MAX_CACHED_SOURCE_IMAGES);
     for layer in &spec.layers {
-        let _ = cache.get_or_load(&layer.image_path)?;
+        let _ = cache.get_or_load_with_capacity(&layer.image_path, needed)?;
     }
-    let borrowed: Vec<(&CharacterPreviewLayer, &DecodedRgbaImage)> = spec
-        .layers
-        .iter()
-        .map(|layer| {
-            let img = cache
-                .entries
-                .get(&layer.image_path)
-                .expect("preloaded layer source image");
-            (layer, img)
-        })
-        .collect();
+    let mut borrowed: Vec<(&CharacterPreviewLayer, &DecodedRgbaImage)> =
+        Vec::with_capacity(spec.layers.len());
+    for layer in &spec.layers {
+        let img = cache.entries.get(&layer.image_path).ok_or_else(|| {
+            format!(
+                "layer image `{}` was evicted before composition",
+                layer.image_path.display()
+            )
+        })?;
+        borrowed.push((layer, img));
+    }
     let (rgba, out_size, src_size) =
         composite_layers_rgba(&borrowed, MAX_COMPOSITE_DIM, backdrop)?;
     Ok((make_bevy_ui_image(rgba, out_size), src_size))

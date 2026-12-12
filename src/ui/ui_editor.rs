@@ -739,13 +739,40 @@ fn sync_ui_editor_model(
             && let Some(doc) = project.documents.get(&path)
         {
             state.model = parse_ui_document(&doc.source, project.canvas_size);
-            // Validate ONLY the active `.ui.hks` entrypoint plus declared `module ...` libraries
-            // (never compiling all other `@ui` entrypoints or story scripts).
+            // Validate the active `.ui.hks` entrypoint plus UI-domain `module ...` libraries,
+            // role-binding story scripts (`ui.set(...)` / `model `), and any `.ui.hks` screens
+            // referenced by the active doc or role bindings so `ui.open(.save, ...)` resolves
+            // without compiling unrelated story scripts or dozens of unreferenced UI screens.
+            let role_docs: Vec<&crate::model::ScriptDocument> = project
+                .documents
+                .values()
+                .filter(|d| {
+                    !hiraku_ui::is_ui_source_path(&d.path)
+                        && (d.path == "startup.hks"
+                            || d.source.contains("ui.set(")
+                            || d.source.contains("model "))
+                })
+                .collect();
             let relevant_sources: Vec<ScriptSource> = project
                 .documents
                 .values()
                 .filter(|d| {
-                    d.path == path || crate::model::graph::is_library_module(&d.source)
+                    if d.path == path {
+                        return true;
+                    }
+                    if !hiraku_ui::is_ui_source_path(&d.path) {
+                        return d.path == "startup.hks"
+                            || d.source.contains("ui.set(")
+                            || d.source.contains("model ");
+                    }
+                    if crate::model::graph::is_library_module(&d.source) {
+                        return true;
+                    }
+                    let file_name = d.path.rsplit('/').next().unwrap_or(&d.path);
+                    let stem = file_name.strip_suffix(".ui.hks").unwrap_or(file_name);
+                    doc.source.contains(&d.path)
+                        || doc.source.contains(&format!(".{stem}"))
+                        || role_docs.iter().any(|rd| rd.source.contains(&d.path))
                 })
                 .map(|d| ScriptSource {
                     path: d.path.clone(),
@@ -900,11 +927,7 @@ fn on_canvas_widget_press(
         && node.kind != UiWidgetKind::Canvas
         && let Some(cursor) = windows.single().ok().and_then(Window::cursor_position)
     {
-        let parent_rect = node
-            .parent_id
-            .and_then(|pid| state.model.node(pid))
-            .map(|p| p.resolved_rect)
-            .unwrap_or([0.0, 0.0, project.canvas_size.0 as f32, project.canvas_size.1 as f32]);
+        let parent_rect = state.model.coord_reference_rect(wbox.0, project.canvas_size);
         state.drag = Some(ActiveUiDrag {
             widget_id: wbox.0,
             kind: UiDragKind::Move,
@@ -933,11 +956,7 @@ fn on_canvas_resize_press(
     if let Some(node) = state.model.node(handle.0).cloned()
         && let Some(cursor) = windows.single().ok().and_then(Window::cursor_position)
     {
-        let parent_rect = node
-            .parent_id
-            .and_then(|pid| state.model.node(pid))
-            .map(|p| p.resolved_rect)
-            .unwrap_or([0.0, 0.0, project.canvas_size.0 as f32, project.canvas_size.1 as f32]);
+        let parent_rect = state.model.coord_reference_rect(handle.0, project.canvas_size);
         state.drag = Some(ActiveUiDrag {
             widget_id: handle.0,
             kind: UiDragKind::Resize,
@@ -1130,11 +1149,7 @@ fn on_ui_field_changed(
 
     let val_owned = editable.value().to_string();
     let val = val_owned.trim();
-    let parent_rect = node
-        .parent_id
-        .and_then(|pid| state.model.node(pid))
-        .map(|p| p.resolved_rect)
-        .unwrap_or([0.0, 0.0, project.canvas_size.0 as f32, project.canvas_size.1 as f32]);
+    let parent_rect = state.model.coord_reference_rect(sel_id, project.canvas_size);
     let r = node.resolved_rect;
 
     let updated = match field.0 {
@@ -2189,7 +2204,7 @@ fn mock_preview_text(literal: Option<&str>, raw: Option<&str>) -> String {
     }
     let expr = raw.unwrap_or("");
     if expr.contains("dialogue.speaker") || expr.contains("nameFirst") || expr.contains("fallbackName") {
-        "Speaker".to_string()
+        "Speaker / 说话人".to_string()
     } else if expr.contains("dialogue.text") || expr.contains("printerPage") {
         "「这里是 Hiraku UI Editor 实时预览文本，可直接拖拽或微调位置与字号。」".to_string()
     } else if expr.contains("choice.prompt") {
