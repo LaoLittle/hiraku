@@ -802,19 +802,15 @@ fn collect_expr_stmt(
                 });
                 return;
             }
-            "char" | "scene.hideCharacters" => {
-                let name_opt = (root_name == "char" && root_args.len() == 1)
+            "char" => {
+                let name_opt = (root_args.len() == 1)
                     .then(|| root_args.first().and_then(|a| expr_as_string(&a.value)))
                     .flatten();
                 let name = name_opt.clone().unwrap_or_else(|| {
-                    if root_name == "scene.hideCharacters" {
-                        "ALL (hide)".to_string()
-                    } else {
-                        root_args
-                            .first()
-                            .map(|a| slice(source, a.value.span.start..a.value.span.end))
-                            .unwrap_or_default()
-                    }
+                    root_args
+                        .first()
+                        .map(|a| slice(source, a.value.span.start..a.value.span.end))
+                        .unwrap_or_default()
                 });
                 let pose = find_chain_arg_string(&chain, "pose");
                 let slot = find_chain_arg_text(source, &chain, "at");
@@ -834,8 +830,7 @@ fn collect_expr_stmt(
                     .skip(1)
                     .filter(|(m, _)| m == "pose")
                     .all(|(_, args)| args.len() == 1 && expr_as_string(&args[0].value).is_some());
-                let has_advanced_chain = root_name == "scene.hideCharacters"
-                    || name_opt.is_none()
+                let has_advanced_chain = name_opt.is_none()
                     || (has_show && has_hide)
                     || !pose_is_literal
                     || chain.iter().skip(1).any(|(m, args)| {
@@ -849,11 +844,23 @@ fn collect_expr_stmt(
                                 | ("await", 0)
                         )
                     });
-                let mut summary = if root_name == "scene.hideCharacters" {
-                    "hideChars".to_string()
-                } else {
-                    format!("char {name}")
-                };
+                if has_advanced_chain
+                    && let Some((kind, fluent_summary, fields)) =
+                        try_parse_fluent_call(source, expr)
+                {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary: fluent_summary,
+                        raw_source: raw,
+                        fields,
+                    });
+                    return;
+                }
+                let mut summary = format!("char {name}");
                 if !pose.is_empty() {
                     summary.push_str(&format!(".{pose}"));
                 }
@@ -1842,7 +1849,7 @@ fn callee_name(expr: &Expr) -> String {
         ExprKind::Member { object, name } => {
             let prefix = callee_name(object);
             if prefix.is_empty() {
-                name.clone()
+                String::new()
             } else {
                 format!("{prefix}.{name}")
             }
@@ -1983,7 +1990,10 @@ fn params_arity_range(params: &[hiraku_engine::authoring::FluentParamSchema]) ->
 }
 
 fn command_kind_for_fluent(builder_type: &str, root_callee: &str) -> CommandKind {
-    if builder_type.starts_with("Actor") || root_callee == "char" {
+    if builder_type.starts_with("Actor")
+        || root_callee == "char"
+        || root_callee == "scene.hideCharacters"
+    {
         CommandKind::Character
     } else if builder_type.starts_with("Picture")
         || builder_type.starts_with("Curtain")
@@ -2767,10 +2777,11 @@ bgm("theme").looped()
             "alice.depth(3).pose(\"Smile1\").pose(\"ArmR3\").at(.pos(502, -585)).scale(0.6).show()\n",
             "scene.curtain(1.0).time(500ms).await()\n",
             "camera(.canvas).zoom(1.08).time(1s)\n",
+            "scene.hideCharacters().time(0ms)\n",
         );
         let (items, err) = parse_command_list(src);
         assert!(err.is_none(), "unexpected parse error: {err:?}");
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
 
         assert_eq!(
             items[0].fields,
@@ -2826,6 +2837,15 @@ bgm("theme").looped()
                 modifiers,
                 ..
             } if root_callee == "camera" && modifiers.len() == 2
+        ));
+        assert!(matches!(
+            &items[4].fields,
+            CommandFields::FluentCall {
+                root_callee,
+                receiver_is_var: false,
+                modifiers,
+                ..
+            } if root_callee == "scene.hideCharacters" && modifiers.len() == 1
         ));
     }
 }

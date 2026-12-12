@@ -1852,6 +1852,22 @@ impl EditorProject {
                             });
                         }
                     }
+                    CommandFields::Navigate { target, .. }
+                        if !target.trim().is_empty() && !target.contains("${") =>
+                    {
+                        let resolved = resolve_relative_script(&path, target.trim());
+                        if !self.documents.contains_key(&resolved) {
+                            static_diags.push(EditorDiagnostic {
+                                path: path.clone(),
+                                line: Some(item.line),
+                                column: None,
+                                message: format!(
+                                    "navigation target `{}` (resolved `{resolved}`) does not exist",
+                                    target.trim()
+                                ),
+                            });
+                        }
+                    }
                     CommandFields::FluentCall {
                         root_callee,
                         receiver_is_var,
