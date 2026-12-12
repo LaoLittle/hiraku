@@ -36,8 +36,10 @@ use hiraku_engine::{
 
 use crate::icons::{self, Icon};
 use crate::layout::{EditorLayoutState, Tooltip};
+use crate::model::EditorProject;
 use crate::theme::colors;
 use crate::ui::start_screen::AppViewMode;
+use crate::ui::toolbar::PreviewLaunchRequest;
 
 #[derive(Resource, Default)]
 pub struct ViewportPlaybackState {
@@ -54,6 +56,9 @@ pub struct GameViewportImage;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct ViewportScriptBadge;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct ViewportOutdatedBadge;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct ViewportExpandIcon;
@@ -211,8 +216,40 @@ pub fn viewport_panel_scene() -> impl Scene {
                     }
                     TextColor({colors::TEXT_PRIMARY})
                     --
-                    @label_dim("Booting...")
-                    ViewportScriptBadge
+                    Node {
+                        padding: UiRect::axes(px(6), px(2)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BackgroundColor({Color::NONE})
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    Tooltip("Click to jump to currently playing script & line")
+                    on(on_viewport_location_press)
+                    Children [
+                        @label_dim("Booting...")
+                        ViewportScriptBadge
+                    ]
+                    --
+                    Node {
+                        display: Display::None,
+                        padding: UiRect::axes(px(6), px(2)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    ViewportOutdatedBadge
+                    BackgroundColor({Color::srgba(0.45, 0.28, 0.08, 0.35)})
+                    BorderColor::all(colors::PAUSE_AMBER.with_alpha(0.65))
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    Tooltip("Scripts changed since preview started — click or press F5 to replay")
+                    on(on_viewport_outdated_press)
+                    Children [
+                        Text("Outdated · F5")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(10.5),
+                        }
+                        TextColor({colors::PAUSE_AMBER})
+                        Pickable::IGNORE
+                    ]
                 ]
                 --
                 @FeathersToolButton {
@@ -268,6 +305,35 @@ fn on_toggle_expand(
     mut layout: ResMut<EditorLayoutState>,
 ) {
     layout.viewport_maximized = !layout.viewport_maximized;
+}
+
+fn on_viewport_location_press(
+    mut press: On<PointerPress>,
+    status: Option<Res<RuntimeControlStatus>>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Some(script) = status
+        .as_deref()
+        .and_then(|s| s.current_script.clone())
+    {
+        let line = status.as_deref().and_then(|s| s.current_line);
+        project.focus_playing(&script, line);
+    }
+    press.propagate(false);
+}
+
+fn on_viewport_outdated_press(
+    mut press: On<PointerPress>,
+    mut preview_req: MessageWriter<PreviewLaunchRequest>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    preview_req.write(PreviewLaunchRequest { script_path: None });
+    press.propagate(false);
 }
 
 fn on_canvas_over(_: On<PointerOver>, mut state: ResMut<ViewportPlaybackState>) {
@@ -481,9 +547,11 @@ fn sync_canvas_image_and_aspect(
 
 fn sync_viewport_header_badges(
     status: Option<Res<RuntimeControlStatus>>,
+    project: Res<EditorProject>,
     playback: Res<ViewportPlaybackState>,
     layout: Res<EditorLayoutState>,
     mut q_badge: Query<&mut Text, (With<ViewportScriptBadge>, Without<ViewportExpandIcon>)>,
+    mut q_outdated: Query<&mut Node, With<ViewportOutdatedBadge>>,
     mut q_expand_icon: Query<&mut Text, (With<ViewportExpandIcon>, Without<ViewportScriptBadge>)>,
 ) {
     if let Ok(mut text) = q_badge.single_mut() {
@@ -491,6 +559,10 @@ fn sync_viewport_header_badges(
             .as_deref()
             .and_then(|s| s.current_script.as_deref())
             .unwrap_or("starting...");
+        let loc = match status.as_deref().and_then(|s| s.current_line) {
+            Some(line) => format!("{script}:{line}"),
+            None => script.to_string(),
+        };
         let state = if playback.paused {
             "Paused"
         } else if playback.focused {
@@ -498,9 +570,19 @@ fn sync_viewport_header_badges(
         } else {
             "Playing"
         };
-        let desired = format!("{script}  •  {state}");
+        let desired = format!("{loc}  •  {state}");
         if text.0 != desired {
             text.0 = desired;
+        }
+    }
+    if let Ok(mut outdated_node) = q_outdated.single_mut() {
+        let desired = if project.is_preview_outdated() {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if outdated_node.display != desired {
+            outdated_node.display = desired;
         }
     }
     if let Ok(mut icon_text) = q_expand_icon.single_mut() {

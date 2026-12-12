@@ -32,6 +32,9 @@ use crate::theme::colors;
 use crate::ui::node_graph::{GraphCanvasView, GraphViewport};
 use crate::ui::start_screen::{AppViewMode, OpenProjectRequest, ReturnToHubRequest};
 use crate::ui::viewport::ViewportPlaybackState;
+use crate::ui::window_chrome::{
+    MACOS_TRAFFIC_LIGHT_PADDING, WindowDragRegion, on_titlebar_drag_press, window_controls_scene,
+};
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct ProjectTitleLabel;
@@ -98,19 +101,25 @@ pub fn toolbar_scene() -> impl Scene {
         }
         BackgroundColor({colors::TOOLBAR_BG})
         BorderColor::all(colors::PANEL_BORDER)
+        WindowDragRegion
+        on(on_titlebar_drag_press)
         Children [
             // Left group: Hub Home + Project title / Open + Search (equal flex half for true centering)
             Node {
                 flex_grow: 1.0,
                 flex_basis: px(0),
                 min_width: px(0),
+                height: percent(100),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::FlexStart,
+                padding: UiRect::left(px(MACOS_TRAFFIC_LIGHT_PADDING)),
                 column_gap: px(6),
                 overflow: Overflow::clip(),
             }
+            WindowDragRegion
+            on(on_titlebar_drag_press)
             Children [
                 @FeathersToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::House, 14.0)} },
@@ -199,17 +208,20 @@ pub fn toolbar_scene() -> impl Scene {
                 on(on_restart_clicked)
             ]
             --
-            // Right group: icon-only actions + Log popup trigger (equal flex half for true centering)
+            // Right group: icon-only actions + Log popup trigger + Windows/Linux window controls
             Node {
                 flex_grow: 1.0,
                 flex_basis: px(0),
                 min_width: px(0),
+                height: percent(100),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::FlexEnd,
                 column_gap: px(4),
             }
+            WindowDragRegion
+            on(on_titlebar_drag_press)
             Children [
                 @FeathersToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::Undo2, 14.0)} },
@@ -286,6 +298,8 @@ pub fn toolbar_scene() -> impl Scene {
                 }
                 Tooltip("Toggle Editor Log")
                 on(on_toggle_log_clicked)
+                --
+                @window_controls_scene(true)
             ]
         ]
     }
@@ -362,6 +376,7 @@ fn launch_preview_with_drafts(
     target_script: Option<String>,
 ) {
     playback.paused = false;
+    project.mark_preview_synced();
     if project.has_dirty_documents() {
         let overlay = project.build_vfs_overlay();
         control.write(RuntimeControl::RestartWithOverlay {

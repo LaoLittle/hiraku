@@ -15,7 +15,7 @@ use bevy::{
     asset::{AssetMetaCheck, AssetPlugin},
     feathers::{FeathersPlugins, theme::UiTheme},
     prelude::*,
-    window::{PresentMode, WindowPlugin},
+    window::WindowPlugin,
     winit::WinitSettings,
 };
 use hiraku_engine::{
@@ -24,7 +24,9 @@ use hiraku_engine::{
 };
 
 use crate::layout::{EditorLayoutPlugin, EditorLayoutState};
-use crate::model::{EditorProject, HubConfig, ProjectStructure, scaffold_new_project};
+use crate::model::{
+    EditorProject, ensure_silent_standby_project,
+};
 use crate::theme::editor_theme;
 use crate::ui::{
     autocomplete::AutocompletePlugin,
@@ -36,6 +38,7 @@ use crate::ui::{
     start_screen::{AppViewMode, HubState, StartScreenPlugin},
     toolbar::ToolbarPlugin,
     viewport::{ViewportPlaybackState, ViewportPlugin},
+    window_chrome::{WindowChromePlugin, configure_editor_window},
 };
 
 pub const HUB_WINDOW_SIZE: (u32, u32) = (980, 640);
@@ -44,26 +47,6 @@ pub const WORKBENCH_WINDOW_SIZE: (u32, u32) = (1540, 920);
 /// Returns the default bundled demo project path when available in a source checkout.
 pub fn default_demo_project_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo_project")
-}
-
-/// Resolves a quiet standby project directory used solely to keep `HirakuPluginGroup`'s
-/// `AssetPlugin` initialized while the Start Screen (`Hiraku Hub`) is displayed.
-fn resolve_standby_project_dir(hub_cfg: &HubConfig) -> PathBuf {
-    for entry in &hub_cfg.projects {
-        if let Some(structure) = ProjectStructure::detect(&entry.path) {
-            return structure.display_root().to_path_buf();
-        }
-    }
-    let demo = default_demo_project_dir();
-    if ProjectStructure::detect(&demo).is_some() {
-        return demo;
-    }
-    let standby_parent = crate::model::workspace::hub_config_dir();
-    let standby_dir = standby_parent.join(".standby");
-    if ProjectStructure::detect(&standby_dir).is_none() {
-        let _ = scaffold_new_project(&standby_parent, ".standby", (1920, 1080));
-    }
-    standby_dir
 }
 
 /// Builds the configured Bevy `App` for `hiraku_editor` pointing directly at `project_root`.
@@ -86,7 +69,7 @@ pub fn build_editor_app_with_script(
     let window_title = "Hiraku Editor".to_string();
     let (initial_view_mode, project, initial_paused, startup_summary) =
         if let Some(dir) = project_root {
-            let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+            let dir = model::canonicalize_clean(&dir);
             let mut project = EditorProject::load_directory(&dir);
             if !project.structure.workspace_session_path().is_file() {
                 project.show_line_numbers = hub_state.config.show_line_numbers;
@@ -109,7 +92,7 @@ pub fn build_editor_app_with_script(
             );
             (AppViewMode::Workbench, project, false, summary)
         } else {
-            let standby = resolve_standby_project_dir(&hub_state.config);
+            let standby = ensure_silent_standby_project();
             let project = EditorProject::load_directory(&standby);
             let summary = format!(
                 "Started Hiraku Editor ({} registered projects)",
@@ -146,12 +129,7 @@ pub fn build_editor_app_with_script(
                 ..default()
             })
             .set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: window_title,
-                    resolution: initial_resolution.into(),
-                    present_mode: PresentMode::AutoVsync,
-                    ..default()
-                }),
+                primary_window: Some(configure_editor_window(window_title, initial_resolution)),
                 ..default()
             }),
         FeathersPlugins,
@@ -173,6 +151,7 @@ pub fn build_editor_app_with_script(
 
     // Editor workbench & Start Screen plugins.
     app.add_plugins((
+        WindowChromePlugin,
         EditorLayoutPlugin,
         StartScreenPlugin,
         ToolbarPlugin,

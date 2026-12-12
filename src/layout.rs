@@ -338,6 +338,8 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                 --
                 @autocomplete::autocomplete_overlay_scene()
                 --
+                @inspector::inspector_dropdown_overlay_scene()
+                --
                 @quick_jump::quick_jump_and_rename_overlays_scene()
                 --
                 // Unsaved changes guard modal when leaving Workbench with dirty memory buffers

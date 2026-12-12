@@ -38,10 +38,13 @@ use hiraku_engine::runtime_control::RuntimeControl;
 use crate::icons::{self, Icon};
 use crate::layout::{EditorLayoutState, Tooltip};
 use crate::model::{
-    EditorProject, HubConfig, HubProjectSummary, ProjectStructure, format_relative_time,
-    hub_config_file, scaffold_new_project,
+    EditorProject, HubConfig, HubProjectSummary, ProjectStructure, ensure_silent_standby_project,
+    format_relative_time, hub_config_file, scaffold_new_project,
 };
 use crate::theme::colors;
+use crate::ui::window_chrome::{
+    MACOS_TRAFFIC_LIGHT_PADDING, WindowDragRegion, on_titlebar_drag_press, window_controls_scene,
+};
 use crate::ui::viewport::ViewportPlaybackState;
 
 const HUB_CANVAS_BG: Color = Color::srgb(0.067, 0.071, 0.078);
@@ -290,23 +293,38 @@ pub fn start_screen_scene() -> impl Scene {
         HubRootNode
         BackgroundColor({HUB_CANVAS_BG})
         Children [
-            // Top bar
+            // Top bar (frameless draggable titlebar; macOS reserves traffic lights on left, Windows/Linux show controls on right)
             Node {
                 width: percent(100),
-                height: px(46),
+                height: px(42),
                 flex_shrink: 0.0,
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
-                padding: UiRect::horizontal(px(16)),
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect {
+                    left: px(if MACOS_TRAFFIC_LIGHT_PADDING > 0.0 {
+                        MACOS_TRAFFIC_LIGHT_PADDING + 8.0
+                    } else {
+                        16.0
+                    }),
+                    right: px(8.0),
+                    top: px(0.0),
+                    bottom: px(0.0),
+                },
             }
+            WindowDragRegion
+            on(on_titlebar_drag_press)
             Children [
                 Text("Hiraku Editor")
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::BOLD),
-                    font_size: FontSize::Px(15.0),
+                    font_size: FontSize::Px(14.5),
                 }
                 TextColor({colors::TEXT_PRIMARY})
+                Pickable::IGNORE
+                --
+                @window_controls_scene(false)
             ]
             --
             // Two-column rounded-card layout: Left Sidebar + Right Main Content
@@ -1271,6 +1289,7 @@ fn handle_return_to_hub_requests(
     layout: Res<EditorLayoutState>,
     mut hub: ResMut<HubState>,
     mut playback: ResMut<ViewportPlaybackState>,
+    mut control: MessageWriter<RuntimeControl>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -1287,6 +1306,17 @@ fn handle_return_to_hub_requests(
         project.set_log_window_open(false);
         hub.config.register_project(&project.workspace_root);
         let _ = hub.config.save();
+
+        // Tear down the active project runtime (audio/stage/scripts) and park on silent standby.
+        let standby = ensure_silent_standby_project();
+        let standby_assets = standby.join("project");
+        let prev_rev = project.revision.wrapping_add(1);
+        let prev_graph_rev = project.graph_revision.wrapping_add(1);
+        let mut idle = EditorProject::load_directory(&standby);
+        idle.revision = prev_rev;
+        idle.graph_revision = prev_graph_rev;
+        *project = idle;
+        control.write(RuntimeControl::SwitchProject(standby_assets));
     }
     playback.paused = true;
     *view_mode = AppViewMode::Hub;

@@ -65,7 +65,7 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
                 format!("error: project directory does not exist: {}", dir.display()),
             ));
         }
-        let abs = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let abs = hiraku_editor::model::canonicalize_clean(&dir);
         if hiraku_editor::model::ProjectStructure::detect(&abs).is_none() {
             return Err((
                 1,

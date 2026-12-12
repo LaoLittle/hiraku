@@ -40,11 +40,37 @@ pub struct ProjectStructure {
     pub build_dir: PathBuf,
 }
 
+/// Strips Windows' `\\?\` extended-length verbatim prefix from a path string
+/// (mapping `\\?\UNC\server\share` to `\\server\share`) while leaving normal paths unchanged.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_windows_verbatim_prefix_str(s: &str) -> PathBuf {
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(stripped);
+    }
+    PathBuf::from(s)
+}
+
+/// Canonicalizes `path` while removing Windows' `\\?\` verbatim prefix so paths remain
+/// clean in Hub UI, `hub.hson`, Bevy's asset server, and cross-platform assertions.
+pub fn canonicalize_clean(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        if let Some(s) = resolved.to_str() {
+            return strip_windows_verbatim_prefix_str(s);
+        }
+    }
+    resolved
+}
+
 impl ProjectStructure {
     /// Detects a valid Hiraku Editor workspace at `dir` (must contain `project.hson`
     /// and a runtime assets directory with `settings.hson`).
     pub fn detect(dir: &Path) -> Option<Self> {
-        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let canonical = canonicalize_clean(dir);
         let manifest_path = canonical.join(PROJECT_MANIFEST_FILE);
         if !manifest_path.is_file() {
             return None;
@@ -403,7 +429,7 @@ impl HubConfig {
 
     /// Registers or touches a project directory in the Hub list (deduplicating canonical paths).
     pub fn register_project(&mut self, dir: &Path) {
-        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let canonical = canonicalize_clean(dir);
         let now = unix_now_secs();
         if let Some(existing) = self.projects.iter_mut().find(|p| p.path == canonical) {
             existing.last_opened = now;
@@ -631,6 +657,40 @@ pub fn read_runtime_settings_summary(settings_path: &Path) -> RuntimeSettingsSum
     }
 }
 
+/// Ensures a tiny, completely silent standby workspace exists under `hub_config_dir()/.hub_standby`
+/// so `HirakuPluginGroup` can stay initialized while in the Hub without ever loading or running
+/// the user's previously opened project.
+pub fn ensure_silent_standby_project() -> PathBuf {
+    let standby_dir = hub_config_dir().join(".hub_standby");
+    let project_dir = standby_dir.join("project");
+    let fonts_dir = project_dir.join("fonts");
+    let temp_dir = standby_dir.join("temp");
+    let build_dir = standby_dir.join("build");
+    let manifest_path = standby_dir.join(PROJECT_MANIFEST_FILE);
+    let settings_path = project_dir.join("settings.hson");
+    let startup_path = project_dir.join("startup.hks");
+
+    let _ = fs::create_dir_all(&fonts_dir);
+    let _ = fs::create_dir_all(&temp_dir);
+    let _ = fs::create_dir_all(&build_dir);
+
+    if !manifest_path.is_file() {
+        let meta = ProjectMetadata::default();
+        let _ = save_project_metadata(&manifest_path, &meta);
+    }
+    if !settings_path.is_file() {
+        let _ = fs::write(
+            &settings_path,
+            ".{\n    startup: \"startup.hks\",\n    canvasSize: (1280, 720),\n    fonts: .{ path: \"fonts\" },\n    texturesDir: \".\",\n    charactersDir: \".\",\n    backgroundsDir: \".\",\n    soundeffectsDir: \".\",\n    bgmDir: \".\",\n    voiceDir: \".\",\n}\n",
+        );
+    }
+    if !startup_path.is_file() {
+        let _ = fs::write(&startup_path, "// Silent standby entry for Hiraku Editor Hub.\n");
+    }
+
+    canonicalize_clean(&standby_dir)
+}
+
 /// Scaffolds a brand-new Hiraku Editor project with the standard workspace layout:
 /// `<parent>/<folder_name>/project.hson`, `project/`, `temp/`, `build/`, `.gitignore`.
 pub fn scaffold_new_project(
@@ -662,6 +722,7 @@ pub fn scaffold_new_project(
         &assets_dir,
         &scripts_dir,
         &ui_dir,
+        &assets_dir.join("fonts"),
         &assets_dir.join("textures"),
         &assets_dir.join("characters"),
         &assets_dir.join("bgm"),
@@ -691,7 +752,7 @@ pub fn scaffold_new_project(
     // 3. project/settings.hson (game runtime configuration — single source of truth)
     let escaped_name = escape_hson_str(clean_name);
     let settings_body = format!(
-        ".{{\n    name: \"{escaped_name}\",\n    canvasSize: ({}, {}),\n    startup: \"startup.hks\",\n    texturesDir: \"textures\",\n    charactersDir: \"characters\",\n    bgmDir: \"bgm\",\n    soundeffectsDir: \"sounds\",\n    voiceDir: \"voices\",\n}}\n",
+        ".{{\n    name: \"{escaped_name}\",\n    canvasSize: ({}, {}),\n    startup: \"startup.hks\",\n    fonts: .{{ path: \"fonts\" }},\n    texturesDir: \"textures\",\n    charactersDir: \"characters\",\n    bgmDir: \"bgm\",\n    soundeffectsDir: \"sounds\",\n    voiceDir: \"voices\",\n}}\n",
         canvas_size.0, canvas_size.1
     );
     fs::write(assets_dir.join("settings.hson"), settings_body)
@@ -729,7 +790,7 @@ pub fn scaffold_new_project(
     };
     let _ = save_workspace_session(&temp_dir.join(WORKSPACE_SESSION_FILE), &session);
 
-    Ok(fs::canonicalize(&project_root).unwrap_or(project_root))
+    Ok(canonicalize_clean(&project_root))
 }
 
 pub fn load_project_metadata(path: &Path) -> Option<ProjectMetadata> {
@@ -1080,7 +1141,7 @@ global fn main(args: .{}) -> UiNode {
         column {
             text(dialogue.speaker).fontSize(24).color(0.45, 0.78, 1.0, 1.0)
                 .visible(dialogue.speaker != "")
-            text(dialogue.text.prefix(dialogue.revealedCharacters))
+            text(dialogue.text).reveal(dialogue.revealedCharacters)
                 .fontSize(26).color(0.95, 0.96, 0.98, 1.0)
         }.at(.rel(6, 66)).size(.rel(88, 28))
             .padding(20).gap(10).surface(0.10, 0.11, 0.13, 0.94)
@@ -1096,12 +1157,19 @@ type Result = Unit
 @ui
 global fn main(args: .{}) -> UiNode {
     canvas {
-        choiceOptions { index: Int, label: String ->
-            button(index) { text(label).fontSize(24).color(0.95, 0.96, 0.98, 1.0) }
-                .size(.abs(560, 56))
-                .surface(0.15, 0.17, 0.21, 0.95)
-        }.gap(14).size(.rel(100, 100)).centered()
-    }
+        column {
+            if choice.prompt != "" {
+                text(choice.prompt)
+                    .fontSize(28)
+                    .color(0.95, 0.96, 0.98, 0.95)
+            }
+            choiceOptions { index: Int, label: String ->
+                button(index) { text(label).fontSize(24).color(0.95, 0.96, 0.98, 1.0) }
+                    .size(.abs(560, 56))
+                    .surface(0.15, 0.17, 0.21, 0.95)
+            }.gap(14)
+        }.gap(20).size(.rel(100, 100)).centered()
+    }.overlay(0, 0, 0, 0.45)
 }
 "#;
 
@@ -1199,5 +1267,35 @@ mod tests {
         assert_eq!(parsed.projects.len(), 2);
         assert_eq!(parsed.projects[0].path, PathBuf::from("/tmp/proj_b"));
         assert!(parsed.projects[0].starred);
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefix_without_affecting_standard_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\D:\a\hiraku_editor\demo_project\project"),
+            PathBuf::from(r"D:\a\hiraku_editor\demo_project\project")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str(r"\\?\UNC\server\share\proj"),
+            PathBuf::from(r"\\server\share\proj")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix_str("/Users/dev/project"),
+            PathBuf::from("/Users/dev/project")
+        );
+    }
+
+    #[test]
+    fn silent_standby_project_is_empty_and_validates_cleanly() {
+        let standby = ensure_silent_standby_project();
+        let structure = ProjectStructure::detect(&standby).expect("standby structure");
+        assert!(structure.assets_dir.join("settings.hson").is_file());
+        assert!(structure.assets_dir.join("startup.hks").is_file());
+        hiraku_engine::validate_configured_story_project(
+            &structure.assets_dir,
+            "settings.hson",
+            "startup.hks",
+        )
+        .expect("silent standby project must pass hiraku_engine validation");
     }
 }

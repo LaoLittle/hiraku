@@ -5,8 +5,17 @@
 //! compose cleanly with undo/redo and formatting.
 
 use std::ops::Range;
+use std::sync::LazyLock;
 
+use hiraku_engine::authoring::{FluentApiSchema, fluent_api_schema};
 use hiraku_script::ast::{BinaryOp, Block, Expr, ExprKind, Stmt};
+
+static STORY_FLUENT_SCHEMA: LazyLock<FluentApiSchema> = LazyLock::new(fluent_api_schema);
+
+/// Cached read-only fluent constructor, builder method, and enum schemas from `hiraku_engine`.
+pub fn story_fluent_schema() -> &'static FluentApiSchema {
+    &STORY_FLUENT_SCHEMA
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommandKind {
@@ -64,18 +73,27 @@ impl CommandKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FluentModifierCall {
+    pub method: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandFields {
     Comment {
         text: String,
     },
     Dialogue {
         speaker: String,
+        speaker_is_ident: bool,
         text: String,
     },
     Background {
         asset: String,
         transition: String,
         duration: String,
+        frame: String,
+        extra_chain: String,
         awaited: bool,
     },
     Character {
@@ -133,6 +151,13 @@ pub enum CommandFields {
     Assign {
         target: String,
         expr: String,
+    },
+    FluentCall {
+        root_callee: String,
+        receiver_is_var: bool,
+        builder_type: String,
+        root_args: Vec<String>,
+        modifiers: Vec<FluentModifierCall>,
     },
     Raw {
         code: String,
@@ -540,8 +565,10 @@ fn collect_expr_stmt(
     {
         let left_str = expr_as_string(left);
         let right_str = expr_as_string(right);
+        let speaker_ident = expr_as_ident_path(left);
         let speaker = left_str
             .clone()
+            .or_else(|| speaker_ident.clone())
             .unwrap_or_else(|| slice(source, left.span.start..left.span.end));
         let text = right_str
             .clone()
@@ -551,15 +578,18 @@ fn collect_expr_stmt(
         } else {
             format!("{speaker}: {text}")
         };
-        // Only expose structured Dialogue fields when both sides are plain string literals
-        // so identifier speakers or expression values are never silently quoted.
-        let fields = if let (Some(s), Some(t)) = (left_str, right_str) {
-            CommandFields::Dialogue {
+        let fields = match (left_str, speaker_ident, right_str) {
+            (Some(s), _, Some(t)) => CommandFields::Dialogue {
                 speaker: s,
+                speaker_is_ident: false,
                 text: t,
-            }
-        } else {
-            CommandFields::Raw { code: raw.clone() }
+            },
+            (None, Some(ident), Some(t)) => CommandFields::Dialogue {
+                speaker: ident,
+                speaker_is_ident: true,
+                text: t,
+            },
+            _ => CommandFields::Raw { code: raw.clone() },
         };
         out.push(CommandItem {
             id: 0,
@@ -585,6 +615,7 @@ fn collect_expr_stmt(
             raw_source: raw,
             fields: CommandFields::Dialogue {
                 speaker: String::new(),
+                speaker_is_ident: false,
                 text: value.clone(),
             },
         });
@@ -704,15 +735,18 @@ fn collect_expr_stmt(
                 });
                 let transition = find_chain_arg_text(source, &chain, "transition");
                 let duration = find_chain_arg_text(source, &chain, "time");
+                let frame = find_chain_all_args_text(source, &chain, "frame");
                 let awaited = has_zero_arg_chain(&chain, "await");
-                let has_advanced_chain = asset_opt.is_none()
-                    || chain.iter().skip(1).any(|(m, args)| {
-                        !matches!(
-                            (m.as_str(), args.len()),
-                            ("transition", 1) | ("time", 1) | ("await", 0)
-                        )
-                    });
+                let extra_chain = format_extra_chain(source, &chain, |m, argc| {
+                    matches!(
+                        (m, argc),
+                        ("transition", 1) | ("time", 1) | ("frame", 1..=5) | ("await", 0)
+                    )
+                });
                 let mut summary = format!("back {asset}");
+                if !frame.is_empty() {
+                    summary.push_str(" [frame]");
+                }
                 if !transition.is_empty() {
                     summary.push_str(&format!(" ({transition})"));
                 }
@@ -727,13 +761,15 @@ fn collect_expr_stmt(
                     line: line_idx.line_at(expr.span.start),
                     summary,
                     raw_source: raw.clone(),
-                    fields: if has_advanced_chain {
+                    fields: if asset_opt.is_none() {
                         CommandFields::Raw { code: raw }
                     } else {
                         CommandFields::Background {
                             asset,
                             transition,
                             duration,
+                            frame,
+                            extra_chain,
                             awaited,
                         }
                     },
@@ -962,7 +998,21 @@ fn collect_expr_stmt(
                 return;
             }
             name if name.starts_with("audio.") => {
-                let first_line = raw.lines().next().unwrap_or("").trim().to_string();
+                if let Some((kind, summary, fields)) = try_parse_fluent_call(source, expr) {
+        out.push(CommandItem {
+            id: 0,
+            indent,
+            kind,
+            span,
+            line: line_idx.line_at(expr.span.start),
+            summary,
+            raw_source: raw,
+            fields,
+        });
+        return;
+    }
+
+    let first_line = raw.lines().next().unwrap_or("").trim().to_string();
                 out.push(CommandItem {
                     id: 0,
                     indent,
@@ -1074,6 +1124,20 @@ fn collect_expr_stmt(
         }
     }
 
+    if let Some((kind, summary, fields)) = try_parse_fluent_call(source, expr) {
+        out.push(CommandItem {
+            id: 0,
+            indent,
+            kind,
+            span,
+            line: line_idx.line_at(expr.span.start),
+            summary,
+            raw_source: raw,
+            fields,
+        });
+        return;
+    }
+
     let first_line = raw.lines().next().unwrap_or("").trim().to_string();
     let is_block_call = matches!(
         &expr.kind,
@@ -1119,10 +1183,16 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
             let clean = text.replace('\n', " ");
             format!("// {clean}")
         }
-        CommandFields::Dialogue { speaker, text } => {
+        CommandFields::Dialogue {
+            speaker,
+            speaker_is_ident,
+            text,
+        } => {
             let esc_text = escape_hks_string(text);
             if speaker.trim().is_empty() {
                 format!("\"{esc_text}\"")
+            } else if *speaker_is_ident {
+                format!("{}: \"{esc_text}\"", speaker.trim())
             } else {
                 let esc_speaker = escape_hks_string(speaker.trim());
                 format!("\"{esc_speaker}\": \"{esc_text}\"")
@@ -1132,19 +1202,49 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
             asset,
             transition,
             duration,
+            frame,
+            extra_chain,
             awaited,
         } => {
-            let mut s = format!("bg(\"{}\")", escape_hks_string(asset.trim()));
-            if !transition.trim().is_empty() {
-                s.push_str(&format!(".transition({})", transition.trim()));
+            // Surgical in-place replacement when only the asset ID changed:
+            // preserves `.frame(...)`, `.transition(...)`, `.time(...)`, extra modifiers,
+            // whitespace, and original call order byte-for-byte.
+            if let CommandFields::Background {
+                transition: old_tr,
+                duration: old_dur,
+                frame: old_frame,
+                extra_chain: old_extra,
+                awaited: old_aw,
+                ..
+            } = &item.fields
+                && transition == old_tr
+                && duration == old_dur
+                && frame == old_frame
+                && extra_chain == old_extra
+                && awaited == old_aw
+                && let Some(patched) =
+                    patch_root_call_first_string_arg(&source[item.span.clone()], asset.trim())
+            {
+                patched
+            } else {
+                let mut s = format!("bg(\"{}\")", escape_hks_string(asset.trim()));
+                if !frame.trim().is_empty() {
+                    s.push_str(&format!(".frame({})", frame.trim()));
+                }
+                if !transition.trim().is_empty() {
+                    s.push_str(&format!(".transition({})", transition.trim()));
+                }
+                if !duration.trim().is_empty() {
+                    s.push_str(&format!(".time({})", duration.trim()));
+                }
+                if !extra_chain.trim().is_empty() {
+                    s.push_str(extra_chain.trim());
+                }
+                if *awaited {
+                    s.push_str(".await()");
+                }
+                s
             }
-            if !duration.trim().is_empty() {
-                s.push_str(&format!(".time({})", duration.trim()));
-            }
-            if *awaited {
-                s.push_str(".await()");
-            }
-            s
         }
         CommandFields::Character {
             name,
@@ -1312,6 +1412,23 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
         }
         CommandFields::Assign { target, expr } => {
             format!("{} = {}", target.trim(), expr.trim())
+        }
+        CommandFields::FluentCall {
+            root_callee,
+            receiver_is_var,
+            root_args,
+            modifiers,
+            ..
+        } => {
+            let mut s = if *receiver_is_var {
+                root_callee.trim().to_string()
+            } else {
+                format!("{}({})", root_callee.trim(), root_args.join(", "))
+            };
+            for m in modifiers {
+                s.push_str(&format!(".{}({})", m.method.trim(), m.args.join(", ")));
+            }
+            s
         }
         CommandFields::Raw { code } => code.clone(),
     };
@@ -1498,54 +1615,173 @@ pub fn delete_command(source: &str, item: &CommandItem) -> Option<String> {
     Some(out)
 }
 
-/// Swaps a top-level command with its adjacent top-level neighbor (`delta = -1` or `+1`).
+/// Returns whether `item` is an attached continuation clause (`else` / `else if`)
+/// that moves with its owning `if` statement rather than independently.
+fn is_attached_branch_clause(item: &CommandItem) -> bool {
+    matches!(
+        item.fields,
+        CommandFields::Else
+            | CommandFields::If {
+                is_else_if: true,
+                ..
+            }
+    )
+}
+
+/// Finds the innermost enclosing block command whose byte span strictly contains `items[idx].span`.
+fn enclosing_command_owner(items: &[CommandItem], idx: usize) -> Option<usize> {
+    let target = &items[idx].span;
+    (0..idx)
+        .rev()
+        .find(|&p| items[p].span.start < target.start && target.end <= items[p].span.end)
+}
+
+/// Returns the exclusive index immediately after `items[idx]` and all commands nested inside its span.
+pub fn command_subtree_end(items: &[CommandItem], idx: usize) -> usize {
+    let Some(item) = items.get(idx) else {
+        return idx;
+    };
+    let end_byte = item.span.end;
+    let mut end_idx = idx + 1;
+    while end_idx < items.len() && items[end_idx].span.end <= end_byte {
+        end_idx += 1;
+    }
+    end_idx
+}
+
+/// Computes all movable direct siblings sharing the same enclosing block as `command_idx`,
+/// together with `command_idx`'s position in that sibling list.
+///
+/// Guarantees every returned sibling occupies a disjoint, line-aligned byte range safely inside
+/// its enclosing block (so single-line `{ a; b }` blocks and `else` continuations are never corrupted).
+pub fn movable_sibling_indices(
+    source: &str,
+    items: &[CommandItem],
+    command_idx: usize,
+) -> Option<(Vec<usize>, usize)> {
+    let selected = items.get(command_idx)?;
+    if is_attached_branch_clause(selected) {
+        return None;
+    }
+    let owner = enclosing_command_owner(items, command_idx);
+    let owner_span = owner.map(|p| items[p].span.clone());
+
+    let mut siblings = Vec::new();
+    let mut prev_end = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        if is_attached_branch_clause(item) {
+            continue;
+        }
+        if enclosing_command_owner(items, idx) != owner {
+            continue;
+        }
+        if item.span.start > item.span.end || item.span.end > source.len() {
+            return None;
+        }
+        let range = full_lines_range(source, &item.span);
+        if let Some(ref pspan) = owner_span
+            && (range.start <= pspan.start || range.end > pspan.end)
+        {
+            return None;
+        }
+        if !siblings.is_empty() && range.start < prev_end {
+            return None;
+        }
+        prev_end = range.end;
+        siblings.push(idx);
+    }
+
+    let from_pos = siblings.iter().position(|&i| i == command_idx)?;
+    if siblings.len() < 2 {
+        return None;
+    }
+    Some((siblings, from_pos))
+}
+
+/// Moves `items[from_idx]` (including any nested child statements in its block) to `target_slot`
+/// (`0..=siblings.len()`) within its movable sibling list.
+///
+/// Returns `(updated_source, new_command_index)`.
+pub fn reorder_command_in_siblings(
+    source: &str,
+    items: &[CommandItem],
+    from_idx: usize,
+    target_slot: usize,
+) -> Option<(String, usize)> {
+    let (siblings, from_pos) = movable_sibling_indices(source, items, from_idx)?;
+    if target_slot > siblings.len() || target_slot == from_pos || target_slot == from_pos + 1 {
+        return None;
+    }
+
+    let from_range = full_lines_range(source, &items[from_idx].span);
+    let moved_text = &source[from_range.clone()];
+
+    let (out, moved_start_byte) = if target_slot < from_pos {
+        let insert_at = full_lines_range(source, &items[siblings[target_slot]].span).start;
+        if insert_at > from_range.start {
+            return None;
+        }
+        let mut out = String::with_capacity(source.len() + 2);
+        out.push_str(&source[..insert_at]);
+        out.push_str(moved_text);
+        if !moved_text.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&source[insert_at..from_range.start]);
+        out.push_str(&source[from_range.end..]);
+        (out, insert_at)
+    } else {
+        let after_idx = siblings[target_slot - 1];
+        let insert_at = full_lines_range(source, &items[after_idx].span).end;
+        if from_range.end > insert_at {
+            return None;
+        }
+        let middle = &source[from_range.end..insert_at];
+        let mut out = String::with_capacity(source.len() + 2);
+        out.push_str(&source[..from_range.start]);
+        out.push_str(middle);
+        let extra_nl = if !middle.is_empty() && !middle.ends_with('\n') {
+            out.push('\n');
+            1
+        } else {
+            0
+        };
+        let moved_start = from_range.start + middle.len() + extra_nl;
+        out.push_str(moved_text);
+        out.push_str(&source[insert_at..]);
+        (out, moved_start)
+    };
+
+    let (reparsed, _) = parse_command_list(&out);
+    let new_idx = reparsed
+        .iter()
+        .position(|it| it.span.start >= moved_start_byte)
+        .unwrap_or_else(|| reparsed.len().saturating_sub(1));
+    Some((out, new_idx))
+}
+
+/// Moves a command up or down by one sibling position (`delta = -1` or `+1`) within its block.
 pub fn move_top_level_command(
     source: &str,
     items: &[CommandItem],
     selected_idx: usize,
     delta: isize,
 ) -> Option<(String, usize)> {
-    let selected = items.get(selected_idx)?;
-    if selected.indent != 0 {
-        return None;
-    }
-    let top_indices: Vec<usize> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, it)| it.indent == 0)
-        .map(|(i, _)| i)
-        .collect();
-    let pos = top_indices.iter().position(|&i| i == selected_idx)?;
-    let target_pos: usize = (pos as isize + delta).try_into().ok()?;
-    let neighbor_idx = *top_indices.get(target_pos)?;
-
-    let (first_idx, second_idx) = if selected_idx < neighbor_idx {
-        (selected_idx, neighbor_idx)
+    let (siblings, from_pos) = movable_sibling_indices(source, items, selected_idx)?;
+    let target_slot = if delta < 0 {
+        let up = (-delta) as usize;
+        from_pos.checked_sub(up)?
+    } else if delta > 0 {
+        let down = delta as usize;
+        let slot = from_pos + 1 + down;
+        if slot > siblings.len() {
+            return None;
+        }
+        slot
     } else {
-        (neighbor_idx, selected_idx)
-    };
-
-    let r1 = full_lines_range(source, &items[first_idx].span);
-    let r2 = full_lines_range(source, &items[second_idx].span);
-    if r1.end > r2.start {
         return None;
-    }
-
-    let first_text = &source[r1.clone()];
-    let between = &source[r1.end..r2.start];
-    let second_text = &source[r2.clone()];
-
-    let mut out = String::with_capacity(source.len() + 2);
-    out.push_str(&source[..r1.start]);
-    out.push_str(second_text);
-    if !second_text.ends_with('\n') {
-        out.push('\n');
-    }
-    out.push_str(between);
-    out.push_str(first_text);
-    out.push_str(&source[r2.end..]);
-
-    Some((out, neighbor_idx))
+    };
+    reorder_command_in_siblings(source, items, selected_idx, target_slot)
 }
 
 fn full_lines_range(source: &str, span: &Range<usize>) -> Range<usize> {
@@ -1557,7 +1793,7 @@ fn full_lines_range(source: &str, span: &Range<usize>) -> Range<usize> {
     start..end
 }
 
-fn escape_hks_string(s: &str) -> String {
+pub fn escape_hks_string(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
@@ -1730,6 +1966,202 @@ fn find_top_level_open_brace(s: &str) -> Option<usize> {
     None
 }
 
+fn expr_as_ident_path(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(ident) => Some(ident.clone()),
+        ExprKind::Member { object, name } => {
+            let base = expr_as_ident_path(object)?;
+            Some(format!("{base}.{name}"))
+        }
+        _ => None,
+    }
+}
+
+fn params_arity_range(params: &[hiraku_engine::authoring::FluentParamSchema]) -> (usize, usize) {
+    let min = params.iter().filter(|p| !p.optional).count();
+    (min, params.len())
+}
+
+fn command_kind_for_fluent(builder_type: &str, root_callee: &str) -> CommandKind {
+    if builder_type.starts_with("Actor") || root_callee == "char" {
+        CommandKind::Character
+    } else if builder_type.starts_with("Picture")
+        || builder_type.starts_with("Curtain")
+        || builder_type.starts_with("Camera")
+        || builder_type.starts_with("Composition")
+        || builder_type.starts_with("Scene")
+        || builder_type.starts_with("Fade")
+        || builder_type.starts_with("Stage")
+        || root_callee.starts_with("scene.")
+        || root_callee == "camera"
+        || root_callee == "cg"
+        || root_callee == "bg"
+    {
+        CommandKind::Background
+    } else if builder_type.starts_with("Music")
+        || builder_type.starts_with("Sfx")
+        || builder_type.starts_with("NamedSfx")
+        || builder_type.starts_with("Voice")
+        || builder_type.starts_with("Audio")
+        || root_callee.starts_with("audio.")
+    {
+        CommandKind::Audio
+    } else if builder_type.starts_with("Delay") || root_callee == "delay" {
+        CommandKind::Wait
+    } else if root_callee.starts_with("ui.") {
+        CommandKind::Ui
+    } else {
+        CommandKind::Raw
+    }
+}
+
+fn format_fluent_summary(
+    root_callee: &str,
+    receiver_is_var: bool,
+    root_args: &[String],
+    modifiers: &[FluentModifierCall],
+) -> String {
+    let mut parts = Vec::new();
+    if receiver_is_var {
+        parts.push(root_callee.to_string());
+    } else if root_args.is_empty() {
+        parts.push(format!("{root_callee}()"));
+    } else {
+        parts.push(format!("{root_callee}({})", root_args.join(", ")));
+    }
+    for m in modifiers.iter().take(4) {
+        if m.args.is_empty() {
+            parts.push(m.method.clone());
+        } else {
+            parts.push(format!("{}({})", m.method, m.args.join(", ")));
+        }
+    }
+    if modifiers.len() > 4 {
+        parts.push("...".to_string());
+    }
+    parts.join(" · ")
+}
+
+fn try_parse_fluent_call(
+    source: &str,
+    expr: &Expr,
+) -> Option<(CommandKind, String, CommandFields)> {
+    let schema = story_fluent_schema();
+    let mut rev_modifiers: Vec<FluentModifierCall> = Vec::new();
+    let mut cur = expr;
+
+    loop {
+        let ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block,
+            ..
+        } = &cur.kind
+        else {
+            break;
+        };
+        if trailing_block.is_some() {
+            return None;
+        }
+        let callee_str = callee_name(callee);
+        if !callee_str.is_empty() && schema.constructor(&callee_str).is_some() {
+            let ctor = schema.constructor(&callee_str)?;
+            let (min_args, max_args) = params_arity_range(&ctor.params);
+            if arguments.len() < min_args || arguments.len() > max_args {
+                return None;
+            }
+            let root_args: Vec<String> = arguments
+                .iter()
+                .map(|a| slice(source, a.value.span.start..a.value.span.end))
+                .collect();
+            let modifiers: Vec<FluentModifierCall> = rev_modifiers.into_iter().rev().collect();
+
+            let mut current_builder = ctor.builder_type.as_str();
+            for m in &modifiers {
+                let builder = schema.builder(current_builder)?;
+                let method = builder.methods.iter().find(|entry| entry.name == m.method)?;
+                let (min_m, max_m) = params_arity_range(&method.params);
+                if m.args.len() < min_m || m.args.len() > max_m {
+                    return None;
+                }
+                current_builder = method.return_type.as_str();
+            }
+
+            let kind = command_kind_for_fluent(&ctor.builder_type, &callee_str);
+            let summary = format_fluent_summary(&callee_str, false, &root_args, &modifiers);
+            return Some((
+                kind,
+                summary,
+                CommandFields::FluentCall {
+                    root_callee: callee_str,
+                    receiver_is_var: false,
+                    builder_type: ctor.builder_type.clone(),
+                    root_args,
+                    modifiers,
+                },
+            ));
+        }
+
+        if let ExprKind::Member { object, name } = &callee.kind {
+            let args: Vec<String> = arguments
+                .iter()
+                .map(|a| slice(source, a.value.span.start..a.value.span.end))
+                .collect();
+            rev_modifiers.push(FluentModifierCall {
+                method: name.clone(),
+                args,
+            });
+            cur = object;
+        } else {
+            return None;
+        }
+    }
+
+    if let ExprKind::Ident(var_name) = &cur.kind
+        && !rev_modifiers.is_empty()
+        && !matches!(
+            var_name.as_str(),
+            "story"
+                | "scene"
+                | "audio"
+                | "ui"
+                | "storage"
+                | "stage"
+                | "intrinsics"
+                | "dialogue"
+                | "physics"
+                | "system"
+        )
+    {
+        let modifiers: Vec<FluentModifierCall> = rev_modifiers.into_iter().rev().collect();
+        let mut current_builder = "Actor";
+        for m in &modifiers {
+            let builder = schema.builder(current_builder)?;
+            let method = builder.methods.iter().find(|entry| entry.name == m.method)?;
+            let (min_m, max_m) = params_arity_range(&method.params);
+            if m.args.len() < min_m || m.args.len() > max_m {
+                return None;
+            }
+            current_builder = method.return_type.as_str();
+        }
+        let kind = command_kind_for_fluent("Actor", var_name);
+        let summary = format_fluent_summary(var_name, true, &[], &modifiers);
+        return Some((
+            kind,
+            summary,
+            CommandFields::FluentCall {
+                root_callee: var_name.clone(),
+                receiver_is_var: true,
+                builder_type: "Actor".to_string(),
+                root_args: Vec::new(),
+                modifiers,
+            },
+        ));
+    }
+
+    None
+}
+
 /// Parses an `AudioStopTarget` argument: `.bgm` -> `Some((true, ""))`,
 /// `.named("ch")` -> `Some((false, "ch"))`.
 fn parse_audio_stop_target(expr: &Expr) -> Option<(bool, String)> {
@@ -1799,6 +2231,81 @@ fn find_chain_arg_text(
         .and_then(|(_, args)| args.first())
         .map(|a| slice(source, a.value.span.start..a.value.span.end))
         .unwrap_or_default()
+}
+
+fn find_chain_all_args_text(
+    source: &str,
+    chain: &[(String, &[hiraku_script::ast::Argument])],
+    method: &str,
+) -> String {
+    chain
+        .iter()
+        .find(|(m, _)| m == method)
+        .map(|(_, args)| {
+            args.iter()
+                .map(|a| slice(source, a.value.span.start..a.value.span.end))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default()
+}
+
+fn format_extra_chain(
+    source: &str,
+    chain: &[(String, &[hiraku_script::ast::Argument])],
+    is_handled: impl Fn(&str, usize) -> bool,
+) -> String {
+    let mut out = String::new();
+    for (method, args) in chain.iter().skip(1) {
+        if is_handled(method.as_str(), args.len()) {
+            continue;
+        }
+        let arg_str = args
+            .iter()
+            .map(|a| slice(source, a.value.span.start..a.value.span.end))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(".{method}({arg_str})"));
+    }
+    out
+}
+
+/// Replaces only the first string literal argument of the root call in a fluent chain
+/// (e.g. `bg("old").frame(...).transition(.fade)` -> `bg("new").frame(...).transition(.fade)`).
+fn patch_root_call_first_string_arg(old: &str, new_val: &str) -> Option<String> {
+    let parsed = hiraku_script::parse_program(old).ok()?;
+    let Stmt::Expr(expr) = parsed.statements.first()? else {
+        return None;
+    };
+    let mut cur = expr;
+    let first_arg_span = loop {
+        match &cur.kind {
+            ExprKind::Call {
+                callee, arguments, ..
+            } => match &callee.kind {
+                ExprKind::Member { object, .. }
+                    if matches!(object.kind, ExprKind::Call { .. }) =>
+                {
+                    cur = object.as_ref();
+                }
+                _ => {
+                    let first = arguments.first()?;
+                    break first.value.span.start..first.value.span.end;
+                }
+            },
+            _ => return None,
+        }
+    };
+    if first_arg_span.start > first_arg_span.end || first_arg_span.end > old.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(old.len() + new_val.len() + 4);
+    out.push_str(&old[..first_arg_span.start]);
+    out.push('"');
+    out.push_str(&escape_hks_string(new_val));
+    out.push('"');
+    out.push_str(&old[first_arg_span.end..]);
+    Some(out)
 }
 
 fn find_chain_arg_string(
@@ -1873,6 +2380,7 @@ choice {
             &items[0],
             &CommandFields::Dialogue {
                 speaker: "Guide".into(),
+                speaker_is_ident: false,
                 text: "New line".into(),
             },
         )
@@ -2170,5 +2678,154 @@ bgm("theme").looped()
         .unwrap();
         assert!(edited.starts_with("choice(\"Pick {B}\") {\n"));
         assert!(edited.contains("option(\"A\")"));
+    }
+
+    #[test]
+    fn drag_reorder_moves_top_level_and_nested_block_siblings_cleanly() {
+        let src = "\"A\": \"one\"\nif flag {\n    \"B\": \"in_if_1\"\n    \"C\": \"in_if_2\"\n} else {\n    \"D\": \"in_else\"\n}\n\"E\": \"last\"";
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none());
+
+        // Move last top-level command ("E") before first ("A") — handles EOF without trailing newline.
+        let e_idx = items.iter().position(|c| c.summary.contains("last")).unwrap();
+        let (moved_up, new_idx) = reorder_command_in_siblings(src, &items, e_idx, 0).unwrap();
+        assert!(moved_up.starts_with("\"E\": \"last\"\n\"A\": \"one\"\n"));
+        assert_eq!(new_idx, 0);
+
+        // Move whole `if/else` block down past "E" (preserving nested body intact).
+        let if_idx = items.iter().position(|c| c.summary.starts_with("if flag")).unwrap();
+        let (siblings, _) = movable_sibling_indices(src, &items, if_idx).unwrap();
+        assert_eq!(siblings.len(), 3, "top-level siblings: A, if/else, E");
+        let (moved_down, new_if_idx) =
+            reorder_command_in_siblings(src, &items, if_idx, 3).unwrap();
+        assert!(moved_down.starts_with("\"A\": \"one\"\n\"E\": \"last\"\nif flag {"));
+        let (reparsed, err2) = parse_command_list(&moved_down);
+        assert!(err2.is_none());
+        assert!(reparsed[new_if_idx].summary.starts_with("if flag"));
+
+        // Reorder nested siblings inside `if` without crossing into `else`.
+        let b_idx = items.iter().position(|c| c.summary.contains("in_if_1")).unwrap();
+        let (if_siblings, from_pos) = movable_sibling_indices(src, &items, b_idx).unwrap();
+        assert_eq!(if_siblings.len(), 2);
+        assert_eq!(from_pos, 0);
+        let (nested_moved, new_b_idx) =
+            reorder_command_in_siblings(src, &items, b_idx, 2).unwrap();
+        assert!(nested_moved.contains("    \"C\": \"in_if_2\"\n    \"B\": \"in_if_1\"\n} else {"));
+        let (reparsed2, err3) = parse_command_list(&nested_moved);
+        assert!(err3.is_none());
+        assert!(reparsed2[new_b_idx].summary.contains("in_if_1"));
+
+        // `else` clause itself cannot be independently dragged away from its `if`.
+        let else_idx = items
+            .iter()
+            .position(|c| matches!(c.fields, CommandFields::Else))
+            .unwrap();
+        assert!(movable_sibling_indices(src, &items, else_idx).is_none());
+    }
+
+    #[test]
+    fn background_with_frame_stays_structured_and_preserves_call_order_when_swapping_asset() {
+        let src = "bg(\"bg/023/002\").frame(50, 50, 1.125, 0, 1).transition(.fade).time(350ms)\n";
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none());
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].fields,
+            CommandFields::Background {
+                asset: "bg/023/002".into(),
+                transition: ".fade".into(),
+                duration: "350ms".into(),
+                frame: "50, 50, 1.125, 0, 1".into(),
+                extra_chain: String::new(),
+                awaited: false,
+            }
+        );
+
+        // Swapping only the asset ID must keep frame, transition, duration, and exact order intact.
+        let mut edited_fields = items[0].fields.clone();
+        if let CommandFields::Background { asset, .. } = &mut edited_fields {
+            *asset = "bg/023/001".into();
+        }
+        let edited = apply_command_edit(src, &items[0], &edited_fields).unwrap();
+        assert_eq!(
+            edited,
+            "bg(\"bg/023/001\").frame(50, 50, 1.125, 0, 1).transition(.fade).time(350ms)\n"
+        );
+
+        // Removing frame (Fit preset) preserves transition and duration cleanly.
+        if let CommandFields::Background { frame, .. } = &mut edited_fields {
+            frame.clear();
+        }
+        let fit = apply_command_edit(src, &items[0], &edited_fields).unwrap();
+        assert_eq!(fit, "bg(\"bg/023/001\").transition(.fade).time(350ms)\n");
+    }
+
+    #[test]
+    fn identifier_speaker_and_fluent_chains_roundtrip_via_engine_schema() {
+        let src = concat!(
+            "alice: \"早上好！\"\n",
+            "alice.depth(3).pose(\"Smile1\").pose(\"ArmR3\").at(.pos(502, -585)).scale(0.6).show()\n",
+            "scene.curtain(1.0).time(500ms).await()\n",
+            "camera(.canvas).zoom(1.08).time(1s)\n",
+        );
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none(), "unexpected parse error: {err:?}");
+        assert_eq!(items.len(), 4);
+
+        assert_eq!(
+            items[0].fields,
+            CommandFields::Dialogue {
+                speaker: "alice".into(),
+                speaker_is_ident: true,
+                text: "早上好！".into(),
+            }
+        );
+        let d_edited = apply_command_edit(
+            src,
+            &items[0],
+            &CommandFields::Dialogue {
+                speaker: "bob".into(),
+                speaker_is_ident: true,
+                text: "早。".into(),
+            },
+        )
+        .unwrap();
+        assert!(d_edited.starts_with("bob: \"早。\"\n"));
+
+        assert!(matches!(
+            &items[1].fields,
+            CommandFields::FluentCall {
+                root_callee,
+                receiver_is_var: true,
+                builder_type,
+                modifiers,
+                ..
+            } if root_callee == "alice" && builder_type == "Actor" && modifiers.len() == 6
+        ));
+        let mut actor_edited = items[1].fields.clone();
+        if let CommandFields::FluentCall { modifiers, .. } = &mut actor_edited {
+            modifiers[1].args[0] = "\"Flushed1\"".into();
+        }
+        let a_out = apply_command_edit(src, &items[1], &actor_edited).unwrap();
+        assert!(a_out.contains("alice.depth(3).pose(\"Flushed1\").pose(\"ArmR3\")"));
+
+        assert!(matches!(
+            &items[2].fields,
+            CommandFields::FluentCall {
+                root_callee,
+                receiver_is_var: false,
+                modifiers,
+                ..
+            } if root_callee == "scene.curtain" && modifiers.len() == 2
+        ));
+        assert!(matches!(
+            &items[3].fields,
+            CommandFields::FluentCall {
+                root_callee,
+                receiver_is_var: false,
+                modifiers,
+                ..
+            } if root_callee == "camera" && modifiers.len() == 2
+        ));
     }
 }

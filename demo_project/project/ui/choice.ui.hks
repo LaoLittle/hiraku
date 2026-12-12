@@ -5,10 +5,17 @@ type Result = Unit
 @ui
 global fn main(args: .{}) -> UiNode {
     canvas {
-        choiceOptions { index: Int, label: String ->
-            button(index) { text(label).fontSize(24).color(0.95, 0.96, 0.98, 1.0) }
-                .size(.abs(560, 56))
-                .surface(0.15, 0.17, 0.21, 0.95)
-        }.gap(14).size(.rel(100, 100)).centered()
-    }
+        column {
+            if choice.prompt != "" {
+                text(choice.prompt)
+                    .fontSize(28)
+                    .color(0.95, 0.96, 0.98, 0.95)
+            }
+            choiceOptions { index: Int, label: String ->
+                button(index) { text(label).fontSize(24).color(0.95, 0.96, 0.98, 1.0) }
+                    .size(.abs(560, 56))
+                    .surface(0.15, 0.17, 0.21, 0.95)
+            }.gap(14)
+        }.gap(20).size(.rel(100, 100)).centered()
+    }.overlay(0, 0, 0, 0.45)
 }

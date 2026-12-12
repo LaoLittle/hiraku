@@ -13,6 +13,7 @@ use super::command_list::{
     CommandFields, CommandItem, NewCommandPreset, apply_command_edit, delete_command,
     insert_command_after, insert_command_into_block, insert_else_into_if,
     insert_option_into_choice, move_top_level_command, parse_command_list,
+    reorder_command_in_siblings,
 };
 use super::graph::{
     CachedScriptAnalysis, StoryGraph, build_folder_subgraph_cached, build_story_graph_cached,
@@ -20,8 +21,8 @@ use super::graph::{
     nested_story_folder, resolve_relative_script,
 };
 use super::workspace::{
-    DraftSnapshot, ProjectMetadata, ProjectStructure, WorkspaceSession, clear_draft_snapshot,
-    load_draft_snapshot, load_project_metadata, load_workspace_session,
+    DraftSnapshot, ProjectMetadata, ProjectStructure, WorkspaceSession, canonicalize_clean,
+    clear_draft_snapshot, load_draft_snapshot, load_project_metadata, load_workspace_session,
     read_runtime_settings_summary, save_project_metadata, save_workspace_session, scope_key,
 };
 
@@ -130,6 +131,131 @@ pub struct AssetCatalogIndex {
     pub characters: Vec<String>,
     pub audio: Vec<String>,
     pub ui_scripts: Vec<String>,
+    /// Engine-resolved asset catalog loaded via `hiraku_engine::authoring::project_asset_catalog`
+    /// (preserves descriptor `name`, atlas regions, variants, and runtime audio IDs).
+    pub engine_catalog: hiraku_engine::authoring::ProjectAssetCatalog,
+}
+
+impl AssetCatalogIndex {
+    pub fn refresh_engine_catalog(&mut self, asset_root: &Path) {
+        self.engine_catalog = hiraku_engine::authoring::project_asset_catalog(asset_root);
+    }
+
+    /// Returns `(engine_id, source_path)` pairs for all defined textures.
+    pub fn texture_candidates(&self) -> Vec<(String, String)> {
+        if !self.engine_catalog.textures.is_empty() {
+            return self
+                .engine_catalog
+                .textures
+                .iter()
+                .map(|e| (e.id.clone(), e.source_path.clone()))
+                .collect();
+        }
+        self.textures
+            .iter()
+            .map(|p| {
+                let s = p.strip_prefix("textures/").unwrap_or(p);
+                let id = s.strip_suffix(".texture.hson").unwrap_or(s).to_string();
+                (id, p.clone())
+            })
+            .collect()
+    }
+
+    /// Returns true if `id` is defined in the engine-resolved texture catalog.
+    pub fn has_texture_id(&self, id: &str) -> bool {
+        self.engine_catalog
+            .textures
+            .iter()
+            .any(|e| e.id == id)
+    }
+
+    /// Picks a valid existing background/texture ID when inserting a new `bg(...)` command.
+    pub fn default_background_id(&self) -> Option<String> {
+        self.engine_catalog
+            .textures
+            .iter()
+            .find(|e| e.id.starts_with("bg/"))
+            .or_else(|| self.engine_catalog.textures.first())
+            .map(|e| e.id.clone())
+    }
+
+    /// Returns `(character_id, display_name)` pairs for all defined characters.
+    pub fn character_candidates(&self) -> Vec<(String, String)> {
+        if !self.engine_catalog.characters.is_empty() {
+            return self
+                .engine_catalog
+                .characters
+                .iter()
+                .map(|c| (c.id.clone(), c.display_name.clone()))
+                .collect();
+        }
+        self.characters
+            .iter()
+            .map(|p| {
+                let s = p.strip_prefix("characters/").unwrap_or(p);
+                let id = s.strip_suffix(".char.hson").unwrap_or(s).to_string();
+                (id.clone(), id)
+            })
+            .collect()
+    }
+
+    /// Returns `(audio_id, source_path)` pairs for the requested kind (`"bgm"`, `"sfx"`, `"voice"`, or `"all"`).
+    pub fn audio_candidates(&self, kind: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let push_slice = |out: &mut Vec<(String, String)>,
+                          slice: &[hiraku_engine::authoring::ProjectAssetEntry]| {
+            for e in slice {
+                out.push((e.id.clone(), e.source_path.clone()));
+            }
+        };
+        match kind {
+            "bgm" => push_slice(&mut out, &self.engine_catalog.music),
+            "sfx" => push_slice(&mut out, &self.engine_catalog.sfx),
+            "voice" => push_slice(&mut out, &self.engine_catalog.voices),
+            _ => {
+                push_slice(&mut out, &self.engine_catalog.music);
+                push_slice(&mut out, &self.engine_catalog.sfx);
+                push_slice(&mut out, &self.engine_catalog.voices);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+        self.audio
+            .iter()
+            .map(|p| {
+                let mut id = p.clone();
+                for ext in [".ogg", ".wav", ".flac", ".mp3"] {
+                    if let Some(stripped) = p.strip_suffix(ext) {
+                        id = stripped.to_string();
+                        break;
+                    }
+                }
+                (id, p.clone())
+            })
+            .collect()
+    }
+
+    pub fn has_audio_id(&self, kind: &str, id: &str) -> bool {
+        match kind {
+            "bgm" => self.engine_catalog.music.iter().any(|e| e.id == id),
+            "sfx" => self.engine_catalog.sfx.iter().any(|e| e.id == id),
+            "voice" => self.engine_catalog.voices.iter().any(|e| e.id == id),
+            _ => {
+                self.engine_catalog.music.iter().any(|e| e.id == id)
+                    || self.engine_catalog.sfx.iter().any(|e| e.id == id)
+                    || self.engine_catalog.voices.iter().any(|e| e.id == id)
+            }
+        }
+    }
+}
+
+/// Static `.params(...)` requirement inferred from the project's bound choice UI (`ui.set(.choice, ...)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceParamRequirement {
+    pub ui_path: String,
+    pub name: String,
+    pub type_name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -246,6 +372,8 @@ pub struct EditorProject {
     pub pending_deletes: BTreeSet<String>,
     /// Monotonic counter bumped whenever any unsaved script/delete/metadata draft changes.
     pub draft_revision: u64,
+    /// `draft_revision` at the moment live preview was last started or restarted.
+    pub preview_draft_revision: u64,
     /// Unsaved drafts recovered from `temp/drafts/` on project open (awaiting user restore/discard).
     pub pending_recovery_drafts: Option<DraftSnapshot>,
     pub assets: AssetCatalogIndex,
@@ -264,7 +392,7 @@ pub struct EditorProject {
 impl EditorProject {
     pub fn load_directory(dir: impl AsRef<Path>) -> Self {
         let dir_path = dir.as_ref();
-        let canonical = fs::canonicalize(dir_path).unwrap_or_else(|_| dir_path.to_path_buf());
+        let canonical = canonicalize_clean(dir_path);
         let structure = ProjectStructure::detect(&canonical).unwrap_or_else(|| {
             ProjectStructure {
                 workspace_root: canonical.clone(),
@@ -304,6 +432,7 @@ impl EditorProject {
         assets.characters.sort();
         assets.audio.sort();
         assets.ui_scripts.sort();
+        assets.refresh_engine_catalog(&root);
 
         // Restore previously open tabs from `temp/workspace.hson` when still valid;
         // otherwise open startup + first non-module story script.
@@ -439,6 +568,7 @@ impl EditorProject {
             node_positions,
             pending_deletes: BTreeSet::new(),
             draft_revision: 0,
+            preview_draft_revision: 0,
             pending_recovery_drafts,
             assets,
             diagnostics: Vec::new(),
@@ -565,6 +695,58 @@ impl EditorProject {
 
     pub fn mark_draft_dirty(&mut self) {
         self.draft_revision = self.draft_revision.wrapping_add(1);
+    }
+
+    pub fn is_preview_outdated(&self) -> bool {
+        self.draft_revision != self.preview_draft_revision
+    }
+
+    pub fn mark_preview_synced(&mut self) {
+        self.preview_draft_revision = self.draft_revision;
+    }
+
+    /// Inspects `ui.set(.choice, "...")` and parses the bound choice UI's `choiceOptions` closure
+    /// signature to determine whether options require a 3rd `.params(value)` argument.
+    pub fn detect_choice_param_requirement(&self) -> Option<ChoiceParamRequirement> {
+        let choice_ui_path = self.find_bound_choice_ui_path()?;
+        let ui_doc = self.documents.get(&choice_ui_path)?;
+        let (name, type_name) = parse_choice_options_third_param(&ui_doc.source)?;
+        Some(ChoiceParamRequirement {
+            ui_path: choice_ui_path,
+            name,
+            type_name,
+        })
+    }
+
+    fn find_bound_choice_ui_path(&self) -> Option<String> {
+        // Check startup script first, then other story scripts.
+        let mut order: Vec<&str> = Vec::with_capacity(self.documents.len());
+        if self.documents.contains_key(&self.startup_script) {
+            order.push(&self.startup_script);
+        }
+        for path in self.documents.keys() {
+            if path != &self.startup_script && !hiraku_ui::is_ui_source_path(path) {
+                order.push(path);
+            }
+        }
+        for script_path in order {
+            let Some(doc) = self.documents.get(script_path) else {
+                continue;
+            };
+            if !doc.source.contains("ui.set") {
+                continue;
+            }
+            if let Some(raw_target) = extract_ui_set_choice_target(&doc.source) {
+                let resolved = resolve_relative_script(script_path, &raw_target);
+                if self.documents.contains_key(&resolved) {
+                    return Some(resolved);
+                }
+                if self.documents.contains_key(&raw_target) {
+                    return Some(raw_target);
+                }
+            }
+        }
+        None
     }
 
     pub fn refresh_script_cache(&mut self, path: &str) {
@@ -895,12 +1077,20 @@ impl EditorProject {
             return;
         };
         let sel = self.selected_command;
+        let preferred_bg = (preset == NewCommandPreset::Background)
+            .then(|| self.assets.default_background_id())
+            .flatten();
         let next_source = {
             let Some(doc) = self.documents.get(&path) else {
                 return;
             };
             let after = sel.and_then(|i| doc.commands.get(i));
-            insert_command_after(&doc.source, after, preset)
+            let mut src = insert_command_after(&doc.source, after, preset);
+            if let Some(bg_id) = preferred_bg {
+                let escaped = bg_id.replace('\\', "\\\\").replace('"', "\\\"");
+                src = src.replacen("bg(\"bg/default\")", &format!("bg(\"{escaped}\")"), 1);
+            }
+            src
         };
         if let Some(doc) = self.documents.get_mut(&path) {
             doc.apply_new_source(next_source);
@@ -1193,7 +1383,7 @@ impl EditorProject {
             move_top_level_command(&doc.source, &doc.commands, sel, delta)
         };
         let Some((next_source, next_sel)) = result else {
-            self.log_warn("Move applies to top-level statements");
+            self.log_warn("Cannot move command further in this block");
             return;
         };
         if let Some(doc) = self.documents.get_mut(&path) {
@@ -1204,6 +1394,31 @@ impl EditorProject {
         self.mark_draft_dirty();
         self.rebuild_graph();
         self.bump();
+    }
+
+    /// Reorders `from_idx` to `target_slot` within its movable sibling block (used by Command List drag-and-drop).
+    pub fn reorder_command_to_slot(&mut self, from_idx: usize, target_slot: usize) -> bool {
+        let Some(path) = self.active_tab.clone() else {
+            return false;
+        };
+        let result = {
+            let Some(doc) = self.documents.get(&path) else {
+                return false;
+            };
+            reorder_command_in_siblings(&doc.source, &doc.commands, from_idx, target_slot)
+        };
+        let Some((next_source, next_sel)) = result else {
+            return false;
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            self.selected_command = Some(next_sel.min(doc.commands.len().saturating_sub(1)));
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.bump();
+        true
     }
 
     pub fn format_active_script(&mut self) {
@@ -1530,6 +1745,9 @@ impl EditorProject {
     }
 
     pub fn run_diagnostics(&mut self) {
+        // Refresh the engine-resolved asset catalog so newly copied/edited descriptors are recognized.
+        self.assets.refresh_engine_catalog(&self.root);
+
         let all_sources: Vec<ScriptSource> = self
             .documents
             .values()
@@ -1564,6 +1782,158 @@ impl EditorProject {
                 }
             })
             .collect();
+
+        // Static asset-reference & bound Choice UI `.params(...)` diagnostics across story scripts.
+        let choice_param_req = self.detect_choice_param_requirement();
+        let has_engine_textures = !self.assets.engine_catalog.textures.is_empty()
+            || self.assets.engine_catalog.warnings.is_empty();
+        let has_engine_audio = !self.assets.engine_catalog.music.is_empty()
+            || !self.assets.engine_catalog.sfx.is_empty()
+            || !self.assets.engine_catalog.voices.is_empty()
+            || self.assets.engine_catalog.warnings.is_empty();
+        let mut static_diags = Vec::new();
+        for (path, doc) in &self.documents {
+            if hiraku_ui::is_ui_source_path(path) {
+                continue;
+            }
+            let parsed_items;
+            let commands: &[CommandItem] = if doc.parsed {
+                &doc.commands
+            } else if doc.source.contains("bg(")
+                || doc.source.contains("bgm(")
+                || doc.source.contains("sfx(")
+                || doc.source.contains("voice(")
+                || (choice_param_req.is_some() && doc.source.contains("option("))
+            {
+                parsed_items = parse_command_list(&doc.source).0;
+                &parsed_items
+            } else {
+                continue;
+            };
+
+            for item in commands {
+                match &item.fields {
+                    CommandFields::Background { asset, .. }
+                        if has_engine_textures && !asset.trim().is_empty() =>
+                    {
+                        if !self.assets.has_texture_id(asset.trim()) {
+                            static_diags.push(EditorDiagnostic {
+                                path: path.clone(),
+                                line: Some(item.line),
+                                column: None,
+                                message: format!("texture `{}` is not defined", asset.trim()),
+                            });
+                        }
+                    }
+                    CommandFields::Audio { kind, track, .. }
+                        if has_engine_audio && !track.trim().is_empty() =>
+                    {
+                        if !self.assets.has_audio_id(kind.trim(), track.trim()) {
+                            static_diags.push(EditorDiagnostic {
+                                path: path.clone(),
+                                line: Some(item.line),
+                                column: None,
+                                message: format!("{} `{}` is not defined", kind.trim(), track.trim()),
+                            });
+                        }
+                    }
+                    CommandFields::ChoiceOption { label, params, .. } => {
+                        if let Some(req) = &choice_param_req
+                            && params.trim().is_empty()
+                        {
+                            static_diags.push(EditorDiagnostic {
+                                path: path.clone(),
+                                line: Some(item.line),
+                                column: None,
+                                message: format!(
+                                    "choice option \"{label}\" is missing `.params(...)` required by `{}` (`{}: {}`)",
+                                    req.ui_path, req.name, req.type_name
+                                ),
+                            });
+                        }
+                    }
+                    CommandFields::FluentCall {
+                        root_callee,
+                        receiver_is_var,
+                        builder_type,
+                        root_args,
+                        modifiers,
+                    } => {
+                        use hiraku_engine::authoring::{AssetHint, FluentParamKind};
+                        let schema = crate::model::story_fluent_schema();
+                        let mut check_param = |hint: AssetHint, raw_arg: &str| {
+                            let Some(id) = unquote_hks_literal(raw_arg) else {
+                                return;
+                            };
+                            if id.is_empty() {
+                                return;
+                            }
+                            match hint {
+                                AssetHint::Texture if has_engine_textures && !self.assets.has_texture_id(&id) => {
+                                    static_diags.push(EditorDiagnostic {
+                                        path: path.clone(),
+                                        line: Some(item.line),
+                                        column: None,
+                                        message: format!("texture `{id}` is not defined"),
+                                    });
+                                }
+                                AssetHint::Music if has_engine_audio && !self.assets.has_audio_id("bgm", &id) => {
+                                    static_diags.push(EditorDiagnostic {
+                                        path: path.clone(),
+                                        line: Some(item.line),
+                                        column: None,
+                                        message: format!("bgm `{id}` is not defined"),
+                                    });
+                                }
+                                AssetHint::Sfx if has_engine_audio && !self.assets.has_audio_id("sfx", &id) => {
+                                    static_diags.push(EditorDiagnostic {
+                                        path: path.clone(),
+                                        line: Some(item.line),
+                                        column: None,
+                                        message: format!("sfx `{id}` is not defined"),
+                                    });
+                                }
+                                AssetHint::Voice if has_engine_audio && !self.assets.has_audio_id("voice", &id) => {
+                                    static_diags.push(EditorDiagnostic {
+                                        path: path.clone(),
+                                        line: Some(item.line),
+                                        column: None,
+                                        message: format!("voice `{id}` is not defined"),
+                                    });
+                                }
+                                _ => {}
+                            }
+                        };
+                        if !*receiver_is_var
+                            && let Some(ctor) = schema.constructor(root_callee)
+                        {
+                            for (p, arg) in ctor.params.iter().zip(root_args.iter()) {
+                                if let FluentParamKind::String { asset_hint } = p.kind {
+                                    check_param(asset_hint, arg);
+                                }
+                            }
+                        }
+                        let mut cur_builder = builder_type.as_str();
+                        for m in modifiers {
+                            let Some(b) = schema.builder(cur_builder) else {
+                                break;
+                            };
+                            let Some(method) = b.methods.iter().find(|entry| entry.name == m.method) else {
+                                break;
+                            };
+                            for (p, arg) in method.params.iter().zip(m.args.iter()) {
+                                if let FluentParamKind::String { asset_hint } = p.kind {
+                                    check_param(asset_hint, arg);
+                                }
+                            }
+                            cur_builder = method.return_type.as_str();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.diagnostics.extend(static_diags);
 
         let snapshot: BTreeMap<String, String> = self
             .documents
@@ -2529,6 +2899,83 @@ fn collect_project_files(
     }
 }
 
+fn extract_ui_set_choice_target(source: &str) -> Option<String> {
+    let parsed = hiraku_script::parse_program(source).ok()?;
+    for stmt in &parsed.statements {
+        if let hiraku_script::ast::Stmt::Expr(expr) = stmt
+            && let Some(target) = find_ui_set_choice_in_expr(expr)
+        {
+            return Some(target);
+        }
+    }
+    None
+}
+
+fn find_ui_set_choice_in_expr(expr: &hiraku_script::ast::Expr) -> Option<String> {
+    use hiraku_script::ast::ExprKind;
+    if let ExprKind::Call {
+        callee, arguments, ..
+    } = &expr.kind
+        && let ExprKind::Member { object, name } = &callee.kind
+        && matches!(&object.kind, ExprKind::Ident(n) if n == "ui")
+        && name == "set"
+        && arguments.len() == 2
+        && let ExprKind::Symbol(role) = &arguments[0].value.kind
+        && role == "choice"
+        && let ExprKind::String { value: path, .. } = &arguments[1].value.kind
+    {
+        return Some(path.clone());
+    }
+    None
+}
+
+/// Parses `choiceOptions { index: Int, label: String, <name>: <Type> -> ... }` from a choice UI source.
+/// Returns `Some((name, type_name))` when a 3rd parameter is declared, or `None` for 2-param UIs.
+fn parse_choice_options_third_param(source: &str) -> Option<(String, String)> {
+    let idx = source.find("choiceOptions")?;
+    let rest = &source[idx + "choiceOptions".len()..];
+    let brace = rest.find('{')?;
+    let after_brace = &rest[brace + 1..];
+    let arrow = after_brace.find("->")?;
+    let header = after_brace[..arrow].trim();
+    if header.contains('\n') && header.contains('}') {
+        return None;
+    }
+    let params: Vec<&str> = header
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let third = params.get(2)?;
+    let (name, ty) = match third.split_once(':') {
+        Some((n, t)) => (n.trim().to_string(), t.trim().to_string()),
+        None => (third.trim().to_string(), "Value".to_string()),
+    };
+    (!name.is_empty()).then_some((name, ty))
+}
+
+fn unquote_hks_literal(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                other => out.push(other),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2537,7 +2984,7 @@ mod tests {
     fn loads_demo_project_and_passes_engine_diagnostics() {
         let demo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo_project");
         let mut project = EditorProject::load_directory(&demo_dir);
-        assert_eq!(project.root, demo_dir.join("project"));
+        assert_eq!(project.root, canonicalize_clean(&demo_dir.join("project")));
         assert!(project.documents.contains_key("startup.hks"));
         assert!(project.documents.contains_key("scripts/entry.hks"));
         assert!(project.graph.nodes.len() >= 5);
@@ -2852,6 +3299,108 @@ mod tests {
             fs::read_to_string(project.root.join("startup.hks")).unwrap(),
             orig_startup,
             "VfsOverlay preview must never modify project/ files"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn engine_asset_catalog_and_choice_params_diagnostics_work_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_editor_advise_diag_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let ws = super::super::workspace::scaffold_new_project(&tmp, "DiagTest", (1920, 1080))
+            .expect("scaffold");
+
+        // Write a texture descriptor whose engine `name` differs from its filename!
+        let bg_dir = ws.join("project/textures/backgrounds");
+        fs::create_dir_all(&bg_dir).unwrap();
+        fs::write(bg_dir.join("Background_019_002.png"), b"").unwrap();
+        fs::write(
+            bg_dir.join("Background_019_002.texture.hson"),
+            ".{ name: \"bg/019/002\", image: \"Background_019_002.png\" }\n",
+        )
+        .unwrap();
+
+        // Switch choice UI to require a 3rd parameter `danger: Bool`.
+        fs::write(
+            ws.join("project/ui/choice.ui.hks"),
+            "import ui.widgets.*\ntype Result = Unit\n@ui\nglobal fn main(args: .{}) -> UiNode {\n    canvas {\n        choiceOptions { index: Int, label: String, danger: Bool ->\n            button(index) { text(label) }\n        }\n    }\n}\n",
+        )
+        .unwrap();
+
+        // Author entry.hks with one valid bg, one missing bg, and one choice option missing `.params(...)`.
+        fs::write(
+            ws.join("project/scripts/entry.hks"),
+            "bg(\"bg/019/002\").frame(50, 50, 1.125, 0, 1).time(300ms)\nbg(\"bg/default\").time(500ms)\nchoice(\"Pick\") {\n    option(\"One\") {\n        \"Narrator\": \"Hi\"\n    }\n    option(\"Two\") {\n        \"Narrator\": \"Bye\"\n    }.params(false)\n}\n",
+        )
+        .unwrap();
+
+        let mut project = EditorProject::load_directory(&ws);
+        // Engine catalog resolves the descriptor's `name` (`bg/019/002`), NOT `backgrounds/Background_019_002`.
+        assert!(project.assets.has_texture_id("bg/019/002"));
+        assert!(!project.assets.has_texture_id("backgrounds/Background_019_002"));
+        assert_eq!(
+            project.assets.default_background_id().as_deref(),
+            Some("bg/019/002")
+        );
+
+        let req = project
+            .detect_choice_param_requirement()
+            .expect("should detect danger: Bool from choice.ui.hks");
+        assert_eq!(req.name, "danger");
+        assert_eq!(req.type_name, "Bool");
+
+        project.run_diagnostics();
+        assert!(
+            project.diagnostics.iter().any(|d| d.path == "scripts/entry.hks"
+                && d.line == Some(2)
+                && d.message.contains("bg/default")),
+            "expected missing texture diagnostic at line 2, got: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            !project
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("bg/019/002")),
+            "valid descriptor-named texture must not be flagged"
+        );
+        assert!(
+            project.diagnostics.iter().any(|d| d.path == "scripts/entry.hks"
+                && d.line == Some(4)
+                && d.message.contains("danger: Bool")),
+            "expected missing .params(danger: Bool) at line 4, got: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            !project.diagnostics.iter().any(|d| d.line == Some(7)),
+            "option with .params(false) must not be flagged"
+        );
+
+        // Switching back to 2-param choice UI removes the `.params` diagnostic cleanly.
+        project
+            .documents
+            .get_mut("ui/choice.ui.hks")
+            .unwrap()
+            .apply_new_source(
+                "import ui.widgets.*\ntype Result = Unit\n@ui\nglobal fn main(args: .{}) -> UiNode {\n    canvas {\n        choiceOptions { index: Int, label: String ->\n            button(index) { text(label) }\n        }\n    }\n}\n"
+                    .into(),
+            );
+        assert!(project.detect_choice_param_requirement().is_none());
+        project.run_diagnostics();
+        assert!(
+            !project
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("missing `.params(...)`"))
         );
 
         let _ = fs::remove_dir_all(&tmp);

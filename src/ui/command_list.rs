@@ -21,19 +21,37 @@ use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{
     CommandItem, CommandKind, EditorProject, NewCommandPreset, ScriptViewMode,
-    graph::display_script_name,
+    command_subtree_end, graph::display_script_name, movable_sibling_indices,
 };
 use crate::theme::{colors, command_accent};
 use crate::ui::toolbar::PreviewLaunchRequest;
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct ScriptTabBarScrollArea;
+
+#[derive(Component, Default, Clone, Copy)]
 pub struct ScriptTabBarContainer;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct CommandListScrollViewport;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct CommandListScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct CommandListBody;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CommandDropIndicator;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CommandDragGhost;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CommandDragGhostDot;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CommandDragGhostText;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct ViewModeToggleIcon;
@@ -93,22 +111,48 @@ struct CommandListSyncState {
     last_cull_scroll_y: f32,
     last_cull_viewport_h: f32,
     last_cull_row_count: usize,
+    pending_tab_scroll_frames: u8,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveCommandDrag {
+    source_tab: String,
+    source_cmd_id: usize,
+    source_subtree_end: usize,
+    source_indent: usize,
+    from_sibling_pos: usize,
+    slot_boundaries: Vec<usize>,
+    press_cursor_logical: Vec2,
+    is_dragging: bool,
+    target_slot: Option<usize>,
+    summary: String,
+    accent: Color,
+}
+
+#[derive(Resource, Default)]
+struct CommandDragState {
+    active: Option<ActiveCommandDrag>,
 }
 
 pub struct CommandListPlugin;
 
 impl Plugin for CommandListPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<CommandListSyncState>().add_systems(
-            Update,
-            (
-                handle_command_list_scroll,
-                rebuild_command_list_on_change,
-                cull_offscreen_command_rows,
-                animate_playing_command_pulse,
-            )
-                .chain(),
-        );
+        app.init_resource::<CommandListSyncState>()
+            .init_resource::<CommandDragState>()
+            .add_systems(
+                Update,
+                (
+                    handle_tab_bar_scroll,
+                    handle_command_list_scroll,
+                    update_command_list_drag,
+                    rebuild_command_list_on_change,
+                    sync_active_tab_scroll,
+                    cull_offscreen_command_rows,
+                    animate_playing_command_pulse,
+                )
+                    .chain(),
+            );
     }
 }
 
@@ -117,10 +161,12 @@ pub fn command_list_panel_scene() -> impl Scene {
         Node {
             width: percent(100),
             height: percent(100),
+            min_width: px(0),
             min_height: px(0),
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
             align_items: AlignItems::Stretch,
+            overflow: Overflow::clip(),
             border: UiRect::all(px(1)),
             border_radius: BorderRadius::all(px(6)),
         }
@@ -130,7 +176,7 @@ pub fn command_list_panel_scene() -> impl Scene {
             // Top tab strip + mode toggle
             Node {
                 width: percent(100),
-                min_height: px(32),
+                height: px(34),
                 flex_shrink: 0.0,
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
@@ -143,16 +189,44 @@ pub fn command_list_panel_scene() -> impl Scene {
             BackgroundColor({colors::PANEL_HEADER_BG})
             BorderColor::all(colors::PANEL_BORDER)
             Children [
+                // Clipped horizontal scroll viewport for open script tabs (never expands left pane width)
                 Node {
                     flex_grow: 1.0,
+                    flex_basis: px(0),
                     min_width: px(0),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: px(4),
+                    height: percent(100),
                     overflow: Overflow::clip(),
                 }
-                ScriptTabBarContainer
+                Children [
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(0),
+                        right: px(0),
+                        top: px(0),
+                        bottom: px(0),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        overflow: Overflow {
+                            x: OverflowAxis::Scroll,
+                            y: OverflowAxis::Clip,
+                        },
+                    }
+                    ScriptTabBarScrollArea
+                    ScrollPosition::default()
+                    Pickable::default()
+                    Children [
+                        Node {
+                            height: percent(100),
+                            flex_shrink: 0.0,
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(4),
+                        }
+                        ScriptTabBarContainer
+                    ]
+                ]
                 --
                 @FeathersToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::Plus, 14.0)} },
@@ -172,32 +246,118 @@ pub fn command_list_panel_scene() -> impl Scene {
                 on(on_toggle_view_mode)
             ]
             --
-            // Scrollable Command List / Code body
+            // Scrollable Command List / Code body + drag-and-drop overlay viewport
             Node {
                 width: percent(100),
                 flex_grow: 1.0,
                 flex_basis: px(0),
+                min_width: px(0),
                 min_height: px(0),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                overflow: Overflow {
-                    x: OverflowAxis::Clip,
-                    y: OverflowAxis::Scroll,
-                },
-                padding: UiRect::all(px(6)),
+                overflow: Overflow::clip(),
             }
-            CommandListScrollArea
-            ScrollPosition::default()
-            Pickable::default()
+            CommandListScrollViewport
             Children [
                 Node {
-                    width: percent(100),
-                    flex_shrink: 0.0,
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    right: px(0),
+                    top: px(0),
+                    bottom: px(0),
+                    min_width: px(0),
+                    min_height: px(0),
                     display: Display::Flex,
                     flex_direction: FlexDirection::Column,
-                    row_gap: px(2),
+                    overflow: Overflow {
+                        x: OverflowAxis::Clip,
+                        y: OverflowAxis::Scroll,
+                    },
+                    padding: UiRect::all(px(6)),
                 }
-                CommandListBody
+                CommandListScrollArea
+                ScrollPosition::default()
+                Pickable::default()
+                Children [
+                    Node {
+                        width: percent(100),
+                        min_width: px(0),
+                        flex_shrink: 0.0,
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(2),
+                    }
+                    CommandListBody
+                ]
+                --
+                // Live horizontal drop insertion indicator line (visible during row drag)
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(6),
+                    right: px(6),
+                    top: px(0),
+                    height: px(2.5),
+                    display: Display::None,
+                    align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(px(2)),
+                }
+                ZIndex(20)
+                CommandDropIndicator
+                BackgroundColor({colors::ROW_SELECTED_BORDER})
+                Pickable::IGNORE
+                Children [
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(-3.5),
+                        top: px(-2.25),
+                        width: px(7),
+                        height: px(7),
+                        border_radius: BorderRadius::all(px(99)),
+                    }
+                    BackgroundColor({colors::ROW_SELECTED_BORDER})
+                    Pickable::IGNORE
+                ]
+                --
+                // Floating ghost pill following the cursor while dragging a command row
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(10),
+                    right: px(10),
+                    top: px(0),
+                    height: px(CMD_ROW_HEIGHT),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(7),
+                    padding: UiRect::axes(px(8), px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(5)),
+                    overflow: Overflow::clip(),
+                }
+                ZIndex(25)
+                CommandDragGhost
+                BackgroundColor({Color::srgba(0.14, 0.16, 0.20, 0.94)})
+                BorderColor::all(colors::ROW_SELECTED_BORDER)
+                Pickable::IGNORE
+                Children [
+                    Node {
+                        width: px(8),
+                        height: px(8),
+                        flex_shrink: 0.0,
+                        border_radius: BorderRadius::all(px(99)),
+                    }
+                    CommandDragGhostDot
+                    BackgroundColor({colors::ROW_SELECTED_BORDER})
+                    Pickable::IGNORE
+                    --
+                    Text("")
+                    CommandDragGhostText
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(11.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    TextLayout { linebreak: LineBreak::NoWrap }
+                    Pickable::IGNORE
+                ]
             ]
             --
             // Footer command authoring bar (insert / reorder / format / delete)
@@ -358,12 +518,20 @@ fn on_tab_press(
     tabs: Query<&ScriptTabButton>,
     mut project: ResMut<EditorProject>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
     if let Ok(tab) = tabs.get(press.event_target()) {
-        project.open_script(&tab.path);
-        press.propagate(false);
+        match press.button {
+            PointerButton::Primary => {
+                project.open_script(&tab.path);
+                press.propagate(false);
+            }
+            PointerButton::Middle => {
+                if project.open_tabs.len() > 1 {
+                    project.close_tab(&tab.path);
+                    press.propagate(false);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -384,8 +552,10 @@ fn on_tab_close_press(
 fn on_command_row_press(
     mut press: On<PointerPress>,
     rows: Query<&CommandRowButton>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     time: Res<Time>,
     mut sync: ResMut<CommandListSyncState>,
+    mut drag: ResMut<CommandDragState>,
     mut project: ResMut<EditorProject>,
     mut preview_req: MessageWriter<PreviewLaunchRequest>,
 ) {
@@ -401,6 +571,7 @@ fn on_command_row_press(
         project.select_command(Some(row.command_index));
         if is_double_click {
             sync.last_row_click = None;
+            drag.active = None;
             if let Some(path) = project.active_tab.clone()
                 && !hiraku_ui::is_ui_source_path(&path)
             {
@@ -410,8 +581,262 @@ fn on_command_row_press(
             }
         } else {
             sync.last_row_click = Some((row.command_index, now));
+            if project.script_view_mode == ScriptViewMode::Commands
+                && project.search_query.trim().is_empty()
+                && let Some(cursor_pos) = windows.single().ok().and_then(Window::cursor_position)
+                && let Some(doc) = project.active_doc()
+                && doc.parse_error.is_none()
+                && let Some((siblings, from_pos)) =
+                    movable_sibling_indices(&doc.source, &doc.commands, row.command_index)
+            {
+                let mut slot_boundaries = Vec::with_capacity(siblings.len() + 1);
+                for &s in &siblings {
+                    slot_boundaries.push(s);
+                }
+                if let Some(&last_sib) = siblings.last() {
+                    slot_boundaries.push(command_subtree_end(&doc.commands, last_sib));
+                }
+                let item = &doc.commands[row.command_index];
+                drag.active = Some(ActiveCommandDrag {
+                    source_tab: project.active_tab.clone().unwrap_or_default(),
+                    source_cmd_id: row.command_index,
+                    source_subtree_end: command_subtree_end(&doc.commands, row.command_index),
+                    source_indent: item.indent,
+                    from_sibling_pos: from_pos,
+                    slot_boundaries,
+                    press_cursor_logical: cursor_pos,
+                    is_dragging: false,
+                    target_slot: None,
+                    summary: item.summary.clone(),
+                    accent: command_accent(item.kind),
+                });
+            } else {
+                drag.active = None;
+            }
         }
         press.propagate(false);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn update_command_list_drag(
+    time: Res<Time>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut project: ResMut<EditorProject>,
+    mut sync: ResMut<CommandListSyncState>,
+    mut drag: ResMut<CommandDragState>,
+    q_viewport: Query<(&UiGlobalTransform, &ComputedNode), With<CommandListScrollViewport>>,
+    mut q_scroll: Query<&mut ScrollPosition, With<CommandListScrollArea>>,
+    mut q_indicator: Query<
+        &mut Node,
+        (
+            With<CommandDropIndicator>,
+            Without<CommandDragGhost>,
+            Without<CommandRowButton>,
+        ),
+    >,
+    mut q_ghost: Query<
+        (&mut Node, &mut BorderColor),
+        (
+            With<CommandDragGhost>,
+            Without<CommandDropIndicator>,
+            Without<CommandRowButton>,
+        ),
+    >,
+    mut q_ghost_dot: Query<
+        &mut BackgroundColor,
+        (
+            With<CommandDragGhostDot>,
+            Without<CommandRowButton>,
+            Without<CommandDragGhost>,
+        ),
+    >,
+    mut q_ghost_text: Query<&mut Text, With<CommandDragGhostText>>,
+    mut q_rows: Query<
+        (&CommandRowButton, &mut BackgroundColor, &mut BorderColor),
+        (Without<CommandDragGhost>, Without<CommandDragGhostDot>),
+    >,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let restore_rows =
+        |q_rows: &mut Query<
+            (&CommandRowButton, &mut BackgroundColor, &mut BorderColor),
+            (Without<CommandDragGhost>, Without<CommandDragGhostDot>),
+        >| {
+            for (row, mut bg, mut border) in q_rows.iter_mut() {
+                bg.0 = if row.selected {
+                    colors::ROW_SELECTED_BG
+                } else if row.playing {
+                    colors::ROW_PLAYING_BG
+                } else {
+                    Color::NONE
+                };
+                *border = BorderColor::all(if row.playing {
+                    colors::ROW_PLAYING_BORDER
+                } else if row.selected {
+                    colors::ROW_SELECTED_BORDER
+                } else {
+                    Color::NONE
+                });
+            }
+        };
+
+    let hide_overlays =
+        |q_indicator: &mut Query<
+            &mut Node,
+            (
+                With<CommandDropIndicator>,
+                Without<CommandDragGhost>,
+                Without<CommandRowButton>,
+            ),
+        >,
+         q_ghost: &mut Query<
+            (&mut Node, &mut BorderColor),
+            (
+                With<CommandDragGhost>,
+                Without<CommandDropIndicator>,
+                Without<CommandRowButton>,
+            ),
+        >| {
+            if let Ok(mut ind) = q_indicator.single_mut()
+                && ind.display != Display::None
+            {
+                ind.display = Display::None;
+            }
+            if let Ok((mut ghost, _)) = q_ghost.single_mut()
+                && ghost.display != Display::None
+            {
+                ghost.display = Display::None;
+            }
+        };
+
+    let Some(active) = drag.active.as_mut() else {
+        hide_overlays(&mut q_indicator, &mut q_ghost);
+        return;
+    };
+
+    let cancelled = keys.just_pressed(KeyCode::Escape)
+        || mouse.just_pressed(MouseButton::Right)
+        || project.script_view_mode != ScriptViewMode::Commands
+        || !project.search_query.trim().is_empty()
+        || project.active_tab.as_deref() != Some(active.source_tab.as_str());
+    if cancelled {
+        let was_dragging = active.is_dragging;
+        drag.active = None;
+        hide_overlays(&mut q_indicator, &mut q_ghost);
+        if was_dragging {
+            restore_rows(&mut q_rows);
+            redraw.write(RequestRedraw);
+        }
+        return;
+    }
+
+    let cursor_pos = windows.single().ok().and_then(Window::cursor_position);
+
+    if !active.is_dragging {
+        if !mouse.pressed(MouseButton::Left) {
+            drag.active = None;
+            return;
+        }
+        let Some(cursor) = cursor_pos else {
+            return;
+        };
+        if (cursor - active.press_cursor_logical).length() < 5.0 {
+            return;
+        }
+        active.is_dragging = true;
+        sync.last_row_click = None;
+        if let Ok(mut text) = q_ghost_text.single_mut() {
+            text.0 = truncate_display(&active.summary, 42);
+        }
+        if let Ok(mut dot_bg) = q_ghost_dot.single_mut() {
+            dot_bg.0 = active.accent;
+        }
+        if let Ok((_, mut ghost_border)) = q_ghost.single_mut() {
+            *ghost_border = BorderColor::all(active.accent.with_alpha(0.75));
+        }
+        for (row, mut bg, mut border) in &mut q_rows {
+            if row.row_position >= active.source_cmd_id
+                && row.row_position < active.source_subtree_end
+            {
+                bg.0 = Color::srgba(0.18, 0.22, 0.28, 0.35);
+                *border = BorderColor::all(colors::PANEL_BORDER.with_alpha(0.6));
+            }
+        }
+    }
+
+    if let (Some(cursor), Ok((vp_tf, vp_computed)), Ok(mut scroll_pos)) =
+        (cursor_pos, q_viewport.single(), q_scroll.single_mut())
+    {
+        let inv = vp_computed.inverse_scale_factor();
+        let vp_size = vp_computed.size() * inv;
+        let vp_top_left = vp_tf.translation * inv - vp_size * 0.5;
+        let cursor_local_y = cursor.y - vp_top_left.y;
+
+        // Smooth edge auto-scroll when dragging near the top or bottom of the list viewport.
+        let edge_zone = 28.0f32;
+        let (total_rows, pitch, extra_h) = active_list_metrics(&project);
+        let max_scroll = compute_max_scroll_y(total_rows, pitch, (vp_size.y - 12.0).max(120.0), extra_h);
+        if cursor_local_y < edge_zone && scroll_pos.y > 0.0 {
+            let factor = ((edge_zone - cursor_local_y.max(0.0)) / edge_zone).clamp(0.15, 1.0);
+            scroll_pos.y = (scroll_pos.y - factor * 340.0 * time.delta_secs()).max(0.0);
+        } else if cursor_local_y > vp_size.y - edge_zone && scroll_pos.y < max_scroll {
+            let factor = ((cursor_local_y.min(vp_size.y) - (vp_size.y - edge_zone)) / edge_zone)
+                .clamp(0.15, 1.0);
+            scroll_pos.y = (scroll_pos.y + factor * 340.0 * time.delta_secs()).min(max_scroll);
+        }
+
+        if let Ok((mut ghost_node, _)) = q_ghost.single_mut() {
+            ghost_node.display = Display::Flex;
+            let max_top = (vp_size.y - CMD_ROW_HEIGHT - 2.0).max(2.0);
+            ghost_node.top = px((cursor_local_y - CMD_ROW_HEIGHT * 0.5).clamp(2.0, max_top));
+        }
+
+        let content_y = (cursor_local_y - 6.0) + scroll_pos.y;
+        let cursor_row_f = content_y / CMD_ROW_PITCH;
+        if let Some((best_slot, &boundary_row)) =
+            active.slot_boundaries.iter().enumerate().min_by(|(_, a), (_, b)| {
+                let da = (**a as f32 - cursor_row_f).abs();
+                let db = (**b as f32 - cursor_row_f).abs();
+                da.total_cmp(&db)
+            })
+        {
+            let is_noop =
+                best_slot == active.from_sibling_pos || best_slot == active.from_sibling_pos + 1;
+            active.target_slot = (!is_noop).then_some(best_slot);
+
+            if let Ok(mut ind) = q_indicator.single_mut() {
+                if !is_noop {
+                    let line_y = 6.0 + (boundary_row as f32) * CMD_ROW_PITCH - scroll_pos.y - 2.0;
+                    if line_y >= -4.0 && line_y <= vp_size.y + 4.0 {
+                        ind.display = Display::Flex;
+                        ind.left = px(6.0 + (active.source_indent as f32) * 16.0);
+                        ind.top = px(line_y);
+                    } else {
+                        ind.display = Display::None;
+                    }
+                } else {
+                    ind.display = Display::None;
+                }
+            }
+        }
+    }
+
+    redraw.write(RequestRedraw);
+
+    if !mouse.pressed(MouseButton::Left) {
+        let finished = drag.active.take();
+        hide_overlays(&mut q_indicator, &mut q_ghost);
+        let committed = finished.and_then(|d| {
+            d.target_slot
+                .map(|slot| project.reorder_command_to_slot(d.source_cmd_id, slot))
+        });
+        if !committed.unwrap_or(false) {
+            restore_rows(&mut q_rows);
+        }
+        redraw.write(RequestRedraw);
     }
 }
 
@@ -508,8 +933,12 @@ fn on_bottom_append_press(
 
 fn on_command_row_over(
     over: On<PointerOver>,
+    drag: Res<CommandDragState>,
     mut rows: Query<(&CommandRowButton, &mut BackgroundColor)>,
 ) {
+    if drag.active.as_ref().is_some_and(|d| d.is_dragging) {
+        return;
+    }
     if let Ok((row, mut bg)) = rows.get_mut(over.event_target())
         && !row.selected
         && !row.playing
@@ -520,8 +949,12 @@ fn on_command_row_over(
 
 fn on_command_row_out(
     out: On<PointerOut>,
+    drag: Res<CommandDragState>,
     mut rows: Query<(&CommandRowButton, &mut BackgroundColor)>,
 ) {
+    if drag.active.as_ref().is_some_and(|d| d.is_dragging) {
+        return;
+    }
     if let Ok((row, mut bg)) = rows.get_mut(out.event_target())
         && !row.selected
         && !row.playing
@@ -565,6 +998,124 @@ fn active_list_metrics(project: &EditorProject) -> (usize, f32, f32) {
     match project.script_view_mode {
         ScriptViewMode::Commands => (doc.commands.len(), CMD_ROW_PITCH, 56.0),
         ScriptViewMode::Code => (doc.source.lines().count(), CODE_ROW_PITCH, 24.0),
+    }
+}
+
+fn handle_tab_bar_scroll(
+    hover_map: Res<HoverMap>,
+    mut wheel: MessageReader<MouseWheel>,
+    parents: Query<&ChildOf>,
+    mut q_scroll: Query<
+        (Entity, &ComputedNode, &mut ScrollPosition),
+        With<ScriptTabBarScrollArea>,
+    >,
+    q_container: Query<&ComputedNode, (With<ScriptTabBarContainer>, Without<ScriptTabBarScrollArea>)>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = q_scroll.single_mut() else {
+        return;
+    };
+    let mut delta_x = 0.0f32;
+    for ev in wheel.read() {
+        let primary = if ev.x.abs() > f32::EPSILON {
+            ev.x
+        } else {
+            ev.y
+        };
+        let step = match ev.unit {
+            MouseScrollUnit::Line => primary * 36.0,
+            MouseScrollUnit::Pixel => primary,
+        };
+        delta_x += step;
+    }
+    if delta_x.abs() < f32::EPSILON {
+        return;
+    }
+
+    let hovered = hover_map.values().any(|map| {
+        map.keys().any(|&entity| {
+            entity == scroll_entity
+                || parents
+                    .iter_ancestors(entity)
+                    .any(|anc| anc == scroll_entity)
+        })
+    });
+    if !hovered {
+        return;
+    }
+
+    let vp_w = scroll_computed.size().x * scroll_computed.inverse_scale_factor();
+    let content_w = q_container
+        .single()
+        .ok()
+        .map(|c| c.size().x * c.inverse_scale_factor())
+        .unwrap_or(0.0);
+    let max_scroll_x = (content_w - vp_w).max(0.0);
+    let next_x = (scroll_pos.x - delta_x).clamp(0.0, max_scroll_x);
+    if (next_x - scroll_pos.x).abs() > 0.01 {
+        scroll_pos.x = next_x;
+        redraw.write(RequestRedraw);
+    }
+}
+
+/// Keeps the active script tab scrolled into view after tab-strip rebuilds and clamps stale scroll offsets.
+fn sync_active_tab_scroll(
+    project: Res<EditorProject>,
+    mut sync: ResMut<CommandListSyncState>,
+    mut q_scroll: Query<
+        (&UiGlobalTransform, &ComputedNode, &mut ScrollPosition),
+        With<ScriptTabBarScrollArea>,
+    >,
+    q_container: Query<&ComputedNode, (With<ScriptTabBarContainer>, Without<ScriptTabBarScrollArea>)>,
+    q_tabs: Query<
+        (&ScriptTabButton, &UiGlobalTransform, &ComputedNode),
+        (Without<ScriptTabBarScrollArea>, Without<ScriptTabBarContainer>),
+    >,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if sync.pending_tab_scroll_frames == 0 {
+        return;
+    }
+    sync.pending_tab_scroll_frames -= 1;
+    if sync.pending_tab_scroll_frames > 0 {
+        redraw.write(RequestRedraw);
+        return;
+    }
+    let Ok((vp_tf, vp_computed, mut scroll_pos)) = q_scroll.single_mut() else {
+        return;
+    };
+    let inv = vp_computed.inverse_scale_factor();
+    let vp_w = vp_computed.size().x * inv;
+    let vp_left = vp_tf.translation.x * inv - vp_w * 0.5;
+    let vp_right = vp_left + vp_w;
+    let content_w = q_container
+        .single()
+        .ok()
+        .map(|c| c.size().x * c.inverse_scale_factor())
+        .unwrap_or(0.0);
+    let max_scroll_x = (content_w - vp_w).max(0.0);
+    let mut next_x = scroll_pos.x.clamp(0.0, max_scroll_x);
+
+    if let Some(active) = project.active_tab.as_deref() {
+        for (tab, tab_tf, tab_computed) in &q_tabs {
+            if tab.path == active {
+                let t_inv = tab_computed.inverse_scale_factor();
+                let t_w = tab_computed.size().x * t_inv;
+                let t_left = tab_tf.translation.x * t_inv - t_w * 0.5;
+                let t_right = t_left + t_w;
+                if t_left < vp_left {
+                    next_x = (next_x - (vp_left - t_left) - 4.0).clamp(0.0, max_scroll_x);
+                } else if t_right > vp_right {
+                    next_x = (next_x + (t_right - vp_right) + 4.0).clamp(0.0, max_scroll_x);
+                }
+                break;
+            }
+        }
+    }
+
+    if (next_x - scroll_pos.x).abs() > 0.25 {
+        scroll_pos.x = next_x;
+        redraw.write(RequestRedraw);
     }
 }
 
@@ -691,10 +1242,11 @@ fn rebuild_command_list_on_change(
         .and_then(|s| s.current_script.as_deref());
     let rt_line = runtime_status.as_deref().and_then(|s| s.current_line);
 
-    // Only track the playing command when the runtime is actually executing the active tab.
-    // Background execution of another script (e.g. `boot.hks` while editing `b999.hks`)
-    // must NEVER despawn and respawn the Command List!
-    let playing_cmd_id = if rt_script == project.active_tab.as_deref() {
+    // Only track the playing command when the live preview matches current edits and
+    // is executing the active tab (prevents stale line numbers highlighting newly inserted commands).
+    let playing_cmd_id = if !project.is_preview_outdated()
+        && rt_script == project.active_tab.as_deref()
+    {
         project.active_doc().and_then(|doc| {
             rt_line.and_then(|line| {
                 doc.commands
@@ -778,27 +1330,12 @@ fn rebuild_command_list_on_change(
     }
 
     // 1. Rebuild script tabs strip only when project state actually changed.
-    // Keep the active tab always visible when many tabs are open (windowing around active_tab).
+    // All open tabs are rendered inside the horizontally scrollable tab bar.
     if need_tabs_rebuild {
         commands.entity(tabs_entity).despawn_children();
-        let max_visible_tabs = 3usize;
-        let total_tabs = project.open_tabs.len();
-        let active_idx = project
-            .active_tab
-            .as_deref()
-            .and_then(|a| project.open_tabs.iter().position(|p| p == a))
-            .unwrap_or(0);
-        let tab_start = if total_tabs <= max_visible_tabs {
-            0
-        } else if active_idx + 1 >= max_visible_tabs {
-            (active_idx + 1 - max_visible_tabs).min(total_tabs - max_visible_tabs)
-        } else {
-            0
-        };
-        let tab_end = (tab_start + max_visible_tabs).min(total_tabs);
-        let hidden_tabs = total_tabs.saturating_sub(tab_end - tab_start);
+        sync.pending_tab_scroll_frames = 2;
 
-        for path in &project.open_tabs[tab_start..tab_end] {
+        for path in &project.open_tabs {
             let is_active = project.active_tab.as_deref() == Some(path.as_str());
             let is_dirty = project.documents.get(path).is_some_and(|d| d.dirty);
             let title = display_script_name(path);
@@ -884,29 +1421,6 @@ fn rebuild_command_list_on_change(
             }
 
             commands.entity(tabs_entity).add_child(tab_entity);
-        }
-
-        if hidden_tabs > 0 {
-            let badge = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        flex_shrink: 0.0,
-                        padding: UiRect::axes(px(5), px(2)),
-                        border_radius: BorderRadius::all(px(4)),
-                    }
-                    BackgroundColor({colors::GRAPH_PORT_BG})
-                    Pickable::IGNORE
-                    Children [
-                        Text({format!("+{hidden_tabs}")})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(10.0),
-                        }
-                        TextColor({colors::TEXT_MUTED})
-                    ]
-                })
-                .id();
-            commands.entity(tabs_entity).add_child(badge);
         }
     }
 

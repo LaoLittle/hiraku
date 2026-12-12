@@ -12,7 +12,6 @@ use bevy::{
     window::{PrimaryWindow, SystemCursorIcon},
 };
 
-use crate::icons::{self, Icon};
 use crate::model::{EditorProject, graph::display_script_name};
 use crate::theme::colors;
 use crate::ui::start_screen::AppViewMode;
@@ -35,7 +34,6 @@ pub struct CompletionSuggestion {
     pub label: String,
     pub insert_text: String,
     pub detail: String,
-    pub icon: Icon,
     /// Number of Unicode characters to move the caret backward after inserting `insert_text`.
     pub caret_back_chars: usize,
     /// Number of Unicode characters immediately before the caret to replace.
@@ -133,7 +131,7 @@ const RICH_TEXT_DIRECTIVES: &[(&str, &str, &str, usize)] = &[
     ("#emph", "#emph[]", "Italic emphasis", 1),
     ("#underline", "#underline[]", "Underline span", 1),
     ("#strike", "#strike[]", "Strikethrough span", 1),
-    ("#br", "#br", "Linebreak constant", 0),
+    ("#br;", "#br;", "Linebreak constant", 0),
     ("#linebreak", "#linebreak()", "Explicit linebreak", 0),
     ("#layoutbreak", "#layoutbreak(1)", "Print-layout return", 1),
     ("#compact", "#compact[]", "Collapse repeated breaks", 1),
@@ -145,22 +143,22 @@ const RICH_TEXT_DIRECTIVES: &[(&str, &str, &str, usize)] = &[
 ];
 
 /// Standard Hiraku script API snippets & keywords for Raw / Expression / Code completion.
-const HKS_CODE_SNIPPETS: &[(&str, &str, &str, usize, Icon)] = &[
-    ("story.goto", "story.goto(\"\")", "Jump to script", 2, Icon::ArrowRight),
-    ("story.call", "story.call(\"\")", "Call script & return", 2, Icon::CornerDownRight),
-    ("scene.background", "scene.background(\"\")", "Set background CG", 2, Icon::Image),
-    ("scene.clear", "scene.clear()", "Clear active scene", 0, Icon::Image),
-    ("character.show", "character.show(\"\", \"\")", "Show character sprite", 6, Icon::User),
-    ("character.hide", "character.hide(\"\")", "Hide character sprite", 2, Icon::User),
-    ("audio.play", "audio.play(\"\")", "Play BGM / SFX / Voice", 2, Icon::Music),
-    ("audio.stop", "audio.stop(\"\")", "Stop audio channel", 2, Icon::Music),
-    ("audio.wait", "audio.wait(\"\")", "Await audio finish", 2, Icon::Music),
-    ("time.delay", "time.delay(1.0).await()", "Wait duration (s)", 9, Icon::Clock),
-    ("choice", "choice {\n    option(\"\") {\n    }\n}", "Player choice block", 10, Icon::GitBranch),
-    ("if", "if () {\n}", "Conditional branch", 4, Icon::GitFork),
-    ("while", "while () {\n}", "Loop block", 4, Icon::Repeat),
-    ("env.", "env.", "Runtime state variable", 0, Icon::SlidersHorizontal),
-    ("global", "global ", "Declare global variable", 0, Icon::SlidersHorizontal),
+const HKS_CODE_SNIPPETS: &[(&str, &str, &str, usize)] = &[
+    ("story.goto", "story.goto(\"\")", "Jump to script", 2),
+    ("story.call", "story.call(\"\")", "Call script & return", 2),
+    ("scene.background", "scene.background(\"\")", "Set background CG", 2),
+    ("scene.clear", "scene.clear()", "Clear active scene", 0),
+    ("character.show", "character.show(\"\", \"\")", "Show character sprite", 6),
+    ("character.hide", "character.hide(\"\")", "Hide character sprite", 2),
+    ("audio.play", "audio.play(\"\")", "Play BGM / SFX / Voice", 2),
+    ("audio.stop", "audio.stop(\"\")", "Stop audio channel", 2),
+    ("audio.wait", "audio.wait(\"\")", "Await audio finish", 2),
+    ("time.delay", "time.delay(1.0).await()", "Wait duration (s)", 9),
+    ("choice", "choice {\n    option(\"\") {\n    }\n}", "Player choice block", 10),
+    ("if", "if () {\n}", "Conditional branch", 4),
+    ("while", "while () {\n}", "Loop block", 4),
+    ("env.", "env.", "Runtime state variable", 0),
+    ("global", "global ", "Declare global variable", 0),
 ];
 
 /// Computes fuzzy-filtered context suggestions for `(context, text, cursor_byte)`.
@@ -195,7 +193,6 @@ pub fn compute_suggestions(
                         label: rel.clone(),
                         insert_text: rel,
                         detail: display_script_name(path),
-                        icon: Icon::FileText,
                         caret_back_chars: 0,
                         replace_chars,
                     });
@@ -205,56 +202,30 @@ pub fn compute_suggestions(
             out
         }
         AutocompleteContext::Background => {
-            let ids: Vec<String> = project
-                .assets
-                .textures
-                .iter()
-                .map(|p| {
-                    let s = p.strip_prefix("textures/").unwrap_or(p);
-                    s.strip_suffix(".texture.hson").unwrap_or(s).to_string()
-                })
-                .collect();
-            filter_simple_list(prefix, &ids, "Texture", Icon::Image)
+            let pairs = project.assets.texture_candidates();
+            filter_asset_pair_list(prefix, &pairs, "Texture")
         }
         AutocompleteContext::Character => {
-            let ids: Vec<String> = project
-                .assets
-                .characters
-                .iter()
-                .map(|p| {
-                    let s = p.strip_prefix("characters/").unwrap_or(p);
-                    s.strip_suffix(".char.hson").unwrap_or(s).to_string()
-                })
-                .collect();
-            filter_simple_list(prefix, &ids, "Character", Icon::User)
+            let pairs = project.assets.character_candidates();
+            filter_asset_pair_list(prefix, &pairs, "Character")
         }
         AutocompleteContext::Audio => {
-            let ids: Vec<String> = project
-                .assets
-                .audio
-                .iter()
-                .map(|p| {
-                    for ext in [".ogg", ".wav", ".flac", ".mp3"] {
-                        if let Some(stripped) = p.strip_suffix(ext) {
-                            return stripped.to_string();
-                        }
-                    }
-                    p.clone()
-                })
-                .collect();
-            filter_simple_list(prefix, &ids, "Audio", Icon::Music)
+            let pairs = project.assets.audio_candidates("all");
+            filter_asset_pair_list(prefix, &pairs, "Audio")
         }
         AutocompleteContext::Speaker => {
             let mut pool: BTreeSet<String> = BTreeSet::new();
-            for c in &project.assets.characters {
-                let s = c.strip_prefix("characters/").unwrap_or(c);
-                pool.insert(s.strip_suffix(".char.hson").unwrap_or(s).to_string());
+            for (id, display) in project.assets.character_candidates() {
+                pool.insert(id);
+                if !display.is_empty() {
+                    pool.insert(display);
+                }
             }
             for s in speakers {
                 pool.insert(s.clone());
             }
             let list: Vec<String> = pool.into_iter().collect();
-            filter_simple_list(prefix, &list, "Speaker", Icon::MessageSquare)
+            filter_simple_list(prefix, &list, "Speaker")
         }
         AutocompleteContext::HksCode => {
             // Also offer `#` rich text inside quoted strings in Raw/Code mode.
@@ -294,7 +265,6 @@ fn compute_rich_text_suggestions(prefix: &str, env_vars: &[String]) -> Vec<Compl
                     label: full.clone(),
                     insert_text: full,
                     detail: "env variable".to_string(),
-                    icon: Icon::SlidersHorizontal,
                     caret_back_chars: 0,
                     replace_chars,
                 });
@@ -311,11 +281,6 @@ fn compute_rich_text_suggestions(prefix: &str, env_vars: &[String]) -> Vec<Compl
                 label: label.to_string(),
                 insert_text: insert_text.to_string(),
                 detail: detail.to_string(),
-                icon: if label == "#env." {
-                    Icon::SlidersHorizontal
-                } else {
-                    Icon::Sparkles
-                },
                 caret_back_chars,
                 replace_chars,
             });
@@ -327,8 +292,10 @@ fn compute_rich_text_suggestions(prefix: &str, env_vars: &[String]) -> Vec<Compl
 
 fn compute_hks_code_suggestions(prefix: &str, env_vars: &[String]) -> Vec<CompletionSuggestion> {
     let start = prefix
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.')))
-        .map(|i| i + 1)
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.')))
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let token = &prefix[start..];
     if token.is_empty() {
@@ -347,7 +314,6 @@ fn compute_hks_code_suggestions(prefix: &str, env_vars: &[String]) -> Vec<Comple
                         label: full.clone(),
                         insert_text: full,
                         detail: "env variable".to_string(),
-                        icon: Icon::SlidersHorizontal,
                         caret_back_chars: 0,
                         replace_chars,
                     });
@@ -358,14 +324,44 @@ fn compute_hks_code_suggestions(prefix: &str, env_vars: &[String]) -> Vec<Comple
         return out;
     }
 
-    for &(label, insert_text, detail, caret_back_chars, icon) in HKS_CODE_SNIPPETS {
+    for &(label, insert_text, detail, caret_back_chars) in HKS_CODE_SNIPPETS {
         if label.to_ascii_lowercase().starts_with(&lower) && label != token {
             out.push(CompletionSuggestion {
                 label: label.to_string(),
                 insert_text: insert_text.to_string(),
                 detail: detail.to_string(),
-                icon,
                 caret_back_chars,
+                replace_chars,
+            });
+        }
+    }
+    out.truncate(8);
+    out
+}
+
+fn filter_asset_pair_list(
+    prefix: &str,
+    candidates: &[(String, String)],
+    fallback_detail: &str,
+) -> Vec<CompletionSuggestion> {
+    let query = prefix.trim().to_ascii_lowercase();
+    let replace_chars = prefix.chars().count();
+    let mut out = Vec::new();
+    for (id, source_path) in candidates {
+        let matches = query.is_empty()
+            || id.to_ascii_lowercase().contains(&query)
+            || source_path.to_ascii_lowercase().contains(&query);
+        if matches && id != prefix.trim() {
+            let short_src = source_path
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty() && *s != id)
+                .unwrap_or(fallback_detail);
+            out.push(CompletionSuggestion {
+                label: id.clone(),
+                insert_text: id.clone(),
+                detail: short_src.to_string(),
+                caret_back_chars: 0,
                 replace_chars,
             });
         }
@@ -378,7 +374,6 @@ fn filter_simple_list(
     prefix: &str,
     candidates: &[String],
     detail: &str,
-    icon: Icon,
 ) -> Vec<CompletionSuggestion> {
     let query = prefix.trim().to_ascii_lowercase();
     if query.is_empty() {
@@ -393,7 +388,6 @@ fn filter_simple_list(
                 label: item.clone(),
                 insert_text: item.clone(),
                 detail: detail.to_string(),
-                icon,
                 caret_back_chars: 0,
                 replace_chars,
             });
@@ -663,7 +657,6 @@ fn rebuild_autocomplete_popup_on_change(
         };
         let label = item.label.clone();
         let detail = item.detail.clone();
-        let icon = item.icon;
         let row = commands
             .spawn_scene(bsn! {
                 Node {
@@ -672,7 +665,7 @@ fn rebuild_autocomplete_popup_on_change(
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
                     justify_content: JustifyContent::SpaceBetween,
-                    column_gap: px(8),
+                    column_gap: px(10),
                     padding: UiRect::axes(px(8), px(4)),
                     border_radius: BorderRadius::all(px(4)),
                 }
@@ -682,24 +675,13 @@ fn rebuild_autocomplete_popup_on_change(
                 on(on_autocomplete_row_over)
                 on(on_autocomplete_row_press)
                 Children [
-                    Node {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
-                        column_gap: px(6),
+                    Text({label})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(11.5),
                     }
+                    TextColor({colors::TEXT_PRIMARY})
                     Pickable::IGNORE
-                    Children [
-                        @{icons::icon(icon, 12.0, if is_selected { colors::GRAPH_NODE_SELECTED_BORDER } else { colors::TEXT_MUTED })}
-                        --
-                        Text({label})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(11.5),
-                        }
-                        TextColor({colors::TEXT_PRIMARY})
-                        Pickable::IGNORE
-                    ]
                     --
                     Text({detail})
                     TextFont {
@@ -777,5 +759,17 @@ mod tests {
         // Closed directive does not keep popping up while typing normal text.
         let closed = compute_rich_text_suggestions("#ruby(\"かな\")[漢字] 続き", &env_vars);
         assert!(closed.is_empty());
+    }
+
+    #[test]
+    fn hks_code_completion_handles_multibyte_cjk_delimiters_without_panicking() {
+        let env_vars = vec!["breakfast.ready".to_string()];
+        // Cursor directly after a 3-byte CJK character must not slice mid-codepoint.
+        assert!(compute_hks_code_suggestions("一起去吃早饭", &env_vars).is_empty());
+        // Identifier token immediately after CJK characters completes cleanly.
+        let hits = compute_hks_code_suggestions("一起去吃早饭story.g", &env_vars);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].label, "story.goto");
+        assert_eq!(hits[0].replace_chars, 7);
     }
 }

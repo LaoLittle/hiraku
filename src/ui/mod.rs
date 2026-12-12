@@ -7,3 +7,4 @@ pub mod quick_jump;
 pub mod start_screen;
 pub mod toolbar;
 pub mod viewport;
+pub mod window_chrome;
