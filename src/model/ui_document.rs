@@ -1062,6 +1062,13 @@ pub fn insert_widget_into_container(
 
 /// Delete a widget expression (and its full line when it occupies the whole line).
 pub fn delete_widget_node(source: &str, node: &UiWidgetNode) -> String {
+    let range = full_widget_line_range(source, node);
+    let mut out = source.to_string();
+    out.replace_range(range, "");
+    out
+}
+
+fn full_widget_line_range(source: &str, node: &UiWidgetNode) -> Range<usize> {
     let mut start = node.expr_span.start.min(source.len());
     let mut end = node.expr_span.end.min(source.len());
     let line_start = source[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -1073,9 +1080,58 @@ pub fn delete_widget_node(source: &str, node: &UiWidgetNode) -> String {
         start = line_start;
         end = line_end;
     }
-    let mut out = source.to_string();
-    out.replace_range(start..end, "");
-    out
+    start..end
+}
+
+/// Reorder a widget relative to its sibling in the same container (e.g. send a background Image
+/// behind Text/Buttons). Returns `(updated_source, new_node_id)` when a swap was possible,
+/// tracking the moved widget's exact new AST node ID even when swapping across multi-child
+/// containers like `Column` or `Row`.
+pub fn move_widget_sibling(
+    source: &str,
+    model: &UiDocumentModel,
+    node_id: usize,
+    move_up: bool,
+    canvas_size: (u32, u32),
+) -> Option<(String, usize)> {
+    let node = model.node(node_id)?;
+    let parent_id = node.parent_id;
+    let siblings: &[usize] = match parent_id {
+        Some(pid) => &model.node(pid)?.children,
+        None => &model.root_ids,
+    };
+    let pos = siblings.iter().position(|&id| id == node_id)?;
+    let target_pos = if move_up {
+        pos.checked_sub(1)?
+    } else {
+        (pos + 1 < siblings.len()).then_some(pos + 1)?
+    };
+    let a = model.node(siblings[pos.min(target_pos)])?;
+    let b = model.node(siblings[pos.max(target_pos)])?;
+    let ra = full_widget_line_range(source, a);
+    let rb = full_widget_line_range(source, b);
+    if ra.end > rb.start {
+        return None;
+    }
+    let text_a = source[ra.clone()].to_string();
+    let text_b = source[rb.clone()].to_string();
+    let mut out = String::with_capacity(source.len());
+    out.push_str(&source[..ra.start]);
+    out.push_str(&text_b);
+    out.push_str(&source[ra.end..rb.start]);
+    out.push_str(&text_a);
+    out.push_str(&source[rb.end..]);
+
+    // Re-parse to locate the moved widget's exact new node ID at `target_pos` inside the same parent.
+    let reparsed = parse_ui_document(&out, canvas_size);
+    let new_id = match parent_id {
+        Some(pid) => reparsed
+            .node(pid)
+            .and_then(|p| p.children.get(target_pos).copied())
+            .unwrap_or(node_id),
+        None => reparsed.root_ids.get(target_pos).copied().unwrap_or(node_id),
+    };
+    Some((out, new_id))
 }
 
 /// Generate a clean, engine-validated `.ui.hks` starter template scaled to `canvas_size`.
@@ -1207,6 +1263,29 @@ mod tests {
         );
         let diags3 = hiraku_engine::authoring::check_ui_source("ui/dialogue.ui.hks", &with_btn);
         assert!(diags3.is_empty(), "inserted button must compile cleanly: {diags3:?}");
+
+        // Test widget reordering across multi-child Column container tracks exact new node ID
+        let title_src = ui_screen_template(UiScreenTemplate::Title, (1920, 1080));
+        let title_m0 = parse_ui_document(&title_src, (1920, 1080));
+        let root0 = title_m0.node(title_m0.root_container_id().unwrap());
+        let with_bg = insert_widget_into_container(
+            &title_src,
+            root0,
+            UiInsertWidgetKind::Image,
+            (1920, 1080),
+            Some("title/background"),
+        );
+        let m1 = parse_ui_document(&with_bg, (1920, 1080));
+        let img_id1 = m1.nodes.iter().find(|n| n.kind == UiWidgetKind::Image).unwrap().id;
+        let (swapped1, img_id2) =
+            move_widget_sibling(&with_bg, &m1, img_id1, true, (1920, 1080)).unwrap();
+        let m2 = parse_ui_document(&swapped1, (1920, 1080));
+        assert_eq!(m2.node(img_id2).unwrap().kind, UiWidgetKind::Image);
+        let (swapped2, img_id3) =
+            move_widget_sibling(&swapped1, &m2, img_id2, true, (1920, 1080)).unwrap();
+        let m3 = parse_ui_document(&swapped2, (1920, 1080));
+        assert_eq!(m3.node(img_id3).unwrap().kind, UiWidgetKind::Image);
+        assert_eq!(m3.nodes[0].children[0], img_id3, "Image should now be first child of Canvas");
     }
 
 }

@@ -744,6 +744,7 @@ pub fn scaffold_new_project_at(
         &assets_dir.join("bgm"),
         &assets_dir.join("sfx"),
         &assets_dir.join("voices"),
+        &assets_dir.join("movies"),
         &temp_dir,
         &build_dir,
     ] {
@@ -768,7 +769,7 @@ pub fn scaffold_new_project_at(
     // 3. project/settings.hson (game runtime configuration — single source of truth)
     let escaped_name = escape_hson_str(clean_name);
     let settings_body = format!(
-        ".{{\n    name: \"{escaped_name}\",\n    canvasSize: ({}, {}),\n    keyboardFocus: true,\n    startup: \"startup.hks\",\n    fonts: .{{ path: \"fonts\" }},\n    texturesDir: \"textures\",\n    charactersDir: \"characters\",\n    bgmDir: \"bgm\",\n    soundeffectsDir: \"sfx\",\n    voiceDir: \"voices\",\n}}\n",
+        ".{{\n    name: \"{escaped_name}\",\n    canvasSize: ({}, {}),\n    keyboardFocus: true,\n    startup: \"startup.hks\",\n    fonts: .{{ path: \"fonts\" }},\n    texturesDir: \"textures\",\n    charactersDir: \"characters\",\n    bgmDir: \"bgm\",\n    soundeffectsDir: \"sfx\",\n    voiceDir: \"voices\",\n    moviesDir: \"movies\",\n}}\n",
         canvas_size.0, canvas_size.1
     );
     fs::write(assets_dir.join("settings.hson"), settings_body)

@@ -43,8 +43,9 @@ use crate::model::{
     EditorProject,
     ui_document::{
         UiDocumentModel, UiInsertWidgetKind, UiScreenTemplate, UiWidgetKind, delete_widget_node,
-        insert_widget_into_container, parse_ui_document, ui_screen_template, update_widget_color,
-        update_widget_content, update_widget_font_size, update_widget_rect, update_widget_visible,
+        insert_widget_into_container, move_widget_sibling, parse_ui_document, ui_screen_template,
+        update_widget_color, update_widget_content, update_widget_font_size, update_widget_rect,
+        update_widget_visible,
     },
 };
 use crate::theme::colors;
@@ -350,12 +351,41 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                         TextColor({colors::TEXT_PRIMARY})
                     ]
                     --
-                    @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::Trash2, 12.5)} },
-                        @variant: ButtonVariant::Plain,
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(2),
                     }
-                    Tooltip("Delete Selected Widget")
-                    on(on_delete_selected_widget)
+                    Children [
+                        @FeathersToolButton {
+                            @caption: bsn! { @{icons::button_icon(Icon::Link2, 12.5)} },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        Tooltip("Bind Active UI Screen in startup.hks")
+                        on(on_bind_ui_screen_to_startup)
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn! { @{icons::button_icon(Icon::ArrowUp, 12.5)} },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        Tooltip("Move Selected Widget Backward (Draw Earlier)")
+                        on(on_move_widget_up)
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn! { @{icons::button_icon(Icon::ArrowDown, 12.5)} },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        Tooltip("Move Selected Widget Forward (Draw Later)")
+                        on(on_move_widget_down)
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn! { @{icons::button_icon(Icon::Trash2, 12.5)} },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        Tooltip("Delete Selected Widget")
+                        on(on_delete_selected_widget)
+                    ]
                 ]
                 --
                 Node {
@@ -1033,6 +1063,68 @@ fn on_insert_widget_clicked(
     );
     if updated != source {
         apply_ui_source_edit(&mut project, &mut state, updated);
+    }
+}
+
+fn on_bind_ui_screen_to_startup(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    state: Res<UiEditorState>,
+) {
+    let Some(path) = state.active_doc.clone() else {
+        return;
+    };
+    let stem = path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&path)
+        .strip_suffix(".ui.hks")
+        .unwrap_or("title")
+        .to_ascii_lowercase();
+    let role = match stem.as_str() {
+        "title" | "dialogue" | "choice" | "history" | "save" | "load" | "settings" | "menu"
+        | "gallery" | "loading" => stem.as_str(),
+        _ => "title",
+    };
+    project.bind_ui_screen_in_startup(&path, role);
+}
+
+fn on_move_widget_up(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<UiEditorState>,
+) {
+    move_selected_ui_widget(&mut project, &mut state, true);
+}
+
+fn on_move_widget_down(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<UiEditorState>,
+) {
+    move_selected_ui_widget(&mut project, &mut state, false);
+}
+
+fn move_selected_ui_widget(
+    project: &mut EditorProject,
+    state: &mut UiEditorState,
+    move_up: bool,
+) {
+    let Some(path) = state.active_doc.clone() else {
+        return;
+    };
+    let Some(sel_id) = state.selected_widget else {
+        return;
+    };
+    let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
+        return;
+    };
+    if let Some((updated, next_sel)) =
+        move_widget_sibling(&source, &state.model, sel_id, move_up, project.canvas_size)
+        && updated != source
+    {
+        state.selected_widget = Some(next_sel);
+        apply_ui_source_edit(project, state, updated);
     }
 }
 

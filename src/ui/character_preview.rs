@@ -152,6 +152,7 @@ impl HksPlacementPreset {
 pub enum HksScalePreset {
     #[default]
     None,
+    S045,
     S060,
     S075,
     S100,
@@ -160,7 +161,8 @@ pub enum HksScalePreset {
 impl HksScalePreset {
     fn next(self) -> Self {
         match self {
-            Self::None => Self::S060,
+            Self::None => Self::S045,
+            Self::S045 => Self::S060,
             Self::S060 => Self::S075,
             Self::S075 => Self::S100,
             Self::S100 => Self::None,
@@ -170,6 +172,7 @@ impl HksScalePreset {
     fn label(self) -> &'static str {
         match self {
             Self::None => "Scale: Off",
+            Self::S045 => "Scale: 0.45",
             Self::S060 => "Scale: 0.6",
             Self::S075 => "Scale: 0.75",
             Self::S100 => "Scale: 1.0",
@@ -179,6 +182,7 @@ impl HksScalePreset {
     fn hks_value(self) -> Option<&'static str> {
         match self {
             Self::None => None,
+            Self::S045 => Some("0.45"),
             Self::S060 => Some("0.6"),
             Self::S075 => Some("0.75"),
             Self::S100 => Some("1.0"),

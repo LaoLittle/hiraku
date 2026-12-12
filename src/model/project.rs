@@ -1116,8 +1116,40 @@ impl EditorProject {
             return;
         };
         let sel = self.selected_command;
+        // If a `ChoiceOption` header is currently selected, inserting any command adds it
+        // cleanly INSIDE that option's `{ ... }` body rather than breaking `choice { ... }` syntax.
+        if let Some(sel_idx) = sel
+            && let Some(doc) = self.documents.get(&path)
+            && doc
+                .commands
+                .get(sel_idx)
+                .is_some_and(|c| c.kind == super::CommandKind::ChoiceOption)
+        {
+            self.insert_command_inside_selected_block(preset);
+            return;
+        }
         let preferred_bg = (preset == NewCommandPreset::Background)
             .then(|| self.assets.default_background_id())
+            .flatten();
+        let preferred_char: Option<(String, Option<String>)> = (preset == NewCommandPreset::Character)
+            .then(|| {
+                self.assets
+                    .engine_catalog
+                    .characters
+                    .first()
+                    .map(|c| {
+                        let pose = c
+                            .poses
+                            .iter()
+                            .find(|p| p.eq_ignore_ascii_case("default"))
+                            .or_else(|| c.poses.iter().find(|p| !p.starts_with("clear/")))
+                            .cloned();
+                        (c.id.clone(), pose)
+                    })
+            })
+            .flatten();
+        let preferred_bgm = (preset == NewCommandPreset::Audio)
+            .then(|| self.assets.engine_catalog.music.first().map(|m| m.id.clone()))
             .flatten();
         let next_source = {
             let Some(doc) = self.documents.get(&path) else {
@@ -1128,6 +1160,20 @@ impl EditorProject {
             if let Some(bg_id) = preferred_bg {
                 let escaped = bg_id.replace('\\', "\\\\").replace('"', "\\\"");
                 src = src.replacen("bg(\"bg/default\")", &format!("bg(\"{escaped}\")"), 1);
+            }
+            if let Some((char_id, pose_opt)) = preferred_char {
+                let c_esc = char_id.replace('\\', "\\\\").replace('"', "\\\"");
+                let replacement = if let Some(pose) = pose_opt {
+                    let p_esc = pose.replace('\\', "\\\\").replace('"', "\\\"");
+                    format!("char(\"{c_esc}\").pose(\"{p_esc}\")")
+                } else {
+                    format!("char(\"{c_esc}\")")
+                };
+                src = src.replacen("char(\"Hero\").pose(\"neutral\")", &replacement, 1);
+            }
+            if let Some(bgm_id) = preferred_bgm {
+                let escaped = bgm_id.replace('\\', "\\\\").replace('"', "\\\"");
+                src = src.replacen("bgm(\"theme\")", &format!("bgm(\"{escaped}\")"), 1);
             }
             src
         };
@@ -1143,6 +1189,61 @@ impl EditorProject {
         self.rebuild_graph();
         self.log_info(format!("Inserted {} command", preset.label()));
         self.bump();
+    }
+
+    /// Binds a `.ui.hks` screen to a Hiraku UI role (`.title`, `.dialogue`, `.choice`, etc.)
+    /// inside `startup.hks`. For `.title`, also wires the title-screen launcher loop before the
+    /// first `story.goto(...)` when `startup.hks` does not yet call `ui.open(.title, ...)`.
+    pub fn bind_ui_screen_in_startup(&mut self, ui_path: &str, role: &str) -> bool {
+        let Some(current_src) = self.documents.get("startup.hks").map(|d| d.source.clone()) else {
+            self.log_error("startup.hks not found in project");
+            return false;
+        };
+        let binding_line = format!("ui.set(.{role}, \"{ui_path}\")");
+        let mut lines: Vec<String> = current_src.lines().map(ToString::to_string).collect();
+        let role_prefix = format!("ui.set(.{role},");
+        if let Some(idx) = lines.iter().position(|l| l.trim_start().starts_with(&role_prefix)) {
+            lines[idx] = binding_line;
+        } else {
+            let insert_at = lines
+                .iter()
+                .rposition(|l| l.trim_start().starts_with("ui.set("))
+                .map(|i| i + 1)
+                .unwrap_or_else(|| {
+                    lines
+                        .iter()
+                        .position(|l| !l.trim_start().starts_with("//") && !l.trim().is_empty())
+                        .unwrap_or(0)
+                });
+            lines.insert(insert_at, binding_line);
+        }
+
+        if role == "title" && !current_src.contains("ui.open(.title") {
+            // Wrap the first top-level `story.goto(...)` inside a clean title menu loop.
+            if let Some(goto_idx) = lines
+                .iter()
+                .position(|l| l.trim_start().starts_with("story.goto("))
+            {
+                let goto_stmt = lines.remove(goto_idx).trim().to_string();
+                let block = vec![
+                    "while true {".to_string(),
+                    "    let action = ui.open(.title, .{})".to_string(),
+                    "    if action == \"newGame\" {".to_string(),
+                    format!("        {goto_stmt}"),
+                    "    }".to_string(),
+                    "}".to_string(),
+                ];
+                for (offset, l) in block.into_iter().enumerate() {
+                    lines.insert(goto_idx + offset, l);
+                }
+            }
+        }
+
+        let mut next = lines.join("\n");
+        next.push('\n');
+        self.update_raw_source("startup.hks", next);
+        self.log_info(format!("Bound `.{role}` -> `{ui_path}` in startup.hks"));
+        true
     }
 
     pub fn add_option_to_selected_choice(&mut self) {
