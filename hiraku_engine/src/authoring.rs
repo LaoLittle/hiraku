@@ -182,7 +182,11 @@ pub fn project_asset_catalog(asset_root: &std::path::Path) -> ProjectAssetCatalo
                 .map(|(id, def)| ProjectCharacterEntry {
                     id,
                     display_name: def.name,
-                    poses: def.expressions.into_keys().collect(),
+                    poses: def
+                        .expressions
+                        .into_keys()
+                        .filter(|name| !name.starts_with("__"))
+                        .collect(),
                 })
                 .collect();
         }
@@ -211,6 +215,313 @@ pub fn project_asset_catalog(asset_root: &std::path::Path) -> ProjectAssetCatalo
     }
 
     out
+}
+
+/// Blend mode for a resolved character preview layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreviewBlendMode {
+    #[default]
+    Normal,
+    Multiply,
+}
+
+/// Stencil or soft-alpha mask coverage mode for a character preview layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreviewMaskCoverage {
+    #[default]
+    Stencil,
+    Alpha,
+}
+
+/// Mask operation applied by a character preview layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewMaskKind {
+    Read,
+    Write,
+}
+
+/// Optional mask configuration on a character preview layer, matching runtime rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CharacterPreviewMask {
+    pub kind: PreviewMaskKind,
+    pub reference: u8,
+    pub visible: bool,
+    pub coverage: PreviewMaskCoverage,
+}
+
+/// One resolved layer in a composed character standing-art preview, sorted back-to-front by `layer`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterPreviewLayer {
+    pub part_id: String,
+    pub slot_name: Option<String>,
+    pub texture_id: String,
+    pub image_path: std::path::PathBuf,
+    /// Optional sub-rectangle `[left, top, width, height]` in source image pixels when backed by an atlas.
+    pub rect: Option<[f32; 4]>,
+    /// Part center offset `[x, y]` in Hiraku Y-up pixels relative to the character origin.
+    pub offset: [f32; 2],
+    pub layer: f32,
+    pub blend: PreviewBlendMode,
+    pub mask: Option<CharacterPreviewMask>,
+    pub color: [u8; 4],
+}
+
+/// A named category of poses/expressions derived structurally from a character's `.char.hson` slots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CharacterPoseGroup {
+    pub category: String,
+    pub poses: Vec<String>,
+}
+
+/// Fully resolved read-only standing-art preview specification for a character and pose stack.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterPreviewSpec {
+    pub character_id: String,
+    pub display_name: String,
+    pub applied_poses: Vec<String>,
+    pub basis: Vec<String>,
+    pub slots: Vec<String>,
+    pub layers: Vec<CharacterPreviewLayer>,
+    pub pose_groups: Vec<CharacterPoseGroup>,
+}
+
+/// Resolved read-only texture preview metadata for a texture ID declared under `textures/`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TexturePreviewSpec {
+    pub texture_id: String,
+    pub virtual_path: String,
+    pub image_path: std::path::PathBuf,
+    /// Optional sub-rectangle `[left, top, width, height]` in source image pixels for atlas regions.
+    pub rect: Option<[f32; 4]>,
+}
+
+/// Cached read-only preview catalog for fast repeated pose composition and texture lookups in editors.
+#[derive(Clone, Debug)]
+pub struct AuthoringPreviewCatalog {
+    asset_root: std::path::PathBuf,
+    textures: crate::texture::TextureCatalog,
+    characters: crate::character::CharacterCatalog,
+}
+
+impl AuthoringPreviewCatalog {
+    /// Load both texture and character catalogs from `asset_root` using the exact runtime VFS rules.
+    pub fn load(asset_root: &std::path::Path) -> Result<Self, String> {
+        let vfs = crate::vfs::HdpVfs::new_with_config(asset_root, "settings.hson", "startup.hks");
+        let textures = crate::texture::load_texture_catalog(&vfs)
+            .map_err(|err| format!("failed to load texture catalog: {err}"))?;
+        let characters = crate::character::load_character_catalog(&vfs)
+            .map_err(|err| format!("failed to load character catalog: {err}"))?;
+        Ok(Self {
+            asset_root: asset_root.to_path_buf(),
+            textures,
+            characters,
+        })
+    }
+
+    pub fn asset_root(&self) -> &std::path::Path {
+        &self.asset_root
+    }
+
+    pub fn character_ids(&self) -> Vec<String> {
+        self.characters.characters.keys().cloned().collect()
+    }
+
+    /// Resolve a character's grouped public pose categories (presets first, then per-slot overrides).
+    pub fn character_pose_groups(&self, character_id: &str) -> Result<Vec<CharacterPoseGroup>, String> {
+        let def = self
+            .characters
+            .characters
+            .get(character_id)
+            .ok_or_else(|| format!("character `{character_id}` is not defined"))?;
+        Ok(def
+            .grouped_poses()
+            .into_iter()
+            .map(|(category, poses)| CharacterPoseGroup { category, poses })
+            .collect())
+    }
+
+    /// Compose a character's layered standing-art preview specification for `poses`,
+    /// applying the character's `basis` (or `default_expression`), recursive `expressions`,
+    /// slot overrides, and texture descriptor resolution identically to the runtime.
+    pub fn compose_character(
+        &self,
+        character_id: &str,
+        poses: &[String],
+    ) -> Result<CharacterPreviewSpec, String> {
+        let def = self
+            .characters
+            .characters
+            .get(character_id)
+            .ok_or_else(|| format!("character `{character_id}` is not defined"))?;
+        let resolved_parts = def.parts_for_expressions(poses)?;
+        let layers = resolved_parts
+            .into_iter()
+            .map(|part| {
+                let slot_name = part
+                    .slot
+                    .and_then(|idx| def.slot_name(idx))
+                    .map(str::to_string);
+                let texture_id = def
+                    .part_texture_ids
+                    .get(&part.id)
+                    .cloned()
+                    .unwrap_or_else(|| part.path.clone());
+                let image_path = resolve_virtual_image_path(&self.asset_root, &part.path);
+                let rect = part
+                    .rect
+                    .map(|[l, t, r, b]| [l, t, (r - l).max(0.0), (b - t).max(0.0)]);
+                let blend = match part.blend {
+                    crate::character::CharacterBlendMode::Normal => PreviewBlendMode::Normal,
+                    crate::character::CharacterBlendMode::Multiply => PreviewBlendMode::Multiply,
+                };
+                let mask = part.mask.map(|m| CharacterPreviewMask {
+                    kind: match m.kind {
+                        crate::character::CharacterMaskKind::Read => PreviewMaskKind::Read,
+                        crate::character::CharacterMaskKind::Write => PreviewMaskKind::Write,
+                    },
+                    reference: m.reference,
+                    visible: m.visible,
+                    coverage: match m.coverage {
+                        crate::character::CharacterMaskCoverage::Stencil => {
+                            PreviewMaskCoverage::Stencil
+                        }
+                        crate::character::CharacterMaskCoverage::Alpha => {
+                            PreviewMaskCoverage::Alpha
+                        }
+                    },
+                });
+                CharacterPreviewLayer {
+                    part_id: part.id,
+                    slot_name,
+                    texture_id,
+                    image_path,
+                    rect,
+                    offset: [part.offset.x, part.offset.y],
+                    layer: part.layer,
+                    blend,
+                    mask,
+                    color: part.color,
+                }
+            })
+            .collect();
+
+        let pose_groups = def
+            .grouped_poses()
+            .into_iter()
+            .map(|(category, poses)| CharacterPoseGroup { category, poses })
+            .collect();
+
+        Ok(CharacterPreviewSpec {
+            character_id: character_id.to_string(),
+            display_name: def.name.clone(),
+            applied_poses: poses.to_vec(),
+            basis: def.basis.clone(),
+            slots: def.ordered_slot_names(),
+            layers,
+            pose_groups,
+        })
+    }
+
+    /// Resolve a texture catalog ID (such as a background or still) to its backing disk image path and optional sub-rect.
+    pub fn resolve_texture(&self, texture_id: &str) -> Result<TexturePreviewSpec, String> {
+        let def = self
+            .textures
+            .resolve(texture_id)
+            .ok_or_else(|| format!("texture `{texture_id}` is not defined"))?;
+        let (virtual_path, rect) = resolve_texture_preview_target(&self.asset_root, &def.path, def.rect);
+        Ok(TexturePreviewSpec {
+            texture_id: texture_id.to_string(),
+            image_path: resolve_virtual_image_path(&self.asset_root, &virtual_path),
+            virtual_path,
+            rect,
+        })
+    }
+
+    /// Resolve all declared textures in the project for browsing/previewing.
+    pub fn all_textures(&self) -> Vec<TexturePreviewSpec> {
+        self.textures
+            .entries_with_rects()
+            .into_iter()
+            .map(|(texture_id, raw_path, raw_rect)| {
+                let (virtual_path, rect) =
+                    resolve_texture_preview_target(&self.asset_root, &raw_path, raw_rect);
+                TexturePreviewSpec {
+                    texture_id,
+                    image_path: resolve_virtual_image_path(&self.asset_root, &virtual_path),
+                    virtual_path,
+                    rect,
+                }
+            })
+            .collect()
+    }
+}
+
+fn resolve_virtual_image_path(asset_root: &std::path::Path, virtual_path: &str) -> std::path::PathBuf {
+    let trimmed = virtual_path.trim_start_matches('/');
+    asset_root.join(trimmed)
+}
+
+fn resolve_texture_preview_target(
+    asset_root: &std::path::Path,
+    virtual_path: &str,
+    rect: Option<[f32; 4]>,
+) -> (String, Option<[f32; 4]>) {
+    // Composite `.texture.hson` textures store the descriptor path itself; resolve their
+    // base layer image for static preview when possible.
+    if virtual_path.ends_with(".texture.hson") {
+        let vfs = crate::vfs::HdpVfs::new_with_config(asset_root, "settings.hson", "startup.hks");
+        if let Ok(source) = vfs.read_text(virtual_path)
+            && let Ok(file) = hiraku_script::hson::from_str::<crate::texture::TextureFile>(&source)
+            && let Some(layers) = file.layers
+            && let Some(first) = layers.first()
+        {
+            let resolved = vfs.resolve_path(Some(virtual_path), &first.image);
+            let layer_rect = rect.or_else(|| {
+                first
+                    .rect
+                    .map(|[x, y, w, h]| [x as f32, y as f32, w as f32, h as f32])
+            });
+            return (resolved, layer_rect);
+        }
+    }
+    (virtual_path.to_string(), rect)
+}
+
+/// Compose a character's layered standing-art preview specification from `asset_root`,
+/// reusing runtime `basis`, recursive `expressions`, slot resolution, and texture descriptors.
+pub fn compose_character_preview(
+    asset_root: &std::path::Path,
+    character_id: &str,
+    poses: &[String],
+) -> Result<CharacterPreviewSpec, String> {
+    let catalog = AuthoringPreviewCatalog::load(asset_root)?;
+    catalog.compose_character(character_id, poses)
+}
+
+/// Return grouped public pose categories for `character_id` under `asset_root`.
+pub fn character_pose_groups(
+    asset_root: &std::path::Path,
+    character_id: &str,
+) -> Result<Vec<CharacterPoseGroup>, String> {
+    let catalog = AuthoringPreviewCatalog::load(asset_root)?;
+    catalog.character_pose_groups(character_id)
+}
+
+/// Resolve a texture ID under `asset_root` to its backing disk image path and optional atlas region.
+pub fn resolve_texture_preview(
+    asset_root: &std::path::Path,
+    texture_id: &str,
+) -> Result<TexturePreviewSpec, String> {
+    let catalog = AuthoringPreviewCatalog::load(asset_root)?;
+    catalog.resolve_texture(texture_id)
+}
+
+/// Resolve all declared textures under `asset_root` to preview specifications.
+pub fn resolve_all_texture_previews(
+    asset_root: &std::path::Path,
+) -> Result<Vec<TexturePreviewSpec>, String> {
+    let catalog = AuthoringPreviewCatalog::load(asset_root)?;
+    Ok(catalog.all_textures())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1069,5 +1380,174 @@ mod tests {
         );
         assert!(schema.enum_schema("ActorSlot").is_some());
         assert!(schema.enum_schema("CameraScope").is_some());
+    }
+
+    #[test]
+    fn compose_character_preview_resolves_basis_recursive_expressions_slot_overrides_and_textures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "hiraku-authoring-preview-test-{}-{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("characters")).unwrap();
+        std::fs::create_dir_all(root.join("textures/characters")).unwrap();
+        std::fs::create_dir_all(root.join("textures/backgrounds")).unwrap();
+
+        std::fs::write(
+            root.join("settings.hson"),
+            r#".{ texturesDir: "textures", charactersDir: "characters" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("textures/characters/hero.texture.hson"),
+            r#".{
+                image: "hero_atlas.png",
+                regions: .{
+                    "hero/body": (0.0, 0.0, 400.0, 800.0),
+                    "hero/arm_down": (400.0, 0.0, 120.0, 300.0),
+                    "hero/arm_wave": (520.0, 0.0, 140.0, 320.0),
+                    "hero/eyes_normal": (660.0, 0.0, 100.0, 40.0),
+                    "hero/eyes_smile": (660.0, 40.0, 100.0, 40.0),
+                    "hero/hair_mask": (660.0, 80.0, 100.0, 40.0),
+                    "hero/mouth_closed": (660.0, 120.0, 60.0, 30.0),
+                    "hero/mouth_open": (660.0, 150.0, 60.0, 30.0),
+                    "hero/sweat": (660.0, 180.0, 30.0, 30.0),
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("textures/backgrounds/courtyard.texture.hson"),
+            r#".{ name: "bg/courtyard", image: "courtyard.png" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("characters/Hero.char.hson"),
+            r#".{
+                name: "hero",
+                slots: ["body", "arm", "eyes", "hair", "mouth", "sweat"],
+                parts: .{
+                    "body_base": .{ texture: "hero/body", slot: "body", offset: (0.0, -100.0), layer: 1.0 },
+                    "arm_down": .{ texture: "hero/arm_down", slot: "arm", offset: (120.0, 20.0), layer: 5.0 },
+                    "arm_wave": .{ texture: "hero/arm_wave", slot: "arm", offset: (140.0, 60.0), layer: 6.0 },
+                    "eyes_normal": .{ texture: "hero/eyes_normal", slot: "eyes", offset: (0.0, 260.0), layer: 10.0, mask: .{ kind: "write", ref: 1 } },
+                    "eyes_smile": .{ texture: "hero/eyes_smile", slot: "eyes", offset: (0.0, 260.0), layer: 10.0, mask: .{ kind: "write", ref: 1 } },
+                    "hair_overlay": .{ texture: "hero/hair_mask", slot: "hair", offset: (0.0, 260.0), layer: 11.0, mask: .{ kind: "read", ref: 1 }, color: [255, 255, 255, 96] },
+                    "mouth_closed": .{ texture: "hero/mouth_closed", slot: "mouth", offset: (0.0, 210.0), layer: 8.0 },
+                    "mouth_open": .{ texture: "hero/mouth_open", slot: "mouth", offset: (0.0, 210.0), layer: 8.0 },
+                    "sweat_drop": .{ texture: "hero/sweat", slot: "sweat", offset: (55.0, 250.0), layer: 12.0, blend: "multiply" },
+                },
+                expressions: .{
+                    "__clear_sweat": .{ slot: "sweat", parts: [] },
+                    "Arm1": .{ parts: ["arm_down"] },
+                    "Arm2": .{ parts: ["arm_wave"] },
+                    "Arm10": .{ parts: ["arm_wave"] },
+                    "SweatOn": .{ parts: ["sweat_drop"] },
+                    "SweatOff": .{ expressions: ["__clear_sweat"] },
+                    "Normal": .{ expressions: ["eyes_normal", "hair_overlay", "mouth_closed", "SweatOff"] },
+                    "Happy": .{ expressions: ["eyes_smile", "hair_overlay", "mouth_open", "SweatOn"] },
+                    "Default": .{ expressions: ["Normal"] },
+                },
+                basis: ["body_base", "Arm1", "Default"],
+            }"#,
+        )
+        .unwrap();
+
+        // 1) Default basis resolution (no extra poses)
+        let default_spec =
+            compose_character_preview(&root, "hero", &[]).expect("basis preview resolves");
+        let default_ids: Vec<&str> = default_spec
+            .layers
+            .iter()
+            .map(|l| l.part_id.as_str())
+            .collect();
+        assert_eq!(
+            default_ids,
+            vec!["body_base", "arm_down", "mouth_closed", "eyes_normal", "hair_overlay"],
+            "layers must be sorted back-to-front by layer ascending"
+        );
+        assert_eq!(
+            default_spec.layers[0].image_path,
+            root.join("textures/characters/hero_atlas.png")
+        );
+        assert_eq!(default_spec.layers[0].texture_id, "hero/body");
+        assert_eq!(default_spec.layers[0].rect, Some([0.0, 0.0, 400.0, 800.0]));
+        assert_eq!(default_spec.layers[0].offset, [0.0, -100.0]);
+        assert_eq!(
+            default_spec.layers[3].mask,
+            Some(CharacterPreviewMask {
+                kind: PreviewMaskKind::Write,
+                reference: 1,
+                visible: true,
+                coverage: PreviewMaskCoverage::Stencil,
+            })
+        );
+        assert_eq!(default_spec.layers[4].color, [255, 255, 255, 96]);
+
+        // 2) Recursive expression + stacked arm override + slot clear
+        let stacked = compose_character_preview(
+            &root,
+            "hero",
+            &["Happy".into(), "Arm2".into(), "SweatOff".into()],
+        )
+        .expect("stacked pose preview resolves");
+        let stacked_ids: Vec<&str> = stacked.layers.iter().map(|l| l.part_id.as_str()).collect();
+        assert_eq!(
+            stacked_ids,
+            vec!["body_base", "arm_wave", "mouth_open", "eyes_smile", "hair_overlay"]
+        );
+
+        // 3) Verify multiply blend on SweatOn
+        let sweaty = compose_character_preview(&root, "hero", &["Happy".into()])
+            .expect("happy pose includes sweat");
+        let sweat_layer = sweaty
+            .layers
+            .iter()
+            .find(|l| l.part_id == "sweat_drop")
+            .expect("sweat layer present");
+        assert_eq!(sweat_layer.blend, PreviewBlendMode::Multiply);
+        assert_eq!(sweat_layer.slot_name.as_deref(), Some("sweat"));
+
+        // 4) Pose grouping filters internal __ expressions and natural-sorts Arm1, Arm2, Arm10
+        let groups = character_pose_groups(&root, "hero").expect("pose groups");
+        assert_eq!(groups[0].category, "Presets");
+        assert!(groups[0].poses.contains(&"Default".to_string()));
+        assert!(groups[0].poses.contains(&"Happy".to_string()));
+        assert!(groups[0].poses.contains(&"Normal".to_string()));
+        let arm_group = groups
+            .iter()
+            .find(|g| g.category == "arm")
+            .expect("arm slot group");
+        assert_eq!(arm_group.poses, vec!["Arm1", "Arm2", "Arm10"]);
+        let sweat_group = groups
+            .iter()
+            .find(|g| g.category == "sweat")
+            .expect("sweat slot group");
+        assert_eq!(sweat_group.poses, vec!["SweatOff", "SweatOn"]);
+        assert!(
+            groups
+                .iter()
+                .all(|g| g.poses.iter().all(|p| !p.starts_with("__"))),
+            "internal __ expressions must not leak into user-facing pose groups"
+        );
+
+        // 5) Texture resolution for background & atlas region
+        let bg = resolve_texture_preview(&root, "bg/courtyard").expect("bg texture resolves");
+        assert_eq!(bg.image_path, root.join("textures/backgrounds/courtyard.png"));
+        assert_eq!(bg.rect, None);
+
+        let region = resolve_texture_preview(&root, "hero/eyes_smile").expect("region resolves");
+        assert_eq!(region.image_path, root.join("textures/characters/hero_atlas.png"));
+        assert_eq!(region.rect, Some([660.0, 40.0, 100.0, 40.0]));
+
+        let all = resolve_all_texture_previews(&root).expect("all textures");
+        assert!(all.iter().any(|t| t.texture_id == "bg/courtyard"));
+        assert!(all.iter().any(|t| t.texture_id == "hero/body"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

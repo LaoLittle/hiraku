@@ -20,9 +20,10 @@ pub(crate) struct CharacterDefinition {
     pub(crate) name: String,
     /// Named slots are assigned in declaration order so authored state changes
     /// have stable internal identities instead of relying on part names.
-    #[cfg(test)]
     pub(crate) slots: BTreeMap<String, usize>,
     pub(crate) parts: Vec<CharacterPartDefinition>,
+    /// Original texture catalog identifier per part id (when authored via `texture: "..."`).
+    pub(crate) part_texture_ids: BTreeMap<String, String>,
     pub(crate) expressions: BTreeMap<String, CharacterExpressionDefinition>,
     pub(crate) basis: Vec<String>,
     pub(crate) default_expression: Option<String>,
@@ -197,6 +198,167 @@ impl CharacterDefinition {
             selected.extend(grouped);
         }
         Ok(())
+    }
+
+    /// Returns declared slot names ordered by their internal slot index.
+    pub(crate) fn ordered_slot_names(&self) -> Vec<String> {
+        let mut pairs: Vec<(usize, String)> = self
+            .slots
+            .iter()
+            .map(|(name, &index)| (index, name.clone()))
+            .collect();
+        pairs.sort_by_key(|(index, _)| *index);
+        pairs.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// Returns the slot name corresponding to a resolved slot index.
+    pub(crate) fn slot_name(&self, index: usize) -> Option<&str> {
+        self.slots
+            .iter()
+            .find_map(|(name, &idx)| (idx == index).then_some(name.as_str()))
+    }
+
+    /// Groups public (non-`__` prefixed) expressions by the slots they affect,
+    /// placing multi-slot presets first, followed by single-slot overrides in slot order.
+    pub(crate) fn grouped_poses(&self) -> Vec<(String, Vec<String>)> {
+        use std::collections::BTreeSet;
+
+        let slot_names = self.ordered_slot_names();
+        let mut presets = Vec::new();
+        let mut by_slot: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        let mut other = Vec::new();
+
+        for name in self.expressions.keys() {
+            if name.starts_with("__") {
+                continue;
+            }
+            let mut populated = BTreeSet::new();
+            let mut cleared = BTreeSet::new();
+            let mut visiting = Vec::new();
+            self.collect_expression_slots(name, &mut populated, &mut cleared, &mut visiting);
+
+            if populated.len() > 1 {
+                presets.push(name.clone());
+            } else if let Some(&slot_idx) = populated.iter().next() {
+                by_slot.entry(slot_idx).or_default().push(name.clone());
+            } else if cleared.len() == 1 {
+                let slot_idx = *cleared.iter().next().unwrap();
+                by_slot.entry(slot_idx).or_default().push(name.clone());
+            } else if cleared.len() > 1 {
+                presets.push(name.clone());
+            } else {
+                other.push(name.clone());
+            }
+        }
+
+        let mut groups = Vec::new();
+        if !presets.is_empty() {
+            presets.sort_by(|a, b| natural_cmp(a, b));
+            groups.push(("Presets".to_string(), presets));
+        }
+        for (slot_idx, slot_name) in slot_names.into_iter().enumerate() {
+            if let Some(mut poses) = by_slot.remove(&slot_idx) {
+                poses.sort_by(|a, b| natural_cmp(a, b));
+                groups.push((slot_name, poses));
+            }
+        }
+        if !other.is_empty() {
+            other.sort_by(|a, b| natural_cmp(a, b));
+            groups.push(("Other".to_string(), other));
+        }
+        groups
+    }
+
+    fn collect_expression_slots<'a>(
+        &'a self,
+        name: &'a str,
+        populated: &mut std::collections::BTreeSet<usize>,
+        cleared: &mut std::collections::BTreeSet<usize>,
+        visiting: &mut Vec<&'a str>,
+    ) {
+        if visiting.contains(&name) {
+            return;
+        }
+        let Some(expr) = self.expressions.get(name) else {
+            if let Some(part) = self.parts.iter().find(|p| p.id == name)
+                && let Some(slot) = part.slot
+            {
+                populated.insert(slot);
+            }
+            return;
+        };
+        visiting.push(name);
+        for nested in &expr.expressions {
+            self.collect_expression_slots(nested, populated, cleared, visiting);
+        }
+        visiting.pop();
+
+        if let Some(slot) = expr.slot {
+            if expr.parts.is_empty() {
+                cleared.insert(slot);
+            } else {
+                populated.insert(slot);
+            }
+        } else {
+            for part_id in &expr.parts {
+                if let Some(part) = self.parts.iter().find(|p| &p.id == part_id)
+                    && let Some(slot) = part.slot
+                {
+                    populated.insert(slot);
+                }
+            }
+        }
+    }
+}
+
+fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    let mut li = left.chars().peekable();
+    let mut ri = right.chars().peekable();
+    loop {
+        match (li.peek(), ri.peek()) {
+            (None, None) => return left.cmp(right),
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(&lc), Some(&rc)) if lc.is_ascii_digit() && rc.is_ascii_digit() => {
+                let mut ln = 0u64;
+                let mut ldigits = 0usize;
+                while let Some(&c) = li.peek() {
+                    if let Some(d) = c.to_digit(10) {
+                        ln = ln.saturating_mul(10).saturating_add(d as u64);
+                        ldigits += 1;
+                        li.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut rn = 0u64;
+                let mut rdigits = 0usize;
+                while let Some(&c) = ri.peek() {
+                    if let Some(d) = c.to_digit(10) {
+                        rn = rn.saturating_mul(10).saturating_add(d as u64);
+                        rdigits += 1;
+                        ri.next();
+                    } else {
+                        break;
+                    }
+                }
+                match ln.cmp(&rn).then_with(|| ldigits.cmp(&rdigits)) {
+                    std::cmp::Ordering::Equal => continue,
+                    ord => return ord,
+                }
+            }
+            (Some(&lc), Some(&rc)) => {
+                let ord = lc
+                    .to_ascii_lowercase()
+                    .cmp(&rc.to_ascii_lowercase())
+                    .then_with(|| lc.cmp(&rc));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+                li.next();
+                ri.next();
+            }
+        }
     }
 }
 
@@ -385,11 +547,13 @@ fn character_definition_from_config(
     config: CharacterConfigFile,
 ) -> Result<CharacterDefinition, CharacterCatalogError> {
     let slots = build_slot_indices(&config, &config_path)?;
+    let mut part_texture_ids = BTreeMap::new();
     let mut parts = config
         .parts
         .into_iter()
         .map(|(id, part)| {
             let (path, texture_rect) = if let Some(texture_name) = part.texture.as_deref() {
+                part_texture_ids.insert(id.clone(), texture_name.to_string());
                 let texture =
                     textures
                         .resolve(texture_name)
@@ -486,9 +650,9 @@ fn character_definition_from_config(
 
     Ok(CharacterDefinition {
         name,
-        #[cfg(test)]
         slots,
         parts,
+        part_texture_ids,
         expressions,
         basis: config.basis,
         default_expression: config.default_expression,
@@ -734,6 +898,7 @@ mod tests {
         let definition = CharacterDefinition {
             name: "alice".to_string(),
             slots: BTreeMap::from([("mouth".to_string(), 0), ("face".to_string(), 1)]),
+            part_texture_ids: BTreeMap::new(),
             parts: [
                 "body",
                 "mouth_closed",

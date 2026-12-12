@@ -70,6 +70,16 @@ impl TextureCatalog {
             .collect()
     }
 
+    pub(crate) fn entries_with_rects(&self) -> Vec<(String, String, Option<[f32; 4]>)> {
+        let Some(data) = self.0.as_ref() else {
+            return Vec::new();
+        };
+        data.textures
+            .iter()
+            .map(|(id, def)| (id.clone(), def.path.clone(), def.rect))
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn image_paths(&self) -> impl Iterator<Item = &String> {
         self.0.iter().flat_map(|data| data.metadata.keys())
