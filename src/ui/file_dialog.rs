@@ -319,6 +319,9 @@ struct FileDialogStatusText;
 #[derive(Component, Default, Clone, Copy)]
 struct FileDialogConfirmBtnText;
 
+#[derive(Component, Default, Clone, Copy)]
+struct FileDialogSelectAllBtn;
+
 #[derive(Component, Default, Clone)]
 struct FileDialogBookmarkBtn {
     path: PathBuf,
@@ -737,6 +740,13 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                         flex_shrink: 0.0,
                     }
                     Children [
+                        @FeathersButton {
+                            @caption: bsn! { @caption("Select All") },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        FileDialogSelectAllBtn
+                        on(on_dialog_select_all_clicked)
+                        --
                         @FeathersButton {
                             @caption: bsn! { @caption("Cancel") },
                             @variant: ButtonVariant::Normal,
@@ -1285,6 +1295,22 @@ fn handle_file_dialog_scroll(
             redraw.write(RequestRedraw);
         }
     }
+}
+
+fn on_dialog_select_all_clicked(_: On<Activate>, mut state: ResMut<FileDialogState>) {
+    if state.mode != FileDialogMode::OpenFiles {
+        return;
+    }
+    let files: Vec<PathBuf> = state
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir)
+        .map(|e| e.path.clone())
+        .collect();
+    state.selected_paths.clear();
+    state.selected_paths.extend(files);
+    state.status_error = None;
+    state.bump();
 }
 
 fn on_dialog_cancel_clicked(_: On<Activate>, mut state: ResMut<FileDialogState>) {

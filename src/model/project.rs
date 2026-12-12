@@ -1080,6 +1080,7 @@ impl EditorProject {
                 | CommandFields::ChoiceOption { .. }
                 | CommandFields::If { .. }
                 | CommandFields::Else
+                | CommandFields::While { .. }
                 | CommandFields::Raw { .. }
                 | CommandFields::Comment { .. }
         );
@@ -1218,7 +1219,11 @@ impl EditorProject {
             lines.insert(insert_at, binding_line);
         }
 
-        if role == "title" && !current_src.contains("ui.open(.title") {
+        let any_doc_opens_title = self
+            .documents
+            .values()
+            .any(|d| d.source.contains("ui.open(.title"));
+        if role == "title" && !any_doc_opens_title {
             // Wrap the first top-level `story.goto(...)` inside a clean title menu loop.
             if let Some(goto_idx) = lines
                 .iter()

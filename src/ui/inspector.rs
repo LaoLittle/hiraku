@@ -396,6 +396,7 @@ fn on_field_text_changed(
         (CommandFields::ChoiceOption { enable, .. }, FieldBinding::TextB) => enable,
         (CommandFields::ChoiceOption { params, .. }, FieldBinding::TextC) => params,
         (CommandFields::If { condition, .. }, FieldBinding::TextA) => condition,
+        (CommandFields::While { condition }, FieldBinding::TextA) => condition,
         (CommandFields::Wait { duration, .. }, FieldBinding::TextA) => duration,
         (CommandFields::Navigate { target, .. }, FieldBinding::TextA) => target,
         (CommandFields::Navigate { reset, .. }, FieldBinding::TextB) => reset,
@@ -1209,6 +1210,43 @@ fn rebuild_inspector_on_change(
                                     @variant: ButtonVariant::Normal,
                                 }
                                 Tooltip("Add Goto Inside Else")
+                                on(on_add_option_goto_clicked)
+                            ]
+                        })
+                        .id();
+                    commands.entity(body_entity).add_child(action_row);
+                }
+                CommandFields::While { condition } => {
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Condition",
+                        FieldBinding::TextA,
+                        condition,
+                    );
+                    let action_row = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(6),
+                                padding: UiRect::left(px(100)),
+                            }
+                            Children [
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::MessageSquare, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Dialogue Inside Loop")
+                                on(on_add_option_dialogue_clicked)
+                                --
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::ArrowRight, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Goto Inside Loop")
                                 on(on_add_option_goto_clicked)
                             ]
                         })

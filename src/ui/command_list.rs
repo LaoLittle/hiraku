@@ -394,11 +394,17 @@ pub fn command_list_panel_scene() -> impl Scene {
                     --
                     @preset_button(Icon::GitFork, "Insert If Branch", NewCommandPreset::If)
                     --
+                    @preset_button(Icon::Repeat, "Insert While Loop", NewCommandPreset::While)
+                    --
                     @preset_button(Icon::Clock, "Insert Wait", NewCommandPreset::Wait)
                     --
                     @preset_button(Icon::ArrowRight, "Insert Goto", NewCommandPreset::Navigate)
                     --
                     @preset_button(Icon::CornerDownRight, "Insert Call", NewCommandPreset::Call)
+                    --
+                    @preset_button(Icon::SlidersHorizontal, "Insert Variable", NewCommandPreset::Variable)
+                    --
+                    @preset_button(Icon::Code, "Insert Code Statement", NewCommandPreset::RawCode)
                     --
                     @preset_button(Icon::Hash, "Insert Comment", NewCommandPreset::Comment)
                 ]

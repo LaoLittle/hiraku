@@ -44,8 +44,9 @@ use crate::model::{
     ui_document::{
         UiDocumentModel, UiInsertWidgetKind, UiScreenTemplate, UiWidgetKind, delete_widget_node,
         insert_widget_into_container, move_widget_sibling, parse_ui_document, ui_screen_template,
-        update_widget_color, update_widget_content, update_widget_font_size, update_widget_rect,
-        update_widget_visible,
+        update_widget_button_image, update_widget_color, update_widget_content,
+        update_widget_font_size, update_widget_hovered_button_image, update_widget_on_click,
+        update_widget_rect, update_widget_visible,
     },
 };
 use crate::theme::colors;
@@ -263,6 +264,9 @@ enum UiFieldKind {
     FontSize,
     ColorRgba,
     Visible,
+    ButtonImage,
+    HoveredButtonImage,
+    OnClick,
 }
 
 #[derive(Component, Clone, Copy, Default)]
@@ -451,6 +455,14 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                     }
                     InsertUiWidgetBtn(UiInsertWidgetKind::Button)
                     Tooltip("Insert Button Widget")
+                    on(on_insert_widget_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @caption("+ ImgBtn") },
+                        @variant: ButtonVariant::Normal,
+                    }
+                    InsertUiWidgetBtn(UiInsertWidgetKind::ImageButton)
+                    Tooltip("Insert Image Button Widget")
                     on(on_insert_widget_clicked)
                     --
                     @FeathersToolButton {
@@ -1302,6 +1314,9 @@ fn on_ui_field_changed(
             update_widget_color(&source, &node, parts[0], parts[1], parts[2], a)
         }
         UiFieldKind::Visible => update_widget_visible(&source, &node, val),
+        UiFieldKind::ButtonImage => update_widget_button_image(&source, &node, val),
+        UiFieldKind::HoveredButtonImage => update_widget_hovered_button_image(&source, &node, val),
+        UiFieldKind::OnClick => update_widget_on_click(&source, &node, val),
     };
 
     if updated != source {
@@ -1692,6 +1707,11 @@ fn rebuild_ui_editor_views(
                 UiScreenTemplate::Dialogue,
                 UiScreenTemplate::Choice,
                 UiScreenTemplate::Title,
+                UiScreenTemplate::Menu,
+                UiScreenTemplate::Save,
+                UiScreenTemplate::Load,
+                UiScreenTemplate::History,
+                UiScreenTemplate::Settings,
                 UiScreenTemplate::Overlay,
             ] {
                 let label = format!("+ {}", tmpl.label());
@@ -2116,6 +2136,41 @@ fn rebuild_ui_editor_views(
                 vis_val,
             );
             commands.entity(insp_ent).add_child(vis_row);
+
+            if node.kind == UiWidgetKind::Button
+                || node.button_image.is_some()
+                || node.hovered_button_image.is_some()
+                || node.on_click_raw.is_some()
+            {
+                let bi_val = node
+                    .button_image
+                    .as_ref()
+                    .map_or(String::new(), |p| p.raw.clone());
+                let hi_val = node
+                    .hovered_button_image
+                    .as_ref()
+                    .map_or(String::new(), |p| p.raw.clone());
+                let oc_val = node.on_click_raw.clone().unwrap_or_default();
+                let bi_row = spawn_single_field_row(
+                    &mut commands,
+                    "Button Image",
+                    UiFieldKind::ButtonImage,
+                    bi_val,
+                );
+                let hi_row = spawn_single_field_row(
+                    &mut commands,
+                    "Hovered Image",
+                    UiFieldKind::HoveredButtonImage,
+                    hi_val,
+                );
+                let oc_row = spawn_single_field_row(
+                    &mut commands,
+                    "onClick { ... }",
+                    UiFieldKind::OnClick,
+                    oc_val,
+                );
+                commands.entity(insp_ent).add_children(&[bi_row, hi_row, oc_row]);
+            }
 
             // Quick Texture picker chips for Image widgets
             if node.kind == UiWidgetKind::Image {

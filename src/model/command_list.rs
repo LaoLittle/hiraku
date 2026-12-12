@@ -132,6 +132,9 @@ pub enum CommandFields {
         has_else: bool,
     },
     Else,
+    While {
+        condition: String,
+    },
     Wait {
         duration: String,
         unscaled: bool,
@@ -184,25 +187,29 @@ pub enum NewCommandPreset {
     Audio,
     Choice,
     If,
+    While,
     Wait,
     Navigate,
     Call,
     Variable,
+    RawCode,
     Comment,
 }
 
 impl NewCommandPreset {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::Dialogue,
         Self::Background,
         Self::Character,
         Self::Audio,
         Self::Choice,
         Self::If,
+        Self::While,
         Self::Wait,
         Self::Navigate,
         Self::Call,
         Self::Variable,
+        Self::RawCode,
         Self::Comment,
     ];
 
@@ -214,10 +221,12 @@ impl NewCommandPreset {
             Self::Audio => "BGM Audio",
             Self::Choice => "Choice Block",
             Self::If => "If Branch",
+            Self::While => "While Loop",
             Self::Wait => "Wait / Delay",
             Self::Navigate => "Goto Script",
             Self::Call => "Call Script",
             Self::Variable => "Variable",
+            Self::RawCode => "Code Statement",
             Self::Comment => "Comment",
         }
     }
@@ -232,10 +241,12 @@ impl NewCommandPreset {
                 "choice {\n    option(\"Option A\") {\n        \"Narrator\": \"You chose A.\"\n    }\n    option(\"Option B\") {\n        \"Narrator\": \"You chose B.\"\n    }\n}"
             }
             Self::If => "if flag {\n    \"Narrator\": \"Condition matched.\"\n}",
+            Self::While => "while flag {\n    delay().time(100ms).await()\n}",
             Self::Wait => "delay().time(500ms).await()",
             Self::Navigate => "story.goto(\"\")",
             Self::Call => "story.call(\"\")",
             Self::Variable => "let flag = true",
+            Self::RawCode => "printer.clear()",
             Self::Comment => "// Note",
         }
     }
@@ -431,8 +442,8 @@ fn collect_stmt(
                 line: line_idx.line_at(span.start),
                 summary: format!("while {cond_src}"),
                 raw_source: slice(source, span.start..span.end),
-                fields: CommandFields::Raw {
-                    code: slice(source, span.start..span.end),
+                fields: CommandFields::While {
+                    condition: cond_src,
                 },
             });
             for child in &body.statements {
@@ -1372,6 +1383,18 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
             format!("if {cond} {body}")
         }
         CommandFields::Else => source[item.span.clone()].to_string(),
+        CommandFields::While { condition } => {
+            let old = &source[item.span.clone()];
+            let body = find_top_level_open_brace(old)
+                .map(|pos| &old[pos..])
+                .unwrap_or("{}");
+            let cond = if condition.trim().is_empty() {
+                "true"
+            } else {
+                condition.trim()
+            };
+            format!("while {cond} {body}")
+        }
         CommandFields::Wait {
             duration,
             unscaled,
@@ -2847,5 +2870,31 @@ bgm("theme").looped()
                 ..
             } if root_callee == "scene.hideCharacters" && modifiers.len() == 1
         ));
+    }
+
+    #[test]
+    fn parses_and_losslessly_edits_while_condition() {
+        let src = "var solved = false\nwhile !solved {\n    \"Alice\": \"Try again.\"\n}\n";
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none());
+        let while_item = items
+            .iter()
+            .find(|c| matches!(&c.fields, CommandFields::While { .. }))
+            .expect("should parse while statement as CommandFields::While");
+        assert_eq!(
+            while_item.fields,
+            CommandFields::While {
+                condition: "!solved".to_string()
+            }
+        );
+        let edited = apply_command_edit(
+            src,
+            while_item,
+            &CommandFields::While {
+                condition: "true".to_string(),
+            },
+        )
+        .expect("should apply while edit");
+        assert!(edited.contains("while true {\n    \"Alice\": \"Try again.\"\n}"));
     }
 }

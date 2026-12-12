@@ -67,6 +67,7 @@ pub enum UiInsertWidgetKind {
     Image,
     Text,
     Button,
+    ImageButton,
     Column,
     Row,
 }
@@ -76,6 +77,11 @@ pub enum UiScreenTemplate {
     Dialogue,
     Choice,
     Title,
+    Menu,
+    Save,
+    Load,
+    History,
+    Settings,
     Overlay,
 }
 
@@ -85,6 +91,11 @@ impl UiScreenTemplate {
             Self::Dialogue => "ui/dialogue.ui.hks",
             Self::Choice => "ui/choice.ui.hks",
             Self::Title => "ui/title.ui.hks",
+            Self::Menu => "ui/menu.ui.hks",
+            Self::Save => "ui/save.ui.hks",
+            Self::Load => "ui/load.ui.hks",
+            Self::History => "ui/history.ui.hks",
+            Self::Settings => "ui/settings.ui.hks",
             Self::Overlay => "ui/overlay.ui.hks",
         }
     }
@@ -94,6 +105,11 @@ impl UiScreenTemplate {
             Self::Dialogue => "Dialogue",
             Self::Choice => "Choice",
             Self::Title => "Title",
+            Self::Menu => "Menu",
+            Self::Save => "Save",
+            Self::Load => "Load",
+            Self::History => "History",
+            Self::Settings => "Settings",
             Self::Overlay => "Overlay",
         }
     }
@@ -169,6 +185,8 @@ pub struct UiWidgetNode {
     pub background_image: Option<UiExprProp>,
     pub gap: f32,
     pub on_click_raw: Option<String>,
+    pub on_click_span: Option<Range<usize>>,
+    pub on_click_call_span: Option<Range<usize>>,
     pub helper_art: Option<UiHelperArtSpans>,
     /// Resolved logical canvas rectangle `[x, y, width, height]` in project canvas coordinates.
     pub resolved_rect: [f32; 4],
@@ -383,6 +401,8 @@ impl<'a> ParseCtx<'a> {
         let mut background_image: Option<UiExprProp> = None;
         let mut gap: f32 = 0.0;
         let mut on_click_raw: Option<String> = None;
+        let mut on_click_span: Option<Range<usize>> = None;
+        let mut on_click_call_span: Option<Range<usize>> = None;
         let mut helper_art: Option<UiHelperArtSpans> = None;
 
         let mut content_raw: Option<String> = None;
@@ -516,7 +536,15 @@ impl<'a> ParseCtx<'a> {
                 }
                 "onClick" => {
                     if let Some(tb) = m.trailing_block {
-                        on_click_raw = Some(self.slice(tb.span).trim().to_string());
+                        let raw_block = self.slice(tb.span).trim();
+                        let inner = raw_block
+                            .strip_prefix('{')
+                            .and_then(|s| s.strip_suffix('}'))
+                            .unwrap_or(raw_block)
+                            .trim();
+                        on_click_raw = Some(inner.to_string());
+                        on_click_span = Some(tb.span.range());
+                        on_click_call_span = Some(call_span);
                     }
                 }
                 _ => {}
@@ -585,6 +613,8 @@ impl<'a> ParseCtx<'a> {
             background_image,
             gap,
             on_click_raw,
+            on_click_span,
+            on_click_call_span,
             helper_art,
             resolved_rect,
             children: Vec::new(),
@@ -994,6 +1024,75 @@ pub fn update_widget_visible(source: &str, node: &UiWidgetNode, new_expr: &str) 
     }
 }
 
+/// Losslessly update or append `.buttonImage(expr)` on a widget.
+pub fn update_widget_button_image(source: &str, node: &UiWidgetNode, new_expr: &str) -> String {
+    let trimmed = new_expr.trim();
+    if trimmed.is_empty() {
+        if let Some(p) = &node.button_image {
+            return apply_span_replacements(source, vec![(p.call_span.clone(), String::new())]);
+        }
+        return source.to_string();
+    }
+    if let Some(p) = &node.button_image {
+        apply_span_replacements(source, vec![(p.arg_span.clone(), trimmed.to_string())])
+    } else {
+        apply_span_replacements(
+            source,
+            vec![(node.expr_span.end..node.expr_span.end, format!(".buttonImage({trimmed})"))],
+        )
+    }
+}
+
+/// Losslessly update or append `.hoveredButtonImage(expr)` on a widget.
+pub fn update_widget_hovered_button_image(
+    source: &str,
+    node: &UiWidgetNode,
+    new_expr: &str,
+) -> String {
+    let trimmed = new_expr.trim();
+    if trimmed.is_empty() {
+        if let Some(p) = &node.hovered_button_image {
+            return apply_span_replacements(source, vec![(p.call_span.clone(), String::new())]);
+        }
+        return source.to_string();
+    }
+    if let Some(p) = &node.hovered_button_image {
+        apply_span_replacements(source, vec![(p.arg_span.clone(), trimmed.to_string())])
+    } else {
+        apply_span_replacements(
+            source,
+            vec![(
+                node.expr_span.end..node.expr_span.end,
+                format!(".hoveredButtonImage({trimmed})"),
+            )],
+        )
+    }
+}
+
+/// Losslessly update or append `.onClick { body }` on a widget.
+pub fn update_widget_on_click(source: &str, node: &UiWidgetNode, new_body: &str) -> String {
+    let trimmed = new_body.trim();
+    if trimmed.is_empty() {
+        if let Some(cs) = &node.on_click_call_span {
+            return apply_span_replacements(source, vec![(cs.clone(), String::new())]);
+        }
+        return source.to_string();
+    }
+    let body = trimmed
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(trimmed)
+        .trim();
+    if let Some(span) = &node.on_click_span {
+        apply_span_replacements(source, vec![(span.clone(), format!("{{ {body} }}"))])
+    } else {
+        apply_span_replacements(
+            source,
+            vec![(node.expr_span.end..node.expr_span.end, format!(".onClick {{ {body} }}"))],
+        )
+    }
+}
+
 /// Insert a new widget statement cleanly at the end of a container block (or root `canvas`).
 pub fn insert_widget_into_container(
     source: &str,
@@ -1029,6 +1128,12 @@ pub fn insert_widget_into_container(
         UiInsertWidgetKind::Button => {
             format!(
                 "{indent}button {{ text(\"Button\").fontSize(36).color(1, 1, 1, 1) }}.at(.abs({cx}, {cy})).size(.abs(320, 88)).onClick {{ () }}\n"
+            )
+        }
+        UiInsertWidgetKind::ImageButton => {
+            let asset = default_texture.unwrap_or("ui/button");
+            format!(
+                "{indent}button {{ }}.at(.abs({cx}, {cy})).size(.abs(260, 84)).buttonImage(\"{asset}\").hoveredButtonImage(\"{asset}\").onClick {{ () }}\n"
             )
         }
         UiInsertWidgetKind::Column => {
@@ -1203,6 +1308,159 @@ pub fn ui_screen_template(template: UiScreenTemplate, canvas_size: (u32, u32)) -
             f(38.0), p(420.0), q(96.0),
             p(180.0), q(640.0), p(420.0), q(240.0), q(20.0),
         ),
+        UiScreenTemplate::Menu => format!(
+            "import ui.widgets.*\n\n\
+             type Result = Unit\n\n\
+             @ui\n\
+             global fn main(args: .{{}}) -> UiNode {{\n\
+             \x20   canvas {{\n\
+             \x20       column {{\n\
+             \x20           text(\"MENU\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+             \x20           button {{ text(\"Resume\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.16, 0.20, 0.28, 0.92).onClick {{ ui.close(()) }}\n\
+             \x20           button {{ text(\"Save\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.90).onClick {{ ui.open(.save, .{{}}) }}\n\
+             \x20           button {{ text(\"Load\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.90).onClick {{ ui.open(.load, .{{}}) }}\n\
+             \x20           button {{ text(\"History\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.90).enabled(input.history).onClick {{ if input.history {{ ui.open(.history, .{{}}) }}; () }}\n\
+             \x20           button {{ text(\"Settings\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.90).onClick {{ ui.open(.settings, .{{}}) }}\n\
+             \x20           button {{ text(\"Return to Title\").fontSize({}).color(0.96, 0.72, 0.72, 1) }}.size(.abs({}, {})).overlay(0.24, 0.10, 0.12, 0.90).onClick {{ story.goto(\"../startup.hks\", .{{ reset: .session }}) }}\n\
+             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
+             \x20   }}.overlay(0.0, 0.0, 0.0, 0.72).onBack {{ ui.close(()) }}\n\
+             }}\n",
+            f(48.0),
+            f(32.0), p(420.0), q(80.0),
+            f(32.0), p(420.0), q(80.0),
+            f(32.0), p(420.0), q(80.0),
+            f(32.0), p(420.0), q(80.0),
+            f(32.0), p(420.0), q(80.0),
+            f(32.0), p(420.0), q(80.0),
+            p(750.0), q(160.0), p(420.0), q(760.0), q(18.0),
+        ),
+        UiScreenTemplate::Save => format!(
+            "import ui.widgets.*\n\n\
+             type Result = Unit\n\n\
+             fn slotLabel(slot: String, idx: Int) -> String {{\n\
+             \x20   if storage.exists(slot) {{\n\
+             \x20       let d = storage.details(slot)\n\
+             \x20       if d.line != \"\" {{ return \"Slot \" + idx.toString() + \": \" + d.line }}\n\
+             \x20       return \"Slot \" + idx.toString() + \": Saved\"\n\
+             \x20   }}\n\
+             \x20   \"Slot \" + idx.toString() + \" — Empty\"\n\
+             }}\n\n\
+             @ui\n\
+             global fn main(args: .{{}}) -> UiNode {{\n\
+             \x20   canvas {{\n\
+             \x20       column {{\n\
+             \x20           text(\"SAVE DATA\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+             \x20           button {{ text(slotLabel(\"slot_1\", 1)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ storage.save(\"slot_1\") }}\n\
+             \x20           button {{ text(slotLabel(\"slot_2\", 2)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ storage.save(\"slot_2\") }}\n\
+             \x20           button {{ text(slotLabel(\"slot_3\", 3)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ storage.save(\"slot_3\") }}\n\
+             \x20           button {{ text(slotLabel(\"slot_4\", 4)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ storage.save(\"slot_4\") }}\n\
+             \x20           button {{ text(\"Back\").fontSize({}).color(0.92, 0.94, 0.98, 1) }}.size(.abs({}, {})).overlay(0.18, 0.12, 0.14, 0.90).onClick {{ ui.close(()) }}\n\
+             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
+             \x20   }}.overlay(0.03, 0.04, 0.07, 0.88).onBack {{ ui.close(()) }}\n\
+             }}\n",
+            f(48.0),
+            f(30.0), p(1200.0), q(110.0),
+            f(30.0), p(1200.0), q(110.0),
+            f(30.0), p(1200.0), q(110.0),
+            f(30.0), p(1200.0), q(110.0),
+            f(30.0), p(320.0), q(76.0),
+            p(360.0), q(120.0), p(1200.0), q(820.0), q(20.0),
+        ),
+        UiScreenTemplate::Load => format!(
+            "import ui.widgets.*\n\n\
+             type Result = Unit\n\n\
+             fn slotLabel(slot: String, idx: Int) -> String {{\n\
+             \x20   if storage.exists(slot) {{\n\
+             \x20       let d = storage.details(slot)\n\
+             \x20       if d.line != \"\" {{ return \"Slot \" + idx.toString() + \": \" + d.line }}\n\
+             \x20       return \"Slot \" + idx.toString() + \": Saved\"\n\
+             \x20   }}\n\
+             \x20   \"Slot \" + idx.toString() + \" — Empty\"\n\
+             }}\n\n\
+             @ui\n\
+             global fn main(args: .{{}}) -> UiNode {{\n\
+             \x20   canvas {{\n\
+             \x20       column {{\n\
+             \x20           text(\"LOAD DATA\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+             \x20           button {{ text(slotLabel(\"slot_1\", 1)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).enabled(storage.exists(\"slot_1\")).onClick {{ storage.load(\"slot_1\") }}\n\
+             \x20           button {{ text(slotLabel(\"slot_2\", 2)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).enabled(storage.exists(\"slot_2\")).onClick {{ storage.load(\"slot_2\") }}\n\
+             \x20           button {{ text(slotLabel(\"slot_3\", 3)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).enabled(storage.exists(\"slot_3\")).onClick {{ storage.load(\"slot_3\") }}\n\
+             \x20           button {{ text(slotLabel(\"slot_4\", 4)).fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).enabled(storage.exists(\"slot_4\")).onClick {{ storage.load(\"slot_4\") }}\n\
+             \x20           button {{ text(\"Back\").fontSize({}).color(0.92, 0.94, 0.98, 1) }}.size(.abs({}, {})).overlay(0.18, 0.12, 0.14, 0.90).onClick {{ ui.close(()) }}\n\
+             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
+             \x20   }}.overlay(0.03, 0.04, 0.07, 0.88).onBack {{ ui.close(()) }}\n\
+             }}\n",
+            f(48.0),
+            f(30.0), p(1200.0), q(110.0),
+            f(30.0), p(1200.0), q(110.0),
+            f(30.0), p(1200.0), q(110.0),
+            f(30.0), p(1200.0), q(110.0),
+            f(30.0), p(320.0), q(76.0),
+            p(360.0), q(120.0), p(1200.0), q(820.0), q(20.0),
+        ),
+        UiScreenTemplate::History => format!(
+            "import ui.widgets.*\n\n\
+             type Result = Unit\n\n\
+             @ui\n\
+             global fn main(args: .{{}}) -> UiNode {{\n\
+             \x20   let entries = history.entries\n\
+             \x20   let total = count(entries)\n\
+             \x20   var start = total - 5\n\
+             \x20   if start < 0 {{ start = 0 }}\n\
+             \x20   canvas {{\n\
+             \x20       column {{\n\
+             \x20           text(\"BACKLOG\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+             \x20           var i = start\n\
+             \x20           while i < total {{\n\
+             \x20               let e = item(entries, i)\n\
+             \x20               column {{\n\
+             \x20                   text(e.speaker).fontSize({}).color(0.95, 0.76, 0.86, 1.0).visible(e.speaker != \"\")\n\
+             \x20                   text(e.text).fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+             \x20               }}.size(.abs({}, {})).overlay(0.10, 0.12, 0.18, 0.86)\n\
+             \x20               i = i + 1\n\
+             \x20           }}\n\
+             \x20           button {{ text(\"Close\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.18, 0.14, 0.22, 0.92).onClick {{ ui.close(()) }}\n\
+             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
+             \x20   }}.overlay(0.03, 0.04, 0.07, 0.90).onBack {{ ui.close(()) }}\n\
+             }}\n",
+            f(48.0), f(28.0), f(30.0), p(1400.0), q(116.0),
+            f(30.0), p(280.0), q(74.0),
+            p(260.0), q(90.0), p(1400.0), q(880.0), q(16.0),
+        ),
+        UiScreenTemplate::Settings => format!(
+            "import ui.widgets.*\n\n\
+             type Result = Unit\n\n\
+             @ui\n\
+             global fn main(args: .{{}}) -> UiNode {{\n\
+             \x20   canvas {{\n\
+             \x20       column {{\n\
+             \x20           text(\"SETTINGS\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+             \x20           row {{\n\
+             \x20               text(\"BGM Volume\").size(.abs({}, {})).fontSize({}).color(1, 1, 1, 1)\n\
+             \x20               button {{ text(\"Mute\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setBgmVolume(0.0) }}\n\
+             \x20               button {{ text(\"50%\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setBgmVolume(0.5) }}\n\
+             \x20               button {{ text(\"100%\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setBgmVolume(1.0) }}\n\
+             \x20           }}.size(.abs({}, {})).gap({})\n\
+             \x20           row {{\n\
+             \x20               text(\"SFX Volume\").size(.abs({}, {})).fontSize({}).color(1, 1, 1, 1)\n\
+             \x20               button {{ text(\"Mute\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setSfxVolume(0.0) }}\n\
+             \x20               button {{ text(\"50%\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setSfxVolume(0.5) }}\n\
+             \x20               button {{ text(\"100%\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.14, 0.16, 0.22, 0.92).onClick {{ audio.setSfxVolume(1.0) }}\n\
+             \x20           }}.size(.abs({}, {})).gap({})\n\
+             \x20           button {{ text(\"Close\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.18, 0.14, 0.22, 0.92).onClick {{ ui.close(()) }}\n\
+             \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
+             \x20   }}.overlay(0.03, 0.04, 0.07, 0.90).onBack {{ ui.close(()) }}\n\
+             }}\n",
+            f(48.0),
+            p(340.0), q(76.0), f(32.0),
+            f(28.0), p(180.0), q(76.0), f(28.0), p(180.0), q(76.0), f(28.0), p(180.0), q(76.0),
+            p(1000.0), q(84.0), p(16.0),
+            p(340.0), q(76.0), f(32.0),
+            f(28.0), p(180.0), q(76.0), f(28.0), p(180.0), q(76.0), f(28.0), p(180.0), q(76.0),
+            p(1000.0), q(84.0), p(16.0),
+            f(30.0), p(280.0), q(76.0),
+            p(460.0), q(200.0), p(1000.0), q(560.0), q(28.0),
+        ),
         UiScreenTemplate::Overlay => format!(
             "import ui.widgets.*\n\n\
              type Result = Unit\n\n\
@@ -1286,6 +1544,22 @@ mod tests {
         let m3 = parse_ui_document(&swapped2, (1920, 1080));
         assert_eq!(m3.node(img_id3).unwrap().kind, UiWidgetKind::Image);
         assert_eq!(m3.nodes[0].children[0], img_id3, "Image should now be first child of Canvas");
+
+        // Validate all standalone VN UI screen templates compile cleanly with engine
+        for tmpl in [
+            UiScreenTemplate::Dialogue,
+            UiScreenTemplate::Choice,
+            UiScreenTemplate::Title,
+            UiScreenTemplate::Save,
+            UiScreenTemplate::Load,
+            UiScreenTemplate::History,
+            UiScreenTemplate::Settings,
+            UiScreenTemplate::Overlay,
+        ] {
+            let s = ui_screen_template(tmpl, (1920, 1080));
+            let d = hiraku_engine::authoring::check_ui_source(tmpl.default_path(), &s);
+            assert!(d.is_empty(), "{tmpl:?} template failed validation: {d:?}");
+        }
     }
 
 }
