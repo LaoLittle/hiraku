@@ -38,6 +38,10 @@ use crate::model::{
     },
 };
 use crate::theme::{color_to_linear_vec4, colors};
+use crate::ui::multi_window::{
+    DetachPanelButton, DetachPanelIcon, DetachablePanel, PanelWindowQuery,
+    on_toggle_detach_panel_clicked,
+};
 use crate::ui::quick_jump::RenameModalState;
 use crate::ui::toolbar::PreviewLaunchRequest;
 use crate::ui::viewport::ViewportPlaybackState;
@@ -209,6 +213,9 @@ impl Default for GraphCanvasView {
         }
     }
 }
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct NodeGraphPanelRoot;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct GraphViewport;
@@ -593,6 +600,7 @@ pub fn node_graph_panel_scene() -> impl Scene {
             border: UiRect::all(px(1)),
             border_radius: BorderRadius::all(px(6)),
         }
+        NodeGraphPanelRoot
         BackgroundColor({colors::PANEL_BG})
         BorderColor::all(colors::PANEL_BORDER)
         Children [
@@ -686,6 +694,17 @@ pub fn node_graph_panel_scene() -> impl Scene {
                     }
                     Tooltip("Auto-Arrange Graph Layout")
                     on(on_auto_layout_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! {
+                            @{icons::button_icon(Icon::ExternalLink, 13.0)}
+                            DetachPanelIcon(DetachablePanel::NodeGraph)
+                        },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    DetachPanelButton(DetachablePanel::NodeGraph)
+                    Tooltip("Pop Out to Separate OS Window")
+                    on(on_toggle_detach_panel_clicked)
                 ]
             ]
             --
@@ -1003,7 +1022,7 @@ fn on_fit_graph(
 
 fn on_viewport_press(
     press: On<PointerPress>,
-    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    panel_win: PanelWindowQuery,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     mut view: ResMut<GraphCanvasView>,
     mut menu: ResMut<GraphContextMenuState>,
@@ -1019,7 +1038,7 @@ fn on_viewport_press(
         PointerButton::Secondary => {
             view.panning = false;
             view.dragging_node = None;
-            if let Some((local_pos, world_pos)) = cursor_graph_positions(&windows, &q_vp, &view) {
+            if let Some((local_pos, world_pos)) = cursor_graph_positions(&panel_win, &q_vp, &view) {
                 menu.open_at(local_pos, world_pos, ContextMenuTarget::Canvas);
             }
         }
@@ -1032,12 +1051,11 @@ fn on_context_menu_backdrop_press(mut press: On<PointerPress>) {
 }
 
 fn cursor_graph_positions(
-    windows: &Query<&Window, With<bevy::window::PrimaryWindow>>,
+    panel_win: &PanelWindowQuery,
     q_vp: &Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     view: &GraphCanvasView,
 ) -> Option<(Vec2, Vec2)> {
-    let window = windows.single().ok()?;
-    let cursor_logical = window.cursor_position()?;
+    let cursor_logical = panel_win.cursor(DetachablePanel::NodeGraph)?;
     let (vp_computed, vp_tf) = q_vp.single().ok()?;
     let inv = vp_computed.inverse_scale_factor();
     let vp_top_left = (vp_tf.to_scale_angle_translation().2 - vp_computed.size() * 0.5) * inv;
@@ -1050,7 +1068,7 @@ fn on_node_card_press(
     mut press: On<PointerPress>,
     cards: Query<(&GraphNodeCard, &GraphNodeAnim)>,
     keys: Res<ButtonInput<KeyCode>>,
-    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    panel_win: PanelWindowQuery,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     time: Res<Time>,
     mut project: ResMut<EditorProject>,
@@ -1060,7 +1078,7 @@ fn on_node_card_press(
     if press.button == PointerButton::Secondary {
         if let Ok((card, _)) = cards.get(press.event_target()) {
             project.select_graph_node(Some(card.node_id.clone()));
-            if let Some((local_pos, world_pos)) = cursor_graph_positions(&windows, &q_vp, &view) {
+            if let Some((local_pos, world_pos)) = cursor_graph_positions(&panel_win, &q_vp, &view) {
                 if let Some(folder) = &card.folder_name {
                     menu.open_at(
                         local_pos,
@@ -1510,7 +1528,7 @@ fn on_minimap_frame_out(_: On<PointerOut>, mut view: ResMut<GraphCanvasView>) {
 
 fn on_minimap_surface_press(
     mut press: On<PointerPress>,
-    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    panel_win: PanelWindowQuery,
     q_minimap: Query<(&ComputedNode, &UiGlobalTransform), With<GraphMinimapSurface>>,
     q_vp: Query<&ComputedNode, With<GraphViewport>>,
     mut view: ResMut<GraphCanvasView>,
@@ -1519,10 +1537,7 @@ fn on_minimap_surface_press(
     if press.button != PointerButton::Primary {
         return;
     }
-    let Ok(window) = windows.single() else {
-        return;
-    };
-    let Some(cursor_logical) = window.cursor_position() else {
+    let Some(cursor_logical) = panel_win.cursor(DetachablePanel::NodeGraph) else {
         return;
     };
     let Ok((mm_computed, mm_tf)) = q_minimap.single() else {
@@ -1655,7 +1670,7 @@ fn on_port_drag_out(
 fn on_port_drag_press(
     mut press: On<PointerPress>,
     handles: Query<&GraphPortDragHandle>,
-    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    panel_win: PanelWindowQuery,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     mut view: ResMut<GraphCanvasView>,
     mut menu: ResMut<GraphContextMenuState>,
@@ -1679,7 +1694,7 @@ fn on_port_drag_press(
         .single()
         .ok()
         .and_then(|(vp, tf)| {
-            let cursor = windows.single().ok()?.cursor_position()?;
+            let cursor = panel_win.cursor(DetachablePanel::NodeGraph)?;
             let vp_top_left = tf.to_scale_angle_translation().2 - vp.size() * 0.5;
             let inv = vp.inverse_scale_factor();
             let scale = if inv > 0.0 { 1.0 / inv } else { 1.0 };
@@ -1703,7 +1718,7 @@ fn on_port_row_press(
     mut press: On<PointerPress>,
     rows: Query<&GraphPortRowMeta>,
     keys: Res<ButtonInput<KeyCode>>,
-    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    panel_win: PanelWindowQuery,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     mut view: ResMut<GraphCanvasView>,
     mut project: ResMut<EditorProject>,
@@ -1716,8 +1731,7 @@ fn on_port_row_press(
     let alt_held = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
     if press.button == PointerButton::Secondary {
         if let Ok((vp, tf)) = q_vp.single()
-            && let Ok(win) = windows.single()
-            && let Some(cursor) = win.cursor_position()
+            && let Some(cursor) = panel_win.cursor(DetachablePanel::NodeGraph)
         {
             let vp_top_left = tf.to_scale_angle_translation().2 - vp.size() * 0.5;
             let inv = vp.inverse_scale_factor();
@@ -1753,7 +1767,7 @@ fn on_port_row_press(
                 .single()
                 .ok()
                 .and_then(|(vp, tf)| {
-                    let cursor = windows.single().ok()?.cursor_position()?;
+                    let cursor = panel_win.cursor(DetachablePanel::NodeGraph)?;
                     let vp_top_left = tf.to_scale_angle_translation().2 - vp.size() * 0.5;
                     let inv = vp.inverse_scale_factor();
                     let scale = if inv > 0.0 { 1.0 / inv } else { 1.0 };
@@ -1788,7 +1802,7 @@ fn handle_graph_pan_zoom_and_node_drag(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut motion: MessageReader<MouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
-    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    panel_win: PanelWindowQuery,
     parents: Query<&ChildOf>,
     q_vp: Query<(Entity, &ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     mut view: ResMut<GraphCanvasView>,
@@ -1820,8 +1834,7 @@ fn handle_graph_pan_zoom_and_node_drag(
             let vp_top_left = vp_tf.to_scale_angle_translation().2 - vp_size * 0.5;
             let inv = vp_computed.inverse_scale_factor();
             let scale = if inv > 0.0 { 1.0 / inv } else { 1.0 };
-            if let Ok(win) = windows.single()
-                && let Some(cursor_logical) = win.cursor_position()
+            if let Some(cursor_logical) = panel_win.cursor(DetachablePanel::NodeGraph)
             {
                 let cursor_phys = cursor_logical * scale;
                 let local_logical = (cursor_phys - vp_top_left) * inv;
@@ -1974,10 +1987,8 @@ fn handle_graph_pan_zoom_and_node_drag(
     if (new_zoom - old_zoom).abs() > f32::EPSILON {
         let inv = vp_computed.inverse_scale_factor();
         let vp_logical = vp_computed.size() * inv;
-        let anchor = windows
-            .single()
-            .ok()
-            .and_then(|w| w.cursor_position())
+        let anchor = panel_win
+            .cursor(DetachablePanel::NodeGraph)
             .map(|cursor| {
                 let vp_top_left =
                     (vp_tf.to_scale_angle_translation().2 - vp_computed.size() * 0.5) * inv;
@@ -2324,7 +2335,7 @@ fn apply_canvas_transform_and_grid(
 fn animate_playing_node_pulse(
     view_mode: Option<Res<crate::ui::start_screen::AppViewMode>>,
     time: Res<Time>,
-    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    panel_win: PanelWindowQuery,
     mut q_cards: Query<(&GraphNodeCard, &Visibility, &mut BorderColor)>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut last_tick: Local<f32>,
@@ -2332,7 +2343,10 @@ fn animate_playing_node_pulse(
     if view_mode.as_deref() == Some(&crate::ui::start_screen::AppViewMode::Hub) {
         return;
     }
-    let focused = windows.single().is_ok_and(|w| w.focused);
+    let focused = panel_win
+        .window(DetachablePanel::NodeGraph)
+        .is_some_and(|w| w.focused)
+        || panel_win.primary_window().is_some_and(|w| w.focused);
     if !focused {
         return;
     }

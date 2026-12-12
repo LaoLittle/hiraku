@@ -42,6 +42,7 @@ use crate::ui::{
     inspector::InspectorPlugin,
     ui_editor::UiEditorPlugin,
     log_window::LogWindowPlugin,
+    multi_window::MultiWindowPlugin,
     node_graph::StoryGraphPlugin,
     quick_jump::QuickJumpPlugin,
     start_screen::{AppViewMode, HubState, StartScreenPlugin},
@@ -187,6 +188,7 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
                 })
                 .set(WindowPlugin {
                     primary_window: Some(configure_editor_window(window_title, initial_resolution)),
+                    exit_condition: ExitCondition::OnPrimaryClosed,
                     ..default()
                 }),
             FeathersPlugins,
@@ -234,6 +236,7 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
         StoryGraphPlugin,
         InspectorPlugin,
     ))
+    .add_plugins(MultiWindowPlugin)
     .insert_resource(initial_layout)
     .insert_resource(ViewportPlaybackState {
         paused: initial_paused,

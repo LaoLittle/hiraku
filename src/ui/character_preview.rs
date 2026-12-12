@@ -47,6 +47,10 @@ use hiraku_engine::authoring::{
 use crate::ui::file_dialog::{
     FileDialogFilter, FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest,
 };
+use crate::ui::multi_window::{
+    DetachPanelButton, DetachPanelIcon, DetachablePanel, MultiWindowManager,
+    on_toggle_detach_panel_clicked,
+};
 
 use crate::icons::{self, Icon};
 use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
@@ -407,6 +411,9 @@ impl CharacterPreviewState {
 // ---------------------------------------------------------------------------
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct CharactersWorkspaceRoot;
+
+#[derive(Component, Default, Clone, Copy)]
 struct CharLeftScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -531,6 +538,8 @@ pub fn characters_workspace_scene() -> impl Scene {
             column_gap: px(6),
             overflow: Overflow::clip(),
         }
+        CharactersWorkspaceRoot
+        BackgroundColor({colors::WORKSPACE_BG})
         Children [
             // =================================================================
             // Left Pane: Character Roster (+ Import) & Expression / Pose Editor
@@ -729,6 +738,17 @@ pub fn characters_workspace_scene() -> impl Scene {
                         }
                         Tooltip("Reload Character Assets from Disk")
                         on(on_reload_catalog)
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn! {
+                                @{icons::button_icon(Icon::ExternalLink, 12.5)}
+                                DetachPanelIcon(DetachablePanel::Characters)
+                            },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        DetachPanelButton(DetachablePanel::Characters)
+                        Tooltip("Pop Out to Separate OS Window")
+                        on(on_toggle_detach_panel_clicked)
                     ]
                 ]
                 --
@@ -1500,6 +1520,7 @@ fn on_insert_lightbox_snippet(
 fn consume_preview_requests(
     mut requests: MessageReader<PreviewRequest>,
     mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
+    multi_window: Res<MultiWindowManager>,
     mut state: ResMut<CharacterPreviewState>,
 ) {
     for req in requests.read() {
@@ -1520,10 +1541,13 @@ fn consume_preview_requests(
                 character_id,
                 poses,
             } => {
-                *workspace_tab = WorkbenchWorkspaceTab::Characters;
+                if !multi_window.is_detached(DetachablePanel::Characters) {
+                    *workspace_tab = WorkbenchWorkspaceTab::Characters;
+                }
                 state.texture_lightbox_open = false;
                 state.selected_character = Some(character_id.clone());
                 state.selected_poses = poses.clone();
+                state.auto_pose_checked_for = Some(character_id.clone());
                 state.selected_pose_category = "All".to_string();
                 state.pan = Vec2::ZERO;
                 state.fit_to_stage = true;
@@ -1560,6 +1584,7 @@ fn handle_preview_shortcuts(
 
 fn handle_preview_pan_zoom_and_scroll(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
+    multi_window: Res<MultiWindowManager>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut motion: MessageReader<MouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
@@ -1625,7 +1650,9 @@ fn handle_preview_pan_zoom_and_scroll(
         mouse_delta += ev.delta;
     }
 
-    if *workspace_tab != WorkbenchWorkspaceTab::Characters || !mouse_buttons.pressed(MouseButton::Left)
+    let chars_active = *workspace_tab == WorkbenchWorkspaceTab::Characters
+        || multi_window.is_detached(DetachablePanel::Characters);
+    if !chars_active || !mouse_buttons.pressed(MouseButton::Left)
     {
         if state.panning {
             state.panning = false;
@@ -1645,7 +1672,7 @@ fn handle_preview_pan_zoom_and_scroll(
         }
     }
 
-    if *workspace_tab != WorkbenchWorkspaceTab::Characters {
+    if !chars_active {
         wheel.clear();
         return;
     }
@@ -1901,6 +1928,7 @@ struct CharWorkspaceLabels<'w, 's> {
 
 fn sync_characters_workspace_ui(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
+    multi_window: Res<MultiWindowManager>,
     project: Res<EditorProject>,
     mut state: ResMut<CharacterPreviewState>,
     mut images: ResMut<Assets<Image>>,
@@ -1951,14 +1979,16 @@ fn sync_characters_workspace_ui(
         }
     }
 
-    if workspace_tab.is_changed() && *workspace_tab == WorkbenchWorkspaceTab::Characters {
+    let chars_active = *workspace_tab == WorkbenchWorkspaceTab::Characters
+        || multi_window.is_detached(DetachablePanel::Characters);
+    if (workspace_tab.is_changed() || multi_window.is_changed()) && chars_active {
         state.ui_dirty = true;
         if state.composite_handle.is_none() {
             state.render_dirty = true;
         }
     }
 
-    if *workspace_tab != WorkbenchWorkspaceTab::Characters {
+    if !chars_active {
         return;
     }
 

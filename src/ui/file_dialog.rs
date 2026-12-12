@@ -284,6 +284,9 @@ impl FileDialogState {
 pub struct FileDialogBackdrop;
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct FileDialogFrame;
+
+#[derive(Component, Default, Clone, Copy)]
 struct FileDialogTitleText;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -389,6 +392,7 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                 border_radius: BorderRadius::all(px(8)),
                 overflow: Overflow::clip(),
             }
+            FileDialogFrame
             BackgroundColor({colors::PANEL_BG})
             BorderColor::all(colors::GRAPH_NODE_SELECTED_BORDER.with_alpha(0.55))
             Pickable::default()

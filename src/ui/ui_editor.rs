@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 use bevy::{
     asset::RenderAssetUsages,
+    ecs::system::SystemParam,
     feathers::{
         constants::{fonts, size},
         controls::{
@@ -31,7 +32,7 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     text::{EditableText, FontSourceTemplate, TextEdit, TextEditChange},
     ui_widgets::Activate,
-    window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
+    window::{RequestRedraw, SystemCursorIcon},
 };
 use hiraku_engine::authoring::AuthoringPreviewCatalog;
 use hiraku_script::ScriptSource;
@@ -47,6 +48,10 @@ use crate::model::{
     },
 };
 use crate::theme::colors;
+use crate::ui::multi_window::{
+    DetachPanelButton, DetachPanelIcon, DetachablePanel, MultiWindowManager, PanelWindowQuery,
+    on_toggle_detach_panel_clicked,
+};
 use crate::ui::start_screen::AppViewMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +180,9 @@ impl UiEditorState {
 // ---------------------------------------------------------------------------
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct UiEditorWorkspaceRoot;
+
+#[derive(Component, Default, Clone, Copy)]
 struct UiLeftScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -294,6 +302,8 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
             column_gap: px(6),
             overflow: Overflow::clip(),
         }
+        UiEditorWorkspaceRoot
+        BackgroundColor({colors::WORKSPACE_BG})
         Children [
             // LEFT PANE: UI Screens + Hierarchy + Insert Bar
             Node {
@@ -531,6 +541,17 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                         }
                         Tooltip("Toggle Visual Canvas / Raw HKS Code")
                         on(on_toggle_code_mode_clicked)
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn! {
+                                @{icons::button_icon(Icon::ExternalLink, 12.5)}
+                                DetachPanelIcon(DetachablePanel::UiEditor)
+                            },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        DetachPanelButton(DetachablePanel::UiEditor)
+                        Tooltip("Pop Out to Separate OS Window")
+                        on(on_toggle_detach_panel_clicked)
                     ]
                 ]
                 --
@@ -688,10 +709,13 @@ fn collect_ui_doc_paths(project: &EditorProject) -> Vec<String> {
 fn sync_ui_editor_model(
     view_mode: Res<AppViewMode>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
+    multi_window: Res<MultiWindowManager>,
     project: Res<EditorProject>,
     mut state: ResMut<UiEditorState>,
 ) {
-    if *view_mode != AppViewMode::Workbench || *workspace_tab != WorkbenchWorkspaceTab::Ui {
+    let ui_active = *workspace_tab == WorkbenchWorkspaceTab::Ui
+        || multi_window.is_detached(DetachablePanel::UiEditor);
+    if *view_mode != AppViewMode::Workbench || !ui_active {
         return;
     }
 
@@ -907,7 +931,7 @@ fn on_select_widget_row_press(
 fn on_canvas_widget_press(
     mut press: On<PointerPress>,
     q_boxes: Query<&UiCanvasWidgetBox>,
-    windows: Query<&Window, With<PrimaryWindow>>,
+    panel_win: PanelWindowQuery,
     project: Res<EditorProject>,
     mut state: ResMut<UiEditorState>,
 ) {
@@ -925,7 +949,7 @@ fn on_canvas_widget_press(
 
     if let Some(node) = state.model.node(wbox.0).cloned()
         && node.kind != UiWidgetKind::Canvas
-        && let Some(cursor) = windows.single().ok().and_then(Window::cursor_position)
+        && let Some(cursor) = panel_win.cursor(DetachablePanel::UiEditor)
     {
         let parent_rect = state.model.coord_reference_rect(wbox.0, project.canvas_size);
         state.drag = Some(ActiveUiDrag {
@@ -942,7 +966,7 @@ fn on_canvas_widget_press(
 fn on_canvas_resize_press(
     mut press: On<PointerPress>,
     q_handles: Query<&UiCanvasResizeHandle>,
-    windows: Query<&Window, With<PrimaryWindow>>,
+    panel_win: PanelWindowQuery,
     project: Res<EditorProject>,
     mut state: ResMut<UiEditorState>,
 ) {
@@ -954,7 +978,7 @@ fn on_canvas_resize_press(
     };
     press.propagate(false);
     if let Some(node) = state.model.node(handle.0).cloned()
-        && let Some(cursor) = windows.single().ok().and_then(Window::cursor_position)
+        && let Some(cursor) = panel_win.cursor(DetachablePanel::UiEditor)
     {
         let parent_rect = state.model.coord_reference_rect(handle.0, project.canvas_size);
         state.drag = Some(ActiveUiDrag {
@@ -1202,12 +1226,14 @@ fn handle_ui_canvas_drag(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut motion: MessageReader<MouseMotion>,
-    windows: Query<&Window, With<PrimaryWindow>>,
+    panel_win: PanelWindowQuery,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<UiEditorState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if *workspace_tab != WorkbenchWorkspaceTab::Ui {
+    let ui_active = *workspace_tab == WorkbenchWorkspaceTab::Ui
+        || panel_win.multi.is_detached(DetachablePanel::UiEditor);
+    if !ui_active {
         motion.clear();
         state.drag = None;
         return;
@@ -1220,7 +1246,7 @@ fn handle_ui_canvas_drag(
 
     let scale = state.canvas_scale.max(0.05);
     if mouse.pressed(MouseButton::Left) {
-        if moved && let Some(cursor) = windows.single().ok().and_then(Window::cursor_position) {
+        if moved && let Some(cursor) = panel_win.cursor(DetachablePanel::UiEditor) {
             let delta = (cursor - drag.start_cursor) / scale;
             match drag.kind {
                 UiDragKind::Move => {
@@ -1267,6 +1293,7 @@ fn handle_ui_canvas_drag(
 fn handle_ui_editor_scroll(
     view_mode: Res<AppViewMode>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
+    multi_window: Res<MultiWindowManager>,
     mut wheel: MessageReader<MouseWheel>,
     hover_map: Res<HoverMap>,
     parents: Query<&ChildOf>,
@@ -1288,7 +1315,9 @@ fn handle_ui_editor_scroll(
     >,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if *view_mode != AppViewMode::Workbench || *workspace_tab != WorkbenchWorkspaceTab::Ui {
+    let ui_active = *workspace_tab == WorkbenchWorkspaceTab::Ui
+        || multi_window.is_detached(DetachablePanel::UiEditor);
+    if *view_mode != AppViewMode::Workbench || !ui_active {
         wheel.clear();
         return;
     }
@@ -1338,10 +1367,59 @@ fn handle_ui_editor_scroll(
 // Visual Canvas + Hierarchy + Inspector Rebuild
 // ---------------------------------------------------------------------------
 
+#[derive(SystemParam)]
+struct UiEditorHeaderLabels<'w, 's> {
+    header: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<UiCenterHeaderLabel>,
+            Without<UiDiagBadgeLabel>,
+            Without<UiZoomLabel>,
+            Without<UiModeToggleLabel>,
+        ),
+    >,
+    diag: Query<
+        'w,
+        's,
+        (&'static mut Text, &'static mut TextColor),
+        (
+            With<UiDiagBadgeLabel>,
+            Without<UiCenterHeaderLabel>,
+            Without<UiZoomLabel>,
+            Without<UiModeToggleLabel>,
+        ),
+    >,
+    zoom: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<UiZoomLabel>,
+            Without<UiCenterHeaderLabel>,
+            Without<UiDiagBadgeLabel>,
+            Without<UiModeToggleLabel>,
+        ),
+    >,
+    mode: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<UiModeToggleLabel>,
+            Without<UiCenterHeaderLabel>,
+            Without<UiDiagBadgeLabel>,
+            Without<UiZoomLabel>,
+        ),
+    >,
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn rebuild_ui_editor_views(
     view_mode: Res<AppViewMode>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
+    multi_window: Res<MultiWindowManager>,
     project: Res<EditorProject>,
     mut state: ResMut<UiEditorState>,
     mut images: ResMut<Assets<BevyImage>>,
@@ -1350,15 +1428,17 @@ fn rebuild_ui_editor_views(
     q_stage: Query<(Entity, &mut Node), (With<UiCanvasStageRoot>, Without<UiVisualViewport>, Without<UiCodePane>)>,
     q_visual_vp: Query<(&ComputedNode, &mut Node), (With<UiVisualViewport>, Without<UiCanvasStageRoot>, Without<UiCodePane>)>,
     mut q_code_pane: Query<&mut Node, (With<UiCodePane>, Without<UiVisualViewport>, Without<UiCanvasStageRoot>)>,
-    mut q_header: Query<&mut Text, (With<UiCenterHeaderLabel>, Without<UiDiagBadgeLabel>, Without<UiZoomLabel>, Without<UiModeToggleLabel>)>,
-    mut q_diag: Query<(&mut Text, &mut TextColor), (With<UiDiagBadgeLabel>, Without<UiCenterHeaderLabel>, Without<UiZoomLabel>, Without<UiModeToggleLabel>)>,
-    mut q_zoom: Query<&mut Text, (With<UiZoomLabel>, Without<UiCenterHeaderLabel>, Without<UiDiagBadgeLabel>, Without<UiModeToggleLabel>)>,
-    mut q_mode: Query<&mut Text, (With<UiModeToggleLabel>, Without<UiCenterHeaderLabel>, Without<UiDiagBadgeLabel>, Without<UiZoomLabel>)>,
+    mut labels: UiEditorHeaderLabels,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
-    if *view_mode != AppViewMode::Workbench || *workspace_tab != WorkbenchWorkspaceTab::Ui {
+    let ui_active = *workspace_tab == WorkbenchWorkspaceTab::Ui
+        || multi_window.is_detached(DetachablePanel::UiEditor);
+    if *view_mode != AppViewMode::Workbench || !ui_active {
         return;
+    }
+    if multi_window.is_changed() {
+        state.ui_dirty = true;
     }
     if !state.ui_dirty && !state.inspector_dirty {
         return;
@@ -1370,7 +1450,7 @@ fn rebuild_ui_editor_views(
     redraw.write(RequestRedraw);
 
     // Header labels
-    if let Ok(mut hdr) = q_header.single_mut() {
+    if let Ok(mut hdr) = labels.header.single_mut() {
         let doc_label = state
             .active_doc
             .as_deref()
@@ -1380,7 +1460,7 @@ fn rebuild_ui_editor_views(
             project.canvas_size.0, project.canvas_size.1
         );
     }
-    if let Ok((mut diag_txt, mut diag_col)) = q_diag.single_mut() {
+    if let Ok((mut diag_txt, mut diag_col)) = labels.diag.single_mut() {
         let n = state.diagnostics.len();
         if n == 0 {
             diag_txt.0 = "0 issues".to_string();
@@ -1390,14 +1470,14 @@ fn rebuild_ui_editor_views(
             diag_col.0 = colors::ERROR_RED;
         }
     }
-    if let Ok(mut zoom_txt) = q_zoom.single_mut() {
+    if let Ok(mut zoom_txt) = labels.zoom.single_mut() {
         zoom_txt.0 = if (state.zoom - 1.0).abs() < 0.02 {
             "Fit".to_string()
         } else {
             format!("{}%", (state.zoom * 100.0).round() as i32)
         };
     }
-    if let Ok(mut mode_txt) = q_mode.single_mut() {
+    if let Ok(mut mode_txt) = labels.mode.single_mut() {
         mode_txt.0 = if state.code_mode {
             "Visual".to_string()
         } else {

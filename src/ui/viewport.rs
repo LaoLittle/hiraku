@@ -38,6 +38,9 @@ use crate::icons::{self, Icon};
 use crate::layout::{EditorLayoutState, Tooltip};
 use crate::model::EditorProject;
 use crate::theme::colors;
+use crate::ui::multi_window::{
+    DetachPanelButton, DetachPanelIcon, DetachablePanel, on_toggle_detach_panel_clicked,
+};
 use crate::ui::start_screen::AppViewMode;
 use crate::ui::toolbar::PreviewLaunchRequest;
 
@@ -47,6 +50,9 @@ pub struct ViewportPlaybackState {
     pub focused: bool,
     pub hovered: bool,
 }
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct GameViewportPanelRoot;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct GameViewportFrame;
@@ -181,6 +187,7 @@ pub fn viewport_panel_scene() -> impl Scene {
             border_radius: BorderRadius::all(px(6)),
             overflow: Overflow::clip(),
         }
+        GameViewportPanelRoot
         BackgroundColor({colors::PANEL_BG})
         BorderColor::all(colors::PANEL_BORDER)
         Children [
@@ -252,15 +259,34 @@ pub fn viewport_panel_scene() -> impl Scene {
                     ]
                 ]
                 --
-                @FeathersToolButton {
-                    @caption: bsn! {
-                        @{icons::button_icon(Icon::Maximize2, 13.5)}
-                        ViewportExpandIcon
-                    },
-                    @variant: ButtonVariant::Plain,
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
                 }
-                Tooltip("Expand / Restore Viewport")
-                on(on_toggle_expand)
+                Children [
+                    @FeathersToolButton {
+                        @caption: bsn! {
+                            @{icons::button_icon(Icon::ExternalLink, 13.0)}
+                            DetachPanelIcon(DetachablePanel::GameViewport)
+                        },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    DetachPanelButton(DetachablePanel::GameViewport)
+                    Tooltip("Pop Out to Separate OS Window")
+                    on(on_toggle_detach_panel_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! {
+                            @{icons::button_icon(Icon::Maximize2, 13.5)}
+                            ViewportExpandIcon
+                        },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Expand / Restore Viewport")
+                    on(on_toggle_expand)
+                ]
             ]
             --
             // Centered letterboxed live canvas surface

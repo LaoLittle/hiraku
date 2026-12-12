@@ -29,7 +29,12 @@ use crate::model::{AsyncDraftWorker, EditorProject, LayoutPreset};
 use crate::theme::colors;
 use crate::ui::{
     asset_browser, autocomplete, character_preview, command_list, file_dialog, inspector,
-    log_window, node_graph, quick_jump,
+    log_window,
+    multi_window::{
+        DetachPanelButton, DetachablePanel, DetachedTabPlaceholder, MultiWindowManager,
+        PanelWindowQuery, on_dock_panel_clicked,
+    },
+    node_graph, quick_jump,
     start_screen::{self, AppViewMode, HubRootNode, ReturnToHubRequest},
     toolbar, ui_editor, viewport,
 };
@@ -82,6 +87,9 @@ pub enum SplitHandle {
 }
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct EditorRootNode;
+
+#[derive(Component, Default, Clone, Copy)]
 pub struct WorkbenchRootNode;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -113,6 +121,9 @@ pub struct CenterTopViewportSlot;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct CenterBottomGraphSlot;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CenterBothDetachedPlaceholder;
 
 /// Lightweight hover tooltip attached to icon-only buttons.
 #[derive(Component, Clone, Copy, Debug, Default)]
@@ -193,6 +204,37 @@ fn setup_editor_shell(
     commands.insert_resource(EditorCamera(editor_camera));
 
     commands.spawn_scene(editor_root_scene(editor_camera));
+    commands.spawn_scene(floating_tooltip_root_scene(editor_camera));
+}
+
+fn floating_tooltip_root_scene(editor_camera: Entity) -> impl Scene {
+    bsn! {
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            top: px(0),
+            display: Display::None,
+            padding: UiRect::axes(px(7), px(3)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(4)),
+        }
+        UiTargetCamera(editor_camera)
+        ZIndex(220)
+        FloatingTooltipOverlay
+        BackgroundColor({colors::WORKSPACE_BG.with_alpha(0.96)})
+        BorderColor::all(colors::PANEL_BORDER)
+        Pickable::IGNORE
+        Children [
+            Text("")
+            FloatingTooltipLabel
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                font_size: size::COMPACT_FONT,
+            }
+            TextColor({colors::TEXT_PRIMARY})
+            Pickable::IGNORE
+        ]
+    }
 }
 
 fn editor_root_scene(editor_camera: Entity) -> impl Scene {
@@ -205,6 +247,7 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
             align_items: AlignItems::Stretch,
             overflow: Overflow::clip(),
         }
+        EditorRootNode
         UiTargetCamera(editor_camera)
         TabGroup
         ThemeBackgroundColor(tokens::WINDOW_BG)
@@ -381,6 +424,54 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                         Children [
                             @node_graph::node_graph_panel_scene()
                         ]
+                        --
+                        Node {
+                            width: percent(100),
+                            flex_grow: 1.0,
+                            flex_basis: px(0),
+                            min_height: px(0),
+                            display: Display::None,
+                            flex_direction: FlexDirection::Column,
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            row_gap: px(12),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(6)),
+                        }
+                        CenterBothDetachedPlaceholder
+                        BackgroundColor({colors::PANEL_BG})
+                        BorderColor::all(colors::PANEL_BORDER)
+                        Children [
+                            @{icons::icon(Icon::ExternalLink, 24.0, colors::GRAPH_NODE_SELECTED_BORDER)}
+                            --
+                            Text("Game Preview & Story Graph are open in separate OS windows")
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(13.0),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                            --
+                            Node {
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                column_gap: px(8),
+                            }
+                            Children [
+                                @FeathersButton {
+                                    @caption: bsn! { @caption("Dock Game Preview") },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                DetachPanelButton(DetachablePanel::GameViewport)
+                                on(on_dock_panel_clicked)
+                                --
+                                @FeathersButton {
+                                    @caption: bsn! { @caption("Dock Story Graph") },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                DetachPanelButton(DetachablePanel::NodeGraph)
+                                on(on_dock_panel_clicked)
+                            ]
+                        ]
                     ]
                     --
                     // Center | Right vertical drag splitter
@@ -417,6 +508,11 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                 BackgroundColor({colors::WORKSPACE_BG})
                 Children [
                     @character_preview::characters_workspace_scene()
+                    --
+                    @detached_tab_placeholder_scene(
+                        DetachablePanel::Characters,
+                        "Characters is open in a separate OS window",
+                    )
                 ]
                 --
                 // Full-window UI Editor workspace tab (visible when WorkbenchWorkspaceTab::Ui)
@@ -435,6 +531,11 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                 BackgroundColor({colors::WORKSPACE_BG})
                 Children [
                     @ui_editor::ui_editor_workspace_scene()
+                    --
+                    @detached_tab_placeholder_scene(
+                        DetachablePanel::UiEditor,
+                        "UI Editor is open in a separate OS window",
+                    )
                 ]
                 --
                 @character_preview::texture_preview_lightbox_scene()
@@ -523,32 +624,38 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
             --
             // Global in-app File & Directory Dialog (shared across Hub & Workbench)
             @file_dialog::file_dialog_overlay_scene()
+        ]
+    }
+}
+
+fn detached_tab_placeholder_scene(panel: DetachablePanel, message: &'static str) -> impl Scene {
+    bsn! {
+        Node {
+            width: percent(100),
+            height: percent(100),
+            display: Display::None,
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            row_gap: px(12),
+        }
+        DetachedTabPlaceholder(panel)
+        Children [
+            @{icons::icon(Icon::ExternalLink, 26.0, colors::GRAPH_NODE_SELECTED_BORDER)}
             --
-            // Global hover tooltip for icon-only controls (shared across Hub & Workbench)
-            Node {
-                position_type: PositionType::Absolute,
-                left: px(0),
-                top: px(0),
-                display: Display::None,
-                padding: UiRect::axes(px(7), px(3)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
+            Text({message})
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::BOLD),
+                font_size: FontSize::Px(13.5),
             }
-            ZIndex(120)
-            FloatingTooltipOverlay
-            BackgroundColor({colors::WORKSPACE_BG.with_alpha(0.96)})
-            BorderColor::all(colors::PANEL_BORDER)
-            Pickable::IGNORE
-            Children [
-                Text("")
-                FloatingTooltipLabel
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::REGULAR),
-                    font_size: size::COMPACT_FONT,
-                }
-                TextColor({colors::TEXT_PRIMARY})
-                Pickable::IGNORE
-            ]
+            TextColor({colors::TEXT_PRIMARY})
+            --
+            @FeathersButton {
+                @caption: bsn! { @caption("Dock Back Here") },
+                @variant: ButtonVariant::Primary,
+            }
+            DetachPanelButton(panel)
+            on(on_dock_panel_clicked)
         ]
     }
 }
@@ -668,6 +775,7 @@ fn handle_split_handle_drag(
 fn apply_layout_dimensions(
     layout: Res<EditorLayoutState>,
     project: Res<EditorProject>,
+    multi: Res<MultiWindowManager>,
     mut left: Query<
         &mut Node,
         (
@@ -677,6 +785,7 @@ fn apply_layout_dimensions(
             Without<CenterBottomGraphSlot>,
             Without<LeftTopCommandSlot>,
             Without<SplitHandle>,
+            Without<CenterBothDetachedPlaceholder>,
         ),
     >,
     mut left_top: Query<
@@ -688,6 +797,7 @@ fn apply_layout_dimensions(
             Without<CenterTopViewportSlot>,
             Without<CenterBottomGraphSlot>,
             Without<SplitHandle>,
+            Without<CenterBothDetachedPlaceholder>,
         ),
     >,
     mut right: Query<
@@ -699,6 +809,7 @@ fn apply_layout_dimensions(
             Without<CenterBottomGraphSlot>,
             Without<LeftTopCommandSlot>,
             Without<SplitHandle>,
+            Without<CenterBothDetachedPlaceholder>,
         ),
     >,
     mut top: Query<
@@ -710,6 +821,7 @@ fn apply_layout_dimensions(
             Without<CenterBottomGraphSlot>,
             Without<LeftTopCommandSlot>,
             Without<SplitHandle>,
+            Without<CenterBothDetachedPlaceholder>,
         ),
     >,
     mut bottom: Query<
@@ -719,6 +831,19 @@ fn apply_layout_dimensions(
             Without<LeftColumnPane>,
             Without<RightColumnPane>,
             Without<CenterTopViewportSlot>,
+            Without<LeftTopCommandSlot>,
+            Without<SplitHandle>,
+            Without<CenterBothDetachedPlaceholder>,
+        ),
+    >,
+    mut center_placeholder: Query<
+        &mut Node,
+        (
+            With<CenterBothDetachedPlaceholder>,
+            Without<LeftColumnPane>,
+            Without<RightColumnPane>,
+            Without<CenterTopViewportSlot>,
+            Without<CenterBottomGraphSlot>,
             Without<LeftTopCommandSlot>,
             Without<SplitHandle>,
         ),
@@ -731,11 +856,16 @@ fn apply_layout_dimensions(
             Without<CenterTopViewportSlot>,
             Without<CenterBottomGraphSlot>,
             Without<LeftTopCommandSlot>,
+            Without<CenterBothDetachedPlaceholder>,
         ),
     >,
 ) {
-    let maximized = layout.viewport_maximized || project.layout_preset == LayoutPreset::ViewportFocus;
-    let graph_focus = !layout.viewport_maximized && project.layout_preset == LayoutPreset::GraphFocus;
+    let vp_detached = multi.is_detached(DetachablePanel::GameViewport);
+    let graph_detached = multi.is_detached(DetachablePanel::NodeGraph);
+    let maximized =
+        !vp_detached && (layout.viewport_maximized || project.layout_preset == LayoutPreset::ViewportFocus);
+    let graph_focus =
+        !graph_detached && !layout.viewport_maximized && project.layout_preset == LayoutPreset::GraphFocus;
 
     if let Ok(mut node) = left.single_mut() {
         let d = if maximized { Display::None } else { Display::Flex };
@@ -764,8 +894,12 @@ fn apply_layout_dimensions(
         }
     }
     if let Ok(mut node) = top.single_mut() {
-        let d = if graph_focus { Display::None } else { Display::Flex };
-        let h = if maximized {
+        let d = if graph_focus || vp_detached {
+            Display::None
+        } else {
+            Display::Flex
+        };
+        let h = if maximized || graph_detached {
             percent(100.0)
         } else {
             percent(layout.viewport_ratio * 100.0)
@@ -778,7 +912,21 @@ fn apply_layout_dimensions(
         }
     }
     if let Ok(mut node) = bottom.single_mut() {
-        let d = if maximized { Display::None } else { Display::Flex };
+        let d = if maximized || graph_detached {
+            Display::None
+        } else {
+            Display::Flex
+        };
+        if node.display != d {
+            node.display = d;
+        }
+    }
+    if let Ok(mut node) = center_placeholder.single_mut() {
+        let d = if vp_detached && graph_detached {
+            Display::Flex
+        } else {
+            Display::None
+        };
         if node.display != d {
             node.display = d;
         }
@@ -789,7 +937,11 @@ fn apply_layout_dimensions(
                 if maximized { Display::None } else { Display::Flex }
             }
             SplitHandle::CenterHorizontal => {
-                if maximized || graph_focus { Display::None } else { Display::Flex }
+                if maximized || graph_focus || vp_detached || graph_detached {
+                    Display::None
+                } else {
+                    Display::Flex
+                }
             }
         };
         if node.display != d {
@@ -1074,10 +1226,12 @@ fn sync_unsaved_leave_modal(
     }
 }
 
-/// Ensures any Bevy Feathers popup/dialog spawned at UI root gets `UiTargetCamera(editor_camera)`
-/// so it renders on the main window instead of Hiraku's offscreen `IsDefaultUiCamera`.
+/// Ensures any Bevy Feathers popup/dialog spawned at UI root gets `UiTargetCamera`
+/// targeting the currently active editor OS window instead of Hiraku's offscreen `IsDefaultUiCamera`.
 fn attach_editor_ui_camera(
     editor_camera: Option<Res<EditorCamera>>,
+    multi: Res<MultiWindowManager>,
+    windows: Query<(Entity, &Window)>,
     popups: Query<
         Entity,
         (
@@ -1094,16 +1248,19 @@ fn attach_editor_ui_camera(
     let Some(camera) = editor_camera else {
         return;
     };
+    let target_cam = multi.active_camera(&windows, camera.0);
     for entity in &popups {
-        commands.entity(entity).insert(UiTargetCamera(camera.0));
+        commands.entity(entity).insert(UiTargetCamera(target_cam));
     }
 }
 
-/// Appends `FontSource::system_ui()` as a fallback on every Editor UI `TextFont`
-/// so Latin text keeps Bevy Feathers' FiraSans/FiraMono while CJK script text renders crisply.
+/// Appends `FontSource::system_ui()` as a fallback on every Editor UI `TextFont` across the
+/// primary window and all popped-out secondary OS windows so Latin text keeps Bevy Feathers'
+/// FiraSans/FiraMono while CJK script text renders crisply.
 /// Skips `LucideIconGlyph` entities so Private Use Area icon codepoints stay strictly on Lucide.
 fn attach_editor_cjk_fallback_fonts(
     editor_camera: Option<Res<EditorCamera>>,
+    multi: Res<MultiWindowManager>,
     mut fonts: Query<
         (&ComputedUiTargetCamera, &mut TextFont),
         (
@@ -1118,7 +1275,7 @@ fn attach_editor_cjk_fallback_fonts(
     };
     let mut updated = false;
     for (target_cam, mut text_font) in &mut fonts {
-        if target_cam.get() != Some(camera.0) {
+        if !multi.is_editor_camera(target_cam.get(), camera.0) {
             continue;
         }
         if matches!(text_font.font, FontSource::Handle(_)) {
@@ -1133,34 +1290,45 @@ fn attach_editor_cjk_fallback_fonts(
 }
 
 fn update_hover_tooltip(
+    editor_camera: Option<Res<EditorCamera>>,
     hover_map: Res<HoverMap>,
     parents: Query<&ChildOf>,
-    tooltips: Query<&Tooltip>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    mut q_overlay: Query<&mut Node, With<FloatingTooltipOverlay>>,
+    tooltips: Query<(&Tooltip, Option<&ComputedUiTargetCamera>)>,
+    panel_win: PanelWindowQuery,
+    mut q_overlay: Query<(&mut Node, &mut UiTargetCamera), With<FloatingTooltipOverlay>>,
     mut q_label: Query<&mut Text, With<FloatingTooltipLabel>>,
 ) {
-    let Ok(mut node) = q_overlay.single_mut() else {
+    let Some(primary_cam) = editor_camera.map(|c| c.0) else {
+        return;
+    };
+    let Ok((mut node, mut overlay_cam)) = q_overlay.single_mut() else {
         return;
     };
     let hovered_tip = hover_map.values().find_map(|map| {
         map.keys().find_map(|&ent| {
-            if let Ok(tip) = tooltips.get(ent) {
-                return Some(tip.0);
+            if let Ok((tip, cam)) = tooltips.get(ent) {
+                return Some((tip.0, cam.and_then(|c| c.get())));
             }
-            parents
-                .iter_ancestors(ent)
-                .find_map(|anc| tooltips.get(anc).ok().map(|t| t.0))
+            parents.iter_ancestors(ent).find_map(|anc| {
+                tooltips
+                    .get(anc)
+                    .ok()
+                    .map(|(t, cam)| (t.0, cam.and_then(|c| c.get())))
+            })
         })
     });
 
-    let Some(tip_text) = hovered_tip else {
+    let Some((tip_text, hovered_cam)) = hovered_tip else {
         if node.display != Display::None {
             node.display = Display::None;
         }
         return;
     };
-    let Ok(window) = windows.single() else {
+    let target_cam = hovered_cam.unwrap_or(primary_cam);
+    if overlay_cam.0 != target_cam {
+        overlay_cam.0 = target_cam;
+    }
+    let Some(window) = panel_win.window_for_camera(Some(target_cam), primary_cam) else {
         return;
     };
     let Some(cursor) = window.cursor_position() else {

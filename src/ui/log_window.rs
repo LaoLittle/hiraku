@@ -20,6 +20,10 @@ use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{EditorProject, LogLevel};
 use crate::theme::colors;
+use crate::ui::multi_window::{
+    DetachPanelButton, DetachPanelIcon, DetachablePanel, MultiWindowManager,
+    on_toggle_detach_panel_clicked,
+};
 
 const LOG_WINDOW_W: f32 = 540.0;
 const LOG_WINDOW_H: f32 = 340.0;
@@ -192,6 +196,17 @@ pub fn log_window_overlay_scene() -> impl Scene {
                     on(on_clear_logs)
                     --
                     @FeathersToolButton {
+                        @caption: bsn! {
+                            @{icons::button_icon(Icon::ExternalLink, 13.0)}
+                            DetachPanelIcon(DetachablePanel::EditorLog)
+                        },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    DetachPanelButton(DetachablePanel::EditorLog)
+                    Tooltip("Pop Out to Separate OS Window")
+                    on(on_toggle_detach_panel_clicked)
+                    --
+                    @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::X, 13.5)} },
                         @variant: ButtonVariant::Plain,
                     }
@@ -294,6 +309,7 @@ fn handle_log_window_shortcuts(
 
 fn handle_log_window_drag_and_scroll(
     project: Res<EditorProject>,
+    multi_window: Res<MultiWindowManager>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut motion: MessageReader<MouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
@@ -315,7 +331,10 @@ fn handle_log_window_drag_and_scroll(
         mouse_delta += ev.delta;
     }
 
-    if !project.log_window_open || !mouse_buttons.pressed(MouseButton::Left) {
+    if !project.log_window_open
+        || !mouse_buttons.pressed(MouseButton::Left)
+        || multi_window.is_detached(DetachablePanel::EditorLog)
+    {
         if state.dragging {
             state.dragging = false;
             if let Ok(mut cursor) = q_header.single_mut() {

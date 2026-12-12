@@ -927,12 +927,23 @@ fn query_editor_state(world: &mut World) -> Value {
         .next()
         .map(|w| [w.width(), w.height()])
         .unwrap_or([0.0, 0.0]);
+    let window_count = world.query::<&Window>().iter(world).count();
+    let detached_panels: Vec<String> = world
+        .get_resource::<crate::ui::multi_window::MultiWindowManager>()
+        .map(|m| {
+            let mut v: Vec<String> = m.detached.keys().map(|k| format!("{k:?}")).collect();
+            v.sort();
+            v
+        })
+        .unwrap_or_default();
 
     json!({
         "ok": true,
         "view_mode": view_mode,
         "workspace_tab": workspace_tab,
         "window_size": window_size,
+        "window_count": window_count,
+        "detached_panels": detached_panels,
         "project_name": project_name,
         "workspace_root": workspace_root,
         "active_script": active_script,
