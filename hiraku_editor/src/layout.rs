@@ -19,12 +19,17 @@ use bevy::{
     input_focus::tab_navigation::TabGroup,
     picking::{cursor::EntityCursor, hover::HoverMap},
     prelude::*,
-    text::{FontSource, FontSourceTemplate},
+    text::FontSourceTemplate,
     ui_widgets::Activate,
-    window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
+    window::{PrimaryWindow, SystemCursorIcon},
 };
 
-use crate::icons::{self, Icon, LucideIconGlyph};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::{text::FontSource, window::RequestRedraw};
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::icons::LucideIconGlyph;
+use crate::icons::{self, Icon};
 use crate::model::{AsyncDraftWorker, EditorProject, LayoutPreset};
 use crate::theme::colors;
 use crate::ui::{
@@ -172,7 +177,6 @@ impl Plugin for EditorLayoutPlugin {
                     sync_app_view_mode_visibility,
                     sync_workspace_tab_visibility,
                     attach_editor_ui_camera,
-                    attach_editor_cjk_fallback_fonts,
                     handle_split_handle_drag,
                     apply_layout_dimensions,
                     persist_editor_metadata_debounced,
@@ -182,6 +186,8 @@ impl Plugin for EditorLayoutPlugin {
                     update_hover_tooltip,
                 ),
             );
+        #[cfg(not(target_arch = "wasm32"))]
+        app.add_systems(Update, attach_editor_cjk_fallback_fonts);
     }
 }
 
@@ -1258,6 +1264,8 @@ fn attach_editor_ui_camera(
 /// primary window and all popped-out secondary OS windows so Latin text keeps Bevy Feathers'
 /// FiraSans/FiraMono while CJK script text renders crisply.
 /// Skips `LucideIconGlyph` entities so Private Use Area icon codepoints stay strictly on Lucide.
+/// Disabled on `wasm32` where `system_font_discovery` is unavailable.
+#[cfg(not(target_arch = "wasm32"))]
 fn attach_editor_cjk_fallback_fonts(
     editor_camera: Option<Res<EditorCamera>>,
     multi: Res<MultiWindowManager>,

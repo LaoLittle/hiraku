@@ -279,8 +279,7 @@ impl Plugin for InspectorPlugin {
             .add_systems(
                 Update,
                 (
-                    rebuild_inspector_on_change,
-                    seed_initial_text_inputs,
+                    (rebuild_inspector_on_change, seed_initial_text_inputs).chain(),
                     handle_inspector_scroll,
                     dismiss_dropdown_on_context_or_input,
                     rebuild_dropdown_overlay_on_change,
@@ -2367,17 +2366,31 @@ fn spawn_bool_field(
             ]
         })
         .id();
-    // Apply initial `Checked` state on the checkbox child.
-    if checked {
-        commands.queue(move |world: &mut World| {
-            let checkbox_ent = world
-                .get::<Children>(row)
-                .and_then(|children| children.first().copied());
-            if let Some(ent) = checkbox_ent {
+    // Apply initial `Checked` state on the checkbox child, and immediately hide the
+    // checkmark child when unchecked so it never flashes visible for 1 frame before
+    // `bevy_feathers`'s `PreUpdate` checkbox style system runs.
+    commands.queue(move |world: &mut World| {
+        let checkbox_ent = world
+            .get::<Children>(row)
+            .and_then(|children| children.first().copied());
+        if let Some(ent) = checkbox_ent {
+            if checked {
                 world.entity_mut(ent).insert(Checked);
+            } else {
+                let mark_ent = world
+                    .get::<Children>(ent)
+                    .and_then(|children| children.first().copied())
+                    .and_then(|outline| {
+                        world
+                            .get::<Children>(outline)
+                            .and_then(|children| children.first().copied())
+                    });
+                if let Some(mark) = mark_ent {
+                    world.entity_mut(mark).insert(Visibility::Hidden);
+                }
             }
-        });
-    }
+        }
+    });
     commands.entity(parent).add_child(row);
 }
 

@@ -276,16 +276,38 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
     app.add_systems(Startup, move || {
         bevy::log::info!("{startup_summary}");
     });
+    app.add_systems(Startup, preload_editor_fonts);
 
     #[cfg(target_arch = "wasm32")]
-    app.add_systems(PostUpdate, remap_generic_fonts_for_web);
+    app.add_systems(
+        PostUpdate,
+        remap_generic_fonts_for_web
+            .after(bevy::app::PropagateSet::<TextFont>::default())
+            .before(bevy::ui::UiSystems::Content),
+    );
 
     app
 }
 
+/// Keeps strong handles to all bundled editor UI fonts alive from startup so switching
+/// panels or commands never triggers a 1-frame lazy font load flash.
+#[derive(Resource)]
+struct PreloadedEditorFonts(#[allow(dead_code)] Vec<Handle<Font>>);
+
+fn preload_editor_fonts(mut commands: Commands, asset_server: Res<AssetServer>) {
+    use bevy::feathers::constants::fonts;
+    commands.insert_resource(PreloadedEditorFonts(vec![
+        asset_server.load(fonts::REGULAR),
+        asset_server.load(fonts::BOLD),
+        asset_server.load(fonts::MONO),
+        asset_server.load(icons::LUCIDE_FONT),
+    ]));
+}
+
 /// On `wasm32`, `system_font_discovery` is unavailable, so generic system fonts (`SystemUi`,
 /// `SansSerif`, `Monospace`, etc.) would fail to render. Remap any newly spawned or mutated
-/// `TextFont` using a generic family to Bevy Feathers' bundled FiraSans/FiraMono handles.
+/// `TextFont` using a generic family to Bevy Feathers' bundled FiraSans/FiraMono handles,
+/// while preserving any explicit `FontSource::Handle(_)` entries (including inside `List`).
 #[cfg(target_arch = "wasm32")]
 fn remap_generic_fonts_for_web(
     asset_server: Res<AssetServer>,
@@ -294,20 +316,40 @@ fn remap_generic_fonts_for_web(
     mut q_fonts: Query<&mut TextFont, Changed<TextFont>>,
 ) {
     use bevy::{feathers::constants::fonts, text::FontSource};
+    let mut load_mono = || {
+        mono.get_or_insert_with(|| asset_server.load(fonts::MONO))
+            .clone()
+    };
+    let mut load_regular = || {
+        regular
+            .get_or_insert_with(|| asset_server.load(fonts::REGULAR))
+            .clone()
+    };
     for mut tf in &mut q_fonts {
-        if matches!(tf.font, FontSource::Handle(_)) {
-            continue;
-        }
-        if tf.font == FontSource::monospace() || tf.font == FontSource::ui_monospace() {
-            let handle = mono
-                .get_or_insert_with(|| asset_server.load(fonts::MONO))
-                .clone();
-            tf.font = FontSource::Handle(handle);
-        } else {
-            let handle = regular
-                .get_or_insert_with(|| asset_server.load(fonts::REGULAR))
-                .clone();
-            tf.font = FontSource::Handle(handle);
+        match &tf.font {
+            FontSource::Handle(_) => continue,
+            FontSource::List(list) => {
+                if let Some(first_handle) = list
+                    .iter()
+                    .find(|src| matches!(src, FontSource::Handle(_)))
+                    .cloned()
+                {
+                    tf.font = first_handle;
+                } else if list
+                    .iter()
+                    .any(|src| *src == FontSource::monospace() || *src == FontSource::ui_monospace())
+                {
+                    tf.font = FontSource::Handle(load_mono());
+                } else {
+                    tf.font = FontSource::Handle(load_regular());
+                }
+            }
+            src if *src == FontSource::monospace() || *src == FontSource::ui_monospace() => {
+                tf.font = FontSource::Handle(load_mono());
+            }
+            _ => {
+                tf.font = FontSource::Handle(load_regular());
+            }
         }
     }
 }

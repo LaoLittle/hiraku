@@ -4,9 +4,16 @@ use futures_channel::oneshot;
 use js_sys::{Array, Reflect, Uint8Array};
 use serde::Serialize;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-use web_sys::{ErrorEvent, MessageEvent, Worker};
+use web_sys::{Event, MessageEvent, Worker};
 
-use super::protocol::{Job, Reply, Request, Response, MAX_TRANSFER_BYTES, VERSION};
+use super::protocol::{Job, Reply, Response, MAX_TRANSFER_BYTES, VERSION};
+
+#[derive(Serialize)]
+struct RequestRef<'a> {
+    protocol: u16,
+    id: u32,
+    job: &'a Job,
+}
 
 const MAX_IN_FLIGHT: usize = 32;
 const TIMEOUT_MS: u32 = 120_000;
@@ -14,6 +21,7 @@ const TIMEOUT_MS: u32 = 120_000;
 struct Pending {
     sender: oneshot::Sender<Result<Reply, String>>,
     message: Option<(JsValue, Array)>,
+    fallback: Option<Job>,
     transfer_bytes: usize,
     _timeout: gloo_timers::callback::Timeout,
 }
@@ -33,7 +41,7 @@ struct Pool {
     worker: Worker,
     state: Shared,
     _message: Closure<dyn FnMut(MessageEvent)>,
-    _error: Closure<dyn FnMut(ErrorEvent)>,
+    _error: Closure<dyn FnMut(Event)>,
     _message_error: Closure<dyn FnMut(MessageEvent)>,
 }
 
@@ -50,6 +58,7 @@ thread_local! {
     static POOL: RefCell<Option<Pool>> = const { RefCell::new(None) };
     static DECODE_POOL: RefCell<Option<Pool>> = const { RefCell::new(None) };
     static SESSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static WORKER_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // A slow snapshot must not leave all PNGs behind it in the worker's FIFO.
@@ -100,6 +109,24 @@ fn fail(state: &Shared, reason: String) {
     CAPACITY_CHANGED.notify(usize::MAX);
 }
 
+fn fallback_unavailable(state: &Shared) {
+    WORKER_UNAVAILABLE.with(|flag| flag.set(true));
+    let jobs = {
+        let mut state = state.borrow_mut();
+        state.fault = Some("storage worker script unavailable".into());
+        state.transfer_bytes = 0;
+        std::mem::take(&mut state.jobs)
+    };
+    for (_, pending) in jobs {
+        let result = match pending.fallback {
+            Some(job) => super::process(job),
+            None => Err("storage worker script unavailable".into()),
+        };
+        let _ = pending.sender.send(result);
+    }
+    CAPACITY_CHANGED.notify(usize::MAX);
+}
+
 impl Pool {
     fn new() -> Result<Self, String> {
         // The SDK loader is a normal same-origin script: no blob: CSP exception,
@@ -125,6 +152,7 @@ impl Pool {
                     state.ready = true;
                     state.jobs.values_mut().find_map(|pending| {
                         let (message, transfer) = pending.message.take()?;
+                        pending.fallback = None;
                         callback_worker.post_message_with_transfer(&message, &transfer).err()
                     })
                 };
@@ -148,8 +176,22 @@ impl Pool {
         });
         worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         let callback_state = state.clone();
-        let on_error = Closure::<dyn FnMut(ErrorEvent)>::new(move |event: ErrorEvent| {
-            fail(&callback_state, format!("storage worker failed: {}", event.message()));
+        let on_error = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+            // A failed Worker script load (e.g. HTTP 404 when `storage-worker.js` is not
+            // deployed alongside the page) dispatches a plain `Event` whose `.message` is
+            // `undefined`, not an `ErrorEvent` with a string message. Read `.message`
+            // defensively so wasm-bindgen never throws `TypeError: reading 'length'`.
+            let detail = Reflect::get(event.as_ref(), &"message".into())
+                .ok()
+                .and_then(|value| value.as_string())
+                .filter(|msg| !msg.is_empty());
+            let not_ready = !callback_state.borrow().ready;
+            if not_ready && detail.is_none() {
+                fallback_unavailable(&callback_state);
+            } else {
+                let reason = detail.unwrap_or_else(|| "worker error".into());
+                fail(&callback_state, format!("storage worker failed: {reason}"));
+            }
         });
         worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
         let callback_state = state.clone();
@@ -171,10 +213,10 @@ fn buffer(value: JsValue, transfer: &Array) -> Result<(), String> {
     Ok(())
 }
 
-fn input_transfer(request: &Request, wire: &JsValue) -> Result<Array, String> {
+fn input_transfer(job: &Job, wire: &JsValue) -> Result<Array, String> {
     let payload = field(&field(wire, "job")?, "payload")?;
     let transfer = Array::new();
-    match &request.job {
+    match job {
         Job::Preview(_) => buffer(field(&payload, "bytes")?, &transfer)?,
         Job::Decode(_) | Job::InspectIndex(_) | Job::ValidateSnapshot(_) => buffer(payload, &transfer)?,
         Job::Save { image, .. } => {
@@ -203,12 +245,12 @@ fn submit(job: Job) -> Result<oneshot::Receiver<Result<Reply, String>>, String> 
             state.next_id = state.next_id.checked_add(1).ok_or("storage worker request IDs exhausted")?;
             (state.next_id, state.ready)
         };
-        let request = Request { protocol: VERSION, id, job };
+        let request = RequestRef { protocol: VERSION, id, job: &job };
         // BigInt is required for exact UInt/Duration/seed values. JSON and JS
         // Number are not an admissible transport for frozen VM state.
         let serializer = serde_wasm_bindgen::Serializer::new().serialize_large_number_types_as_bigints(true);
         let wire = request.serialize(&serializer).map_err(|error| error.to_string())?;
-        let transfer = input_transfer(&request, &wire)?;
+        let transfer = input_transfer(&job, &wire)?;
         let (sender, receiver) = oneshot::channel();
         let timeout = gloo_timers::callback::Timeout::new(TIMEOUT_MS, move || {
             lane.pool().with(|pool| {
@@ -219,10 +261,14 @@ fn submit(job: Job) -> Result<oneshot::Receiver<Result<Reply, String>>, String> 
                 }
             });
         });
-        let (queued, immediate) = if ready { (None, Some((wire, transfer))) } else { (Some((wire, transfer)), None) };
+        let (queued, immediate, fallback) = if ready {
+            (None, Some((wire, transfer)), None)
+        } else {
+            (Some((wire, transfer)), None, Some(job))
+        };
         {
             let mut state = pool.state.borrow_mut();
-            state.jobs.insert(id, Pending { sender, message: queued, transfer_bytes, _timeout: timeout });
+            state.jobs.insert(id, Pending { sender, message: queued, fallback, transfer_bytes, _timeout: timeout });
             state.transfer_bytes += transfer_bytes;
         }
         if let Some((wire, transfer)) = immediate
@@ -235,12 +281,16 @@ fn submit(job: Job) -> Result<oneshot::Receiver<Result<Reply, String>>, String> 
 }
 
 pub(super) async fn run(job: Job) -> Result<Reply, String> {
+    if WORKER_UNAVAILABLE.with(std::cell::Cell::get) {
+        return super::process(job);
+    }
     let receiver = submit(job)?;
     receiver.await.map_err(|_| "storage worker reply channel closed".to_owned())?
 }
 
 pub(super) fn shutdown() {
     SESSION.with(|session| session.set(session.get().checked_add(1).expect("storage session exhausted")));
+    WORKER_UNAVAILABLE.with(|flag| flag.set(false));
     for lane in [ReadLane::Snapshot, ReadLane::Thumbnail] {
         lane.pool().with_borrow_mut(|pool| {
             if let Some(pool) = pool.take() { fail(&pool.state, "storage runtime is shutting down".into()); }

@@ -136,6 +136,30 @@ struct CommandRowButton {
     command_index: usize,
     selected: bool,
     playing: bool,
+    is_invalid_await: bool,
+}
+
+#[derive(Component, Clone, Copy, Default)]
+struct CommandRowLineLabel {
+    command_index: usize,
+    line: usize,
+}
+
+#[derive(Component, Clone, Copy)]
+struct CommandRowIndentGuide {
+    command_index: usize,
+    level: usize,
+    owner_kind: CommandKind,
+}
+
+impl Default for CommandRowIndentGuide {
+    fn default() -> Self {
+        Self {
+            command_index: 0,
+            level: 0,
+            owner_kind: CommandKind::ControlFlow,
+        }
+    }
 }
 
 #[derive(Component, Clone, Copy, Default)]
@@ -184,6 +208,7 @@ const VIRTUAL_BUCKET_ROWS: usize = 16;
 #[derive(Resource, Default)]
 struct CommandListSyncState {
     last_revision: u64,
+    last_content_revision: u64,
     last_playing_cmd: Option<usize>,
     last_window_bucket: usize,
     last_active_tab: Option<String>,
@@ -194,6 +219,7 @@ struct CommandListSyncState {
     pending_tab_scroll_frames: u8,
     declarations_expanded: bool,
     last_declarations_expanded: bool,
+    last_effective_decl_expanded: bool,
     last_expand_all_ifs: bool,
     last_selected_graph_node: Option<String>,
     cached_metrics_valid: bool,
@@ -754,7 +780,7 @@ fn ensure_cached_blocks<'a>(
     sync: &'a mut CommandListSyncState,
 ) -> &'a [ScriptBlockSpan] {
     if sync.cached_blocks_valid
-        && sync.cached_blocks_revision == project.revision
+        && sync.cached_blocks_revision == project.content_revision
         && sync.cached_blocks_expand_ifs == project.expand_all_if_blocks
         && sync.cached_blocks_tab == project.active_tab
     {
@@ -770,7 +796,7 @@ fn ensure_cached_blocks<'a>(
         _ => Vec::new(),
     };
     sync.cached_blocks_valid = true;
-    sync.cached_blocks_revision = project.revision;
+    sync.cached_blocks_revision = project.content_revision;
     sync.cached_blocks_expand_ifs = project.expand_all_if_blocks;
     sync.cached_blocks_tab = project.active_tab.clone();
     &sync.cached_blocks
@@ -2150,13 +2176,25 @@ fn active_list_metrics(
     }
 }
 
+fn effective_declarations_expanded(project: &EditorProject, declarations_expanded: bool) -> bool {
+    declarations_expanded
+        || project.active_doc().is_some_and(|doc| {
+            leading_declaration_range(&doc.commands).is_some_and(|(s, e, _)| {
+                project
+                    .selected_command
+                    .is_some_and(|sel| sel >= s && sel < e)
+            })
+        })
+}
+
 fn cached_active_list_metrics(
     project: &EditorProject,
     sync: &mut CommandListSyncState,
 ) -> (usize, f32, f32) {
+    let eff_decl = effective_declarations_expanded(project, sync.declarations_expanded);
     if sync.cached_metrics_valid
-        && sync.cached_metrics_revision == project.revision
-        && sync.cached_metrics_decl_expanded == sync.declarations_expanded
+        && sync.cached_metrics_revision == project.content_revision
+        && sync.cached_metrics_decl_expanded == eff_decl
         && sync.cached_metrics_expand_ifs == project.expand_all_if_blocks
     {
         return sync.cached_metrics;
@@ -2164,8 +2202,8 @@ fn cached_active_list_metrics(
     let blocks = ensure_cached_blocks(project, sync).to_vec();
     let metrics = active_list_metrics(project, &blocks, sync.declarations_expanded);
     sync.cached_metrics_valid = true;
-    sync.cached_metrics_revision = project.revision;
-    sync.cached_metrics_decl_expanded = sync.declarations_expanded;
+    sync.cached_metrics_revision = project.content_revision;
+    sync.cached_metrics_decl_expanded = eff_decl;
     sync.cached_metrics_expand_ifs = project.expand_all_if_blocks;
     sync.cached_metrics = metrics;
     metrics
@@ -2455,6 +2493,7 @@ fn cull_offscreen_command_rows(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn rebuild_command_list_on_change(
     mut project: ResMut<EditorProject>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
@@ -2462,7 +2501,19 @@ fn rebuild_command_list_on_change(
     q_tabs: Query<Entity, With<ScriptTabBarContainer>>,
     mut q_scroll: Query<(&ComputedNode, &mut ScrollPosition), With<CommandListScrollArea>>,
     q_body: Query<Entity, With<CommandListBody>>,
-    mut q_mode_icon: Query<&mut Text, With<ViewModeToggleIcon>>,
+    mut q_mode_icon: Query<&mut Text, (With<ViewModeToggleIcon>, Without<CommandRowLineLabel>)>,
+    mut q_row_buttons: Query<
+        (&mut CommandRowButton, &mut BackgroundColor, &mut BorderColor),
+        Without<CommandRowIndentGuide>,
+    >,
+    mut q_line_labels: Query<
+        (&CommandRowLineLabel, &mut Text, &mut TextColor),
+        Without<ViewModeToggleIcon>,
+    >,
+    mut q_indent_guides: Query<
+        (&CommandRowIndentGuide, &mut BackgroundColor, &mut Node),
+        Without<CommandRowButton>,
+    >,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
@@ -2568,16 +2619,136 @@ fn rebuild_command_list_on_change(
     let Ok(body_entity) = q_body.single() else {
         return;
     };
-    let need_tabs_rebuild = sync.last_revision != project.revision;
+    let eff_decl_expanded = effective_declarations_expanded(&project, sync.declarations_expanded);
+    let can_patch_in_place = sync.last_revision != 0
+        && sync.last_content_revision == project.content_revision
+        && sync.last_window_bucket == window_bucket
+        && sync.last_declarations_expanded == sync.declarations_expanded
+        && sync.last_effective_decl_expanded == eff_decl_expanded
+        && sync.last_expand_all_ifs == project.expand_all_if_blocks
+        && sync.last_selected_graph_node == project.selected_graph_node
+        && project.script_view_mode == ScriptViewMode::Commands
+        && project.search_query.trim().is_empty()
+        && project.active_doc().is_some();
+
+    let need_tabs_rebuild = sync.last_content_revision != project.content_revision;
     sync.last_revision = project.revision;
+    sync.last_content_revision = project.content_revision;
     sync.last_playing_cmd = playing_cmd_id;
     sync.last_window_bucket = window_bucket;
     sync.last_active_tab = project.active_tab.clone();
     sync.last_declarations_expanded = sync.declarations_expanded;
+    sync.last_effective_decl_expanded = eff_decl_expanded;
     sync.last_expand_all_ifs = project.expand_all_if_blocks;
     sync.last_selected_graph_node = project.selected_graph_node.clone();
-    sync.last_cull_row_count = usize::MAX;
     redraw.write(RequestRedraw);
+
+    // Fast path: when only command selection or the active playing line changed, update
+    // existing row backgrounds, borders, line-number gutters, and indent guides in-place
+    // instead of despawning and respawning the entire Command List and Tab Bar.
+    if can_patch_in_place {
+        let selected_child_indent: Option<(usize, usize, usize)> =
+            project.active_doc().and_then(|doc| {
+                project.selected_command.and_then(|sel_id| {
+                    let parent_pos = doc.commands.iter().position(|c| c.id == sel_id)?;
+                    let parent_indent = doc.commands[parent_pos].indent;
+                    let mut end_pos = parent_pos + 1;
+                    while end_pos < doc.commands.len()
+                        && doc.commands[end_pos].indent > parent_indent
+                    {
+                        end_pos += 1;
+                    }
+                    (end_pos > parent_pos + 1)
+                        .then_some((parent_pos + 1, end_pos, parent_indent + 1))
+                })
+            });
+
+        for (mut row_btn, mut bg, mut border) in &mut q_row_buttons {
+            let selected = project.selected_command == Some(row_btn.command_index);
+            let playing = playing_cmd_id == Some(row_btn.command_index);
+            if row_btn.selected != selected || row_btn.playing != playing {
+                row_btn.selected = selected;
+                row_btn.playing = playing;
+                bg.0 = if selected {
+                    colors::ROW_SELECTED_BG
+                } else if playing {
+                    colors::ROW_PLAYING_BG
+                } else if row_btn.is_invalid_await {
+                    Color::srgba(0.45, 0.12, 0.12, 0.25)
+                } else {
+                    Color::NONE
+                };
+                *border = BorderColor::all(if playing {
+                    colors::ROW_PLAYING_BORDER
+                } else if selected {
+                    colors::ROW_SELECTED_BORDER
+                } else if row_btn.is_invalid_await {
+                    colors::ERROR_RED.with_alpha(0.6)
+                } else {
+                    Color::NONE
+                });
+            }
+        }
+
+        for (label, mut text, mut color) in &mut q_line_labels {
+            let playing = playing_cmd_id == Some(label.command_index);
+            let desired_text = if playing {
+                format!(">{:>2}", label.line)
+            } else {
+                format!("{:>3}", label.line)
+            };
+            if text.0 != desired_text {
+                text.0 = desired_text;
+            }
+            let desired_color = if playing {
+                colors::ROW_PLAYING_BORDER
+            } else {
+                colors::TEXT_MUTED
+            };
+            if color.0 != desired_color {
+                color.0 = desired_color;
+            }
+        }
+
+        for (guide, mut bg, mut node) in &mut q_indent_guides {
+            let is_active_branch = selected_child_indent.is_some_and(|(s, e, lvl)| {
+                guide.command_index >= s && guide.command_index < e && guide.level == lvl
+            });
+            if guide.owner_kind == CommandKind::Parallel {
+                let desired_color = if is_active_branch {
+                    colors::CMD_PARALLEL
+                } else {
+                    colors::CMD_PARALLEL.with_alpha(0.55)
+                };
+                if bg.0 != desired_color {
+                    bg.0 = desired_color;
+                }
+            } else {
+                let desired_color = if is_active_branch {
+                    colors::ROW_SELECTED_BORDER
+                } else if guide.owner_kind == CommandKind::Sequence {
+                    colors::CMD_SEQUENCE.with_alpha(0.62)
+                } else {
+                    colors::INDENT_GUIDE
+                };
+                let desired_width = if is_active_branch || guide.owner_kind == CommandKind::Sequence
+                {
+                    px(2.0)
+                } else {
+                    px(1.0)
+                };
+                if bg.0 != desired_color {
+                    bg.0 = desired_color;
+                }
+                if node.width != desired_width {
+                    node.width = desired_width;
+                }
+            }
+        }
+        return;
+    }
+
+    sync.last_cull_row_count = usize::MAX;
 
     if let Ok(mut icon_text) = q_mode_icon.single_mut() {
         icon_text.0 = String::from(match project.script_view_mode {
@@ -3291,6 +3462,7 @@ fn spawn_command_row(
                 command_index: {item.id},
                 selected: {selected},
                 playing: {playing},
+                is_invalid_await: {is_invalid_await},
             }
             EntityCursor::System(SystemCursorIcon::Pointer)
             on(on_command_row_press)
@@ -3299,6 +3471,10 @@ fn spawn_command_row(
             Children [
                 // Line number gutter (toggleable with Cmd/Ctrl+L)
                 Text({line_str})
+                CommandRowLineLabel {
+                    command_index: {item.id},
+                    line: {item.line},
+                }
                 Node {
                     display: {if show_line_numbers { Display::Flex } else { Display::None }},
                     flex_shrink: 0.0,
@@ -3463,6 +3639,11 @@ fn spawn_command_row(
                             width: px(1.5),
                         }
                         BackgroundColor({rail_color})
+                        CommandRowIndentGuide {
+                            command_index: {item.id},
+                            level: {level},
+                            owner_kind: {owner_kind},
+                        }
                         Pickable::IGNORE
                     })
                     .id();
@@ -3491,6 +3672,11 @@ fn spawn_command_row(
                         width: px(guide_width),
                     }
                     BackgroundColor({guide_color})
+                    CommandRowIndentGuide {
+                        command_index: {item.id},
+                        level: {level},
+                        owner_kind: {owner_kind},
+                    }
                     Pickable::IGNORE
                 })
                 .id();

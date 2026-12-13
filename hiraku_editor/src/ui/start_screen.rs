@@ -1305,6 +1305,8 @@ fn handle_open_project_requests(
     };
 
     let prev_rev = project.revision.wrapping_add(1);
+    let prev_content_rev = project.content_revision.wrapping_add(1);
+    let prev_assets_rev = project.assets_revision.wrapping_add(1);
     let prev_graph_rev = project.graph_revision.wrapping_add(1);
     let mut loaded = EditorProject::load_directory(structure.display_root());
     // Apply Hub default editor toggles for brand-new projects without a workspace session yet.
@@ -1317,6 +1319,8 @@ fn handle_open_project_requests(
         loaded.open_script(script);
     }
     loaded.revision = prev_rev;
+    loaded.content_revision = prev_content_rev;
+    loaded.assets_revision = prev_assets_rev;
     loaded.graph_revision = prev_graph_rev;
 
     layout.left_width = loaded.initial_session.left_width;
@@ -1379,9 +1383,13 @@ fn handle_return_to_hub_requests(
         let standby = ensure_silent_standby_project();
         let standby_assets = standby.join("project");
         let prev_rev = project.revision.wrapping_add(1);
+        let prev_content_rev = project.content_revision.wrapping_add(1);
+        let prev_assets_rev = project.assets_revision.wrapping_add(1);
         let prev_graph_rev = project.graph_revision.wrapping_add(1);
         let mut idle = EditorProject::load_directory(&standby);
         idle.revision = prev_rev;
+        idle.content_revision = prev_content_rev;
+        idle.assets_revision = prev_assets_rev;
         idle.graph_revision = prev_graph_rev;
         let standby_storage = idle.structure.temp_dir.clone();
         *project = idle;

@@ -447,6 +447,8 @@ pub struct EditorProject {
     pub log_window_open: bool,
     pub started_at: Instant,
     pub revision: u64,
+    pub content_revision: u64,
+    pub assets_revision: u64,
     pub graph_revision: u64,
 }
 
@@ -651,6 +653,8 @@ impl EditorProject {
             log_window_open: false,
             started_at,
             revision: 1,
+            content_revision: 1,
+            assets_revision: 1,
             graph_revision: 1,
         }
     }
@@ -792,6 +796,8 @@ impl EditorProject {
             log_window_open: false,
             started_at,
             revision: 1,
+            content_revision: 1,
+            assets_revision: 1,
             graph_revision: 1,
         };
         project.run_diagnostics();
@@ -799,6 +805,11 @@ impl EditorProject {
     }
 
     pub fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.content_revision = self.content_revision.wrapping_add(1);
+    }
+
+    pub fn bump_selection(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -1129,12 +1140,12 @@ impl EditorProject {
 
     pub fn select_command(&mut self, idx: Option<usize>) {
         self.selected_command = idx;
-        self.bump();
+        self.bump_selection();
     }
 
     pub fn select_graph_node(&mut self, node_id: Option<String>) {
         self.selected_graph_node = node_id;
-        self.bump();
+        self.bump_selection();
     }
 
     pub fn enter_folder_scope(&mut self, folder: String) {
@@ -1873,6 +1884,7 @@ impl EditorProject {
         if is_ui && !self.assets.ui_scripts.contains(&rel) {
             self.assets.ui_scripts.push(rel.clone());
             self.assets.ui_scripts.sort();
+            self.assets_revision = self.assets_revision.wrapping_add(1);
         }
         self.mark_draft_dirty();
         self.log_info(format!("Created {rel} (unsaved)"));
@@ -2312,6 +2324,7 @@ impl EditorProject {
         assets.ui_scripts.sort();
         assets.refresh_engine_catalog_with_overlay(&self.root, &self.psd_overlay);
         self.assets = assets;
+        self.assets_revision = self.assets_revision.wrapping_add(1);
     }
 
     pub fn run_diagnostics(&mut self) {

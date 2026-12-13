@@ -768,11 +768,11 @@ fn sync_asset_browser_ui(
     if *view_mode != AppViewMode::Workbench {
         return;
     }
-    if !state.dirty && state.last_project_revision == project.revision {
+    if !state.dirty && state.last_project_revision == project.assets_revision {
         return;
     }
     state.dirty = false;
-    state.last_project_revision = project.revision;
+    state.last_project_revision = project.assets_revision;
     redraw.write(RequestRedraw);
 
     let catalog = &project.assets.engine_catalog;
