@@ -21,11 +21,14 @@ use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{
     AsyncExecMode, CommandFields, CommandItem, CommandKind, EditorProject, NewCommandPreset,
-    ScriptViewMode, TaskBindingAnalysis, command_subtree_end, graph::display_script_name,
-    movable_sibling_indices, task_color,
+    ScriptBlockSpan, ScriptViewMode, TaskBindingAnalysis, command_subtree_end,
+    extract_script_block_spans, graph::display_script_name, movable_sibling_indices, task_color,
 };
 use crate::theme::{colors, command_accent};
 use crate::ui::toolbar::PreviewLaunchRequest;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct CommandListPanelRoot;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct ScriptTabBarScrollArea;
@@ -55,6 +58,66 @@ struct CommandDragGhostDot;
 struct CommandDragGhostText;
 
 #[derive(Component, Default, Clone, Copy)]
+struct CommandSeamAddOverlay;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CommandSeamAddLine;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CommandSeamAddButton;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CommandSeamAddIcon;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CommandContextMenuOverlay;
+
+#[derive(Component, Clone)]
+enum CommandContextMenuItem {
+    PlayFromHere { cmd_id: usize },
+    OpenInsertAfter { cmd_id: usize },
+    OpenInsertInside { cmd_id: usize },
+    InsertAfterPreset { cmd_id: usize, preset: NewCommandPreset },
+    InsertInsidePreset { cmd_id: usize, preset: NewCommandPreset },
+    Duplicate { cmd_id: usize },
+    MoveUp { cmd_id: usize },
+    MoveDown { cmd_id: usize },
+    SplitDeferredAwait { cmd_id: usize },
+    JumpToCommand { target_cmd_id: usize },
+    Delete { cmd_id: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandMenuMode {
+    Actions,
+    InsertAfter,
+    InsertInside,
+}
+
+#[derive(Clone, Debug)]
+struct OpenCommandContextMenu {
+    cmd_id: usize,
+    anchor_local: Vec2,
+    mode: CommandMenuMode,
+    dirty: bool,
+    just_opened: bool,
+}
+
+#[derive(Resource, Default)]
+struct CommandContextMenuState {
+    open: Option<OpenCommandContextMenu>,
+}
+
+#[derive(Resource, Default)]
+struct CommandSeamAddState {
+    /// Currently hovered command row: `(cmd_id, row_position, hover_start_secs)`.
+    hovered_row: Option<(usize, usize, f64)>,
+    seam_hovered: bool,
+    active_target: Option<(usize, usize)>,
+    alpha: f32,
+}
+
+#[derive(Component, Default, Clone, Copy)]
 pub struct ViewModeToggleIcon;
 
 #[derive(Component, Clone, Default)]
@@ -77,6 +140,14 @@ struct CommandRowButton {
 
 #[derive(Component, Clone, Copy, Default)]
 struct DeclarationsDrawerToggle;
+
+#[derive(Component, Clone, Default)]
+struct BlockDividerRow {
+    block_id: String,
+    first_cmd_idx: usize,
+    start_line: usize,
+    end_line: usize,
+}
 
 #[derive(Component, Clone, Copy, Default)]
 struct TaskBadgeJumpButton {
@@ -123,10 +194,18 @@ struct CommandListSyncState {
     pending_tab_scroll_frames: u8,
     declarations_expanded: bool,
     last_declarations_expanded: bool,
+    last_expand_all_ifs: bool,
+    last_selected_graph_node: Option<String>,
     cached_metrics_valid: bool,
     cached_metrics_revision: u64,
     cached_metrics_decl_expanded: bool,
+    cached_metrics_expand_ifs: bool,
     cached_metrics: (usize, f32, f32),
+    cached_blocks_valid: bool,
+    cached_blocks_revision: u64,
+    cached_blocks_expand_ifs: bool,
+    cached_blocks_tab: Option<String>,
+    cached_blocks: Vec<ScriptBlockSpan>,
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +234,8 @@ impl Plugin for CommandListPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CommandListSyncState>()
             .init_resource::<CommandDragState>()
+            .init_resource::<CommandSeamAddState>()
+            .init_resource::<CommandContextMenuState>()
             .add_systems(
                 Update,
                 (
@@ -164,6 +245,9 @@ impl Plugin for CommandListPlugin {
                     rebuild_command_list_on_change,
                     sync_active_tab_scroll,
                     cull_offscreen_command_rows,
+                    update_command_seam_add_overlay,
+                    dismiss_command_context_menu,
+                    sync_command_context_menu_ui,
                     animate_playing_command_pulse,
                 )
                     .chain(),
@@ -185,6 +269,7 @@ pub fn command_list_panel_scene() -> impl Scene {
             border: UiRect::all(px(1)),
             border_radius: BorderRadius::all(px(6)),
         }
+        CommandListPanelRoot
         BackgroundColor({colors::PANEL_BG})
         BorderColor::all(colors::PANEL_BORDER)
         Children [
@@ -373,6 +458,64 @@ pub fn command_list_panel_scene() -> impl Scene {
                     TextLayout { linebreak: LineBreak::NoWrap }
                     Pickable::IGNORE
                 ]
+                --
+                // Scheme A: Floating bottom-seam `+` insertion bar (zero layout shift, smooth fade-in)
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(6),
+                    right: px(6),
+                    top: px(0),
+                    height: px(16),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                }
+                ZIndex(22)
+                CommandSeamAddOverlay
+                Pickable::IGNORE
+                Children [
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(0),
+                        right: px(0),
+                        top: px(7.25),
+                        height: px(1.5),
+                        border_radius: BorderRadius::all(px(1)),
+                    }
+                    CommandSeamAddLine
+                    BackgroundColor({colors::ROW_SELECTED_BORDER.with_alpha(0.0)})
+                    Pickable::IGNORE
+                    --
+                    Node {
+                        width: px(26),
+                        height: px(16),
+                        display: Display::Flex,
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(99)),
+                    }
+                    CommandSeamAddButton
+                    BackgroundColor({Color::srgba(0.14, 0.16, 0.21, 0.0)})
+                    BorderColor::all(colors::ROW_SELECTED_BORDER.with_alpha(0.0))
+                    Tooltip("Insert Command After")
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_seam_add_over)
+                    on(on_seam_add_out)
+                    on(on_seam_add_press)
+                    Children [
+                        Text({Icon::Plus.unicode()})
+                        CommandSeamAddIcon
+                        icons::LucideIconGlyph
+                        TextFont {
+                            font: FontSourceTemplate::Handle(icons::LUCIDE_FONT),
+                            font_size: FontSize::Px(10.5),
+                        }
+                        TextColor({colors::TEXT_PRIMARY.with_alpha(0.0)})
+                        Pickable::IGNORE
+                    ]
+                ]
             ]
             --
             // Footer command authoring bar (insert / reorder / format / delete)
@@ -484,6 +627,27 @@ pub fn command_list_panel_scene() -> impl Scene {
                     on(on_delete_clicked)
                 ]
             ]
+            --
+            // Floating right-click Command context menu & seam Insert-After preset picker
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                min_width: px(198),
+                max_width: px(270),
+                display: Display::None,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(5)),
+                row_gap: px(2),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(7)),
+            }
+            ZIndex(90)
+            CommandContextMenuOverlay
+            BackgroundColor({Color::srgba(0.105, 0.112, 0.128, 0.98)})
+            BorderColor::all(Color::srgb(0.24, 0.26, 0.31))
+            Pickable::default()
+            on(on_command_ctx_menu_backdrop_press)
         ]
     }
 }
@@ -581,7 +745,44 @@ fn on_tab_close_press(
 #[derive(Clone, Debug)]
 enum VisibleRow {
     DeclarationsHeader { count: usize, expanded: bool },
+    BlockHeader { block_idx: usize, first_cmd_idx: usize },
     Command(usize),
+}
+
+fn ensure_cached_blocks<'a>(
+    project: &EditorProject,
+    sync: &'a mut CommandListSyncState,
+) -> &'a [ScriptBlockSpan] {
+    if sync.cached_blocks_valid
+        && sync.cached_blocks_revision == project.revision
+        && sync.cached_blocks_expand_ifs == project.expand_all_if_blocks
+        && sync.cached_blocks_tab == project.active_tab
+    {
+        return &sync.cached_blocks;
+    }
+    sync.cached_blocks = match project.active_doc() {
+        Some(doc) if !doc.is_ui_script => extract_script_block_spans(
+            &doc.path,
+            &doc.source,
+            project.expand_all_if_blocks,
+            &project.script_may_return,
+        ),
+        _ => Vec::new(),
+    };
+    sync.cached_blocks_valid = true;
+    sync.cached_blocks_revision = project.revision;
+    sync.cached_blocks_expand_ifs = project.expand_all_if_blocks;
+    sync.cached_blocks_tab = project.active_tab.clone();
+    &sync.cached_blocks
+}
+
+fn innermost_block_idx(blocks: &[ScriptBlockSpan], line: usize) -> Option<usize> {
+    blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| line >= b.start_line && line <= b.end_line)
+        .min_by_key(|(_, b)| b.end_line.saturating_sub(b.start_line))
+        .map(|(i, _)| i)
 }
 
 fn leading_declaration_range(commands: &[CommandItem]) -> Option<(usize, usize, usize)> {
@@ -616,6 +817,7 @@ fn leading_declaration_range(commands: &[CommandItem]) -> Option<(usize, usize, 
 fn build_visible_rows(
     commands: &[CommandItem],
     analysis: &TaskBindingAnalysis,
+    blocks: &[ScriptBlockSpan],
     declarations_expanded: bool,
     selected_cmd: Option<usize>,
 ) -> Vec<VisibleRow> {
@@ -624,7 +826,9 @@ fn build_visible_rows(
         || decl_range.is_some_and(|(s, e, _)| {
             selected_cmd.is_some_and(|sel| sel >= s && sel < e)
         });
-    let mut out = Vec::with_capacity(commands.len() + 1);
+    let show_block_dividers = blocks.len() >= 2;
+    let mut emitted_blocks = vec![false; blocks.len()];
+    let mut out = Vec::with_capacity(commands.len() + blocks.len() + 1);
     let mut idx = 0usize;
     while idx < commands.len() {
         if let Some((decl_start, decl_end, count)) = decl_range
@@ -640,11 +844,53 @@ fn build_visible_rows(
             }
         }
         if !analysis.folded_consumer_cmds.contains_key(&idx) {
+            if show_block_dividers {
+                let inside_decl = decl_range.is_some_and(|(s, e, _)| idx >= s && idx < e);
+                if !inside_decl
+                    && let Some(b_idx) = innermost_block_idx(blocks, commands[idx].line)
+                    && !emitted_blocks[b_idx]
+                {
+                    emitted_blocks[b_idx] = true;
+                    out.push(VisibleRow::BlockHeader {
+                        block_idx: b_idx,
+                        first_cmd_idx: idx,
+                    });
+                }
+            }
             out.push(VisibleRow::Command(idx));
         }
         idx += 1;
     }
     out
+}
+
+fn on_block_divider_press(
+    mut press: On<PointerPress>,
+    q_div: Query<&BlockDividerRow>,
+    runtime_status: Option<Res<RuntimeControlStatus>>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(div) = q_div.get(press.event_target()) {
+        let active_path = project.active_tab.clone();
+        let playing_line = active_path.as_deref().and_then(|script_path| {
+            runtime_status.as_deref().and_then(|s| {
+                (s.current_script.as_deref() == Some(script_path))
+                    .then_some(s.current_line)
+                    .flatten()
+                    .filter(|&l| l >= div.start_line && l <= div.end_line)
+            })
+        });
+        if let (Some(script_path), Some(line)) = (active_path.as_deref(), playing_line) {
+            project.jump_to_playing_line(script_path, line);
+        } else {
+            project.select_command(Some(div.first_cmd_idx));
+        }
+        project.select_graph_node(Some(div.block_id.clone()));
+        press.propagate(false);
+    }
 }
 
 fn on_declarations_drawer_toggle(
@@ -675,20 +921,59 @@ fn on_task_badge_jump_press(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn on_command_row_press(
     mut press: On<PointerPress>,
     rows: Query<&CommandRowButton>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    q_panel: Query<(&ComputedNode, &UiGlobalTransform), With<CommandListPanelRoot>>,
     time: Res<Time>,
     mut sync: ResMut<CommandListSyncState>,
     mut drag: ResMut<CommandDragState>,
+    mut seam: ResMut<CommandSeamAddState>,
+    mut ctx_menu: ResMut<CommandContextMenuState>,
     mut project: ResMut<EditorProject>,
     mut preview_req: MessageWriter<PreviewLaunchRequest>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    let Ok(row) = rows.get(press.event_target()) else {
+        return;
+    };
+    if press.button == PointerButton::Secondary {
+        drag.active = None;
+        seam.hovered_row = None;
+        seam.seam_hovered = false;
+        seam.alpha = 0.0;
+        project.select_command(Some(row.command_index));
+        let anchor_local = windows
+            .single()
+            .ok()
+            .and_then(Window::cursor_position)
+            .and_then(|cursor| {
+                q_panel.single().ok().map(|(comp, tf)| {
+                    let inv = comp.inverse_scale_factor();
+                    let size = comp.size() * inv;
+                    let top_left = tf.translation * inv - size * 0.5;
+                    cursor - top_left
+                })
+            })
+            .unwrap_or(Vec2::new(24.0, 80.0));
+        ctx_menu.open = Some(OpenCommandContextMenu {
+            cmd_id: row.command_index,
+            anchor_local,
+            mode: CommandMenuMode::Actions,
+            dirty: true,
+            just_opened: true,
+        });
+        redraw.write(RequestRedraw);
+        press.propagate(false);
+        return;
+    }
     if press.button != PointerButton::Primary {
         return;
     }
-    if let Ok(row) = rows.get(press.event_target()) {
+    ctx_menu.open = None;
+    {
         let now = time.elapsed_secs_f64();
         let is_double_click = sync
             .last_row_click
@@ -719,10 +1004,13 @@ fn on_command_row_press(
                 && let Some((siblings, from_pos)) =
                     movable_sibling_indices(&doc.source, &doc.commands, row.command_index)
             {
+                let blocks = ensure_cached_blocks(&project, &mut sync).to_vec();
+                let doc = project.active_doc().unwrap();
                 let analysis = &doc.task_analysis;
                 let visible_rows = build_visible_rows(
                     &doc.commands,
                     analysis,
+                    &blocks,
                     sync.declarations_expanded,
                     project.selected_command,
                 );
@@ -928,7 +1216,7 @@ fn update_command_list_drag(
 
         // Smooth edge auto-scroll when dragging near the top or bottom of the list viewport.
         let edge_zone = 28.0f32;
-        let (total_rows, pitch, extra_h) = active_list_metrics(&project, sync.declarations_expanded);
+        let (total_rows, pitch, extra_h) = cached_active_list_metrics(&project, &mut sync);
         let max_scroll = compute_max_scroll_y(total_rows, pitch, (vp_size.y - 12.0).max(120.0), extra_h);
         if cursor_local_y < edge_zone && scroll_pos.y > 0.0 {
             let factor = ((edge_zone - cursor_local_y.max(0.0)) / edge_zone).clamp(0.15, 1.0);
@@ -1084,33 +1372,778 @@ fn on_bottom_append_press(
 
 fn on_command_row_over(
     over: On<PointerOver>,
+    time: Res<Time>,
     drag: Res<CommandDragState>,
+    mut seam: ResMut<CommandSeamAddState>,
     mut rows: Query<(&CommandRowButton, &mut BackgroundColor)>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if drag.active.as_ref().is_some_and(|d| d.is_dragging) {
         return;
     }
-    if let Ok((row, mut bg)) = rows.get_mut(over.event_target())
-        && !row.selected
-        && !row.playing
-    {
-        bg.0 = colors::ROW_HOVER;
+    if let Ok((row, mut bg)) = rows.get_mut(over.event_target()) {
+        if !row.selected && !row.playing {
+            bg.0 = colors::ROW_HOVER;
+        }
+        seam.hovered_row = Some((row.command_index, row.row_position, time.elapsed_secs_f64()));
+        redraw.write(RequestRedraw);
     }
 }
 
 fn on_command_row_out(
     out: On<PointerOut>,
     drag: Res<CommandDragState>,
+    mut seam: ResMut<CommandSeamAddState>,
     mut rows: Query<(&CommandRowButton, &mut BackgroundColor)>,
 ) {
     if drag.active.as_ref().is_some_and(|d| d.is_dragging) {
         return;
     }
-    if let Ok((row, mut bg)) = rows.get_mut(out.event_target())
-        && !row.selected
-        && !row.playing
-    {
+    if let Ok((row, mut bg)) = rows.get_mut(out.event_target()) {
+        if !row.selected && !row.playing {
+            bg.0 = Color::NONE;
+        }
+        if seam
+            .hovered_row
+            .is_some_and(|(cmd_id, _, _)| cmd_id == row.command_index)
+        {
+            seam.hovered_row = None;
+        }
+    }
+}
+
+fn on_seam_add_over(
+    _: On<PointerOver>,
+    mut seam: ResMut<CommandSeamAddState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    seam.seam_hovered = true;
+    redraw.write(RequestRedraw);
+}
+
+fn on_seam_add_out(
+    _: On<PointerOut>,
+    mut seam: ResMut<CommandSeamAddState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    seam.seam_hovered = false;
+    redraw.write(RequestRedraw);
+}
+
+fn on_seam_add_press(
+    mut press: On<PointerPress>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    q_panel: Query<(&ComputedNode, &UiGlobalTransform), With<CommandListPanelRoot>>,
+    mut seam: ResMut<CommandSeamAddState>,
+    mut ctx_menu: ResMut<CommandContextMenuState>,
+    mut project: ResMut<EditorProject>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Some((cmd_id, _)) = seam.active_target {
+        project.select_command(Some(cmd_id));
+        let anchor_local = windows
+            .single()
+            .ok()
+            .and_then(Window::cursor_position)
+            .and_then(|cursor| {
+                q_panel.single().ok().map(|(comp, tf)| {
+                    let inv = comp.inverse_scale_factor();
+                    let size = comp.size() * inv;
+                    let top_left = tf.translation * inv - size * 0.5;
+                    Vec2::new((cursor.x - top_left.x - 100.0).max(8.0), cursor.y - top_left.y + 8.0)
+                })
+            })
+            .unwrap_or(Vec2::new(24.0, 120.0));
+        ctx_menu.open = Some(OpenCommandContextMenu {
+            cmd_id,
+            anchor_local,
+            mode: CommandMenuMode::InsertAfter,
+            dirty: true,
+            just_opened: true,
+        });
+        seam.seam_hovered = false;
+        seam.hovered_row = None;
+        seam.alpha = 0.0;
+        redraw.write(RequestRedraw);
+        press.propagate(false);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn update_command_seam_add_overlay(
+    time: Res<Time>,
+    project: Res<EditorProject>,
+    drag: Res<CommandDragState>,
+    ctx_menu: Res<CommandContextMenuState>,
+    mut seam: ResMut<CommandSeamAddState>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<CommandListScrollViewport>>,
+    q_scroll: Query<&ScrollPosition, With<CommandListScrollArea>>,
+    mut q_overlay: Query<&mut Node, With<CommandSeamAddOverlay>>,
+    mut q_line: Query<
+        &mut BackgroundColor,
+        (With<CommandSeamAddLine>, Without<CommandSeamAddButton>),
+    >,
+    mut q_btn: Query<
+        (&mut BackgroundColor, &mut BorderColor),
+        (With<CommandSeamAddButton>, Without<CommandSeamAddLine>),
+    >,
+    mut q_icon: Query<&mut TextColor, With<CommandSeamAddIcon>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Ok(mut overlay_node) = q_overlay.single_mut() else {
+        return;
+    };
+    let can_show = project.script_view_mode == ScriptViewMode::Commands
+        && project.search_query.trim().is_empty()
+        && drag.active.is_none()
+        && ctx_menu.open.is_none();
+
+    let last_cmd_id = project.active_doc().and_then(|doc| {
+        doc.commands
+            .iter()
+            .rev()
+            .find(|c| !doc.task_analysis.folded_consumer_cmds.contains_key(&c.id))
+            .map(|c| c.id)
+    });
+
+    let now = time.elapsed_secs_f64();
+    let cursor_local_y = windows
+        .single()
+        .ok()
+        .and_then(Window::cursor_position)
+        .and_then(|cursor| {
+            q_vp.single().ok().map(|(comp, tf)| {
+                let inv = comp.inverse_scale_factor();
+                let size = comp.size() * inv;
+                let top_left = tf.translation * inv - size * 0.5;
+                cursor.y - top_left.y
+            })
+        });
+    let scroll_y = q_scroll.single().map(|s| s.y.max(0.0)).unwrap_or(0.0);
+    let vp_h = q_vp
+        .single()
+        .map(|(c, _)| c.size().y * c.inverse_scale_factor())
+        .unwrap_or(500.0);
+
+    let mut target_alpha = 0.0f32;
+    if can_show {
+        if seam.seam_hovered && seam.active_target.is_some() {
+            target_alpha = 1.0;
+        } else if let Some((cmd_id, row_pos, enter_t)) = seam.hovered_row {
+            // Never trigger on the very last visible command (keeps bottom always-on `+` bar).
+            let is_last = last_cmd_id == Some(cmd_id);
+            if !is_last {
+                let dwell = now - enter_t;
+                let row_bottom_y = 6.0 + (row_pos as f32 + 1.0) * CMD_ROW_PITCH - scroll_y;
+                let near_bottom_seam = cursor_local_y
+                    .is_some_and(|cy| (row_bottom_y - cy).abs() <= 7.0);
+                if dwell >= 0.35 || near_bottom_seam {
+                    seam.active_target = Some((cmd_id, row_pos));
+                    target_alpha = 1.0;
+                } else {
+                    // Keep waking gently until the 350ms dwell threshold completes.
+                    redraw.write(RequestRedraw);
+                }
+            }
+        }
+    } else {
+        seam.hovered_row = None;
+        seam.seam_hovered = false;
+    }
+
+    let dt = time.delta_secs().clamp(0.001, 0.05);
+    let rate = if target_alpha > seam.alpha { 9.5 } else { 12.0 };
+    let next_alpha = if (target_alpha - seam.alpha).abs() < 0.015 {
+        target_alpha
+    } else {
+        seam.alpha + (target_alpha - seam.alpha) * (1.0 - (-rate * dt).exp())
+    };
+    let alpha_changed = (next_alpha - seam.alpha).abs() > 0.001;
+    seam.alpha = next_alpha;
+
+    if seam.alpha <= 0.01 {
+        if overlay_node.display != Display::None {
+            overlay_node.display = Display::None;
+            seam.active_target = None;
+        }
+        return;
+    }
+
+    let Some((_, row_pos)) = seam.active_target else {
+        overlay_node.display = Display::None;
+        return;
+    };
+    let seam_y = 6.0 + (row_pos as f32 + 1.0) * CMD_ROW_PITCH - scroll_y - 8.5;
+    if seam_y < -4.0 || seam_y > vp_h - 12.0 {
+        overlay_node.display = Display::None;
+        return;
+    }
+
+    overlay_node.display = Display::Flex;
+    overlay_node.top = px(seam_y);
+    let a = seam.alpha;
+    let boost = if seam.seam_hovered { 1.0 } else { 0.85 };
+    if let Ok(mut line_bg) = q_line.single_mut() {
+        line_bg.0 = colors::ROW_SELECTED_BORDER.with_alpha(0.55 * a * boost);
+    }
+    if let Ok((mut btn_bg, mut btn_border)) = q_btn.single_mut() {
+        btn_bg.0 = if seam.seam_hovered {
+            Color::srgba(0.20, 0.28, 0.42, 0.98 * a)
+        } else {
+            Color::srgba(0.14, 0.16, 0.21, 0.94 * a)
+        };
+        *btn_border = BorderColor::all(colors::ROW_SELECTED_BORDER.with_alpha(0.85 * a * boost));
+    }
+    if let Ok(mut icon_col) = q_icon.single_mut() {
+        icon_col.0 = colors::TEXT_PRIMARY.with_alpha(0.95 * a);
+    }
+    if alpha_changed {
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_command_ctx_menu_backdrop_press(mut press: On<PointerPress>) {
+    press.propagate(false);
+}
+
+fn on_command_ctx_menu_item_over(
+    over: On<PointerOver>,
+    mut q: Query<&mut BackgroundColor, With<CommandContextMenuItem>>,
+) {
+    if let Ok(mut bg) = q.get_mut(over.event_target()) {
+        bg.0 = Color::srgba(0.26, 0.34, 0.48, 0.45);
+    }
+}
+
+fn on_command_ctx_menu_item_out(
+    out: On<PointerOut>,
+    mut q: Query<&mut BackgroundColor, With<CommandContextMenuItem>>,
+) {
+    if let Ok(mut bg) = q.get_mut(out.event_target()) {
         bg.0 = Color::NONE;
+    }
+}
+
+fn on_command_ctx_menu_item_press(
+    mut press: On<PointerPress>,
+    q_item: Query<&CommandContextMenuItem>,
+    mut ctx_menu: ResMut<CommandContextMenuState>,
+    mut project: ResMut<EditorProject>,
+    mut preview_req: MessageWriter<PreviewLaunchRequest>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(action) = q_item.get(press.event_target()) else {
+        return;
+    };
+    press.propagate(false);
+    match action.clone() {
+        CommandContextMenuItem::PlayFromHere { cmd_id } => {
+            if let Some(path) = project.active_tab.clone()
+                && let Some(doc) = project.documents.get(&path)
+            {
+                let target_line = doc.commands.get(cmd_id).map(|c| c.line);
+                preview_req.write(PreviewLaunchRequest {
+                    script_path: Some(path),
+                    target_line,
+                });
+            }
+            ctx_menu.open = None;
+        }
+        CommandContextMenuItem::OpenInsertAfter { cmd_id } => {
+            if let Some(menu) = ctx_menu.open.as_mut() {
+                menu.cmd_id = cmd_id;
+                menu.mode = CommandMenuMode::InsertAfter;
+                menu.dirty = true;
+                menu.just_opened = true;
+            }
+        }
+        CommandContextMenuItem::OpenInsertInside { cmd_id } => {
+            if let Some(menu) = ctx_menu.open.as_mut() {
+                menu.cmd_id = cmd_id;
+                menu.mode = CommandMenuMode::InsertInside;
+                menu.dirty = true;
+                menu.just_opened = true;
+            }
+        }
+        CommandContextMenuItem::InsertAfterPreset { cmd_id, preset } => {
+            project.selected_command = Some(cmd_id);
+            project.insert_command(preset);
+            ctx_menu.open = None;
+        }
+        CommandContextMenuItem::InsertInsidePreset { cmd_id, preset } => {
+            project.selected_command = Some(cmd_id);
+            project.insert_command_inside_selected_block(preset);
+            ctx_menu.open = None;
+        }
+        CommandContextMenuItem::Duplicate { cmd_id } => {
+            project.selected_command = Some(cmd_id);
+            project.duplicate_selected_command();
+            ctx_menu.open = None;
+        }
+        CommandContextMenuItem::MoveUp { cmd_id } => {
+            project.selected_command = Some(cmd_id);
+            project.move_selected_command(-1);
+            ctx_menu.open = None;
+        }
+        CommandContextMenuItem::MoveDown { cmd_id } => {
+            project.selected_command = Some(cmd_id);
+            project.move_selected_command(1);
+            ctx_menu.open = None;
+        }
+        CommandContextMenuItem::SplitDeferredAwait { cmd_id } => {
+            project.selected_command = Some(cmd_id);
+            project.split_selected_command_to_deferred_await();
+            ctx_menu.open = None;
+        }
+        CommandContextMenuItem::JumpToCommand { target_cmd_id } => {
+            project.select_command(Some(target_cmd_id));
+            project.pending_scroll_to_command = Some(target_cmd_id);
+            ctx_menu.open = None;
+        }
+        CommandContextMenuItem::Delete { cmd_id } => {
+            project.selected_command = Some(cmd_id);
+            project.delete_selected_command();
+            ctx_menu.open = None;
+        }
+    }
+    redraw.write(RequestRedraw);
+}
+
+fn spawn_cmd_ctx_row(
+    commands: &mut Commands,
+    parent: Entity,
+    glyph: Icon,
+    icon_color: Color,
+    label: String,
+    text_color: Color,
+    action: CommandContextMenuItem,
+) {
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                height: px(25),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(7),
+                padding: UiRect::axes(px(8), px(2)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({Color::NONE})
+            action
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_command_ctx_menu_item_over)
+            on(on_command_ctx_menu_item_out)
+            on(on_command_ctx_menu_item_press)
+            Children [
+                @{icons::icon(glyph, 12.0, icon_color)}
+                --
+                Text({label})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(11.5),
+                }
+                TextColor({text_color})
+                TextLayout { linebreak: LineBreak::NoWrap }
+                Pickable::IGNORE
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(row);
+}
+
+fn spawn_cmd_ctx_divider(commands: &mut Commands, parent: Entity) {
+    let div = commands
+        .spawn((
+            Node {
+                width: percent(100),
+                height: px(1),
+                margin: UiRect::vertical(px(2)),
+                ..default()
+            },
+            BackgroundColor(colors::PANEL_BORDER),
+            Pickable::IGNORE,
+        ))
+        .id();
+    commands.entity(parent).add_child(div);
+}
+
+fn sync_command_context_menu_ui(
+    project: Res<EditorProject>,
+    mut ctx_menu: ResMut<CommandContextMenuState>,
+    q_panel: Query<&ComputedNode, With<CommandListPanelRoot>>,
+    mut q_overlay: Query<(Entity, &mut Node), With<CommandContextMenuOverlay>>,
+    mut commands: Commands,
+) {
+    let Ok((overlay_ent, mut overlay_node)) = q_overlay.single_mut() else {
+        return;
+    };
+    let Some(menu) = ctx_menu.open.as_mut() else {
+        if overlay_node.display != Display::None {
+            overlay_node.display = Display::None;
+            commands.entity(overlay_ent).despawn_children();
+        }
+        return;
+    };
+    if !menu.dirty {
+        return;
+    }
+    menu.dirty = false;
+
+    let Some(doc) = project.active_doc() else {
+        ctx_menu.open = None;
+        overlay_node.display = Display::None;
+        return;
+    };
+    let Some(item) = doc.commands.get(menu.cmd_id) else {
+        ctx_menu.open = None;
+        overlay_node.display = Display::None;
+        return;
+    };
+
+    commands.entity(overlay_ent).despawn_children();
+    overlay_node.display = Display::Flex;
+
+    let panel_size = q_panel
+        .single()
+        .map(|c| c.size() * c.inverse_scale_factor())
+        .unwrap_or(Vec2::new(340.0, 680.0));
+    let est_w = match menu.mode {
+        CommandMenuMode::Actions => 206.0,
+        CommandMenuMode::InsertAfter | CommandMenuMode::InsertInside => 256.0,
+    };
+    let est_h = match menu.mode {
+        CommandMenuMode::Actions => 235.0,
+        CommandMenuMode::InsertAfter | CommandMenuMode::InsertInside => 265.0,
+    };
+    let clamped_x = menu
+        .anchor_local
+        .x
+        .clamp(6.0, (panel_size.x - est_w - 6.0).max(6.0));
+    let clamped_y = menu
+        .anchor_local
+        .y
+        .clamp(6.0, (panel_size.y - est_h - 6.0).max(6.0));
+    overlay_node.left = px(clamped_x);
+    overlay_node.top = px(clamped_y);
+
+    let cmd_id = menu.cmd_id;
+    match menu.mode {
+        CommandMenuMode::Actions => {
+            let hdr_text = format!("Line {} · {}", item.line, truncate_display(&item.summary, 22));
+            let hdr = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        padding: UiRect::axes(px(8), px(3)),
+                    }
+                    Pickable::IGNORE
+                    Children [
+                        Text({hdr_text})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(10.0),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        TextLayout { linebreak: LineBreak::NoWrap }
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(overlay_ent).add_child(hdr);
+            spawn_cmd_ctx_divider(&mut commands, overlay_ent);
+
+            if !doc.is_ui_script && !crate::model::graph::is_library_module(&doc.source) {
+                spawn_cmd_ctx_row(
+                    &mut commands,
+                    overlay_ent,
+                    Icon::Play,
+                    colors::PLAY_GREEN,
+                    "Play Preview from Here".into(),
+                    colors::TEXT_PRIMARY,
+                    CommandContextMenuItem::PlayFromHere { cmd_id },
+                );
+            }
+
+            spawn_cmd_ctx_row(
+                &mut commands,
+                overlay_ent,
+                Icon::Plus,
+                colors::ROW_SELECTED_BORDER,
+                "Insert Command After  ›".into(),
+                colors::TEXT_PRIMARY,
+                CommandContextMenuItem::OpenInsertAfter { cmd_id },
+            );
+
+            let is_container = matches!(
+                item.kind,
+                CommandKind::ControlFlow
+                    | CommandKind::Choice
+                    | CommandKind::ChoiceOption
+                    | CommandKind::Parallel
+                    | CommandKind::Sequence
+            );
+            if is_container {
+                spawn_cmd_ctx_row(
+                    &mut commands,
+                    overlay_ent,
+                    Icon::CornerDownRight,
+                    colors::TEXT_MUTED,
+                    "Insert Inside Block  ›".into(),
+                    colors::TEXT_PRIMARY,
+                    CommandContextMenuItem::OpenInsertInside { cmd_id },
+                );
+            }
+
+            spawn_cmd_ctx_divider(&mut commands, overlay_ent);
+            spawn_cmd_ctx_row(
+                &mut commands,
+                overlay_ent,
+                Icon::Copy,
+                colors::TEXT_MUTED,
+                "Duplicate".into(),
+                colors::TEXT_PRIMARY,
+                CommandContextMenuItem::Duplicate { cmd_id },
+            );
+            spawn_cmd_ctx_row(
+                &mut commands,
+                overlay_ent,
+                Icon::ArrowUp,
+                colors::TEXT_MUTED,
+                "Move Up".into(),
+                colors::TEXT_PRIMARY,
+                CommandContextMenuItem::MoveUp { cmd_id },
+            );
+            spawn_cmd_ctx_row(
+                &mut commands,
+                overlay_ent,
+                Icon::ArrowDown,
+                colors::TEXT_MUTED,
+                "Move Down".into(),
+                colors::TEXT_PRIMARY,
+                CommandContextMenuItem::MoveDown { cmd_id },
+            );
+
+            // Context-aware async task actions
+            let can_split = match &item.fields {
+                CommandFields::AsyncBlock {
+                    exec_mode: AsyncExecMode::WaitHere | AsyncExecMode::Background,
+                    ..
+                } => true,
+                CommandFields::FluentCall {
+                    handle_name,
+                    builder_type,
+                    ..
+                } if handle_name.trim().is_empty() => builder_type != "Unit",
+                CommandFields::ActionCall { handle_name, .. }
+                    if handle_name.trim().is_empty() =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if can_split {
+                spawn_cmd_ctx_row(
+                    &mut commands,
+                    overlay_ent,
+                    Icon::Hourglass,
+                    colors::CMD_AWAIT,
+                    "Split to Deferred Await".into(),
+                    colors::TEXT_PRIMARY,
+                    CommandContextMenuItem::SplitDeferredAwait { cmd_id },
+                );
+            }
+            if let Some(info) = doc.task_analysis.info_for_cmd(cmd_id)
+                && !info.is_adjacent_single_use
+            {
+                if info.producer_cmd_idx == cmd_id {
+                    if let Some(&cons_idx) = info.consumer_cmd_indices.first() {
+                        let line = info.consumer_lines.first().copied().unwrap_or(0);
+                        spawn_cmd_ctx_row(
+                            &mut commands,
+                            overlay_ent,
+                            Icon::CornerDownRight,
+                            colors::CMD_AWAIT,
+                            format!("Jump to Await (L{line})"),
+                            colors::TEXT_PRIMARY,
+                            CommandContextMenuItem::JumpToCommand {
+                                target_cmd_id: cons_idx,
+                            },
+                        );
+                    }
+                } else {
+                    spawn_cmd_ctx_row(
+                        &mut commands,
+                        overlay_ent,
+                        Icon::CornerDownRight,
+                        colors::CMD_AWAIT,
+                        format!("Jump to Task Start (L{})", info.producer_line),
+                        colors::TEXT_PRIMARY,
+                        CommandContextMenuItem::JumpToCommand {
+                            target_cmd_id: info.producer_cmd_idx,
+                        },
+                    );
+                }
+            }
+
+            spawn_cmd_ctx_divider(&mut commands, overlay_ent);
+            spawn_cmd_ctx_row(
+                &mut commands,
+                overlay_ent,
+                Icon::Trash2,
+                colors::ERROR_RED,
+                "Delete Command".into(),
+                colors::ERROR_RED,
+                CommandContextMenuItem::Delete { cmd_id },
+            );
+        }
+        CommandMenuMode::InsertAfter | CommandMenuMode::InsertInside => {
+            let is_inside = menu.mode == CommandMenuMode::InsertInside;
+            let hdr_text = if is_inside {
+                format!("Insert Inside Line {}", item.line)
+            } else {
+                format!("Insert After Line {}", item.line)
+            };
+            let hdr = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        padding: UiRect::axes(px(8), px(3)),
+                    }
+                    Pickable::IGNORE
+                    Children [
+                        Text({hdr_text})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(10.0),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        TextLayout { linebreak: LineBreak::NoWrap }
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(overlay_ent).add_child(hdr);
+            spawn_cmd_ctx_divider(&mut commands, overlay_ent);
+
+            let presets: &[(Icon, Color, &str, NewCommandPreset)] = &[
+                (Icon::MessageSquare, command_accent(CommandKind::Dialogue), "Dialogue", NewCommandPreset::Dialogue),
+                (Icon::User, command_accent(CommandKind::Character), "Character", NewCommandPreset::Character),
+                (Icon::Image, command_accent(CommandKind::Background), "Background", NewCommandPreset::Background),
+                (Icon::Music, command_accent(CommandKind::Audio), "Audio", NewCommandPreset::Audio),
+                (Icon::GitBranch, command_accent(CommandKind::Choice), "Choice", NewCommandPreset::Choice),
+                (Icon::GitFork, command_accent(CommandKind::ControlFlow), "If Branch", NewCommandPreset::If),
+                (Icon::Repeat, command_accent(CommandKind::ControlFlow), "While Loop", NewCommandPreset::While),
+                (Icon::Clock, command_accent(CommandKind::Wait), "Wait", NewCommandPreset::Wait),
+                (Icon::Layers, command_accent(CommandKind::Parallel), "Parallel", NewCommandPreset::Parallel),
+                (Icon::List, command_accent(CommandKind::Sequence), "Sequence", NewCommandPreset::Sequence),
+                (Icon::Hourglass, command_accent(CommandKind::AwaitTask), "Await Task", NewCommandPreset::AwaitTask),
+                (Icon::Sparkles, command_accent(CommandKind::Action), "Action Call", NewCommandPreset::ActionCall),
+                (Icon::ArrowRight, command_accent(CommandKind::Navigate), "Goto Script", NewCommandPreset::Navigate),
+                (Icon::CornerDownRight, colors::CALL_CYAN, "Call Script", NewCommandPreset::Call),
+                (Icon::SlidersHorizontal, command_accent(CommandKind::Variable), "Variable", NewCommandPreset::Variable),
+                (Icon::Code, command_accent(CommandKind::Raw), "Raw Code", NewCommandPreset::RawCode),
+                (Icon::Hash, command_accent(CommandKind::Comment), "Comment", NewCommandPreset::Comment),
+            ];
+            let grid = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: px(244),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: px(2),
+                        row_gap: px(2),
+                    }
+                })
+                .id();
+            for &(glyph, col, label, preset) in presets {
+                let action = if is_inside {
+                    CommandContextMenuItem::InsertInsidePreset { cmd_id, preset }
+                } else {
+                    CommandContextMenuItem::InsertAfterPreset { cmd_id, preset }
+                };
+                let cell = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: px(120),
+                            height: px(24),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(6),
+                            padding: UiRect::axes(px(7), px(2)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        BackgroundColor({Color::NONE})
+                        action
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_command_ctx_menu_item_over)
+                        on(on_command_ctx_menu_item_out)
+                        on(on_command_ctx_menu_item_press)
+                        Children [
+                            @{icons::icon(glyph, 11.5, col)}
+                            --
+                            Text({label})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                font_size: FontSize::Px(11.0),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                            TextLayout { linebreak: LineBreak::NoWrap }
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(grid).add_child(cell);
+            }
+            commands.entity(overlay_ent).add_child(grid);
+        }
+    }
+}
+
+fn dismiss_command_context_menu(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    hover_map: Res<HoverMap>,
+    parents: Query<&ChildOf>,
+    q_overlay: Query<Entity, With<CommandContextMenuOverlay>>,
+    mut ctx_menu: ResMut<CommandContextMenuState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Some(menu) = ctx_menu.open.as_mut() else {
+        return;
+    };
+    if menu.just_opened {
+        menu.just_opened = false;
+        return;
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        ctx_menu.open = None;
+        redraw.write(RequestRedraw);
+        return;
+    }
+    if mouse.just_pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Right) {
+        let Ok(overlay_ent) = q_overlay.single() else {
+            return;
+        };
+        let inside_menu = hover_map.values().any(|map| {
+            map.keys().any(|&e| {
+                e == overlay_ent || parents.iter_ancestors(e).any(|a| a == overlay_ent)
+            })
+        });
+        if !inside_menu {
+            ctx_menu.open = None;
+            redraw.write(RequestRedraw);
+        }
     }
 }
 
@@ -1139,7 +2172,11 @@ fn compute_virtual_window(
     (first, last, bucket)
 }
 
-fn active_list_metrics(project: &EditorProject, declarations_expanded: bool) -> (usize, f32, f32) {
+fn active_list_metrics(
+    project: &EditorProject,
+    blocks: &[ScriptBlockSpan],
+    declarations_expanded: bool,
+) -> (usize, f32, f32) {
     if !project.search_query.trim().is_empty() {
         return (26, CMD_ROW_PITCH, 48.0);
     }
@@ -1152,6 +2189,7 @@ fn active_list_metrics(project: &EditorProject, declarations_expanded: bool) -> 
             let visible_count = count_visible_rows(
                 &doc.commands,
                 analysis,
+                blocks,
                 declarations_expanded,
                 project.selected_command,
             );
@@ -1168,13 +2206,16 @@ fn cached_active_list_metrics(
     if sync.cached_metrics_valid
         && sync.cached_metrics_revision == project.revision
         && sync.cached_metrics_decl_expanded == sync.declarations_expanded
+        && sync.cached_metrics_expand_ifs == project.expand_all_if_blocks
     {
         return sync.cached_metrics;
     }
-    let metrics = active_list_metrics(project, sync.declarations_expanded);
+    let blocks = ensure_cached_blocks(project, sync).to_vec();
+    let metrics = active_list_metrics(project, &blocks, sync.declarations_expanded);
     sync.cached_metrics_valid = true;
     sync.cached_metrics_revision = project.revision;
     sync.cached_metrics_decl_expanded = sync.declarations_expanded;
+    sync.cached_metrics_expand_ifs = project.expand_all_if_blocks;
     sync.cached_metrics = metrics;
     metrics
 }
@@ -1182,6 +2223,7 @@ fn cached_active_list_metrics(
 fn count_visible_rows(
     commands: &[CommandItem],
     analysis: &TaskBindingAnalysis,
+    blocks: &[ScriptBlockSpan],
     declarations_expanded: bool,
     selected_command: Option<usize>,
 ) -> usize {
@@ -1190,6 +2232,8 @@ fn count_visible_rows(
         || decl_range.is_some_and(|(s, e, _)| {
             selected_command.is_some_and(|sel| sel >= s && sel < e)
         });
+    let show_block_dividers = blocks.len() >= 2;
+    let mut emitted_blocks = vec![false; blocks.len()];
     let mut count = 0usize;
     let mut idx = 0usize;
     while idx < commands.len() {
@@ -1203,6 +2247,16 @@ fn count_visible_rows(
             }
         }
         if !analysis.folded_consumer_cmds.contains_key(&idx) {
+            if show_block_dividers {
+                let inside_decl = decl_range.is_some_and(|(s, e, _)| idx >= s && idx < e);
+                if !inside_decl
+                    && let Some(b_idx) = innermost_block_idx(blocks, commands[idx].line)
+                    && !emitted_blocks[b_idx]
+                {
+                    emitted_blocks[b_idx] = true;
+                    count += 1;
+                }
+            }
             count += 1;
         }
         idx += 1;
@@ -1482,6 +2536,7 @@ fn rebuild_command_list_on_change(
         sync.declarations_expanded = false;
     }
     let (total_rows, pitch, extra_h) = cached_active_list_metrics(&project, &mut sync);
+    let cached_blocks = ensure_cached_blocks(&project, &mut sync).to_vec();
     let (scroll_y, viewport_h) = if let Ok((computed, mut scroll_pos)) = q_scroll.single_mut() {
         let vp_h = (computed.size().y * computed.inverse_scale_factor()).max(420.0);
         let max_scroll = compute_max_scroll_y(total_rows, pitch, vp_h, extra_h);
@@ -1494,6 +2549,7 @@ fn rebuild_command_list_on_change(
                         let visible = build_visible_rows(
                             &doc.commands,
                             analysis,
+                            &cached_blocks,
                             sync.declarations_expanded,
                             Some(target_cmd_id),
                         );
@@ -1533,6 +2589,8 @@ fn rebuild_command_list_on_change(
         && sync.last_playing_cmd == playing_cmd_id
         && sync.last_window_bucket == window_bucket
         && sync.last_declarations_expanded == sync.declarations_expanded
+        && sync.last_expand_all_ifs == project.expand_all_if_blocks
+        && sync.last_selected_graph_node == project.selected_graph_node
     {
         return;
     }
@@ -1548,6 +2606,8 @@ fn rebuild_command_list_on_change(
     sync.last_window_bucket = window_bucket;
     sync.last_active_tab = project.active_tab.clone();
     sync.last_declarations_expanded = sync.declarations_expanded;
+    sync.last_expand_all_ifs = project.expand_all_if_blocks;
+    sync.last_selected_graph_node = project.selected_graph_node.clone();
     sync.last_cull_row_count = usize::MAX;
     redraw.write(RequestRedraw);
 
@@ -1763,11 +2823,13 @@ fn rebuild_command_list_on_change(
             }
 
             // Reuse cached deferred task bindings (`let t = ...` <-> `t.await()`) and build
-            // visible row list (collapsible `Imports & Cast` drawer + auto-folded adjacent awaits).
+            // visible row list (collapsible `Imports & Cast` drawer + neutral CFG block dividers
+            // + auto-folded adjacent awaits).
             let task_analysis = &doc.task_analysis;
             let visible_rows = build_visible_rows(
                 &doc.commands,
                 task_analysis,
+                &cached_blocks,
                 sync.declarations_expanded,
                 project.selected_command,
             );
@@ -1848,6 +2910,22 @@ fn rebuild_command_list_on_change(
                     VisibleRow::DeclarationsHeader { count, expanded } => {
                         let header = spawn_declarations_drawer_row(&mut commands, count, expanded);
                         commands.entity(body_entity).add_child(header);
+                    }
+                    VisibleRow::BlockHeader {
+                        block_idx,
+                        first_cmd_idx,
+                    } => {
+                        if let Some(span) = cached_blocks.get(block_idx) {
+                            let is_selected_block = project.selected_graph_node.as_deref()
+                                == Some(span.block_id.as_str());
+                            let divider = spawn_block_divider_row(
+                                &mut commands,
+                                span,
+                                first_cmd_idx,
+                                is_selected_block,
+                            );
+                            commands.entity(body_entity).add_child(divider);
+                        }
                     }
                     VisibleRow::Command(cmd_idx) => {
                         let item = &doc.commands[cmd_idx];
@@ -1996,6 +3074,95 @@ fn rebuild_command_list_on_change(
             }
         }
     }
+}
+
+fn spawn_block_divider_row(
+    commands: &mut Commands,
+    span: &ScriptBlockSpan,
+    first_cmd_idx: usize,
+    is_selected_block: bool,
+) -> Entity {
+    let range_text = if span.start_line == span.end_line {
+        format!("L{} · {}", span.start_line, span.stmt_count)
+    } else {
+        format!("L{}–L{} · {}", span.start_line, span.end_line, span.stmt_count)
+    };
+    // Strictly neutral monochrome box (no saturated colors) to delineate CFG block boundaries.
+    let bg = if is_selected_block {
+        Color::srgba(1.0, 1.0, 1.0, 0.065)
+    } else {
+        Color::srgba(1.0, 1.0, 1.0, 0.024)
+    };
+    let border = if is_selected_block {
+        Color::srgba(0.76, 0.79, 0.84, 0.56)
+    } else {
+        Color::srgba(0.46, 0.49, 0.54, 0.28)
+    };
+    let title_col = if is_selected_block {
+        Color::srgba(0.86, 0.88, 0.91, 0.95)
+    } else {
+        Color::srgba(0.62, 0.65, 0.70, 0.86)
+    };
+    let meta_col = Color::srgba(0.50, 0.53, 0.58, 0.76);
+    let rule_col = if is_selected_block {
+        Color::srgba(0.72, 0.75, 0.80, 0.32)
+    } else {
+        Color::srgba(0.46, 0.49, 0.54, 0.18)
+    };
+    let title = span.title.clone();
+    commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                height: px(CMD_ROW_HEIGHT),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+                padding: UiRect::axes(px(8), px(2)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({bg})
+            BorderColor::all(border)
+            BlockDividerRow {
+                block_id: {span.block_id.clone()},
+                first_cmd_idx: {first_cmd_idx},
+                start_line: {span.start_line},
+                end_line: {span.end_line},
+            }
+            Tooltip("CFG Block divider — click to jump and focus this Block in Graph")
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_block_divider_press)
+            Children [
+                Text({title})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(10.0),
+                }
+                TextColor({title_col})
+                TextLayout { linebreak: LineBreak::NoWrap }
+                Pickable::IGNORE
+                --
+                Node {
+                    flex_grow: 1.0,
+                    height: px(1),
+                }
+                BackgroundColor({rule_col})
+                Pickable::IGNORE
+                --
+                Text({range_text})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(9.5),
+                }
+                TextColor({meta_col})
+                TextLayout { linebreak: LineBreak::NoWrap }
+                Pickable::IGNORE
+            ]
+        })
+        .id()
 }
 
 fn spawn_declarations_drawer_row(

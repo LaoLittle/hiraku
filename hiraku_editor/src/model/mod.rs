@@ -37,8 +37,9 @@ pub use condition_expr::{
 };
 pub use graph::{
     BasicBlockKind, CachedScriptAnalysis, GraphEdge, GraphGroupFrame, GraphGroupKind,
-    GraphNodeData, GraphNodeKind, StoryGraph, build_folder_subgraph_cached, build_script_cfg_graph,
-    build_story_graph, build_story_graph_cached,
+    GraphNodeData, GraphNodeKind, ScriptBlockSpan, StoryGraph, build_folder_subgraph_cached,
+    build_script_cfg_graph, build_story_graph, build_story_graph_cached,
+    extract_script_block_spans, innermost_block_span,
 };
 pub use project::{
     AssetCatalogIndex, ChoiceParamRequirement, EditorDiagnostic, EditorProject, GraphScope,

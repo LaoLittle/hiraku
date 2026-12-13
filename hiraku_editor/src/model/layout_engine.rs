@@ -1620,8 +1620,14 @@ fn estimate_node_height(node: &GraphNodeData) -> f32 {
             let preview_rows = scripts.len().min(6) + usize::from(scripts.len() > 6);
             78.0 + preview_rows as f32 * 30.0 + visible_ports as f32 * 40.0
         }
-        GraphNodeKind::Block { preview_lines, .. } => {
-            78.0 + preview_lines.len().min(3) as f32 * 18.0 + visible_ports as f32 * 38.0
+        GraphNodeKind::Block {
+            preview_lines,
+            statement_count,
+            ..
+        } => {
+            let total_rows = (*statement_count).max(preview_lines.len());
+            let visible_rows = total_rows.min(5) + usize::from(total_rows > 5);
+            82.0 + visible_rows as f32 * 20.0 + visible_ports as f32 * 38.0
         }
     }
 }

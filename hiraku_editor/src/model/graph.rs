@@ -1012,6 +1012,62 @@ pub fn build_folder_subgraph_cached<'a>(
     graph
 }
 
+/// Lightweight block boundary descriptor matching Level-3 Script CFG nodes, used by
+/// the Command List to render neutral monochrome block divider frames without running graph layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptBlockSpan {
+    pub block_id: String,
+    pub title: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub stmt_count: usize,
+}
+
+/// Extracts Level-3 Script CFG block boundaries in appearance order without running layout
+/// or reparsing commands (fast enough to run once per script open/edit).
+pub fn extract_script_block_spans(
+    script_path: &str,
+    source: &str,
+    expand_all_ifs: bool,
+    may_return: &BTreeMap<String, bool>,
+) -> Vec<ScriptBlockSpan> {
+    let Ok(program) = hiraku_script::parse_program(source) else {
+        return Vec::new();
+    };
+    if program.statements.is_empty() {
+        return Vec::new();
+    }
+    let mut builder = ScriptCfgBuilder::new(script_path, source, expand_all_ifs, may_return);
+    let _exits = builder.build_stmts(&program.statements, Vec::new());
+    builder
+        .nodes
+        .into_iter()
+        .filter_map(|node| match node.kind {
+            GraphNodeKind::Block {
+                start_line,
+                end_line,
+                statement_count,
+                ..
+            } => Some(ScriptBlockSpan {
+                block_id: node.id,
+                title: node.title,
+                start_line,
+                end_line,
+                stmt_count: statement_count,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Finds the innermost `ScriptBlockSpan` covering `line` (matching `StoryGraph::block_for_line`).
+pub fn innermost_block_span(spans: &[ScriptBlockSpan], line: usize) -> Option<&ScriptBlockSpan> {
+    spans
+        .iter()
+        .filter(|b| line >= b.start_line && line <= b.end_line)
+        .min_by_key(|b| b.end_line.saturating_sub(b.start_line))
+}
+
 /// Builds a Level-3 Semantic Basic Block / Control-Flow Graph for a single `.hks` script.
 ///
 /// - Linear sequences of commands merge into compact `Sequence` blocks with line ranges & previews.

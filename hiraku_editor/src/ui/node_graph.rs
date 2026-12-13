@@ -31,13 +31,13 @@ use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{
     BasicBlockKind, EditorProject, GraphGroupKind, GraphNodeData, GraphNodeKind, GraphScope,
-    StoryGraph,
+    ScriptDocument, StoryGraph,
     graph::{
         build_folder_subgraph_cached, build_script_cfg_graph, display_script_name,
         nested_story_folder,
     },
 };
-use crate::theme::{color_to_linear_vec4, colors};
+use crate::theme::{color_to_linear_vec4, colors, command_accent};
 use crate::ui::multi_window::{
     DetachPanelButton, DetachPanelIcon, DetachablePanel, PanelWindowQuery,
     on_toggle_detach_panel_clicked,
@@ -294,9 +294,6 @@ struct BreadcrumbFolderButton(String);
 struct ShowCallWiresIcon;
 
 #[derive(Component, Default, Clone, Copy)]
-struct ScriptCfgToggleIcon;
-
-#[derive(Component, Default, Clone, Copy)]
 struct ExpandIfsToggleIcon;
 
 #[derive(Component, Clone, Default)]
@@ -378,6 +375,13 @@ struct BlockTaskChipButton {
     handle: String,
     paired_block_id: String,
     paired_cmd_idx: usize,
+}
+
+#[derive(Component, Clone, Default)]
+struct BlockCommandPreviewRow {
+    script_path: String,
+    block_id: String,
+    cmd_id: usize,
 }
 
 #[derive(Component, Clone)]
@@ -671,14 +675,11 @@ pub fn node_graph_panel_scene() -> impl Scene {
                 }
                 Children [
                     @FeathersToolButton {
-                        @caption: bsn! {
-                            @{icons::button_icon_colored(Icon::Layers, 13.5, colors::TEXT_MUTED)}
-                            ScriptCfgToggleIcon
-                        },
+                        @caption: bsn! { @{icons::button_icon_colored(Icon::Crosshair, 13.5, colors::PLAY_GREEN)} },
                         @variant: ButtonVariant::Plain,
                     }
-                    Tooltip("Toggle Script Basic Block Graph (Level 3)")
-                    on(on_toggle_script_cfg)
+                    Tooltip("Locate Playing Unit (Click: same-level jump, Double-click: Script Block)")
+                    on(on_locate_playing)
                     --
                     @FeathersToolButton {
                         @caption: bsn! {
@@ -878,13 +879,6 @@ pub fn node_graph_panel_scene() -> impl Scene {
                     }
                     Tooltip("Fit Graph to View")
                     on(on_fit_graph)
-                    --
-                    @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon_colored(Icon::Crosshair, 13.5, colors::PLAY_GREEN)} },
-                        @variant: ButtonVariant::Plain,
-                    }
-                    Tooltip("Locate Playing Unit (Click: current level, Double-click: Script Block)")
-                    on(on_locate_playing)
                 ]
                 --
                 // Right-click secondary context menu overlay (canvas / script / folder actions)
@@ -945,32 +939,6 @@ fn on_toggle_call_wires(_: On<Activate>, mut project: ResMut<EditorProject>) {
     let state = if project.show_call_wires { "shown" } else { "hidden" };
     project.log_info(format!("Graph call wires {state}"));
     project.bump_graph();
-}
-
-fn on_toggle_script_cfg(
-    _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut view: ResMut<GraphCanvasView>,
-) {
-    match project.graph_scope {
-        GraphScope::Script(_) => {
-            if project.step_up_graph_scope() {
-                view.target_offset = Vec2::new(24.0, 48.0);
-                view.target_zoom = 0.92;
-            }
-        }
-        GraphScope::Root | GraphScope::Folder(_) => {
-            if let Some(active) = project.active_tab.clone()
-                && !project.is_ui_script(&active)
-            {
-                project.enter_script_scope(active);
-                view.target_offset = Vec2::new(32.0, 58.0);
-                view.target_zoom = 0.96;
-            } else {
-                project.log_warn("Open a story .hks script to inspect its Basic Block CFG");
-            }
-        }
-    }
 }
 
 fn on_toggle_expand_ifs(_: On<Activate>, mut project: ResMut<EditorProject>) {
@@ -1115,56 +1083,105 @@ fn on_locate_playing(
         return;
     }
 
-    // Single-click: locate the currently executing unit within the current graph scope
-    // (Root -> Folder/Script, Folder -> Script, Script -> Basic Block), with fallback to active tab.
-    let graph = active_display_graph(&project);
-    let target_node = match &project.graph_scope {
+    // Single-click: same-level smart locate of the currently executing unit:
+    // - Script(cur): if playing script differs, switch directly to playing script's Script CFG & focus its playing block.
+    // - Folder(cur): if playing script lives in a different folder, switch directly to that folder & focus the script
+    //   (or step out to Root if the playing script is a top-level script).
+    // - Root: focus the top-level Folder or Script containing the playing script.
+    let current_scope = project.graph_scope.clone();
+    match current_scope {
         GraphScope::Script(scope_script) => {
-            if rt_script.as_deref() == Some(scope_script.as_str())
+            let target_script = if let Some(playing) = rt_script.as_ref()
+                && playing != &scope_script
+                && project.documents.contains_key(playing)
+                && !project.is_ui_script(playing)
+            {
+                project.enter_script_scope(playing.clone());
+                playing.clone()
+            } else {
+                scope_script
+            };
+            let is_playing_script = rt_script.as_deref() == Some(target_script.as_str());
+            if is_playing_script && let Some(line) = rt_line {
+                project.jump_to_playing_line(&target_script, line);
+            }
+            let graph = active_display_graph(&project);
+            let target_node = if is_playing_script
                 && let Some(line) = rt_line
                 && let Some(block_id) = graph.block_for_line(line)
             {
                 graph.node(block_id)
-            } else if project.active_tab.as_deref() == Some(scope_script.as_str())
+            } else if project.active_tab.as_deref() == Some(target_script.as_str())
                 && let Some(sel_line) = project.selected_command_item().map(|c| c.line)
                 && let Some(block_id) = graph.block_for_line(sel_line)
             {
                 graph.node(block_id)
             } else {
                 graph.nodes.first()
+            };
+            if let Some(node) = target_node {
+                let node_id = node.id.clone();
+                let center_world = node.position + Vec2::new(118.0, 80.0);
+                view.target_zoom = view.target_zoom.clamp(0.85, 1.15);
+                view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
+                project.select_graph_node(Some(node_id));
+                redraw.write(RequestRedraw);
             }
         }
-        GraphScope::Root | GraphScope::Folder(_) => {
+        GraphScope::Folder(cur_folder) => {
+            if let Some(playing) = rt_script.as_ref() {
+                match nested_story_folder(playing) {
+                    Some(playing_folder) if playing_folder != cur_folder => {
+                        project.enter_folder_scope(playing_folder);
+                    }
+                    None => {
+                        project.graph_scope = GraphScope::Root;
+                        project.log_info("Graph scope: Home");
+                        project.session_dirty = true;
+                        project.bump_graph();
+                    }
+                    _ => {}
+                }
+            }
+            let graph = active_display_graph(&project);
             let lookup_script = rt_script.as_deref().or(project.active_tab.as_deref());
-            lookup_script
+            let target_node = lookup_script
                 .and_then(|s| graph.node_for_script(s).and_then(|id| graph.node(id)))
                 .or_else(|| {
                     project
                         .active_tab
                         .as_deref()
                         .and_then(|s| graph.node_for_script(s).and_then(|id| graph.node(id)))
-                })
+                });
+            if let Some(node) = target_node {
+                let node_id = node.id.clone();
+                let center_world = node.position + Vec2::new(118.0, 72.0);
+                view.target_zoom = view.target_zoom.clamp(0.85, 1.15);
+                view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
+                project.select_graph_node(Some(node_id));
+                redraw.write(RequestRedraw);
+            }
         }
-    };
-
-    if let Some(node) = target_node {
-        let node_id = node.id.clone();
-        let center_world = node.position + Vec2::new(118.0, 72.0);
-        view.target_zoom = view.target_zoom.clamp(0.85, 1.15);
-        view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
-        if let GraphScope::Script(scope_script) = &project.graph_scope.clone()
-            && rt_script.as_deref() == Some(scope_script.as_str())
-            && let Some(line) = rt_line
-        {
-            project.jump_to_playing_line(scope_script, line);
+        GraphScope::Root => {
+            let graph = active_display_graph(&project);
+            let lookup_script = rt_script.as_deref().or(project.active_tab.as_deref());
+            let target_node = lookup_script
+                .and_then(|s| graph.node_for_script(s).and_then(|id| graph.node(id)))
+                .or_else(|| {
+                    project
+                        .active_tab
+                        .as_deref()
+                        .and_then(|s| graph.node_for_script(s).and_then(|id| graph.node(id)))
+                });
+            if let Some(node) = target_node {
+                let node_id = node.id.clone();
+                let center_world = node.position + Vec2::new(118.0, 72.0);
+                view.target_zoom = view.target_zoom.clamp(0.85, 1.15);
+                view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
+                project.select_graph_node(Some(node_id));
+                redraw.write(RequestRedraw);
+            }
         }
-        project.select_graph_node(Some(node_id));
-        redraw.write(RequestRedraw);
-    } else if let Some(playing) = rt_script {
-        project.log_info(format!(
-            "Currently playing `{playing}` (double-click Locate to jump directly to its Script Block)"
-        ));
-        project.bump();
     }
 }
 
@@ -2663,27 +2680,11 @@ fn rebuild_graph_ui_on_change(
     q_minimap: Query<Entity, With<GraphMinimapSurface>>,
     mut q_call_toggle_icon: Query<
         &mut TextColor,
-        (
-            With<ShowCallWiresIcon>,
-            Without<ScriptCfgToggleIcon>,
-            Without<ExpandIfsToggleIcon>,
-        ),
-    >,
-    mut q_cfg_toggle_icon: Query<
-        &mut TextColor,
-        (
-            With<ScriptCfgToggleIcon>,
-            Without<ShowCallWiresIcon>,
-            Without<ExpandIfsToggleIcon>,
-        ),
+        (With<ShowCallWiresIcon>, Without<ExpandIfsToggleIcon>),
     >,
     mut q_ifs_toggle_icon: Query<
         &mut TextColor,
-        (
-            With<ExpandIfsToggleIcon>,
-            Without<ShowCallWiresIcon>,
-            Without<ScriptCfgToggleIcon>,
-        ),
+        (With<ExpandIfsToggleIcon>, Without<ShowCallWiresIcon>),
     >,
     mut wire_materials: ResMut<Assets<ConnectionMaterial>>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -2723,13 +2724,6 @@ fn rebuild_graph_ui_on_change(
     if let Ok(mut icon_color) = q_call_toggle_icon.single_mut() {
         icon_color.0 = if project.show_call_wires {
             colors::CALL_CYAN
-        } else {
-            colors::TEXT_MUTED
-        };
-    }
-    if let Ok(mut icon_color) = q_cfg_toggle_icon.single_mut() {
-        icon_color.0 = if in_script_scope {
-            colors::GRAPH_NODE_SELECTED_BORDER
         } else {
             colors::TEXT_MUTED
         };
@@ -2956,6 +2950,16 @@ fn rebuild_graph_ui_on_change(
         .selected_graph_node
         .as_deref()
         .is_some_and(|sel| display_graph.node(sel).is_some());
+    let scope_doc = match &project.graph_scope {
+        GraphScope::Script(path) => project.documents.get(path),
+        _ => None,
+    };
+    let scope_playing_line = match &project.graph_scope {
+        GraphScope::Script(path) if runtime_script.as_deref() == Some(path.as_str()) => {
+            runtime_line
+        }
+        _ => None,
+    };
     for node in &display_graph.nodes {
         let is_selected = if in_script_scope {
             if explicit_sel_in_scope {
@@ -2988,6 +2992,9 @@ fn rebuild_graph_ui_on_change(
             is_selected,
             is_playing,
             project.show_call_wires || in_script_scope,
+            scope_doc,
+            project.selected_command,
+            scope_playing_line,
         );
         commands.entity(world_entity).add_child(card);
     }
@@ -3783,6 +3790,26 @@ fn wire_style_params(
     }
 }
 
+fn on_block_cmd_preview_press(
+    mut press: On<PointerPress>,
+    q_row: Query<&BlockCommandPreviewRow>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(row) = q_row.get(press.event_target()) {
+        if project.active_tab.as_deref() != Some(row.script_path.as_str()) {
+            project.open_script(&row.script_path);
+        }
+        project.selected_command = Some(row.cmd_id);
+        project.pending_scroll_to_command = Some(row.cmd_id);
+        project.select_graph_node(Some(row.block_id.clone()));
+        press.propagate(false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_graph_node_card(
     commands: &mut Commands,
     node: &GraphNodeData,
@@ -3791,6 +3818,9 @@ fn spawn_graph_node_card(
     is_selected: bool,
     is_playing: bool,
     show_call_wires: bool,
+    script_doc: Option<&ScriptDocument>,
+    selected_cmd: Option<usize>,
+    playing_line: Option<usize>,
 ) -> Entity {
     let border_color = if is_playing {
         colors::GRAPH_NODE_ACTIVE_BORDER
@@ -3961,41 +3991,223 @@ fn spawn_graph_node_card(
         })
         .id();
 
-    // Level-3 Basic Block statement preview lines (dialogues / conditions / key cues)
-    if let GraphNodeKind::Block { preview_lines, .. } = &node.kind
-        && !preview_lines.is_empty()
+    // Level-3 Basic Block compact Command List preview (up to 5 interactive mini-rows).
+    // When executing inside this block, centers the preview window around the live playing command.
+    if let GraphNodeKind::Block {
+        script_path,
+        start_line,
+        end_line,
+        preview_lines,
+        ..
+    } = &node.kind
     {
-        let preview_box = commands
-            .spawn_scene(bsn! {
-                Node {
-                    width: percent(100),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Column,
-                    row_gap: px(2),
-                    padding: UiRect::axes(px(7), px(5)),
-                    border_radius: BorderRadius::all(px(4)),
-                    overflow: Overflow::clip(),
-                }
-                BackgroundColor({colors::GRAPH_BG.with_alpha(0.75)})
-                Pickable::IGNORE
+        let block_cmds: Vec<&crate::model::CommandItem> = script_doc
+            .map(|doc| {
+                doc.commands
+                    .iter()
+                    .filter(|c| {
+                        c.line >= *start_line
+                            && c.line <= *end_line
+                            && !doc.task_analysis.folded_consumer_cmds.contains_key(&c.id)
+                    })
+                    .collect()
             })
-            .id();
-        for line in preview_lines {
-            let lbl = commands
+            .unwrap_or_default();
+
+        if !block_cmds.is_empty() {
+            const MAX_BLOCK_PREVIEW_ROWS: usize = 5;
+            let playing_pos = if is_playing {
+                playing_line.and_then(|line| {
+                    block_cmds
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.line <= line)
+                        .max_by_key(|(_, c)| c.line)
+                        .map(|(pos, _)| pos)
+                })
+            } else {
+                None
+            };
+            let total = block_cmds.len();
+            let (win_start, win_end) = if total <= MAX_BLOCK_PREVIEW_ROWS {
+                (0, total)
+            } else if let Some(p_pos) = playing_pos {
+                let half = MAX_BLOCK_PREVIEW_ROWS / 2;
+                let s = p_pos
+                    .saturating_sub(half)
+                    .min(total - MAX_BLOCK_PREVIEW_ROWS);
+                (s, s + MAX_BLOCK_PREVIEW_ROWS)
+            } else {
+                (0, MAX_BLOCK_PREVIEW_ROWS)
+            };
+            let hidden_above = win_start;
+            let hidden_below = total.saturating_sub(win_end);
+
+            let preview_box = commands
                 .spawn_scene(bsn! {
-                    Text({line.clone()})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(10.0),
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(2),
+                        padding: UiRect::axes(px(5), px(4)),
+                        border_radius: BorderRadius::all(px(4)),
+                        overflow: Overflow::clip(),
                     }
-                    TextColor({colors::TEXT_PRIMARY.with_alpha(0.88)})
-                    TextLayout { linebreak: LineBreak::NoWrap }
+                    BackgroundColor({colors::GRAPH_BG.with_alpha(0.75)})
+                })
+                .id();
+
+            if hidden_above > 0 {
+                let first_id = block_cmds[0].id;
+                let above_lbl = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            padding: UiRect::horizontal(px(4)),
+                        }
+                        BlockCommandPreviewRow {
+                            script_path: {script_path.clone()},
+                            block_id: {node.id.clone()},
+                            cmd_id: {first_id},
+                        }
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_block_cmd_preview_press)
+                        Children [
+                            Text({format!("… +{hidden_above} earlier")})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                font_size: FontSize::Px(9.5),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                            TextLayout { linebreak: LineBreak::NoWrap }
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(preview_box).add_child(above_lbl);
+            }
+
+            for (slice_pos, cmd) in block_cmds[win_start..win_end].iter().enumerate() {
+                let abs_pos = win_start + slice_pos;
+                let row_is_playing = playing_pos == Some(abs_pos);
+                let row_is_selected = selected_cmd == Some(cmd.id);
+                let accent = command_accent(cmd.kind);
+                let glyph = icons::command_icon(cmd.kind);
+                let summary_text = truncate_portal_label(&cmd.summary, 28);
+                let row_bg = if row_is_playing {
+                    colors::ROW_PLAYING_BG
+                } else if row_is_selected {
+                    colors::ROW_SELECTED_BG.with_alpha(0.7)
+                } else {
+                    Color::NONE
+                };
+                let text_col = if row_is_playing {
+                    colors::ROW_PLAYING_BORDER
+                } else {
+                    colors::TEXT_PRIMARY.with_alpha(0.90)
+                };
+                let row_ent = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            height: px(18),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(5),
+                            padding: UiRect::horizontal(px(4)),
+                            border_radius: BorderRadius::all(px(3)),
+                            overflow: Overflow::clip(),
+                        }
+                        BackgroundColor({row_bg})
+                        BlockCommandPreviewRow {
+                            script_path: {script_path.clone()},
+                            block_id: {node.id.clone()},
+                            cmd_id: {cmd.id},
+                        }
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_block_cmd_preview_press)
+                        Children [
+                            @{icons::icon(glyph, 10.5, accent)}
+                            --
+                            Text({summary_text})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                font_size: FontSize::Px(10.0),
+                            }
+                            TextColor({text_col})
+                            TextLayout { linebreak: LineBreak::NoWrap }
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(preview_box).add_child(row_ent);
+            }
+
+            if hidden_below > 0 {
+                let next_id = block_cmds[win_end].id;
+                let more_lbl = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            padding: UiRect::axes(px(4), px(1)),
+                        }
+                        BlockCommandPreviewRow {
+                            script_path: {script_path.clone()},
+                            block_id: {node.id.clone()},
+                            cmd_id: {next_id},
+                        }
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_block_cmd_preview_press)
+                        Children [
+                            Text({format!("… +{hidden_below} more commands")})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                font_size: FontSize::Px(9.5),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                            TextLayout { linebreak: LineBreak::NoWrap }
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(preview_box).add_child(more_lbl);
+            }
+            commands.entity(card).add_child(preview_box);
+        } else if !preview_lines.is_empty() {
+            let preview_box = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(2),
+                        padding: UiRect::axes(px(7), px(5)),
+                        border_radius: BorderRadius::all(px(4)),
+                        overflow: Overflow::clip(),
+                    }
+                    BackgroundColor({colors::GRAPH_BG.with_alpha(0.75)})
                     Pickable::IGNORE
                 })
                 .id();
-            commands.entity(preview_box).add_child(lbl);
+            for line in preview_lines {
+                let lbl = commands
+                    .spawn_scene(bsn! {
+                        Text({line.clone()})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(10.0),
+                        }
+                        TextColor({colors::TEXT_PRIMARY.with_alpha(0.88)})
+                        TextLayout { linebreak: LineBreak::NoWrap }
+                        Pickable::IGNORE
+                    })
+                    .id();
+                commands.entity(preview_box).add_child(lbl);
+            }
+            commands.entity(card).add_child(preview_box);
         }
-        commands.entity(card).add_child(preview_box);
     }
 
     // Level-3 cross-block deferred async task chips (`↗ #1` producer, `⏳ #1` consumer).
