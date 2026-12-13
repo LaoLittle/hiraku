@@ -6,8 +6,8 @@
 //!   `Delete` actions.
 //! - Center pane: Interactive scaled logical canvas rendering real textures (including PSD-cached
 //!   assets via `VfsOverlay`), styled text with live mock dialogue/choice preview, direct drag-to-move
-//!   and corner drag-to-resize, plus a toggleable live monospace Code view and real-time engine
-//!   UI diagnostics (`hiraku_engine::authoring::check_ui_sources`).
+//!   and corner drag-to-resize, plus a toggleable live monospace Code view and real-time single-entry
+//!   engine UI diagnostics (`hiraku_engine::authoring::check_ui_entry_source`).
 //! - Right pane: Lossless structured property inspector (`X`, `Y`, `W`, `H`, content/asset,
 //!   font size, color RGBA, visibility, quick texture chips, and diagnostics).
 
@@ -82,16 +82,19 @@ pub struct UiEditorState {
     pub model: UiDocumentModel,
     pub diagnostics: Vec<String>,
     last_project_revision: u64,
+    last_active_doc: Option<String>,
     last_doc_source_hash: u64,
     last_asset_count: usize,
-    ui_dirty: bool,
+    left_dirty: bool,
+    canvas_dirty: bool,
     inspector_dirty: bool,
+    diag_dirty: bool,
     pending_code_seed: bool,
     pending_field_seed: bool,
     drag: Option<ActiveUiDrag>,
     catalog: Option<AuthoringPreviewCatalog>,
     catalog_root: Option<PathBuf>,
-    texture_handles: HashMap<String, Handle<BevyImage>>,
+    texture_handles: HashMap<String, Option<Handle<BevyImage>>>,
     canvas_scale: f32,
 }
 
@@ -106,10 +109,13 @@ impl Default for UiEditorState {
             model: UiDocumentModel::default(),
             diagnostics: Vec::new(),
             last_project_revision: u64::MAX,
+            last_active_doc: None,
             last_doc_source_hash: 0,
             last_asset_count: usize::MAX,
-            ui_dirty: true,
+            left_dirty: true,
+            canvas_dirty: true,
             inspector_dirty: true,
+            diag_dirty: false,
             pending_code_seed: false,
             pending_field_seed: false,
             drag: None,
@@ -134,8 +140,8 @@ impl UiEditorState {
         project: &EditorProject,
         images: &mut Assets<BevyImage>,
     ) -> Option<Handle<BevyImage>> {
-        if let Some(h) = self.texture_handles.get(texture_id) {
-            return Some(h.clone());
+        if let Some(cached) = self.texture_handles.get(texture_id) {
+            return cached.clone();
         }
         if self.catalog.is_none() || self.catalog_root.as_deref() != Some(project.root.as_path()) {
             self.catalog =
@@ -143,37 +149,39 @@ impl UiEditorState {
                     .ok();
             self.catalog_root = Some(project.root.clone());
         }
-        let spec = self.catalog.as_ref()?.resolve_texture(texture_id).ok()?;
-        let dyn_img = image::open(&spec.image_path).ok()?;
-        let mut rgba = dyn_img.to_rgba8();
-        if let Some([rx, ry, rw, rh]) = spec.rect {
-            let x = (rx.max(0.0).round() as u32).min(rgba.width().saturating_sub(1));
-            let y = (ry.max(0.0).round() as u32).min(rgba.height().saturating_sub(1));
-            let w = (rw.max(1.0).round() as u32).min(rgba.width().saturating_sub(x));
-            let h = (rh.max(1.0).round() as u32).min(rgba.height().saturating_sub(y));
-            if w > 0 && h > 0 {
-                rgba = image::imageops::crop_imm(&rgba, x, y, w, h).to_image();
+        let loaded = (|| {
+            let spec = self.catalog.as_ref()?.resolve_texture(texture_id).ok()?;
+            let dyn_img = image::open(&spec.image_path).ok()?;
+            let mut rgba = dyn_img.to_rgba8();
+            if let Some([rx, ry, rw, rh]) = spec.rect {
+                let x = (rx.max(0.0).round() as u32).min(rgba.width().saturating_sub(1));
+                let y = (ry.max(0.0).round() as u32).min(rgba.height().saturating_sub(1));
+                let w = (rw.max(1.0).round() as u32).min(rgba.width().saturating_sub(x));
+                let h = (rh.max(1.0).round() as u32).min(rgba.height().saturating_sub(y));
+                if w > 0 && h > 0 {
+                    rgba = image::imageops::crop_imm(&rgba, x, y, w, h).to_image();
+                }
             }
-        }
-        let (w, h) = rgba.dimensions();
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let bevy_img = BevyImage::new(
-            Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            rgba.into_raw(),
-            TextureFormat::Rgba8UnormSrgb,
-            RenderAssetUsages::RENDER_WORLD,
-        );
-        let handle = images.add(bevy_img);
+            let (w, h) = rgba.dimensions();
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let bevy_img = BevyImage::new(
+                Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                TextureDimension::D2,
+                rgba.into_raw(),
+                TextureFormat::Rgba8UnormSrgb,
+                RenderAssetUsages::RENDER_WORLD,
+            );
+            Some(images.add(bevy_img))
+        })();
         self.texture_handles
-            .insert(texture_id.to_string(), handle.clone());
-        Some(handle)
+            .insert(texture_id.to_string(), loaded.clone());
+        loaded
     }
 }
 
@@ -737,7 +745,7 @@ fn collect_ui_doc_paths(project: &EditorProject) -> Vec<String> {
     let mut paths: Vec<String> = project
         .documents
         .iter()
-        .filter(|(p, d)| p.ends_with(".hks") && crate::model::graph::is_ui_script_source(&d.source))
+        .filter(|(p, d)| p.ends_with(".hks") && d.is_ui_script)
         .map(|(p, _)| p.clone())
         .collect();
     paths.sort();
@@ -757,19 +765,20 @@ fn sync_ui_editor_model(
         return;
     }
 
-    let ui_paths = collect_ui_doc_paths(&project);
     let doc_missing = state
         .active_doc
         .as_deref()
         .is_none_or(|p| !project.documents.contains_key(p));
     if doc_missing {
+        let ui_paths = collect_ui_doc_paths(&project);
         state.active_doc = ui_paths
             .iter()
             .find(|p| p.ends_with("dialogue.hks") || p.ends_with("dialogue.ui.hks"))
             .or_else(|| ui_paths.first())
             .cloned();
         state.selected_widget = None;
-        state.ui_dirty = true;
+        state.left_dirty = true;
+        state.canvas_dirty = true;
         state.inspector_dirty = true;
         state.pending_code_seed = true;
     }
@@ -788,21 +797,66 @@ fn sync_ui_editor_model(
     {
         state.invalidate_textures();
         state.last_asset_count = asset_sig;
+        state.canvas_dirty = true;
     }
 
-    if state.last_project_revision != project.revision
-        || state.last_doc_source_hash != source_hash
-        || workspace_tab.is_changed()
-    {
-        state.last_project_revision = project.revision;
-        state.last_doc_source_hash = source_hash;
+    let project_changed = state.last_project_revision != project.revision;
+    let doc_changed = state.last_active_doc != state.active_doc
+        || state.last_doc_source_hash != source_hash;
+    let tab_changed = workspace_tab.is_changed();
 
+    if project_changed || doc_changed || tab_changed {
+        state.last_project_revision = project.revision;
+        if project_changed {
+            state.left_dirty = true;
+        }
+        if doc_changed || tab_changed {
+            state.last_active_doc = state.active_doc.clone();
+            state.last_doc_source_hash = source_hash;
+
+            if let Some(path) = state.active_doc.clone()
+                && let Some(doc) = project.documents.get(&path)
+            {
+                state.model = parse_ui_document(&doc.source, project.canvas_size);
+                if state
+                    .selected_widget
+                    .is_some_and(|id| id >= state.model.nodes.len())
+                {
+                    state.selected_widget = state.model.nodes.first().map(|n| n.id);
+                }
+                if state.selected_widget.is_none() {
+                    state.selected_widget = state
+                        .model
+                        .nodes
+                        .iter()
+                        .find(|n| !matches!(n.kind, UiWidgetKind::Canvas))
+                        .or_else(|| state.model.nodes.first())
+                        .map(|n| n.id);
+                }
+                state.diag_dirty = true;
+            } else {
+                state.model = UiDocumentModel::default();
+                state.diagnostics.clear();
+                state.selected_widget = None;
+                state.diag_dirty = false;
+            }
+            state.left_dirty = true;
+            state.canvas_dirty = true;
+            state.inspector_dirty = true;
+            state.pending_field_seed = true;
+            if !state.code_mode {
+                state.pending_code_seed = true;
+            }
+        }
+    }
+
+    // Validate only the active UI `.hks` entry (plus its transitive UI/declaration `@` closure)
+    // once editing/dragging settles, avoiding full-project Story+UI compilation stalls.
+    if state.diag_dirty && state.drag.is_none() {
+        state.diag_dirty = false;
         if let Some(path) = state.active_doc.clone()
-            && let Some(doc) = project.documents.get(&path)
+            && project.documents.contains_key(&path)
         {
-            state.model = parse_ui_document(&doc.source, project.canvas_size);
-            // Validate the active UI `.hks` component alongside project modules so
-            // `@` references (`@root.startup`, `@super...`, shared helpers) resolve cleanly.
             let relevant_sources: Vec<ScriptSource> = project
                 .documents
                 .values()
@@ -812,7 +866,7 @@ fn sync_ui_editor_model(
                     source: d.source.clone(),
                 })
                 .collect();
-            let diags = hiraku_engine::authoring::check_ui_sources(relevant_sources);
+            let diags = hiraku_engine::authoring::check_ui_entry_source(&path, &relevant_sources);
             state.diagnostics = diags
                 .into_iter()
                 .filter(|d| {
@@ -822,32 +876,7 @@ fn sync_ui_editor_model(
                 })
                 .map(|d| d.message)
                 .collect();
-
-            if state
-                .selected_widget
-                .is_some_and(|id| id >= state.model.nodes.len())
-            {
-                state.selected_widget = state.model.nodes.first().map(|n| n.id);
-            }
-            if state.selected_widget.is_none() {
-                state.selected_widget = state
-                    .model
-                    .nodes
-                    .iter()
-                    .find(|n| !matches!(n.kind, UiWidgetKind::Canvas))
-                    .or_else(|| state.model.nodes.first())
-                    .map(|n| n.id);
-            }
-        } else {
-            state.model = UiDocumentModel::default();
-            state.diagnostics.clear();
-            state.selected_widget = None;
-        }
-        state.ui_dirty = true;
-        state.inspector_dirty = true;
-        state.pending_field_seed = true;
-        if !state.code_mode {
-            state.pending_code_seed = true;
+            state.inspector_dirty = true;
         }
     }
 }
@@ -857,7 +886,8 @@ fn apply_ui_source_edit(project: &mut EditorProject, state: &mut UiEditorState, 
         return;
     };
     project.update_raw_source(&path, new_source);
-    state.ui_dirty = true;
+    state.left_dirty = true;
+    state.canvas_dirty = true;
     state.inspector_dirty = true;
     state.pending_field_seed = true;
 }
@@ -878,7 +908,8 @@ fn on_select_ui_doc_press(
         state.active_doc = Some(chip.0.clone());
         state.selected_widget = None;
         state.last_doc_source_hash = 0;
-        state.ui_dirty = true;
+        state.left_dirty = true;
+        state.canvas_dirty = true;
         state.inspector_dirty = true;
         state.pending_code_seed = true;
         state.pending_field_seed = true;
@@ -912,7 +943,8 @@ fn on_create_ui_template_press(
         state.active_doc = Some(created);
         state.selected_widget = None;
         state.last_doc_source_hash = 0;
-        state.ui_dirty = true;
+        state.left_dirty = true;
+        state.canvas_dirty = true;
         state.inspector_dirty = true;
         state.pending_code_seed = true;
         state.pending_field_seed = true;
@@ -929,7 +961,8 @@ fn on_select_widget_row_press(
     }
     if let Ok(row) = q_rows.get(press.event_target()) {
         state.selected_widget = Some(row.0);
-        state.ui_dirty = true;
+        state.left_dirty = true;
+        state.canvas_dirty = true;
         state.inspector_dirty = true;
         state.pending_field_seed = true;
         press.propagate(false);
@@ -950,10 +983,13 @@ fn on_canvas_widget_press(
         return;
     };
     press.propagate(false);
-    state.selected_widget = Some(wbox.0);
-    state.ui_dirty = true;
-    state.inspector_dirty = true;
-    state.pending_field_seed = true;
+    if state.selected_widget != Some(wbox.0) {
+        state.selected_widget = Some(wbox.0);
+        state.left_dirty = true;
+        state.canvas_dirty = true;
+        state.inspector_dirty = true;
+        state.pending_field_seed = true;
+    }
 
     if let Some(node) = state.model.node(wbox.0).cloned()
         && node.kind != UiWidgetKind::Canvas
@@ -1135,27 +1171,27 @@ fn on_delete_selected_widget(
 
 fn on_toggle_grid_clicked(_: On<Activate>, mut state: ResMut<UiEditorState>) {
     state.show_grid = !state.show_grid;
-    state.ui_dirty = true;
+    state.canvas_dirty = true;
 }
 
 fn on_zoom_in_clicked(_: On<Activate>, mut state: ResMut<UiEditorState>) {
     state.zoom = (state.zoom * 1.15).clamp(0.4, 2.5);
-    state.ui_dirty = true;
+    state.canvas_dirty = true;
 }
 
 fn on_zoom_out_clicked(_: On<Activate>, mut state: ResMut<UiEditorState>) {
     state.zoom = (state.zoom / 1.15).clamp(0.4, 2.5);
-    state.ui_dirty = true;
+    state.canvas_dirty = true;
 }
 
 fn on_zoom_reset_clicked(_: On<Activate>, mut state: ResMut<UiEditorState>) {
     state.zoom = 1.0;
-    state.ui_dirty = true;
+    state.canvas_dirty = true;
 }
 
 fn on_toggle_code_mode_clicked(_: On<Activate>, mut state: ResMut<UiEditorState>) {
     state.code_mode = !state.code_mode;
-    state.ui_dirty = true;
+    state.canvas_dirty = true;
     if state.code_mode {
         state.pending_code_seed = true;
     }
@@ -1287,7 +1323,7 @@ fn on_ui_field_changed(
 
     if updated != source {
         project.update_raw_source(&path, updated);
-        state.ui_dirty = true;
+        state.canvas_dirty = true;
     }
 }
 
@@ -1302,6 +1338,7 @@ fn handle_ui_canvas_drag(
     panel_win: PanelWindowQuery,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<UiEditorState>,
+    mut q_boxes: Query<(&UiCanvasWidgetBox, &mut Node)>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let ui_active = *workspace_tab == WorkbenchWorkspaceTab::Ui
@@ -1334,8 +1371,17 @@ fn handle_ui_canvas_drag(
             if let Some(n) = state.model.nodes.get_mut(drag.widget_id) {
                 n.resolved_rect = drag.current_rect;
             }
+            // Update the dragged widget's Node in-place without rebuilding the canvas or left pane.
+            for (wbox, mut node) in &mut q_boxes {
+                if wbox.0 == drag.widget_id {
+                    node.left = px((drag.current_rect[0] * scale).round());
+                    node.top = px((drag.current_rect[1] * scale).round());
+                    node.width = px((drag.current_rect[2] * scale).round().max(12.0));
+                    node.height = px((drag.current_rect[3] * scale).round().max(12.0));
+                    break;
+                }
+            }
             state.drag = Some(drag);
-            state.ui_dirty = true;
             redraw.write(RequestRedraw);
         }
         return;
@@ -1511,14 +1557,17 @@ fn rebuild_ui_editor_views(
         return;
     }
     if multi_window.is_changed() {
-        state.ui_dirty = true;
+        state.left_dirty = true;
+        state.canvas_dirty = true;
     }
-    if !state.ui_dirty && !state.inspector_dirty {
+    if !state.left_dirty && !state.canvas_dirty && !state.inspector_dirty {
         return;
     }
-    let rebuild_all = state.ui_dirty;
+    let rebuild_left = state.left_dirty;
+    let rebuild_canvas = state.canvas_dirty;
     let rebuild_insp = state.inspector_dirty;
-    state.ui_dirty = false;
+    state.left_dirty = false;
+    state.canvas_dirty = false;
     state.inspector_dirty = false;
     redraw.write(RequestRedraw);
 
@@ -1586,7 +1635,7 @@ fn rebuild_ui_editor_views(
     let scale = (fit_scale * state.zoom).clamp(0.1, 2.0);
     state.canvas_scale = scale;
 
-    if rebuild_all {
+    if rebuild_left {
         // 1. Rebuild Left Pane (UI Screens + Templates + Widget Hierarchy)
         if let Ok(left_ent) = q_left_body.single() {
             commands.entity(left_ent).despawn_children();
@@ -1760,7 +1809,9 @@ fn rebuild_ui_editor_views(
                 commands.entity(left_ent).add_child(row);
             }
         }
+    }
 
+    if rebuild_canvas {
         // 2. Rebuild Center Visual Canvas
         let mut stage_query = q_stage;
         if let Ok((stage_ent, mut stage_node)) = stage_query.single_mut() {
@@ -2247,7 +2298,8 @@ fn seed_ui_editor_inputs(
     mut q_fields: Query<(Entity, &UiFieldSeed, &mut EditableText), Without<UiCodeEditorInput>>,
     mut commands: Commands,
 ) {
-    if state.pending_code_seed
+    if state.code_mode
+        && state.pending_code_seed
         && let Ok(mut editable) = q_code.single_mut()
     {
         let src = state

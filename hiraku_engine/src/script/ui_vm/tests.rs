@@ -52,6 +52,44 @@ fn ui_storage_author_grants_cover_checkers_and_callbacks() {
 }
 
 #[test]
+fn check_ui_entry_ignores_unrelated_story_and_ui_modules() {
+    let sources = vec![
+        hiraku_script::ScriptSource {
+            path: "startup.hks".into(),
+            namespace: None,
+            source: "notARealNative()".into(),
+        },
+        hiraku_script::ScriptSource {
+            path: "ui/common.hks".into(),
+            namespace: None,
+            source: "global fn label(t: String) -> UiNode { text(t) }".into(),
+        },
+        hiraku_script::ScriptSource {
+            path: "ui/title.hks".into(),
+            namespace: None,
+            source: r#"
+                global fn main() -> UiNode {
+                    canvas {
+                        button { @common.label("Start") }.onClick { story.goto(@super.startup) }
+                    }
+                }
+            "#
+            .into(),
+        },
+        hiraku_script::ScriptSource {
+            path: "ui/broken.hks".into(),
+            namespace: None,
+            source: "global fn broken() -> UiNode { unknownWidget() }".into(),
+        },
+    ];
+    let diags = check_ui_entry_project_source("ui/title.hks", &sources);
+    assert!(
+        diags.is_empty(),
+        "single-entry UI check should succeed without checking unrelated modules: {diags:?}"
+    );
+}
+
+#[test]
 fn reactive_name_fallback_clears_ids_when_custom_names_are_shown() {
     let screen = evaluate_ui_component_named_with_args(
         "memory://names.hks",

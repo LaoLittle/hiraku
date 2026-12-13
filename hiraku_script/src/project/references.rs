@@ -37,6 +37,10 @@ pub struct SourceReferences {
     pub imports: Vec<(String, bool)>,
     /// Static `@` module paths referenced anywhere in the file, with their anchor and trailing segments.
     pub module_refs: Vec<(crate::ast::ModuleAnchor, Vec<String>)>,
+    /// Static `@` module arguments passed to terminal jump calls (`story.goto(@target)`,
+    /// `.onExpire(@target)`) that only need `@target` to exist as a `Module` value without
+    /// compiling `@target`'s body or transitive story graph into the caller.
+    pub shallow_module_refs: Vec<(crate::ast::ModuleAnchor, Vec<String>)>,
     /// Unbound root names and qualified paths (not strings, labels, or locals).
     pub names: BTreeSet<String>,
     /// Receivers need not have a syntactically apparent type before inference.
@@ -242,7 +246,18 @@ impl Walker<'_> {
             ExprKind::Call { callee, type_arguments, arguments, trailing_block } => {
                 self.use_expr(callee, Some(arguments));
                 for ty in type_arguments { self.ty(ty); }
-                for arg in arguments { self.expr(&arg.value); }
+                let is_shallow_target_call = crate::named::expression_path(callee)
+                    .is_some_and(|path| path == "story.goto" || path.ends_with(".onExpire"));
+                for (idx, arg) in arguments.iter().enumerate() {
+                    if idx == 0
+                        && is_shallow_target_call
+                        && let Some(parsed) = module_ref_chain(&arg.value)
+                    {
+                        self.facts.shallow_module_refs.push(parsed);
+                    } else {
+                        self.expr(&arg.value);
+                    }
+                }
                 if let Some(block) = trailing_block { self.block(block); }
             }
             ExprKind::Cast { value, ty, .. } => { self.ty(ty); self.expr(value); }

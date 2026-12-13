@@ -801,7 +801,7 @@ pub(crate) fn check_ui_project_sources(
         globals.extend(base.globals().clone());
         base.with_globals(globals)
     };
-    let index = crate::script::project::index::StoryIndex::new(&sources, |_, _| {}).ok();
+    let index = crate::script::project::index::StoryIndex::new(&sources).ok();
     let prepared_by_path: BTreeMap<String, hiraku_script::ScriptSource> = compiled_sources
         .iter()
         .skip(2)
@@ -860,6 +860,90 @@ pub(crate) fn check_ui_project_sources(
             &policy,
         ) {
             diagnostics.extend(errors);
+        }
+    }
+    diagnostics
+}
+
+/// Fast single-entry UI validation for interactive authoring (e.g. UI Editor).
+///
+/// Only parses `entry_path` and its transitive UI/declaration `@` closure via
+/// `StoryIndex::ui_sources_for`, avoiding full-project Story compilation and
+/// avoiding checking unrelated UI screens.
+pub(crate) fn check_ui_entry_project_source(
+    entry_path: &str,
+    sources: &[hiraku_script::ScriptSource],
+) -> Vec<hiraku_script::Diagnostic> {
+    let Some(entry_src) = sources.iter().find(|s| s.path == entry_path) else {
+        return Vec::new();
+    };
+    let parsed = match hiraku_script::parse_program(&entry_src.source) {
+        Ok(program) => program,
+        Err(errors) => {
+            let source_id = hiraku_script::SourceId::new(&entry_src.path);
+            return errors.iter().map(|e| e.diagnostic(source_id.clone())).collect();
+        }
+    };
+    let ui_fns = hiraku_ui::exported_ui_functions(&parsed);
+    let selected = match crate::script::project::index::StoryIndex::new(sources)
+        .and_then(|idx| idx.ui_sources_for(sources, entry_path))
+    {
+        Ok(selected) => selected,
+        Err(err) => {
+            return vec![hiraku_script::Diagnostic::error(err)];
+        }
+    };
+    let mut entry_sources = vec![
+        ui_stdlib_source(),
+        crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
+    ];
+    let mut namespaces = std::collections::BTreeSet::new();
+    for id in selected {
+        let src = &sources[id];
+        if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
+            namespaces.insert(std::sync::Arc::<str>::from(mod_name));
+        }
+        if src.path == entry_path {
+            entry_sources.push(src.clone());
+        } else if crate::script::ui_contracts::is_modal_ui_screen_source(&src.source) {
+            entry_sources.push(crate::script::ui_contracts::story_stub_for_ui_module(src));
+        } else if crate::script::ui_contracts::is_ui_module_source(&src.source)
+            || crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source)
+        {
+            entry_sources.push(src.clone());
+        } else {
+            entry_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
+        }
+    }
+    let values = UiContext::default();
+    let manifest = super::registration::registry_with_models(&values, |name| {
+        name.rsplit_once('.')
+            .is_none_or(|(owner, _)| !namespaces.contains(owner))
+    })
+    .manifest();
+    let policy = ui_project_policy(entry_path, &entry_sources);
+    let mut diagnostics = Vec::new();
+    if ui_fns.is_empty() {
+        if let Err(errors) = hiraku_ui::UiDocument::compile_function_checked_with_policy(
+            entry_path,
+            None,
+            entry_sources,
+            &manifest,
+            &policy,
+        ) {
+            diagnostics.extend(errors);
+        }
+    } else {
+        for entry_fn in ui_fns {
+            if let Err(errors) = hiraku_ui::UiDocument::compile_function_checked_with_policy(
+                entry_path,
+                Some(&entry_fn),
+                entry_sources.clone(),
+                &manifest,
+                &policy,
+            ) {
+                diagnostics.extend(errors);
+            }
         }
     }
     diagnostics

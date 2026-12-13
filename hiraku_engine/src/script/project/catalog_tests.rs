@@ -21,3 +21,37 @@ fn later_chapters_compile_from_the_session_snapshot_not_the_live_directory() {
     assert!(compile_story_program(&vfs, "broken.hks").unwrap_err().contains("notARealNative"));
 }
 
+#[test]
+fn story_goto_does_not_pull_downstream_story_graph() {
+    let root = std::env::temp_dir().join(format!("hiraku-shallow-goto-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("startup.hks"), "story.goto(@ch01)\n").unwrap();
+    std::fs::write(
+        root.join("ch01.hks"),
+        "notARealNative()\nstory.goto(@ch02)\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("ch02.hks"), "log(\"ch02\")\n").unwrap();
+    let vfs = HdpVfs::new(&root);
+    let startup = compile_story_program(&vfs, "startup.hks").unwrap();
+    let StoryProgram::Project { program, .. } = startup else {
+        unreachable!()
+    };
+    assert!(
+        !program.modules.iter().any(|m| {
+            m.bytecode
+                .debug
+                .source
+                .as_ref()
+                .is_some_and(|s| s.path == "ch02.hks")
+        }),
+        "startup.hks should not transitively pull ch02.hks through story.goto(@ch01)"
+    );
+    assert!(
+        compile_story_program(&vfs, "ch01.hks")
+            .unwrap_err()
+            .contains("notARealNative")
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+

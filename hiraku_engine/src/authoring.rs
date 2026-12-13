@@ -111,6 +111,18 @@ pub fn check_ui_sources(sources: Vec<ScriptSource>) -> Vec<hiraku_script::Diagno
     crate::script::ui::check_ui_project_sources(sources)
 }
 
+/// Fast single-entry UI diagnostic check for interactive UI editing.
+///
+/// Only parses and compiles `entry_path` together with its direct/transitive `@`
+/// UI dependencies (stubbing story scripts and sibling modal screens without
+/// parsing unrelated project files), avoiding full-project recompilation on each edit.
+pub fn check_ui_entry_source(
+    entry_path: &str,
+    sources: &[ScriptSource],
+) -> Vec<hiraku_script::Diagnostic> {
+    crate::script::ui::check_ui_entry_project_source(entry_path, sources)
+}
+
 /// Native signatures and standard-library declarations for one script domain.
 ///
 /// Completion clients must omit the reserved `intrinsics` namespace and native

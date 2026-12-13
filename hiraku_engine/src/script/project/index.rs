@@ -1,7 +1,7 @@
 //! A directory snapshot owns the texts. This index keeps directory-derived
 //! canonical module names and `@` dependency edges requested for one entry.
 use hiraku_script::{
-    Program, ScriptSource,
+    ScriptSource,
     ast::ModuleAnchor,
     project::{
         canonical_module_name,
@@ -16,14 +16,17 @@ use std::{
 #[derive(Default)]
 struct Unit {
     module_name: String,
-    is_ui: bool,
     dependencies: OnceLock<Result<Dependencies, String>>,
 }
 
 struct Dependencies {
-    /// Modules directly referenced via `@...` (including UI component modules and
-    /// `story.call(@...)` targets).
+    /// Modules directly referenced via `@...` (including UI component modules,
+    /// `story.call(@...)` targets, and cross-module member/type reads).
     modules: Vec<usize>,
+    /// Modules referenced only as transition targets (`story.goto(@...)`,
+    /// `.onExpire(@...)`) whose module identity must exist in the link set
+    /// without compiling or recursing into their bodies.
+    shallow_modules: Vec<usize>,
     /// True if a dynamic `story.call(var)` could target any story module.
     dynamic_call: bool,
 }
@@ -35,10 +38,7 @@ pub(crate) struct StoryIndex {
 }
 
 impl StoryIndex {
-    pub(crate) fn new(
-        sources: &[ScriptSource],
-        mut visit: impl FnMut(usize, &Program),
-    ) -> Result<Self, String> {
+    pub(crate) fn new(sources: &[ScriptSource]) -> Result<Self, String> {
         let mut index = Self {
             paths: BTreeMap::new(),
             modules: BTreeMap::new(),
@@ -63,15 +63,7 @@ impl StoryIndex {
                     sources[old].path, source.path
                 ));
             }
-            let is_ui = match hiraku_script::parse_program(&source.source) {
-                Ok(program) => {
-                    visit(id, &program);
-                    hiraku_ui::has_ui_component_exports(&program)
-                }
-                Err(_) => false,
-            };
             index.units[id].module_name = module_name;
-            index.units[id].is_ui = is_ui;
         }
         Ok(index)
     }
@@ -181,18 +173,27 @@ impl StoryIndex {
                 .as_ref()
                 .map_err(Clone::clone)?;
             pending.extend(deps.modules.iter().copied());
+            // Shallow transition targets (e.g. `story.goto(@super.startup)` inside
+            // `.onClick`) must exist as module stubs without recursing into their bodies.
+            selected.extend(deps.shallow_modules.iter().copied());
         }
         let mut selected: Vec<_> = selected.into_iter().collect();
         selected.sort_unstable_by(|&a, &b| sources[a].path.cmp(&sources[b].path));
         Ok(selected)
     }
 
+    /// Collect the entry's reachable closure for story compilation.
+    ///
+    /// Returns `(source_id, stub_only)` pairs sorted by path. `stub_only == true`
+    /// indicates modules referenced only as transition targets (`story.goto(@...)`,
+    /// `.onExpire(@...)`), which only need an empty module stub so the caller
+    /// compiles without dragging the entire game's story graph into every entry.
     pub(crate) fn sources_for(
         &self,
         sources: &[ScriptSource],
         entry: &str,
         libraries: &[String],
-    ) -> Result<Vec<usize>, String> {
+    ) -> Result<Vec<(usize, bool)>, String> {
         let &entry_id = self
             .paths
             .get(entry)
@@ -203,7 +204,8 @@ impl StoryIndex {
                     .and_then(|module| self.modules.get(&module))
             })
             .ok_or_else(|| format!("story entry `{entry}` is missing"))?;
-        let mut selected = BTreeSet::new();
+        let mut full = BTreeSet::new();
+        let mut shallow = BTreeSet::new();
         let mut pending = vec![entry_id];
         pending.extend(
             libraries
@@ -212,24 +214,48 @@ impl StoryIndex {
         );
         let mut dynamic = false;
         while let Some(id) = pending.pop() {
-            if !selected.insert(id) {
+            if !full.insert(id) {
                 continue;
             }
-            // UI modules are stubbed during story compilation; still scan their
-            // top-level `@` type references so cross-module types link cleanly.
+            if id != entry_id
+                && (crate::script::ui_contracts::is_ui_module_source(&sources[id].source)
+                    || crate::script::ui_contracts::is_ui_only_module(&sources[id].source))
+            {
+                // UI modules are replaced by signature stubs during story compilation.
+                // Only scan the stub's `@` type references so we do not pull in UI
+                // helper widgets or `.onClick { story.goto(...) }` bodies.
+                let stub = crate::script::ui_contracts::story_stub_for_ui_module(&sources[id]);
+                if let Ok(program) = hiraku_script::parse_program(&stub.source)
+                    && let Ok(facts) = SourceReferences::collect(&program, "story.call")
+                {
+                    let origin_module = &self.units[id].module_name;
+                    for (anchor, segments) in &facts.module_refs {
+                        if let Some(target_id) =
+                            self.resolve_at_module(origin_module, *anchor, segments)
+                        {
+                            pending.push(target_id);
+                        }
+                    }
+                }
+                continue;
+            }
             let deps = self.units[id]
                 .dependencies
                 .get_or_init(|| self.dependencies(sources, id))
                 .as_ref()
                 .map_err(Clone::clone)?;
             pending.extend(deps.modules.iter().copied());
+            shallow.extend(deps.shallow_modules.iter().copied());
             if deps.dynamic_call && !dynamic {
                 dynamic = true;
                 pending.extend(self.paths.values().copied());
             }
         }
-        let mut selected: Vec<_> = selected.into_iter().collect();
-        selected.sort_unstable_by(|&a, &b| sources[a].path.cmp(&sources[b].path));
+        let mut selected: Vec<(usize, bool)> = full.iter().map(|&id| (id, false)).collect();
+        for &id in shallow.difference(&full) {
+            selected.push((id, true));
+        }
+        selected.sort_unstable_by(|&(a, _), &(b, _)| sources[a].path.cmp(&sources[b].path));
         Ok(selected)
     }
 
@@ -257,6 +283,12 @@ impl StoryIndex {
                 modules.insert(target_id);
             }
         }
+        let mut shallow_modules = BTreeSet::new();
+        for (anchor, segments) in &facts.shallow_module_refs {
+            if let Some(target_id) = self.resolve_at_module(origin_module, *anchor, segments) {
+                shallow_modules.insert(target_id);
+            }
+        }
         let mut dynamic_call = false;
         for (callee, arg) in &facts.module_calls {
             if callee == "story.call" {
@@ -276,8 +308,11 @@ impl StoryIndex {
         }
         let mut modules: Vec<_> = modules.into_iter().collect();
         modules.sort_unstable_by(|&a, &b| sources[b].path.cmp(&sources[a].path));
+        let mut shallow_modules: Vec<_> = shallow_modules.into_iter().collect();
+        shallow_modules.sort_unstable_by(|&a, &b| sources[b].path.cmp(&sources[a].path));
         Ok(Dependencies {
             modules,
+            shallow_modules,
             dynamic_call,
         })
     }

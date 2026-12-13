@@ -582,7 +582,7 @@ fn on_command_row_press(
                 && project
                     .documents
                     .get(&path)
-                    .is_some_and(|d| !crate::model::graph::is_ui_script_source(&d.source))
+                    .is_some_and(|d| !d.is_ui_script)
             {
                 preview_req.write(PreviewLaunchRequest {
                     script_path: Some(path),

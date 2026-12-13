@@ -181,9 +181,7 @@ pub fn compute_suggestions(
             let replace_chars = prefix.chars().count();
             let mut out = Vec::new();
             for (path, doc) in &project.documents {
-                if !path.ends_with(".hks")
-                    || crate::model::graph::is_ui_script_source(&doc.source)
-                {
+                if !path.ends_with(".hks") || doc.is_ui_script {
                     continue;
                 }
                 let rel = EditorProject::format_relative_script_target(active, path);
@@ -268,19 +266,17 @@ fn compute_at_module_suggestions(
         if mod_ref.is_empty() {
             continue;
         }
-        if crate::model::graph::is_ui_script_source(&doc.source) {
-            if let Ok(program) = hiraku_script::parse_program(&doc.source) {
-                for fn_name in hiraku_ui::exported_ui_functions(&program) {
-                    let full = format!("{mod_ref}.{fn_name}");
-                    if lower == "@" || full.to_ascii_lowercase().contains(&lower) {
-                        out.push(CompletionSuggestion {
-                            label: full.clone(),
-                            insert_text: full,
-                            detail: format!("UI fn ({path})"),
-                            caret_back_chars: 0,
-                            replace_chars,
-                        });
-                    }
+        if doc.is_ui_script {
+            for fn_name in &doc.ui_export_fns {
+                let full = format!("{mod_ref}.{fn_name}");
+                if lower == "@" || full.to_ascii_lowercase().contains(&lower) {
+                    out.push(CompletionSuggestion {
+                        label: full.clone(),
+                        insert_text: full,
+                        detail: format!("UI fn ({path})"),
+                        caret_back_chars: 0,
+                        replace_chars,
+                    });
                 }
             }
         } else if lower == "@" || mod_ref.to_ascii_lowercase().contains(&lower) {

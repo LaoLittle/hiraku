@@ -41,21 +41,38 @@ pub struct ScriptDocument {
     pub disk_source: String,
     pub dirty: bool,
     pub parsed: bool,
+    /// Cached flag: true when this `.hks` exports at least one `global fn ... -> UiNode`.
+    pub is_ui_script: bool,
+    /// Cached exported UI component function names (empty for non-UI scripts).
+    pub ui_export_fns: Vec<String>,
     pub commands: Vec<CommandItem>,
     pub parse_error: Option<String>,
     pub undo_stack: Vec<String>,
     pub redo_stack: Vec<String>,
 }
 
+fn detect_ui_export_fns(source: &str) -> Vec<String> {
+    if !source.contains("UiNode") {
+        return Vec::new();
+    }
+    hiraku_script::parse_program(source)
+        .map(|program| hiraku_ui::exported_ui_functions(&program))
+        .unwrap_or_default()
+}
+
 impl ScriptDocument {
     /// Creates a document without eagerly parsing its Command List AST (fast startup on large projects).
     pub fn from_source_lazy(path: String, source: String, dirty: bool) -> Self {
+        let ui_export_fns = detect_ui_export_fns(&source);
+        let is_ui_script = !ui_export_fns.is_empty();
         Self {
             path,
             disk_source: if dirty { String::new() } else { source.clone() },
             source,
             dirty,
             parsed: false,
+            is_ui_script,
+            ui_export_fns,
             commands: Vec::new(),
             parse_error: None,
             undo_stack: Vec::new(),
@@ -90,6 +107,8 @@ impl ScriptDocument {
         self.redo_stack.clear();
         self.source = next;
         self.dirty = self.source != self.disk_source;
+        self.ui_export_fns = detect_ui_export_fns(&self.source);
+        self.is_ui_script = !self.ui_export_fns.is_empty();
         let (commands, parse_error) = parse_command_list(&self.source);
         self.commands = commands;
         self.parse_error = parse_error;
@@ -103,6 +122,8 @@ impl ScriptDocument {
         self.redo_stack.push(self.source.clone());
         self.source = prev;
         self.dirty = self.source != self.disk_source;
+        self.ui_export_fns = detect_ui_export_fns(&self.source);
+        self.is_ui_script = !self.ui_export_fns.is_empty();
         let (commands, parse_error) = parse_command_list(&self.source);
         self.commands = commands;
         self.parse_error = parse_error;
@@ -117,6 +138,8 @@ impl ScriptDocument {
         self.undo_stack.push(self.source.clone());
         self.source = next;
         self.dirty = self.source != self.disk_source;
+        self.ui_export_fns = detect_ui_export_fns(&self.source);
+        self.is_ui_script = !self.ui_export_fns.is_empty();
         let (commands, parse_error) = parse_command_list(&self.source);
         self.commands = commands;
         self.parse_error = parse_error;
@@ -486,7 +509,7 @@ impl EditorProject {
                 .iter()
                 .find(|(p, d)| {
                     p.as_str() != startup_script
-                        && !super::graph::is_ui_script_source(&d.source)
+                        && !d.is_ui_script
                         && !super::graph::is_library_module(&d.source)
                 })
                 .map(|(p, _)| p.clone())
@@ -518,7 +541,7 @@ impl EditorProject {
             GraphScope::Script(s) => {
                 if documents
                     .get(s.as_str())
-                    .is_some_and(|d| !super::graph::is_ui_script_source(&d.source))
+                    .is_some_and(|d| !d.is_ui_script)
                 {
                     GraphScope::Script(s.clone())
                 } else {
@@ -766,7 +789,7 @@ impl EditorProject {
             order.push(&self.startup_script);
         }
         for (path, doc) in &self.documents {
-            if path != &self.startup_script && !super::graph::is_ui_script_source(&doc.source) {
+            if path != &self.startup_script && !doc.is_ui_script {
                 order.push(path);
             }
         }
@@ -980,9 +1003,7 @@ impl EditorProject {
 
     /// Returns true if `path` is a loaded UI component script (`global fn ... -> UiNode`).
     pub fn is_ui_script(&self, path: &str) -> bool {
-        self.documents
-            .get(path)
-            .is_some_and(|d| super::graph::is_ui_script_source(&d.source))
+        self.documents.get(path).is_some_and(|d| d.is_ui_script)
     }
 
     pub fn enter_script_scope(&mut self, path: String) {
@@ -1966,7 +1987,7 @@ impl EditorProject {
         let mut bindings = BTreeMap::new();
         for (path, doc) in &self.documents {
             let _ = path;
-            if super::graph::is_ui_script_source(&doc.source) {
+            if doc.is_ui_script {
                 continue;
             }
             collect_actor_bindings_from_source(&doc.source, &mut bindings);
@@ -2088,7 +2109,7 @@ impl EditorProject {
         let mut static_diags = Vec::new();
         for (path, doc) in &self.documents {
             let _ = path;
-            if super::graph::is_ui_script_source(&doc.source) {
+            if doc.is_ui_script {
                 continue;
             }
             let parsed_items;

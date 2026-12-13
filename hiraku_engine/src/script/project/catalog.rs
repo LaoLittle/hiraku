@@ -92,7 +92,7 @@ fn catalog(vfs: &HdpVfs, path: &str) -> Result<Arc<ProjectCatalog>, String> {
 
 fn read_catalog(vfs: &HdpVfs, root: &str) -> Result<Arc<ProjectCatalog>, String> {
     let sources = read_sources(vfs, root)?;
-    let story = StoryIndex::new(&sources, |_, _| {})?;
+    let story = StoryIndex::new(&sources)?;
     Ok(Arc::new(ProjectCatalog {
         sources,
         story,
@@ -161,7 +161,16 @@ impl ProjectCatalog {
         libraries: &[String],
     ) -> Result<StoryProgram, String> {
         let selected = self.story.sources_for(&self.sources, entry, libraries)?;
-        let sources = selected.into_iter().map(|i| self.sources[i].clone()).collect();
+        let sources = selected
+            .into_iter()
+            .map(|(i, stub_only)| {
+                if stub_only {
+                    ui_stub_for_story_module(&self.sources[i])
+                } else {
+                    self.sources[i].clone()
+                }
+            })
+            .collect();
         let project = super::compile_library_project_checked(sources)
             .map_err(|errors| self.diagnostics(errors))?;
         story_entry(&project, entry)
@@ -205,7 +214,16 @@ impl ProjectCatalog {
                 }
                 (err, structured)
             })?;
-        let sources = selected.into_iter().map(|i| self.sources[i].clone()).collect();
+        let sources = selected
+            .into_iter()
+            .map(|(i, stub_only)| {
+                if stub_only {
+                    ui_stub_for_story_module(&self.sources[i])
+                } else {
+                    self.sources[i].clone()
+                }
+            })
+            .collect();
         let project = super::compile_library_project_checked(sources).map_err(|errors| {
             let structured = self.structured_diagnostics(&errors);
             let rendered = self.diagnostics(errors);

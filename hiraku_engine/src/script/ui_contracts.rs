@@ -9,6 +9,9 @@ use hiraku_script::{
 
 /// Returns true if a parsed `.hks` source exports at least one `global fn ... -> UiNode`.
 pub(crate) fn is_ui_module_source(source: &str) -> bool {
+    if !source.contains("UiNode") {
+        return false;
+    }
     hiraku_script::parse_program(source)
         .is_ok_and(|program| hiraku_ui::has_ui_component_exports(&program))
 }
@@ -433,6 +436,9 @@ pub(crate) fn component_path(origin: &str, component: &str) -> String {
 /// merely reference them (`ui.open(@settings.main)`) link against their declaration stub
 /// rather than executing their screen-local `global var` initializers.
 pub(crate) fn is_modal_ui_screen_source(source: &str) -> bool {
+    if !source.contains("UiNode") {
+        return false;
+    }
     let Ok(program) = hiraku_script::parse_program(source) else {
         return false;
     };
