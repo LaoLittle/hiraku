@@ -314,6 +314,7 @@ pub struct CharacterPreviewState {
     pub composite_layer_count: usize,
     pub status_message: Option<String>,
     pub current_snippet: String,
+    pub snippet_expanded: bool,
 
     // Compact Texture Lightbox state (invoked by `PreviewRequest::Texture`)
     pub texture_lightbox_open: bool,
@@ -356,6 +357,7 @@ impl Default for CharacterPreviewState {
             composite_layer_count: 0,
             status_message: None,
             current_snippet: String::new(),
+            snippet_expanded: false,
 
             texture_lightbox_open: false,
             selected_texture: None,
@@ -458,6 +460,15 @@ struct CharLayersHeaderLabel;
 
 #[derive(Component, Default, Clone, Copy)]
 struct CharSnippetLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CharSnippetDrawerToggle;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CharSnippetChevron;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CharSnippetCollapsibleBox;
 
 #[derive(Component, Default, Clone, Copy)]
 struct CharCopyBtnLabel;
@@ -871,7 +882,8 @@ pub fn characters_workspace_scene() -> impl Scene {
                     CharLayersBody
                 ]
                 --
-                // Live HKS Fluent Chain Builder
+                // Collapsible HKS Fluent Chain Builder (collapsed by default so visual pose editing
+                // stays clutter-free while keeping one-click Insert always visible).
                 Node {
                     width: percent(100),
                     flex_shrink: 0.0,
@@ -884,109 +896,154 @@ pub fn characters_workspace_scene() -> impl Scene {
                 BackgroundColor({colors::TOOLBAR_BG})
                 BorderColor::all(colors::PANEL_BORDER)
                 Children [
-                    Text("LIVE HKS FLUENT CHAIN")
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::BOLD),
-                        font_size: FontSize::Px(10.5),
-                    }
-                    TextColor({colors::TEXT_MUTED})
-                    --
-                    // Chain modifier toggles (.show, .at, .scale)
-                    Node {
-                        width: percent(100),
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        flex_wrap: FlexWrap::Wrap,
-                        column_gap: px(5),
-                        row_gap: px(5),
-                    }
-                    Children [
-                        @FeathersToolButton {
-                            @caption: bsn! {
-                                @caption(".show(): On")
-                                CharOptShowLabel
-                            },
-                            @variant: ButtonVariant::Normal,
-                        }
-                        Tooltip("Toggle appending .show() to the HKS snippet")
-                        on(on_toggle_opt_show)
-                        --
-                        @FeathersToolButton {
-                            @caption: bsn! {
-                                @caption("At: Off")
-                                CharOptAtLabel
-                            },
-                            @variant: ButtonVariant::Normal,
-                        }
-                        Tooltip("Cycle .at(...) placement preset")
-                        on(on_cycle_opt_at)
-                        --
-                        @FeathersToolButton {
-                            @caption: bsn! {
-                                @caption("Scale: Off")
-                                CharOptScaleLabel
-                            },
-                            @variant: ButtonVariant::Normal,
-                        }
-                        Tooltip("Cycle .scale(...) preset")
-                        on(on_cycle_opt_scale)
-                    ]
-                    --
-                    // Monospace HKS readout
-                    Node {
-                        width: percent(100),
-                        padding: UiRect::axes(px(8), px(7)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                        overflow: Overflow::clip(),
-                    }
-                    BackgroundColor({colors::WORKSPACE_BG})
-                    BorderColor::all(colors::PANEL_BORDER)
-                    Children [
-                        Text("// Select a character to build HKS")
-                        CharSnippetLabel
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(11.0),
-                        }
-                        TextColor({colors::CALL_CYAN})
-                        TextLayout::new(Justify::Left, LineBreak::AnyCharacter)
-                    ]
-                    --
-                    // Copy & Insert actions
+                    // Always-visible compact header: toggle HKS snippet drawer + one-click Insert
                     Node {
                         width: percent(100),
                         display: Display::Flex,
                         flex_direction: FlexDirection::Row,
                         align_items: AlignItems::Center,
-                        justify_content: JustifyContent::FlexEnd,
+                        justify_content: JustifyContent::SpaceBetween,
                         column_gap: px(6),
                     }
                     Children [
-                        @FeathersButton {
-                            @caption: bsn_list! {
-                                @{icons::button_icon(Icon::Copy, 12.5)}
-                                --
-                                Node { margin: UiRect::left(px(5)) }
-                                @caption("Copy HKS")
-                                CharCopyBtnLabel
-                            },
-                            @variant: ButtonVariant::Normal,
+                        Node {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(5),
+                            padding: UiRect::axes(px(4), px(3)),
+                            border_radius: BorderRadius::all(px(4)),
                         }
-                        Tooltip("Copy HKS snippet to clipboard")
-                        on(on_copy_char_snippet)
+                        CharSnippetDrawerToggle
+                        Tooltip("Expand / collapse generated HKS snippet & modifier presets")
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_toggle_char_snippet_drawer)
+                        Children [
+                            Text({String::from(Icon::ChevronRight.unicode())})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(icons::LUCIDE_FONT),
+                                font_size: FontSize::Px(12.0),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                            icons::LucideIconGlyph
+                            CharSnippetChevron
+                            Pickable::IGNORE
+                            --
+                            Text("HKS Snippet")
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(11.0),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                            Pickable::IGNORE
+                        ]
                         --
                         @FeathersButton {
                             @caption: bsn_list! {
                                 @{icons::button_icon(Icon::Plus, 12.5)}
                                 --
                                 Node { margin: UiRect::left(px(5)) }
-                                @caption("Insert into Story Script")
+                                @caption("Insert to Script")
                             },
                             @variant: ButtonVariant::Primary,
                         }
-                        Tooltip("Insert HKS chain after the selected command in the active script")
+                        Tooltip("Insert character command after the selected command in the active script")
                         on(on_insert_char_snippet)
+                    ]
+                    --
+                    // Collapsible body (hidden by default)
+                    Node {
+                        width: percent(100),
+                        display: Display::None,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(7),
+                    }
+                    CharSnippetCollapsibleBox
+                    Children [
+                        // Chain modifier toggles (.show, .at, .scale)
+                        Node {
+                            width: percent(100),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: px(5),
+                            row_gap: px(5),
+                        }
+                        Children [
+                            @FeathersToolButton {
+                                @caption: bsn! {
+                                    @caption(".show(): On")
+                                    CharOptShowLabel
+                                },
+                                @variant: ButtonVariant::Normal,
+                            }
+                            Tooltip("Toggle appending .show() to the HKS snippet")
+                            on(on_toggle_opt_show)
+                            --
+                            @FeathersToolButton {
+                                @caption: bsn! {
+                                    @caption("At: Off")
+                                    CharOptAtLabel
+                                },
+                                @variant: ButtonVariant::Normal,
+                            }
+                            Tooltip("Cycle .at(...) placement preset")
+                            on(on_cycle_opt_at)
+                            --
+                            @FeathersToolButton {
+                                @caption: bsn! {
+                                    @caption("Scale: Off")
+                                    CharOptScaleLabel
+                                },
+                                @variant: ButtonVariant::Normal,
+                            }
+                            Tooltip("Cycle .scale(...) preset")
+                            on(on_cycle_opt_scale)
+                        ]
+                        --
+                        // Monospace HKS readout
+                        Node {
+                            width: percent(100),
+                            padding: UiRect::axes(px(8), px(7)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                            overflow: Overflow::clip(),
+                        }
+                        BackgroundColor({colors::WORKSPACE_BG})
+                        BorderColor::all(colors::PANEL_BORDER)
+                        Children [
+                            Text("// Select a character to build HKS")
+                            CharSnippetLabel
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(11.0),
+                            }
+                            TextColor({colors::CALL_CYAN})
+                            TextLayout::new(Justify::Left, LineBreak::AnyCharacter)
+                        ]
+                        --
+                        // Copy action
+                        Node {
+                            width: percent(100),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::FlexEnd,
+                        }
+                        Children [
+                            @FeathersButton {
+                                @caption: bsn_list! {
+                                    @{icons::button_icon(Icon::Copy, 12.5)}
+                                    --
+                                    Node { margin: UiRect::left(px(5)) }
+                                    @caption("Copy HKS")
+                                    CharCopyBtnLabel
+                                },
+                                @variant: ButtonVariant::Normal,
+                            }
+                            Tooltip("Copy HKS snippet to clipboard")
+                            on(on_copy_char_snippet)
+                        ]
                     ]
                 ]
             ]
@@ -1479,6 +1536,35 @@ fn insert_snippet_into_active_script(snippet: &str, project: &mut EditorProject)
         project.select_command(next_sel);
     }
     project.log_info(format!("Inserted `{trimmed}` into {path}"));
+}
+
+fn on_toggle_char_snippet_drawer(
+    mut press: On<PointerPress>,
+    mut state: ResMut<CharacterPreviewState>,
+    mut q_box: Query<&mut Node, With<CharSnippetCollapsibleBox>>,
+    mut q_chev: Query<&mut Text, With<CharSnippetChevron>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    state.snippet_expanded = !state.snippet_expanded;
+    if let Ok(mut style) = q_box.single_mut() {
+        style.display = if state.snippet_expanded {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    if let Ok(mut chev) = q_chev.single_mut() {
+        chev.0 = String::from(if state.snippet_expanded {
+            Icon::ChevronDown.unicode()
+        } else {
+            Icon::ChevronRight.unicode()
+        });
+    }
+    redraw.write(RequestRedraw);
+    press.propagate(false);
 }
 
 fn on_copy_char_snippet(

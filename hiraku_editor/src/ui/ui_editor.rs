@@ -77,6 +77,7 @@ pub struct UiEditorState {
     pub active_doc: Option<String>,
     pub selected_widget: Option<usize>,
     pub code_mode: bool,
+    pub on_click_code_mode: bool,
     pub show_grid: bool,
     pub zoom: f32,
     pub model: UiDocumentModel,
@@ -104,6 +105,7 @@ impl Default for UiEditorState {
             active_doc: None,
             selected_widget: None,
             code_mode: false,
+            on_click_code_mode: false,
             show_grid: true,
             zoom: 1.0,
             model: UiDocumentModel::default(),
@@ -260,6 +262,15 @@ impl Default for InsertUiWidgetBtn {
 
 #[derive(Component, Clone, Default)]
 struct QuickTextureChip(String);
+
+#[derive(Component, Clone, Default)]
+struct QuickOnClickExprChip(String);
+
+#[derive(Component, Clone, Default)]
+struct QuickVisibleExprChip(String);
+
+#[derive(Component, Default, Clone, Copy)]
+struct ToggleOnClickCodeModeBtn;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum UiFieldKind {
@@ -1251,6 +1262,114 @@ fn on_quick_texture_chip_press(
     }
 }
 
+fn on_toggle_on_click_code_mode(
+    mut press: On<PointerPress>,
+    mut state: ResMut<UiEditorState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    state.on_click_code_mode = !state.on_click_code_mode;
+    state.inspector_dirty = true;
+    press.propagate(false);
+}
+
+fn on_quick_on_click_chip_press(
+    mut press: On<PointerPress>,
+    q_chips: Query<&QuickOnClickExprChip>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<UiEditorState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(chip) = q_chips.get(press.event_target()) else {
+        return;
+    };
+    press.propagate(false);
+    let Some(path) = state.active_doc.clone() else {
+        return;
+    };
+    let Some(sel_id) = state.selected_widget else {
+        return;
+    };
+    let Some(node) = state.model.node(sel_id).cloned() else {
+        return;
+    };
+    let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
+        return;
+    };
+    let updated = update_widget_on_click(&source, &node, &chip.0);
+    if updated != source {
+        apply_ui_source_edit(&mut project, &mut state, updated);
+    }
+}
+
+fn on_quick_visible_chip_press(
+    mut press: On<PointerPress>,
+    q_chips: Query<&QuickVisibleExprChip>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<UiEditorState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(chip) = q_chips.get(press.event_target()) else {
+        return;
+    };
+    press.propagate(false);
+    let Some(path) = state.active_doc.clone() else {
+        return;
+    };
+    let Some(sel_id) = state.selected_widget else {
+        return;
+    };
+    let Some(node) = state.model.node(sel_id).cloned() else {
+        return;
+    };
+    let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
+        return;
+    };
+    let updated = update_widget_visible(&source, &node, &chip.0);
+    if updated != source {
+        apply_ui_source_edit(&mut project, &mut state, updated);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedUiClickAction {
+    None,
+    Goto(String),
+    OpenUi(String),
+    Close,
+    Save(String),
+    Load(String),
+    Custom(String),
+}
+
+fn parse_ui_click_action(raw: &str) -> ParsedUiClickAction {
+    let t = raw.trim();
+    if t.is_empty() {
+        return ParsedUiClickAction::None;
+    }
+    if let Some(inner) = t.strip_prefix("story.goto(").and_then(|s| s.strip_suffix(')')) {
+        return ParsedUiClickAction::Goto(inner.trim().to_string());
+    }
+    if let Some(inner) = t.strip_prefix("ui.open(").and_then(|s| s.strip_suffix(')')) {
+        return ParsedUiClickAction::OpenUi(inner.trim().to_string());
+    }
+    if t == "close()" || t == "ui.close()" || t.starts_with("close(") {
+        return ParsedUiClickAction::Close;
+    }
+    if let Some(inner) = t.strip_prefix("storage.save(").and_then(|s| s.strip_suffix(')')) {
+        return ParsedUiClickAction::Save(inner.trim().to_string());
+    }
+    if let Some(inner) = t.strip_prefix("storage.load(").and_then(|s| s.strip_suffix(')')) {
+        return ParsedUiClickAction::Load(inner.trim().to_string());
+    }
+    ParsedUiClickAction::Custom(t.to_string())
+}
+
 fn on_ui_field_changed(
     change: On<TextEditChange>,
     focus: Res<InputFocus>,
@@ -2150,9 +2269,45 @@ fn rebuild_ui_editor_views(
                 &mut commands,
                 "Visible",
                 UiFieldKind::Visible,
-                vis_val,
+                vis_val.clone(),
             );
             commands.entity(insp_ent).add_child(vis_row);
+            let vis_chips = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                    }
+                })
+                .id();
+            for (expr, lbl) in [("", "Always"), ("true", "True"), ("false", "Hidden")] {
+                let active = vis_val.trim() == expr;
+                let chip = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            padding: UiRect::axes(px(6), px(2)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(3)),
+                        }
+                        BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                        BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                        QuickVisibleExprChip({expr.to_string()})
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_quick_visible_chip_press)
+                        Children [
+                            Text({lbl})
+                            TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.0) }
+                            TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(vis_chips).add_child(chip);
+            }
+            commands.entity(insp_ent).add_child(vis_chips);
 
             if node.kind == UiWidgetKind::Button
                 || node.button_image.is_some()
@@ -2180,13 +2335,289 @@ fn rebuild_ui_editor_views(
                     UiFieldKind::HoveredButtonImage,
                     hi_val,
                 );
-                let oc_row = spawn_single_field_row(
-                    &mut commands,
-                    "onClick { ... }",
-                    UiFieldKind::OnClick,
-                    oc_val,
-                );
-                commands.entity(insp_ent).add_children(&[bi_row, hi_row, oc_row]);
+                commands.entity(insp_ent).add_children(&[bi_row, hi_row]);
+
+                // Structured On Click Action Picker (with 1-click Code toggle)
+                let parsed_action = parse_ui_click_action(&oc_val);
+                let show_raw_code = state.on_click_code_mode
+                    || matches!(parsed_action, ParsedUiClickAction::Custom(_));
+                let oc_card = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(5),
+                            padding: UiRect::all(px(6)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        BackgroundColor({colors::GRAPH_BG})
+                        BorderColor::all(colors::PANEL_BORDER)
+                        Children [
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                justify_content: JustifyContent::SpaceBetween,
+                            }
+                            Children [
+                                Text("On Click Action")
+                                TextFont { font: FontSourceTemplate::Handle(fonts::BOLD), font_size: FontSize::Px(10.5) }
+                                TextColor({colors::TEXT_PRIMARY})
+                                --
+                                Node {
+                                    padding: UiRect::axes(px(5), px(1)),
+                                    border: UiRect::all(px(1)),
+                                    border_radius: BorderRadius::all(px(3)),
+                                }
+                                BackgroundColor({if show_raw_code { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                                BorderColor::all(if show_raw_code { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                                ToggleOnClickCodeModeBtn
+                                Tooltip("Toggle structured action picker / raw HKS code")
+                                EntityCursor::System(SystemCursorIcon::Pointer)
+                                on(on_toggle_on_click_code_mode)
+                                Children [
+                                    Text("Code")
+                                    TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(9.5) }
+                                    TextColor({if show_raw_code { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                                    Pickable::IGNORE
+                                ]
+                            ]
+                        ]
+                    })
+                    .id();
+
+                let active_ui_path = state.active_doc.as_deref().unwrap_or("ui/screen.ui.hks");
+                let first_story = project
+                    .documents
+                    .keys()
+                    .find(|p| !project.is_ui_script(p))
+                    .map(|p| EditorProject::format_relative_script_target(active_ui_path, p))
+                    .unwrap_or_else(|| "@root.startup".to_string());
+                let first_ui = project
+                    .documents
+                    .keys()
+                    .find(|p| project.is_ui_script(p))
+                    .map(|p| EditorProject::format_relative_script_target(active_ui_path, p))
+                    .unwrap_or_else(|| "@root.ui.title".to_string());
+
+                let action_presets = [
+                    ("None", String::new(), matches!(parsed_action, ParsedUiClickAction::None)),
+                    (
+                        "Goto Script",
+                        format!("story.goto({first_story})"),
+                        matches!(parsed_action, ParsedUiClickAction::Goto(_)),
+                    ),
+                    (
+                        "Open UI",
+                        format!("ui.open({first_ui})"),
+                        matches!(parsed_action, ParsedUiClickAction::OpenUi(_)),
+                    ),
+                    (
+                        "Close",
+                        "close()".to_string(),
+                        matches!(parsed_action, ParsedUiClickAction::Close),
+                    ),
+                    (
+                        "Save",
+                        "storage.save(1)".to_string(),
+                        matches!(parsed_action, ParsedUiClickAction::Save(_)),
+                    ),
+                    (
+                        "Load",
+                        "storage.load(1)".to_string(),
+                        matches!(parsed_action, ParsedUiClickAction::Load(_)),
+                    ),
+                ];
+
+                let preset_wrap = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: px(4),
+                            row_gap: px(4),
+                        }
+                    })
+                    .id();
+                for (lbl, expr, active) in action_presets {
+                    let chip = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                padding: UiRect::axes(px(6), px(2)),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(3)),
+                            }
+                            BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                            BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                            QuickOnClickExprChip({expr})
+                            EntityCursor::System(SystemCursorIcon::Pointer)
+                            on(on_quick_on_click_chip_press)
+                            Children [
+                                Text({lbl})
+                                TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.0) }
+                                TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                                Pickable::IGNORE
+                            ]
+                        })
+                        .id();
+                    commands.entity(preset_wrap).add_child(chip);
+                }
+                commands.entity(oc_card).add_child(preset_wrap);
+
+                // Target picker chips tailored to the selected structured action
+                if !show_raw_code {
+                    match &parsed_action {
+                        ParsedUiClickAction::Goto(cur_target) => {
+                            let target_wrap = commands
+                                .spawn_scene(bsn! {
+                                    Node {
+                                        width: percent(100),
+                                        display: Display::Flex,
+                                        flex_direction: FlexDirection::Row,
+                                        flex_wrap: FlexWrap::Wrap,
+                                        column_gap: px(4),
+                                        row_gap: px(4),
+                                    }
+                                })
+                                .id();
+                            for p in project
+                                .documents
+                                .keys()
+                                .filter(|p| !project.is_ui_script(p))
+                                .take(10)
+                            {
+                                let rel = EditorProject::format_relative_script_target(active_ui_path, p);
+                                let active = cur_target == &rel;
+                                let expr = format!("story.goto({rel})");
+                                let chip = commands
+                                    .spawn_scene(bsn! {
+                                        Node {
+                                            padding: UiRect::axes(px(5), px(2)),
+                                            border: UiRect::all(px(1)),
+                                            border_radius: BorderRadius::all(px(3)),
+                                        }
+                                        BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                                        BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                                        QuickOnClickExprChip({expr})
+                                        EntityCursor::System(SystemCursorIcon::Pointer)
+                                        on(on_quick_on_click_chip_press)
+                                        Children [
+                                            Text({rel})
+                                            TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(9.5) }
+                                            TextColor({colors::TEXT_PRIMARY})
+                                            Pickable::IGNORE
+                                        ]
+                                    })
+                                    .id();
+                                commands.entity(target_wrap).add_child(chip);
+                            }
+                            commands.entity(oc_card).add_child(target_wrap);
+                        }
+                        ParsedUiClickAction::OpenUi(cur_target) => {
+                            let target_wrap = commands
+                                .spawn_scene(bsn! {
+                                    Node {
+                                        width: percent(100),
+                                        display: Display::Flex,
+                                        flex_direction: FlexDirection::Row,
+                                        flex_wrap: FlexWrap::Wrap,
+                                        column_gap: px(4),
+                                        row_gap: px(4),
+                                    }
+                                })
+                                .id();
+                            for p in project
+                                .documents
+                                .keys()
+                                .filter(|p| project.is_ui_script(p))
+                                .take(10)
+                            {
+                                let rel = EditorProject::format_relative_script_target(active_ui_path, p);
+                                let active = cur_target == &rel;
+                                let expr = format!("ui.open({rel})");
+                                let chip = commands
+                                    .spawn_scene(bsn! {
+                                        Node {
+                                            padding: UiRect::axes(px(5), px(2)),
+                                            border: UiRect::all(px(1)),
+                                            border_radius: BorderRadius::all(px(3)),
+                                        }
+                                        BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                                        BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                                        QuickOnClickExprChip({expr})
+                                        EntityCursor::System(SystemCursorIcon::Pointer)
+                                        on(on_quick_on_click_chip_press)
+                                        Children [
+                                            Text({rel})
+                                            TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(9.5) }
+                                            TextColor({colors::TEXT_PRIMARY})
+                                            Pickable::IGNORE
+                                        ]
+                                    })
+                                    .id();
+                                commands.entity(target_wrap).add_child(chip);
+                            }
+                            commands.entity(oc_card).add_child(target_wrap);
+                        }
+                        ParsedUiClickAction::Save(slot) | ParsedUiClickAction::Load(slot) => {
+                            let is_save = matches!(parsed_action, ParsedUiClickAction::Save(_));
+                            let fn_name = if is_save { "storage.save" } else { "storage.load" };
+                            let slot_row = commands
+                                .spawn_scene(bsn! {
+                                    Node {
+                                        width: percent(100),
+                                        display: Display::Flex,
+                                        flex_direction: FlexDirection::Row,
+                                        column_gap: px(4),
+                                    }
+                                })
+                                .id();
+                            for s in ["1", "2", "3", "slot"] {
+                                let active = slot == s;
+                                let expr = format!("{fn_name}({s})");
+                                let chip = commands
+                                    .spawn_scene(bsn! {
+                                        Node {
+                                            padding: UiRect::axes(px(6), px(2)),
+                                            border: UiRect::all(px(1)),
+                                            border_radius: BorderRadius::all(px(3)),
+                                        }
+                                        BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                                        BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                                        QuickOnClickExprChip({expr})
+                                        EntityCursor::System(SystemCursorIcon::Pointer)
+                                        on(on_quick_on_click_chip_press)
+                                        Children [
+                                            Text({format!("Slot {s}")})
+                                            TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(9.5) }
+                                            TextColor({colors::TEXT_PRIMARY})
+                                            Pickable::IGNORE
+                                        ]
+                                    })
+                                    .id();
+                                commands.entity(slot_row).add_child(chip);
+                            }
+                            commands.entity(oc_card).add_child(slot_row);
+                        }
+                        _ => {}
+                    }
+                }
+
+                if show_raw_code {
+                    let oc_row = spawn_single_field_row(
+                        &mut commands,
+                        "onClick { ... }",
+                        UiFieldKind::OnClick,
+                        oc_val,
+                    );
+                    commands.entity(oc_card).add_child(oc_row);
+                }
+                commands.entity(insp_ent).add_child(oc_card);
             }
 
             // Quick Texture picker chips for Image widgets
