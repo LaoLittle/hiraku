@@ -683,7 +683,7 @@ pub(crate) fn ui_project_sources(
         }
         if src.path == path
             || crate::script::ui_contracts::is_ui_module_source(&src.source)
-            || crate::script::ui_contracts::is_declaration_only_module(&src.source)
+            || crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source)
         {
             ui_sources.push(src.clone());
         } else {
@@ -771,7 +771,7 @@ pub(crate) fn check_ui_project_sources(
                 continue;
             }
         }
-        if crate::script::ui_contracts::is_declaration_only_module(&src.source) {
+        if crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source) {
             compiled_sources.push(src.clone());
         } else {
             compiled_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
@@ -832,7 +832,7 @@ pub(crate) fn collect_ui_texts(
         if crate::script::ui_contracts::is_ui_module_source(&src.source) {
             ui_paths.push(src.path.clone());
             compiled_sources.push(src.clone());
-        } else if crate::script::ui_contracts::is_declaration_only_module(&src.source) {
+        } else if crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source) {
             compiled_sources.push(src.clone());
         } else {
             compiled_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));

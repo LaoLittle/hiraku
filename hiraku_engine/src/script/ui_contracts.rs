@@ -14,13 +14,19 @@ pub(crate) fn is_ui_module_source(source: &str) -> bool {
 }
 
 /// Returns true if a `.hks` source contains only declarations (types, globals,
-/// functions, extensions, static module bindings) and no top-level imperative statements.
-pub(crate) fn is_declaration_only_module(source: &str) -> bool {
+/// functions, extensions, static module bindings) with no top-level imperative
+/// statements AND does not reference any story-only builtin or selector
+/// (such as `char(...)`, `bg(...)`, `stage(...)`, `story.call(...)`).
+///
+/// Story-only declaration modules (e.g. `scripts/actors.hks` declaring
+/// `global let hero = char("alpha")`) return `false` so UI compilation replaces
+/// them with an empty module stub instead of failing on unknown story natives.
+pub(crate) fn is_ui_compatible_declaration_module(source: &str) -> bool {
     let Ok(program) = hiraku_script::parse_program(source) else {
         return false;
     };
-    !program.statements.is_empty()
-        && program.statements.iter().all(|stmt| {
+    if program.statements.is_empty()
+        || !program.statements.iter().all(|stmt| {
             matches!(
                 stmt,
                 Stmt::Struct { .. }
@@ -39,6 +45,211 @@ pub(crate) fn is_declaration_only_module(source: &str) -> bool {
                     }
             )
         })
+    {
+        return false;
+    }
+    let story_only = story_only_api();
+    !program
+        .statements
+        .iter()
+        .any(|stmt| stmt_uses_story_only(stmt, story_only))
+}
+
+struct StoryOnlyApi {
+    idents: std::collections::BTreeSet<String>,
+    selectors: std::collections::BTreeSet<(String, String)>,
+}
+
+fn story_only_api() -> &'static StoryOnlyApi {
+    static API: std::sync::OnceLock<StoryOnlyApi> = std::sync::OnceLock::new();
+    API.get_or_init(|| {
+        let collect_source_exports = |source: &str, out: &mut std::collections::BTreeSet<String>| {
+            if let Ok(program) = hiraku_script::parse_program(source) {
+                for stmt in &program.statements {
+                    match stmt {
+                        Stmt::Function { exported: true, name, .. }
+                        | Stmt::Struct { exported: true, name, .. }
+                        | Stmt::Enum { exported: true, name, .. }
+                        | Stmt::TypeAlias { exported: true, name, .. }
+                        | Stmt::Global { name, .. } => {
+                            out.insert(name.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+
+        let story = crate::script::capabilities::story_manifest();
+        let (ui, ui_std) = crate::script::ui_vm::authoring_api();
+        let mut story_idents = std::collections::BTreeSet::new();
+        let mut story_selectors = std::collections::BTreeSet::new();
+        for (name, _) in story.callable_name_candidates() {
+            if name.starts_with("operator ") {
+                continue;
+            }
+            if let Some((owner, member)) = name.split_once('.') {
+                story_selectors.insert((owner.to_owned(), member.to_owned()));
+            } else {
+                story_idents.insert(name);
+            }
+        }
+        for name in story.globals().keys() {
+            story_idents.insert(name.clone());
+        }
+        collect_source_exports(&crate::script::stdlib::dialogue_source().source, &mut story_idents);
+        collect_source_exports(
+            &crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Story).source,
+            &mut story_idents,
+        );
+
+        let mut ui_idents = std::collections::BTreeSet::new();
+        let mut ui_selectors = std::collections::BTreeSet::new();
+        for (name, _) in ui.callable_name_candidates() {
+            if name.starts_with("operator ") {
+                continue;
+            }
+            if let Some((owner, member)) = name.split_once('.') {
+                ui_selectors.insert((owner.to_owned(), member.to_owned()));
+            } else {
+                ui_idents.insert(name);
+            }
+        }
+        for name in ui.globals().keys() {
+            ui_idents.insert(name.clone());
+        }
+        collect_source_exports(&ui_std.source, &mut ui_idents);
+        collect_source_exports(
+            &crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui).source,
+            &mut ui_idents,
+        );
+
+        StoryOnlyApi {
+            idents: story_idents.difference(&ui_idents).cloned().collect(),
+            selectors: story_selectors.difference(&ui_selectors).cloned().collect(),
+        }
+    })
+}
+
+fn block_uses_story_only(block: &hiraku_script::Block, api: &StoryOnlyApi) -> bool {
+    block
+        .statements
+        .iter()
+        .any(|stmt| stmt_uses_story_only(stmt, api))
+}
+
+fn stmt_uses_story_only(stmt: &Stmt, api: &StoryOnlyApi) -> bool {
+    match stmt {
+        Stmt::Function { body, .. } => block_uses_story_only(body, api),
+        Stmt::Global { value, .. } => value
+            .as_ref()
+            .is_some_and(|expr| expr_uses_story_only(expr, api)),
+        Stmt::Let { value, .. }
+        | Stmt::LetDestructure { value, .. }
+        | Stmt::Expr(value) => expr_uses_story_only(value, api),
+        Stmt::Assign { target, value, .. } => {
+            expr_uses_story_only(target, api) || expr_uses_story_only(value, api)
+        }
+        Stmt::Return { value, .. } => value
+            .as_ref()
+            .is_some_and(|expr| expr_uses_story_only(expr, api)),
+        Stmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_uses_story_only(condition, api)
+                || block_uses_story_only(then_block, api)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|block| block_uses_story_only(block, api))
+        }
+        Stmt::While {
+            condition, body, ..
+        } => expr_uses_story_only(condition, api) || block_uses_story_only(body, api),
+        Stmt::Extend { methods, .. } => methods
+            .iter()
+            .any(|method| stmt_uses_story_only(method, api)),
+        Stmt::Property {
+            getter, setter, ..
+        } => {
+            block_uses_story_only(getter, api)
+                || setter
+                    .as_ref()
+                    .is_some_and(|(_, body)| block_uses_story_only(body, api))
+        }
+        Stmt::Struct { .. }
+        | Stmt::Enum { .. }
+        | Stmt::TypeAlias { .. }
+        | Stmt::Protocol { .. }
+        | Stmt::Import { .. } => false,
+    }
+}
+
+fn expr_uses_story_only(expr: &hiraku_script::Expr, api: &StoryOnlyApi) -> bool {
+    use hiraku_script::ExprKind;
+    match &expr.kind {
+        ExprKind::Ident(name) => api.idents.contains(name),
+        ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
+            if let ExprKind::Ident(owner) = &object.kind
+                && api.selectors.contains(&(owner.clone(), name.clone()))
+            {
+                return true;
+            }
+            expr_uses_story_only(object, api)
+        }
+        ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block,
+            ..
+        } => {
+            expr_uses_story_only(callee, api)
+                || arguments
+                    .iter()
+                    .any(|arg| expr_uses_story_only(&arg.value, api))
+                || trailing_block
+                    .as_ref()
+                    .is_some_and(|block| block_uses_story_only(block, api))
+        }
+        ExprKind::UnaryMinus(inner)
+        | ExprKind::Not(inner)
+        | ExprKind::NonNull(inner)
+        | ExprKind::Cast { value: inner, .. } => expr_uses_story_only(inner, api),
+        ExprKind::Elvis { value, fallback } => {
+            expr_uses_story_only(value, api) || expr_uses_story_only(fallback, api)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            expr_uses_story_only(left, api) || expr_uses_story_only(right, api)
+        }
+        ExprKind::Tuple(items) | ExprKind::List(items) => {
+            items.iter().any(|item| expr_uses_story_only(item, api))
+        }
+        ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => fields
+            .iter()
+            .any(|field| expr_uses_story_only(&field.value, api)),
+        ExprKind::When { value, arms } => {
+            expr_uses_story_only(value, api)
+                || arms
+                    .iter()
+                    .any(|arm| block_uses_story_only(&arm.body, api))
+        }
+        ExprKind::Lambda { body, .. } | ExprKind::Block(body) => {
+            block_uses_story_only(body, api)
+        }
+        ExprKind::ModuleRef { .. }
+        | ExprKind::ModuleValue(_)
+        | ExprKind::Unit
+        | ExprKind::Null
+        | ExprKind::Ellipsis
+        | ExprKind::Symbol(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Integer(_)
+        | ExprKind::Duration(_)
+        | ExprKind::Number { .. }
+        | ExprKind::String { .. } => false,
+    }
 }
 
 /// Resolve a `Value::Function { module, symbol }` to its canonical UI component ref
@@ -756,5 +967,31 @@ mod tests {
         assert!(unused_err.to_string().contains("never uses its `close`"), "{unused_err}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_ui_sources_stubs_story_only_declaration_modules_while_keeping_neutral_libs() {
+        let sources = vec![
+            hiraku_script::ScriptSource {
+                path: "scripts/actors.hks".into(),
+                namespace: None,
+                source: "global let hero = char(\"alpha\")\n".into(),
+            },
+            hiraku_script::ScriptSource {
+                path: "shared/theme.hks".into(),
+                namespace: None,
+                source: "global fn label() -> String { \"Play\" }\n".into(),
+            },
+            hiraku_script::ScriptSource {
+                path: "ui/title.hks".into(),
+                namespace: None,
+                source: "let .{ label } = @root.shared.theme\nglobal fn view() -> UiNode {\n    text(label())\n}\n".into(),
+            },
+        ];
+        let diags = crate::authoring::check_ui_sources(sources);
+        assert!(
+            diags.is_empty(),
+            "story-only actor declaration modules must not cause UI compile errors: {diags:?}"
+        );
     }
 }

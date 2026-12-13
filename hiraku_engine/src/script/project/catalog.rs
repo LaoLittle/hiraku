@@ -273,7 +273,7 @@ impl ProjectCatalog {
             }
             if src.path == entry_path
                 || is_ui_module_source(&src.source)
-                || crate::script::ui_contracts::is_declaration_only_module(&src.source)
+                || crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source)
             {
                 sources.push(src.clone());
             } else {
