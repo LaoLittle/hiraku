@@ -41,6 +41,12 @@ pub enum RuntimeControl {
     /// Switch a `RuntimeAssetMode::Directory` runtime to another project directory on disk,
     /// reloading settings, catalogs, canvas dimensions, and compiling its startup script.
     SwitchProject(PathBuf),
+    /// Switch a `RuntimeAssetMode::Directory` runtime to another project directory on disk
+    /// while also redirecting persistent storage (`saves/` and `config/`) to `storage_root`.
+    SwitchProjectWithStorage {
+        root: PathBuf,
+        storage_root: Option<PathBuf>,
+    },
     /// Reload saved catalogs and launch directly into a specific project-relative `.hks` script.
     /// Clears any active [`VfsOverlay`].
     PlayScript { path: String },
@@ -117,6 +123,7 @@ struct PreparedRestartData {
     frontend: PreparedFrontend,
     presentation: PresentationSettings,
     new_root: Option<PathBuf>,
+    new_storage_root: Option<PathBuf>,
 }
 
 struct RestartFailure {
@@ -148,22 +155,27 @@ pub(crate) fn install(app: &mut App) {
 
 fn compile_request(current: &HdpVfs, request: RuntimeControl) -> PreparedRestart {
     // Build in isolation. Old workers and failed restarts retain the running source snapshot.
-    let (vfs, target_override, new_root) = match request {
+    let (vfs, target_override, new_root, new_storage_root) = match request {
         RuntimeControl::RestartSavedProject => {
             let vfs = current.with_overlay(VfsOverlay::default());
-            (vfs, None, None)
+            (vfs, None, None, None)
         }
-        RuntimeControl::SwitchProject(root) => (current.with_root(root.clone()), None, Some(root)),
+        RuntimeControl::SwitchProject(root) => {
+            (current.with_root(root.clone()), None, Some(root), None)
+        }
+        RuntimeControl::SwitchProjectWithStorage { root, storage_root } => {
+            (current.with_root(root.clone()), None, Some(root), storage_root)
+        }
         RuntimeControl::PlayScript { path } => {
             let vfs = current.with_overlay(VfsOverlay::default());
-            (vfs, Some(path), None)
+            (vfs, Some(path), None, None)
         }
         RuntimeControl::RestartWithOverlay {
             overlay,
             entry_script,
         } => {
             let vfs = current.with_overlay(overlay);
-            (vfs, entry_script, None)
+            (vfs, entry_script, None, None)
         }
     };
 
@@ -200,6 +212,7 @@ fn compile_request(current: &HdpVfs, request: RuntimeControl) -> PreparedRestart
         frontend,
         presentation,
         new_root,
+        new_storage_root,
     })
 }
 
@@ -292,6 +305,7 @@ struct ReloadedWorldData {
     frontend: PreparedFrontend,
     presentation: PresentationSettings,
     new_root: Option<PathBuf>,
+    new_storage_root: Option<PathBuf>,
 }
 
 fn apply_compilation(
@@ -325,6 +339,7 @@ fn apply_compilation(
                 frontend: prepared.frontend,
                 presentation: prepared.presentation,
                 new_root: prepared.new_root,
+                new_storage_root: prepared.new_storage_root,
             })
         }
         Err(failure) => {
@@ -349,6 +364,7 @@ fn apply_reloaded_world(
         frontend: prepared,
         presentation,
         new_root,
+        new_storage_root,
     } = data;
 
     let switched_project = new_root.is_some();
@@ -360,6 +376,17 @@ fn apply_reloaded_world(
         if let Some(config) = ctx.config.as_deref_mut() {
             config.asset_root = root.to_string_lossy().into_owned();
         }
+    }
+    if let Some(storage_root) = new_storage_root {
+        let _ = std::fs::create_dir_all(&storage_root);
+        crate::storage::set_storage_base_path(Some(storage_root.clone()));
+        let namespace = if let Some(config) = ctx.config.as_deref_mut() {
+            config.storage_root = Some(storage_root);
+            config.storage_namespace.clone()
+        } else {
+            "hiraku".to_string()
+        };
+        crate::storage::initialize_runtime_storage_for_namespace(&namespace);
     }
 
     for (label, message) in prepared.diagnostics {
@@ -631,12 +658,23 @@ mod tests {
         std::fs::write(root_b.0.join("scripts/scene.hks"), "log(\"from-b-scene\")\n").unwrap();
 
         let vfs_a = HdpVfs::new_with_config(&root_a.0, "settings.hson", "startup.hks");
-        let switched = compile_request(&vfs_a, RuntimeControl::SwitchProject(root_b.0.clone()))
-            .ok()
-            .expect("switch project compile");
+        let temp_b = root_b.0.join("temp");
+        let switched = compile_request(
+            &vfs_a,
+            RuntimeControl::SwitchProjectWithStorage {
+                root: root_b.0.clone(),
+                storage_root: Some(temp_b.clone()),
+            },
+        )
+        .ok()
+        .expect("switch project compile");
         assert_eq!(switched.path, "boot.hks");
         assert_eq!(switched.presentation.canvas_size, Some([2560, 1440]));
         assert_eq!(switched.new_root.as_deref(), Some(root_b.0.as_path()));
+        assert_eq!(switched.new_storage_root.as_deref(), Some(temp_b.as_path()));
+        let launch_cfg = RuntimeLaunchConfig::directory(root_b.0.to_string_lossy().into_owned())
+            .with_storage_root(&temp_b);
+        assert_eq!(launch_cfg.storage_root.as_deref(), Some(temp_b.as_path()));
 
         let direct = compile_request(
             &switched.vfs,

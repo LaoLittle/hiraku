@@ -2,6 +2,10 @@ use bevy::prelude::*;
 use hiraku_storage::RuntimeStorageStatus;
 
 pub(crate) fn initialize_runtime_storage(config: Res<crate::RuntimeLaunchConfig>) {
+    if let Some(root) = &config.storage_root {
+        let _ = std::fs::create_dir_all(root);
+        super::set_storage_base_path(Some(root.clone()));
+    }
     initialize_runtime_storage_for_namespace(&config.storage_namespace);
 }
 

@@ -327,6 +327,10 @@ pub struct RuntimeLaunchConfig {
     pub window_title: String,
     /// Stable project ID for browser storage, independent of window title.
     pub storage_namespace: String,
+    /// Optional host override for the persistent storage root directory on native
+    /// platforms (`<storage_root>/saves` and `<storage_root>/config`).
+    /// When `None`, defaults to the process workspace directory.
+    pub storage_root: Option<std::path::PathBuf>,
     /// Fallback logical resolution. Project `settings.hson`'s `canvasSize`
     /// takes precedence before the canvas and its cameras are created.
     pub canvas_size: UVec2,
@@ -364,6 +368,7 @@ impl Default for RuntimeLaunchConfig {
             default_startup_script: vfs::DEFAULT_STARTUP_SCRIPT.to_string(),
             window_title: "hiraku".to_string(),
             storage_namespace: "hiraku".to_string(),
+            storage_root: None,
             canvas_size: UVec2::new(1920, 1080),
             camera_order: -1,
             camera_clear_color: ClearColorConfig::Default,
@@ -372,6 +377,12 @@ impl Default for RuntimeLaunchConfig {
 }
 
 impl RuntimeLaunchConfig {
+    /// Overrides the native persistent storage directory (`saves/` and `config/`).
+    pub fn with_storage_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.storage_root = Some(root.into());
+        self
+    }
+
     /// Creates a development configuration that reads loose files directly
     /// from `asset_root` instead of waiting for or loading an HDP archive.
     pub fn directory(asset_root: impl Into<String>) -> Self {
@@ -758,6 +769,10 @@ fn register_runtime_capture(app: &mut App) {
 /// `AssetPlugin` is built. After adding `DefaultPlugins`, add
 /// [`HirakuPluginGroup`] to install Hiraku's materials and runtime systems.
 pub fn configure_runtime_app(app: &mut App, config: RuntimeLaunchConfig) {
+    if let Some(root) = &config.storage_root {
+        let _ = std::fs::create_dir_all(root);
+        storage::set_storage_base_path(Some(root.clone()));
+    }
     vfs::register_platform_asset_source(
         app,
         &config.asset_root,
