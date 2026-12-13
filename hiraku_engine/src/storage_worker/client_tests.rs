@@ -247,7 +247,7 @@ async fn bounded_decode_failure_keeps_the_worker_usable_for_real_save_encoding()
     let expected = hiraku_script::Value::UInt(u64::MAX);
     let data = SaveGameData {
         random_seed: u64::MAX,
-        resume_script: "after-budget.story.hks".into(),
+        resume_script: "after-budget_story.hks".into(),
         pending_ui_arguments: vec![crate::script::ui::UiPayload::plain(&expected).unwrap()],
         ..Default::default()
     };
@@ -257,6 +257,6 @@ async fn bounded_decode_failure_keeps_the_worker_usable_for_real_save_encoding()
     assert_eq!(thumbnail_error, None);
     let restored = decode_save_data(&encoded.snapshot).unwrap();
     assert_eq!(restored.random_seed, u64::MAX);
-    assert_eq!(restored.resume_script, "after-budget.story.hks");
+    assert_eq!(restored.resume_script, "after-budget_story.hks");
     assert_eq!(restored.pending_ui_arguments[0].test_value(), expected);
 }

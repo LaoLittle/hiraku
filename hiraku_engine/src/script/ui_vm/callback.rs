@@ -93,8 +93,15 @@ impl UiCallbackContinuation {
         context.modifiers = callback.modifiers;
         context.dispatch_time = callback.dispatch_time;
         context.manifest = Some(callback.program.native_manifest.clone());
+        context.program = Some(callback.program.clone());
+        context.in_callback = true;
         context.role_codec = callback.role_codec;
         context.navigation_origin = callback.origin.clone();
+        for (name, value) in globals {
+            if name.starts_with("__ui_state.") {
+                context.local_globals.insert(name.clone(), value.clone());
+            }
+        }
         let mut vm =
             LinkedVm::from_callable(callback.program.clone(), &callback.callable, arguments)
                 .map_err(|error| UiVmError::Runtime(error.to_string()))?;
@@ -167,6 +174,7 @@ impl UiCallbackContinuation {
                             "ui.open"
                                 | "ui.close"
                                 | "ui.complete"
+                                | "__uiCloseRaw"
                                 | "profile.read_raw"
                                 | "profile.write_any"
                         )
@@ -261,10 +269,15 @@ impl UiCallbackContinuation {
     }
 
     fn complete(&mut self) -> Result<RunProgress, UiVmError> {
-        let globals = self
+        let mut globals = self
             .vm
             .current_globals()
             .map_err(|error| UiVmError::Runtime(error.to_string()))?;
+        for (key, value) in &self.context.local_globals {
+            if key.starts_with("__ui_state.") {
+                globals.insert(key.clone(), value.clone());
+            }
+        }
         Ok(RunProgress::Ready((
             std::mem::take(&mut self.effects),
             globals,

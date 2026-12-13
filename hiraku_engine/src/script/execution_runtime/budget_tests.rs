@@ -3,7 +3,7 @@ use hiraku_script::{Value, VmError};
 
 #[test]
 fn rejected_story_call_preserves_a_restorable_executable_checkpoint() {
-    let path = "budget.story.hks";
+    let path = "budget_story.hks";
     let code = crate::script::story::compile_story_bytecode(path, "let value = 1").unwrap();
     let mut runtime = ExecutionRuntime::new(code.clone()).unwrap();
     let mut rejected = false;
@@ -36,7 +36,7 @@ fn rejected_story_call_preserves_a_restorable_executable_checkpoint() {
 #[test]
 fn aggregate_saved_frames_are_rejected_without_poisoning_the_live_execution() {
     let code =
-        crate::script::story::compile_story_bytecode("healthy.story.hks", "let value = 7").unwrap();
+        crate::script::story::compile_story_bytecode("healthy_story.hks", "let value = 7").unwrap();
     let mut runtime = ExecutionRuntime::new(code.clone()).unwrap();
     let mut corrupt = runtime.snapshot();
     let state = corrupt.executions.get_mut(&ExecutionId::MAIN).unwrap();

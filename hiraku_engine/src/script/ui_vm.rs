@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-#[cfg(test)]
-use crate::script::ui::UiPayload;
 
 use hiraku_script::native::{
     FromHksValue, HksBindable, HksBinding, HksCallable, HksScriptType, IntoHksValue, NativeError,
@@ -34,7 +32,7 @@ fn resolve_ui_text(value: TextTemplate, context: &UiVmContext) -> Result<String,
         .map_err(|error| UiVmError::Invalid(error.to_string()))
 }
 const UI_EFFECT_HANDLE_TYPE: u32 = 0x5549_4546;
-const UI_STDLIB_PATH: &str = "hiraku://std/ui/widgets.hks";
+const UI_STDLIB_PATH: &str = "embedded://hiraku_engine/std/ui/widgets.hks";
 const UI_STDLIB_SOURCE: &str = include_str!("std/ui.hks");
 
 #[derive(Clone, Copy, hiraku_script::HksHandle)]
@@ -203,6 +201,7 @@ struct UiDraft {
     on_advance: Option<HksCallable>,
     shortcuts: Vec<(crate::input::shortcut::Chord, HksCallable)>,
     on_back: Option<HksCallable>,
+    dismissible: bool,
     on_two_finger_tap: Option<HksCallable>,
     on_three_finger_press: Option<HksCallable>,
     on_swipe: Option<Box<[Option<HksCallable>; 4]>>,
@@ -266,6 +265,7 @@ impl UiDraft {
             on_advance: None,
             shortcuts: Vec::new(),
             on_back: None,
+            dismissible: false,
             on_two_finger_tap: None,
             on_three_finger_press: None,
             on_swipe: None,
@@ -328,6 +328,8 @@ struct UiVmContext {
     // Populated only while rendering a tree, not by deferred handlers or properties.
     profile_reads: Option<evaluation::ProfileReads>,
     manifest: Option<std::sync::Arc<hiraku_script::BuiltinManifest>>,
+    program: Option<hiraku_script::LinkedProgram>,
+    in_callback: bool,
     role_codec: Option<crate::script::capabilities::ui_roles::UiRoleCodec>,
     ui_call_origin: Option<String>,
     owned_globals: std::collections::BTreeSet<String>,
@@ -355,6 +357,8 @@ impl UiVmContext {
             read_mode: Default::default(),
             profile_reads: None,
             manifest: None,
+            program: None,
+            in_callback: false,
             role_codec: None,
             ui_call_origin: None,
             owned_globals: Default::default(),
@@ -434,7 +438,7 @@ use registration::ui_registry;
 mod evaluation;
 #[cfg(test)]
 pub(crate) use evaluation::{evaluate_ui_component_named_with_args};
-pub(crate) use evaluation::{UiComposition, UiProjectSources, UiPropertyEvaluator, authoring_api, check_ui_project_sources, check_ui_source, evaluate_ui_project_with_args, project_error_text, refresh_ui_property_models, validate_ui_source};
+pub(crate) use evaluation::{UiComposition, UiProjectSources, UiPropertyEvaluator, authoring_api, check_ui_project_sources, check_ui_source, evaluate_ui_project_with_args, project_error_text, refresh_ui_property_models, ui_stdlib_source, validate_ui_source};
 pub(crate) use evaluation::{collect_ui_texts, prepare_ui_project_with_args};
 #[cfg(test)]
 pub(crate) use evaluation::{evaluate_ui_sources_with_args, ui_project_sources};

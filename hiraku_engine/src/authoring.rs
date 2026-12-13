@@ -28,8 +28,20 @@ impl ScriptDomain {
 }
 
 pub fn script_domain(path: &str) -> Option<ScriptDomain> {
+    if !path.ends_with(".hks") {
+        return None;
+    }
+    if path.starts_with("embedded://hiraku_engine/std/ui/") {
+        Some(ScriptDomain::Ui)
+    } else {
+        Some(ScriptDomain::Story)
+    }
+}
+
+/// Classify a `.hks` source as UI if it exports at least one `global fn ... -> UiNode`.
+pub fn script_domain_for_source(path: &str, source: &str) -> Option<ScriptDomain> {
     path.ends_with(".hks").then(|| {
-        if hiraku_ui::is_ui_source_path(path) {
+        if crate::script::ui_contracts::is_ui_module_source(source) {
             ScriptDomain::Ui
         } else {
             ScriptDomain::Story
@@ -1219,7 +1231,7 @@ mod tests {
             ScriptSource {
                 path: "main.hks".into(),
                 namespace: None,
-                source: "let name: String = alice()".into(),
+                source: "let name: String = @common.alice()".into(),
             },
         ]);
         assert!(!errors.is_empty());
@@ -1279,15 +1291,16 @@ mod tests {
     }
     #[test]
     fn script_domains_match_runtime_project_routing() {
-        for path in [
-            "ui/alice.hks",
-            "screens/alice.ui.hks",
-            "hdp://main.hdp/ui/alice.hks",
-        ] {
-            assert_eq!(script_domain(path), Some(ScriptDomain::Ui));
-        }
         assert_eq!(
-            script_domain("scripts/alice.hks"),
+            script_domain_for_source("ui/alice.hks", "global fn alice() -> UiNode { canvas {} }"),
+            Some(ScriptDomain::Ui)
+        );
+        assert_eq!(
+            script_domain_for_source("screens/alice.hks", "global fn alice() -> UiNode { canvas {} }"),
+            Some(ScriptDomain::Ui)
+        );
+        assert_eq!(
+            script_domain_for_source("scripts/alice.hks", "\"hello\""),
             Some(ScriptDomain::Story)
         );
         assert_eq!(script_domain("alice.char.hson"), None);
@@ -1303,7 +1316,6 @@ mod tests {
                 path: "main.hks".into(),
                 namespace: None,
                 source: r#"
-                    import profile
                     struct Alice { name: String, score: Int }
                     let loaded: Alice = profile.read("alice") ?: default()
                     profile.write("alice", loaded)
@@ -1332,7 +1344,7 @@ mod tests {
         assert!(api.manifest.globals().contains_key("time"));
         assert!(api.manifest.resolve("button").is_some());
         let module = &api.sources[0];
-        assert_eq!(module.namespace.as_deref(), Some("ui.widgets"));
+        assert_eq!(module.namespace.as_deref(), None);
         hiraku_script::parse_program(&module.source).expect("embedded UI library");
     }
 
@@ -1340,37 +1352,37 @@ mod tests {
     fn check_ui_sources_isolates_imported_ui_libraries_per_entry_contract() {
         let sources = vec![
             ScriptSource {
-                path: "ui/shared-unit.ui.hks".into(),
+                path: "ui/shared_unit.hks".into(),
                 namespace: None,
                 source: r#"
-                    module demo.sharedUnit
-                    import ui.widgets.*
-                    global fn renderClose() -> UiNode {
+                    global fn renderClose(close: Fn() -> Unit) -> UiNode {
                         canvas {
-                            button { text("Close") }.onClick { ui.close(()) }
-                        }.onBack { ui.close(()) }
+                            button { text("Close") }.onClick { close() }
+                        }.onBack { close() }
                     }
                 "#
                 .into(),
             },
             ScriptSource {
-                path: "ui/unit-screen.ui.hks".into(),
+                path: "ui/unit_screen.hks".into(),
                 namespace: None,
                 source: r#"
-                    import demo.sharedUnit.renderClose
-                    renderClose()
+                    let .{ renderClose } = @shared_unit
+                    global fn main(close: Fn() -> Unit) -> UiNode {
+                        renderClose(close)
+                    }
                 "#
                 .into(),
             },
             ScriptSource {
-                path: "ui/string-screen.ui.hks".into(),
+                path: "ui/string_screen.hks".into(),
                 namespace: None,
                 source: r#"
-                    import ui.widgets.*
-                    type Result = String
-                    canvas {
-                        button { text("Pick") }.onClick { ui.close("picked") }
-                    }.onBack { ui.close("") }
+                    global fn pick(close: Fn(String) -> Unit) -> UiNode {
+                        canvas {
+                            button { text("Pick") }.onClick { close("picked") }
+                        }.onBack { close("") }
+                    }
                 "#
                 .into(),
             },

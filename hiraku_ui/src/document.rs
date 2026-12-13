@@ -1,18 +1,115 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hiraku_script::{
-    BuiltinManifest, LinkedProgram, LinkedVm, LinkedVmError, ModuleId, RenderOptions, ScriptSource,
-    SourceMap, SymbolId, Value, parse_program, render_diagnostics,
+    BuiltinManifest, Expr, ExprKind, LinkedProgram, LinkedVm, LinkedVmError, ModuleId, Program,
+    RenderOptions, ScriptSource, ScriptType, SourceMap, Stmt, SymbolId, TypeExpr, TypeExprKind,
+    Value, parse_program, render_diagnostics,
 };
 
 use crate::compiler::{FunctionRef, ModulePlan, UnitSummary};
 use crate::{CompositionPlan, UiCompiler};
 
-/// UI-exclusive sources follow the same path convention as UI entrypoints.
-/// Other script sources can be shared with UI only when their modules are neutral.
-pub fn is_ui_source_path(path: &str) -> bool {
-    path.ends_with(".hks")
-        && (path.ends_with(".ui.hks") || path.starts_with("ui/") || path.contains("/ui/"))
+/// Parse a canonical UI component reference `"module.path::fn_name"` into `(module, fn_name)`.
+pub fn parse_component_ref(raw: &str) -> Option<(&str, &str)> {
+    let (module, func) = raw.split_once("::")?;
+    (!module.is_empty() && !func.is_empty()).then_some((module, func))
+}
+
+/// Format a canonical UI component reference `"module.path::fn_name"`.
+pub fn format_component_ref(module: &str, func: &str) -> String {
+    format!("{module}::{func}")
+}
+
+/// Returns true if a return type annotation resolves to `UiNode`.
+pub fn is_ui_node_type(ty: &TypeExpr) -> bool {
+    match &ty.kind {
+        TypeExprKind::Named(name) => name == "UiNode",
+        _ => false,
+    }
+}
+
+/// List all exported `global fn ... -> UiNode` function names in a parsed HKS program.
+pub fn exported_ui_functions(program: &Program) -> Vec<String> {
+    program
+        .statements
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::Function {
+                exported: true,
+                name,
+                return_type: Some(ret),
+                ..
+            } if is_ui_node_type(ret) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Returns true if a parsed HKS program exports at least one `-> UiNode` component function.
+pub fn has_ui_component_exports(program: &Program) -> bool {
+    !exported_ui_functions(program).is_empty()
+}
+
+/// Calling convention of a compiled UI entry function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiEntryMode {
+    /// Top-level script body (no explicit entry function).
+    TopLevel,
+    /// `global fn view() -> UiNode`
+    NoArgs,
+    /// `global fn view(props: P) -> UiNode`
+    PropsOnly,
+    /// `global fn modal(close: Fn(R) -> Unit) -> UiNode` or `close: Fn() -> Unit`
+    Modal {
+        close_takes_value: bool,
+        result_is_unit: bool,
+        result_is_optional: bool,
+    },
+    /// `global fn modal(props: P, close: Fn(R) -> Unit) -> UiNode` or `close: Fn() -> Unit`
+    ModalWithProps {
+        close_takes_value: bool,
+        result_is_unit: bool,
+        result_is_optional: bool,
+    },
+}
+
+impl UiEntryMode {
+    pub fn is_modal(self) -> bool {
+        matches!(self, Self::Modal { .. } | Self::ModalWithProps { .. })
+    }
+
+    pub fn close_takes_value(self) -> Option<bool> {
+        match self {
+            Self::Modal {
+                close_takes_value, ..
+            }
+            | Self::ModalWithProps {
+                close_takes_value, ..
+            } => Some(close_takes_value),
+            _ => None,
+        }
+    }
+
+    pub fn result_is_unit(self) -> bool {
+        match self {
+            Self::Modal { result_is_unit, .. } | Self::ModalWithProps { result_is_unit, .. } => {
+                result_is_unit
+            }
+            _ => true,
+        }
+    }
+
+    pub fn result_is_optional(self) -> bool {
+        match self {
+            Self::Modal {
+                result_is_optional, ..
+            }
+            | Self::ModalWithProps {
+                result_is_optional, ..
+            } => result_is_optional,
+            _ => false,
+        }
+    }
 }
 
 /// A reusable compiled UI document. Widget schemas and library sources belong
@@ -23,12 +120,12 @@ pub struct UiDocument {
     pub entry: ModuleId,
     pub entry_symbol: Option<SymbolId>,
     execution_entry_symbol: Option<SymbolId>,
+    pub entry_mode: UiEntryMode,
     pub owned_globals: BTreeSet<String>,
     /// Canonical declarations of reachable libraries, persisted separately from
     /// writable UI-owned state together with completed initializer names.
     pub library_globals: BTreeSet<String>,
     pub plan: CompositionPlan,
-    call_contract: Result<hiraku_script::contract::FunctionContract, UiCompileError>,
     wire_symbols: hiraku_script::SymbolManifest,
 }
 
@@ -37,40 +134,67 @@ pub struct UiDocument {
 pub struct UiCompileError(pub String);
 
 impl UiDocument {
-    /// The caller-facing one-record input and source-declared `Result`.
-    /// Rendering return types are independent of the boundary result.
-    pub fn call_contract(
-        &self,
-    ) -> Result<hiraku_script::contract::FunctionContract, UiCompileError> {
-        self.call_contract.clone()
-    }
-
     /// Canonical wire names retaining the compiled entry's local symbol indices.
     /// The manifest is Arc-backed and cached once per compiled document.
     pub fn wire_symbols(&self) -> &hiraku_script::SymbolManifest {
         &self.wire_symbols
     }
-    /// The compiled rendering-entry contract. Its result is the rendering
-    /// function's result, not the eventual value returned by a modal UI.
-    /// Nominal symbols belong to `program`; unrelated programs must not reuse them.
+
+    /// The compiled rendering-entry signature.
     pub fn entry_signature(&self) -> Option<&hiraku_script::FunctionSignature> {
         let name = self.entry_symbol?;
         let code = &self.program.modules[self.entry.0 as usize].bytecode;
-        code.function_index(name).map(|index| &code.functions()[index].signature)
+        code.function_index(name)
+            .map(|index| &code.functions()[index].signature)
     }
+
     pub fn compile(
         path: &str,
         sources: Vec<ScriptSource>,
         manifest: &BuiltinManifest,
         options: RenderOptions,
     ) -> Result<Self, UiCompileError> {
-        Self::compile_with_policy(path, sources, manifest, options, &Default::default())
+        Self::compile_function_with_policy(
+            path,
+            None,
+            sources,
+            manifest,
+            options,
+            &Default::default(),
+        )
     }
 
-    /// Compile with host-owned, exact-source grants. The document never stores
-    /// or derives native authority from source declarations or serialized data.
+    pub fn compile_function(
+        path: &str,
+        entry_function: Option<&str>,
+        sources: Vec<ScriptSource>,
+        manifest: &BuiltinManifest,
+        options: RenderOptions,
+    ) -> Result<Self, UiCompileError> {
+        Self::compile_function_with_policy(
+            path,
+            entry_function,
+            sources,
+            manifest,
+            options,
+            &Default::default(),
+        )
+    }
+
     pub fn compile_with_policy(
         path: &str,
+        sources: Vec<ScriptSource>,
+        manifest: &BuiltinManifest,
+        options: RenderOptions,
+        policy: &hiraku_script::ProjectLinkPolicy,
+    ) -> Result<Self, UiCompileError> {
+        Self::compile_function_with_policy(path, None, sources, manifest, options, policy)
+    }
+
+    /// Compile a UI document (and optional exported component function) with host-owned grants.
+    pub fn compile_function_with_policy(
+        path: &str,
+        entry_function: Option<&str>,
         sources: Vec<ScriptSource>,
         manifest: &BuiltinManifest,
         options: RenderOptions,
@@ -86,7 +210,7 @@ impl UiDocument {
         {
             source_map.insert(path, "");
         }
-        Self::compile_checked_with_policy(path, sources, manifest, policy)
+        Self::compile_function_checked_with_policy(path, entry_function, sources, manifest, policy)
             .map_err(|errors| UiCompileError(render_diagnostics(&errors, &source_map, options)))
     }
 
@@ -95,24 +219,42 @@ impl UiDocument {
         sources: Vec<ScriptSource>,
         manifest: &BuiltinManifest,
     ) -> Result<Self, Vec<hiraku_script::Diagnostic>> {
-        Self::compile_checked_with_policy(path, sources, manifest, &Default::default())
+        Self::compile_function_checked_with_policy(
+            path,
+            None,
+            sources,
+            manifest,
+            &Default::default(),
+        )
     }
 
-    /// Structured diagnostics with the embedding's explicit source policy.
     pub fn compile_checked_with_policy(
         path: &str,
         sources: Vec<ScriptSource>,
         manifest: &BuiltinManifest,
         policy: &hiraku_script::ProjectLinkPolicy,
     ) -> Result<Self, Vec<hiraku_script::Diagnostic>> {
+        Self::compile_function_checked_with_policy(path, None, sources, manifest, policy)
+    }
+
+    /// Structured diagnostics with the embedding's explicit source policy.
+    pub fn compile_function_checked_with_policy(
+        path: &str,
+        entry_function: Option<&str>,
+        sources: Vec<ScriptSource>,
+        manifest: &BuiltinManifest,
+        policy: &hiraku_script::ProjectLinkPolicy,
+    ) -> Result<Self, Vec<hiraku_script::Diagnostic>> {
         use hiraku_script::{Diagnostic, DiagnosticLabel, SourceId};
         let entry_error = |message: String, span: Option<hiraku_script::Span>| {
-            vec![Diagnostic::error(message).with_code("HKS-UI").with_label(
-                DiagnosticLabel::primary(
-                    SourceId::new(path),
-                    span.map_or(0..0, |span| span.range()),
-                ),
-            )]
+            vec![
+                Diagnostic::error(message)
+                    .with_code("HKS-UI")
+                    .with_label(DiagnosticLabel::primary(
+                        SourceId::new(path),
+                        span.map_or(0..0, |span| span.range()),
+                    )),
+            ]
         };
         let source = sources
             .iter()
@@ -129,123 +271,136 @@ impl UiDocument {
                 .map(|error| error.diagnostic(SourceId::new(path)))
                 .collect::<Vec<_>>()
         })?;
-        if source.namespace.is_some() || parsed.module.is_some() {
-            return Err(entry_error(
-                "a named library cannot be used as a UI entrypoint".into(),
-                parsed.module.as_ref().map(|module| module.span),
-            ));
-        }
+
+        // Check that any explicitly requested entry function exists and is exported.
+        let entry_fn_ast = if let Some(fn_name) = entry_function {
+            let found = parsed.statements.iter().find_map(|stmt| match stmt {
+                Stmt::Function {
+                    exported,
+                    name,
+                    parameters,
+                    body,
+                    span,
+                    ..
+                } if name == fn_name => Some((*exported, parameters, body, *span)),
+                _ => None,
+            });
+            match found {
+                Some((false, _, _, span)) => {
+                    return Err(entry_error(
+                        format!("UI component function `{fn_name}` must be declared with `global fn`"),
+                        Some(span),
+                    ));
+                }
+                Some((true, params, body, span)) => Some((fn_name, params, body, span)),
+                None => {
+                    return Err(entry_error(
+                        format!("UI component function `{fn_name}` not found in `{path}`"),
+                        None,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut compiler = UiCompiler::default();
+        let project = hiraku_script::project::compile_project_with_policy_and_hir_pass(
+            sources,
+            manifest,
+            policy,
+            &mut compiler,
+        )
+        .map_err(|errors| {
+            errors
+                .into_iter()
+                .map(|error| error.error.diagnostic(SourceId::new(error.path)))
+                .collect::<Vec<_>>()
+        })?;
+        let entry = project.paths[path];
+        let entry_module = &project.program.modules[entry.0 as usize];
+        let module_prefix = entry_module.name.as_deref();
         let owned_globals = parsed
             .statements
             .iter()
             .filter_map(|statement| match statement {
                 hiraku_script::Stmt::Global { name, .. }
-                    if !manifest.globals().contains_key(name) => Some(name.clone()),
+                    if !manifest.globals().contains_key(name) =>
+                {
+                    Some(match module_prefix {
+                        Some(prefix) => format!("{prefix}.{name}"),
+                        None => name.clone(),
+                    })
+                }
                 _ => None,
             })
             .collect();
-        let entries = parsed
-            .statements
-            .iter()
-            .filter_map(|statement| {
-                let hiraku_script::Stmt::Function {
-                    attributes,
-                    exported,
-                    name,
-                    ..
-                } = statement
-                else {
-                    return None;
+
+        let bytecode = &entry_module.bytecode;
+        let entry_symbol = entry_function
+            .map(|fn_name| {
+                let canonical = match module_prefix {
+                    Some(prefix) => format!("{prefix}.{fn_name}"),
+                    None => fn_name.to_owned(),
                 };
-                attributes
-                    .iter()
-                    .find(|attribute| attribute.name == "ui")
-                    .map(|attribute| (*exported, name.clone(), attribute.span))
-            })
-            .collect::<Vec<_>>();
-        if entries.len() > 1 {
-            return Err(entry_error(
-                "a UI module may declare only one `@ui` entrypoint".into(),
-                Some(entries[1].2),
-            ));
-        }
-        if entries.first().is_some_and(|(exported, _, _)| !exported) {
-            return Err(entry_error(
-                "the `@ui` entrypoint must be declared with `global fn`".into(),
-                Some(entries[0].2),
-            ));
-        }
-        let metadata = hiraku_script::project::resolve_project_metadata(&sources, manifest)
-            .map_err(|errors| {
-                errors
-                    .into_iter()
-                    .map(|error| error.error.diagnostic(SourceId::new(error.path)))
-                    .collect::<Vec<_>>()
-            })?;
-        let call_contract = if let Some((_, name, span)) = entries.first() {
-            let signature = metadata.function_signature(path, name).ok_or_else(|| {
-                entry_error(format!("UI entrypoint `{name}` has no declaration signature"), Some(*span))
-            })?;
-            if signature.receiver.is_some()
-                || signature.variadic.is_some()
-                || !matches!(signature.parameters.as_slice(), [hiraku_script::ScriptType::Record(_)])
-            {
-                return Err(entry_error(
-                    "the `@ui` entrypoint must accept exactly one structural record parameter".into(),
-                    Some(*span),
-                ));
-            }
-            metadata.function_contract_with_result(path, name, "Result")
-        } else {
-            metadata.type_signature(path, "Result")
-                .ok_or_else(|| hiraku_script::contract::ContractError::MissingDeclaration("Result".into()))
-                .and_then(|result| {
-                    hiraku_script::contract::FunctionContract::new(
-                        &hiraku_script::FunctionSignature {
-                            receiver: None,
-                            parameters: vec![hiraku_script::ScriptType::Record(Default::default())],
-                            variadic: None,
-                            result: result.clone(),
-                            auto_bounds: Vec::new(),
-                        },
-                        metadata.symbols(path).expect("resolved UI symbols"),
-                        metadata.type_origins(path).expect("resolved UI provenance"),
-                    )
-                })
-        }
-        .map_err(|error| UiCompileError(format!("invalid UI call contract: {error}")));
-        let mut compiler = UiCompiler::default();
-        let project =
-            hiraku_script::project::compile_project_with_policy_and_hir_pass(sources, manifest, policy, &mut compiler)
-                .map_err(|errors| {
-                    let diagnostics = errors
-                        .into_iter()
-                        .map(|error| error.error.diagnostic(SourceId::new(error.path)))
-                        .collect::<Vec<_>>();
-                    diagnostics
-                })?;
-        let entry = project.paths[path];
-        let ui_modules = project.paths.iter()
-            .filter(|(path, _)| is_ui_source_path(path))
-            .map(|(_, id)| *id)
-            .collect::<BTreeSet<_>>();
-        let bytecode = &project.program.modules[entry.0 as usize].bytecode;
-        let entry_symbol = entries
-            .first()
-            .map(|(_, name, _)| {
-                bytecode.symbols.find(name).ok_or_else(|| {
-                    entry_error(format!("UI entrypoint `{name}` was not interned"), None)
-                })
+                bytecode
+                    .symbols
+                    .find(&canonical)
+                    .or_else(|| bytecode.symbols.find(fn_name))
+                    .ok_or_else(|| {
+                        entry_error(format!("UI component `{fn_name}` was not interned"), None)
+                    })
             })
             .transpose()?;
-        let execution_entry_symbol = entry_symbol.map(|symbol| {
-            bytecode.function_index(symbol)
-                .and_then(|index| project.program.modules[entry.0 as usize].execution_bytecode().functions().get(index))
-                .map(|function| function.name)
-                .ok_or_else(|| entry_error("UI execution entrypoint could not be mapped from its source function".into(), None))
-        }).transpose()?;
-        // Imports include constants and type-only libraries, while linked calls
-        // also cover implicit host prelude helpers. Ignore unrelated sources.
+        let execution_entry_symbol = entry_symbol
+            .map(|symbol| {
+                bytecode
+                    .function_index(symbol)
+                    .and_then(|index| {
+                        entry_module
+                            .execution_bytecode()
+                            .functions()
+                            .get(index)
+                    })
+                    .map(|function| function.name)
+                    .ok_or_else(|| {
+                        entry_error(
+                            "UI execution entrypoint could not be mapped from its source function"
+                                .into(),
+                            None,
+                        )
+                    })
+            })
+            .transpose()?;
+
+        // Determine calling convention from the compiled entry signature and enforce
+        // modal `close` parameter usage safety.
+        let entry_mode = if let Some(symbol) = entry_symbol {
+            let sig = bytecode
+                .function_index(symbol)
+                .map(|index| &bytecode.functions()[index].signature)
+                .ok_or_else(|| {
+                    entry_error("UI component function signature missing".into(), None)
+                })?;
+            let mode = classify_entry_signature(sig);
+            if mode.is_modal()
+                && let Some((fn_name, params, body, span)) = entry_fn_ast
+                && let Some(close_param) = params.last()
+                && !modal_body_can_close(body, &close_param.name)
+            {
+                return Err(entry_error(
+                    format!(
+                        "modal UI function `{fn_name}` never uses its `{}` callback (and does not navigate away via `story.goto`/`storage.load`); callers of `ui.open` would wait forever",
+                        close_param.name
+                    ),
+                    Some(span),
+                ));
+            }
+            mode
+        } else {
+            UiEntryMode::TopLevel
+        };
+
         let mut reachable = BTreeSet::new();
         let mut pending = vec![entry];
         while let Some(id) = pending.pop() {
@@ -253,23 +408,6 @@ impl UiDocument {
                 continue;
             }
             let module = &project.program.modules[id.0 as usize];
-            if let Some(name) = &module.name
-                && !module.neutral
-                && !ui_modules.contains(&id)
-            {
-                let span = parsed.statements.iter().find_map(|statement| {
-                    let hiraku_script::Stmt::Import { path, span, .. } = statement else {
-                        return None;
-                    };
-                    let imported = path.join(".");
-                    (imported == *name || imported.starts_with(&format!("{name}.")))
-                        .then_some(*span)
-                });
-                return Err(entry_error(
-                    format!("UI imports require a neutral story library; `{name}` is not neutral"),
-                    span,
-                ));
-            }
             pending.extend(module.initialization_order.iter().copied());
             pending.extend(module.calls().values().filter_map(|target| match target {
                 hiraku_script::LinkedFunction::Script { module, .. } => Some(*module),
@@ -299,17 +437,20 @@ impl UiDocument {
             &module_plans,
         );
         let origins = project.type_origins.get(&entry).ok_or_else(|| {
-            entry_error("compiled UI entry is missing its type provenance".into(), None)
+            entry_error(
+                "compiled UI entry is missing its type provenance".into(),
+                None,
+            )
         })?;
         let wire_symbols = hiraku_script::contract::wire_symbols(&bytecode.symbols, origins)
             .map_err(|error| entry_error(format!("invalid UI wire symbols: {error}"), None))?;
         Ok(Self {
-            call_contract,
             wire_symbols,
             program: project.program,
             entry,
             entry_symbol,
             execution_entry_symbol,
+            entry_mode,
             owned_globals,
             library_globals,
             plan,
@@ -332,7 +473,9 @@ impl UiDocument {
                 },
                 arguments,
             )
-        } else if matches!(arguments.as_slice(), [Value::Map(fields)] if fields.is_empty()) {
+        } else if arguments.is_empty()
+            || matches!(arguments.as_slice(), [Value::Map(fields)] if fields.is_empty())
+        {
             LinkedVm::new(self.program.clone(), self.entry)
         } else {
             return Err(UiInvocationError::InvalidRootInput);
@@ -343,6 +486,161 @@ impl UiDocument {
             .map_err(UiInvocationError::Vm)?;
         Ok(vm)
     }
+}
+
+fn classify_close_param(ty: &ScriptType) -> Option<(bool, bool, bool)> {
+    let ScriptType::Callable { parameters, result } = ty else {
+        return None;
+    };
+    if !matches!(result.as_ref(), ScriptType::Unit | ScriptType::Any) {
+        return None;
+    }
+    match parameters.as_slice() {
+        [] => Some((false, true, false)),
+        [arg] => {
+            let result_is_unit = matches!(arg, ScriptType::Unit);
+            let result_is_optional = matches!(arg, ScriptType::Optional(_));
+            Some((true, result_is_unit, result_is_optional))
+        }
+        _ => None,
+    }
+}
+
+fn classify_entry_signature(sig: &hiraku_script::FunctionSignature) -> UiEntryMode {
+    match sig.parameters.as_slice() {
+        [] => UiEntryMode::NoArgs,
+        [single] => {
+            if let Some((close_takes_value, result_is_unit, result_is_optional)) =
+                classify_close_param(single)
+            {
+                UiEntryMode::Modal {
+                    close_takes_value,
+                    result_is_unit,
+                    result_is_optional,
+                }
+            } else {
+                UiEntryMode::PropsOnly
+            }
+        }
+        [_, second] => {
+            if let Some((close_takes_value, result_is_unit, result_is_optional)) =
+                classify_close_param(second)
+            {
+                UiEntryMode::ModalWithProps {
+                    close_takes_value,
+                    result_is_unit,
+                    result_is_optional,
+                }
+            } else {
+                UiEntryMode::PropsOnly
+            }
+        }
+        _ => UiEntryMode::PropsOnly,
+    }
+}
+
+/// Checks whether a modal UI function body references its `close` parameter
+/// or performs an explicit exit/navigation (`story.goto`, `storage.load`, `ui.close`, `app.exit`).
+fn modal_body_can_close(block: &hiraku_script::Block, close_param: &str) -> bool {
+    fn walk_block(block: &hiraku_script::Block, close_param: &str) -> bool {
+        block
+            .statements
+            .iter()
+            .any(|stmt| walk_stmt(stmt, close_param))
+    }
+
+    fn walk_stmt(stmt: &Stmt, close_param: &str) -> bool {
+        match stmt {
+            Stmt::Expr(expr) => walk_expr(expr, close_param),
+            Stmt::Return { value: Some(v), .. } => walk_expr(v, close_param),
+            Stmt::Let { value, .. } | Stmt::LetDestructure { value, .. } => {
+                walk_expr(value, close_param)
+            }
+            Stmt::Global { value: Some(v), .. } => walk_expr(v, close_param),
+            Stmt::Assign { target, value, .. } => {
+                walk_expr(target, close_param) || walk_expr(value, close_param)
+            }
+            Stmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                walk_expr(condition, close_param)
+                    || walk_block(then_block, close_param)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|b| walk_block(b, close_param))
+            }
+            Stmt::While {
+                condition, body, ..
+            } => walk_expr(condition, close_param) || walk_block(body, close_param),
+            _ => false,
+        }
+    }
+
+    fn walk_expr(expr: &Expr, close_param: &str) -> bool {
+        match &expr.kind {
+            ExprKind::Ident(name) => name == close_param,
+            ExprKind::Member { object, name } => {
+                if let ExprKind::Ident(owner) = &object.kind {
+                    let full = format!("{owner}.{name}");
+                    if matches!(
+                        full.as_str(),
+                        "story.goto"
+                            | "storage.load"
+                            | "storage.loadAuto"
+                            | "storage.loadQuick"
+                            | "ui.close"
+                            | "ui.complete"
+                            | "app.exit"
+                            | "app.quit"
+                            | "app.returnToTitle"
+                    ) {
+                        return true;
+                    }
+                }
+                walk_expr(object, close_param)
+            }
+            ExprKind::SafeMember { object, .. }
+            | ExprKind::UnaryMinus(object)
+            | ExprKind::Not(object)
+            | ExprKind::NonNull(object)
+            | ExprKind::Cast { value: object, .. } => walk_expr(object, close_param),
+            ExprKind::Elvis { value, fallback } => {
+                walk_expr(value, close_param) || walk_expr(fallback, close_param)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                walk_expr(left, close_param) || walk_expr(right, close_param)
+            }
+            ExprKind::Tuple(values) | ExprKind::List(values) => {
+                values.iter().any(|v| walk_expr(v, close_param))
+            }
+            ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
+                fields.iter().any(|f| walk_expr(&f.value, close_param))
+            }
+            ExprKind::Call {
+                callee,
+                arguments,
+                trailing_block,
+                ..
+            } => {
+                walk_expr(callee, close_param)
+                    || arguments.iter().any(|a| walk_expr(&a.value, close_param))
+                    || trailing_block
+                        .as_ref()
+                        .is_some_and(|b| walk_block(b, close_param))
+            }
+            ExprKind::Lambda { body, .. } | ExprKind::Block(body) => walk_block(body, close_param),
+            ExprKind::When { value, arms } => {
+                walk_expr(value, close_param)
+                    || arms.iter().any(|arm| walk_block(&arm.body, close_param))
+            }
+            _ => false,
+        }
+    }
+
+    walk_block(block, close_param)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -413,7 +711,6 @@ fn build_composition_plan(
                             .collect();
                     }
                 }
-                // Fallback for inlined external helpers not present in linked call tables.
                 let mut resolved = Vec::new();
                 for (&module_id, candidate_plan) in module_plans {
                     let module_name = program.modules[module_id.0 as usize].name.as_deref();
@@ -494,7 +791,7 @@ fn build_composition_plan(
 
 #[derive(Debug, thiserror::Error)]
 pub enum UiInvocationError {
-    #[error("a shorthand UI root requires exactly one empty record argument")]
+    #[error("a top-level UI root expects no arguments")]
     InvalidRootInput,
     #[error("{0}")]
     Vm(LinkedVmError),

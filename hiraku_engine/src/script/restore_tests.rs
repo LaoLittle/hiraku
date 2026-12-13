@@ -4,7 +4,7 @@ use crate::{
     script::{
         story::{
             ScriptBootstrap, ScriptRuntimeState, StoryProgram, StoryRuntime, StoryRuntimeEvent,
-            UNIT_UI_FIXTURE, capture_runtime_save, compile_story_bytecode, compile_story_fixture,
+            capture_runtime_save, compile_story_bytecode, compile_story_fixture,
             start_checkpoint_runtime, start_story_runtime,
         },
         ui::UiPayload,
@@ -146,7 +146,7 @@ fn a_changed_linked_module_does_not_replace_the_live_runtime() {
         .register_boundary_request()
         .expect("allocate and bind wait");
     live.ui_registry
-        .insert("dialogue".into(), "memory://dialogue.ui.hks".into());
+        .insert("dialogue".into(), "memory://dialogue.hks".into());
     let before = live
         .story()
         .expect("live runtime")
@@ -162,7 +162,7 @@ fn a_changed_linked_module_does_not_replace_the_live_runtime() {
     assert!(error.contains("fingerprint"));
     assert_eq!(live.current_script.as_deref(), Some("memory://active.hks"));
     assert_eq!(live.pending_request(), Some(pending));
-    assert_eq!(live.ui_registry["dialogue"], "memory://dialogue.ui.hks");
+    assert_eq!(live.ui_registry["dialogue"], "memory://dialogue.hks");
     assert_eq!(
         live.story()
             .expect("still running")
@@ -202,13 +202,13 @@ fn mounted_restore_seeds_before_teardown_but_never_duplicates_an_active_initial_
         .into(),
     );
     let code = compile_story_fixture(
-        "memory://mounted-restore.hks",
+        "memory://mounted_restore.hks",
         r#"
-            let mounted = ui.mount("ui/notice.ui.hks", .{})
+            let mounted = ui.mount(@ui.notice.main)
             mounted.await()
             mounted.unmount().time(0.000000001s).await()
         "#,
-        &[("ui/notice.ui.hks", UNIT_UI_FIXTURE)],
+        &[("ui/notice.hks", "global fn main() -> UiNode { canvas {} }")],
     )
     .unwrap();
     for ready in [false, true] {
@@ -234,12 +234,12 @@ fn mounted_restore_seeds_before_teardown_but_never_duplicates_an_active_initial_
             initial
         };
         let bootstrap = ScriptBootstrap {
-            startup_script: "memory://mounted-restore.hks".into(),
+            startup_script: "memory://mounted_restore.hks".into(),
             snapshot: Some(story.snapshot().unwrap()),
             mounted_ui_overlays: BTreeMap::from([(
                 "__mounted.1".into(),
                 crate::state::MountedUiOverlay {
-                    component: "ui/notice.ui.hks".into(),
+                    component: "ui/notice.hks".into(),
                     arguments: vec![
                         UiPayload::plain(&hiraku_script::Value::Map(BTreeMap::new())).unwrap(),
                     ],

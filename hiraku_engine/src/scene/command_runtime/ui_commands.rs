@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn script_ui_opens_preserve_the_selected_playback_mode() {
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-            "memory://notice.ui.hks", "import ui.widgets.*; canvas { text(\"notice\") }",
+            "memory://notice.hks", "canvas { text(\"notice\") }",
             Default::default(), &Default::default(), &Default::default(),
             &[crate::state::StoredValue::Map(BTreeMap::new())],
         ).unwrap();
@@ -296,7 +296,7 @@ mod tests {
         let old_wait = world.spawn(OverlayOperationWait { root: Some(old), done: old_request, until_removed: true }).id();
         let new_wait = world.spawn(OverlayOperationWait { root: Some(replacement), done: new_request, until_removed: true }).id();
         let effect = StoryEffect::MountUiOverlay {
-            name: "__mounted.1".into(), component: std::sync::Arc::new("ui/notice.ui.hks".into()),
+            name: "__mounted.1".into(), component: std::sync::Arc::new("ui/notice.hks".into()),
             arguments: vec![hiraku_script::Value::Map(BTreeMap::new())],
             lifetime: Some(Duration::from_secs(1)),
         };
@@ -375,7 +375,7 @@ mod tests {
             speaker: "Alice".into(), text: "buffered text".into(),
             ..Default::default()
         });
-        let code = crate::script::story::compile_story_bytecode("printer-lifecycle.hks", r#"
+        let code = crate::script::story::compile_story_bytecode("printer_lifecycle.hks", r#"
             printer.hide().time(500ms).await()
             printer.hide().time(1s).await()
             log("joined interrupted hide")

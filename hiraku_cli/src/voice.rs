@@ -202,7 +202,9 @@ impl Collector<'_> {
                     self.block(else_block);
                 }
             }
-            Stmt::Let { value, .. } | Stmt::Expr(value) => self.expression(value),
+            Stmt::Let { value, .. }
+            | Stmt::LetDestructure { value, .. }
+            | Stmt::Expr(value) => self.expression(value),
             Stmt::Global { value, .. } | Stmt::Return { value, .. } => {
                 if let Some(value) = value {
                     self.expression(value);
@@ -270,6 +272,8 @@ impl Collector<'_> {
             | ExprKind::Null
             | ExprKind::Ellipsis
             | ExprKind::Ident(_)
+            | ExprKind::ModuleRef { .. }
+            | ExprKind::ModuleValue(_)
             | ExprKind::Symbol(_)
             | ExprKind::Bool(_)
             | ExprKind::Number { .. }
@@ -381,6 +385,7 @@ fn statement_span(statement: &Stmt) -> &Span {
         | Stmt::Protocol { span, .. }
         | Stmt::Property { span, .. }
         | Stmt::Let { span, .. }
+        | Stmt::LetDestructure { span, .. }
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::If { span, .. }

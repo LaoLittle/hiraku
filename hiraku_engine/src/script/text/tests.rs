@@ -15,21 +15,21 @@ fn rendered_argument(call: &hiraku_script::BuiltinCall) -> &str {
 
 #[test]
 fn imported_env_paths_capture_authored_keys_for_translation() {
-    for (import, path) in [
-        ("import characters", "characters.actor.name"),
-        ("import characters.*", "actor.name"),
+    for (binding, path) in [
+        ("let characters = @characters", "characters.actor.name"),
+        ("let .{ actor } = @characters", "actor.name"),
     ] {
         let project = crate::script::project::compile_library_project(
             vec![
                 hiraku_script::ScriptSource {
-                    path: "actors.hks".into(),
+                    path: "characters.hks".into(),
                     namespace: None,
-                    source: "module characters\nglobal let actor = .{ name: \"Alice\" }".into(),
+                    source: "global let actor = .{ name: \"Alice\" }".into(),
                 },
                 hiraku_script::ScriptSource {
                     path: "story.hks".into(),
                     namespace: None,
-                    source: format!("{import}\nnarrate('#id(\"story.001\")#env.{path}')"),
+                    source: format!("{binding}\nnarrate('#id(\"story.001\")#env.{path}')"),
                 },
             ],
             hiraku_script::RenderOptions::plain(),
@@ -100,7 +100,7 @@ line(1, 2)
 fn translated_lines_keep_values_frozen_at_issue_time() {
     use crate::script::story::{StoryRuntime, StoryRuntimeEvent};
     let code = crate::script::story::compile_story_bytecode(
-        "capture-cache.hks",
+        "capture_cache.hks",
         r#"
             global var player = .{ name: "Alice" }
             let alias = player

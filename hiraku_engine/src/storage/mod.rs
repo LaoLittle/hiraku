@@ -269,7 +269,7 @@ mod tests {
     fn save_roundtrip_preserves_exact_vm_wait_state() {
         let source = "let name = \"guest\"\n\"save ${name} 🚀\"";
         let bytecode =
-            compile_story_bytecode("save.story.hks", source).expect("save story must compile");
+            compile_story_bytecode("save_story.hks", source).expect("save story must compile");
         let mut runtime = StoryRuntime::new(bytecode).expect("runtime must initialize");
         assert!(matches!(
             runtime.step().expect("dialogue effect must run"),
@@ -284,7 +284,7 @@ mod tests {
             version: CURRENT_SAVE_VERSION,
             resume_script: "system.hks".to_string(),
             vm_snapshot: Some(snapshot.clone()),
-            pending_ui_screen: Some("ui/title.ui.hks".to_string()),
+            pending_ui_screen: Some("ui/title.hks".to_string()),
             pending_ui_arguments: vec![
                 crate::script::ui::UiPayload::from_stored(&StoredValue::Map(BTreeMap::from([
                     ("name".into(), StoredValue::String("Alice".to_string())),
@@ -293,7 +293,7 @@ mod tests {
             ],
             ui_registry: BTreeMap::from([(
                 "dialogue".to_string(),
-                "hdp://main.hdp/ui/dialogue.ui.hks".to_string(),
+                "hdp://main.hdp/ui/dialogue.hks".to_string(),
             )]),
             mounted_ui_overlays: BTreeMap::from([(
                 "clock".to_string(),
@@ -311,12 +311,12 @@ mod tests {
         assert_eq!(restored.vm_snapshot, Some(snapshot));
         assert_eq!(
             restored.pending_ui_screen.as_deref(),
-            Some("ui/title.ui.hks")
+            Some("ui/title.hks")
         );
         assert_eq!(restored.pending_ui_arguments, data.pending_ui_arguments);
         assert_eq!(restored.ui_registry, data.ui_registry);
         assert_eq!(restored.mounted_ui_overlays, data.mounted_ui_overlays);
-        let restored_bytecode = compile_story_bytecode("save.story.hks", source)
+        let restored_bytecode = compile_story_bytecode("save_story.hks", source)
             .expect("saved Unicode story must compile again");
         StoryRuntime::restore(
             restored_bytecode,

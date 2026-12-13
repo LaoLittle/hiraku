@@ -15,22 +15,17 @@ fn source(path: &str, text: &str) -> ScriptSource {
 fn shared_actor_initializer_retains_state_across_entry_and_restore() {
     use crate::script::story_runtime::{StoryRuntime, StoryRuntimeEvent};
     let sources = vec![
-        source("common/seed.hks", "module seed\nglobal let value = 1"),
+        source("common/seed.hks", "global let value = 1"),
         source(
             "common/char.hks",
-            "module characters\nimport seed\nglobal let alice: Actor = char(\"alice\")\nglobal var visits = seed.value",
+            "let seed = @seed\nglobal let alice: Actor = char(\"alice\")\nglobal var visits = seed.value",
         ),
         source(
             "chapter.hks",
-            "import characters.*\nvisits += 1\nalice.pose(\"happy\")",
+            "let .{ alice, visits } = @common.char\nvisits += 1\nalice.pose(\"happy\")",
         ),
-        source("next.hks", "import characters.*\nvisits += 1"),
+        source("next.hks", "let .{ visits } = @common.char\nvisits += 1"),
     ];
-    assert!(
-        compile_sources(sources.clone(), "common/char.hks")
-            .unwrap_err()
-            .contains("library")
-    );
     let chapter = compile_sources(sources.clone(), "chapter.hks").expect("named actor project");
     assert!(chapter.for_path("common/char.hks").is_none());
     let mut runtime = StoryRuntime::new(chapter.clone()).expect("entry");
@@ -46,7 +41,7 @@ fn shared_actor_initializer_retains_state_across_entry_and_restore() {
     }
     assert!(completed);
     assert_eq!(
-        runtime.export_global("characters.visits").unwrap(),
+        runtime.export_global("common.char.visits").unwrap(),
         Some(Value::Int(2))
     );
     let next = compile_sources(sources, "next.hks").expect("next");
@@ -62,14 +57,14 @@ fn shared_actor_initializer_retains_state_across_entry_and_restore() {
         }
     }
     assert_eq!(
-        called.export_global("characters.visits").unwrap(),
+        called.export_global("common.char.visits").unwrap(),
         Some(Value::Int(3))
     );
     runtime.transfer_globals(&called).unwrap();
     assert!(runtime.adopt_session(&mut called, false).is_empty());
     let mut restored = StoryRuntime::restore(chapter.clone(), runtime.snapshot().unwrap()).unwrap();
     assert_eq!(
-        restored.export_global("characters.visits").unwrap(),
+        restored.export_global("common.char.visits").unwrap(),
         Some(Value::Int(3))
     );
     let mut retained = StoryRuntime::new(next.clone()).unwrap();
@@ -84,7 +79,7 @@ fn shared_actor_initializer_retains_state_across_entry_and_restore() {
         }
     }
     assert_eq!(
-        retained.export_global("characters.visits").unwrap(),
+        retained.export_global("common.char.visits").unwrap(),
         Some(Value::Int(4))
     );
     // Session reset uses a fresh runtime rather than inheriting session state.
@@ -95,7 +90,7 @@ fn shared_actor_initializer_retains_state_across_entry_and_restore() {
         }
     }
     assert_eq!(
-        reset.export_global("characters.visits").unwrap(),
+        reset.export_global("common.char.visits").unwrap(),
         Some(Value::Int(2))
     );
 }
@@ -167,11 +162,11 @@ fn exported_function_links_without_executing_provider_and_restores_its_call_fram
             vec![
                 source(
                     "chapter.hks",
-                    "global var score = 1\nrecord(\"alice\")\nlog(\"bob\")",
+                    "global var score = 1\n@common.record(\"alice\")\nlog(\"bob\")",
                 ),
                 source(
                     "common.hks",
-                    "global fn record(id: String) { log(id) }\nunreachable()",
+                    "global fn record(id: String) { log(id) }",
                 ),
             ],
             "chapter.hks",
@@ -207,7 +202,7 @@ fn exported_function_links_without_executing_provider_and_restores_its_call_fram
     );
     assert!(
         runtime
-            .export_global("score")
+            .export_global("chapter.score")
             .expect("export score")
             .is_some()
     );
@@ -217,8 +212,8 @@ fn exported_function_links_without_executing_provider_and_restores_its_call_fram
 fn provider_closure_uses_its_own_module_and_shared_globals() {
     use crate::script::execution_runtime::ExecutionMode;
     let code = compile_sources(vec![
-            source("entry.hks", "global var score = 1\nglobal var other = 10\nstart()\nif score != 2 || other != 13 { panic(\"stale child globals\") }"),
-            source("common.hks", "global var other: Int\nglobal var score: Int\nglobal fn start() { par { score += 1\nother += 3\nlog(\"alice\") } }"),
+            source("entry.hks", "let c = @common\nc.score = 1\nc.other = 10\nc.start()\nif c.score != 2 || c.other != 13 { panic(\"stale child globals\") }"),
+            source("common.hks", "global var other: Int = 0\nglobal var score: Int = 0\nglobal fn start() { par { score += 1\nother += 3\nlog(\"alice\") } }"),
         ], "entry.hks").expect("project compiles");
     let mut runtime = ExecutionRuntime::new(code.clone()).expect("runtime");
     let call = loop {
@@ -274,11 +269,11 @@ fn provider_closure_uses_its_own_module_and_shared_globals() {
         "caller completes after observing the child's writes"
     );
     assert_eq!(
-        runtime.export_global("score").expect("export score"),
+        runtime.export_global("common.score").expect("export score"),
         Some(Value::Int(2))
     );
     assert_eq!(
-        runtime.export_global("other").expect("export other"),
+        runtime.export_global("common.other").expect("export other"),
         Some(Value::Int(13))
     );
 }

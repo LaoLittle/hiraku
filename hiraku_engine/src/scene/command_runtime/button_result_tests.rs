@@ -16,20 +16,18 @@ use bevy::{
 fn text_and_image_value_buttons_resume_typed_ui_and_navigate_once() {
     for content in ["text(\"New Game\")", "image(\"save-thumbnail://new-game\")"] {
         let ui = format!(
-            r#"import ui.widgets.*
-            type Result = String
-            @ui global fn main(args: .{{}}) -> UiNode {{
-                canvas {{ button("newGame") {{ {content} }} }}
+            r#"            global fn main(close: Fn(String) -> Unit) -> UiNode {{
+                canvas {{ button("newGame") {{ {content} }} }}.onBack {{ close("") }}
             }}"#
         );
-        let source = r#"let action = ui.open("ui/title.ui.hks", .{})
+        let source = r#"let action = ui.open(@ui.title.main)
             if action == "newGame" {
-                story.goto("scripts/chapter01/entry.hks", .{ reset: .session })
+                story.goto(@scripts.chapter01.entry, .{ reset: .session })
             }"#;
         let program = crate::script::story::compile_story_fixture(
             "system.hks",
             source,
-            &[("ui/title.ui.hks", &ui)],
+            &[("ui/title.hks", &ui), ("scripts/chapter01/entry.hks", "")],
         )
         .unwrap();
         let mut story = StoryRuntime::new(program).unwrap();
@@ -45,12 +43,12 @@ fn text_and_image_value_buttons_resume_typed_ui_and_navigate_once() {
         runtime.replay = Some(journal);
         let request = runtime.register_boundary_request().unwrap();
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-            "ui/title.ui.hks",
+            "ui/title.hks",
             &ui,
             crate::script::ui::UiContext::default(),
             &TextureCatalog::default(),
             &TermCatalog::default(),
-            &[StoredValue::Map(BTreeMap::new())],
+            &[],
         )
         .unwrap();
         let mut app = App::new();
@@ -166,9 +164,7 @@ fn text_and_image_value_buttons_resume_typed_ui_and_navigate_once() {
 
 #[test]
 fn choice_option_button_resumes_the_selected_branch() {
-    let ui = r#"import ui.widgets.*
-        type Result = Unit
-        @ui global fn main(args: .{}) -> UiNode {
+    let ui = r#"        global fn main() -> UiNode {
             canvas { button(1) { text("Route B") } }
         }"#;
     let source = r#"choice("Select") {
@@ -184,7 +180,7 @@ fn choice_option_button_resumes_the_selected_branch() {
     runtime.current_script = Some("choice.hks".into());
     let request = runtime.register_boundary_request().unwrap();
     let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-        "ui/choice.ui.hks",
+        "ui/choice.hks",
         ui,
         crate::script::ui::UiContext::default(),
         &TextureCatalog::default(),

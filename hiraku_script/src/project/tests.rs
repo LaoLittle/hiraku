@@ -466,3 +466,156 @@ fn first_class_modules_and_at_resolution_rules() {
     let err = crate::parse_program("import foo").expect_err("import removed");
     assert!(err[0].message.contains("removed"));
 }
+
+#[test]
+fn overloaded_native_callables_infer_ui_open_props_and_return_types() {
+    use crate::{FunctionSignature, NativeEffect, ScriptType};
+    let mut registry = crate::native::NativeRegistry::<()>::new();
+    let ui_node = ScriptType::Named(registry.define_type("UiNode"));
+    let role_sym = registry.define_type("UiRole");
+    let role = ScriptType::Enum {
+        name: role_sym,
+        arguments: vec![],
+        variants: BTreeMap::from([("settings".into(), vec![]), ("title".into(), vec![])]),
+    };
+    let r_sym = registry.define_type("__ui_open_R");
+    let p_sym = registry.define_type("__ui_open_P");
+    let r = ScriptType::TypeParameter(r_sym);
+    let p = ScriptType::TypeParameter(p_sym);
+    let open = registry
+        .register_raw_fn("openUi", NativeEffect::Control, |_, _| Ok(crate::Value::Unit))
+        .expect("register openUi");
+    // Overload 1: (Fn(Fn(R) -> Unit) -> UiNode) -> R
+    registry
+        .set_signature(
+            open,
+            FunctionSignature {
+                receiver: None,
+                parameters: vec![ScriptType::Callable {
+                    parameters: vec![ScriptType::Callable {
+                        parameters: vec![r.clone()],
+                        result: Box::new(ScriptType::Unit),
+                    }],
+                    result: Box::new(ui_node.clone()),
+                }],
+                variadic: None,
+                result: r.clone(),
+                auto_bounds: vec![],
+            },
+        )
+        .unwrap();
+    // Overload 2: (Fn(Fn() -> Unit) -> UiNode) -> Unit
+    registry
+        .add_overload(
+            open,
+            FunctionSignature {
+                receiver: None,
+                parameters: vec![ScriptType::Callable {
+                    parameters: vec![ScriptType::Callable {
+                        parameters: vec![],
+                        result: Box::new(ScriptType::Unit),
+                    }],
+                    result: Box::new(ui_node.clone()),
+                }],
+                variadic: None,
+                result: ScriptType::Unit,
+                auto_bounds: vec![],
+            },
+        )
+        .unwrap();
+    // Overload 3: <P: Serialize + Deserialize, R>(Fn(P, Fn(R) -> Unit) -> UiNode, P) -> R
+    registry
+        .add_overload(
+            open,
+            FunctionSignature {
+                receiver: None,
+                parameters: vec![
+                    ScriptType::Callable {
+                        parameters: vec![
+                            p.clone(),
+                            ScriptType::Callable {
+                                parameters: vec![r.clone()],
+                                result: Box::new(ScriptType::Unit),
+                            },
+                        ],
+                        result: Box::new(ui_node.clone()),
+                    },
+                    p.clone(),
+                ],
+                variadic: None,
+                result: r.clone(),
+                auto_bounds: vec![
+                    (p_sym, "Serialize".into()),
+                    (p_sym, "Deserialize".into()),
+                ],
+            },
+        )
+        .unwrap();
+    // Overload 4: (UiRole) -> Unit
+    registry
+        .add_overload(
+            open,
+            FunctionSignature {
+                receiver: None,
+                parameters: vec![role],
+                variadic: None,
+                result: ScriptType::Unit,
+                auto_bounds: vec![],
+            },
+        )
+        .unwrap();
+    let manifest = registry.manifest();
+
+    // Valid calls: R=String, R=Unit (0-arg close), P=ConfirmProps+R=Bool (with struct literal!), and UiRole!
+    compile_project(
+        vec![
+            source(
+                "ui/screens.hks",
+                r#"
+                global struct ConfirmProps { title: String, danger: Bool }
+                global fn title(close: Fn(String) -> Unit) -> UiNode { unreachable() }
+                global fn about(close: Fn() -> Unit) -> UiNode { unreachable() }
+                global fn confirm(props: ConfirmProps, close: Fn(Bool) -> Unit) -> UiNode { unreachable() }
+                "#,
+            ),
+            source(
+                "entry.hks",
+                r#"
+                let action: String = openUi(@ui.screens.title)
+                let _: Unit = openUi(@ui.screens.about)
+                let ok: Bool = openUi(@ui.screens.confirm, .{ title: "Exit?", danger: true })
+                let _: Unit = openUi(.settings)
+                "#,
+            ),
+        ],
+        &manifest,
+    )
+    .expect("overloaded UI open infers R and contextual P");
+
+    // Wrong return type annotation must fail!
+    compile_project(
+        vec![
+            source(
+                "ui/screens.hks",
+                "global fn title(close: Fn(String) -> Unit) -> UiNode { unreachable() }",
+            ),
+            source("entry.hks", "let action: Int = openUi(@ui.screens.title)"),
+        ],
+        &manifest,
+    )
+    .expect_err("mismatched inferred R must fail");
+
+    // Non-serializable props (closure) must fail Serialize auto-bound!
+    let err = compile_project(
+        vec![
+            source(
+                "ui/screens.hks",
+                "global fn bad(cb: Fn() -> Unit, close: Fn(Bool) -> Unit) -> UiNode { unreachable() }",
+            ),
+            source("entry.hks", "let ok: Bool = openUi(@ui.screens.bad, { -> () })"),
+        ],
+        &manifest,
+    )
+    .expect_err("non-serializable props must fail Serialize bound");
+    assert!(format!("{err:?}").contains("Serialize"), "{err:?}");
+}

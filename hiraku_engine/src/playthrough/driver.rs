@@ -479,7 +479,19 @@ impl Driver<'_> {
                 self.story.acknowledge_input_mode(&mode); self.scene.input_mode = mode;
             }
             E::SetUiRole { role, component } => {
-                if let Some(path) = component { self.assets.file(&path)?; self.player.roles.insert(role.as_key().into(), path.as_ref().clone()); }
+                if let Some(path) = component {
+                    let asset_path = if let Some((module, _)) = hiraku_ui::parse_component_ref(&path) {
+                        crate::script::navigation::resolve_navigation_path(
+                            self.vfs,
+                            Some(&self.current),
+                            &crate::script::navigation::module_name_to_path(module),
+                        )
+                    } else {
+                        path.as_ref().clone()
+                    };
+                    self.assets.file(&asset_path)?;
+                    self.player.roles.insert(role.as_key().into(), path.as_ref().clone());
+                }
                 else { self.player.roles.remove(role.as_key()); }
             }
             E::Log(line) => {
@@ -764,7 +776,7 @@ fn printer_reveal_wait_completes_headlessly_while_advance_is_locked() {
     // Only the reveal continuation can unlock input. Answering the dialogue
     // wait first, or waiting for a renderer to publish progress, would stall.
     let source = r#"
-        ui.set(.dialogue, "ui/printer.ui.hks")
+        ui.set(.dialogue, @ui.printer.main)
         "already revealed"
         story.input(.{ enabled: false })
         let cue = seq { printer.waitForReveal(99).await(); story.input(.{ enabled: true }) }
@@ -796,35 +808,35 @@ fn duplicate_composition_capture_still_fails_before_reveal() {
 }
 
 fn play_fixture(source: &str) -> Result<Duration, String> {
-    play_package_fixture(source, crate::script::story::UNIT_UI_FIXTURE, &[], &mut Player::default())
+    let dialogue_printer = "global fn main() -> UiNode { canvas { text(dialogue.text) } }";
+    play_package_fixture(source, dialogue_printer, &[], &mut Player::default())
 }
 
 #[test]
 fn helper_dialogue_belongs_to_its_called_scene_and_rich_dialogue_to_its_returned_caller() {
     let source = r##"
-        ui.set(.dialogue, "ui/printer.ui.hks")
-        story.call("child.hks")
+        ui.set(.dialogue, @ui.printer.main)
+        story.call(@child)
         sayWithReading("", "#emph[#text(\"Rich\")]", "Rich", "en", null)
     "##;
-    let helper = r#"module fixture.dialogue
+    let helper = r#"
         global fn plainLine(value: String) { sayWithReading("", richText.literal(value), value, "en", null) }
     "#;
-    let printer = r##"import ui.widgets.*
-        type Result = Unit
-        @ui global fn main(args: .{}) -> UiNode { canvas { text("#strong[" + dialogue.text + "]") } }
+    let printer = r##"
+        global fn main() -> UiNode { canvas { text("#strong[" + dialogue.text + "]") } }
     "##;
     let plan = hiraku_script::hson::from_str(r#".{
         clicks: [], choices: [], flags: .{}, checkpoints: [], milestones: [],
         first_text: .{"hdp://printer.hdp/child.hks": "Plain", "hdp://printer.hdp/main.hks": "Rich"}
     }"#).unwrap();
-    play_package_fixture(source, printer, &[("child.hks", "import fixture.dialogue.*\nplainLine(\"Plain\")"),
+    play_package_fixture(source, printer, &[("child.hks", "let h = @helper\nh.plainLine(\"Plain\")"),
         ("helper.hks", helper)], &mut Player::scripted(plan)).unwrap();
 }
 
 fn play_package_fixture(source: &str, printer: &str, helpers: &[(&str, &str)], player: &mut Player) -> Result<Duration, String> {
     let mut builder = hiraku_hdp::PackageBuilder::new();
     builder.add_file("main.hks", source.as_bytes()).unwrap();
-    builder.add_file("ui/printer.ui.hks", printer.as_bytes()).unwrap();
+    builder.add_file("ui/printer.hks", printer.as_bytes()).unwrap();
     for &(path, source) in helpers { builder.add_file(path, source.as_bytes()).unwrap(); }
     let package = builder.build(Default::default()).unwrap();
     let archive = hiraku_hdp::Archive::from_bytes(std::sync::Arc::<[u8]>::from(package.volumes.into_iter().next().unwrap())).unwrap();

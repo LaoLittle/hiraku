@@ -4,7 +4,7 @@ use crate::{state::{StoredValue, SceneSharedState}, ui::ScreenNode, scene::dialo
 
 fn evaluate(source: &str) -> ScreenSpec {
     crate::script::ui::evaluate_ui_component_named_with_args(
-        "memory://dependencies.ui.hks", source, crate::script::ui::UiContext::default(),
+        "memory://dependencies.hks", source, crate::script::ui::UiContext::default(),
         &TextureCatalog::default(), &TermCatalog::default(), &[StoredValue::Map(BTreeMap::new())],
     ).unwrap()
 }
@@ -38,7 +38,7 @@ fn mount(app: &mut App, screen: &ScreenSpec) -> Entity {
 
 #[test]
 fn transient_geometry_failure_recovers_on_the_next_dependency_change() {
-    let screen = evaluate("import ui.widgets.*; global var width: Float = 20; canvas { column {}.size(.abs(width, 30)) }");
+    let screen = evaluate("global var width: Float = 20; canvas { column {}.size(.abs(width, 30)) }");
     let ScreenNode::Column(column) = &screen.children[0] else { panic!("column") };
     let mut app = App::new();
     app.init_resource::<UiModels>().add_systems(Update, update_ui_geometry);
@@ -49,17 +49,17 @@ fn transient_geometry_failure_recovers_on_the_next_dependency_change() {
     )).id();
     app.update();
     assert_eq!(app.world().get::<Node>(entity).unwrap().width, px(20));
-    app.world_mut().get_mut::<crate::scene::widgets::UiLocalState>(root).unwrap().0.insert("width".into(), hiraku_script::Value::Number(-1.0));
+    app.world_mut().get_mut::<crate::scene::widgets::UiLocalState>(root).unwrap().0.insert("dependencies.width".into(), hiraku_script::Value::Number(-1.0));
     app.update();
     assert_eq!(app.world().get::<Node>(entity).unwrap().width, px(20), "retain last successful geometry");
-    app.world_mut().get_mut::<crate::scene::widgets::UiLocalState>(root).unwrap().0.insert("width".into(), hiraku_script::Value::Number(80.0));
+    app.world_mut().get_mut::<crate::scene::widgets::UiLocalState>(root).unwrap().0.insert("dependencies.width".into(), hiraku_script::Value::Number(80.0));
     app.update();
     assert_eq!(app.world().get::<Node>(entity).unwrap().width, px(80), "failed binding remains subscribed");
 }
 
 #[test]
 fn generic_button_states_and_root_modifiers_reach_the_mounted_ui() {
-    let screen = evaluate("import ui.widgets.*; canvas { button { row { text(\"idle\") } }.hovered { column { text(\"hover\") } }.pressed { text(\"down\") } }.padding(9).gap(7).size(.abs(640, 480)).at(.abs(12, 16))");
+    let screen = evaluate("canvas { button { row { text(\"idle\") } }.hovered { column { text(\"hover\") } }.pressed { text(\"down\") } }.padding(9).gap(7).size(.abs(640, 480)).at(.abs(12, 16))");
     let mut app = app();
     app.add_systems(Update, handle_screen_buttons);
     let root = mount(&mut app, &screen);
@@ -94,15 +94,14 @@ fn generic_button_states_and_root_modifiers_reach_the_mounted_ui() {
 fn hover_tracks_the_picked_subtree_across_recomposition_without_capturing_clicks() {
     use bevy::picking::{backend::{HitData, PointerHits}, pointer::{PointerId, PointerInput, PointerMap}};
     use crate::{scene::widgets::UiCallbackRequest, ui::HoverHandler};
-    let screen = evaluate(r#"import ui.widgets.*
-        global var extra = false
+    let screen = evaluate(r#"        global var extra = false
         global var inside = false
         canvas {
             if extra { text("heading") }
             column { button { text("child") } }.onHoverChange { hovered: Bool -> inside = hovered }
         }"#);
     let plan = &screen.composition.as_ref().unwrap().document.plan;
-    assert!(!plan.structural_globals.contains("inside"));
+    assert!(!plan.structural_globals.contains("dependencies.inside"));
     let mut app = app();
     app.init_resource::<PointerMap>().add_message::<PointerHits>().add_message::<PointerInput>()
         .add_systems(Update, (crate::scene::ui_hover::changes::dispatch, recompose_screen_ui).chain());
@@ -125,7 +124,7 @@ fn hover_tracks_the_picked_subtree_across_recomposition_without_capturing_clicks
                 let (_, globals) = crate::script::ui::evaluate_ui_callback_with_args(
                     &request.callback, &BTreeMap::new(), &UiModels::default(), request.arguments,
                 ).unwrap();
-                globals["inside"].clone()
+                globals["dependencies.inside"].clone()
             }).collect::<Vec<_>>()
     };
     let mouse = PointerId::Mouse;
@@ -134,7 +133,7 @@ fn hover_tracks_the_picked_subtree_across_recomposition_without_capturing_clicks
     assert_eq!(frame(&mut app, &[(mouse, &[group])]), [hiraku_script::Value::Bool(true)]);
     assert!(frame(&mut app, &[(mouse, &[button]), (touch, &[group])]).is_empty());
     app.world_mut().get_mut::<crate::scene::widgets::UiLocalState>(root).unwrap().0
-        .insert("extra".into(), hiraku_script::Value::Bool(true));
+        .insert("dependencies.extra".into(), hiraku_script::Value::Bool(true));
     assert!(frame(&mut app, &[(touch, &[group])]).is_empty());
     let next = app.world_mut().query_filtered::<Entity, With<HoverHandler>>().single(app.world()).unwrap();
     assert_ne!(next, group);
@@ -152,7 +151,7 @@ fn clock_observers_schedule_a_deadline_but_keep_exact_duration_samples() {
         ("unixSeconds".into(), StoredValue::Duration(hiraku_script::ScriptDuration::from_nanos(0))),
     ]));
     let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-        "memory://clock.ui.hks", "import ui.widgets.*; canvas { text(time.elapsedSeconds.toString()) }",
+        "memory://clock.hks", "canvas { text(time.elapsedSeconds.toString()) }",
         crate::script::ui::UiContext::new(BTreeMap::from([("time".into(), clock)])),
         &TextureCatalog::default(), &TermCatalog::default(), &[StoredValue::Map(BTreeMap::new())],
     ).unwrap();
@@ -189,9 +188,8 @@ fn fast_forward_button_applies_its_displayed_action_after_press_interrupts_playb
     ]));
     for enabled in [true, false] {
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-            "memory://printer.ui.hks",
-            r#"import ui.widgets.*
-            type Result = Unit
+            "memory://printer.hks",
+            r#"            type Result = Unit
             @ui global fn main(args: .{}) -> UiNode {
                 let start = dialogue.fastForwardEnabled == false
                 canvas { button {

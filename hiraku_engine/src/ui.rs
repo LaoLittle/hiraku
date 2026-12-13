@@ -217,6 +217,9 @@ pub(crate) struct ScreenSpec {
     pub(crate) shortcuts: Option<crate::input::shortcut::Bindings>,
     #[serde(skip)]
     pub(crate) on_back: Option<UiCallback>,
+    /// True when `.dismissible()` is declared on the screen (allows Back to close `R?` with `null`).
+    #[serde(default)]
+    pub(crate) dismissible: bool,
     #[serde(skip)]
     pub(crate) on_two_finger_tap: Option<UiCallback>,
     #[serde(skip)]

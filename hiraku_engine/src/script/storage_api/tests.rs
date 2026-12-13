@@ -75,7 +75,7 @@ impl Drop for FixtureSlot {
 
 fn ui(source: &str) -> crate::ui::ScreenSpec {
     crate::script::ui::evaluate_ui_component_named_with_args(
-        "memory://storage.ui.hks",
+        "memory://storage.hks",
         source,
         crate::script::ui::UiContext::default(),
         &crate::texture::TextureCatalog::default(),
@@ -106,7 +106,7 @@ fn queries(slot: &str) -> BTreeMap<String, Value> {
     );
     let declarations = "global var present = false; global var preview: String? = null; global var issue: String? = null;";
     let code = crate::script::story::compile_story_bytecode(
-        "storage-queries.hks",
+        "storage_queries.hks",
         &format!("{declarations} {assignments}; log(\"queried\")"),
     )
     .unwrap();
@@ -117,14 +117,21 @@ fn queries(slot: &str) -> BTreeMap<String, Value> {
     ));
     let expected = story.export_globals().unwrap();
     let screen = ui(&format!(
-        "import ui.widgets.*; {declarations} canvas {{ button {{ text(\"Query\") }}.onClick {{ {assignments} }} }}"
+        "{declarations} canvas {{ button {{ text(\"Query\") }}.onClick {{ {assignments} }} }}"
     ));
     let (effects, actual) = invoke(&screen, &BTreeMap::new()).unwrap();
     assert!(effects.is_empty());
     for name in ["present", "preview", "issue"] {
-        assert_eq!(actual.get(name), expected.get(name), "{name}");
+        assert_eq!(
+            actual.get(&format!("storage.{name}")),
+            expected.get(&format!("storage_queries.{name}")),
+            "{name}"
+        );
     }
     expected
+        .into_iter()
+        .map(|(k, v)| (k.strip_prefix("storage_queries.").unwrap_or(&k).to_owned(), v))
+        .collect()
 }
 
 #[test]
@@ -184,7 +191,6 @@ fn ui_mutations_are_ordered_synchronous_receipts_without_eager_storage_writes() 
     let slot = FixtureSlot::new();
     let screen = ui(&format!(
         r#"
-            import ui.widgets.*
             canvas {{ button {{ text("Mutate") }}.onClick {{
                 let receipt = storage.save({0:?})
                 storage.saveTitled({0:?}, "chapter")
@@ -227,13 +233,13 @@ fn ui_mutations_are_ordered_synchronous_receipts_without_eager_storage_writes() 
 fn ui_details_query_reads_saved_dialogue_and_defaults_for_missing_slots() {
     if !isolated("ui_details_query_reads_saved_dialogue_and_defaults_for_missing_slots") { return; }
     let slot = FixtureSlot::new();
-    let screen = ui(&format!(r#"import ui.widgets.*; global var label = ""; canvas {{
+    let screen = ui(&format!(r#"global var label = ""; canvas {{
         button {{ text("Details") }}.onClick {{
             let saved = storage.details({:?})
             label = "${{saved.title}}/${{saved.speaker}}/${{saved.line}}/${{saved.voice}}/${{saved.comment}}"
         }}
     }}"#, slot.0));
-    let query = || invoke(&screen, &BTreeMap::new()).unwrap().1["label"].clone();
+    let query = || invoke(&screen, &BTreeMap::new()).unwrap().1["storage.label"].clone();
     assert_eq!(query(), Value::String("////".into()));
     let mut data = crate::state::SaveGameData::default();
     data.scene.dialogue = Some(crate::state::DialogueSnapshot {
@@ -274,8 +280,7 @@ fn peek_slot_renders_while_io_and_validation_are_blocked() {
     started.recv_timeout(timeout).unwrap();
     assert_eq!(peek_slot(&occupied.0).unwrap(), SlotView::default());
     assert_eq!(peek_slot(&empty.0).unwrap(), SlotView::default());
-    let screen = ui(&format!(r#"import ui.widgets.*
-        canvas {{
+    let screen = ui(&format!(r#"        canvas {{
             let slot = storage.peekSlot({0:?})
             if slot.indexed && slot.occupied {{ text(slot.thumbnail ?: "no preview") }}
             button {{ text("Save") }}.onClick {{ if storage.exists({0:?}) {{ storage.delete({0:?}) }}; () }}
@@ -318,7 +323,7 @@ fn concurrent_storage_publications_release_every_waiting_execution() {
     let first = FixtureSlot::new();
     let second = FixtureSlot::new();
     let code = crate::script::story::compile_story_bytecode(
-        "concurrent-storage.hks",
+        "concurrent_storage.hks",
         &format!(
             r#"
             let first = seq {{ storage.save({0:?}); log("first") }}

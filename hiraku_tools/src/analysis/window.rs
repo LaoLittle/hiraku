@@ -134,6 +134,7 @@ fn span(stmt: &Stmt) -> [usize; 2] {
         | Stmt::Enum { span, .. }
         | Stmt::Function { span, .. }
         | Stmt::Let { span, .. }
+        | Stmt::LetDestructure { span, .. }
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::If { span, .. }

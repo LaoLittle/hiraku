@@ -1,54 +1,126 @@
-//! Authenticated UI declarations specialize calls without linking UI executable code.
-use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
-use hiraku_script::{BuiltinManifest, CompileError, Expr, ExprKind, FunctionSignature, ProjectError, ScriptSource, ScriptType, Span, Stmt};
-use hiraku_script::contract::FunctionContract;
-use super::capabilities::ui_roles::{UiRole, UiRoleCodec, UiTarget};
-mod runtime;
-pub(super) use runtime::RuntimeUiContracts;
+//! Decoupled function-reference UI stubs, canonical component ref resolution,
+//! and role signature validation.
+use super::capabilities::ui_roles::UiRole;
+use hiraku_script::{
+    BuiltinManifest, CompileError, HirArena, HirBlock, HirExpr, HirExprKind, HirProgram,
+    HirStmtKind, LinkedProgram, ScriptSource, ScriptType, Stmt, Value, hir::HirPass,
+    native::NativeError,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum CallKind { Open, Mount, Set, WithRole }
-
-#[derive(Default)]
-pub(super) struct UiContracts {
-    components: BTreeMap<String, Arc<FunctionContract>>,
-    implicit_inputs: BTreeSet<String>,
-    roles: BTreeMap<UiRole, Arc<BTreeMap<String, RoleBinding>>>,
-    calls: BTreeMap<String, Arc<SourceCalls>>,
+/// Returns true if a parsed `.hks` source exports at least one `global fn ... -> UiNode`.
+pub(crate) fn is_ui_module_source(source: &str) -> bool {
+    hiraku_script::parse_program(source)
+        .is_ok_and(|program| hiraku_ui::has_ui_component_exports(&program))
 }
 
-#[derive(Clone)]
-struct RoleBinding {
-    caller: String,
-    span: Span,
+/// Returns true if a `.hks` source contains only declarations (types, globals,
+/// functions, extensions, static module bindings) and no top-level imperative statements.
+pub(crate) fn is_declaration_only_module(source: &str) -> bool {
+    let Ok(program) = hiraku_script::parse_program(source) else {
+        return false;
+    };
+    !program.statements.is_empty()
+        && program.statements.iter().all(|stmt| {
+            matches!(
+                stmt,
+                Stmt::Struct { .. }
+                    | Stmt::Enum { .. }
+                    | Stmt::TypeAlias { .. }
+                    | Stmt::Function { .. }
+                    | Stmt::Extend { .. }
+                    | Stmt::Protocol { .. }
+                    | Stmt::Property { .. }
+                    | Stmt::Global { .. }
+                    | Stmt::LetDestructure { .. }
+                    | Stmt::Let {
+                        mutable: false,
+                        type_annotation: None,
+                        ..
+                    }
+            )
+        })
 }
 
-#[derive(Clone, Default)]
-struct SourceCalls {
-    targets: BTreeSet<(CallKind, UiTarget)>,
-    bound_roles: BTreeSet<UiRole>,
+/// Resolve a `Value::Function { module, symbol }` to its canonical UI component ref
+/// `"module.path::fn_name"`.
+pub(crate) fn resolve_ui_function_ref(
+    program: Option<&LinkedProgram>,
+    value: &Value,
+) -> Result<String, NativeError> {
+    let Value::Function {
+        module: Some(mod_idx),
+        symbol,
+    } = value
+    else {
+        return Err(NativeError::TypeMismatch("UI component function reference"));
+    };
+    let program = program.ok_or_else(|| NativeError::message("linked program unavailable"))?;
+    let linked_module = program
+        .modules
+        .get(*mod_idx as usize)
+        .ok_or_else(|| NativeError::message("unknown UI component module"))?;
+    // Follow cross-module call linkage first (e.g., `@ui.menu.menu` referenced from `system.hks`).
+    if let Some(hiraku_script::LinkedFunction::Script {
+        module: target_mod,
+        function: target_fn,
+    }) = linked_module.calls().get(symbol)
+    {
+        let target_linked = program
+            .modules
+            .get(target_mod.0 as usize)
+            .ok_or_else(|| NativeError::message("unknown linked UI component module"))?;
+        let target_mod_name = target_linked
+            .name
+            .as_deref()
+            .ok_or_else(|| NativeError::message("linked UI component module has no canonical name"))?;
+        let target_fn_sym = target_linked
+            .bytecode
+            .functions()
+            .get(*target_fn as usize)
+            .ok_or_else(|| NativeError::message("unknown linked UI component function index"))?
+            .name;
+        let full_symbol = target_linked
+            .bytecode
+            .symbols
+            .resolve(target_fn_sym)
+            .ok_or_else(|| NativeError::message("unknown linked UI component function symbol"))?;
+        let fn_name = full_symbol
+            .strip_prefix(target_mod_name)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .unwrap_or(full_symbol);
+        return Ok(hiraku_ui::format_component_ref(target_mod_name, fn_name));
+    }
+    let module_name = linked_module
+        .name
+        .as_deref()
+        .ok_or_else(|| NativeError::message("UI component module has no canonical name"))?;
+    let full_symbol = linked_module
+        .bytecode
+        .symbols
+        .resolve(*symbol)
+        .or_else(|| linked_module.execution_bytecode().symbols.resolve(*symbol))
+        .ok_or_else(|| NativeError::message("unknown UI component function symbol"))?;
+    // If the symbol already carries another module's prefix (e.g. `ui.title.main`), split cleanly.
+    if let Some(local) = full_symbol
+        .strip_prefix(module_name)
+        .and_then(|rest| rest.strip_prefix('.'))
+    {
+        return Ok(hiraku_ui::format_component_ref(module_name, local));
+    }
+    if let Some((owner_mod, fn_name)) = full_symbol.rsplit_once('.') {
+        return Ok(hiraku_ui::format_component_ref(owner_mod, fn_name));
+    }
+    Ok(hiraku_ui::format_component_ref(module_name, full_symbol))
 }
 
-fn error(path: &str, message: impl Into<String>, span: Option<Span>) -> ProjectError {
-    ProjectError { path: path.into(), error: CompileError { message: message.into(), span } }
-}
-
-/// Match presentation path resolution, including package-rooted `ui/...` paths.
-pub(super) fn component_path(origin: &str, component: &str) -> String {
+/// Canonicalize a UI component reference. Canonical `"module::fn"` refs pass
+/// through unchanged; legacy paths normalize against virtual root.
+pub(crate) fn component_path(origin: &str, component: &str) -> String {
+    if hiraku_ui::parse_component_ref(component).is_some() {
+        return component.to_owned();
+    }
     if component.starts_with("hdp://") {
         return crate::vfs::normalize_virtual_asset_path(component);
-    }
-    let uri = |scheme: &str, path: &std::path::Path| {
-        let normalized = crate::vfs::normalize_relative_path(path);
-        let normalized = normalized.to_string_lossy();
-        let mut result = String::with_capacity(scheme.len() + 3 + normalized.len());
-        result.push_str(scheme);
-        result.push_str("://");
-        result.extend(normalized.chars().map(|character| if character == '\\' { '/' } else { character }));
-        result
-    };
-    if let Some((scheme, path)) = component.split_once("://") {
-        return uri(scheme, std::path::Path::new(path));
     }
     if component.starts_with("ui/") {
         if let Some((archive, _)) = crate::vfs::split_hdp_asset_path(origin) {
@@ -56,216 +128,633 @@ pub(super) fn component_path(origin: &str, component: &str) -> String {
         }
         return crate::vfs::normalize_virtual_asset_path(component);
     }
-    if let Some((scheme, path)) = origin.split_once("://") && scheme != "hdp" {
-        let parent = std::path::Path::new(path).parent().unwrap_or_else(|| std::path::Path::new(""));
-        return uri(scheme, &parent.join(component));
-    }
     let parent = origin.rsplit_once('/').map_or("", |(parent, _)| parent);
     crate::vfs::join_virtual_root(parent, component)
 }
 
-impl UiContracts {
-    /// Offline authoring validates all entries and role replacements, including
-    /// declarations that no current story opens.
-    pub(super) fn prepare(sources: &[ScriptSource]) -> Result<Self, Vec<ProjectError>> {
-        RuntimeUiContracts::prepare_full(sources)
-    }
-
-    fn collect_call(&mut self, caller: &str, expression: &Expr) {
-        let ExprKind::Call { callee, arguments, .. } = &expression.kind else { return };
-        let ExprKind::Member { object, name } = &callee.kind else { return };
-        if !matches!(&object.kind, ExprKind::Ident(owner) if owner == "ui") { return; }
-        let (kind, index) = match name.as_str() {
-            "open" => (CallKind::Open, 0), "mount" => (CallKind::Mount, 0),
-            "set" => (CallKind::Set, 1), "withRole" => (CallKind::WithRole, 1), _ => return,
+/// Build a lightweight Story-side declaration stub for a UI component module.
+///
+/// Preserves top-level static module bindings (`let m = @...`, `let .{ ... } = @...`),
+/// exported `struct` / `enum` / `type` declarations, and exported `-> UiNode`
+/// function signatures (with `{ unreachable() }` bodies) so story code can pass
+/// `@ui.title.title` to `ui.open` / `ui.set` / `ui.mount` with full static type
+/// inference and zero UI widget compilation in the story domain.
+pub(crate) fn story_stub_for_ui_module(source: &ScriptSource) -> ScriptSource {
+    let Ok(program) = hiraku_script::parse_program(&source.source) else {
+        return ScriptSource {
+            path: source.path.clone(),
+            namespace: source.namespace.clone(),
+            source: String::new(),
         };
-        let Some(argument) = arguments.get(index) else { return };
-        let target = match &argument.value.kind {
-            ExprKind::String { value: path, .. } => UiTarget::Component(Arc::new(path.clone())),
-            ExprKind::Symbol(role) => {
-                let Some(role) = UiRole::from_key(role) else { return };
-                UiTarget::Role(role)
+    };
+    let mut out = String::new();
+    for stmt in &program.statements {
+        match stmt {
+            Stmt::Struct {
+                exported: true,
+                span,
+                ..
             }
-            _ => return,
-        };
-        let calls = Arc::make_mut(self.calls.entry(caller.into()).or_default());
-        if matches!(kind, CallKind::Set | CallKind::WithRole) {
-            let Some(role) = arguments.first() else { return };
-            let ExprKind::Symbol(role) = &role.value.kind else { return };
-            let Some(role) = UiRole::from_key(role) else { return };
-            let UiTarget::Component(component) = &target else { return };
-            let path = component_path(caller, component);
-            calls.bound_roles.insert(role);
-            Arc::make_mut(self.roles.entry(role).or_default()).entry(path)
-                .or_insert_with(|| RoleBinding { caller: caller.into(), span: expression.span });
-        }
-        calls.targets.insert((kind, target));
-    }
-
-    fn validate_role_contracts(&self) -> Result<(), Vec<ProjectError>> {
-        let mut errors = Vec::new();
-        for (role, targets) in &self.roles {
-            let mut expected = None;
-            for (target, binding) in targets.iter() {
-                let Some(contract) = self.components.get(target) else {
-                    // Only the resolved native call may reject an unmatched AST candidate.
-                    continue;
-                };
-                let signature = contract.signature();
-                let host_input = match role {
-                    UiRole::Dialogue | UiRole::Choice => self.implicit_inputs.contains(target)
-                        || matches!(signature.parameters.as_slice(), [ScriptType::Record(fields)] if fields.is_empty()),
-                    UiRole::Loading => matches!(signature.parameters.as_slice(), [ScriptType::Record(fields)]
-                        if fields.len() == 1 && fields.get("fraction") == Some(&ScriptType::Float)),
-                    _ => true,
-                };
-                if matches!(role, UiRole::Dialogue | UiRole::Choice | UiRole::Loading)
-                    && (!host_input || signature.result != ScriptType::Unit)
-                {
-                    errors.push(error(&binding.caller, format!("automatic UI role `{}` has an incompatible host input or Result", role.as_key()), Some(binding.span)));
-                }
-                if expected.is_some_and(|expected| expected != contract) {
-                    errors.push(error(&binding.caller, format!("replacement for UI role `{}` changes its input or result contract", role.as_key()), Some(binding.span)));
-                } else { expected = Some(contract); }
+            | Stmt::Enum {
+                exported: true,
+                span,
+                ..
             }
-        }
-        if errors.is_empty() { Ok(()) } else { Err(errors) }
-    }
-
-    pub(super) fn manifest(&self, mut manifest: BuiltinManifest, domain: crate::authoring::ScriptDomain) -> Result<BuiltinManifest, Vec<ProjectError>> {
-        let lookup = |name: &str| {
-            let builtin = hiraku_script::native::stable_builtin_id(name);
-            manifest.signature(builtin).map(|_| builtin)
-        };
-        let open = lookup("ui.open");
-        let mount = lookup("ui.mount");
-        let set = lookup("ui.set");
-        let with_role = lookup("ui.withRole");
-        for (builtin, argument) in [(open, 0), (mount, 0), (set, 1), (with_role, 1)] {
-            if let Some(builtin) = builtin { manifest.require_literal_contract(builtin, argument); }
-        }
-        for builtin in [set, with_role].into_iter().flatten() { manifest.require_literal_argument(builtin, 0); }
-        let role_type = UiRoleCodec::from_manifest(&manifest).map_err(|failure| vec![error("project", failure.to_string(), None)])?.script_type();
-        let open_receipt = open.and_then(|id| manifest.signature(id)).map(|signature| signature.result.clone());
-        let mount_receipt = mount.and_then(|id| manifest.signature(id)).map(|signature| signature.result.clone());
-        let set_signature = set.and_then(|id| manifest.signature(id)).map(|signature| Arc::new(signature.clone()));
-        let scope_signature = with_role.and_then(|id| manifest.signature(id)).map(|signature| Arc::new(signature.clone()));
-        let mut imported = BTreeMap::new();
-        for (path, contract) in &self.components {
-            let mut signature = manifest.import_contract(contract);
-            if self.implicit_inputs.contains(path) { signature.parameters.push(ScriptType::Record(BTreeMap::new())); }
-            signature.parameters.insert(0, ScriptType::String);
-            imported.insert(path.as_str(), Arc::new(signature));
-        }
-        let mut modified = BTreeMap::new();
-        let mut registrations = Vec::new();
-        for (caller, calls) in &self.calls {
-            if crate::authoring::script_domain(caller) != Some(domain) { continue; }
-            for (kind, target) in &calls.targets {
-                let builtin = match kind {
-                    CallKind::Open => open, CallKind::Mount => mount, CallKind::Set => set, CallKind::WithRole => with_role,
-                };
-                let Some(builtin) = builtin else { continue };
-                let path = match target {
-                    UiTarget::Component(path) => component_path(caller, path),
-                    UiTarget::Role(role) => {
-                        let Some(path) = self.roles.get(role).and_then(|targets| targets.keys().find(|path| self.components.contains_key(*path))) else { continue };
-                        path.clone()
+            | Stmt::TypeAlias {
+                exported: true,
+                span,
+                ..
+            } => {
+                if let Some(slice) = source.source.get(span.start..span.end) {
+                    let trimmed = slice.trim_start();
+                    if !trimmed.starts_with("global ") {
+                        out.push_str("global ");
                     }
-                };
-                let Some((&path, component)) = imported.get_key_value(path.as_str()) else {
-                    // A shadowed `ui` value is not a native call. Genuine native
-                    // calls fail closed in HIR when their literal contract is absent.
-                    continue;
-                };
-                let is_role = matches!(target, UiTarget::Role(_));
-                let signature = match kind {
-                    CallKind::Set => set_signature.as_ref().expect("role binding signature").clone(),
-                    CallKind::WithRole => scope_signature.as_ref().expect("role scope signature").clone(),
-                    CallKind::Open if domain == crate::authoring::ScriptDomain::Story && !is_role => component.clone(),
-                    _ => modified.entry((*kind, path, is_role)).or_insert_with(|| {
-                        let mut signature = component.as_ref().clone();
-                        if is_role { signature.parameters[0] = role_type.clone(); }
-                        if *kind == CallKind::Mount { signature.result = mount_receipt.clone().expect("mount builder"); }
-                        else if domain == crate::authoring::ScriptDomain::Ui { signature.result = open_receipt.clone().expect("queued open receipt"); }
-                        Arc::new(signature)
-                    }).clone(),
-                };
-                registrations.push((caller.clone(), builtin, target.literal().to_owned(), signature));
+                    out.push_str(trimmed);
+                    out.push('\n');
+                }
             }
+            Stmt::LetDestructure { span, .. } => {
+                if let Some(slice) = source.source.get(span.start..span.end) {
+                    out.push_str(slice);
+                    out.push('\n');
+                }
+            }
+            Stmt::Let {
+                mutable: false,
+                type_annotation: None,
+                value,
+                span,
+                ..
+            } if is_at_module_expr(value) => {
+                if let Some(slice) = source.source.get(span.start..span.end) {
+                    out.push_str(slice);
+                    out.push('\n');
+                }
+            }
+            Stmt::Function {
+                exported: true,
+                return_type: Some(ret),
+                body,
+                span,
+                ..
+            } if hiraku_ui::is_ui_node_type(ret) => {
+                if let Some(header) = source.source.get(span.start..body.span.start) {
+                    let trimmed = header.trim();
+                    if !trimmed.starts_with("global ") {
+                        out.push_str("global ");
+                    }
+                    out.push_str(trimmed);
+                    out.push_str(" { unreachable() }\n");
+                }
+            }
+            _ => {}
         }
-        manifest.add_literal_contracts(registrations);
-        Ok(manifest)
     }
-
-    pub(super) fn entry_manifest(&self, mut manifest: BuiltinManifest, path: &str) -> BuiltinManifest {
-        let Some(contract) = self.components.get(path) else { return manifest };
-        let result = manifest.import_contract(contract).result;
-        let mut overrides = Vec::new();
-        for name in ["ui.close", "ui.complete"] {
-            let builtin = hiraku_script::native::stable_builtin_id(name);
-            if manifest.signature(builtin).is_some() {
-                let receipt = manifest.signature(builtin).expect("UI result primitive signature").result.clone();
-                overrides.push((builtin, FunctionSignature {
-                    receiver: None, parameters: vec![result.clone()], variadic: None, result: receipt,
-                    auto_bounds: Vec::new(),
-                }));
-            }
-        }
-        manifest = manifest.with_signatures(overrides);
-        manifest
-    }
-}
-
-fn walk_statements(statements: &[Stmt], visit: &mut impl FnMut(&Expr)) {
-    for statement in statements {
-        match statement {
-            Stmt::Return { value, .. } | Stmt::Global { value, .. } => { if let Some(value) = value { walk_expression(value, visit); } }
-            Stmt::Let { value, .. } | Stmt::Expr(value) => walk_expression(value, visit),
-            Stmt::Assign { target, value, .. } => { walk_expression(target, visit); walk_expression(value, visit); }
-            Stmt::Function { body, .. } | Stmt::While { body, .. } => {
-                if let Stmt::While { condition, .. } = statement { walk_expression(condition, visit); }
-                walk_statements(&body.statements, visit);
-            }
-            Stmt::If { condition, then_block, else_block, .. } => {
-                walk_expression(condition, visit); walk_statements(&then_block.statements, visit);
-                if let Some(block) = else_block { walk_statements(&block.statements, visit); }
-            }
-            Stmt::Property { getter, setter, .. } => {
-                walk_statements(&getter.statements, visit);
-                if let Some((_, block)) = setter { walk_statements(&block.statements, visit); }
-            }
-            Stmt::Extend { methods, .. } | Stmt::Protocol { methods, .. } => walk_statements(methods, visit),
-            Stmt::Import { .. } | Stmt::Enum { .. } | Stmt::Struct { .. } | Stmt::TypeAlias { .. } => {}
-        }
+    ScriptSource {
+        path: source.path.clone(),
+        namespace: source.namespace.clone(),
+        source: out,
     }
 }
 
-fn walk_expression(expression: &Expr, visit: &mut impl FnMut(&Expr)) {
-    visit(expression);
-    match &expression.kind {
-        ExprKind::Call { callee, arguments, trailing_block, .. } => {
-            walk_expression(callee, visit);
-            for argument in arguments { walk_expression(&argument.value, visit); }
-            if let Some(block) = trailing_block { walk_statements(&block.statements, visit); }
+/// Build an empty UI-side module stub for a non-neutral story script so
+/// `story.goto(@root.scripts.ch01.entry)` inside UI `.onClick` callbacks
+/// resolves against the real project module tree at compile time.
+pub(crate) fn ui_stub_for_story_module(source: &ScriptSource) -> ScriptSource {
+    ScriptSource {
+        path: source.path.clone(),
+        namespace: source.namespace.clone(),
+        source: String::new(),
+    }
+}
+
+fn is_at_module_expr(expr: &hiraku_script::Expr) -> bool {
+    match &expr.kind {
+        hiraku_script::ExprKind::ModuleRef { .. } => true,
+        hiraku_script::ExprKind::Member { object, .. } => is_at_module_expr(object),
+        _ => false,
+    }
+}
+
+/// HIR pass enforcing role-specific UI function signatures on `ui.set` and `ui.withRole`:
+/// - `.loading` requires `Fn(Float) -> UiNode`
+/// - `.dialogue` and `.choice` require `Fn() -> UiNode`
+#[derive(Default)]
+pub(crate) struct UiRoleSignaturePass;
+
+impl HirPass for UiRoleSignaturePass {
+    fn run<'hir>(
+        &mut self,
+        _arena: &'hir HirArena,
+        program: &mut HirProgram<'hir>,
+        manifest: &BuiltinManifest,
+    ) -> Result<(), Vec<CompileError>> {
+        let set_id = manifest
+            .resolve_selector("ui", "set")
+            .or_else(|| manifest.resolve("ui.set"));
+        let with_role_id = manifest
+            .resolve_selector("ui", "withRole")
+            .or_else(|| manifest.resolve("ui.withRole"));
+        if set_id.is_none() && with_role_id.is_none() {
+            return Ok(());
         }
-        ExprKind::When { value, arms } => {
-            walk_expression(value, visit);
-            for arm in arms { walk_statements(&arm.body.statements, visit); }
+        let mut errors = Vec::new();
+        check_block(
+            &program.entry,
+            program,
+            manifest,
+            set_id,
+            with_role_id,
+            &mut errors,
+        );
+        for func in program.functions {
+            check_block(
+                func.body,
+                program,
+                manifest,
+                set_id,
+                with_role_id,
+                &mut errors,
+            );
         }
-        ExprKind::UnaryMinus(value) | ExprKind::Not(value) | ExprKind::NonNull(value)
-        | ExprKind::Member { object: value, .. } | ExprKind::SafeMember { object: value, .. } | ExprKind::Cast { value, .. } => walk_expression(value, visit),
-        ExprKind::Elvis { value: left, fallback: right } | ExprKind::Binary { left, right, .. } => { walk_expression(left, visit); walk_expression(right, visit); }
-        ExprKind::Tuple(values) | ExprKind::List(values) => { for value in values { walk_expression(value, visit); } }
-        ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => { for field in fields { walk_expression(&field.value, visit); } }
-        ExprKind::Lambda { body, .. } | ExprKind::Block(body) => walk_statements(&body.statements, visit),
-        ExprKind::Unit | ExprKind::Null | ExprKind::Ellipsis | ExprKind::Ident(_) | ExprKind::Symbol(_) | ExprKind::Bool(_)
-        | ExprKind::Integer(_) | ExprKind::Duration(_) | ExprKind::Number { .. } | ExprKind::String { .. } => {}
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+fn check_block(
+    block: &HirBlock<'_>,
+    program: &HirProgram<'_>,
+    manifest: &BuiltinManifest,
+    set_id: Option<hiraku_script::BuiltinId>,
+    with_role_id: Option<hiraku_script::BuiltinId>,
+    errors: &mut Vec<CompileError>,
+) {
+    for stmt in block.statements {
+        match &stmt.kind {
+            HirStmtKind::Let { value, .. }
+            | HirStmtKind::Global {
+                value: Some(value), ..
+            }
+            | HirStmtKind::Expr(value)
+            | HirStmtKind::Return(Some(value)) => {
+                check_expr(value, program, manifest, set_id, with_role_id, errors);
+            }
+            HirStmtKind::Assign { value, .. } => {
+                check_expr(value, program, manifest, set_id, with_role_id, errors);
+            }
+            HirStmtKind::If {
+                condition,
+                then_block,
+                else_block,
+            } => {
+                check_expr(condition, program, manifest, set_id, with_role_id, errors);
+                check_block(then_block, program, manifest, set_id, with_role_id, errors);
+                if let Some(else_block) = else_block {
+                    check_block(else_block, program, manifest, set_id, with_role_id, errors);
+                }
+            }
+            HirStmtKind::While { condition, body } => {
+                check_expr(condition, program, manifest, set_id, with_role_id, errors);
+                check_block(body, program, manifest, set_id, with_role_id, errors);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_expr(
+    expr: &HirExpr<'_>,
+    program: &HirProgram<'_>,
+    manifest: &BuiltinManifest,
+    set_id: Option<hiraku_script::BuiltinId>,
+    with_role_id: Option<hiraku_script::BuiltinId>,
+    errors: &mut Vec<CompileError>,
+) {
+    match &expr.kind {
+        HirExprKind::Call {
+            callee,
+            arguments,
+            function,
+            ..
+        } => {
+            check_expr(callee, program, manifest, set_id, with_role_id, errors);
+            for arg in *arguments {
+                check_expr(arg.value, program, manifest, set_id, with_role_id, errors);
+            }
+            if let hiraku_script::ResolvedFunction::Builtin(id) = function
+                && (Some(*id) == set_id || Some(*id) == with_role_id)
+                && arguments.len() >= 2
+            {
+                let role = extract_literal_role(arguments[0].value, program, manifest);
+                let comp_ty = program.types.get(arguments[1].value.ty);
+                if let (Some(role), Some(ScriptType::Callable { parameters, .. })) = (role, comp_ty)
+                {
+                    match role {
+                        UiRole::Loading => {
+                            if parameters.as_slice() != [ScriptType::Float] {
+                                errors.push(CompileError {
+                                    message: "UI role `.loading` requires a component of type `Fn(Float) -> UiNode`".into(),
+                                    span: Some(arguments[1].span),
+                                });
+                            }
+                        }
+                        UiRole::Dialogue | UiRole::Choice => {
+                            if !parameters.is_empty() {
+                                errors.push(CompileError {
+                                    message: format!(
+                                        "UI role `.{}` requires a zero-argument component `Fn() -> UiNode`",
+                                        role.as_key()
+                                    ),
+                                    span: Some(arguments[1].span),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        HirExprKind::Block(block) | HirExprKind::Lambda { body: block, .. } => {
+            check_block(block, program, manifest, set_id, with_role_id, errors);
+        }
+        HirExprKind::Member { object, .. }
+        | HirExprKind::UnaryMinus(object)
+        | HirExprKind::NonNull(object)
+        | HirExprKind::OptionalSome(object)
+        | HirExprKind::GuardNever(object)
+        | HirExprKind::Intrinsic {
+            argument: object, ..
+        }
+        | HirExprKind::Cast { value: object, .. } => {
+            check_expr(object, program, manifest, set_id, with_role_id, errors);
+        }
+        HirExprKind::AutoOp {
+            value: Some(object),
+            ..
+        } => {
+            check_expr(object, program, manifest, set_id, with_role_id, errors);
+        }
+        HirExprKind::Binary { left, right, .. } => {
+            check_expr(left, program, manifest, set_id, with_role_id, errors);
+            check_expr(right, program, manifest, set_id, with_role_id, errors);
+        }
+        HirExprKind::Tuple(items) | HirExprKind::List(items) | HirExprKind::JoinStrings(items) => {
+            for item in *items {
+                check_expr(item, program, manifest, set_id, with_role_id, errors);
+            }
+        }
+        HirExprKind::TextTemplate { captures, .. } => {
+            for (_, value) in *captures {
+                check_expr(value, program, manifest, set_id, with_role_id, errors);
+            }
+        }
+        HirExprKind::Map { fields, .. } => {
+            for (_, value) in *fields {
+                check_expr(value, program, manifest, set_id, with_role_id, errors);
+            }
+        }
+        HirExprKind::Variant { values, .. } => {
+            for value in *values {
+                check_expr(value, program, manifest, set_id, with_role_id, errors);
+            }
+        }
+        HirExprKind::When { value, arms, .. } => {
+            check_expr(value, program, manifest, set_id, with_role_id, errors);
+            for arm in *arms {
+                check_block(arm.body, program, manifest, set_id, with_role_id, errors);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_literal_role(
+    expr: &HirExpr<'_>,
+    program: &HirProgram<'_>,
+    manifest: &BuiltinManifest,
+) -> Option<UiRole> {
+    match &expr.kind {
+        HirExprKind::Variant { variant, .. } | HirExprKind::Symbol(variant) => {
+            let name = program.symbols.resolve(*variant)?;
+            UiRole::from_key(name)
+        }
+        HirExprKind::Call {
+            callee,
+            function: hiraku_script::ResolvedFunction::Builtin(id),
+            ..
+        } => {
+            if let HirExprKind::Symbol(sym) = &callee.kind
+                && let Some(name) = program.symbols.resolve(*sym)
+                && let Some(role) = UiRole::from_key(name)
+            {
+                return Some(role);
+            }
+            let (full, _) = manifest.names().find(|(_, bid)| bid == id)?;
+            let key = full
+                .rsplit_once('.')
+                .map_or(full, |(_, tail)| tail)
+                .trim_start_matches("get#");
+            UiRole::from_key(key)
+        }
+        HirExprKind::Builtin(id) => {
+            let (full, _) = manifest.names().find(|(_, bid)| bid == id)?;
+            let key = full
+                .rsplit_once('.')
+                .map_or(full, |(_, tail)| tail)
+                .trim_start_matches("get#");
+            UiRole::from_key(key)
+        }
+        _ => None,
     }
 }
 
 #[cfg(test)]
-mod tests ;
+mod tests {
+    use crate::glossary::TermCatalog;
+    use crate::script::capabilities::StoryEffect;
+    use crate::script::story::{StoryRuntime, StoryRuntimeEvent, compile_story_fixture};
+    use crate::script::ui::{UiContext, evaluate_ui_callback_with_args, evaluate_ui_project_with_args};
+    use crate::texture::TextureCatalog;
+    use crate::ui::{ScreenNode, UiEffect};
+    use hiraku_script::Value;
+    use std::collections::BTreeMap;
 
-#[cfg(test)]
-mod role_tests ;
+    #[test]
+    fn first_class_module_navigation_and_typed_ui_open_end_to_end() {
+        let title_ui = r#"
+            global fn title(close: Fn(String) -> Unit) -> UiNode {
+                canvas {
+                    button { text("Start") }.onClick { close("new_game") }
+                }
+            }
+        "#;
+        let confirm_ui = r#"
+            global fn confirm(msg: String, close: Fn(Bool) -> Unit) -> UiNode {
+                canvas {
+                    text(msg)
+                    button { text("Yes") }.onClick { close(true) }
+                    button { text("No") }.onClick { close(false) }
+                }
+            }
+        "#;
+        let dialogue_ui = r#"
+            global fn dialogue() -> UiNode {
+                canvas { text(dialogue.text) }
+            }
+        "#;
+        let loading_ui = r#"
+            global fn loading(fraction: Float) -> UiNode {
+                canvas { text("${fraction}") }
+            }
+        "#;
+        let program = compile_story_fixture(
+            "scripts/ch01/adv01.hks",
+            r#"
+                ui.set(.dialogue, @root.ui.dialogue.dialogue)
+                ui.set(.loading, @root.ui.loading.loading)
+                let choice_str: String = ui.open(@root.ui.title.title)
+                if choice_str == "new_game" {
+                    let ok: Bool = ui.open(@root.ui.confirm.confirm, "Continue?")
+                    if ok {
+                        story.goto(@adv02)
+                    } else {
+                        story.goto(@super.entry)
+                    }
+                }
+            "#,
+            &[
+                ("ui/title.hks", title_ui),
+                ("ui/confirm.hks", confirm_ui),
+                ("ui/dialogue.hks", dialogue_ui),
+                ("ui/loading.hks", loading_ui),
+                ("scripts/ch01/adv02.hks", "log(\"adv02\")"),
+                ("scripts/entry.hks", "log(\"entry\")"),
+            ],
+        )
+        .expect("typed @ module navigation and function-ref UI compile");
+
+        let mut story = StoryRuntime::new(program).unwrap();
+        // 1. ui.set(.dialogue, ...) and ui.set(.loading, ...)
+        let mut roles = Vec::new();
+        let first_modal = loop {
+            match story.step().unwrap().unwrap() {
+                StoryRuntimeEvent::Effect(StoryEffect::SetUiRole { role, component }) => {
+                    roles.push((role.as_key().to_owned(), component.map(|c| (*c).clone())));
+                }
+                StoryRuntimeEvent::OpenUi { target, .. } => break target,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        };
+        assert_eq!(
+            roles,
+            vec![
+                ("dialogue".into(), Some("ui.dialogue::dialogue".into())),
+                ("loading".into(), Some("ui.loading::loading".into())),
+            ]
+        );
+        assert_eq!(first_modal.literal(), "ui.title::title");
+
+        // 2. Resume title with String -> opens confirm with props "Continue?"
+        story.resume(Value::String("new_game".into())).unwrap();
+        let (second_target, args) = match story.step().unwrap().unwrap() {
+            StoryRuntimeEvent::OpenUi { target, arguments, .. } => (target, arguments),
+            other => panic!("expected confirm modal, got {other:?}"),
+        };
+        assert_eq!(second_target.literal(), "ui.confirm::confirm");
+        assert_eq!(args.len(), 1);
+
+        // 3. Resume confirm with Bool(true) -> story.goto(@adv02) resolves to scripts/ch01/adv02.hks
+        story.resume(Value::Bool(true)).unwrap();
+        match story.step().unwrap().unwrap() {
+            StoryRuntimeEvent::Effect(StoryEffect::Navigate(req)) => {
+                assert_eq!(req.path, "scripts/ch01/adv02.hks");
+            }
+            other => panic!("expected Navigate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ui_role_signature_pass_rejects_mismatched_loading_and_dialogue_signatures() {
+        let bad_loading = compile_story_fixture(
+            "main.hks",
+            "ui.set(.loading, @ui.loading.loading)",
+            &[("ui/loading.hks", "global fn loading() -> UiNode { canvas {} }")],
+        )
+        .expect_err("loading role must require Fn(Float) -> UiNode");
+        assert!(bad_loading.contains("Float"), "{bad_loading}");
+
+        let bad_dialogue = compile_story_fixture(
+            "main.hks",
+            "ui.set(.dialogue, @ui.dialogue.dialogue)",
+            &[("ui/dialogue.hks", "global fn dialogue(fraction: Float) -> UiNode { canvas {} }")],
+        )
+        .expect_err("dialogue role must require Fn() -> UiNode");
+        assert!(bad_dialogue.contains("Fn() -> UiNode"), "{bad_dialogue}");
+    }
+
+    #[test]
+    fn ui_state_reactive_recomposition_render_purity_and_back_dismissal() {
+        let root = std::env::temp_dir().join(format!(
+            "hiraku-decoupled-ui-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("ui")).unwrap();
+        std::fs::write(
+            root.join("ui/counter.hks"),
+            r#"
+                global fn counter(close: Fn(Int?) -> Unit) -> UiNode {
+                    let count: Int = ui.state("count", 0)
+                    canvas {
+                        text("Count: ${count}")
+                        button { text("+1") }.onClick { ui.setState("count", count + 1) }
+                        button { text("Done") }.onClick { close(count) }
+                    }.dismissible()
+                }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ui/unit_modal.hks"),
+            r#"
+                global fn notice(close: Fn() -> Unit) -> UiNode {
+                    canvas {
+                        button { text("OK") }.onClick { close() }
+                    }
+                }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ui/required_modal.hks"),
+            r#"
+                global fn pick(close: Fn(String) -> Unit) -> UiNode {
+                    canvas {
+                        button { text("Pick") }.onClick { close("a") }
+                    }
+                }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ui/impure.hks"),
+            r#"
+                global fn bad(close: Fn() -> Unit) -> UiNode {
+                    ui.setState("x", 1)
+                    canvas { button { text("OK") }.onClick { close() } }
+                }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ui/unused_close.hks"),
+            r#"
+                global fn stuck(close: Fn(String) -> Unit) -> UiNode {
+                    canvas { text("No way out") }
+                }
+            "#,
+        )
+        .unwrap();
+
+        let vfs = crate::vfs::HdpVfs::new_with_config(&root, "settings.hson", "startup.hks");
+        let textures = TextureCatalog::default();
+        let terms = TermCatalog::default();
+
+        // 1. ui.state + ui.setState + .dismissible() on Optional result
+        let screen = evaluate_ui_project_with_args(
+            &vfs,
+            "ui.counter::counter",
+            UiContext::default(),
+            &textures,
+            &terms,
+            &[],
+        )
+        .expect("counter renders");
+        let ScreenNode::Text(label) = &screen.children[0] else { panic!("text") };
+        assert_eq!(label.text, "Count: 0");
+        // Click +1 -> updates __ui_state.count -> re-render reflects "Count: 1"
+        let ScreenNode::Button(inc_btn) = &screen.children[1] else { panic!("+1 button") };
+        let (_, next_globals) = evaluate_ui_callback_with_args(
+            inc_btn.on_click.as_ref().unwrap(),
+            &BTreeMap::new(),
+            &crate::ui::UiModels::default(),
+            Vec::new(),
+        )
+        .expect("+1 callback");
+        let rerendered = screen
+            .composition
+            .as_ref()
+            .unwrap()
+            .render(&next_globals, &textures, &terms)
+            .expect("re-render after ui.setState");
+        let ScreenNode::Text(label2) = &rerendered.children[0] else { panic!("text2") };
+        assert_eq!(label2.text, "Count: 1");
+        // .dismissible() on Int? synthesizes default Back closing with null (Optional(None))
+        let back_cb = screen.on_back.as_ref().expect("dismissible Optional synthesizes on_back");
+        let (back_effects, _) = evaluate_ui_callback_with_args(
+            back_cb,
+            &BTreeMap::new(),
+            &crate::ui::UiModels::default(),
+            Vec::new(),
+        )
+        .expect("back callback");
+        assert!(
+            matches!(back_effects.as_slice(), [UiEffect::CloseUi { value }] if value.test_value() == Value::Optional(None) || value.test_value() == Value::Null),
+            "expected CloseUi(null), got {back_effects:?}"
+        );
+
+        // 2. Unit modal synthesizes default Back closing with Unit
+        let unit_screen = evaluate_ui_project_with_args(
+            &vfs,
+            "ui.unit_modal::notice",
+            UiContext::default(),
+            &textures,
+            &terms,
+            &[],
+        )
+        .expect("unit modal renders");
+        assert!(unit_screen.on_back.is_some(), "Unit modal must default Back to close()");
+
+        // 3. Non-Unit non-dismissible modal leaves on_back = None
+        let req_screen = evaluate_ui_project_with_args(
+            &vfs,
+            "ui.required_modal::pick",
+            UiContext::default(),
+            &textures,
+            &terms,
+            &[],
+        )
+        .expect("required modal renders");
+        assert!(req_screen.on_back.is_none(), "String modal without .onBack must block Back");
+
+        // 4. Render-purity guard rejects ui.setState during render
+        let impure_err = evaluate_ui_project_with_args(
+            &vfs,
+            "ui.impure::bad",
+            UiContext::default(),
+            &textures,
+            &terms,
+            &[],
+        )
+        .expect_err("ui.setState during render must fail");
+        assert!(impure_err.to_string().contains("event callback"), "{impure_err}");
+
+        // 5. Unused `close` parameter is rejected at compile time
+        let unused_err = evaluate_ui_project_with_args(
+            &vfs,
+            "ui.unused_close::stuck",
+            UiContext::default(),
+            &textures,
+            &terms,
+            &[],
+        )
+        .expect_err("unused close parameter must be rejected at compile time");
+        assert!(unused_err.to_string().contains("never uses its `close`"), "{unused_err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

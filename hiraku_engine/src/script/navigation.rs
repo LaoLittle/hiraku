@@ -5,6 +5,32 @@ use hiraku_script::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Convert a canonical dot-separated module name (e.g. `scripts.ch01.adv02`)
+/// into a project-root-relative `.hks` path (`scripts/ch01/adv02.hks`).
+pub(crate) fn module_name_to_path(module: &str) -> String {
+    format!("{}.hks", module.replace('.', "/"))
+}
+
+/// Resolve a project-root-relative navigation path while preserving any
+/// `hdp://<archive>/` prefix from the caller's origin.
+pub(crate) fn resolve_navigation_path(
+    vfs: &crate::vfs::HdpVfs,
+    origin: Option<&str>,
+    path: &str,
+) -> String {
+    if path.starts_with("hdp://") || path.contains("://") {
+        return vfs.resolve_path(None, path);
+    }
+    if let Some(archive_root) = origin
+        .and_then(|o| o.strip_prefix("hdp://"))
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(archive, _)| format!("hdp://{archive}/"))
+    {
+        return vfs.resolve_path(Some(&archive_root), path);
+    }
+    vfs.resolve_path(None, path)
+}
+
 /// Complete configuration for a terminal jump; there is no deferred builder.
 pub(crate) struct NavigationOptions {
     reset: NavigationResetValue,
@@ -88,7 +114,13 @@ impl NavigationRequest {
                 "story.goto expects a path and optional options record",
             ));
         }
-        let path = String::from_hks_value(&call.arguments[0].value)?;
+        let path = match &call.arguments[0].value {
+            Value::Module(module) => module_name_to_path(module),
+            Value::String(path) => path.clone(),
+            _ => {
+                return Err(NativeError::TypeMismatch("Module"));
+            }
+        };
         let options = call
             .arguments
             .get(1)

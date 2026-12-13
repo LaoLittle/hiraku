@@ -62,6 +62,7 @@ struct Index<'a> {
 /// Fixed points deliberately start optimistic: recursive pure helpers and
 /// function-only import cycles remain neutral, while effects propagate through
 /// every call/import edge until stable.
+#[cfg(test)]
 pub(crate) fn analyze(
     programs: &[Program],
     namespaces: &[Option<String>],

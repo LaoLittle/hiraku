@@ -2,7 +2,7 @@ use super::*;
 
 fn mount(source: &str) -> ScreenSpec {
     evaluate_ui_component_named_with_args(
-        "memory://cache.ui.hks", source, UiContext::default(),
+        "memory://cache.hks", source, UiContext::default(),
         &TextureCatalog::default(), &TermCatalog::default(),
         &[StoredValue::Map(BTreeMap::new())],
     ).unwrap()
@@ -10,7 +10,7 @@ fn mount(source: &str) -> ScreenSpec {
 
 #[test]
 fn mount_state_remains_private_when_sources_change() {
-    let source = "import ui.widgets.*; global var name = \"alice\"; canvas { textInput(name).onChange { value: String -> name = value } }";
+    let source = "global var name = \"alice\"; canvas { textInput(name).onChange { value: String -> name = value } }";
     let first = mount(source);
     let second = mount(source);
     let left = first.composition.as_ref().unwrap();
@@ -34,8 +34,7 @@ fn mount_state_remains_private_when_sources_change() {
 
 #[test]
 fn font_query_only_exposes_families_from_the_captured_renderer() {
-    let screen = mount(r#"import ui.widgets.*
-        canvas {
+    let screen = mount(r#"        canvas {
             let families = fonts.fixedPitchFamilies("preview")
             if count(families) > 0 { text("preview").fontFamily(item(families, 0)) }
         }"#);
@@ -70,8 +69,7 @@ fn rendered_profile_subscriptions_follow_values_and_branch_keys() {
         return;
     }
     use crate::storage::profile;
-    let mut current = mount(r#"import ui.widgets.*; import profile
-        canvas {
+    let mut current = mount(r#"        canvas {
             if profile.read("alternate") ?: default() {
                 if (profile.read<Int>("count") ?: default()) > 0 { text("Counted") }
             } else {
@@ -103,11 +101,10 @@ fn rendered_profile_subscriptions_follow_values_and_branch_keys() {
     publish("language", Value::String("cn".into()), false);
     publish("count", Value::Int(0), true);
 
-    let initial = mount(r#"import ui.widgets.*; import profile
-        global var alternate = false
+    let initial = mount(r#"        global var alternate = false
         canvas { if alternate { if (profile.read<Int>("visible") ?: default()) > 0 { text("Counted") } } }
     "#).composition.unwrap();
-    let local = BTreeMap::from([("alternate".into(), Value::Bool(true))]);
+    let local = BTreeMap::from([("cache.alternate".into(), Value::Bool(true))]);
     let attempted = std::sync::Arc::new(initial.with_models(&models));
     assert!(attempted.render(&local, &TextureCatalog::default(), &TermCatalog::default()).is_err());
     let failed = attempted.failed_render();
@@ -134,28 +131,47 @@ fn profile_probe_memoizes_clean_and_cold_revisions() {
 
 #[test]
 fn entries_select_only_their_dependencies_and_reuse_preparation() {
-    let source = |path: &str, text: &str| hiraku_script::ScriptSource {
-        path: path.into(), namespace: None, source: text.into(),
-    };
-    let menu = "import ui.widgets.*; import labels.*; canvas { text(label()) }";
-    let title = "import ui.widgets.*; canvas { text(\"title\") }";
-    let sources = vec![
-        source("ui/shared-menu.ui.hks", menu),
-        source("ui/shared-title.ui.hks", title),
-        source("ui/labels.hks", "module labels; global fn label() -> String { \"shared\" }"),
-    ];
-    let mut index = crate::script::ui_contracts::RuntimeUiContracts::from_sources(&sources);
-    let first = index.ui_project_sources(&sources, "ui/shared-menu.ui.hks").unwrap();
-    let second = index.ui_project_sources(&sources, "ui/shared-title.ui.hks").unwrap();
-    let reopened = index.ui_project_sources(&sources, "ui/shared-menu.ui.hks").unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "hiraku_ui_dep_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let ui_dir = root.join("ui");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    std::fs::write(
+        ui_dir.join("shared_menu.hks"),
+        "let labels = @labels\nglobal fn menu() -> UiNode { canvas { text(labels.label()) } }",
+    )
+    .unwrap();
+    std::fs::write(
+        ui_dir.join("shared_title.hks"),
+        "global fn title() -> UiNode { canvas { text(\"title\") } }",
+    )
+    .unwrap();
+    std::fs::write(
+        ui_dir.join("labels.hks"),
+        "global fn label() -> String { \"shared\" }",
+    )
+    .unwrap();
+    let vfs = crate::vfs::HdpVfs::new_with_config(&root, "settings.hson", "startup.hks");
+    let first = crate::script::project::ui_project_sources(&vfs, "ui.shared_menu::menu").unwrap();
+    let second =
+        crate::script::project::ui_project_sources(&vfs, "ui.shared_title::title").unwrap();
+    let reopened =
+        crate::script::project::ui_project_sources(&vfs, "ui.shared_menu::menu").unwrap();
     assert!(std::sync::Arc::ptr_eq(&first, &reopened));
     for (project, entry, other) in [
-        (&first, "ui/shared-menu.ui.hks", "ui/shared-title.ui.hks"),
-        (&second, "ui/shared-title.ui.hks", "ui/shared-menu.ui.hks"),
+        (&first, "ui/shared_menu.hks", "ui/shared_title.hks"),
+        (&second, "ui/shared_title.hks", "ui/shared_menu.hks"),
     ] {
-        let paths = project.sources.iter().map(|source| source.path.as_str()).collect::<Vec<_>>();
+        let paths = project
+            .sources
+            .iter()
+            .map(|source| source.path.as_str())
+            .collect::<Vec<_>>();
         assert!(paths.contains(&entry), "{paths:?}");
-        assert_eq!(paths.contains(&"ui/labels.hks"), entry == "ui/shared-menu.ui.hks");
+        assert_eq!(paths.contains(&"ui/labels.hks"), entry == "ui/shared_menu.hks");
         assert!(!paths.contains(&other), "{paths:?}");
     }
+    let _ = std::fs::remove_dir_all(&root);
 }

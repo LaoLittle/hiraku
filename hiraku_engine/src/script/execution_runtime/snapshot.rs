@@ -90,11 +90,12 @@ impl ExecutionRuntime {
                     .ok_or(VmError::ProgramFingerprintMismatch)?;
                 if state.initializer.is_some()
                     || target.initialization_order.iter().any(|id| {
-                        program
-                            .modules
-                            .get(id.0 as usize)
-                            .and_then(|module| module.name.as_deref())
-                            .is_none_or(|name| !globals.initialized_modules().contains(name))
+                        *id != root
+                            && program
+                                .modules
+                                .get(id.0 as usize)
+                                .and_then(|module| module.name.as_deref())
+                                .is_none_or(|name| !globals.initialized_modules().contains(name))
                     })
                 {
                     return Err(VmError::InvalidSnapshot(

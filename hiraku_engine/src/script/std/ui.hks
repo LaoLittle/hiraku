@@ -47,3 +47,16 @@ global fn term(id: String) -> UiNode {
 global fn spacer() -> UiNode {
     __uiSpacer()
 }
+
+// Host-provided modal close wrappers passed into modal UI component functions.
+global fn __uiModalClose(value: Any) {
+    __uiCloseRaw(value)
+}
+
+global fn __uiModalCloseUnit() {
+    __uiCloseRaw(())
+}
+
+global fn __uiModalCloseNull() {
+    __uiCloseRaw(null)
+}

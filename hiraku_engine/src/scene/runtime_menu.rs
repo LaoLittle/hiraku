@@ -1120,7 +1120,7 @@ mod tests {
     }
 
     fn loading_runtime(slot: &str) -> (ScriptRuntimeState, ScriptRequestId) {
-        let code = crate::script::story::compile_story_bytecode("storage-load.hks", &format!(
+        let code = crate::script::story::compile_story_bytecode("storage_load.hks", &format!(
             "storage.load({slot:?}); log(\"obsolete execution\")",
         )).unwrap();
         let mut runtime = ScriptRuntimeState::default();
@@ -1136,7 +1136,7 @@ mod tests {
     #[test]
     fn story_load_commits_prepared_fixture_without_resuming_obsolete_or_cancelled_execution() {
         let program = crate::script::story::compile_story_fixture(
-            "memory://storage-restored.hks", "log(\"checkpoint\"); log(\"loaded execution\")", &[],
+            "memory://storage_restored.hks", "log(\"checkpoint\"); log(\"loaded execution\")", &[],
         ).unwrap();
         let mut saved = ScriptRuntimeState::default();
         saved.start_story(StoryRuntime::new(program.clone()).unwrap());
@@ -1215,9 +1215,8 @@ mod tests {
     #[test]
     fn load_callback_emits_sound_before_requesting_session_restore() {
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-            "memory://slots.ui.hks",
+            "memory://slots.hks",
             r#"
-                import ui.widgets.*
                 canvas {
                     button { text("Load") }.onClick { sfx("ui/load"); storage.load("alice") }
                 }
@@ -1280,7 +1279,7 @@ mod tests {
         std::env::set_current_dir(&root).unwrap();
         hiraku_storage::initialize_runtime("ordered-load", Vec::new());
         let program = crate::script::story::compile_story_fixture(
-            "memory://ordered-load.hks", "log(\"checkpoint\"); log(\"newly saved execution\")", &[],
+            "memory://ordered_load.hks", "log(\"checkpoint\"); log(\"newly saved execution\")", &[],
         ).unwrap();
         let mut saved = ScriptRuntimeState::default();
         saved.start_story(StoryRuntime::new(program.clone()).unwrap());

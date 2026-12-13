@@ -42,32 +42,31 @@ fn printer_reveal_wait_survives_restore_on_either_side_of_its_target_page() {
 #[test]
 fn modal_result_loop_reopens_after_back_and_can_navigate_without_falling_through() {
     let bytecode = compile_story_fixture(
-        "menu.hks",
+        "system.hks",
         r#"
             while true {
-                let destination = ui.open("menu.ui.hks", .{})
+                let destination = ui.open(@ui.menu.menu)
                 if destination == "load" {
-                    ui.open("load.ui.hks", .{})
+                    ui.open(@ui.load.main)
                 } else {
-                    story.goto("title.hks", .{ reset: .presentation })
+                    story.goto(@title, .{ reset: .presentation })
                 }
             }
         "#,
         &[
             (
-                "menu.ui.hks",
+                "ui/menu.hks",
                 r#"
-                import ui.widgets.*
-                type Result = String
-                @ui global fn menu(args: .{}) -> UiNode {
+                global fn menu(close: Fn(String) -> Unit) -> UiNode {
                     canvas {
-                        button { text("Load") }.onClick { ui.close("load") }
-                        button { text("Title") }.onClick { ui.close("title") }
+                        button { text("Load") }.onClick { close("load") }
+                        button { text("Title") }.onClick { close("title") }
                     }
                 }
             "#,
             ),
-            ("load.ui.hks", UNIT_UI_FIXTURE),
+            ("ui/load.hks", UNIT_UI_FIXTURE),
+            ("title.hks", ""),
         ],
     )
     .expect("typed modal loop compiles");
@@ -84,15 +83,15 @@ fn modal_result_loop_reopens_after_back_and_can_navigate_without_falling_through
         }
         panic!("modal was not reached");
     }
-    assert_eq!(next_modal(&mut runtime), "menu.ui.hks");
+    assert_eq!(next_modal(&mut runtime), "ui.menu::menu");
     runtime
         .resume(Value::String("load".into()))
         .expect("select load");
-    assert_eq!(next_modal(&mut runtime), "load.ui.hks");
+    assert_eq!(next_modal(&mut runtime), "ui.load::main");
     runtime
         .resume(Value::Unit)
         .expect("close load without loading");
-    assert_eq!(next_modal(&mut runtime), "menu.ui.hks");
+    assert_eq!(next_modal(&mut runtime), "ui.menu::menu");
     runtime
         .resume(Value::String("title".into()))
         .expect("select title");
@@ -126,7 +125,7 @@ fn choice_prompts_and_labels_stay_original_in_the_story_and_translate_on_display
 #[test]
 fn direct_runtime_dispatches_native_calls_at_statement_boundaries() {
     let bytecode = compile_story_bytecode(
-        "test.story.hks",
+        "test_story.hks",
         r#"char("alice").pose("happy").at(.right).show()"#,
     )
     .expect("character story must compile");
@@ -168,7 +167,7 @@ fn direct_runtime_dispatches_native_calls_at_statement_boundaries() {
 #[test]
 fn representative_inline_stories_compile_as_whole_programs() {
     for (path, source) in [
-        ("<bootstrap>", r#"story.goto("chapter.hks")"#),
+        ("<bootstrap>", r#"log("bootstrap")"#),
         (
             "<dialogue>",
             r#"
@@ -529,8 +528,8 @@ fn choice_branch_story_call_runs_callee_dialogue_and_preserves_user_script_origi
         r#"
 choice {
     option("Secret") {
-        story.call("secret_route.hks")
-        story.goto("entry.hks")
+        story.call(@secret_route)
+        story.goto(@entry)
     }
 }
 "#,
@@ -570,7 +569,11 @@ choice {
     };
     assert_eq!(call_req.kind, crate::script::navigation::NavigationKind::Call);
     assert_eq!(story.current_script(), Some("scripts/entry.hks"));
-    let target = vfs.resolve_path(story.current_script(), &call_req.path);
+    let target = crate::script::navigation::resolve_navigation_path(
+        &vfs,
+        story.current_script(),
+        &call_req.path,
+    );
     assert_eq!(target, "scripts/secret_route.hks");
     story.enter_call(&target).expect("enter secret_route call");
 
@@ -610,7 +613,11 @@ choice {
     assert_eq!(goto_req.kind, crate::script::navigation::NavigationKind::Goto);
     assert_eq!(story.current_script(), Some("scripts/entry.hks"));
     assert_eq!(
-        vfs.resolve_path(story.current_script(), &goto_req.path),
+        crate::script::navigation::resolve_navigation_path(
+            &vfs,
+            story.current_script(),
+            &goto_req.path,
+        ),
         "scripts/entry.hks"
     );
     let _ = std::fs::remove_dir_all(&dir);

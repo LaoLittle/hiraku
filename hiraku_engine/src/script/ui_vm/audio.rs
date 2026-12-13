@@ -163,8 +163,8 @@ mod tests {
 
     fn component(body: &str) -> Result<crate::ui::ScreenSpec, crate::script::ui_vm::UiVmError> {
         crate::script::ui_vm::evaluate_ui_component_named_with_args(
-            "memory://audio.ui.hks", &format!(
-                "import ui.widgets.*\ncanvas {{}}.onUpdate {{ delta: Duration -> {body} }}"),
+            "memory://audio.hks", &format!(
+                "canvas {{}}.onUpdate {{ delta: Duration -> {body} }}"),
             UiContext::default(), &TextureCatalog::default(), &TermCatalog::default(), &[crate::state::StoredValue::Map(BTreeMap::new())],
         )
     }
@@ -218,9 +218,8 @@ mod tests {
     #[test]
     fn ui_audio_factory_tail_remains_a_draft_until_its_caller_commits() {
         let screen = crate::script::ui_vm::evaluate_ui_component_named_with_args(
-            "memory://audio-factory.ui.hks",
-            r#"import ui.widgets.*
-global var calls: Int = 0
+            "memory://audio_factory.hks",
+            r#"global var calls: Int = 0
 fn sound() -> UiSfxBuilder { calls += 1; sfx("click").volume(0.5) }
 canvas {}.onUpdate { delta: Duration ->
     sound().channel("ambient").looped(true)
@@ -231,7 +230,7 @@ canvas {}.onUpdate { delta: Duration ->
             screen.on_update.as_ref().unwrap(), &BTreeMap::new(),
             &crate::ui::UiModels::default(), vec![Value::Duration(ScriptDuration::ZERO)],
         ).unwrap();
-        assert_eq!(globals.get("calls"), Some(&Value::Int(1)));
+        assert_eq!(globals.get("audio_factory.calls"), Some(&Value::Int(1)));
         assert!(matches!(effects.as_slice(),
             [UiEffect::PlaySfxChannel { looped: true, volume, .. }] if *volume == 0.5));
     }

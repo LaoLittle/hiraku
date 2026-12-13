@@ -46,10 +46,17 @@ pub struct CompletionItem {
 /// syntactically valid modules contribute exports; local scopes never escape.
 /// This performs no IO, compilation, linking, or execution of script code.
 pub fn exported_symbols(source: &str) -> Vec<CompletionSymbol> {
+    exported_symbols_for_module(None, source)
+}
+
+/// Public declarations from a project module whose canonical name is derived
+/// from its file path (e.g. `trial.helpers`).
+pub fn exported_symbols_for_module(module: Option<&str>, source: &str) -> Vec<CompletionSymbol> {
     let tree = SyntaxTree::parse(source);
     let Some(ast) = &tree.ast else {
         return Vec::new();
     };
+    let module_prefix = module.or_else(|| ast.module.as_ref().map(|m| m.name.as_str()));
     ast.statements
         .iter()
         .filter_map(|statement| {
@@ -96,9 +103,9 @@ pub fn exported_symbols(source: &str) -> Vec<CompletionSymbol> {
                 .collect::<Vec<_>>()
                 .join(" ");
             Some(CompletionSymbol {
-                name: ast.module.as_ref().map_or_else(
+                name: module_prefix.map_or_else(
                     || name.clone(),
-                    |module| format!("{}.{name}", module.name),
+                    |prefix| format!("{prefix}.{name}"),
                 ),
                 kind,
                 detail,
@@ -202,17 +209,19 @@ pub fn complete_tree(
 }
 
 const KEYWORDS: &[&str] = &[
-    "as", "else", "enum", "extend", "false", "fn", "global", "if", "import", "let", "module", "null",
-    "protocol", "return", "self", "struct", "true", "type", "var", "when", "while",
+    "as", "else", "enum", "extend", "false", "fn", "global", "if", "let", "null", "protocol",
+    "return", "self", "struct", "true", "type", "var", "when", "while",
 ];
 const TYPES: &[&str] = &[
     "Any",
     "Bool",
     "Duration",
     "Float",
+    "Fn",
     "Int",
     "List",
     "Map",
+    "Module",
     "Never",
     "Optional",
     "Result",
@@ -220,6 +229,7 @@ const TYPES: &[&str] = &[
     "String",
     "TextTemplate",
     "UInt",
+    "UiNode",
     "Unit",
 ];
 
@@ -748,7 +758,8 @@ mod tests {
         assert!(symbols[0].detail.contains("greet(alice: String)"));
         assert!(!symbols[0].detail.contains("bob"));
         assert!(exported_symbols("global fn unfinished(").is_empty());
-        let symbols = exported_symbols("module trial.helpers\nglobal fn answer() { 42 }");
+        let symbols =
+            exported_symbols_for_module(Some("trial.helpers"), "global fn answer() { 42 }");
         assert_eq!(symbols[0].name, "trial.helpers.answer");
     }
 }

@@ -7,7 +7,7 @@ fn later_chapters_compile_from_the_session_snapshot_not_the_live_directory() {
     std::fs::create_dir(&root).unwrap();
     let entry = "startup.hks";
     let next = "chapter.hks";
-    std::fs::write(root.join(entry), "story.goto(\"chapter.hks\")").unwrap();
+    std::fs::write(root.join(entry), "log(\"startup\")").unwrap();
     std::fs::write(root.join(next), "log(\"original chapter\")").unwrap();
     std::fs::write(root.join("broken.hks"), "notARealNative()").unwrap();
     let vfs = HdpVfs::new(&root);

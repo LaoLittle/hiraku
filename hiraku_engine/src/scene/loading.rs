@@ -52,11 +52,8 @@ pub(crate) fn sync(
             return;
         }
         *attempted = Some(key);
-        let input = crate::script::ui::UiPayload::from_stored(&StoredValue::Map(BTreeMap::from([(
-            "fraction".into(),
-            StoredValue::Float(fraction),
-        )])))
-        .and_then(|argument| {
+        let input = crate::script::ui::UiPayload::from_stored(&StoredValue::Float(fraction))
+            .and_then(|argument| {
             UiInput::capture(
                 path,
                 &runtime,

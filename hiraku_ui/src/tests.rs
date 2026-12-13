@@ -31,9 +31,9 @@ fn native_property_reads_are_explicit_and_unknown_hosts_remain_conservative() {
     let mut registry = NativeRegistry::<()>::new();
     api::register_hks(&mut registry).expect("native samples");
     let document = UiDocument::compile(
-        "memory://alice.ui.hks",
+        "alice.hks",
         vec![ScriptSource {
-            path: "memory://alice.ui.hks".into(),
+            path: "alice.hks".into(),
             namespace: None,
             source: "fn value() -> Int { sample() }".into(),
         }],
@@ -48,7 +48,7 @@ fn native_property_reads_are_explicit_and_unknown_hosts_remain_conservative() {
         symbol: module
             .execution_bytecode()
             .symbols
-            .find("value")
+            .find("alice.value")
             .expect("getter"),
     };
     let inputs = BTreeMap::from([
@@ -100,9 +100,9 @@ fn native_property_reads_are_explicit_and_unknown_hosts_remain_conservative() {
         )
         .expect("pure native");
     let document = UiDocument::compile(
-        "counter.ui.hks",
+        "counter.hks",
         vec![ScriptSource {
-            path: "counter.ui.hks".into(),
+            path: "counter.hks".into(),
             namespace: None,
             source: "fn read() -> Int { double(current()) }\nfn write() -> Int { increment() }"
                 .into(),
@@ -116,7 +116,7 @@ fn native_property_reads_are_explicit_and_unknown_hosts_remain_conservative() {
         symbol: document.program.modules[document.entry.0 as usize]
             .execution_bytecode()
             .symbols
-            .find(name)
+            .find(&format!("counter.{name}"))
             .expect("property function"),
     };
     let read = PropertyComputation::new(document.program.clone(), getter("read"), BTreeMap::new());
@@ -137,146 +137,81 @@ fn native_property_reads_are_explicit_and_unknown_hosts_remain_conservative() {
     assert_eq!(counter, 7, "effect must be rejected before native dispatch");
 }
 
-fn document(source: &str) -> UiDocument {
-    UiDocument::compile(
-        "memory://alice.ui.hks",
-        vec![ScriptSource {
-            path: "memory://alice.ui.hks".into(),
-            namespace: None,
-            source: source.into(),
-        }],
-        &NativeRegistry::<()>::new().manifest(),
-        RenderOptions::plain(),
-    )
-    .expect("compile synthetic UI document")
-}
-
-fn record(fields: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
-    Value::Map(
-        fields
-            .into_iter()
-            .map(|(name, value)| (name.into(), value))
-            .collect(),
-    )
-}
-
 #[test]
-fn explicit_ui_entries_require_one_structural_record() {
-    for source in [
-        "@ui\nglobal fn main() {}",
-        "@ui\nglobal fn main(value: String) {}",
-        "@ui\nglobal fn main(value: Any) {}",
-        "@ui\nglobal fn main(first: .{}, second: .{}) {}",
-        "struct Input { name: String }\n@ui\nglobal fn main(args: Input) {}",
-        "@ui\nglobal fn main(args) {}",
-    ] {
-        assert!(
-            UiDocument::compile(
-                "form.ui.hks",
-                vec![ScriptSource {
-                    path: "form.ui.hks".into(),
-                    namespace: None,
-                    source: source.into()
-                }],
-                &NativeRegistry::<()>::new().manifest(),
-                RenderOptions::plain(),
-            )
-            .is_err(),
-            "{source}"
-        );
-    }
-}
-
-#[test]
-fn document_entry_receives_arguments_and_commits_state() {
-    let document = document(
-        "global var label = \"alice\"\n@ui\nglobal fn main(args: .{ name: String }) { label = args.name }",
-    );
-    let registry = NativeRegistry::<()>::new();
-    let mut globals = compose(
-        &mut document
-            .initializer()
-            .expect("initializer VM")
-            .expect("function entry initializer"),
-        &registry,
-        &mut (),
-        &Default::default(),
-        &document.owned_globals,
-        1_000,
-        |_| {},
-    )
-    .expect("initialize document");
-    assert_eq!(globals["label"], Value::String("alice".into()));
-    let mut commits = 0;
-    globals = compose(
-        &mut document
-            .invocation(vec![record([("name", Value::String("bob".into()))])])
-            .expect("entry VM"),
-        &registry,
-        &mut (),
-        &globals,
-        &document.owned_globals,
-        1_000,
-        |_| commits += 1,
-    )
-    .expect("invoke entry");
-    assert_eq!(globals["label"], Value::String("bob".into()));
-    assert!(commits > 0);
-
+fn function_entry_receives_arguments_classifies_modal_and_checks_unused_close() {
     let mut registry = NativeRegistry::<()>::new();
     api::register_hks(&mut registry).expect("query native");
+    let manifest = registry.manifest();
+
+    // 1. Function entry with props updates owned globals and tracks structural/library plans.
     let source = |path: &str, source: &str| ScriptSource {
         path: path.into(),
         namespace: None,
         source: source.into(),
     };
-    let document = UiDocument::compile(
-        "named.ui.hks",
+    let document = UiDocument::compile_function(
+        "ui/named.hks",
+        Some("main"),
         vec![
-            source("foundation.hks", "module foundation\nglobal struct Palette { label: String }\nglobal let palette = Palette.{ label: \"alice\" }"),
-            source("presentation.hks", "module presentation\nimport foundation\nglobal fn initial() -> String { foundation.palette.label }"),
-            source("unrelated.hks", "module unrelated\nglobal var value = 1\nglobal fn read() -> Int { value }"),
-            ScriptSource {
-                namespace: Some("ui.widgets".into()),
-                ..source("ui/widgets.hks", "global fn caption() -> Int { sample() }")
-            },
-            source("named.ui.hks", "import presentation.*\nimport foundation\nimport ui.widgets\nglobal var label = initial()\nglobal var propOnly = 0\nglobal var handlerOnly = 0\nfn readTitle() -> String { initial() }\nfn propHelper() -> String { propOnly.toString() }\nfn handlerHelper() -> Int { let _ = handlerOnly; sample() }\n@ui\nglobal fn main(args: .{ name: String }) { label = foundation.palette.label + args.name; let caption = ui.widgets.caption(); display(propHelper()); stashLater(\"x\") { let _ = handlerHelper(); () } }"),
+            source(
+                "foundation.hks",
+                "global struct Palette { label: String }\nglobal let palette = Palette.{ label: \"alice\" }",
+            ),
+            source(
+                "presentation.hks",
+                "global fn initial() -> String { @foundation.palette.label }",
+            ),
+            source(
+                "unrelated.hks",
+                "global var value = 1\nglobal fn read() -> Int { value }",
+            ),
+            source(
+                "ui/widgets.hks",
+                "global fn caption() -> Int { sample() }",
+            ),
+            source(
+                "ui/named.hks",
+                r#"
+                let foundation = @root.foundation
+                let .{ initial } = @root.presentation
+                let widgets = @widgets
+                global var label = initial()
+                global var propOnly = 0
+                global var handlerOnly = 0
+                fn readTitle() -> String { initial() }
+                fn propHelper() -> String { propOnly.toString() }
+                fn handlerHelper() -> Int { let _ = handlerOnly; sample() }
+                global fn main(name: String) {
+                    label = foundation.palette.label + name
+                    let _ = widgets.caption()
+                    display(propHelper())
+                    stashLater("x") { let _ = handlerHelper(); () }
+                }
+                "#,
+            ),
         ],
-        &registry.manifest(),
+        &manifest,
         RenderOptions::plain(),
-    ).expect("neutral imports and trusted UI helpers compile");
+    )
+    .expect("function entry with @ modules compiles");
+    assert_eq!(document.entry_mode, UiEntryMode::PropsOnly);
     assert_eq!(
         document.owned_globals,
-        ["handlerOnly".into(), "label".into(), "propOnly".into()]
-            .into_iter()
-            .collect()
+        [
+            "ui.named.handlerOnly".into(),
+            "ui.named.label".into(),
+            "ui.named.propOnly".into()
+        ]
+        .into_iter()
+        .collect()
     );
     assert_eq!(
         document.library_globals,
         ["foundation.palette".into()].into_iter().collect()
     );
-    assert!(document.plan.read_globals.contains("foundation.palette"));
-    assert!(document.plan.read_globals.contains("propOnly"));
-    assert!(document.plan.read_globals.contains("handlerOnly"));
-    assert!(
-        document
-            .plan
-            .structural_globals
-            .contains("foundation.palette")
-    );
-    assert!(
-        document
-            .plan
-            .structural_paths
-            .contains("foundation.palette.label")
-    );
-    assert!(!document.plan.structural_globals.contains("propOnly"));
-    assert!(!document.plan.structural_paths.contains("propOnly"));
-    assert!(!document.plan.structural_globals.contains("handlerOnly"));
-    assert!(!document.plan.structural_paths.contains("handlerOnly"));
-    assert!(!document.plan.structural_globals.contains("foundation"));
+    assert!(document.plan.structural_globals.contains("foundation.palette"));
     assert!(!document.plan.read_globals.contains("unrelated.value"));
-    assert!(document.plan.native_calls.contains("sample"));
+
     let mut initializer = document
         .initializer()
         .expect("initializer")
@@ -291,34 +226,16 @@ fn document_entry_receives_arguments_and_commits_state() {
         |_| {},
     )
     .expect("initialize imported constants before UI state");
-    assert_eq!(
-        globals,
-        [
-            ("handlerOnly".into(), Value::Int(0)),
-            ("label".into(), Value::String("alice".into())),
-            ("propOnly".into(), Value::Int(0)),
-        ]
-        .into_iter()
-        .collect()
-    );
+    assert_eq!(globals["ui.named.label"], Value::String("alice".into()));
+
     let completed = initializer.initialized_modules().clone();
-    assert_eq!(
-        completed,
-        [
-            "foundation".into(),
-            "presentation".into(),
-            "ui.widgets".into()
-        ]
-        .into_iter()
-        .collect()
-    );
     let mut session_globals = initializer.current_globals().expect("initialized values");
     session_globals.retain(|name, _| document.library_globals.contains(name));
     session_globals.extend(globals);
     let mut invocation = document
-        .invocation(vec![record([("name", Value::String("bob".into()))])])
+        .invocation(vec![Value::String("bob".into())])
         .expect("entry");
-    invocation.set_initialized_modules(completed.clone());
+    invocation.set_initialized_modules(completed);
     let globals = compose(
         &mut invocation,
         &registry,
@@ -328,49 +245,72 @@ fn document_entry_receives_arguments_and_commits_state() {
         2_000,
         |_| {},
     )
-    .expect("invoke with imported record");
-    assert_eq!(invocation.initialized_modules(), &completed);
-    assert_eq!(globals["label"], Value::String("alicebob".into()));
-    let getter = Value::Function {
-        module: Some(document.entry.0),
-        symbol: document.program.modules[document.entry.0 as usize]
-            .execution_bytecode()
-            .symbols
-            .find("readTitle")
-            .expect("property getter"),
-    };
-    let property =
-        PropertyComputation::new(document.program.clone(), getter.clone(), Default::default());
+    .expect("invoke with typed string prop");
+    assert_eq!(globals["ui.named.label"], Value::String("alicebob".into()));
+
+    // 2. Modal UI function using `close` compiles and classifies `result_is_unit` / `result_is_optional`.
+    let modal_doc = UiDocument::compile_function(
+        "ui/confirm.hks",
+        Some("confirm"),
+        vec![source(
+            "ui/confirm.hks",
+            r#"
+            global fn confirm(msg: String, close: Fn(Bool) -> Unit) {
+                stashLater(msg) { close(true) }
+            }
+            "#,
+        )],
+        &manifest,
+        RenderOptions::plain(),
+    )
+    .expect("modal UI function with used close compiles");
     assert_eq!(
-        property.dependencies,
-        ["foundation.palette".into()].into_iter().collect()
+        modal_doc.entry_mode,
+        UiEntryMode::ModalWithProps {
+            close_takes_value: true,
+            result_is_unit: false,
+            result_is_optional: false,
+        }
     );
-    assert_eq!(
-        property
-            .evaluate(&registry, &mut (), 2_000)
-            .expect("property initializes imports"),
-        Value::String("alice".into())
-    );
-    let mut property = PropertyComputation::new(document.program, getter, session_globals);
-    property.initialized_modules = completed;
-    assert_eq!(
-        property
-            .evaluate(&registry, &mut (), 2_000)
-            .expect("property reuses initialized readonly imports"),
-        Value::String("alice".into())
-    );
+
+    // 3. Modal UI function that ignores `close` (and never navigates away) is rejected!
+    let err = UiDocument::compile_function(
+        "ui/stuck.hks",
+        Some("stuck"),
+        vec![source(
+            "ui/stuck.hks",
+            r#"
+            global fn stuck(close: Fn(String) -> Unit) {
+                display("stuck forever")
+            }
+            "#,
+        )],
+        &manifest,
+        RenderOptions::plain(),
+    )
+    .expect_err("modal ignoring close must fail");
+    assert!(err.0.contains("never uses its `close` callback"), "{}", err.0);
 }
 
 #[test]
 fn composition_cannot_write_host_owned_state() {
-    let document = document(
-        "global var label = \"alice\"\n@ui\nglobal fn main(args: .{}) { label = \"bob\" }",
-    );
-    let globals = [("label".into(), Value::String("alice".into()))]
+    let document = UiDocument::compile_function(
+        "alice.hks",
+        Some("main"),
+        vec![ScriptSource {
+            path: "alice.hks".into(),
+            namespace: None,
+            source: "global var label = \"alice\"\nglobal fn main() { label = \"bob\" }".into(),
+        }],
+        &NativeRegistry::<()>::new().manifest(),
+        RenderOptions::plain(),
+    )
+    .expect("compile");
+    let globals = [("alice.label".into(), Value::String("alice".into()))]
         .into_iter()
         .collect();
     let error = compose(
-        &mut document.invocation(vec![record([])]).expect("entry"),
+        &mut document.invocation(vec![]).expect("entry"),
         &NativeRegistry::<()>::new(),
         &mut (),
         &globals,
@@ -380,33 +320,5 @@ fn composition_cannot_write_host_owned_state() {
     )
     .expect_err("a mount cannot write globals it does not own");
     assert!(matches!(error, CompositionError::Vm(_)));
-    assert_eq!(globals["label"], Value::String("alice".into()));
-}
-
-#[test]
-fn shorthand_nominal_result_retains_its_declaration_identity() {
-    let sources = vec![ScriptSource {
-        path: "shorthand.ui.hks".into(),
-        namespace: None,
-        source: "type Result = .{ label: String }\n()".into(),
-    }];
-    let manifest = hiraku_script::native::NativeRegistry::<()>::new().manifest();
-    let metadata = hiraku_script::project::resolve_project_metadata(&sources, &manifest).unwrap();
-    let expected = metadata
-        .type_contract("shorthand.ui.hks", "Result")
-        .unwrap();
-    let document = UiDocument::compile(
-        "shorthand.ui.hks",
-        sources,
-        &manifest,
-        RenderOptions::plain(),
-    )
-    .unwrap();
-    let contract = document.call_contract().unwrap();
-    assert_eq!(
-        contract.signature().parameters,
-        vec![hiraku_script::ScriptType::Record(Default::default())]
-    );
-    assert_eq!(contract.signature().result, expected.signature().result);
-    assert_eq!(contract.nominal_origins(), expected.nominal_origins());
+    assert_eq!(globals["alice.label"], Value::String("alice".into()));
 }

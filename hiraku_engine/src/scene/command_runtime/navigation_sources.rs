@@ -82,7 +82,8 @@ impl PendingScriptCommands {
             self.navigation_source = None;
             Some((result, stage))
         } else { None };
-        let target = vfs.0.resolve_path(
+        let target = crate::script::navigation::resolve_navigation_path(
+            &vfs.0,
             request
                 .origin
                 .as_deref()

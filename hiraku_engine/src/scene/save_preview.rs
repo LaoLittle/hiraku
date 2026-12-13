@@ -626,7 +626,7 @@ mod tests {
                         bevy::tasks::block_on(receipt.wait()).expect("durable capture");
                         assert!(root.is_dir());
                         assert!(runtime.response_inbox.is_empty());
-                        assert_eq!(runtime.story().unwrap().export_global("after").unwrap(), Some(hiraku_script::Value::Bool(false)));
+                        assert_eq!(runtime.story().unwrap().export_global("capture.after").unwrap(), Some(hiraku_script::Value::Bool(false)));
                         assert_eq!(runtime.story_mut().unwrap().step().unwrap(), None);
                         runtime.settle_storage_write();
                         assert!(runtime.response_inbox.contains_key(&request));

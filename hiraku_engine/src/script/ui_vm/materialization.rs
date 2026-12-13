@@ -65,6 +65,7 @@ pub(crate) fn materialize_screen(
         on_back: draft
             .on_back
             .map(|handler| ui_callback(handler, program, context)),
+        dismissible: draft.dismissible,
         on_two_finger_tap: draft.on_two_finger_tap.map(|handler| ui_callback(handler, program, context)),
         on_three_finger_press: draft.on_three_finger_press.map(|handler| ui_callback(handler, program, context)),
         on_swipe: draft.on_swipe.map(|handlers| Box::new((*handlers).map(|handler| {
@@ -131,7 +132,7 @@ fn disable_choice_buttons(node: &mut ScreenNode) {
     }
 }
 
-fn ui_callback(
+pub(crate) fn ui_callback(
     handler: HksCallable,
     program: &hiraku_script::LinkedProgram,
     context: &UiVmContext,

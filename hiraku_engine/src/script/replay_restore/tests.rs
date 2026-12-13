@@ -120,8 +120,9 @@ fn replay_fast_forwards_a_finished_exit_but_never_drops_a_saved_partial_exit() {
 #[test]
 fn retained_callable_cannot_execute_a_different_entrys_region() {
     let files = [
-        ("alice.hks", "let state = .{ count: 40 }\nglobal let shared = state\nglobal let callback: () -> Int = { state.count += 2; state.count }\nlog(\"ready\")"),
-        ("bob.hks", "global let shared = .{ count: 0 }\nglobal let callback: () -> Int = { return 0 }\nglobal let result = callback()\nglobal let fromAlias = shared.count\nlog(\"done\")"),
+        ("shared_state.hks", "global var shared = .{ count: 0 }\nglobal var callback: () -> Int = { 0 }"),
+        ("alice.hks", "let s = @shared_state\nlet state = .{ count: 40 }\ns.shared = state\ns.callback = { state.count += 2; state.count }\nlog(\"ready\")"),
+        ("bob.hks", "let s = @shared_state\nglobal let result = s.callback()\nglobal let fromAlias = s.shared.count\nlog(\"done\")"),
     ];
     let vfs = fixture(&files);
     let mut previous = create(&vfs, "hdp://fixture.hdp/alice.hks").unwrap();
@@ -135,8 +136,8 @@ fn retained_callable_cannot_execute_a_different_entrys_region() {
     let mut next = StoryRuntime::prepare_navigation(full, Some(&previous), &request, &settings).unwrap();
     next.adopt_session(&mut previous, false);
     assert!(matches!(next.step().unwrap(), Some(StoryRuntimeEvent::Effect(StoryEffect::Log(text))) if text == "done"));
-    assert_eq!(next.export_global("result").unwrap(), Some(Value::Int(42)));
-    assert_eq!(next.export_global("fromAlias").unwrap(), Some(Value::Int(42)));
+    assert_eq!(next.export_global("bob.result").unwrap(), Some(Value::Int(42)));
+    assert_eq!(next.export_global("bob.fromAlias").unwrap(), Some(Value::Int(42)));
 }
 
 #[test]
@@ -219,7 +220,7 @@ fn changed_bytecode_replays_choices_random_draws_and_local_captures() {
     let value = live
         .story()
         .expect("recovered runtime")
-        .export_global("result")
+        .export_global("alice.result")
         .expect("export result")
         .expect("result initialized");
     let draw = save
@@ -249,7 +250,7 @@ fn changed_bytecode_replays_choices_random_draws_and_local_captures() {
 
 #[test]
 fn replay_rebuilds_changed_script_call_stack() {
-    let alice = "global var result = 0\nstory.call(\"bob.hks\")\nresult += 1\n\"after call\"";
+    let alice = "global var result = 0\nstory.call(@bob)\nresult += 1\n\"after call\"";
     let bob = "global var calleeResult = 7\n\"inside call\"";
     let old = fixture(&[("alice.hks", alice), ("bob.hks", bob)]);
     let path = "hdp://fixture.hdp/alice.hks";
@@ -306,7 +307,7 @@ fn replay_rebuilds_changed_script_call_stack() {
     assert_eq!(
         live.story()
             .expect("callee")
-            .export_global("calleeResult")
+            .export_global("bob.calleeResult")
             .expect("export result"),
         Some(Value::Int(7))
     );

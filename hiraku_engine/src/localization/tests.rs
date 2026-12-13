@@ -86,8 +86,7 @@ fn ui_reads_and_assigns_the_language_property_and_translates_ui_text() {
     models.set_localization(Localization::load(&vfs, Some("zh-TW"), None).unwrap());
     let mut context = UiContext::default();
     context.update_models(&models);
-    let screen = evaluate_ui_component_named_with_args("memory://lang.ui.hks", r#"import ui.widgets.*
-        global var number = 19
+    let screen = evaluate_ui_component_named_with_args("memory://lang.hks", r#"        global var number = 19
         fn slot(label: TextTemplate) -> UiNode { text(label) }
         canvas { column {
             text('#id("start")开始')

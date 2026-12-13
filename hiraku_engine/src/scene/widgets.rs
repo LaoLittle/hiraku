@@ -812,8 +812,8 @@ mod tests {
 
     fn text_input_app() -> (App, Entity, Entity) {
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-            "memory://text_input.ui.hks",
-            "import ui.widgets.*\nscreen { textInput(\"alice\").onChange { value: String -> () }.onCommit { value: String -> () } }",
+            "memory://text_input.hks",
+            "screen { textInput(\"alice\").onChange { value: String -> () }.onCommit { value: String -> () } }",
             crate::script::ui::UiContext::default(), &TextureCatalog::default(), &TermCatalog::default(), &[StoredValue::Map(BTreeMap::new())],
         ).expect("synthetic text input mounts");
         let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("one input") else {
@@ -953,8 +953,8 @@ mod tests {
         };
         let (mut app, entity, _) = text_input_app();
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-            "memory://slider.ui.hks",
-            &format!("import ui.widgets.*\nscreen {{ slider(0.5, 0.0, 1.0){modifier}.onChange {{ value: Float -> () }}.onCommit {{ value: Float -> () }} }}"),
+            "memory://slider.hks",
+            &format!("screen {{ slider(0.5, 0.0, 1.0){modifier}.onChange {{ value: Float -> () }}.onCommit {{ value: Float -> () }} }}"),
             crate::script::ui::UiContext::default(), &TextureCatalog::default(), &TermCatalog::default(), &[StoredValue::Map(BTreeMap::new())],
         ).expect("slider mounts");
         let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("one slider")
@@ -1076,17 +1076,32 @@ mod tests {
             story
         };
         let (mut app, entity, label) = text_input_app();
-        let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-            "memory://bound-input.ui.hks",
-            "import ui.widgets.*\nscreen { textInput(player.name) }",
-            crate::script::ui::UiContext::new(BTreeMap::from([(
-                "player".into(),
-                StoredValue::Map(BTreeMap::from([(
-                    "name".into(), StoredValue::String("alice".into()),
-                )])),
-            )])),
-            &TextureCatalog::default(), &TermCatalog::default(), &[StoredValue::Map(BTreeMap::new())],
-        ).expect("bound input mounts");
+        let root_dir = std::env::temp_dir().join(format!(
+            "hiraku-bound-input-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::write(
+            root_dir.join("widgets.hks"),
+            "global let player = .{ name: \"alice\" }",
+        )
+        .unwrap();
+        std::fs::write(
+            root_dir.join("bound_input.hks"),
+            "let .{ player } = @widgets\nglobal fn main() -> UiNode { screen { textInput(player.name) } }",
+        )
+        .unwrap();
+        let vfs = crate::vfs::HdpVfs::new_with_config(&root_dir, "settings.hson", "widgets.hks");
+        let screen = crate::script::ui::evaluate_ui_project_with_args(
+            &vfs,
+            "bound_input::main",
+            crate::script::ui::UiContext::default(),
+            &TextureCatalog::default(),
+            &TermCatalog::default(),
+            &[],
+        )
+        .expect("bound input mounts");
+        let _ = std::fs::remove_dir_all(&root_dir);
         let ScreenNode::Input(spec) = screen.children.into_iter().next().expect("input") else {
             panic!("expected input")
         };
@@ -1113,7 +1128,7 @@ mod tests {
         let root = app.world().get::<InputControl>(entity).unwrap().root;
         for name in ["clara", "dora"] {
             app.world_mut().entity_mut(root).insert(UiLocalState(BTreeMap::from([(
-                "player".into(),
+                "widgets.player".into(),
                 Value::Map(BTreeMap::from([("name".into(), Value::String(name.into()))])),
             )])));
             app.update();

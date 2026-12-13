@@ -196,7 +196,7 @@ fn check_child_record_identity(update_from_host: bool) {
         .expect("child starts");
     if update_from_host {
         let mut globals = runtime.export_globals().expect("export globals");
-        let Value::Typed { value, .. } = globals.get_mut("player").expect("player exists") else {
+        let Value::Typed { value, .. } = globals.get_mut("reference_test.player").expect("player exists") else {
             panic!("expected Player")
         };
         let Value::Map(fields) = value.as_mut() else {
@@ -232,7 +232,7 @@ fn check_child_record_identity(update_from_host: bool) {
         .collect_objects_if_due(&[])
         .expect("collect global-only roots");
     let player = runtime
-        .export_global("player")
+        .export_global("reference_test.player")
         .expect("export player")
         .expect("player exists");
     let Value::Typed { value, .. } = &player else {

@@ -27,8 +27,6 @@ use audio_commands::dispatch_audio_command;
 pub(super) use audio_commands::{release_skipped_music, stop_sfx_channel};
 use dialogue_commands::dispatch_dialogue_command;
 pub(crate) use ingress::{drive_story_runtime, poll_story_completions};
-#[cfg(test)]
-pub(crate) use ingress::resolve_ui_component_path;
 use ui_commands::dispatch_ui_command;
 pub(super) use ingress::fail_runtime;
 
@@ -248,7 +246,8 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
         }) = pending_script_commands.items.front()
             && navigation.should_preload(script_runtime.story())
         {
-            let target = vfs.0.resolve_path(
+            let target = crate::script::navigation::resolve_navigation_path(
+                &vfs.0,
                 navigation
                     .origin
                     .as_deref()
@@ -1121,7 +1120,8 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 program,
             }) => {
                 let host_restart = program.is_some();
-                let target = vfs.0.resolve_path(
+                let target = crate::script::navigation::resolve_navigation_path(
+                    &vfs.0,
                     navigation
                         .origin
                         .as_deref()
@@ -1305,7 +1305,7 @@ mod tests {
         let settings = UserSettings::default();
         for reset in ["none", "presentation", "session"] {
             let jump = format!(
-                "story.goto(\"target.hks\", .{{ reset: .{reset}, preload: false }})"
+                "story.goto(@target, .{{ reset: .{reset}, preload: false }})"
             );
             for body in [
                 format!("attempts += 1\n{jump}"),
@@ -1313,9 +1313,10 @@ mod tests {
                 format!("let task = seq {{ attempts += 1\n{jump} }}\ntask.await()"),
             ] {
                 let vfs = VfsResource(crate::vfs::HdpVfs::new(root.clone()).into());
-                let code = crate::script::story::compile_story_bytecode(
+                let code = crate::script::story::compile_story_fixture(
                     "source.hks",
                     &format!("global var attempts: Int = 0\n{body}"),
+                    &[("target.hks", "")],
                 ).expect("source compiles");
                 let mut story = StoryRuntime::new(code).expect("source runtime");
                 let navigation = loop {
@@ -1330,7 +1331,7 @@ mod tests {
                 let mut runtime = ScriptRuntimeState::default();
                 runtime.current_script = Some("source.hks".into());
                 runtime.start_story(story);
-                runtime.ui_registry.insert("dialogue".into(), "dialogue.ui.hks".into());
+                runtime.ui_registry.insert("dialogue".into(), "dialogue.hks".into());
                 // Missing/invalid scripts and declared libraries all fail before mutation.
                 for invalid_source in [None, Some("let broken ="), Some("module destination\nglobal let value = 1")] {
                     if let Some(source) = invalid_source {
@@ -1347,9 +1348,9 @@ mod tests {
                     assert_eq!(runtime.current_script.as_deref(), Some("source.hks"));
                     assert!(!runtime.is_failed());
                     assert!(runtime.story().unwrap().call_paths().is_empty());
-                    assert_eq!(runtime.ui_registry["dialogue"], "dialogue.ui.hks");
+                    assert_eq!(runtime.ui_registry["dialogue"], "dialogue.hks");
                     let story = runtime.story_mut().unwrap();
-                    assert_eq!(story.export_global("attempts").expect("export attempts"), Some(Value::Int(1)));
+                    assert_eq!(story.export_global("source.attempts").expect("export attempts"), Some(Value::Int(1)));
                     assert_eq!(story.step().expect("suspended source"), None);
                     assert!(story.retry_navigation());
                     assert_eq!(
@@ -1362,8 +1363,8 @@ mod tests {
                 let mut next = load_navigation_program(&vfs.0, "target.hks").and_then(|program|
                     prepare_navigation_story(&runtime, &navigation, program, &settings))
                     .expect("repaired target prepares");
-                assert_eq!(runtime.story().unwrap().export_global("attempts").expect("export attempts"), Some(Value::Int(1)));
-                assert_eq!(next.export_global("attempts").expect("export attempts").is_some(), reset != "session");
+                assert_eq!(runtime.story().unwrap().export_global("source.attempts").expect("export attempts"), Some(Value::Int(1)));
+                assert_eq!(next.export_global("source.attempts").expect("export attempts").is_some(), reset != "session");
                 assert!(matches!(
                     next.step().expect("prepared target runs"),
                     Some(StoryRuntimeEvent::Effect(StoryEffect::Log(message))) if message == "arrived"
@@ -1375,8 +1376,9 @@ mod tests {
     #[test]
     fn failed_call_continues_and_committed_call_retains_a_resumable_caller() {
         use crate::script::{story::StoryRuntimeEvent, capabilities::StoryEffect};
-        let code = crate::script::story::compile_story_bytecode(
-            "source.hks", "story.call(\"missing.hks\")\nlog(\"continued\")",
+        let code = crate::script::story::compile_story_fixture(
+            "source.hks", "story.call(@missing)\nlog(\"continued\")",
+            &[("missing.hks", "")],
         ).expect("call compiles");
         for committed in [false, true] {
             let mut story = StoryRuntime::new(code.clone()).expect("caller");
@@ -1504,12 +1506,12 @@ mod tests {
     #[test]
     fn called_story_accepts_only_its_boundary_while_caller_tasks_finish() {
         use crate::script::{story::{ResponseDisposition, StoryRuntimeEvent}, capabilities::StoryEffect};
-        let caller = "global let callerOp = delay().time(30s)\nstory.call(\"callee.hks\")\ncallerOp.await()\nlog(\"caller resumed\")";
-        let callee = "ui.open(\"ui/callee.ui.hks\", .{})";
+        let caller = "global let callerOp = delay().time(30s)\nstory.call(@callee)\ncallerOp.await()\nlog(\"caller resumed\")";
+        let callee = "ui.open(@ui.callee.main)";
         let mut package = hiraku_hdp::PackageBuilder::new();
         package.add_file("caller.hks", caller.as_bytes()).unwrap();
         package.add_file("callee.hks", callee.as_bytes()).unwrap();
-        package.add_file("ui/callee.ui.hks", crate::script::story::UNIT_UI_FIXTURE.as_bytes()).unwrap();
+        package.add_file("ui/callee.hks", crate::script::story::UNIT_UI_FIXTURE.as_bytes()).unwrap();
         let bytes = package.build(hiraku_hdp::PackOptions::default()).unwrap();
         let archive = hiraku_hdp::Archive::from_bytes(std::sync::Arc::<[u8]>::from(bytes.volumes[0].clone())).unwrap();
         let store = crate::vfs::HdpArchiveStore::default();
@@ -1540,8 +1542,8 @@ mod tests {
         assert!(runtime.story().unwrap().call_paths().is_empty());
         runtime.fail("failed caller".into());
         let code = crate::script::story::compile_story_fixture(
-            "new.hks", "ui.open(\"ui/fresh.ui.hks\", .{})",
-            &[("ui/fresh.ui.hks", crate::script::story::UNIT_UI_FIXTURE)],
+            "new.hks", "ui.open(@ui.fresh.main)",
+            &[("ui/fresh.hks", crate::script::story::UNIT_UI_FIXTURE)],
         ).unwrap();
         runtime.start_story(StoryRuntime::new(code).unwrap());
         assert!(!runtime.is_failed());

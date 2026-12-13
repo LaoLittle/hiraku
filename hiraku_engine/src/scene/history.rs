@@ -155,7 +155,7 @@ mod tests {
         let mut runtime = app.world_mut().resource_mut::<ScriptRuntimeState>();
         runtime.consume_response(request, &ScriptResponse::Choice(StoredValue::Int(0))).unwrap();
         while !matches!(runtime.story_mut().unwrap().step().unwrap().unwrap(), StoryRuntimeEvent::Wait(_)) {}
-        assert_eq!(runtime.story().unwrap().export_global("route").unwrap(), Some(hiraku_script::Value::Int(0)));
+        assert_eq!(runtime.story().unwrap().export_global("route.route").unwrap(), Some(hiraku_script::Value::Int(0)));
         let next = runtime.register_boundary_request().unwrap();
         app.world_mut().resource_mut::<SceneSharedState>().0.overlay_alpha = 0.0;
         app.world_mut().resource_mut::<DialogueHistoryState>().seek.answered(request);
@@ -177,10 +177,10 @@ mod tests {
         assert!(history.listed_save(1).is_none(), "discarded answer must disappear");
         for checkpoint in [back.vm_snapshot.unwrap(), early.vm_snapshot.unwrap()] {
             let mut restored = StoryRuntime::restore(code.clone(), checkpoint).unwrap();
-            assert_eq!(restored.export_global("route").unwrap(), Some(hiraku_script::Value::Int(-1)));
+            assert_eq!(restored.export_global("route.route").unwrap(), Some(hiraku_script::Value::Int(-1)));
             restored.resume(hiraku_script::Value::Int(1)).unwrap();
             while !matches!(restored.step().unwrap().unwrap(), StoryRuntimeEvent::Wait(_)) {}
-            assert_eq!(restored.export_global("route").unwrap(), Some(hiraku_script::Value::Int(1)));
+            assert_eq!(restored.export_global("route.route").unwrap(), Some(hiraku_script::Value::Int(1)));
         }
     }
 
@@ -249,7 +249,7 @@ mod tests {
         let snapshot = story.snapshot().expect("dialogue boundary");
         let mut restored = crate::script::story::StoryRuntime::restore(code, snapshot).expect("restore");
         assert_eq!(
-            restored.export_global("score").expect("export score"),
+            restored.export_global("alice.score").expect("export score"),
             Some(hiraku_script::Value::Int(1))
         );
         restored
@@ -268,7 +268,7 @@ mod tests {
         }
         assert_eq!(next.as_deref(), Some("Next"));
         assert_eq!(
-            restored.export_global("score").expect("export score"),
+            restored.export_global("alice.score").expect("export score"),
             Some(hiraku_script::Value::Int(2))
         );
     }

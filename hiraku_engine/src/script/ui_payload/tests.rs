@@ -7,15 +7,15 @@ fn payloads_preserve_tags_and_require_neutral_nominal_owners() {
         [
             (
                 "shared.hks",
-                "module shared\nglobal struct Item { label: String }",
+                "global struct Item { label: String }",
             ),
             (
-                "state.hks",
-                "module shared.state\nglobal struct Item { label: String }\nglobal var count = 0",
+                "shared/state.hks",
+                "global struct Item { label: String }\nglobal var count = 0",
             ),
             (
                 "main.hks",
-                "import shared.*\nimport shared.state\nglobal let item = Item.{ label: \"Alice\" }",
+                "let .{ Item } = @shared\nlet st = @shared.state\nglobal let item = Item.{ label: \"Alice\" }\nglobal let st_item = st.Item.{ label: \"Bob\" }",
             ),
         ]
         .into_iter()

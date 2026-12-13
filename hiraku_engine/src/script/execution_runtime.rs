@@ -177,6 +177,10 @@ impl ExecutionRuntime {
         &self.linked.execution_bytecode().symbols
     }
 
+    pub(crate) fn linked_program(&self) -> &hiraku_script::LinkedProgram {
+        &self.program
+    }
+
     /// Defining source of the active native call, unlike the navigation caller.
     pub(crate) fn native_source(&self, execution: ExecutionId) -> Option<&str> {
         self.executions.get(&execution)?.vm.bytecode().debug.source.as_ref()
@@ -270,17 +274,33 @@ impl ExecutionRuntime {
 
     fn is_user_story_module(&self, module: hiraku_script::ModuleId) -> bool {
         let module = &self.program.modules[module.0 as usize];
-        module.name.is_none()
-            && !module
-                .bytecode
-                .debug
-                .source
-                .as_ref()
-                .is_some_and(|source| source.path.starts_with("embedded://"))
+        !module
+            .bytecode
+            .debug
+            .source
+            .as_ref()
+            .is_some_and(|source| source.path.starts_with("embedded://"))
     }
 
     pub(crate) fn story_module_for_execution(&self, execution: ExecutionId) -> Option<hiraku_script::ModuleId> {
         let state = self.executions.get(&execution)?;
+        if execution == ExecutionId::MAIN {
+            let depth = state
+                .callers
+                .iter()
+                .rposition(|(_, vm)| matches!(vm.status(), VmStatus::Ready))
+                .map_or(0, |caller| caller + 1);
+            let active = match &state.initializer {
+                Some((_, owner, at, _)) if *at == depth => *owner,
+                _ => state
+                    .callers
+                    .get(depth)
+                    .map_or(state.module, |(module, _)| *module),
+            };
+            if self.is_user_story_module(active) {
+                return Some(active);
+            }
+        }
         std::iter::once(state.module)
             .chain(state.callers.iter().rev().map(|(module, _)| *module))
             .chain(state.initializer.iter().map(|(_, module, _, _)| *module))
@@ -565,11 +585,42 @@ impl ExecutionRuntime {
     }
 
     pub(crate) fn ui_result_matches(&self, execution: ExecutionId, component: &str, value: &Value) -> bool {
-        let Some(state) = self.executions.get(&execution) else { return false };
-        let Some(source) = state.vm.bytecode().debug.source.as_ref() else { return false };
-        let builtin = hiraku_script::native::stable_builtin_id("ui.open");
-        let Some(signature) = self.program.native_manifest.literal_signature(&source.path, builtin, component) else { return false };
-        hiraku_script::vm::exported_value_matches(value, &signature.result).unwrap_or(false)
+        if !self.executions.contains_key(&execution) {
+            return false;
+        }
+        let Some((module_name, fn_name)) = hiraku_ui::parse_component_ref(component) else {
+            return matches!(value, Value::Unit);
+        };
+        let Some(module) = self
+            .program
+            .modules
+            .iter()
+            .find(|m| m.name.as_deref() == Some(module_name))
+        else {
+            return false;
+        };
+        let canonical = format!("{module_name}.{fn_name}");
+        let Some(symbol) = module
+            .bytecode
+            .symbols
+            .find(&canonical)
+            .or_else(|| module.bytecode.symbols.find(fn_name))
+        else {
+            return false;
+        };
+        let Some(fn_idx) = module.bytecode.function_index(symbol) else {
+            return false;
+        };
+        let sig = &module.bytecode.functions()[fn_idx].signature;
+        let expected = match sig.parameters.last() {
+            Some(hiraku_script::ScriptType::Callable { parameters, .. }) => match parameters.as_slice() {
+                [] => hiraku_script::ScriptType::Unit,
+                [arg] => arg.clone(),
+                _ => return false,
+            },
+            _ => hiraku_script::ScriptType::Unit,
+        };
+        hiraku_script::vm::exported_value_matches(value, &expected).unwrap_or(false)
     }
 
     pub(crate) fn inherit_execution_counter(&mut self, previous: &Self) {
@@ -638,8 +689,6 @@ pub(crate) enum ExecutionRuntimeError {
     InvalidChildMode,
     #[error("story execution identifiers are exhausted")]
     ExecutionIdsExhausted,
-    #[error("library module `{0}` cannot be a story entry or navigation target")]
-    LibraryEntry(String),
     #[error("HKS bytecode link failed: {0:?}")]
     Link(Vec<hiraku_script::LinkError>),
     #[error("HKS call references an unlinked symbol {0:?}")]

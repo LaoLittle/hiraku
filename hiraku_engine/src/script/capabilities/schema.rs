@@ -17,21 +17,7 @@ use std::collections::BTreeMap;
 /// Manifest used by the direct whole-story HKS runtime. Async capabilities are
 /// registered here so the generic compiler can resolve them without engine AST lowering.
 pub(crate) fn story_manifest() -> BuiltinManifest {
-    let mut manifest = story_registry().manifest();
-    for (name, argument) in [
-        ("ui.open", 0),
-        ("ui.mount", 0),
-        ("ui.set", 1),
-        ("ui.withRole", 1),
-    ] {
-        let builtin = hiraku_script::native::stable_builtin_id(name);
-        if manifest.signature(builtin).is_some() {
-            manifest.require_literal_contract(builtin, argument);
-        }
-    }
-    manifest.require_literal_argument(hiraku_script::native::stable_builtin_id("ui.set"), 0);
-    manifest.require_literal_argument(hiraku_script::native::stable_builtin_id("ui.withRole"), 0);
-    manifest
+    story_registry().manifest()
 }
 
 #[cfg(test)]
@@ -97,6 +83,7 @@ pub(crate) fn engine_globals(settings: &UserSettings) -> BTreeMap<String, Value>
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn apply_engine_globals(
     globals: &BTreeMap<String, Value>,
     settings: &mut UserSettings,
@@ -245,27 +232,141 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
     random_api::register_hks(&mut registry).expect("random API registration");
     profile_api::register_hks(&mut registry).expect("profile API must register once");
     ui_roles::register(&mut registry);
-    scoped_api::register(&mut registry);
+    let ui_node = ScriptType::Named(registry.define_type("UiNode"));
+    scoped_api::register(&mut registry, ui_node.clone());
     ui_api::register_hks(&mut registry)
         .expect("story UI API registration must be internally consistent");
-    ui_overlay::register(&mut registry);
+    ui_overlay::register(&mut registry, ui_node.clone());
     let role = UiRole::hks_script_type(&mut registry);
+    let open_id = hiraku_script::native::stable_builtin_id("ui.open");
+    let open_r_sym = registry.define_type("__ui_open_R");
+    let open_p_sym = registry.define_type("__ui_open_P");
+    let open_r = ScriptType::TypeParameter(open_r_sym);
+    let open_p = ScriptType::TypeParameter(open_p_sym);
+    // Overload 1: ui.open<R>(component: Fn(Fn(R) -> Unit) -> UiNode) -> R
     registry
         .set_signature(
-            hiraku_script::native::stable_builtin_id("ui.open"),
+            open_id,
             hiraku_script::FunctionSignature {
                 receiver: None,
-                parameters: vec![
-                    ScriptType::Union(vec![ScriptType::String, role]),
-                    ScriptType::Record(BTreeMap::new()),
-                ],
+                parameters: vec![ScriptType::Callable {
+                    parameters: vec![ScriptType::Callable {
+                        parameters: vec![open_r.clone()],
+                        result: Box::new(ScriptType::Unit),
+                    }],
+                    result: Box::new(ui_node.clone()),
+                }],
                 variadic: None,
-                result: ScriptType::Any,
+                result: open_r.clone(),
                 auto_bounds: Vec::new(),
             },
         )
-        .expect("ui.open signature must target its registered builtin");
-    registry.removed_function("ui.open_any", "use ui.open(component, .{ namedArguments }); the component declares Result, so no result cast is needed")
+        .expect("ui.open primary signature");
+    // Overload 2: ui.open(component: Fn(Fn() -> Unit) -> UiNode) -> Unit
+    registry
+        .add_overload(
+            open_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![ScriptType::Callable {
+                    parameters: vec![ScriptType::Callable {
+                        parameters: Vec::new(),
+                        result: Box::new(ScriptType::Unit),
+                    }],
+                    result: Box::new(ui_node.clone()),
+                }],
+                variadic: None,
+                result: ScriptType::Unit,
+                auto_bounds: Vec::new(),
+            },
+        )
+        .expect("ui.open unit-close overload");
+    // Overload 3: ui.open<P: Serialize + Deserialize, R>(component: Fn(P, Fn(R) -> Unit) -> UiNode, props: P) -> R
+    registry
+        .add_overload(
+            open_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![
+                    ScriptType::Callable {
+                        parameters: vec![
+                            open_p.clone(),
+                            ScriptType::Callable {
+                                parameters: vec![open_r.clone()],
+                                result: Box::new(ScriptType::Unit),
+                            },
+                        ],
+                        result: Box::new(ui_node.clone()),
+                    },
+                    open_p.clone(),
+                ],
+                variadic: None,
+                result: open_r,
+                auto_bounds: vec![
+                    (open_p_sym, "Serialize".into()),
+                    (open_p_sym, "Deserialize".into()),
+                ],
+            },
+        )
+        .expect("ui.open props+result overload");
+    // Overload 4: ui.open<P: Serialize + Deserialize>(component: Fn(P, Fn() -> Unit) -> UiNode, props: P) -> Unit
+    registry
+        .add_overload(
+            open_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![
+                    ScriptType::Callable {
+                        parameters: vec![
+                            open_p.clone(),
+                            ScriptType::Callable {
+                                parameters: Vec::new(),
+                                result: Box::new(ScriptType::Unit),
+                            },
+                        ],
+                        result: Box::new(ui_node),
+                    },
+                    open_p.clone(),
+                ],
+                variadic: None,
+                result: ScriptType::Unit,
+                auto_bounds: vec![
+                    (open_p_sym, "Serialize".into()),
+                    (open_p_sym, "Deserialize".into()),
+                ],
+            },
+        )
+        .expect("ui.open props+unit-close overload");
+    // Overload 5: ui.open(role: UiRole) -> Unit
+    registry
+        .add_overload(
+            open_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![role.clone()],
+                variadic: None,
+                result: ScriptType::Unit,
+                auto_bounds: Vec::new(),
+            },
+        )
+        .expect("ui.open role overload");
+    // Overload 6: ui.open<P: Serialize + Deserialize>(role: UiRole, props: P) -> Unit
+    registry
+        .add_overload(
+            open_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![role, open_p],
+                variadic: None,
+                result: ScriptType::Unit,
+                auto_bounds: vec![
+                    (open_p_sym, "Serialize".into()),
+                    (open_p_sym, "Deserialize".into()),
+                ],
+            },
+        )
+        .expect("ui.open role+props overload");
+    registry.removed_function("ui.open_any", "use ui.open(@ui.module.fn) or ui.open(@ui.module.fn, props)")
         .expect("removed raw UI diagnostic");
     for (old, help) in [
         ("clearText", "use printer.clear()"),

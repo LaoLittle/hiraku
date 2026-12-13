@@ -501,9 +501,8 @@ mod tests {
         ]));
         let captured = |body: &str, cursor| {
             let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-                "memory://printer.ui.hks",
-                r##"import ui.widgets.*
-                fn body(source: String) -> UiNode { text("#strong[" + source + "]") }
+                "memory://printer.hks",
+                r##"                fn body(source: String) -> UiNode { text("#strong[" + source + "]") }
                 canvas { body(dialogue.text).reveal(dialogue.revealedCharacters) }"##,
                 crate::UiContext::new(std::collections::BTreeMap::from([("dialogue".into(), page(body, cursor))])),
                 &Default::default(), &Default::default(), &[StoredValue::Map(Default::default())],

@@ -2,9 +2,8 @@ use super::*;
 
 #[test]
 fn ui_storage_author_grants_cover_checkers_and_callbacks() {
-    let path = "memory://storage-policy.ui.hks";
-    let source = r#"import ui.widgets.*
-            canvas { button { text("Save") }.onClick {
+    let path = "memory://storage_policy.hks";
+    let source = r#"            canvas { button { text("Save") }.onClick {
                 storage.save("policy-test")
                 storage.load("policy-test")
                 storage.delete("policy-test")
@@ -55,9 +54,8 @@ fn ui_storage_author_grants_cover_checkers_and_callbacks() {
 #[test]
 fn reactive_name_fallback_clears_ids_when_custom_names_are_shown() {
     let screen = evaluate_ui_component_named_with_args(
-        "memory://names.ui.hks",
+        "memory://names.hks",
         r#"
-                import ui.widgets.*
                 global var speaker = "alice"
                 fn fallback(name: String) -> String {
                     if name == "alice" { return "" }
@@ -80,7 +78,7 @@ fn reactive_name_fallback_clears_ids_when_custom_names_are_shown() {
     for (speaker, expected) in [("bob", ""), ("guest", "guest"), ("alice", "")] {
         binding
             .globals
-            .insert("speaker".into(), Value::String(speaker.into()));
+            .insert("names.speaker".into(), Value::String(speaker.into()));
         assert_eq!(
             evaluate_ui_reactive_binding(&binding, &crate::ui::UiModels::default())
                 .expect("name evaluates"),
@@ -99,9 +97,9 @@ fn input_callback_shapes_are_checked_during_offline_compilation() {
         "textInput(\"alice\").onCommit { value: String -> value }",
         "slider(0.5, 0.0, 1.0).onCommit { value: Float -> 1 }",
     ] {
-        let source = format!("import ui.widgets.*\nscreen {{ {source} }}");
+        let source = format!("screen {{ {source} }}");
         assert!(
-            validate_ui_source("memory://input_callback.ui.hks", &source).is_err(),
+            validate_ui_source("memory://input_callback.hks", &source).is_err(),
             "invalid input callback compiled: {source}"
         );
     }
@@ -110,8 +108,8 @@ fn input_callback_shapes_are_checked_during_offline_compilation() {
         "textInput(\"alice\").onChange { value: String -> () }.onCommit { value: String -> () }",
         "slider(0.5, 0.0, 1.0).onChange { value: Float -> () }.onCommit { value: Float -> () }",
     ] {
-        let source = format!("import ui.widgets.*\nscreen {{ {source} }}");
-        validate_ui_source("memory://input_callback.ui.hks", &source)
+        let source = format!("screen {{ {source} }}");
+        validate_ui_source("memory://input_callback.hks", &source)
             .unwrap_or_else(|error| panic!("valid callback failed: {source}\n{error}"));
     }
 }
@@ -119,8 +117,8 @@ fn input_callback_shapes_are_checked_during_offline_compilation() {
 #[test]
 fn nonterminating_click_does_not_execute_during_mount() {
     let screen = evaluate_ui_component_named(
-        "memory://callback.ui.hks",
-        "import ui.widgets.*\nscreen { button { text(\"Run\") }.onClick { while true {} } }",
+        "memory://callback.hks",
+        "screen { button { text(\"Run\") }.onClick { while true {} } }",
         UiContext::default(),
         &TextureCatalog::default(),
         &TermCatalog::default(),
@@ -141,12 +139,12 @@ fn nonterminating_click_does_not_execute_during_mount() {
 #[test]
 fn story_text_templates_cross_the_ui_boundary_and_render_in_the_ui_language() {
     let (_directory, vfs) = crate::localization::tests::project(Some("id,original,zh-TW\ncard,你好，#env.name,妳好，#env.name！\n"));
-    let ui_source = "import ui.widgets.*\ntype Result = Unit\n@ui global fn card(args: .{ label: TextTemplate }) -> UiNode { screen { text(args.label) } }";
+    let ui_source = "global fn card(args: .{ label: TextTemplate }, close: Fn() -> Unit) -> UiNode { screen { text(args.label); button { text(\"OK\") }.onClick { close() } } }";
     let story = crate::script::project::compile_library_project(vec![
-        hiraku_script::ScriptSource { path: "card.ui.hks".into(), namespace: None, source: ui_source.into() },
+        hiraku_script::ScriptSource { path: "card.hks".into(), namespace: None, source: ui_source.into() },
         hiraku_script::ScriptSource {
             path: "story.hks".into(), namespace: None,
-            source: "var name = \"爱丽丝\"\nui.open(\"card.ui.hks\", .{ label: '#id(\"card\")你好，#env.name' })\n".into(),
+            source: "var name = \"爱丽丝\"\nui.open(@card.card, .{ label: '#id(\"card\")你好，#env.name' })\n".into(),
         },
     ], RenderOptions::plain()).expect("TextTemplate is a UI boundary type");
     let code = crate::script::story::StoryProgram::Project { program: story.program.clone(), entry: story.paths["story.hks"] };
@@ -155,16 +153,14 @@ fn story_text_templates_cross_the_ui_boundary_and_render_in_the_ui_language() {
         Some(crate::script::story::StoryRuntimeEvent::OpenUi { arguments, .. }) => Some(arguments),
         _ => None,
     }).expect("UI request");
-    let sources = ui_project_sources("card.ui.hks", ui_source, Vec::new()).unwrap();
-    let manifest = sources.contracts
-        .manifest(ui_registry(&UiContext::default()).manifest(), crate::authoring::ScriptDomain::Ui).unwrap();
-    let manifest = sources.contracts.entry_manifest(manifest, "card.ui.hks");
+    let sources = ui_project_sources("card.hks", ui_source, Vec::new()).unwrap();
+    let manifest = ui_registry(&UiContext::default()).manifest();
     let mut models = crate::ui::UiModels::default();
     models.set_localization(crate::localization::Localization::load(&vfs, Some("zh-TW"), None).unwrap());
     let mut context = UiContext::default();
     context.update_models(&models);
-    let screen = evaluate_ui_sources_with_args("card.ui.hks", &sources.sources, context,
+    let screen = evaluate_ui_sources_with_args("card.hks", &sources.sources, context,
         &TextureCatalog::default(), &TermCatalog::default(), &arguments, &manifest).unwrap();
-    let [ScreenNode::Text(text)] = screen.children.as_slice() else { panic!("{:?}", screen.children) };
+    let ScreenNode::Text(text) = &screen.children[0] else { panic!("{:?}", screen.children) };
     assert_eq!(hiraku_text::parse(&text.text).unwrap().text, "妳好，爱丽丝！");
 }

@@ -188,16 +188,26 @@ mod ui_api {
     use hiraku_script::native::IntoHksValue;
     #[hks(name = "mount", raw)]
     fn mount(context: &mut StoryHostContext, call: &BuiltinCall) -> Result<Value, NativeError> {
-        let [component, arguments] = call.arguments.as_slice() else {
-            return Err(NativeError::message("ui.mount requires a component and one named record argument"));
+        let Some(first) = call.arguments.first() else {
+            return Err(NativeError::message("ui.mount requires a component function or role"));
         };
-        let component = context.ui_component(&component.value)?;
-        if !matches!(&arguments.value, Value::Map(_)) {
-            return Err(NativeError::message("ui.mount requires one structural named record argument"));
+        if call.arguments.len() > 2 {
+            return Err(NativeError::message("ui.mount accepts at most one component and one props value"));
         }
-        context.ui_overlay.insert(PendingUi::Mount {
-            component, arguments: vec![arguments.value.clone()], lifetime: None,
-        }).map(|id| UiMountBuilder(id).into_hks_value())
+        let component = context.ui_component(&first.value)?;
+        let arguments = call
+            .arguments
+            .get(1)
+            .map(|arg| vec![arg.value.clone()])
+            .unwrap_or_default();
+        context
+            .ui_overlay
+            .insert(PendingUi::Mount {
+                component,
+                arguments,
+                lifetime: None,
+            })
+            .map(|id| UiMountBuilder(id).into_hks_value())
     }
 }
 #[hiraku_script::hks_module("printer", effect = effect)]
@@ -251,7 +261,7 @@ impl StoryNativeHostSnapshot {
     }
 }
 
-pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
+pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node: ScriptType) {
     ui_api::register_hks(registry).expect("overlay factory registers once");
     printer_api::register_hks(registry).expect("printer hide factory registers once");
     mount::register_hks(registry).expect("mounted UI registers once");
@@ -259,13 +269,73 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
     printer::register_hks(registry).expect("printer hide operation registers once");
     let result = UiMountBuilder::hks_script_type(registry);
     let role = super::ui_roles::UiRole::hks_script_type(registry);
-    registry.set_signature(hiraku_script::native::stable_builtin_id("ui.mount"), hiraku_script::FunctionSignature {
-        receiver: None,
-        parameters: vec![ScriptType::Union(vec![ScriptType::String, role]), ScriptType::Record(BTreeMap::new())],
-        variadic: None, result,
-        auto_bounds: Vec::new(),
-    }).expect("overlay entry takes one record");
-    registry.removed_function("ui.mountFor", "use ui.mount(component, arguments).time(duration)")
+    let mount_id = hiraku_script::native::stable_builtin_id("ui.mount");
+    let props_sym = registry.define_type("__ui_mount_P");
+    let props = ScriptType::TypeParameter(props_sym);
+    registry
+        .set_signature(
+            mount_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![ScriptType::Callable {
+                    parameters: Vec::new(),
+                    result: Box::new(ui_node.clone()),
+                }],
+                variadic: None,
+                result: result.clone(),
+                auto_bounds: Vec::new(),
+            },
+        )
+        .expect("ui.mount no-arg signature");
+    registry
+        .add_overload(
+            mount_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![
+                    ScriptType::Callable {
+                        parameters: vec![props.clone()],
+                        result: Box::new(ui_node),
+                    },
+                    props.clone(),
+                ],
+                variadic: None,
+                result: result.clone(),
+                auto_bounds: vec![
+                    (props_sym, "Serialize".into()),
+                    (props_sym, "Deserialize".into()),
+                ],
+            },
+        )
+        .expect("ui.mount props overload");
+    registry
+        .add_overload(
+            mount_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![role.clone()],
+                variadic: None,
+                result: result.clone(),
+                auto_bounds: Vec::new(),
+            },
+        )
+        .expect("ui.mount role overload");
+    registry
+        .add_overload(
+            mount_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![role, props],
+                variadic: None,
+                result,
+                auto_bounds: vec![
+                    (props_sym, "Serialize".into()),
+                    (props_sym, "Deserialize".into()),
+                ],
+            },
+        )
+        .expect("ui.mount role+props overload");
+    registry.removed_function("ui.mountFor", "use ui.mount(component).time(duration)")
         .expect("removed mountFor diagnostic registers once");
     for (name, hint) in [
         ("printer.hide", "remove positional time; use printer.hide().time(duration)"),
@@ -288,7 +358,7 @@ mod tests {
     }
     fn mount_builder(context: &mut StoryHostContext) -> u64 {
         context.ui_overlay.insert(PendingUi::Mount {
-            component: std::sync::Arc::new("ui/notice.ui.hks".into()), arguments: arguments(), lifetime: None,
+            component: std::sync::Arc::new("ui/notice.hks".into()), arguments: arguments(), lifetime: None,
         }).unwrap()
     }
 
@@ -350,7 +420,7 @@ mod tests {
         assert!(host.mounted_ui_exists(&instance_key(first)));
         assert!(host.mounted_ui_exists(&instance_key(second)));
         let mounted = StoryEffect::MountUiOverlay {
-            name: instance_key(first), component: std::sync::Arc::new("ui/notice.ui.hks".into()), arguments: arguments(), lifetime: None,
+            name: instance_key(first), component: std::sync::Arc::new("ui/notice.hks".into()), arguments: arguments(), lifetime: None,
         };
         host.finish_ui_effect(&mounted, false);
         assert!(host.mounted_ui_exists(&instance_key(first)), "initial readiness does not remove persistent ownership");
@@ -383,7 +453,7 @@ mod tests {
         host.finish_ui_effect(&StoryEffect::UnmountUiOverlay { name: instance_key(first), duration: Duration::ZERO }, true);
         assert!(host.mounted_ui_exists(&instance_key(second)));
         host.finish_ui_effect(&StoryEffect::MountUiOverlay {
-            name: instance_key(second), component: std::sync::Arc::new("ui/notice.ui.hks".into()), arguments: arguments(), lifetime: None,
+            name: instance_key(second), component: std::sync::Arc::new("ui/notice.hks".into()), arguments: arguments(), lifetime: None,
         }, true);
         assert!(!host.mounted_ui_exists(&instance_key(second)));
         let mut reset = StoryNativeHost::default();

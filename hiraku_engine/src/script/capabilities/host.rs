@@ -53,6 +53,10 @@ impl StoryNativeHost {
     pub(crate) fn set_symbols(&mut self, symbols: hiraku_script::symbol::SymbolManifest) {
         self.context.symbols = symbols;
     }
+
+    pub(crate) fn set_program(&mut self, program: hiraku_script::LinkedProgram) {
+        self.context.program = Some(program);
+    }
     pub(crate) async fn storage_call(
         call: &BuiltinCall,
         symbols: hiraku_script::symbol::SymbolManifest,
@@ -279,14 +283,22 @@ impl StoryNativeHost {
             }));
         }
         if call.builtin == self.controls.open_ui {
-            if !matches!(call.arguments.as_slice(), [_, argument] if matches!(&argument.value, Value::Map(_)))
-            {
+            let Some(first) = call.arguments.first() else {
                 return Err(StoryHostError::InvalidArguments(
-                    "ui.open requires a component and one named argument record",
+                    "ui.open requires a component function or role",
+                ));
+            };
+            if call.arguments.len() > 2 {
+                return Err(StoryHostError::InvalidArguments(
+                    "ui.open accepts at most a component and one props argument",
                 ));
             }
-            let target = UiTarget::decode(&call.arguments[0].value, self.context.role_codec)
-                .map_err(|error| StoryHostError::Native(error.to_string()))?;
+            let target = UiTarget::decode_with_program(
+                &first.value,
+                self.context.role_codec,
+                self.context.program.as_ref(),
+            )
+            .map_err(|error| StoryHostError::Native(error.to_string()))?;
             let origin = match &target {
                 UiTarget::Component(_) => self.context.origin.clone(),
                 UiTarget::Role(_) => None,
@@ -407,6 +419,7 @@ impl StoryNativeHost {
                 canvas_size: None,
                 suspend_slot: snapshot.suspend_slot,
                 origin: None,
+                program: None,
                 suppress_screen_effects: false,
                 symbols: Default::default(),
                 storage_blocking: false,
@@ -538,6 +551,7 @@ pub(crate) struct StoryHostContext {
     pub(crate) suppress_screen_effects: bool,
     pub(crate) suspend_slot: Option<std::sync::Arc<String>>,
     pub(crate) origin: Option<String>,
+    pub(crate) program: Option<hiraku_script::LinkedProgram>,
     pub(crate) clock: clock::ClockState,
     pub(crate) symbols: hiraku_script::symbol::SymbolManifest,
     pub(crate) storage_blocking: bool,

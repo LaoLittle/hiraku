@@ -2976,6 +2976,188 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         explicit_types = types;
                     }
                 }
+                let overload_candidates: Option<Vec<(&crate::FunctionSignature, BTreeMap<SymbolId, ScriptType>)>> =
+                    if literal_signature.is_none()
+                        && let ResolvedFunction::Builtin(builtin) = function
+                        && let Some(manifest) = self.manifest
+                        && let Some(overloads) = manifest.overloads(builtin)
+                        && !overloads.is_empty()
+                    {
+                        let total_arity = arguments.len()
+                            + usize::from(receiver.is_some())
+                            + usize::from(trailing_block.is_some());
+                        let mut matching = Vec::new();
+                        for sig in manifest.signature(builtin).into_iter().chain(overloads.iter()) {
+                            if sig.parameters.len() == total_arity {
+                                matching.push((sig, BTreeMap::new()));
+                            }
+                        }
+                        Some(matching)
+                    } else {
+                        None
+                    };
+                if let Some(mut candidates) = overload_candidates {
+                    let mut lowered_args = Vec::with_capacity(
+                        arguments.len()
+                            + usize::from(receiver.is_some())
+                            + usize::from(trailing_block.is_some()),
+                    );
+                    if let Some(receiver) = receiver {
+                        lowered_args.push(HirArgument {
+                            label: None,
+                            value: receiver,
+                            span: receiver.span,
+                        });
+                    }
+                    for argument in arguments.iter() {
+                        let pos = lowered_args.len();
+                        let expected = if candidates.len() == 1 {
+                            candidates[0].0.parameters.get(pos).map(|ty| {
+                                self.substituted_type(ty, &candidates[0].1, argument.span)
+                            })
+                        } else if !candidates.is_empty() {
+                            let first = candidates[0].0.parameters.get(pos).map(|ty| {
+                                self.substituted_type(ty, &candidates[0].1, argument.span)
+                            });
+                            let all_same = first.is_some() && {
+                                let mut same = true;
+                                for (sig, b) in &candidates[1..] {
+                                    let other = sig
+                                        .parameters
+                                        .get(pos)
+                                        .map(|ty| self.substituted_type(ty, b, argument.span));
+                                    if other != first {
+                                        same = false;
+                                        break;
+                                    }
+                                }
+                                same
+                            };
+                            if all_same {
+                                first
+                            } else if matches!(argument.value.kind, ExprKind::Symbol(_)) {
+                                let mut found: Option<ScriptType> = None;
+                                let mut ambiguous = false;
+                                for (sig, b) in &candidates {
+                                    if let Some(ty) = sig.parameters.get(pos) {
+                                        let sub = self.substituted_type(ty, b, argument.span);
+                                        if matches!(sub, ScriptType::Enum { .. }) {
+                                            if found.is_some() {
+                                                ambiguous = true;
+                                                break;
+                                            }
+                                            found = Some(sub);
+                                        }
+                                    }
+                                }
+                                if ambiguous { None } else { found }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let direct = self.direct_callee;
+                        self.direct_callee = false;
+                        let value = self.lower_expression_expected(&argument.value, expected.as_ref());
+                        self.direct_callee = direct;
+                        let actual = self.expression_type(value).clone();
+                        let mut next = Vec::new();
+                        for (sig, bindings) in candidates.iter() {
+                            if let Some(param) = sig.parameters.get(pos) {
+                                let mut trial = bindings.clone();
+                                infer_type_argument(param, &actual, &mut trial);
+                                let expected_sub = self.substituted_type(param, &trial, argument.span);
+                                if expected_sub.accepts_native_argument(&actual) {
+                                    next.push((*sig, trial));
+                                }
+                            }
+                        }
+                        if !next.is_empty() {
+                            candidates = next;
+                        }
+                        lowered_args.push(HirArgument {
+                            label: argument.label.as_deref().map(|label| self.symbol(label)),
+                            value,
+                            span: argument.span,
+                        });
+                    }
+                    if let Some(block) = trailing_block {
+                        let pos = lowered_args.len();
+                        let expected = if candidates.len() == 1 {
+                            candidates[0]
+                                .0
+                                .parameters
+                                .get(pos)
+                                .map(|ty| self.substituted_type(ty, &candidates[0].1, block.span))
+                        } else {
+                            None
+                        };
+                        let direct = self.direct_callee;
+                        self.direct_callee = false;
+                        let closure = self.lower_trailing_closure(block, expected.as_ref());
+                        self.direct_callee = direct;
+                        let actual = self.expression_type(closure).clone();
+                        let mut next = Vec::new();
+                        for (sig, bindings) in candidates.iter() {
+                            if let Some(param) = sig.parameters.get(pos) {
+                                let mut trial = bindings.clone();
+                                infer_type_argument(param, &actual, &mut trial);
+                                let expected_sub = self.substituted_type(param, &trial, block.span);
+                                if expected_sub.accepts_native_argument(&actual) {
+                                    next.push((*sig, trial));
+                                }
+                            }
+                        }
+                        if !next.is_empty() {
+                            candidates = next;
+                        }
+                        lowered_args.push(HirArgument {
+                            label: None,
+                            value: closure,
+                            span: block.span,
+                        });
+                    }
+                    let lowered_args = self.arena.alloc_slice_copy(&lowered_args);
+                    let result_ty = if let Some((sig, bindings)) = candidates.first() {
+                        for (parameter, argument) in sig.parameters.iter().zip(lowered_args) {
+                            let expected = self.substituted_type(parameter, bindings, argument.span);
+                            let actual = self.expression_type(argument.value).clone();
+                            self.check_assignment(&expected, &actual, argument.span);
+                        }
+                        for (param_sym, protocol) in &sig.auto_bounds {
+                            if let Some(bound_ty) = bindings.get(param_sym) {
+                                if let Err(message) = satisfies_auto_protocol(
+                                    bound_ty,
+                                    protocol,
+                                    &self.current_auto_bounds,
+                                ) {
+                                    self.error(message, expression.span);
+                                }
+                            }
+                        }
+                        self.substituted_type(&sig.result, bindings, expression.span)
+                    } else {
+                        self.error(
+                            format!(
+                                "no matching overload accepts {} arguments",
+                                lowered_args.len()
+                            ),
+                            expression.span,
+                        );
+                        ScriptType::Never
+                    };
+                    return self.alloc_expression(
+                        HirExprKind::Call {
+                            type_bindings: &[],
+                            callee,
+                            arguments: lowered_args,
+                            function,
+                        },
+                        result_ty,
+                        expression.span,
+                    );
+                }
                 let (mut expected_parameters, expected_variadic) = match function {
                     ResolvedFunction::Builtin(builtin) => literal_signature
                         .or_else(|| {

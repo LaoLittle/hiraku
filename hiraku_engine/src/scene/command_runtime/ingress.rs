@@ -91,6 +91,7 @@ fn record_replay_response(runtime: &mut ScriptRuntimeState, response: &ScriptRes
 /// canonical paths pass through unchanged, which also repairs older saves that
 /// retained `ui/...` and were restored from a script subdirectory.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn resolve_ui_component_path(
     vfs: &VfsResource,
     current_script: Option<&str>,

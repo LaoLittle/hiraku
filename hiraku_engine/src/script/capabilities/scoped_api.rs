@@ -36,13 +36,14 @@ pub(crate) fn click_skip_scope(call: &BuiltinCall) -> Result<StoryControl, Nativ
 
 pub(crate) fn role_scope(context: &StoryHostContext, call: &BuiltinCall) -> Result<StoryControl, NativeError> {
     let [role, component, action] = call.arguments.as_slice() else {
-        return Err(NativeError::message("ui.withRole requires a role, component and body"));
+        return Err(NativeError::message("ui.withRole requires a role, component function, and body"));
     };
     let role = context.role_codec.ok_or(NativeError::TypeMismatch("UiRole"))?.decode(&role.value)?;
-    let Value::String(component) = &component.value else { return Err(NativeError::TypeMismatch("String")); };
-    Ok(StoryControl::EnterScope { scope: ScopeEntry::Role { role,
-        component: Arc::new(crate::script::ui_contracts::component_path(context.origin.as_deref().unwrap_or(""), component)) },
-        body: body(&action.value)? })
+    let component = context.ui_component(&component.value)?;
+    Ok(StoryControl::EnterScope {
+        scope: ScopeEntry::Role { role, component },
+        body: body(&action.value)?,
+    })
 }
 
 #[hiraku_script::hks_module("story", effect = effect)]
@@ -69,16 +70,15 @@ mod input_api {
 
 #[hiraku_script::hks_module("ui", effect = effect)]
 mod role_api {
-    use crate::script::capabilities::scoped_api::{Arc, BuiltinCall, NativeError, StoryHostContext, Value};
+    use crate::script::capabilities::scoped_api::{BuiltinCall, NativeError, StoryHostContext, Value};
 
     #[hks(name = "set", raw)]
     fn set(context: &mut StoryHostContext, call: &BuiltinCall) -> Result<Value, NativeError> {
         let [role, component] = call.arguments.as_slice() else {
-            return Err(NativeError::message("ui.set requires one role and component"));
+            return Err(NativeError::message("ui.set requires one role and component function"));
         };
         let role = context.role_codec.ok_or(NativeError::TypeMismatch("UiRole"))?.decode(&role.value)?;
-        let Value::String(component) = &component.value else { return Err(NativeError::TypeMismatch("String")); };
-        let component = Arc::new(crate::script::ui_contracts::component_path(context.origin.as_deref().unwrap_or(""), component));
+        let component = context.ui_component(&component.value)?;
         let changes = context.scopes.set_role(context.execution, role, component);
         context.apply_scope_changes(changes);
         Ok(Value::Unit)
@@ -100,12 +100,25 @@ impl StoryHostContext {
 
     pub(crate) fn ui_component(&self, value: &Value) -> Result<Arc<String>, NativeError> {
         match value {
+            Value::Function { .. } => {
+                crate::script::ui_contracts::resolve_ui_function_ref(self.program.as_ref(), value)
+                    .map(Arc::new)
+            }
             Value::String(path) => Ok(Arc::new(crate::script::ui_contracts::component_path(
-                self.origin.as_deref().unwrap_or(""), path))),
+                self.origin.as_deref().unwrap_or(""),
+                path,
+            ))),
             value => {
-                let role = self.role_codec.ok_or(NativeError::TypeMismatch("UiRole"))?.decode(value)?;
-                self.scopes.role(role).cloned()
-                    .ok_or_else(|| NativeError::message(format!("UI role `{}` has no binding", role.as_key())))
+                let role = self
+                    .role_codec
+                    .ok_or(NativeError::TypeMismatch("UiRole"))?
+                    .decode(value)?;
+                self.scopes
+                    .role(role)
+                    .cloned()
+                    .ok_or_else(|| {
+                        NativeError::message(format!("UI role `{}` has no binding", role.as_key()))
+                    })
             }
         }
     }
@@ -173,22 +186,73 @@ impl StoryNativeHost {
 }
 
 
-pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
+pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node: ScriptType) {
     input_api::register_hks(registry).expect("input policy registers once");
     role_api::register_hks(registry).expect("role controls register once");
     let patch = InputPatch::hks_script_type(registry);
     let role = UiRole::hks_script_type(registry);
     let result = ScriptType::TypeParameter(registry.define_type("__scope_result"));
     let body = ScriptType::Callable { parameters: Vec::new(), result: Box::new(result.clone()) };
+    let modal_r = ScriptType::TypeParameter(registry.define_type("__role_modal_R"));
+    let ui_fn_no_args = ScriptType::Callable {
+        parameters: Vec::new(),
+        result: Box::new(ui_node.clone()),
+    };
+    let ui_fn_loading = ScriptType::Callable {
+        parameters: vec![ScriptType::Float],
+        result: Box::new(ui_node.clone()),
+    };
+    let ui_fn_modal = ScriptType::Callable {
+        parameters: vec![ScriptType::Callable {
+            parameters: vec![modal_r],
+            result: Box::new(ScriptType::Unit),
+        }],
+        result: Box::new(ui_node.clone()),
+    };
+    let ui_fn_modal_unit = ScriptType::Callable {
+        parameters: vec![ScriptType::Callable {
+            parameters: Vec::new(),
+            result: Box::new(ScriptType::Unit),
+        }],
+        result: Box::new(ui_node),
+    };
     for (name, parameters, result) in [
         ("story.withInput", vec![patch, body.clone()], result.clone()),
         ("story.withClickSkip", vec![body.clone()], result.clone()),
-        ("ui.set", vec![role.clone(), ScriptType::String], ScriptType::Unit),
-        ("ui.withRole", vec![role, ScriptType::String, body], result),
+        ("ui.set", vec![role.clone(), ui_fn_no_args.clone()], ScriptType::Unit),
+        ("ui.withRole", vec![role.clone(), ui_fn_no_args, body.clone()], result.clone()),
     ] {
         registry.set_signature(hiraku_script::native::stable_builtin_id(name), FunctionSignature {
             receiver: None, parameters, variadic: None, result,
             auto_bounds: Vec::new(),
         }).expect("scope native has a registered signature");
+    }
+    let set_id = hiraku_script::native::stable_builtin_id("ui.set");
+    let with_role_id = hiraku_script::native::stable_builtin_id("ui.withRole");
+    for comp_ty in [ui_fn_loading, ui_fn_modal, ui_fn_modal_unit] {
+        registry
+            .add_overload(
+                set_id,
+                FunctionSignature {
+                    receiver: None,
+                    parameters: vec![role.clone(), comp_ty.clone()],
+                    variadic: None,
+                    result: ScriptType::Unit,
+                    auto_bounds: Vec::new(),
+                },
+            )
+            .expect("ui.set overload");
+        registry
+            .add_overload(
+                with_role_id,
+                FunctionSignature {
+                    receiver: None,
+                    parameters: vec![role.clone(), comp_ty, body.clone()],
+                    variadic: None,
+                    result: result.clone(),
+                    auto_bounds: Vec::new(),
+                },
+            )
+            .expect("ui.withRole overload");
     }
 }

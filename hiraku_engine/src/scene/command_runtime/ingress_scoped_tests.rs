@@ -20,18 +20,14 @@ fn prepare_ui(mut pending: ResMut<PendingScriptCommands>, mut runtime: ResMut<Sc
 }
 
 const PERMANENT_UI: &str = r#"
-    import ui.widgets.*
-    type Result = Unit
-    @ui global fn main(args: .{}) -> UiNode {
-        canvas { text("Permanent menu") }
+    global fn main(close: Fn() -> Unit) -> UiNode {
+        canvas { text("Permanent menu") }.onBack { close() }
     }
 "#;
 
 const TEMPORARY_UI: &str = r#"
-    import ui.widgets.*
-    type Result = Unit
-    @ui global fn main(args: .{}) -> UiNode {
-        canvas { text("Temporary menu") }
+    global fn main(close: Fn() -> Unit) -> UiNode {
+        canvas { text("Temporary menu") }.onBack { close() }
     }
 "#;
 
@@ -133,66 +129,66 @@ fn typed_role_set_and_scope_exit_change_the_live_modal_component() {
     if !isolated("typed_role_set_and_scope_exit_change_the_live_modal_component") { return; }
     let story = r#"
         global var finished = false
-        ui.set(.menu, "permanent.ui.hks")
-        ui.open(.menu, .{})
-        ui.withRole(.menu, "temporary.ui.hks") {
-            ui.open(.menu, .{})
+        ui.set(.menu, @permanent.main)
+        ui.open(.menu)
+        ui.withRole(.menu, @temporary.main) {
+            ui.open(.menu)
             ()
         }
-        ui.open(.menu, .{})
+        ui.open(.menu)
         finished = true
     "#;
     let mut fixture = LiveProject::new("main.hks", &[
         ("main.hks", story),
-        ("permanent.ui.hks", PERMANENT_UI),
-        ("temporary.ui.hks", TEMPORARY_UI),
+        ("permanent.hks", PERMANENT_UI),
+        ("temporary.hks", TEMPORARY_UI),
     ]);
 
     fixture.app.update();
-    assert_eq!(fixture.runtime().ui_registry.get("menu").map(String::as_str), Some("permanent.ui.hks"));
-    let first = fixture.take_screen("permanent.ui.hks", "Permanent menu");
+    assert_eq!(fixture.runtime().ui_registry.get("menu").map(String::as_str), Some("permanent::main"));
+    let first = fixture.take_screen("permanent::main", "Permanent menu");
     fixture.close_screen(first);
 
-    assert_eq!(fixture.runtime().ui_registry.get("menu").map(String::as_str), Some("temporary.ui.hks"));
-    let scoped = fixture.take_screen("temporary.ui.hks", "Temporary menu");
+    assert_eq!(fixture.runtime().ui_registry.get("menu").map(String::as_str), Some("temporary::main"));
+    let scoped = fixture.take_screen("temporary::main", "Temporary menu");
     fixture.close_screen(scoped);
 
-    assert_eq!(fixture.runtime().ui_registry.get("menu").map(String::as_str), Some("permanent.ui.hks"));
-    let restored = fixture.take_screen("permanent.ui.hks", "Permanent menu");
+    assert_eq!(fixture.runtime().ui_registry.get("menu").map(String::as_str), Some("permanent::main"));
+    let restored = fixture.take_screen("permanent::main", "Permanent menu");
     fixture.close_screen(restored);
     assert_eq!(fixture.runtime().failure(), None);
     assert_eq!(fixture.runtime().pending_request(), None);
-    assert_eq!(fixture.runtime().story().unwrap().export_global("finished").unwrap(), Some(hiraku_script::Value::Bool(true)));
-    assert_eq!(fixture.runtime().ui_registry.get("menu").map(String::as_str), Some("permanent.ui.hks"));
+    assert_eq!(fixture.runtime().story().unwrap().export_global("main.finished").unwrap(), Some(hiraku_script::Value::Bool(true)));
+    assert_eq!(fixture.runtime().ui_registry.get("menu").map(String::as_str), Some("permanent::main"));
 }
 
 #[test]
 fn terminal_scope_failure_restores_existing_and_absent_live_bindings() {
     if !isolated("terminal_scope_failure_restores_existing_and_absent_live_bindings") { return; }
     for baseline in [false, true] {
-        let setup = if baseline { "ui.set(.menu, \"permanent.ui.hks\")" } else { "" };
+        let setup = if baseline { "ui.set(.menu, @permanent.main)" } else { "" };
         let story = format!(r#"
             {setup}
-            ui.withRole(.menu, "temporary.ui.hks") {{
-                ui.open(.menu, .{{}})
+            ui.withRole(.menu, @temporary.main) {{
+                ui.open(.menu)
                 panic("scoped menu failed")
             }}
         "#);
         let mut fixture = LiveProject::new("main.hks", &[
             ("main.hks", &story),
-            ("permanent.ui.hks", PERMANENT_UI),
-            ("temporary.ui.hks", TEMPORARY_UI),
+            ("permanent.hks", PERMANENT_UI),
+            ("temporary.hks", TEMPORARY_UI),
         ]);
 
         fixture.app.update();
-        assert_eq!(fixture.runtime().ui_registry.get("menu").map(String::as_str), Some("temporary.ui.hks"));
-        let request = fixture.take_screen("temporary.ui.hks", "Temporary menu");
+        assert_eq!(fixture.runtime().ui_registry.get("menu").map(String::as_str), Some("temporary::main"));
+        let request = fixture.take_screen("temporary::main", "Temporary menu");
         fixture.close_screen(request);
 
         assert!(fixture.runtime().failure().is_some_and(|error| error.contains("scoped menu failed")));
         assert_eq!(
             fixture.runtime().ui_registry.get("menu").map(String::as_str),
-            baseline.then_some("permanent.ui.hks"),
+            baseline.then_some("permanent::main"),
             "terminal cleanup must not retain a temporary role or manufacture an absent base binding",
         );
         assert_eq!(fixture.runtime().pending_ui_screen, None);
@@ -204,33 +200,28 @@ fn terminal_scope_failure_restores_existing_and_absent_live_bindings() {
 fn library_ui_open_renders_the_definition_neighbor_not_the_story_neighbor() {
     if !isolated("library_ui_open_renders_the_definition_neighbor_not_the_story_neighbor") { return; }
     const HELPER_UI: &str = r#"
-        import ui.widgets.*
-        type Result = Unit
-        @ui global fn main(args: .{}) -> UiNode {
-            canvas { text("Library neighbor") }
+        global fn main(close: Fn() -> Unit) -> UiNode {
+            canvas { text("Library neighbor") }.onBack { close() }
         }
     "#;
     const CALLER_UI: &str = r#"
-        import ui.widgets.*
-        type Result = Unit
-        @ui global fn main(args: .{}) -> UiNode {
-            canvas { text("Wrong story neighbor") }
+        global fn main(close: Fn() -> Unit) -> UiNode {
+            canvas { text("Wrong story neighbor") }.onBack { close() }
         }
     "#;
     let mut fixture = LiveProject::new("stories/main.hks", &[
-        ("stories/main.hks", "import menus.*\nshowMenu()"),
+        ("stories/main.hks", "let .{ showMenu } = @root.library.menus\nshowMenu()"),
         ("library/menus.hks", r#"
-            module menus
             global fn showMenu() -> Unit {
-                ui.open("panel.ui.hks", .{})
+                ui.open(@panel.main)
             }
         "#),
-        ("library/panel.ui.hks", HELPER_UI),
-        ("stories/panel.ui.hks", CALLER_UI),
+        ("library/panel.hks", HELPER_UI),
+        ("stories/panel.hks", CALLER_UI),
     ]);
 
     fixture.app.update();
-    let request = fixture.take_screen("library/panel.ui.hks", "Library neighbor");
+    let request = fixture.take_screen("library.panel::main", "Library neighbor");
     fixture.close_screen(request);
     assert_eq!(fixture.runtime().failure(), None);
     assert_eq!(fixture.runtime().pending_request(), None);
@@ -242,10 +233,8 @@ fn loaded_line_appears_without_input_or_advancing_the_story() {
     use crate::scene::{screen_ui, UiFonts, UiStyle};
     use crate::script::story::{ScriptBootstrap, start_story_runtime};
     let mut fixture = LiveProject::new("main.hks", &[
-        ("main.hks", "ui.set(.dialogue, \"printer.ui.hks\")\n\"Saved line\"\n\"Next line\""),
-        ("printer.ui.hks", r#"import ui.widgets.*
-            type Result = Unit
-            @ui global fn main(args: .{}) -> UiNode {
+        ("main.hks", "ui.set(.dialogue, @printer.main)\n\"Saved line\"\n\"Next line\""),
+        ("printer.hks", r#"            global fn main() -> UiNode {
                 canvas { if dialogue.visible { text(dialogue.text).reveal(dialogue.revealedCharacters) } }
             }"#),
     ]);
@@ -256,7 +245,7 @@ fn loaded_line_appears_without_input_or_advancing_the_story() {
         StoryRuntimeEvent::Wait(crate::script::capabilities::StoryWait::DialogueAdvance)) {}
     let mut save = crate::state::SaveGameData {
         resume_script: "main.hks".into(), vm_snapshot: Some(story.snapshot().unwrap()),
-        ui_registry: BTreeMap::from([("dialogue".into(), "printer.ui.hks".into())]),
+        ui_registry: BTreeMap::from([("dialogue".into(), "printer::main".into())]),
         ..Default::default()
     };
     save.scene.printer_visible = true;

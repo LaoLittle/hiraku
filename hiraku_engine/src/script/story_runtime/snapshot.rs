@@ -298,6 +298,7 @@ impl StoryRuntime {
             .collect();
         let mut host = StoryNativeHost::restore(snapshot.host);
         host.set_symbols(execution.canonical_symbols().clone());
+        host.set_program(execution.linked_program().clone());
         host.validate_scopes(execution.scope_tokens())
             .map_err(StoryRuntimeError::InvalidSnapshot)?;
         let mut runtime = Self {
@@ -374,6 +375,7 @@ impl StoryRuntime {
             .inherit_execution_counter(&previous.execution);
         std::mem::swap(&mut self.host, &mut previous.host);
         self.host.set_symbols(self.execution.canonical_symbols().clone());
+        self.host.set_program(self.execution.linked_program().clone());
         self.host.discard_builders();
         self.host.cancel_scopes(None);
         if reset_presentation {

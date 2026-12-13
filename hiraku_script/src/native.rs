@@ -57,6 +57,7 @@ pub struct NativeRegistry<C> {
     raw_functions: BTreeMap<BuiltinId, Box<RawNativeThunk<C>>>,
     symbols: SymbolInterner,
     signatures: BTreeMap<BuiltinId, FunctionSignature>,
+    overloads: BTreeMap<BuiltinId, Vec<FunctionSignature>>,
     enum_argument_checks: BTreeMap<BuiltinId, EnumArgumentChecks>,
     static_members: Vec<StaticMember>,
     globals: BTreeMap<String, crate::ScriptType>,
@@ -87,6 +88,7 @@ impl<C> NativeRegistry<C> {
             raw_functions: BTreeMap::new(),
             symbols: SymbolInterner::new(),
             signatures: BTreeMap::new(),
+            overloads: BTreeMap::new(),
             static_members: Vec::new(),
             enum_argument_checks: BTreeMap::new(),
             globals: BTreeMap::new(),
@@ -398,6 +400,20 @@ impl<C> NativeRegistry<C> {
             );
         }
         self.signatures.insert(builtin, signature);
+    }
+
+    pub fn add_overload(
+        &mut self,
+        builtin: BuiltinId,
+        signature: FunctionSignature,
+    ) -> Result<(), RegistrationError> {
+        if !self.functions.contains_key(&builtin) && !self.raw_functions.contains_key(&builtin) {
+            return Err(RegistrationError::UnknownBuiltin(builtin));
+        }
+        // Overloaded raw builtins decode their own variant arguments.
+        self.enum_argument_checks.remove(&builtin);
+        self.overloads.entry(builtin).or_default().push(signature);
+        Ok(())
     }
 
     pub fn set_signature_for(
@@ -833,6 +849,7 @@ impl<C> NativeRegistry<C> {
             self.migration_hints.clone(),
         )
         .with_selector_migration_hints(self.selector_migration_hints.clone())
+        .with_overloads(self.overloads.clone())
     }
 
     pub fn call(&self, context: &mut C, call: &BuiltinCall) -> NativeResult {

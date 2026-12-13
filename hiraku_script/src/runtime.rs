@@ -322,6 +322,8 @@ pub struct BuiltinManifest {
     #[serde(default, with = "shared_manifest_entries")]
     literal_contracts: Arc<BTreeMap<BuiltinId, LiteralContracts>>,
     #[serde(default, with = "shared_manifest_entries")]
+    overloads: Arc<BTreeMap<BuiltinId, Vec<FunctionSignature>>>,
+    #[serde(default, with = "shared_manifest_entries")]
     foreign_nominals: Arc<BTreeMap<SymbolId, ScriptType>>,
     #[serde(default)]
     foreign_origins: Arc<BTreeMap<String, crate::contract::NominalOrigin>>,
@@ -374,6 +376,7 @@ impl BuiltinManifest {
             migration_hints: BTreeMap::new(),
             selector_migration_hints: BTreeMap::new(),
             literal_contracts: Arc::default(),
+            overloads: Arc::default(),
             foreign_nominals: Arc::default(),
             foreign_origins: Arc::default(),
             native_enums: Arc::default(),
@@ -382,6 +385,29 @@ impl BuiltinManifest {
         };
         value.rehash();
         value
+    }
+
+    pub fn add_overload(&mut self, builtin: BuiltinId, signature: FunctionSignature) {
+        Arc::make_mut(&mut self.overloads)
+            .entry(builtin)
+            .or_default()
+            .push(signature);
+        self.refresh_native_enums();
+        self.rehash();
+    }
+
+    pub fn with_overloads(
+        mut self,
+        overloads: BTreeMap<BuiltinId, Vec<FunctionSignature>>,
+    ) -> Self {
+        self.overloads = Arc::new(overloads);
+        self.refresh_native_enums();
+        self.rehash();
+        self
+    }
+
+    pub fn overloads(&self, builtin: BuiltinId) -> Option<&[FunctionSignature]> {
+        self.overloads.get(&builtin).map(Vec::as_slice)
     }
 
     /// Require an exact host-supplied signature for a string-literal argument.
@@ -646,7 +672,16 @@ impl BuiltinManifest {
             .values()
             .flat_map(|entry| entry.callers.values())
             .flat_map(|literals| literals.values().map(AsRef::as_ref));
-        for signature in self.signatures.values().chain(literal_signatures) {
+        let overload_signatures = self
+            .overloads
+            .values()
+            .flat_map(|list| list.iter());
+        for signature in self
+            .signatures
+            .values()
+            .chain(literal_signatures)
+            .chain(overload_signatures)
+        {
             for ty in signature
                 .receiver
                 .iter()
@@ -909,6 +944,12 @@ impl BuiltinManifest {
                 .iter()
                 .map(|(name, ty)| (name.clone(), map_type(ty)))
                 .collect(),
+            overloads: Arc::new(
+                self.overloads
+                    .iter()
+                    .map(|(id, list)| (*id, list.iter().map(&map_signature).collect()))
+                    .collect(),
+            ),
             literal_contracts: Arc::new(
                 self.literal_contracts
                     .iter()
@@ -1138,7 +1179,12 @@ impl BuiltinManifest {
                 hash = hash_byte(hash, byte);
             }
         }
-        for byte in format!("{:?}{:?}", self.literal_contracts, self.foreign_nominals).bytes() {
+        for byte in format!(
+            "{:?}{:?}{:?}",
+            self.literal_contracts, self.overloads, self.foreign_nominals
+        )
+        .bytes()
+        {
             hash = hash_byte(hash, byte);
         }
         self.hash = hash;

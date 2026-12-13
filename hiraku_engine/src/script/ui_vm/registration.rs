@@ -590,6 +590,21 @@ mod native_ui {
         Ok(node)
     }
 
+    #[hks(name = "dismissible", receiver)]
+    fn dismissible(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let draft = context.node_mut(node)?;
+        if !matches!(draft.kind, UiDraftKind::Screen) {
+            return Err(NativeError::message(
+                "dismissible requires a screen or canvas",
+            ));
+        }
+        draft.dismissible = true;
+        Ok(node)
+    }
+
     #[hks(name = "onTwoFingerTap", receiver, effect = event_handler)]
     fn on_two_finger_tap(
         context: &mut UiVmContext,
@@ -767,6 +782,28 @@ mod native_ui {
         };
         Ok(context
             .insert(UiDraft::new(UiDraftKind::Button(value), Some(content)))
+            .into_hks_value())
+    }
+
+    #[hks(name = "__uiCloseRaw", raw)]
+    fn close_raw(
+        context: &mut UiVmContext,
+        call: &hiraku_script::BuiltinCall,
+    ) -> Result<Value, NativeError> {
+        if !context.in_callback {
+            return Err(NativeError::message(
+                "modal close callback can only be called inside an event callback (such as .onClick), not during UI render",
+            ));
+        }
+        let value = call
+            .arguments
+            .first()
+            .map(|arg| &arg.value)
+            .unwrap_or(&Value::Unit);
+        let payload = crate::script::ui::UiPayload::encode(value, &context.symbols)
+            .map_err(NativeError::message)?;
+        Ok(context
+            .insert_effect(crate::ui::UiEffect::CloseUi { value: payload })
             .into_hks_value())
     }
 
@@ -1573,20 +1610,25 @@ mod ui_actions {
         context: &mut UiVmContext,
         call: &hiraku_script::BuiltinCall,
     ) -> Result<Value, NativeError> {
+        if !context.in_callback {
+            return Err(NativeError::message(
+                "ui.open can only be called inside an event callback (such as .onClick), not during UI render",
+            ));
+        }
         let Some(first) = call.arguments.first() else {
             return Err(NativeError::message(
-                "ui.open requires a role or component path",
+                "ui.open requires a component function or role",
             ));
         };
-        let target = UiTarget::decode(&first.value, context.role_codec)?;
+        if call.arguments.len() > 2 {
+            return Err(NativeError::message(
+                "ui.open accepts at most one component and one props argument",
+            ));
+        }
+        let target =
+            UiTarget::decode_with_program(&first.value, context.role_codec, context.program.as_ref())?;
         if matches!(&target, UiTarget::Component(path) if path.trim().is_empty()) {
             return Err(NativeError::message("UI component must not be empty"));
-        }
-        if !matches!(call.arguments.as_slice(), [_, argument] if matches!(&argument.value, Value::Map(_)))
-        {
-            return Err(NativeError::message(
-                "ui.open requires one structural record argument",
-            ));
         }
         let origin = if matches!(&target, UiTarget::Component(_)) {
             context
@@ -1613,6 +1655,55 @@ mod ui_actions {
             })
             .into_hks_value())
     }
+
+    #[hks(name = "state", raw, effect = query)]
+    fn local_state(
+        context: &mut UiVmContext,
+        call: &hiraku_script::BuiltinCall,
+    ) -> Result<Value, NativeError> {
+        let [key_arg, init_arg] = call.arguments.as_slice() else {
+            return Err(NativeError::message(
+                "ui.state requires a key string and an initial value",
+            ));
+        };
+        let Value::String(key) = &key_arg.value else {
+            return Err(NativeError::TypeMismatch("String"));
+        };
+        let storage_key = format!("__ui_state.{key}");
+        if let Some(existing) = context.local_globals.get(&storage_key) {
+            Ok(existing.clone())
+        } else {
+            context
+                .local_globals
+                .insert(storage_key, init_arg.value.clone());
+            Ok(init_arg.value.clone())
+        }
+    }
+
+    #[hks(name = "setState", raw)]
+    fn set_local_state(
+        context: &mut UiVmContext,
+        call: &hiraku_script::BuiltinCall,
+    ) -> Result<Value, NativeError> {
+        if !context.in_callback {
+            return Err(NativeError::message(
+                "ui.setState can only be called inside an event callback (such as .onClick), not during UI render",
+            ));
+        }
+        let [key_arg, value_arg] = call.arguments.as_slice() else {
+            return Err(NativeError::message(
+                "ui.setState requires a key string and a value",
+            ));
+        };
+        let Value::String(key) = &key_arg.value else {
+            return Err(NativeError::TypeMismatch("String"));
+        };
+        let storage_key = format!("__ui_state.{key}");
+        context
+            .local_globals
+            .insert(storage_key, value_arg.value.clone());
+        Ok(Value::Unit)
+    }
 }
 
 fn close_ui(
@@ -1632,28 +1723,17 @@ fn ui_result(
     call: &hiraku_script::BuiltinCall,
     complete: bool,
 ) -> Result<Value, NativeError> {
-    let [argument] = call.arguments.as_slice() else {
+    if !context.in_callback {
         return Err(NativeError::message(
-            "ui.close/result requires exactly one value; use () for a Unit result",
-        ));
-    };
-    let expected = context
-        .manifest
-        .as_ref()
-        .and_then(|manifest| manifest.signature(call.builtin))
-        .and_then(|signature| match signature.parameters.as_slice() {
-            [expected] if signature.variadic.is_none() => Some(expected),
-            _ => None,
-        })
-        .ok_or_else(|| NativeError::message("UI result has no declared component contract"))?;
-    if !hiraku_script::vm::exported_value_matches(&argument.value, expected)
-        .map_err(|error| NativeError::message(error.to_string()))?
-    {
-        return Err(NativeError::message(
-            "UI result does not match the component's declared Result",
+            "ui.close can only be called inside an event callback (such as .onClick), not during UI render",
         ));
     }
-    let value = crate::script::ui::UiPayload::encode(&argument.value, &context.symbols)
+    let argument = call
+        .arguments
+        .first()
+        .map(|arg| &arg.value)
+        .unwrap_or(&Value::Unit);
+    let value = crate::script::ui::UiPayload::encode(argument, &context.symbols)
         .map_err(NativeError::message)?;
     Ok(context
         .insert_effect(if complete {
@@ -2115,7 +2195,7 @@ mod story_actions {
     #[hks(name = "goto", effect = control)]
     fn native_goto_story(
         context: &mut UiVmContext,
-        _path: String,
+        _target: hiraku_script::native::ModuleValue,
         _options: Option<NavigationOptions>,
     ) -> Result<hiraku_script::native::Never, NativeError> {
         let _ = context;
@@ -2379,21 +2459,173 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
     font_queries::register_hks(&mut registry).expect("font UI API registers once");
     application_actions::register_hks(&mut registry).expect("application UI actions register once");
     profile_api::register_hks(&mut registry).expect("profile API must register once");
+    let ui_node_ty = ScriptType::Named(ui_node);
+    let ui_open_id = hiraku_script::native::stable_builtin_id("ui.open");
+    let open_r_sym = registry.define_type("__ui_vm_open_R");
+    let open_p_sym = registry.define_type("__ui_vm_open_P");
+    let open_r = ScriptType::TypeParameter(open_r_sym);
+    let open_p = ScriptType::TypeParameter(open_p_sym);
     registry
         .set_signature(
-            hiraku_script::native::stable_builtin_id("ui.open"),
+            ui_open_id,
             hiraku_script::FunctionSignature {
                 receiver: None,
-                parameters: vec![
-                    ScriptType::Union(vec![ScriptType::String, role]),
-                    ScriptType::Record(BTreeMap::new()),
-                ],
+                parameters: vec![ScriptType::Callable {
+                    parameters: vec![ScriptType::Callable {
+                        parameters: vec![open_r.clone()],
+                        result: Box::new(ScriptType::Unit),
+                    }],
+                    result: Box::new(ui_node_ty.clone()),
+                }],
                 variadic: None,
                 result: ScriptType::Named(ui_effect),
                 auto_bounds: Vec::new(),
             },
         )
-        .expect("UI open primitive is registered");
+        .expect("UI open primary signature");
+    registry
+        .add_overload(
+            ui_open_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![ScriptType::Callable {
+                    parameters: vec![ScriptType::Callable {
+                        parameters: Vec::new(),
+                        result: Box::new(ScriptType::Unit),
+                    }],
+                    result: Box::new(ui_node_ty.clone()),
+                }],
+                variadic: None,
+                result: ScriptType::Named(ui_effect),
+                auto_bounds: Vec::new(),
+            },
+        )
+        .expect("UI open unit-close overload");
+    registry
+        .add_overload(
+            ui_open_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![
+                    ScriptType::Callable {
+                        parameters: vec![
+                            open_p.clone(),
+                            ScriptType::Callable {
+                                parameters: vec![open_r],
+                                result: Box::new(ScriptType::Unit),
+                            },
+                        ],
+                        result: Box::new(ui_node_ty.clone()),
+                    },
+                    open_p.clone(),
+                ],
+                variadic: None,
+                result: ScriptType::Named(ui_effect),
+                auto_bounds: vec![
+                    (open_p_sym, "Serialize".into()),
+                    (open_p_sym, "Deserialize".into()),
+                ],
+            },
+        )
+        .expect("UI open props+result overload");
+    registry
+        .add_overload(
+            ui_open_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![
+                    ScriptType::Callable {
+                        parameters: vec![
+                            open_p.clone(),
+                            ScriptType::Callable {
+                                parameters: Vec::new(),
+                                result: Box::new(ScriptType::Unit),
+                            },
+                        ],
+                        result: Box::new(ui_node_ty),
+                    },
+                    open_p.clone(),
+                ],
+                variadic: None,
+                result: ScriptType::Named(ui_effect),
+                auto_bounds: vec![
+                    (open_p_sym, "Serialize".into()),
+                    (open_p_sym, "Deserialize".into()),
+                ],
+            },
+        )
+        .expect("UI open props+unit-close overload");
+    registry
+        .add_overload(
+            ui_open_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![role.clone()],
+                variadic: None,
+                result: ScriptType::Named(ui_effect),
+                auto_bounds: Vec::new(),
+            },
+        )
+        .expect("UI open role overload");
+    registry
+        .add_overload(
+            ui_open_id,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![role, open_p],
+                variadic: None,
+                result: ScriptType::Named(ui_effect),
+                auto_bounds: vec![
+                    (open_p_sym, "Serialize".into()),
+                    (open_p_sym, "Deserialize".into()),
+                ],
+            },
+        )
+        .expect("UI open role+props overload");
+    let state_t_sym = registry.define_type("__ui_state_T");
+    let state_t = ScriptType::TypeParameter(state_t_sym);
+    registry
+        .set_signature(
+            hiraku_script::native::stable_builtin_id("ui.state"),
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![ScriptType::String, state_t.clone()],
+                variadic: None,
+                result: state_t.clone(),
+                auto_bounds: vec![
+                    (state_t_sym, "Serialize".into()),
+                    (state_t_sym, "Deserialize".into()),
+                ],
+            },
+        )
+        .expect("ui.state signature");
+    registry
+        .set_signature(
+            hiraku_script::native::stable_builtin_id("ui.setState"),
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![ScriptType::String, state_t],
+                variadic: None,
+                result: ScriptType::Unit,
+                auto_bounds: vec![
+                    (state_t_sym, "Serialize".into()),
+                    (state_t_sym, "Deserialize".into()),
+                ],
+            },
+        )
+        .expect("ui.setState signature");
+    registry
+        .set_signature(
+            hiraku_script::native::stable_builtin_id("__uiCloseRaw"),
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![ScriptType::Any],
+                variadic: None,
+                result: ScriptType::Named(ui_effect),
+                auto_bounds: Vec::new(),
+            },
+        )
+        .expect("__uiCloseRaw signature");
     super::display::register(&mut registry);
     for (name, handler) in [
         (

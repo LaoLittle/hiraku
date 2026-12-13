@@ -225,13 +225,22 @@ fn until(app: &mut App, wakes: &mpsc::Receiver<()>, done: impl Fn(&World) -> boo
 }
 
 fn global(app: &App, name: &str) -> Value {
-    app.world()
+    let story = app
+        .world()
         .resource::<ScriptRuntimeState>()
         .retained_story()
+        .unwrap();
+    if let Some(value) = story.export_global(name).unwrap() {
+        return value;
+    }
+    let suffix = format!(".{name}");
+    story
+        .export_globals()
         .unwrap()
-        .export_global(name)
-        .unwrap()
-        .unwrap()
+        .into_iter()
+        .find(|(k, _)| k.ends_with(&suffix))
+        .map(|(_, v)| v)
+        .unwrap_or_else(|| panic!("global `{name}` missing"))
 }
 
 #[test]
@@ -250,9 +259,8 @@ fn cold_profile_and_every_write_suspend_the_exact_story_without_replaying_its_pr
         ),
     ])));
     let code = crate::script::project::compile_story_fixture(
-        "profile-io.hks",
+        "profile_io.hks",
         r#"
-        import profile
         global var runs = 0
         global var value = 0
         global var after = false
@@ -355,9 +363,8 @@ fn cold_profile_and_every_write_suspend_the_exact_story_without_replaying_its_pr
     workspace.profile.invalidate_cache();
     hiraku_storage::set_runtime_waker(None);
     let code = crate::script::project::compile_story_fixture(
-        "poll-profile.hks",
+        "poll_profile.hks",
         r#"
-        import profile
         global var prefix = 0
         global var after = false
         prefix += 1
@@ -470,7 +477,7 @@ fn each_cold_slot_query_uses_io_and_its_hot_story_successor_needs_no_executor() 
         ("problem", Value::Optional(None)),
     ] {
         let code = crate::script::story::compile_story_bytecode(
-            "slot-query.hks",
+            "slot_query.hks",
             &format!(
                 r#"
             global var attempts = 0
@@ -541,7 +548,6 @@ fn replaced_story_cannot_consume_old_completion_but_started_profile_write_still_
     let code = crate::script::project::compile_story_fixture(
         "old.hks",
         r#"
-        import profile
         global var marker = 1
         profile.write("counter", 9)
         marker = 99
@@ -602,10 +608,9 @@ fn profile_continuations_keep_main_seq_par_save_boundaries_and_replay_skips_dura
         futures_lite::future::block_on(hiraku_storage::wait_for_durability()).unwrap();
         let slot = format!("checkpoint-{index}");
         let code = crate::script::project::compile_story_fixture(
-            "save-profile.hks",
+            "save_profile.hks",
             &format!(
                 r#"
-            import profile
             global var before = 0
             global var after = false
             log("prefix")
@@ -708,11 +713,11 @@ fn profile_continuations_keep_main_seq_par_save_boundaries_and_replay_skips_dura
                 }
             }
             assert_eq!(
-                runtime.export_global("before").unwrap(),
+                runtime.export_global("save_profile.before").unwrap(),
                 Some(Value::Int(41))
             );
             assert_eq!(
-                runtime.export_global("after").unwrap(),
+                runtime.export_global("save_profile.after").unwrap(),
                 Some(Value::Bool(true))
             );
             assert_eq!(logs.last().map(String::as_str), Some("joined"));
@@ -724,9 +729,8 @@ fn profile_continuations_keep_main_seq_par_save_boundaries_and_replay_skips_dura
     // Both real save receipts become ready before either continuation gets a
     // frame. Suspending one profile writer must retain the other completion.
     let code = crate::script::project::compile_story_fixture(
-        "concurrent-profile.hks",
+        "concurrent_profile.hks",
         r#"
-        import profile
         global var left = 0
         global var right = 0
         let first = seq {
@@ -830,7 +834,6 @@ fn cold_profile_errors_fail_once_without_fabricated_values_and_explicit_replacem
     let code = crate::script::project::compile_story_fixture(
         "corrupt.hks",
         r#"
-        import profile
         global var prefix = 0
         global var after = false
         prefix += 1
@@ -866,7 +869,7 @@ fn cold_profile_errors_fail_once_without_fabricated_values_and_explicit_replacem
     workspace.profile.invalidate_cache();
     let replacement = crate::script::project::compile_story_fixture(
         "recover.hks",
-        "import profile\nglobal var result: Int = profile.read(\"counter\") ?: default()\nlog(\"recovered\")",
+        "global var result: Int = profile.read(\"counter\") ?: default()\nlog(\"recovered\")",
         &[],
     )
     .unwrap();

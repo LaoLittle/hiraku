@@ -4,8 +4,8 @@ use super::*;
 fn waiting_story() -> StoryRuntime {
     let code = crate::script::story::compile_story_fixture(
         "alice.hks",
-        "ui.open(\"ui/waiting.ui.hks\", .{})",
-        &[("ui/waiting.ui.hks", crate::script::story::UNIT_UI_FIXTURE)],
+        "ui.open(@ui.waiting.main)",
+        &[("ui/waiting.hks", crate::script::story::UNIT_UI_FIXTURE)],
     )
     .unwrap();
     let mut story = StoryRuntime::new(code).unwrap();
@@ -30,16 +30,16 @@ fn persistent_overlay_identity_includes_component_and_arguments() {
     runtime.mounted_ui_overlays.insert(
         "alice".into(),
         MountedUiOverlay {
-            component: "alice.ui.hks".into(),
+            component: "alice.hks".into(),
             arguments: arguments.clone(),
         },
     );
-    assert!(runtime.overlay_matches("alice", "alice.ui.hks", &arguments));
-    assert!(!runtime.overlay_matches("alice", "bob.ui.hks", &arguments));
+    assert!(runtime.overlay_matches("alice", "alice.hks", &arguments));
+    assert!(!runtime.overlay_matches("alice", "bob.hks", &arguments));
     assert!(
         !runtime.overlay_matches(
             "alice",
-            "alice.ui.hks",
+            "alice.hks",
             &[
                 crate::script::ui::UiPayload::from_stored(&StoredValue::Map(BTreeMap::from([(
                     "count".into(),

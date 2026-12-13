@@ -1,9 +1,12 @@
 //! Story entry points share a statically checked set of script modules.
-use super::{capabilities::story_manifest, execution_runtime::ExecutionRuntimeError};
+use super::{
+    capabilities::story_manifest, execution_runtime::ExecutionRuntimeError,
+    ui_contracts::{UiRoleSignaturePass, is_ui_module_source, story_stub_for_ui_module},
+};
 use hiraku_script::{Bytecode, LinkedProgram, ModuleId, ScriptSource};
 
-mod index;
 mod catalog;
+mod index;
 pub(crate) use catalog::{
     ProjectCatalogs, compile_full_story_program, compile_story_program,
     compile_story_program_beside, compile_story_program_detailed, project_sources,
@@ -27,10 +30,11 @@ impl From<Bytecode> for StoryProgram {
 
 impl StoryProgram {
     pub(crate) fn for_path(&self, path: &str) -> Option<Self> {
-        let Self::Project { program, entry } = self else { return None };
+        let Self::Project { program, entry } = self else {
+            return None;
+        };
         let module = program.modules.get(entry.0 as usize)?;
-        (module.name.is_none() && module.bytecode.debug.source.as_ref()?.path == path)
-            .then(|| self.clone())
+        (module.bytecode.debug.source.as_ref()?.path == path).then(|| self.clone())
     }
 
     pub(super) fn link(self) -> Result<(LinkedProgram, ModuleId), ExecutionRuntimeError> {
@@ -54,11 +58,10 @@ impl StoryProgram {
                 ))
             }
             Self::Project { program, entry } => {
-                let module = program.modules.get(entry.0 as usize)
+                program
+                    .modules
+                    .get(entry.0 as usize)
                     .ok_or(hiraku_script::VmError::ProgramFingerprintMismatch)?;
-                if let Some(name) = &module.name {
-                    return Err(ExecutionRuntimeError::LibraryEntry(name.clone()));
-                }
                 Ok((program, entry))
             }
         }
@@ -70,14 +73,16 @@ fn compile_sources(sources: Vec<ScriptSource>, entry: &str) -> Result<StoryProgr
     story_entry(&project, entry)
 }
 
-fn story_entry(project: &hiraku_script::CompiledProject, entry: &str) -> Result<StoryProgram, String> {
-    let entry = *project
+fn story_entry(
+    project: &hiraku_script::CompiledProject,
+    entry: &str,
+) -> Result<StoryProgram, String> {
+    let entry = project
         .paths
         .get(entry)
+        .or_else(|| project.modules.get(entry))
+        .copied()
         .ok_or_else(|| format!("story entry `{entry}` is missing"))?;
-    if let Some(name) = &project.program.modules[entry.0 as usize].name {
-        return Err(format!("library module `{name}` cannot be a story entry or navigation target"));
-    }
     Ok(StoryProgram::Project {
         program: project.program.clone(),
         entry,
@@ -96,10 +101,19 @@ pub(crate) enum Widening {
 
 impl Widening {
     pub(crate) fn next(stage: Option<Self>) -> Option<Self> {
-        match stage { None => Some(Self::Libraries), Some(Self::Libraries) => Some(Self::Full), Some(Self::Full) => None }
+        match stage {
+            None => Some(Self::Libraries),
+            Some(Self::Libraries) => Some(Self::Full),
+            Some(Self::Full) => None,
+        }
     }
 
-    pub(crate) fn compile(self, vfs: &crate::vfs::HdpVfs, target: &str, libraries: &[String]) -> Result<StoryProgram, String> {
+    pub(crate) fn compile(
+        self,
+        vfs: &crate::vfs::HdpVfs,
+        target: &str,
+        libraries: &[String],
+    ) -> Result<StoryProgram, String> {
         match self {
             Self::Libraries => compile_story_program_beside(vfs, target, libraries),
             Self::Full => compile_full_story_program(vfs, target),
@@ -109,19 +123,27 @@ impl Widening {
 
 #[cfg(test)]
 pub(crate) const UNIT_UI_FIXTURE: &str = r#"
-    import ui.widgets.*
-    type Result = Unit
-    @ui global fn main(args: .{}) -> UiNode {
-        canvas { button { text("Continue") }.onClick { ui.close(()) } }
+    global fn main(close: Fn() -> Unit) -> UiNode {
+        canvas { button { text("Continue") }.onClick { close() } }
     }
 "#;
 
 #[cfg(test)]
-pub(crate) fn compile_story_fixture(path: &str, source: &str, ui_sources: &[(&str, &str)]) -> Result<StoryProgram, String> {
+pub(crate) fn compile_story_fixture(
+    path: &str,
+    source: &str,
+    ui_sources: &[(&str, &str)],
+) -> Result<StoryProgram, String> {
     let mut sources = Vec::with_capacity(ui_sources.len() + 1);
-    sources.push(ScriptSource { path: path.into(), namespace: None, source: source.into() });
+    sources.push(ScriptSource {
+        path: path.into(),
+        namespace: None,
+        source: source.into(),
+    });
     sources.extend(ui_sources.iter().map(|(component, source)| ScriptSource {
-        path: super::ui_contracts::component_path(path, component), namespace: None, source: (*source).into(),
+        path: (*component).into(),
+        namespace: None,
+        source: (*source).into(),
     }));
     compile_sources(sources, path)
 }
@@ -162,14 +184,53 @@ pub(crate) fn compile_library_project_checked(
     compile_library_project_with_pass(sources, None)
 }
 
+struct ChainedPass<'a> {
+    roles: UiRoleSignaturePass,
+    inner: Option<&'a mut dyn hiraku_script::hir::HirPass>,
+}
+
+impl hiraku_script::hir::HirPass for ChainedPass<'_> {
+    fn begin_module(&mut self, path: &str) {
+        self.roles.begin_module(path);
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.begin_module(path);
+        }
+    }
+
+    fn run<'hir>(
+        &mut self,
+        arena: &'hir hiraku_script::hir::HirArena,
+        program: &mut hiraku_script::hir::HirProgram<'hir>,
+        manifest: &hiraku_script::BuiltinManifest,
+    ) -> Result<(), Vec<hiraku_script::CompileError>> {
+        self.roles.run(arena, program, manifest)?;
+        if let Some(inner) = self.inner.as_deref_mut() {
+            inner.run(arena, program, manifest)?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn compile_library_project_with_pass(
-    mut sources: Vec<ScriptSource>,
+    sources: Vec<ScriptSource>,
     pass: Option<&mut dyn hiraku_script::hir::HirPass>,
 ) -> Result<hiraku_script::CompiledProject, Vec<hiraku_script::ProjectError>> {
-    let contracts = super::ui_contracts::UiContracts::prepare(&mut sources)?;
-    let manifest = contracts.manifest(story_manifest(), crate::authoring::ScriptDomain::Story)?;
-    sources.retain(|source| crate::authoring::script_domain(&source.path) != Some(crate::authoring::ScriptDomain::Ui));
-    compile_library_project_with_manifest(sources, pass, &manifest)
+    let manifest = story_manifest();
+    let story_sources: Vec<ScriptSource> = sources
+        .into_iter()
+        .map(|source| {
+            if is_ui_module_source(&source.source) {
+                story_stub_for_ui_module(&source)
+            } else {
+                source
+            }
+        })
+        .collect();
+    let mut chained = ChainedPass {
+        roles: UiRoleSignaturePass,
+        inner: pass,
+    };
+    compile_library_project_with_manifest(story_sources, Some(&mut chained), &manifest)
 }
 
 pub(super) fn compile_library_project_with_manifest(
@@ -214,6 +275,6 @@ pub(super) fn compile_library_project_with_manifest(
 }
 
 #[cfg(test)]
-mod tests ;
+mod tests;
 #[cfg(test)]
 mod catalog_tests;

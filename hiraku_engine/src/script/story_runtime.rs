@@ -470,6 +470,7 @@ impl StoryRuntime {
         let execution = ExecutionRuntime::new(bytecode)?;
         let mut host = StoryNativeHost::new();
         host.set_symbols(execution.canonical_symbols().clone());
+        host.set_program(execution.linked_program().clone());
         Ok(Self {
             event_count: 0,
             native_trace: Vec::new(),

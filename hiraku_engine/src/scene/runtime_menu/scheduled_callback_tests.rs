@@ -29,15 +29,13 @@ fn elapsed_timer_closes_a_waiting_modal_while_story_input_is_disabled() {
         return;
     }
     hiraku_storage::initialize_runtime("scheduled-callback-fixture", vec![]);
-    let ui = r#"import ui.widgets.*
-        type Result = Unit
-        @ui global fn main(args: .{}) -> UiNode {
-            canvas { text("cut-in") }.overlay(0, 0, 0, 0).after { ui.close(()) }.time(1ms)
+    let ui = r#"        global fn main(close: Fn() -> Unit) -> UiNode {
+            canvas { text("cut-in") }.overlay(0, 0, 0, 0).after { close() }.time(1ms)
         }"#;
     let program = crate::script::story::compile_story_fixture(
         "trial.hks",
-        "global var resumed = false\nui.open(\"ui/cutin.ui.hks\", .{})\nresumed = true",
-        &[("ui/cutin.ui.hks", ui)],
+        "global var resumed = false\nui.open(@ui.cutin.main)\nresumed = true",
+        &[("ui/cutin.hks", ui)],
     )
     .unwrap();
     let mut story = StoryRuntime::new(program).unwrap();
@@ -47,12 +45,12 @@ fn elapsed_timer_closes_a_waiting_modal_while_story_input_is_disabled() {
     runtime.current_script = Some("trial.hks".into());
     let request = runtime.register_boundary_request().unwrap();
     let screen: ScreenSpec = crate::script::ui::evaluate_ui_component_named_with_args(
-        "ui/cutin.ui.hks",
+        "ui/cutin.hks",
         ui,
         crate::script::ui::UiContext::default(),
         &TextureCatalog::default(),
         &TermCatalog::default(),
-        &[StoredValue::Map(BTreeMap::new())],
+        &[],
     )
     .unwrap();
 
@@ -122,7 +120,7 @@ fn elapsed_timer_closes_a_waiting_modal_while_story_input_is_disabled() {
 
     let resumed = |world: &World| {
         world.resource::<ScriptRuntimeState>().story().is_some_and(|story| {
-            story.export_global("resumed").ok().flatten() == Some(hiraku_script::Value::Bool(true))
+            story.export_global("trial.resumed").ok().flatten() == Some(hiraku_script::Value::Bool(true))
         })
     };
     let deadline = Instant::now() + Duration::from_secs(10);

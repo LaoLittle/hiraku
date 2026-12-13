@@ -493,7 +493,9 @@ fn visit_stmt(stmt: &Stmt, out: &mut Facts) {
                 expr(v, out);
             }
         }
-        Stmt::Let { value, .. } | Stmt::Expr(value) => expr(value, out),
+        Stmt::Let { value, .. } | Stmt::LetDestructure { value, .. } | Stmt::Expr(value) => {
+            expr(value, out)
+        }
         Stmt::Assign { target, value, .. } => {
             expr(target, out);
             expr(value, out);

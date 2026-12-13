@@ -82,8 +82,8 @@ fn initially_empty_screen_recomposes_when_host_model_changes() {
         )]))
     };
     let screen = evaluate_ui_component_named_with_args(
-        "memory://dialogue.ui.hks",
-        "import ui.widgets.*\ncanvas { if dialogue.visible { text(\"Alice\") } }",
+        "memory://dialogue.hks",
+        "canvas { if dialogue.visible { text(\"Alice\") } }",
         UiContext::new(BTreeMap::from([("dialogue".into(), model(false))])),
         &TextureCatalog::default(),
         &TermCatalog::default(),

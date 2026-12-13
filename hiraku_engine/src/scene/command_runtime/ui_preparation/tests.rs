@@ -38,7 +38,7 @@ fn completed_body_keeps_exit_barrier_until_acceptance_and_cannot_reopen_a_dead_p
         std::env::temp_dir().join(format!("hiraku-ui-preparation-{}", uuid::Uuid::new_v4())),
     );
     std::fs::create_dir(&directory.0).unwrap();
-    std::fs::write(directory.0.join("menu.ui.hks"), "import ui.widgets.*\ntype Result = Unit\n@ui global fn main(args: .{}) -> UiNode { canvas { text(\"old menu\") } }").unwrap();
+    std::fs::write(directory.0.join("menu.hks"), "type Result = Unit\n@ui global fn main(args: .{}) -> UiNode { canvas { text(\"old menu\") } }").unwrap();
     hiraku_storage::initialize_runtime("ui-preparation-fixture", vec![]);
     bevy::tasks::IoTaskPool::get_or_init(|| {
         bevy::tasks::TaskPoolBuilder::new()
@@ -65,7 +65,7 @@ fn completed_body_keeps_exit_barrier_until_acceptance_and_cannot_reopen_a_dead_p
         crate::vfs::HdpVfs::new_with_config(&directory.0, "settings.hson", "startup.hks").into(),
     );
     let input = UiInput::capture(
-        "menu.ui.hks",
+        "menu.hks",
         app.world().resource::<ScriptRuntimeState>(),
         &vfs,
         &UserSettings::default(),
@@ -141,8 +141,8 @@ fn ui_input_capture_forwards_localization_to_prepared_screens() {
     )
     .unwrap();
     std::fs::write(
-        directory.0.join("settings.ui.hks"),
-        "import ui.widgets.*\ntype Result = Unit\n@ui global fn main(args: .{}) -> UiNode { canvas { text(item(localization.languages(), 1).name) } }",
+        directory.0.join("settings.hks"),
+        "global fn main() -> UiNode { canvas { text(item(localization.languages(), 1).name) } }",
     )
     .unwrap();
     let vfs = VfsResource(
@@ -151,7 +151,7 @@ fn ui_input_capture_forwards_localization_to_prepared_screens() {
     let mut models = crate::ui::UiModels::default();
     models.set_localization(crate::localization::Localization::load(&vfs.0, None, None).unwrap());
     let input = UiInput::capture(
-        "settings.ui.hks",
+        "settings::main",
         &ScriptRuntimeState::default(),
         &vfs,
         &UserSettings::default(),

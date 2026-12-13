@@ -4,7 +4,7 @@ use crate::{scene::widgets::UiCallbackRequest, script::{story::ScriptRuntimeStat
 #[test]
 fn physical_contact_dispatch_respects_mount_ownership_and_never_releases_into_picking() {
     let screen = evaluate_ui_component_named_with_args(
-        "memory://gesture.ui.hks", "import ui.widgets.*; canvas {}.onTwoFingerTap {}.onThreeFingerPress {}.onSwipeUp {}",
+        "memory://gesture.hks", "canvas {}.onTwoFingerTap {}.onThreeFingerPress {}.onSwipeUp {}",
         UiContext::default(), &Default::default(), &Default::default(), &[crate::state::StoredValue::Map(Default::default())],
     ).expect("gesture screen");
     let mut app = App::new();

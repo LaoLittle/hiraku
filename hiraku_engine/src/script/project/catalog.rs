@@ -1,9 +1,18 @@
 //! One immutable script snapshot per VFS and package root. Only linked entry
 //! groups are evictable; recompiling one always sees the same source versions.
-use super::{index::StoryIndex, story_entry, StoryProgram};
-use crate::{script::{ui_contracts::RuntimeUiContracts, ui_vm::UiProjectSources}, vfs::HdpVfs};
+use super::{StoryProgram, index::StoryIndex, story_entry};
+use crate::{
+    script::{
+        ui_contracts::{is_ui_module_source, ui_stub_for_story_module},
+        ui_vm::UiProjectSources,
+    },
+    vfs::HdpVfs,
+};
 use hiraku_script::{CompiledProject, ProjectError, ScriptSource};
-use std::{collections::{BTreeMap, VecDeque}, sync::{Arc, Mutex, OnceLock}};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Mutex, OnceLock},
+};
 
 #[derive(Default)]
 pub(crate) struct ProjectCatalogs(Mutex<BTreeMap<String, Arc<ProjectCatalog>>>);
@@ -17,22 +26,29 @@ impl std::fmt::Debug for ProjectCatalogs {
 struct ProjectCatalog {
     sources: Vec<ScriptSource>,
     story: StoryIndex,
-    ui: Mutex<RuntimeUiContracts>,
     entries: Mutex<VecDeque<(String, EntrySlot)>>,
+    ui_entries: Mutex<BTreeMap<String, Arc<UiProjectSources>>>,
     full: OnceLock<Result<CompiledProject, String>>,
 }
 
 fn root(path: &str) -> &str {
-    path.strip_prefix("hdp://").and_then(|rest| rest.find('/'))
+    path.strip_prefix("hdp://")
+        .and_then(|rest| rest.find('/'))
         .map_or("", |slash| &path[.."hdp://".len() + slash + 1])
 }
 
 fn read_sources(vfs: &HdpVfs, root: &str) -> Result<Vec<ScriptSource>, String> {
-    let files = vfs.list_files_with_suffix(root, ".hks").map_err(|error| error.to_string())?;
+    let files = vfs
+        .list_files_with_suffix(root, ".hks")
+        .map_err(|error| error.to_string())?;
     let mut sources = Vec::with_capacity(files.len());
     for path in files {
         let source = vfs.read_text(&path).map_err(|error| error.to_string())?;
-        sources.push(ScriptSource { path, namespace: None, source });
+        sources.push(ScriptSource {
+            path,
+            namespace: None,
+            source,
+        });
     }
     sources.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(sources)
@@ -46,9 +62,29 @@ pub(crate) fn project_sources(vfs: &HdpVfs, entry: &str) -> Result<Vec<ScriptSou
 type EntrySlot = Arc<OnceLock<Result<StoryProgram, String>>>;
 
 fn catalog(vfs: &HdpVfs, path: &str) -> Result<Arc<ProjectCatalog>, String> {
-    let root = root(path);
+    let explicit_root = root(path);
+    let fallback_root;
+    let root = if explicit_root.is_empty() && hiraku_ui::parse_component_ref(path).is_some() {
+        if let Ok(startup) = vfs.load_startup_script_path() {
+            let startup_root = root(&startup);
+            if !startup_root.is_empty()
+                && vfs.list_files_with_suffix(startup_root, ".hks").is_ok()
+            {
+                fallback_root = startup_root.to_owned();
+                fallback_root.as_str()
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+    } else {
+        explicit_root
+    };
     let mut catalogs = vfs.scripts.0.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(project) = catalogs.get(root) { return Ok(project.clone()); }
+    if let Some(project) = catalogs.get(root) {
+        return Ok(project.clone());
+    }
     let project = read_catalog(vfs, root)?;
     catalogs.insert(root.to_owned(), project.clone());
     Ok(project)
@@ -56,10 +92,13 @@ fn catalog(vfs: &HdpVfs, path: &str) -> Result<Arc<ProjectCatalog>, String> {
 
 fn read_catalog(vfs: &HdpVfs, root: &str) -> Result<Arc<ProjectCatalog>, String> {
     let sources = read_sources(vfs, root)?;
-    let mut ui = RuntimeUiContracts::new(&sources);
-    let story = StoryIndex::new(&sources, |index, parsed| ui.record_story(index, &sources[index], parsed))?;
+    let story = StoryIndex::new(&sources, |_, _| {})?;
     Ok(Arc::new(ProjectCatalog {
-        sources, story, ui: Mutex::new(ui), entries: Default::default(), full: OnceLock::new(),
+        sources,
+        story,
+        entries: Default::default(),
+        ui_entries: Default::default(),
+        full: OnceLock::new(),
     }))
 }
 
@@ -69,12 +108,20 @@ impl ProjectCatalog {
         let mut diagnostics = Vec::with_capacity(errors.len());
         for error in errors {
             let id = hiraku_script::SourceId::new(&error.path);
-            if map.get(&id).is_none() && let Ok(i) = self.sources.binary_search_by(|s| s.path.cmp(&error.path)) {
+            if map.get(&id).is_none()
+                && let Ok(i) = self
+                    .sources
+                    .binary_search_by(|s| s.path.cmp(&error.path))
+            {
                 map.insert(&error.path, &self.sources[i].source);
             }
             diagnostics.push(error.error.diagnostic(id));
         }
-        hiraku_script::render_diagnostics(&diagnostics, &map, hiraku_script::RenderOptions::terminal())
+        hiraku_script::render_diagnostics(
+            &diagnostics,
+            &map,
+            hiraku_script::RenderOptions::terminal(),
+        )
     }
 
     fn structured_diagnostics(
@@ -107,27 +154,27 @@ impl ProjectCatalog {
             .collect()
     }
 
-    fn compile(&self, vfs: &HdpVfs, entry: &str, libraries: &[String]) -> Result<StoryProgram, String> {
-        let selected = self.story.sources_for(&self.sources, entry, libraries, |origin, target| vfs.resolve_path(Some(origin), target))?;
-        let manifest = self.ui.lock().unwrap_or_else(|e| e.into_inner())
-            .story_manifest(&self.sources, &selected, crate::script::capabilities::story_manifest())
-            .map_err(|errors| self.diagnostics(errors))?;
+    fn compile(
+        &self,
+        _vfs: &HdpVfs,
+        entry: &str,
+        libraries: &[String],
+    ) -> Result<StoryProgram, String> {
+        let selected = self.story.sources_for(&self.sources, entry, libraries)?;
         let sources = selected.into_iter().map(|i| self.sources[i].clone()).collect();
-        let project = super::compile_library_project_with_manifest(sources, None, &manifest)
+        let project = super::compile_library_project_checked(sources)
             .map_err(|errors| self.diagnostics(errors))?;
         story_entry(&project, entry)
     }
 
     fn compile_detailed(
         &self,
-        vfs: &HdpVfs,
+        _vfs: &HdpVfs,
         entry: &str,
     ) -> Result<StoryProgram, (String, Vec<crate::runtime_control::RuntimeDiagnostic>)> {
         let selected = self
             .story
-            .sources_for(&self.sources, entry, &[], |origin, target| {
-                vfs.resolve_path(Some(origin), target)
-            })
+            .sources_for(&self.sources, entry, &[])
             .map_err(|err| {
                 let mut structured = Vec::new();
                 for src in &self.sources {
@@ -158,23 +205,12 @@ impl ProjectCatalog {
                 }
                 (err, structured)
             })?;
-        let manifest = self
-            .ui
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .story_manifest(&self.sources, &selected, crate::script::capabilities::story_manifest())
-            .map_err(|errors| {
-                let structured = self.structured_diagnostics(&errors);
-                let rendered = self.diagnostics(errors);
-                (rendered, structured)
-            })?;
         let sources = selected.into_iter().map(|i| self.sources[i].clone()).collect();
-        let project = super::compile_library_project_with_manifest(sources, None, &manifest)
-            .map_err(|errors| {
-                let structured = self.structured_diagnostics(&errors);
-                let rendered = self.diagnostics(errors);
-                (rendered, structured)
-            })?;
+        let project = super::compile_library_project_checked(sources).map_err(|errors| {
+            let structured = self.structured_diagnostics(&errors);
+            let rendered = self.diagnostics(errors);
+            (rendered, structured)
+        })?;
         story_entry(&project, entry).map_err(|err| {
             let diag = crate::runtime_control::RuntimeDiagnostic {
                 path: entry.to_string(),
@@ -186,18 +222,70 @@ impl ProjectCatalog {
             (err, vec![diag])
         })
     }
+
     fn entry_slot(&self, entry: &str) -> EntrySlot {
         const KEPT_ENTRIES: usize = 3;
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let pair = if let Some(i) = entries.iter().position(|(path, _)| path == entry) {
             entries.remove(i).expect("located entry")
         } else {
-            if entries.len() == KEPT_ENTRIES { entries.pop_front(); }
+            if entries.len() == KEPT_ENTRIES {
+                entries.pop_front();
+            }
             (entry.to_owned(), Arc::new(OnceLock::new()))
         };
         let slot = Arc::clone(&pair.1);
         entries.push_back(pair);
         slot
+    }
+
+    fn build_ui_project_sources(&self, component_ref: &str) -> Result<Arc<UiProjectSources>, String> {
+        let (entry_path, entry_function) =
+            if let Some((module, func)) = hiraku_ui::parse_component_ref(component_ref) {
+                let id = self
+                    .story
+                    .path_for_module(module)
+                    .ok_or_else(|| format!("UI component module `{module}` is missing"))?;
+                (self.sources[id].path.clone(), Some(func.to_owned()))
+            } else {
+                let resolved_path = if self.sources.iter().any(|s| s.path == component_ref) {
+                    component_ref.to_owned()
+                } else {
+                    return Err(format!("UI component `{component_ref}` is missing"));
+                };
+                (resolved_path, None)
+            };
+
+        // Include embedded UI prelude + profile prelude, plus the exact
+        // transitive `@` dependency closure of `entry_path`. Non-UI story
+        // modules in the closure are replaced with empty module stubs so
+        // `story.goto(@...)` inside UI `.onClick` callbacks resolves cleanly.
+        let selected = self.story.sources_for(&self.sources, &entry_path, &[])?;
+        let mut sources = vec![
+            crate::script::ui_vm::ui_stdlib_source(),
+            crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
+        ];
+        let mut namespaces = BTreeSet::new();
+        for id in selected {
+            let src = &self.sources[id];
+            if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
+                namespaces.insert(Arc::<str>::from(mod_name));
+            }
+            if src.path == entry_path
+                || is_ui_module_source(&src.source)
+                || crate::script::ui_contracts::is_declaration_only_module(&src.source)
+            {
+                sources.push(src.clone());
+            } else {
+                sources.push(ui_stub_for_story_module(src));
+            }
+        }
+        Ok(Arc::new(UiProjectSources {
+            entry_path,
+            entry_function,
+            sources,
+            namespaces,
+        }))
     }
 }
 
@@ -205,19 +293,23 @@ pub(crate) fn compile_story_program(vfs: &HdpVfs, entry: &str) -> Result<StoryPr
     let project = catalog(vfs, entry)?;
     let slot = project.entry_slot(entry);
     if root(entry).is_empty() && slot.get().is_some_and(Result::is_err) {
-        // Explicit retry of a broken loose source: the author may have just
-        // repaired a dependency. Publish the new generation only on success.
         let mut catalogs = vfs.scripts.0.lock().unwrap_or_else(|e| e.into_inner());
         let current = catalogs.get_mut("").expect("catalog already acquired");
         if Arc::ptr_eq(current, &project) {
             let fresh = read_catalog(vfs, "")?;
-            let result = fresh.entry_slot(entry).get_or_init(|| fresh.compile(vfs, entry, &[])).clone()?;
+            let result = fresh
+                .entry_slot(entry)
+                .get_or_init(|| fresh.compile(vfs, entry, &[]))
+                .clone()?;
             *current = fresh;
             return Ok(result);
         }
         let current = current.clone();
         drop(catalogs);
-        return current.entry_slot(entry).get_or_init(|| current.compile(vfs, entry, &[])).clone();
+        return current
+            .entry_slot(entry)
+            .get_or_init(|| current.compile(vfs, entry, &[]))
+            .clone();
     }
     slot.get_or_init(|| project.compile(vfs, entry, &[])).clone()
 }
@@ -249,26 +341,55 @@ fn line_and_column(source: &str, byte_offset: usize) -> (usize, usize) {
         + 1;
     (line, col)
 }
-/// `entry` linked together with libraries whose code or types the departing
-/// session still holds in retained values. Far smaller than the full layout:
-/// only the libraries the session actually used, not every chapter.
-pub(crate) fn compile_story_program_beside(vfs: &HdpVfs, entry: &str, libraries: &[String]) -> Result<StoryProgram, String> {
+
+pub(crate) fn compile_story_program_beside(
+    vfs: &HdpVfs,
+    entry: &str,
+    libraries: &[String],
+) -> Result<StoryProgram, String> {
     let project = catalog(vfs, entry)?;
-    let key = std::iter::once(entry).chain(libraries.iter().map(String::as_str)).collect::<Vec<_>>().join("\n");
-    project.entry_slot(&key).get_or_init(|| project.compile(vfs, entry, libraries)).clone()
+    let key = std::iter::once(entry)
+        .chain(libraries.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    project
+        .entry_slot(&key)
+        .get_or_init(|| project.compile(vfs, entry, libraries))
+        .clone()
 }
 
-pub(crate) fn ui_project_sources(vfs: &HdpVfs, path: &str) -> Result<Arc<UiProjectSources>, String> {
-    let project = catalog(vfs, path)?;
-    project.ui.lock().unwrap_or_else(|e| e.into_inner()).ui_project_sources(&project.sources, path)
+pub(crate) fn ui_project_sources(
+    vfs: &HdpVfs,
+    component_ref: &str,
+) -> Result<Arc<UiProjectSources>, String> {
+    let project = catalog(vfs, component_ref)?;
+    if let Some(cached) = project
+        .ui_entries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(component_ref)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+    let built = project.build_ui_project_sources(component_ref)?;
+    project
+        .ui_entries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(component_ref.to_owned(), built.clone());
+    Ok(built)
 }
 
-/// Legacy checkpoints and session values carrying program coordinates may
-/// require the original full layout. Never re-read mutable files to rebuild it.
-pub(crate) fn compile_full_story_program(vfs: &HdpVfs, entry: &str) -> Result<StoryProgram, String> {
+pub(crate) fn compile_full_story_program(
+    vfs: &HdpVfs,
+    entry: &str,
+) -> Result<StoryProgram, String> {
     let project = catalog(vfs, entry)?;
-    let full = project.full.get_or_init(|| super::compile_library_project_checked(project.sources.clone())
-        .map_err(|errors| project.diagnostics(errors)));
+    let full = project.full.get_or_init(|| {
+        super::compile_library_project_checked(project.sources.clone())
+            .map_err(|errors| project.diagnostics(errors))
+    });
     story_entry(full.as_ref().map_err(String::clone)?, entry)
 }
 

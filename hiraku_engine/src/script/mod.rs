@@ -20,7 +20,7 @@ pub(crate) mod text;
 mod ui_runtime;
 mod ui_vm;
 mod ui_payload;
-mod ui_contracts;
+pub(crate) mod ui_contracts;
 mod scopes;
 mod storage_api;
 pub(crate) mod story;

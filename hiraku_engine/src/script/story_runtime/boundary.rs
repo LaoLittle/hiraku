@@ -226,6 +226,7 @@ impl StoryRuntime {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn owns_effect_request(&self, request: ScriptRequestId) -> bool {
         self.task_requests.contains_key(&request)
     }

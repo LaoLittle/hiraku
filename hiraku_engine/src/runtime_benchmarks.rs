@@ -203,8 +203,7 @@ fn story_global_records() {
     }
 }
 
-const SAVE_PAGE: &str = r#"import ui.widgets.*
-fn slot(key: String) -> UiNode {
+const SAVE_PAGE: &str = r#"fn slot(key: String) -> UiNode {
     let occupied = storage.exists(key)
     let preview = storage.thumbnail(key)
     let problem = storage.problem(key)
@@ -308,7 +307,7 @@ fn save_page_composition() {
     let terms = TermCatalog::default();
     let (screen, elapsed, calls, bytes) = measure(|| {
         evaluate_ui_component_named_with_args(
-            "save-page.ui.hks",
+            "save-page.hks",
             SAVE_PAGE,
             UiContext::default(),
             &textures,

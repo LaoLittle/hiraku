@@ -1545,7 +1545,7 @@ mod story_api {
     #[hks(name = "goto", effect = control)]
     fn native_goto_story(
         context: &mut StoryHostContext,
-        _path: String,
+        _target: hiraku_script::native::ModuleValue,
         _options: Option<NavigationOptions>,
     ) -> Result<hiraku_script::native::Never, NativeError> {
         let _ = context;
@@ -1555,7 +1555,11 @@ mod story_api {
     }
 
     #[hks(name = "call", effect = control)]
-    fn native_call_story(context: &mut StoryHostContext, path: String) -> Result<(), NativeError> {
+    fn native_call_story(
+        context: &mut StoryHostContext,
+        target: hiraku_script::native::ModuleValue,
+    ) -> Result<(), NativeError> {
+        let path = crate::script::navigation::module_name_to_path(&target.0);
         context.push_effect(StoryEffect::Navigate(NavigationRequest::call(path)?));
         Ok(())
     }

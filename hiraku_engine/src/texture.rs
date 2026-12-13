@@ -352,9 +352,8 @@ mod tests {
                 .collect(),
         })), Default::default());
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-            "memory://controls.ui.hks",
-            r#"import ui.widgets.*
-screen {
+            "memory://controls.hks",
+            r#"screen {
     slider(0.5, 0.0, 1.0).skin("track", "fill", "thumb").onChange { value: Float -> () }
     slider(0.5, 0.0, 1.0).vertical().skin(null, null, "thumb")
 }"#,

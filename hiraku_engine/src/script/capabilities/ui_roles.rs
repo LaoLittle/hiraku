@@ -66,10 +66,27 @@ impl UiTarget {
         match self { Self::Component(path) => path, Self::Role(role) => role.as_key() }
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn decode(value: &Value, codec: Option<UiRoleCodec>) -> Result<Self, NativeError> {
+        Self::decode_with_program(value, codec, None)
+    }
+
+    pub(crate) fn decode_with_program(
+        value: &Value,
+        codec: Option<UiRoleCodec>,
+        program: Option<&hiraku_script::LinkedProgram>,
+    ) -> Result<Self, NativeError> {
         match value {
+            Value::Function { .. } => {
+                crate::script::ui_contracts::resolve_ui_function_ref(program, value)
+                    .map(|component| Self::Component(std::sync::Arc::new(component)))
+            }
             Value::String(path) => Ok(Self::Component(std::sync::Arc::new(path.clone()))),
-            value => codec.ok_or(NativeError::TypeMismatch("UiRole"))?.decode(value).map(Self::Role),
+            value => codec
+                .ok_or(NativeError::TypeMismatch("UiRole"))?
+                .decode(value)
+                .map(Self::Role),
         }
     }
 

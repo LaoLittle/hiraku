@@ -13,7 +13,7 @@ fn tick(mut frames: ResMut<Frames>) {
 
 fn loading_source(label: &str) -> String {
     format!(
-        "import ui.widgets.*\ntype Result = Unit\n@ui global fn main(args: .{{ fraction: Float }}) -> UiNode {{ canvas {{ text({label:?}) }} }}"
+        "global fn main(fraction: Float) -> UiNode {{ canvas {{ text({label:?}) }} }}"
     )
 }
 
@@ -39,7 +39,7 @@ fn cold_loading_ui_does_not_block_frames_and_restarts_after_owner_cancellation()
     let directory =
         Directory(std::env::temp_dir().join(format!("hiraku-loading-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(directory.0.join("ui")).unwrap();
-    let source = directory.0.join("ui/loading.ui.hks");
+    let source = directory.0.join("ui/loading.hks");
     std::fs::write(&source, loading_source("old owner")).unwrap();
     hiraku_storage::initialize_runtime("loading-fixture", vec![]);
     bevy::tasks::IoTaskPool::get_or_init(|| {
@@ -67,7 +67,7 @@ fn cold_loading_ui_does_not_block_frames_and_restarts_after_owner_cancellation()
     app.world_mut()
         .resource_mut::<ScriptRuntimeState>()
         .ui_registry
-        .insert("loading".into(), "ui/loading.ui.hks".into());
+        .insert("loading".into(), "ui.loading::main".into());
     app.world_mut()
         .resource_mut::<crate::dependencies::ScriptDependencies>()
         .loading = true;

@@ -1338,7 +1338,7 @@ mod tests {
 
     #[test]
     fn pending_builder_survives_save_in_modifier_argument() {
-        let code = compile_story_bytecode("pending-picture.hks", r#"
+        let code = compile_story_bytecode("pending_picture.hks", r#"
             global var calls = 0
             global var iterations = 0
             fn scaleAfterSave() -> Float {
@@ -1397,8 +1397,8 @@ mod tests {
         }
         assert!(restored_yield, "long helper must expose a cooperative yield before commit");
         let instance = submitted.expect("exactly one picture submission");
-        assert_eq!(runtime.export_global("calls").unwrap(), Some(Value::Int(1)));
-        assert_eq!(runtime.export_global("iterations").unwrap(), Some(Value::Int(5000)));
+        assert_eq!(runtime.export_global("pending_picture.calls").unwrap(), Some(Value::Int(1)));
+        assert_eq!(runtime.export_global("pending_picture.iterations").unwrap(), Some(Value::Int(5000)));
         assert_eq!(plain_effect(&mut runtime), StoryEffect::Log("submitted".into()));
         assert!(runtime.step().expect("await submitted picture").is_none());
         runtime.complete_task_effect(instance).expect("picture finishes");
@@ -1411,7 +1411,7 @@ mod tests {
 
     #[test]
     fn checkpoint_reissue_is_distinct_from_a_new_identical_finite_shake() {
-        let code = compile_story_bytecode("shake-checkpoint.hks", r#"
+        let code = compile_story_bytecode("shake_checkpoint.hks", r#"
             let first = scene.shake(4, 8, 10ms).time(100ms)
             scene.stopShake()
             first.await()

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn shared_allowance_bounds_plan_construction_and_survives_each_yield() {
-    let code = crate::script::story::compile_story_bytecode("bounded-plan.hks", r#"
+    let code = crate::script::story::compile_story_bytecode("bounded_plan.hks", r#"
         global var built: Int = 0
         let group = seq {
             while built < 40 { built = built + 1 }
@@ -20,7 +20,7 @@ fn shared_allowance_bounds_plan_construction_and_survives_each_yield() {
         for _ in 0..4000 {
             let mut remaining = allowance;
             let event = runtime.step_with_budget(&mut remaining).expect("bounded step");
-            let built = match runtime.export_global("built").expect("read progress") {
+            let built = match runtime.export_global("bounded_plan.built").expect("read progress") {
                 Some(Value::Int(value)) => value,
                 None => 0,
                 other => panic!("unexpected progress {other:?}"),
@@ -39,7 +39,7 @@ fn shared_allowance_bounds_plan_construction_and_survives_each_yield() {
                     assert_eq!(built, 41, "budget yield must not publish a partial plan");
                     delays += 1;
                     runtime.complete_task_effect(instance).expect("complete exact delay");
-                    assert_eq!(runtime.export_global("built").unwrap(), Some(Value::Int(41)));
+                    assert_eq!(runtime.export_global("bounded_plan.built").unwrap(), Some(Value::Int(41)));
                 }
                 Some(StoryRuntimeEvent::Completed(_)) => {
                     assert_eq!((built, delays), (41, 1));

@@ -7,9 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SOURCE: &str = r#"import ui.widgets.*
-import profile
-global var count = 0
+const SOURCE: &str = r#"global var count = 0
 canvas {
     text(count.toString())
     button { text("run") }.onClick {
@@ -131,7 +129,7 @@ fn app(workspace: &Workspace) -> (App, ScreenSpec, mpsc::Receiver<()>) {
         .input_mode
         .enabled = true;
     let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-        "memory://callback.ui.hks",
+        "memory://callback.hks",
         SOURCE,
         UiContext::default(),
         &TextureCatalog::default(),
@@ -184,12 +182,21 @@ fn invoke(app: &mut App, root: Entity) {
 }
 
 fn count(app: &App, root: Entity) -> i64 {
-    match &app
+    let globals = &app
         .world()
         .get::<crate::scene::widgets::UiLocalState>(root)
         .unwrap()
-        .0["count"]
-    {
+        .0;
+    let value = globals
+        .get("count")
+        .or_else(|| {
+            globals
+                .iter()
+                .find(|(k, _)| k.ends_with(".count"))
+                .map(|(_, v)| v)
+        })
+        .expect("counter global present");
+    match value {
         hiraku_script::Value::Int(value) => *value,
         value => panic!("counter value: {value:?}"),
     }
@@ -360,10 +367,8 @@ fn cold_native_properties_and_structure_keep_frames_live_then_publish_current_da
     crate::storage::profile::write_bool("allowed", true).unwrap();
     futures_lite::future::block_on(workspace.store.wait_for_durability()).unwrap();
     let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-        "memory://cold-properties.ui.hks",
-        r#"import ui.widgets.*
-import profile
-global var frame = 0
+        "memory://cold_properties.hks",
+        r#"global var frame = 0
 canvas {
     text((profile.read<Int>("counter") ?: default()).toString())
     button { text("restricted") }.enabled(profile.read("allowed") ?: default()).onClick { () }
@@ -488,7 +493,7 @@ canvas {
         );
         let _ = wakeups.recv_timeout(Duration::from_millis(20));
     }
-    assert!(matches!(app.world().get::<crate::scene::widgets::UiLocalState>(root).unwrap().0["frame"],
+    assert!(matches!(app.world().get::<crate::scene::widgets::UiLocalState>(root).unwrap().0["cold_properties.frame"],
         hiraku_script::Value::Int(n) if n > 0), "the mounted clock ran while the page changed");
     assert_eq!(
         app.world().resource::<ScreenUiState>().active_root,
@@ -540,8 +545,8 @@ canvas {
     worker_started.recv_timeout(Duration::from_secs(5)).unwrap();
     app.update();
     let fresh = crate::script::ui::evaluate_ui_component_named_with_args(
-        "memory://fresh.ui.hks",
-        "import ui.widgets.*\ncanvas { text(\"fresh\") }",
+        "memory://fresh.hks",
+        "canvas { text(\"fresh\") }",
         UiContext::default(),
         &TextureCatalog::default(),
         &TermCatalog::default(),
@@ -596,9 +601,8 @@ fn cold_query_after_private_input_change_refreshes_without_rebuilding_its_widget
         .unwrap();
     futures_lite::future::block_on(slots.wait_for_durability()).unwrap();
     let screen = crate::script::ui::evaluate_ui_component_named_with_args(
-        "memory://private-query.ui.hks",
-        r#"import ui.widgets.*
-global var slotName = "empty"
+        "memory://private_query.hks",
+        r#"global var slotName = "empty"
 global let exists = { slot: String -> storage.exists(slot) }
 canvas {
     text(exists(slotName).toString())

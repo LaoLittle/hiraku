@@ -12,7 +12,7 @@ use crate::texture::TextureCatalog;
 use crate::ui::{PropertyComputation, ScreenSpec};
 #[cfg(test)]
 use crate::ui::{UiCallback, UiEffect};
-use hiraku_script::native::{HksBinding, HksCallable, IntoHksValue, NativeError, NativeRegistry};
+use hiraku_script::native::{FromHksValue, HksBinding, HksCallable, IntoHksValue, NativeError, NativeRegistry};
 use hiraku_script::{LinkedVm, RenderOptions, ScriptDuration, ScriptType, Value};
 use std::collections::BTreeMap;
 
@@ -48,52 +48,62 @@ pub(crate) fn evaluate_ui_component_named_with_args(
         .map(crate::script::ui::UiPayload::from_stored)
         .collect::<Result<Vec<_>, _>>()
         .map_err(UiVmError::Invalid)?;
-    let sources = ui_sources(path, source);
-    let contracts = crate::script::ui_contracts::UiContracts::prepare(&sources)
-        .map_err(|errors| UiVmError::Invalid(project_error_text(errors)))?;
-    let manifest = contracts
-        .manifest(
-            ui_registry(&values).manifest(),
-            crate::authoring::ScriptDomain::Ui,
-        )
-        .map_err(|errors| UiVmError::Invalid(project_error_text(errors)))?;
-    let manifest = contracts.entry_manifest(manifest, path);
-    evaluate_ui_sources_with_args(
-        path, &sources, values, textures, terms, &arguments, &manifest,
-    )
+    let (file_path, entry_fn) = if let Some((module, func)) = hiraku_ui::parse_component_ref(path) {
+        (crate::script::navigation::module_name_to_path(module), Some(func.to_owned()))
+    } else {
+        let auto_fn = hiraku_script::parse_program(source)
+            .ok()
+            .and_then(|p| {
+                let fns = hiraku_ui::exported_ui_functions(&p);
+                (fns.len() == 1).then(|| fns.into_iter().next().unwrap())
+            });
+        (path.to_owned(), auto_fn)
+    };
+    let sources = ui_sources(&file_path, source);
+    let manifest = ui_registry(&values).manifest();
+    let document = cached_ui_document(&file_path, entry_fn.as_deref(), &sources, &manifest)?;
+    evaluate_ui_document(&file_path, document, values, textures, terms, &arguments)
 }
 
 fn project_ui_document(
     vfs: &crate::vfs::HdpVfs,
-    path: &str,
+    component_ref: &str,
     values: &UiContext,
-) -> Result<std::sync::Arc<hiraku_ui::UiDocument>, UiVmError> {
-    let project = crate::script::project::ui_project_sources(vfs, path).map_err(UiVmError::Invalid)?;
-    let manifest = project
-        .contracts
-        .manifest(
-            project.registry(values).manifest(),
-            crate::authoring::ScriptDomain::Ui,
-        )
-        .map_err(|errors| UiVmError::Invalid(project_error_text(errors)))?;
-    let manifest = project.contracts.entry_manifest(manifest, path);
-    cached_ui_document(path, &project.sources, &manifest)
+) -> Result<(String, std::sync::Arc<hiraku_ui::UiDocument>), UiVmError> {
+    let project = crate::script::project::ui_project_sources(vfs, component_ref)
+        .map_err(UiVmError::Invalid)?;
+    let manifest = project.registry(values).manifest();
+    let doc = cached_ui_document(
+        &project.entry_path,
+        project.entry_function.as_deref(),
+        &project.sources,
+        &manifest,
+    )?;
+    Ok((project.entry_path.clone(), doc))
 }
 
 pub(crate) fn evaluate_ui_project_with_args(
-    vfs: &crate::vfs::HdpVfs, path: &str, values: UiContext, textures: &TextureCatalog,
-    terms: &TermCatalog, arguments: &[crate::script::ui::UiPayload],
+    vfs: &crate::vfs::HdpVfs,
+    path: &str,
+    values: UiContext,
+    textures: &TextureCatalog,
+    terms: &TermCatalog,
+    arguments: &[crate::script::ui::UiPayload],
 ) -> Result<ScreenSpec, UiVmError> {
-    let document = project_ui_document(vfs, path, &values)?;
-    evaluate_ui_document(path, document, values, textures, terms, arguments)
+    let (entry_path, document) = project_ui_document(vfs, path, &values)?;
+    evaluate_ui_document(&entry_path, document, values, textures, terms, arguments)
 }
 
 pub(crate) async fn prepare_ui_project_with_args(
-    vfs: &crate::vfs::HdpVfs, path: &str, values: UiContext, textures: &TextureCatalog,
-    terms: &TermCatalog, arguments: &[crate::script::ui::UiPayload],
+    vfs: &crate::vfs::HdpVfs,
+    path: &str,
+    values: UiContext,
+    textures: &TextureCatalog,
+    terms: &TermCatalog,
+    arguments: &[crate::script::ui::UiPayload],
 ) -> Result<ScreenSpec, UiVmError> {
-    let document = project_ui_document(vfs, path, &values)?;
-    evaluate_ui_document(path, document, values, textures, terms, arguments)
+    let (entry_path, document) = project_ui_document(vfs, path, &values)?;
+    evaluate_ui_document(&entry_path, document, values, textures, terms, arguments)
 }
 
 #[cfg(test)]
@@ -106,7 +116,15 @@ pub(crate) fn evaluate_ui_sources_with_args(
     arguments: &[crate::script::ui::UiPayload],
     manifest: &hiraku_script::BuiltinManifest,
 ) -> Result<ScreenSpec, UiVmError> {
-    let document = cached_ui_document(path, sources, manifest)?;
+    let entry_fn = sources
+        .iter()
+        .find(|s| s.path == path)
+        .and_then(|s| hiraku_script::parse_program(&s.source).ok())
+        .and_then(|p| {
+            let fns = hiraku_ui::exported_ui_functions(&p);
+            (fns.len() == 1).then(|| fns.into_iter().next().unwrap())
+        });
+    let document = cached_ui_document(path, entry_fn.as_deref(), sources, manifest)?;
     evaluate_ui_document(path, document, values, textures, terms, arguments)
 }
 
@@ -145,6 +163,7 @@ static UI_DOCUMENTS: std::sync::LazyLock<
 
 fn ui_sources_fingerprint(
     path: &str,
+    entry_function: Option<&str>,
     sources: &[hiraku_script::ScriptSource],
     manifest_hash: u64,
 ) -> blake3::Hash {
@@ -154,6 +173,7 @@ fn ui_sources_fingerprint(
         hash.update(bytes);
     };
     field(path.as_bytes());
+    field(entry_function.unwrap_or_default().as_bytes());
     field(&manifest_hash.to_le_bytes());
     for source in sources {
         field(source.path.as_bytes());
@@ -166,12 +186,11 @@ fn ui_sources_fingerprint(
 
 pub(crate) fn cached_ui_document(
     path: &str,
+    entry_function: Option<&str>,
     sources: &[hiraku_script::ScriptSource],
     manifest: &hiraku_script::BuiltinManifest,
 ) -> Result<std::sync::Arc<hiraku_ui::UiDocument>, UiVmError> {
-    // Capability policy is derived solely from these exact source paths and
-    // entry identity. Manifest hash includes schemas and literal call contracts.
-    let key = ui_sources_fingerprint(path, sources, manifest.hash());
+    let key = ui_sources_fingerprint(path, entry_function, sources, manifest.hash());
     let mut cache = UI_DOCUMENTS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -183,8 +202,9 @@ pub(crate) fn cached_ui_document(
     }
     let policy = ui_project_policy(path, sources);
     let document = std::sync::Arc::new(
-        hiraku_ui::UiDocument::compile_with_policy(
+        hiraku_ui::UiDocument::compile_function_with_policy(
             path,
+            entry_function,
             sources.to_vec(),
             manifest,
             RenderOptions::terminal(),
@@ -413,15 +433,29 @@ impl UiComposition {
         let symbols = &self.document.program.modules[self.document.entry.0 as usize]
             .execution_bytecode()
             .symbols;
-        let arguments = self
+        let decoded_arguments = self
             .arguments
             .iter()
             .map(|payload| payload.decode(symbols, &self.document.program))
             .collect::<Result<Vec<_>, _>>()
             .map_err(UiVmError::Invalid)?;
+        let invocation_args = match self.document.entry_mode {
+            hiraku_ui::UiEntryMode::TopLevel | hiraku_ui::UiEntryMode::NoArgs => Vec::new(),
+            hiraku_ui::UiEntryMode::PropsOnly => decoded_arguments,
+            hiraku_ui::UiEntryMode::Modal {
+                close_takes_value, ..
+            } => vec![modal_close_callable(&self.document, close_takes_value)?],
+            hiraku_ui::UiEntryMode::ModalWithProps {
+                close_takes_value, ..
+            } => {
+                let mut args = decoded_arguments;
+                args.push(modal_close_callable(&self.document, close_takes_value)?);
+                args
+            }
+        };
         let vm = self
             .document
-            .invocation(arguments)
+            .invocation(invocation_args)
             .map_err(|error| UiVmError::Runtime(error.to_string()))?;
         let registry = ui_registry(&self.values);
         let materialize_program = self.document.program.clone();
@@ -429,12 +463,21 @@ impl UiComposition {
             UiVmContext::new(self.values.clone(), terms.clone()).with_navigation_origin(&self.path);
         context.profile_reads = Some(Default::default());
         context.manifest = Some(self.document.program.native_manifest.clone());
+        context.program = Some(self.document.program.clone());
+        context.in_callback = false;
         context.role_codec = Some(self.role_codec);
         context.owned_globals = self.document.owned_globals.clone();
         context.local_globals = self.globals.clone();
         context.library_names = self.document.library_globals.clone();
         context.library_globals = self.library_globals.clone();
         context.initialized_modules = self.initialized_modules.clone();
+        if self.document.entry_mode == hiraku_ui::UiEntryMode::TopLevel
+            && let Some(name) = self.document.program.modules[self.document.entry.0 as usize]
+                .name
+                .as_deref()
+        {
+            context.initialized_modules.remove(name);
+        }
         context.library_globals.extend(
             globals
                 .iter()
@@ -444,7 +487,9 @@ impl UiComposition {
         context.local_globals.extend(
             globals
                 .iter()
-                .filter(|(name, _)| self.document.owned_globals.contains(*name))
+                .filter(|(name, _)| {
+                    self.document.owned_globals.contains(*name) || name.starts_with("__ui_state.")
+                })
                 .map(|(name, value)| (name.clone(), value.clone())),
         );
         if let Some(initializer) = self
@@ -473,6 +518,39 @@ impl UiComposition {
             &mut context,
             textures,
         )?;
+        if screen.on_back.is_none() {
+            let default_back = match self.document.entry_mode {
+                hiraku_ui::UiEntryMode::Modal {
+                    result_is_unit,
+                    result_is_optional,
+                    ..
+                }
+                | hiraku_ui::UiEntryMode::ModalWithProps {
+                    result_is_unit,
+                    result_is_optional,
+                    ..
+                } => {
+                    if result_is_unit {
+                        Some("__uiModalCloseUnit")
+                    } else if screen.dismissible && result_is_optional {
+                        Some("__uiModalCloseNull")
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(helper) = default_back {
+                let value = modal_helper_callable(&self.document, helper)?;
+                let callable = HksCallable::from_hks_value(&value)
+                    .map_err(|error| UiVmError::Invalid(error.to_string()))?;
+                screen.on_back = Some(crate::script::ui_vm::materialization::ui_callback(
+                    callable,
+                    &materialize_program,
+                    &context,
+                ));
+            }
+        }
         let mut next = self.clone();
         next.globals = context.local_globals;
         next.library_globals = context.library_globals;
@@ -483,17 +561,47 @@ impl UiComposition {
     }
 }
 
-fn ui_stdlib_source() -> hiraku_script::ScriptSource {
+pub(crate) fn ui_stdlib_source() -> hiraku_script::ScriptSource {
     hiraku_script::ScriptSource {
         path: UI_STDLIB_PATH.into(),
-        namespace: Some("ui.widgets".into()),
+        namespace: None,
         source: UI_STDLIB_SOURCE.into(),
     }
 }
 
+fn modal_close_callable(
+    document: &hiraku_ui::UiDocument,
+    takes_value: bool,
+) -> Result<Value, UiVmError> {
+    let fn_name = if takes_value {
+        "__uiModalClose"
+    } else {
+        "__uiModalCloseUnit"
+    };
+    modal_helper_callable(document, fn_name)
+}
+
+fn modal_helper_callable(
+    document: &hiraku_ui::UiDocument,
+    fn_name: &str,
+) -> Result<Value, UiVmError> {
+    for (mod_idx, module) in document.program.modules.iter().enumerate() {
+        if let Some(symbol) = module.execution_bytecode().symbols.find(fn_name)
+            && module.execution_bytecode().function_index(symbol).is_some()
+        {
+            return Ok(Value::Function {
+                module: Some(mod_idx as u32),
+                symbol,
+            });
+        }
+    }
+    Err(UiVmError::Invalid(format!(
+        "embedded modal close helper `{fn_name}` is missing from compiled UI program"
+    )))
+}
+
 pub(crate) fn authoring_api() -> (hiraku_script::BuiltinManifest, hiraku_script::ScriptSource) {
-    let mut manifest = ui_registry(&UiContext::default()).manifest();
-    manifest.require_literal_contract(hiraku_script::native::stable_builtin_id("ui.open"), 0);
+    let manifest = ui_registry(&UiContext::default()).manifest();
     (manifest, ui_stdlib_source())
 }
 
@@ -503,12 +611,10 @@ pub(crate) fn ui_project_policy(
 ) -> hiraku_script::ProjectLinkPolicy {
     let mut policy = hiraku_script::ProjectLinkPolicy::default();
     for source in sources {
-        // A neutral Story library may be shared with UI, but its source never
-        // acquires UI mutation authority merely because a UI entry imports it.
         policy.grant(&source.path, "storage.read");
         if source.path == entry
-            || crate::authoring::script_domain(&source.path)
-                == Some(crate::authoring::ScriptDomain::Ui)
+            || source.path.starts_with("embedded://")
+            || crate::script::ui_contracts::is_ui_module_source(&source.source)
         {
             for capability in crate::authoring::ScriptDomain::Ui.capabilities() {
                 policy.grant(&source.path, *capability);
@@ -531,20 +637,20 @@ pub(crate) fn ui_sources(path: &str, source: &str) -> Vec<hiraku_script::ScriptS
 }
 
 pub(crate) struct UiProjectSources {
+    pub(in crate::script) entry_path: String,
+    pub(in crate::script) entry_function: Option<String>,
     pub(in crate::script) sources: Vec<hiraku_script::ScriptSource>,
-    pub(in crate::script) contracts: crate::script::ui_contracts::UiContracts,
     pub(in crate::script) namespaces: std::collections::BTreeSet<std::sync::Arc<str>>,
 }
 
 impl UiProjectSources {
     pub(super) fn registry(&self, values: &UiContext) -> NativeRegistry<UiVmContext> {
-        // A story snapshot can already contain an imported library's globals.
-        // The linked library declares those names; the host must not redeclare them.
-        super::registration::registry_with_models(values, |name|
-            name.rsplit_once('.').is_none_or(|(owner, _)| !self.namespaces.contains(owner)))
+        super::registration::registry_with_models(values, |name| {
+            name.rsplit_once('.')
+                .is_none_or(|(owner, _)| !self.namespaces.contains(owner))
+        })
     }
 }
-
 
 pub(crate) fn project_error_text(errors: Vec<hiraku_script::ProjectError>) -> String {
     errors
@@ -566,8 +672,36 @@ pub(crate) fn ui_project_sources(
         namespace: None,
         source: source.into(),
     });
-    crate::script::ui_contracts::RuntimeUiContracts::from_sources(&sources)
-        .ui_project_sources(&sources, path)
+    let mut ui_sources = vec![
+        ui_stdlib_source(),
+        crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
+    ];
+    let mut namespaces = std::collections::BTreeSet::new();
+    for src in &sources {
+        if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
+            namespaces.insert(std::sync::Arc::<str>::from(mod_name));
+        }
+        if src.path == path
+            || crate::script::ui_contracts::is_ui_module_source(&src.source)
+            || crate::script::ui_contracts::is_declaration_only_module(&src.source)
+        {
+            ui_sources.push(src.clone());
+        } else {
+            ui_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
+        }
+    }
+    let entry_function = hiraku_script::parse_program(source)
+        .ok()
+        .and_then(|p| {
+            let fns = hiraku_ui::exported_ui_functions(&p);
+            (fns.len() == 1).then(|| fns.into_iter().next().unwrap())
+        });
+    Ok(std::sync::Arc::new(UiProjectSources {
+        entry_path: path.to_owned(),
+        entry_function,
+        sources: ui_sources,
+        namespaces,
+    }))
 }
 
 #[derive(Default)]
@@ -607,207 +741,129 @@ impl hiraku_script::hir::HirPass for StoryModelTypes {
     }
 }
 
-struct UiLibraryCatalog {
-    libraries: Vec<hiraku_script::ScriptSource>,
-    entries: Vec<hiraku_script::ScriptSource>,
-    models: BTreeMap<String, ScriptType>,
-    contracts: crate::script::ui_contracts::UiContracts,
-}
-
-fn ui_library_catalog(
-    sources: Vec<hiraku_script::ScriptSource>,
-) -> Result<UiLibraryCatalog, String> {
-    let contracts = crate::script::ui_contracts::UiContracts::prepare(&sources)
-        .map_err(project_error_text)?;
-    let story_manifest = contracts
-        .manifest(
-            crate::script::capabilities::story_manifest(),
-            crate::authoring::ScriptDomain::Story,
-        )
-        .map_err(project_error_text)?;
-    let mut story = Vec::new();
-    let mut ui = Vec::new();
-    let mut entries = Vec::new();
-    for candidate in sources {
-        let parsed = hiraku_script::parse_program(&candidate.source)
-            .map_err(|error| format!("{}: {error:?}", candidate.path))?;
-        match crate::authoring::script_domain(&candidate.path) {
-            Some(crate::authoring::ScriptDomain::Story) => story.push(candidate),
-            Some(crate::authoring::ScriptDomain::Ui) if parsed.module.is_some() => {
-                ui.push(candidate)
-            }
-            Some(crate::authoring::ScriptDomain::Ui) => entries.push(candidate),
-            None => {}
-        }
-    }
-    let mut result = Vec::new();
-    let mut models = StoryModelTypes::default();
-    if !story.is_empty() {
-        let project = crate::script::project::compile_library_project_with_manifest(
-            story.clone(),
-            Some(&mut models),
-            &story_manifest,
-        )
-        .map_err(project_error_text)?;
-        let neutral_names: std::collections::BTreeSet<_> = project.program.modules.iter()
-            .filter(|module| module.neutral).filter_map(|module| module.name.as_deref()).collect();
-        models.0.retain(|name, _| name.rsplit_once('.').is_none_or(|(owner, _)| !neutral_names.contains(owner)));
-        for library in story {
-            let module = &project.program.modules[project.paths[&library.path].0 as usize];
-            if module.name.is_some() && module.neutral {
-                result.push(library);
-            }
-        }
-    }
-    result.extend(ui);
-    Ok(UiLibraryCatalog {
-        libraries: result,
-        entries,
-        models: models.0,
-        contracts,
-    })
-}
-
 pub(crate) fn check_ui_project_sources(
     sources: Vec<hiraku_script::ScriptSource>,
 ) -> Vec<hiraku_script::Diagnostic> {
-    let catalog = match ui_library_catalog(sources.clone()) {
-        Ok(catalog) => catalog,
-        Err(message) => {
-            return vec![
-                hiraku_script::CompileError {
-                    message,
-                    span: None,
-                }
-                .diagnostic(hiraku_script::SourceId::new("project")),
-            ];
-        }
-    };
-    let story_models = catalog.models;
-    let mut index = crate::script::ui_contracts::RuntimeUiContracts::from_sources(&sources);
-    let values = UiContext::default();
     let mut diagnostics = Vec::new();
-    let mut checked_libraries = std::collections::BTreeSet::new();
-
-    for entry in catalog.entries {
-        let project = match index.ui_project_sources(&sources, &entry.path) {
-            Ok(project) => project,
-            Err(message) => {
-                diagnostics.push(
-                    hiraku_script::CompileError {
-                        message,
-                        span: None,
-                    }
-                    .diagnostic(hiraku_script::SourceId::new(&entry.path)),
-                );
+    let mut story_models = StoryModelTypes::default();
+    let _ = crate::script::project::compile_library_project_with_pass(
+        sources.clone(),
+        Some(&mut story_models),
+    );
+    let values = UiContext::default();
+    let mut ui_entries = Vec::new();
+    let mut compiled_sources = vec![
+        ui_stdlib_source(),
+        crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
+    ];
+    let mut namespaces = std::collections::BTreeSet::new();
+    for src in &sources {
+        if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
+            namespaces.insert(std::sync::Arc::<str>::from(mod_name));
+        }
+        if let Ok(parsed) = hiraku_script::parse_program(&src.source) {
+            let ui_fns = hiraku_ui::exported_ui_functions(&parsed);
+            if !ui_fns.is_empty() {
+                compiled_sources.push(src.clone());
+                for func in ui_fns {
+                    ui_entries.push((src.path.clone(), func));
+                }
                 continue;
             }
-        };
-        for src in &project.sources {
-            checked_libraries.insert(src.path.clone());
         }
-        let manifest = project.registry(&values).manifest();
+        if crate::script::ui_contracts::is_declaration_only_module(&src.source) {
+            compiled_sources.push(src.clone());
+        } else {
+            compiled_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
+        }
+    }
+    let manifest = {
+        let base = super::registration::registry_with_models(&values, |name| {
+            name.rsplit_once('.')
+                .is_none_or(|(owner, _)| !namespaces.contains(owner))
+        })
+        .manifest();
         let mut globals: BTreeMap<String, ScriptType> = story_models
-            .iter()
+            .0
+            .into_iter()
             .filter(|(name, _)| {
                 name.rsplit_once('.')
-                    .is_none_or(|(owner, _)| !project.namespaces.contains(owner))
+                    .is_none_or(|(owner, _)| !namespaces.contains(owner))
             })
-            .map(|(name, ty)| (name.clone(), ty.clone()))
             .collect();
-        // Service schemas win; session snapshots never redefine host models.
-        globals.extend(manifest.globals().clone());
-        let manifest = match project.contracts.manifest(
-            manifest.with_globals(globals),
-            crate::authoring::ScriptDomain::Ui,
-        ) {
-            Ok(manifest) => manifest,
-            Err(errors) => {
-                diagnostics.extend(errors.into_iter().map(|error| {
-                    error
-                        .error
-                        .diagnostic(hiraku_script::SourceId::new(error.path))
-                }));
-                continue;
-            }
-        };
-        let manifest = project.contracts.entry_manifest(manifest, &entry.path);
-        let policy = ui_project_policy(&entry.path, &project.sources);
-        if let Err(errors) = hiraku_ui::UiDocument::compile_checked_with_policy(
-            &entry.path,
-            project.sources.clone(),
+        globals.extend(base.globals().clone());
+        base.with_globals(globals)
+    };
+    for (entry_path, entry_fn) in ui_entries {
+        let policy = ui_project_policy(&entry_path, &compiled_sources);
+        if let Err(errors) = hiraku_ui::UiDocument::compile_function_checked_with_policy(
+            &entry_path,
+            Some(&entry_fn),
+            compiled_sources.clone(),
             &manifest,
             &policy,
         ) {
             diagnostics.extend(errors);
         }
     }
-
-    // Also validate any UI library module not imported by any UI entry so orphan UI modules
-    // still surface syntax/type diagnostics without colliding with unrelated entry contracts.
-    let base_manifest = ui_registry(&values).manifest();
-    let mut base_globals = story_models;
-    base_globals.extend(base_manifest.globals().clone());
-    if let Ok(base_manifest) = catalog.contracts.manifest(
-        base_manifest.with_globals(base_globals),
-        crate::authoring::ScriptDomain::Ui,
-    ) {
-        for lib in &catalog.libraries {
-            if checked_libraries.contains(&lib.path)
-                || crate::authoring::script_domain(&lib.path)
-                    != Some(crate::authoring::ScriptDomain::Ui)
-            {
-                continue;
-            }
-            let lib_sources = ui_sources(&lib.path, &lib.source);
-            let policy = ui_project_policy(&lib.path, &lib_sources);
-            if let Err(errors) =
-                hiraku_script::compile_project_with_policy(lib_sources, &base_manifest, &policy)
-            {
-                diagnostics.extend(errors.into_iter().map(|error| {
-                    error
-                        .error
-                        .diagnostic(hiraku_script::SourceId::new(error.path))
-                }));
-            }
-        }
-    }
-
     diagnostics
 }
 
-/// Translatable literals of every UI entry and the libraries it imports,
-/// linked and typed exactly as mounting links and types them.
 pub(crate) fn collect_ui_texts(
     sources: Vec<hiraku_script::ScriptSource>,
     collector: &mut hiraku_script::TranslatableTextCollector,
 ) -> Result<(), String> {
-    // Story globals reach UI through session snapshots at runtime; offline,
-    // type them from the story libraries exactly as `check` does.
-    let story_models = ui_library_catalog(sources.clone())?.models;
-    let mut index = crate::script::ui_contracts::RuntimeUiContracts::from_sources(&sources);
+    let mut story_models = StoryModelTypes::default();
+    let _ = crate::script::project::compile_library_project_with_pass(
+        sources.clone(),
+        Some(&mut story_models),
+    );
     let values = UiContext::default();
-    for entry in &sources {
-        if crate::authoring::script_domain(&entry.path) != Some(crate::authoring::ScriptDomain::Ui)
-            || hiraku_script::parse_program(&entry.source).is_ok_and(|parsed| parsed.module.is_some())
-        {
-            continue;
+    let mut ui_paths = Vec::new();
+    let mut compiled_sources = vec![
+        ui_stdlib_source(),
+        crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
+    ];
+    let mut namespaces = std::collections::BTreeSet::new();
+    for src in &sources {
+        if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
+            namespaces.insert(std::sync::Arc::<str>::from(mod_name));
         }
-        let project = index.ui_project_sources(&sources, &entry.path)?;
-        let manifest = project.registry(&values).manifest();
-        let mut globals: BTreeMap<String, ScriptType> = story_models.iter()
-            .filter(|(name, _)| name.rsplit_once('.').is_none_or(|(owner, _)| !project.namespaces.contains(owner)))
-            .map(|(name, ty)| (name.clone(), ty.clone()))
-            .collect();
-        globals.extend(manifest.globals().clone());
-        let manifest = project.contracts
-            .manifest(manifest.with_globals(globals), crate::authoring::ScriptDomain::Ui)
-            .map_err(project_error_text)?;
-        let manifest = project.contracts.entry_manifest(manifest, &entry.path);
-        let policy = ui_project_policy(&entry.path, &project.sources);
-        hiraku_script::compile_project_with_policy_and_hir_pass(project.sources.clone(), &manifest, &policy, collector)
-            .map_err(project_error_text)?;
+        if crate::script::ui_contracts::is_ui_module_source(&src.source) {
+            ui_paths.push(src.path.clone());
+            compiled_sources.push(src.clone());
+        } else if crate::script::ui_contracts::is_declaration_only_module(&src.source) {
+            compiled_sources.push(src.clone());
+        } else {
+            compiled_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
+        }
     }
+    if ui_paths.is_empty() {
+        return Ok(());
+    }
+    let base = super::registration::registry_with_models(&values, |name| {
+        name.rsplit_once('.')
+            .is_none_or(|(owner, _)| !namespaces.contains(owner))
+    })
+    .manifest();
+    let mut globals: BTreeMap<String, ScriptType> = story_models
+        .0
+        .into_iter()
+        .filter(|(name, _)| {
+            name.rsplit_once('.')
+                .is_none_or(|(owner, _)| !namespaces.contains(owner))
+        })
+        .collect();
+    globals.extend(base.globals().clone());
+    let manifest = base.with_globals(globals);
+    let policy = ui_project_policy(&ui_paths[0], &compiled_sources);
+    hiraku_script::compile_project_with_policy_and_hir_pass(
+        compiled_sources,
+        &manifest,
+        &policy,
+        collector,
+    )
+    .map_err(project_error_text)?;
     Ok(())
 }
 
@@ -828,29 +884,35 @@ pub(crate) fn validate_ui_source(path: &str, source: &str) -> Result<(), String>
 
 pub(crate) fn check_ui_source(path: &str, source: &str) -> Vec<hiraku_script::Diagnostic> {
     let sources = ui_sources(path, source);
-    let prepared =
-        crate::script::ui_contracts::UiContracts::prepare(&sources).and_then(|contracts| {
-            let manifest =
-                contracts.manifest(authoring_api().0, crate::authoring::ScriptDomain::Ui)?;
-            Ok(contracts.entry_manifest(manifest, path))
-        });
-    let manifest = match prepared {
-        Ok(manifest) => manifest,
-        Err(errors) => {
-            return errors
-                .into_iter()
-                .map(|error| {
-                    error
-                        .error
-                        .diagnostic(hiraku_script::SourceId::new(error.path))
-                })
-                .collect();
-        }
-    };
+    let manifest = authoring_api().0;
     let policy = ui_project_policy(path, &sources);
-    hiraku_ui::UiDocument::compile_checked_with_policy(path, sources, &manifest, &policy)
+    let ui_fns = hiraku_script::parse_program(source)
+        .map(|p| hiraku_ui::exported_ui_functions(&p))
+        .unwrap_or_default();
+    if ui_fns.is_empty() {
+        return hiraku_ui::UiDocument::compile_function_checked_with_policy(
+            path,
+            None,
+            sources,
+            &manifest,
+            &policy,
+        )
         .err()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    }
+    let mut diagnostics = Vec::new();
+    for func in ui_fns {
+        if let Err(errors) = hiraku_ui::UiDocument::compile_function_checked_with_policy(
+            path,
+            Some(&func),
+            sources.clone(),
+            &manifest,
+            &policy,
+        ) {
+            diagnostics.extend(errors);
+        }
+    }
+    diagnostics
 }
 
 fn collect_nodes(

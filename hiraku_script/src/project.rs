@@ -28,6 +28,8 @@ pub fn canonical_module_name(path: &str) -> Result<String, String> {
     let normalized = path.replace('\\', "/");
     let stripped = if let Some(rest) = normalized.strip_prefix("hdp://") {
         rest.find('/').map_or(rest, |slash| &rest[slash + 1..])
+    } else if let Some(rest) = normalized.strip_prefix("memory://") {
+        rest
     } else {
         normalized.as_str()
     };
@@ -474,10 +476,11 @@ fn prepare_project<'source, S: std::borrow::Borrow<ScriptSource>>(
     for original in sources {
         let original = original.borrow();
         let is_embedded = original.path.starts_with("embedded://");
+        let is_synthetic = original.path.starts_with('<') && original.path.ends_with('>');
         let explicit_namespace = original.namespace.is_some();
         let derived_namespace = if let Some(ns) = &original.namespace {
             Some(ns.clone())
-        } else if is_embedded {
+        } else if is_embedded || is_synthetic {
             None
         } else {
             match canonical_module_name(&original.path) {

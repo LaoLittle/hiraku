@@ -364,11 +364,7 @@ mod tests {
             .expect("register verify");
         let project = hiraku_script::compile_project(
             vec![
-                ScriptSource {
-                    path: "profile.hks".into(),
-                    namespace: Some("profile".into()),
-                    source: include_str!("../script/std/profile.hks").into(),
-                },
+                crate::script::story::profile_source(crate::authoring::ScriptDomain::Story),
                 ScriptSource {
                     path: "main.hks".into(),
                     namespace: None,
@@ -407,13 +403,12 @@ mod tests {
     fn object_profile_is_typed_and_independent_of_live_mutations() {
         run_objects(
             r#"
-            import profile.*
             struct Alice { name: String, scores: List<Int>, nickname: String? }
             enum Mood { happy(Int), sad }
             let alice = Alice.{ name: "alice", scores: [1, 2], nickname: null }
-            write("alice", alice)
+            profile.write("alice", alice)
             alice.name = "bob"
-            let restored: Alice = read("alice") ?: default()
+            let restored: Alice = profile.read("alice") ?: default()
             verify(restored.name == "alice")
             verify(restored.scores == [1, 2])
             verify(restored.nickname == null)
@@ -439,7 +434,6 @@ mod tests {
     fn object_profile_rejects_wrong_schema_and_callbacks() {
         let error = run_objects(
             r#"
-            import profile
             profile.write("alice", "alice")
             let value: Int = profile.read("alice") ?: default()
         "#,
@@ -448,7 +442,6 @@ mod tests {
         assert!(error.contains("deserialize"), "{error}");
         let error = run_objects(
             r#"
-            import profile
             let callback: () -> Int = { 7 }
             profile.write("alice", .{ callback: callback })
         "#,
@@ -456,9 +449,9 @@ mod tests {
         .expect_err("a closure cannot be persisted");
         assert!(error.contains("$.callback") && error.contains("Serialize"), "{error}");
         for source in [
-            "import profile\nprofile.write(\"duration\", 1ms)\nlet value: Int = profile.read(\"duration\") ?: default()",
-            "import profile\nprofile.write(\"duration\", 1ms)\nlet value: Float = profile.read(\"duration\") ?: default()",
-            "import profile\nprofile.write(\"number\", 1)\nlet value: Duration = profile.read(\"number\") ?: default()",
+            "profile.write(\"duration\", 1ms)\nlet value: Int = profile.read(\"duration\") ?: default()",
+            "profile.write(\"duration\", 1ms)\nlet value: Float = profile.read(\"duration\") ?: default()",
+            "profile.write(\"number\", 1)\nlet value: Duration = profile.read(\"number\") ?: default()",
         ] {
             let error = run_objects(source).expect_err("Duration is not a numeric alias");
             assert!(error.contains("deserialize"), "{error}");

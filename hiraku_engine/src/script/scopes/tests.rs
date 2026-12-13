@@ -59,7 +59,7 @@ fn expect_role_modal(
         Some(StoryRuntimeEvent::OpenUi { target, origin, arguments }) => {
             assert_eq!(target, UiTarget::Role(role));
             assert_eq!(target.resolve(registry, origin.as_deref()).unwrap(), component);
-            assert_eq!(arguments.len(), 1);
+            assert!(arguments.is_empty());
         }
         event => panic!("expected scoped role UI, got {event:?}"),
     }
@@ -68,7 +68,7 @@ fn expect_role_modal(
 #[test]
 fn click_skip_latches_joined_group_not_other_operations_or_the_next_slice() {
     use crate::script::story::ScriptRequestId;
-    let code = compile_story_fixture("click-skip.hks", r#"
+    let code = compile_story_fixture("click_skip.hks", r#"
         delay().time(60s)
         scene.captureComposition().await()
         scene.revealComposition().time(500ms).await()
@@ -129,7 +129,7 @@ fn input_scope_survives_ui_and_operation_bhson_checkpoints_and_returns_owned_val
         type Disabled = .{ enabled: Bool }
         global let answer: .{ label: String, count: Int } = story.withInput(Disabled.{ enabled: false }) {
             captured = captured + ":ui"
-            ui.open("ui/gate.ui.hks", .{})
+            ui.open(@root.ui.gate.main)
             let operation = delay().time(0.000000001s)
             operation.await()
             captured = captured + ":operation"
@@ -137,7 +137,7 @@ fn input_scope_survives_ui_and_operation_bhson_checkpoints_and_returns_owned_val
         }
         global let observed = captured
         log(answer.label)
-    "#, &[("ui/gate.ui.hks", UNIT_UI_FIXTURE)]).expect("generic scope result is a concrete record");
+    "#, &[("ui/gate.hks", UNIT_UI_FIXTURE)]).expect("generic scope result is a concrete record");
     let mut runtime = StoryRuntime::new(code.clone()).unwrap();
     let mut base = InputMode { fast_forward: true, auto: true, ..InputMode::default() };
     base.permissions.pause = false;
@@ -149,7 +149,7 @@ fn input_scope_survives_ui_and_operation_bhson_checkpoints_and_returns_owned_val
     let modal = runtime.step().unwrap().expect("UI boundary inside disabled scope");
     match &modal {
         StoryRuntimeEvent::OpenUi { target, origin, .. } => {
-            assert_eq!(target.resolve(&BTreeMap::new(), origin.as_deref()).unwrap(), "ui/gate.ui.hks");
+            assert_eq!(target.resolve(&BTreeMap::new(), origin.as_deref()).unwrap(), "ui.gate::main");
         }
         event => panic!("expected modal boundary, got {event:?}"),
     }
@@ -167,7 +167,7 @@ fn input_scope_survives_ui_and_operation_bhson_checkpoints_and_returns_owned_val
         event => panic!("expected awaited delay, got {event:?}"),
     };
     assert_eq!(runtime.step().unwrap(), None, "scope remains active until operation completion");
-    assert_eq!(runtime.export_global("answer").unwrap(), None);
+    assert_eq!(runtime.export_global("chapters.scoped.answer").unwrap(), None);
     runtime = restore(&code, &runtime);
     assert_eq!(runtime.step().unwrap(), Some(operation));
     runtime.synchronize_input_mode(&disabled);
@@ -176,11 +176,11 @@ fn input_scope_survives_ui_and_operation_bhson_checkpoints_and_returns_owned_val
     expect_input(&mut runtime, &base);
     runtime.acknowledge_input_mode(&base);
     expect_log(&mut runtime, "start:ui:operation");
-    assert_eq!(runtime.export_global("answer").unwrap(), Some(Value::Map(BTreeMap::from([
+    assert_eq!(runtime.export_global("chapters.scoped.answer").unwrap(), Some(Value::Map(BTreeMap::from([
         ("label".into(), Value::String("start:ui:operation".into())),
         ("count".into(), Value::Int(7)),
     ]))));
-    assert_eq!(runtime.export_global("observed").unwrap(), Some(Value::String("start:ui:operation".into())));
+    assert_eq!(runtime.export_global("chapters.scoped.observed").unwrap(), Some(Value::String("start:ui:operation".into())));
     assert!(matches!(runtime.step().unwrap(), Some(StoryRuntimeEvent::Completed(_))));
     assert!(runtime.take_scope_restorations().next().is_none());
 }
@@ -188,46 +188,46 @@ fn input_scope_survives_ui_and_operation_bhson_checkpoints_and_returns_owned_val
 #[test]
 fn early_return_and_terminal_goto_or_failure_restore_all_scoped_state() {
     let code = compile_story_fixture("early.hks", r#"
-        global let answer: Int = ui.withRole(.menu, "ui/gate.ui.hks") {
+        global let answer: Int = ui.withRole(.menu, @ui.gate.main) {
             story.withInput(.{ enabled: false }) {
                 if true { return 23 }
                 99
             }
         }
         log(answer.toString())
-    "#, &[("ui/gate.ui.hks", UNIT_UI_FIXTURE)]).expect("early return retains concrete Int inference");
+    "#, &[("ui/gate.hks", UNIT_UI_FIXTURE)]).expect("early return retains concrete Int inference");
     let mut runtime = StoryRuntime::new(code).unwrap();
     let base = InputMode::default();
     let disabled = InputMode { enabled: false, ..base.clone() };
     runtime.synchronize_input_mode(&base);
     let mut registry = BTreeMap::new();
     runtime.synchronize_ui_roles(&registry);
-    expect_role(&mut runtime, &mut registry, UiRole::Menu, Some("ui/gate.ui.hks"));
+    expect_role(&mut runtime, &mut registry, UiRole::Menu, Some("ui.gate::main"));
     expect_input(&mut runtime, &disabled);
     expect_input(&mut runtime, &base);
     expect_role(&mut runtime, &mut registry, UiRole::Menu, None);
     expect_log(&mut runtime, "23");
-    assert_eq!(runtime.export_global("answer").unwrap(), Some(Value::Int(23)));
+    assert_eq!(runtime.export_global("early.answer").unwrap(), Some(Value::Int(23)));
     assert!(matches!(runtime.step().unwrap(), Some(StoryRuntimeEvent::Completed(_))));
     assert!(registry.is_empty());
 
-    for (terminal, failure) in [("story.goto(\"next.hks\")", false), ("panic(\"scope exploded\")", true)] {
+    for (terminal, failure) in [("story.goto(@next)", false), ("panic(\"scope exploded\")", true)] {
         let source = format!(r#"
             fn exitScope() -> Never {{
                 story.withInput(.{{ enabled: false }}) {{
-                    ui.withRole(.menu, "ui/gate.ui.hks") {{ {terminal} }}
+                    ui.withRole(.menu, @ui.gate.main) {{ {terminal} }}
                 }}
             }}
             exitScope()
         "#);
-        let code = compile_story_fixture("terminal.hks", &source, &[("ui/gate.ui.hks", UNIT_UI_FIXTURE)])
+        let code = compile_story_fixture("terminal.hks", &source, &[("ui/gate.hks", UNIT_UI_FIXTURE), ("next.hks", "")])
             .expect("Never bodies need no synthetic Unit tail");
         let mut runtime = StoryRuntime::new(code).unwrap();
         runtime.synchronize_input_mode(&base);
         runtime.synchronize_ui_roles(&BTreeMap::new());
         expect_input(&mut runtime, &disabled);
         runtime.acknowledge_input_mode(&disabled);
-        expect_role(&mut runtime, &mut registry, UiRole::Menu, Some("ui/gate.ui.hks"));
+        expect_role(&mut runtime, &mut registry, UiRole::Menu, Some("ui.gate::main"));
         if failure {
             let report = runtime.step().expect_err("terminal callback fails").to_string();
             assert!(report.contains("scope exploded"), "{report}");
@@ -250,14 +250,14 @@ fn early_return_and_terminal_goto_or_failure_restore_all_scoped_state() {
     // Presentation-reset navigation must not project an abandoned scope's
     // old baseline into the new scene after its authoritative reset.
     let source = compile_story_fixture("old.hks",
-        "story.input(.{ permissions: .{ rollback: false } })\nstory.withInput(.{ enabled: false }) { story.goto(\"next.hks\") }",
-        &[]).unwrap();
+        "story.input(.{ permissions: .{ rollback: false } })\nstory.withInput(.{ enabled: false }) { story.goto(@next) }",
+        &[("next.hks", "")]).unwrap();
     let mut previous = StoryRuntime::new(source).unwrap();
     let restricted = InputMode { permissions: crate::input::InputPermissions { rollback: false, ..Default::default() }, ..base.clone() };
     expect_input(&mut previous, &restricted);
     expect_input(&mut previous, &InputMode { enabled: false, ..restricted });
     assert!(matches!(previous.step().unwrap(), Some(StoryRuntimeEvent::Effect(StoryEffect::Navigate(_)))));
-    let code = compile_story_fixture("next.hks", "ui.open(\"ui/gate.ui.hks\", .{})", &[("ui/gate.ui.hks", UNIT_UI_FIXTURE)]).unwrap();
+    let code = compile_story_fixture("next.hks", "ui.open(@ui.gate.main)", &[("ui/gate.hks", UNIT_UI_FIXTURE)]).unwrap();
     let mut next = StoryRuntime::new(code).unwrap();
     assert!(next.adopt_session(&mut previous, true).is_empty());
     next.initialize_input_mode(&base);
@@ -269,7 +269,7 @@ fn early_return_and_terminal_goto_or_failure_restore_all_scoped_state() {
 fn ui_playback_cancellation_survives_partial_input_without_cancelling_queued_author_modes() {
     let code = compile_story_fixture("playback.hks", r#"
         story.withInput(.{ fastForward: true, auto: true }) {
-            ui.open("ui/gate.ui.hks", .{})
+            ui.open(@root.ui.gate.main)
             story.input(.{ permissions: .{ history: false } })
             log("cancelled")
             story.input(.{ fastForward: true, auto: true })
@@ -278,7 +278,7 @@ fn ui_playback_cancellation_survives_partial_input_without_cancelling_queued_aut
             ()
         }
         log("restored")
-    "#, &[("ui/gate.ui.hks", UNIT_UI_FIXTURE)]).unwrap();
+    "#, &[("ui/gate.hks", UNIT_UI_FIXTURE)]).unwrap();
     let mut runtime = StoryRuntime::new(code).unwrap();
     let base = InputMode::default();
     runtime.synchronize_input_mode(&base);
@@ -315,21 +315,20 @@ fn ui_playback_cancellation_survives_partial_input_without_cancelling_queued_aut
 fn role_scopes_restore_source_relative_bindings_and_write_back_nested_mutable_captures() {
     let sources = [
         ("chapters/entry.hks", r#"
-            import scopedBindings.*
-            ui.set(.menu, "./ui/original.ui.hks")
+            let .{ swap } = @root.libraries.bindings
+            ui.set(.menu, @ui.original.main)
             global let answer: Int = swap()
             log(answer.toString())
         "#),
         ("libraries/bindings.hks", r#"
-            module scopedBindings
             global fn swap() -> Int {
                 var visits = 1
-                let answer: Int = ui.withRole(.menu, "./ui/temporary.ui.hks") {
+                let answer: Int = ui.withRole(.menu, @ui.temporary.main) {
                     visits += 1
-                    ui.open(.menu, .{})
-                    ui.withRole(.history, "./ui/history.ui.hks") {
+                    ui.open(.menu)
+                    ui.withRole(.history, @ui.history.main) {
                         visits += 2
-                        ui.open(.history, .{})
+                        ui.open(.history)
                         ()
                     }
                     visits
@@ -338,9 +337,9 @@ fn role_scopes_restore_source_relative_bindings_and_write_back_nested_mutable_ca
                 visits
             }
         "#),
-        ("chapters/ui/original.ui.hks", UNIT_UI_FIXTURE),
-        ("libraries/ui/temporary.ui.hks", UNIT_UI_FIXTURE),
-        ("libraries/ui/history.ui.hks", UNIT_UI_FIXTURE),
+        ("chapters/ui/original.hks", UNIT_UI_FIXTURE),
+        ("libraries/ui/temporary.hks", UNIT_UI_FIXTURE),
+        ("libraries/ui/history.hks", UNIT_UI_FIXTURE),
     ].into_iter().map(|(path, source)| ScriptSource {
         path: path.into(), source: source.into(), namespace: None,
     }).collect();
@@ -350,22 +349,22 @@ fn role_scopes_restore_source_relative_bindings_and_write_back_nested_mutable_ca
     let mut runtime = StoryRuntime::new(code.clone()).unwrap();
     let mut registry = BTreeMap::new();
     runtime.synchronize_ui_roles(&registry);
-    expect_role(&mut runtime, &mut registry, UiRole::Menu, Some("chapters/ui/original.ui.hks"));
-    expect_role(&mut runtime, &mut registry, UiRole::Menu, Some("libraries/ui/temporary.ui.hks"));
-    expect_role_modal(&mut runtime, &registry, UiRole::Menu, "libraries/ui/temporary.ui.hks");
+    expect_role(&mut runtime, &mut registry, UiRole::Menu, Some("chapters.ui.original::main"));
+    expect_role(&mut runtime, &mut registry, UiRole::Menu, Some("libraries.ui.temporary::main"));
+    expect_role_modal(&mut runtime, &registry, UiRole::Menu, "libraries.ui.temporary::main");
     runtime.resume(Value::Unit).unwrap();
-    expect_role(&mut runtime, &mut registry, UiRole::History, Some("libraries/ui/history.ui.hks"));
-    expect_role_modal(&mut runtime, &registry, UiRole::History, "libraries/ui/history.ui.hks");
+    expect_role(&mut runtime, &mut registry, UiRole::History, Some("libraries.ui.history::main"));
+    expect_role_modal(&mut runtime, &registry, UiRole::History, "libraries.ui.history::main");
     runtime = restore(&code, &runtime);
     let modal = runtime.restored_boundary_event().expect("nested role modal survives restore");
     assert!(matches!(modal, StoryRuntimeEvent::OpenUi { target: UiTarget::Role(UiRole::History), .. }));
     runtime.synchronize_ui_roles(&registry);
     runtime.resume(Value::Unit).unwrap();
     expect_role(&mut runtime, &mut registry, UiRole::History, None);
-    expect_role(&mut runtime, &mut registry, UiRole::Menu, Some("chapters/ui/original.ui.hks"));
+    expect_role(&mut runtime, &mut registry, UiRole::Menu, Some("chapters.ui.original::main"));
     expect_log(&mut runtime, "8");
-    assert_eq!(runtime.export_global("answer").unwrap(), Some(Value::Int(8)));
-    assert_eq!(registry, BTreeMap::from([("menu".into(), "chapters/ui/original.ui.hks".into())]));
+    assert_eq!(runtime.export_global("chapters.entry.answer").unwrap(), Some(Value::Int(8)));
+    assert_eq!(registry, BTreeMap::from([("menu".into(), "chapters.ui.original::main".into())]));
     assert!(matches!(runtime.step().unwrap(), Some(StoryRuntimeEvent::Completed(_))));
     assert!(runtime.take_scope_restorations().next().is_none());
 }

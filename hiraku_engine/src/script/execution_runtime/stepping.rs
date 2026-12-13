@@ -80,8 +80,13 @@ impl ExecutionRuntime {
         let state = &self.executions[&execution];
         if state.initializer.is_some() || state.paused { return Ok(true); }
         let dependency = self.program.modules[state.module.0 as usize].initialization_order.iter().copied()
-            .find(|id| self.program.modules[id.0 as usize].name.as_ref()
-                .is_some_and(|name| !self.globals.initialized_modules().contains(name)));
+            .find(|id| {
+                *id != state.module
+                    && self.program.modules[id.0 as usize]
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| !self.globals.initialized_modules().contains(name))
+            });
         let Some(dependency) = dependency else {
             self.executions.get_mut(&execution).expect("known execution").initialization_complete = true;
             return Ok(true);
