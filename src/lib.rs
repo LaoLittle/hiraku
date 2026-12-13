@@ -141,7 +141,8 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
         active_drag: None,
     };
 
-    let mut launch = RuntimeLaunchConfig::directory(project.root.to_string_lossy().into_owned());
+    let mut launch = RuntimeLaunchConfig::directory(project.root.to_string_lossy().into_owned())
+        .with_storage_root(project.structure.temp_dir.clone());
     launch.window_title = window_title.clone();
     let asset_root = launch.asset_root.clone();
 

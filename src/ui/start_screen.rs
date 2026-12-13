@@ -1342,7 +1342,11 @@ fn handle_open_project_requests(
         let (w, h) = crate::WORKBENCH_WINDOW_SIZE;
         window.resolution.set(w as f32, h as f32);
     }
-    control.write(RuntimeControl::SwitchProject(runtime_assets_dir));
+    let runtime_storage_dir = project.structure.temp_dir.clone();
+    control.write(RuntimeControl::SwitchProjectWithStorage {
+        root: runtime_assets_dir,
+        storage_root: Some(runtime_storage_dir),
+    });
     redraw.write(RequestRedraw);
 }
 
@@ -1379,8 +1383,12 @@ fn handle_return_to_hub_requests(
         let mut idle = EditorProject::load_directory(&standby);
         idle.revision = prev_rev;
         idle.graph_revision = prev_graph_rev;
+        let standby_storage = idle.structure.temp_dir.clone();
         *project = idle;
-        control.write(RuntimeControl::SwitchProject(standby_assets));
+        control.write(RuntimeControl::SwitchProjectWithStorage {
+            root: standby_assets,
+            storage_root: Some(standby_storage),
+        });
     }
     playback.paused = true;
     *view_mode = AppViewMode::Hub;
