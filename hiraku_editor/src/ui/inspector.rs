@@ -3609,10 +3609,10 @@ fn spawn_fluent_call_inspector(
         commands.entity(parent).add_child(add_btn);
     }
 
-    // Optional Task Handle / Split Deferred Await controls for fluent async operations
+    // Optional Task Handle / Split Deferred Await controls for async-capable fluent operations
     if !handle_name.trim().is_empty() {
         spawn_text_field(commands, parent, "Task Handle", FieldBinding::TextA, handle_name);
-    } else {
+    } else if cur_builder != "Unit" {
         let split_btn = commands
             .spawn_scene(bsn! {
                 Node {

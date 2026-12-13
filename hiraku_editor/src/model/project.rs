@@ -935,7 +935,12 @@ impl EditorProject {
             return;
         };
         doc.ensure_parsed();
-        let initial_cmd = (!doc.commands.is_empty()).then_some(0);
+        let initial_cmd = doc
+            .commands
+            .iter()
+            .find(|c| c.indent == 0 && c.kind != super::CommandKind::Declaration)
+            .map(|c| c.id)
+            .or_else(|| (!doc.commands.is_empty()).then_some(0));
         if !self.open_tabs.iter().any(|p| p == path) {
             self.open_tabs.push(path.to_string());
         }
