@@ -4,7 +4,7 @@
 //! Blender-style workspace top bar:
 //! - Left: Hub Home, Project switcher, Workspace Tabs (`Story` | `Characters`), and Search filter
 //! - Right: Right-aligned Playback Transport (`Play/Pause`, `Step`, `Run File`, `Restart`),
-//!   followed by `Undo`, `Redo`, `Save`, `Focus`, `Check`, `Layout`, `Log`, and OS window controls
+//!   followed by `Undo`, `Redo`, `Save`, `Check`, `Layout`, `Log`, and OS window controls
 
 use bevy::{
     feathers::{
@@ -19,6 +19,7 @@ use bevy::{
     picking::cursor::EntityCursor,
     prelude::*,
     text::{EditableText, FontSourceTemplate, TextEditChange},
+    ui::InteractionDisabled,
     ui_widgets::Activate,
     window::SystemCursorIcon,
 };
@@ -32,7 +33,6 @@ use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard, WorkbenchWork
 use crate::model::{EditorProject, LayoutPreset};
 use crate::theme::colors;
 use crate::ui::file_dialog::{FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest};
-use crate::ui::node_graph::{GraphCanvasView, GraphViewport};
 use crate::ui::start_screen::{AppViewMode, OpenProjectRequest, ReturnToHubRequest};
 use crate::ui::viewport::ViewportPlaybackState;
 use crate::ui::window_chrome::{
@@ -41,6 +41,18 @@ use crate::ui::window_chrome::{
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct ProjectTitleLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct UndoButton;
+
+#[derive(Component, Default, Clone, Copy)]
+struct RedoButton;
+
+#[derive(Component, Default, Clone, Copy)]
+struct UndoButtonIcon;
+
+#[derive(Component, Default, Clone, Copy)]
+struct RedoButtonIcon;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct SearchInputField;
@@ -99,6 +111,7 @@ impl Plugin for ToolbarPlugin {
                     handle_editor_shortcuts,
                     sync_runtime_feedback,
                     sync_toolbar_labels,
+                    sync_undo_redo_buttons,
                 ),
             );
     }
@@ -364,16 +377,26 @@ pub fn toolbar_scene() -> impl Scene {
                 Pickable::IGNORE
                 --
                 @FeathersToolButton {
-                    @caption: bsn! { @{icons::button_icon(Icon::Undo2, 14.0)} },
+                    @caption: bsn! {
+                        @{icons::button_icon_colored(Icon::Undo2, 14.0, colors::TEXT_MUTED.with_alpha(0.35))}
+                        UndoButtonIcon
+                    },
                     @variant: ButtonVariant::Plain,
                 }
+                UndoButton
+                InteractionDisabled
                 Tooltip("Undo (Cmd+Z)")
                 on(on_undo_clicked)
                 --
                 @FeathersToolButton {
-                    @caption: bsn! { @{icons::button_icon(Icon::Redo2, 14.0)} },
+                    @caption: bsn! {
+                        @{icons::button_icon_colored(Icon::Redo2, 14.0, colors::TEXT_MUTED.with_alpha(0.35))}
+                        RedoButtonIcon
+                    },
                     @variant: ButtonVariant::Plain,
                 }
+                RedoButton
+                InteractionDisabled
                 Tooltip("Redo (Cmd+Shift+Z)")
                 on(on_redo_clicked)
                 --
@@ -395,13 +418,6 @@ pub fn toolbar_scene() -> impl Scene {
                 }
                 Tooltip("Save All Scripts (Cmd+S)")
                 on(on_save_clicked)
-                --
-                @FeathersToolButton {
-                    @caption: bsn! { @{icons::button_icon(Icon::Crosshair, 14.0)} },
-                    @variant: ButtonVariant::Plain,
-                }
-                Tooltip("Focus Playing Line (Cmd+X)")
-                on(on_focus_played_clicked)
                 --
                 @FeathersToolButton {
                     @caption: bsn! { @{icons::button_icon(Icon::CircleCheck, 14.0)} },
@@ -627,11 +643,15 @@ fn on_restart_clicked(
 }
 
 fn on_undo_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
-    project.undo_active();
+    if project.can_undo_active() {
+        project.undo_active();
+    }
 }
 
 fn on_redo_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
-    project.redo_active();
+    if project.can_redo_active() {
+        project.redo_active();
+    }
 }
 
 fn on_save_clicked(
@@ -648,37 +668,6 @@ fn on_save_clicked(
         layout.right_width,
         layout.viewport_ratio,
     );
-}
-
-fn on_focus_played_clicked(
-    _: On<Activate>,
-    runtime_status: Option<Res<RuntimeControlStatus>>,
-    q_vp: Query<&ComputedNode, With<GraphViewport>>,
-    mut view: ResMut<GraphCanvasView>,
-    mut project: ResMut<EditorProject>,
-) {
-    let Some(status) = runtime_status else {
-        return;
-    };
-    if let Some(script) = status.current_script.as_deref() {
-        project.graph_scope = crate::model::GraphScope::Root;
-        project.bump_graph();
-        project.focus_playing(script, status.current_line);
-        if let Some(node_id) = project.graph.node_for_script(script)
-            && let Some(node) = project.graph.node(node_id)
-        {
-            let vp_size = q_vp
-                .single()
-                .map(|c| c.size() * c.inverse_scale_factor())
-                .unwrap_or(Vec2::new(720.0, 340.0));
-            view.target_zoom = 1.0;
-            let center_world = node.position + Vec2::new(118.0, 64.0);
-            view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
-        }
-    } else {
-        project.log_warn("No active script running");
-        project.bump();
-    }
 }
 
 fn on_workspace_tab_pressed(
@@ -1100,6 +1089,49 @@ fn sync_toolbar_labels(
         };
         if color.0 != next {
             color.0 = next;
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn sync_undo_redo_buttons(
+    project: Res<EditorProject>,
+    q_undo_btn: Query<(Entity, Has<InteractionDisabled>), (With<UndoButton>, Without<RedoButton>)>,
+    q_redo_btn: Query<(Entity, Has<InteractionDisabled>), (With<RedoButton>, Without<UndoButton>)>,
+    mut q_undo_icon: Query<&mut TextColor, (With<UndoButtonIcon>, Without<RedoButtonIcon>)>,
+    mut q_redo_icon: Query<&mut TextColor, (With<RedoButtonIcon>, Without<UndoButtonIcon>)>,
+    mut commands: Commands,
+) {
+    let can_undo = project.can_undo_active();
+    let can_redo = project.can_redo_active();
+    let enabled_col = colors::TEXT_PRIMARY;
+    let disabled_col = colors::TEXT_MUTED.with_alpha(0.35);
+
+    if let Ok((ent, is_disabled)) = q_undo_btn.single() {
+        if can_undo && is_disabled {
+            commands.entity(ent).remove::<InteractionDisabled>();
+        } else if !can_undo && !is_disabled {
+            commands.entity(ent).insert(InteractionDisabled);
+        }
+    }
+    if let Ok(mut icon_col) = q_undo_icon.single_mut() {
+        let desired = if can_undo { enabled_col } else { disabled_col };
+        if icon_col.0 != desired {
+            icon_col.0 = desired;
+        }
+    }
+
+    if let Ok((ent, is_disabled)) = q_redo_btn.single() {
+        if can_redo && is_disabled {
+            commands.entity(ent).remove::<InteractionDisabled>();
+        } else if !can_redo && !is_disabled {
+            commands.entity(ent).insert(InteractionDisabled);
+        }
+    }
+    if let Ok(mut icon_col) = q_redo_icon.single_mut() {
+        let desired = if can_redo { enabled_col } else { disabled_col };
+        if icon_col.0 != desired {
+            icon_col.0 = desired;
         }
     }
 }

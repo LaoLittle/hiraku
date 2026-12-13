@@ -1968,6 +1968,14 @@ impl EditorProject {
         deleted
     }
 
+    pub fn can_undo_active(&self) -> bool {
+        self.active_doc().is_some_and(|d| !d.undo_stack.is_empty())
+    }
+
+    pub fn can_redo_active(&self) -> bool {
+        self.active_doc().is_some_and(|d| !d.redo_stack.is_empty())
+    }
+
     pub fn undo_active(&mut self) -> bool {
         let Some(path) = self.active_tab.clone() else {
             return false;

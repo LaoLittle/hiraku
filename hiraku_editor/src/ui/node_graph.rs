@@ -678,7 +678,7 @@ pub fn node_graph_panel_scene() -> impl Scene {
                         @caption: bsn! { @{icons::button_icon_colored(Icon::Crosshair, 13.5, colors::PLAY_GREEN)} },
                         @variant: ButtonVariant::Plain,
                     }
-                    Tooltip("Locate Playing Unit (Click: same-level jump, Double-click: Script Block)")
+                    Tooltip("Locate")
                     on(on_locate_playing)
                     --
                     @FeathersToolButton {
