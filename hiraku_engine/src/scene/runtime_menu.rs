@@ -63,7 +63,9 @@ fn commit_callback_globals(
 ) {
     if let Some(root) = root && let Ok(mut local) = ctx.local_states.get_mut(root) {
         for (name, value) in updated {
-            if callback.owned_globals.contains(&name) { local.0.insert(name, value); }
+            if callback.owned_globals.contains(&name) || name.starts_with("__ui_state.") {
+                local.0.insert(name, value);
+            }
         }
     }
 }
@@ -620,6 +622,13 @@ pub(crate) fn handle_runtime_menu_buttons(
         let story = ctx.script_runtime.story();
         let local_globals = root.and_then(|root| ctx.local_states.get(root).ok());
         let mut globals = std::collections::BTreeMap::new();
+        if let Some(local) = local_globals {
+            for (name, value) in &local.0 {
+                if name.starts_with("__ui_state.") {
+                    globals.insert(name.clone(), value.clone());
+                }
+            }
+        }
         for name in callback.required_globals.iter() {
             let value = if let Some(value) = local_globals.and_then(|local| local.0.get(name)) {
                 Some(value.clone())

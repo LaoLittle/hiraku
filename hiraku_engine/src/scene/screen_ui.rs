@@ -532,6 +532,8 @@ pub(crate) fn recompose_screen_ui(
         let structure_changed = |snapshot: &BTreeMap<_, _>| {
             composition.renderer.document.plan.structural_globals.iter()
                 .any(|name| snapshot.get(name) != local.0.get(name))
+                || local.0.iter()
+                    .any(|(name, value)| name.starts_with("__ui_state.") && snapshot.get(name) != Some(value))
         };
         if jobs.pending.get(&root).is_some_and(|job| structure_changed(&job.globals)) {
             jobs.pending.remove(&root);
