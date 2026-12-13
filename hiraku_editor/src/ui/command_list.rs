@@ -633,7 +633,7 @@ pub fn command_list_panel_scene() -> impl Scene {
                 position_type: PositionType::Absolute,
                 left: px(0),
                 top: px(0),
-                min_width: px(198),
+                min_width: px(168),
                 max_width: px(270),
                 display: Display::None,
                 flex_direction: FlexDirection::Column,
@@ -644,7 +644,7 @@ pub fn command_list_panel_scene() -> impl Scene {
             }
             ZIndex(90)
             CommandContextMenuOverlay
-            BackgroundColor({Color::srgba(0.105, 0.112, 0.128, 0.98)})
+            BackgroundColor({Color::srgb(0.105, 0.112, 0.128)})
             BorderColor::all(Color::srgb(0.24, 0.26, 0.31))
             Pickable::default()
             on(on_command_ctx_menu_backdrop_press)
@@ -1817,12 +1817,12 @@ fn sync_command_context_menu_ui(
         .map(|c| c.size() * c.inverse_scale_factor())
         .unwrap_or(Vec2::new(340.0, 680.0));
     let est_w = match menu.mode {
-        CommandMenuMode::Actions => 206.0,
+        CommandMenuMode::Actions => 174.0,
         CommandMenuMode::InsertAfter | CommandMenuMode::InsertInside => 256.0,
     };
     let est_h = match menu.mode {
-        CommandMenuMode::Actions => 235.0,
-        CommandMenuMode::InsertAfter | CommandMenuMode::InsertInside => 265.0,
+        CommandMenuMode::Actions => 205.0,
+        CommandMenuMode::InsertAfter | CommandMenuMode::InsertInside => 240.0,
     };
     let clamped_x = menu
         .anchor_local
@@ -1838,36 +1838,13 @@ fn sync_command_context_menu_ui(
     let cmd_id = menu.cmd_id;
     match menu.mode {
         CommandMenuMode::Actions => {
-            let hdr_text = format!("Line {} · {}", item.line, truncate_display(&item.summary, 22));
-            let hdr = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        width: percent(100),
-                        padding: UiRect::axes(px(8), px(3)),
-                    }
-                    Pickable::IGNORE
-                    Children [
-                        Text({hdr_text})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::BOLD),
-                            font_size: FontSize::Px(10.0),
-                        }
-                        TextColor({colors::TEXT_MUTED})
-                        TextLayout { linebreak: LineBreak::NoWrap }
-                        Pickable::IGNORE
-                    ]
-                })
-                .id();
-            commands.entity(overlay_ent).add_child(hdr);
-            spawn_cmd_ctx_divider(&mut commands, overlay_ent);
-
             if !doc.is_ui_script && !crate::model::graph::is_library_module(&doc.source) {
                 spawn_cmd_ctx_row(
                     &mut commands,
                     overlay_ent,
                     Icon::Play,
                     colors::PLAY_GREEN,
-                    "Play Preview from Here".into(),
+                    "Play".into(),
                     colors::TEXT_PRIMARY,
                     CommandContextMenuItem::PlayFromHere { cmd_id },
                 );
@@ -1878,7 +1855,7 @@ fn sync_command_context_menu_ui(
                 overlay_ent,
                 Icon::Plus,
                 colors::ROW_SELECTED_BORDER,
-                "Insert Command After  ›".into(),
+                "Insert Command".into(),
                 colors::TEXT_PRIMARY,
                 CommandContextMenuItem::OpenInsertAfter { cmd_id },
             );
@@ -1897,7 +1874,7 @@ fn sync_command_context_menu_ui(
                     overlay_ent,
                     Icon::CornerDownRight,
                     colors::TEXT_MUTED,
-                    "Insert Inside Block  ›".into(),
+                    "Insert Inside".into(),
                     colors::TEXT_PRIMARY,
                     CommandContextMenuItem::OpenInsertInside { cmd_id },
                 );
@@ -2000,39 +1977,13 @@ fn sync_command_context_menu_ui(
                 overlay_ent,
                 Icon::Trash2,
                 colors::ERROR_RED,
-                "Delete Command".into(),
+                "Delete".into(),
                 colors::ERROR_RED,
                 CommandContextMenuItem::Delete { cmd_id },
             );
         }
         CommandMenuMode::InsertAfter | CommandMenuMode::InsertInside => {
             let is_inside = menu.mode == CommandMenuMode::InsertInside;
-            let hdr_text = if is_inside {
-                format!("Insert Inside Line {}", item.line)
-            } else {
-                format!("Insert After Line {}", item.line)
-            };
-            let hdr = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        width: percent(100),
-                        padding: UiRect::axes(px(8), px(3)),
-                    }
-                    Pickable::IGNORE
-                    Children [
-                        Text({hdr_text})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::BOLD),
-                            font_size: FontSize::Px(10.0),
-                        }
-                        TextColor({colors::TEXT_MUTED})
-                        TextLayout { linebreak: LineBreak::NoWrap }
-                        Pickable::IGNORE
-                    ]
-                })
-                .id();
-            commands.entity(overlay_ent).add_child(hdr);
-            spawn_cmd_ctx_divider(&mut commands, overlay_ent);
 
             let presets: &[(Icon, Color, &str, NewCommandPreset)] = &[
                 (Icon::MessageSquare, command_accent(CommandKind::Dialogue), "Dialogue", NewCommandPreset::Dialogue),
@@ -2906,6 +2857,69 @@ fn rebuild_command_list_on_change(
             let first_visible = first_visible.min(total);
             let last_visible = last_visible.min(total);
 
+            // Spawn subtle enclosing monochrome bounding-box frames (like Node Graph group frames)
+            // behind visible commands so blocks are gently hinted without heavy divider bars.
+            if cached_blocks.len() >= 2 && first_visible < last_visible {
+                let mut block_frames: Vec<(usize, usize, usize)> = Vec::new();
+                for (r_pos, row) in visible_rows.iter().enumerate() {
+                    match *row {
+                        VisibleRow::BlockHeader { block_idx, .. } => {
+                            block_frames.push((block_idx, r_pos, r_pos));
+                        }
+                        VisibleRow::Command(_) => {
+                            if let Some(last) = block_frames.last_mut() {
+                                last.2 = r_pos;
+                            }
+                        }
+                        VisibleRow::DeclarationsHeader { .. } => {}
+                    }
+                }
+                for (block_idx, start_row, end_row) in block_frames {
+                    if end_row < first_visible || start_row >= last_visible {
+                        continue;
+                    }
+                    let Some(span) = cached_blocks.get(block_idx) else {
+                        continue;
+                    };
+                    let is_selected_block =
+                        project.selected_graph_node.as_deref() == Some(span.block_id.as_str());
+                    let draw_start = start_row.max(first_visible.saturating_sub(1));
+                    let draw_end = end_row.min(last_visible.saturating_sub(1));
+                    let top_inset = if draw_start == start_row { 6.0 } else { 0.0 };
+                    let top_y = (draw_start as f32) * CMD_ROW_PITCH + top_inset;
+                    let bot_y = ((draw_end + 1) as f32) * CMD_ROW_PITCH - 1.0;
+                    let frame_h = (bot_y - top_y).max(20.0);
+                    let frame_bg = if is_selected_block {
+                        Color::srgba(1.0, 1.0, 1.0, 0.032)
+                    } else {
+                        Color::srgba(1.0, 1.0, 1.0, 0.013)
+                    };
+                    let frame_border = if is_selected_block {
+                        Color::srgba(0.80, 0.84, 0.90, 0.34)
+                    } else {
+                        Color::srgba(0.62, 0.66, 0.72, 0.14)
+                    };
+                    let frame = commands
+                        .spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(-2),
+                                right: px(-2),
+                                top: px(top_y),
+                                height: px(frame_h),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(6)),
+                                ..default()
+                            },
+                            BackgroundColor(frame_bg),
+                            BorderColor::all(frame_border),
+                            Pickable::IGNORE,
+                        ))
+                        .id();
+                    commands.entity(body_entity).add_child(frame);
+                }
+            }
+
             if first_visible > 0 {
                 let top_h = (first_visible as f32) * CMD_ROW_PITCH;
                 let spacer = commands
@@ -3099,32 +3113,11 @@ fn spawn_block_divider_row(
     first_cmd_idx: usize,
     is_selected_block: bool,
 ) -> Entity {
-    let range_text = if span.start_line == span.end_line {
-        format!("L{} · {}", span.start_line, span.stmt_count)
-    } else {
-        format!("L{}–L{} · {}", span.start_line, span.end_line, span.stmt_count)
-    };
-    // Strictly neutral monochrome box (no saturated colors) to delineate CFG block boundaries.
-    let bg = if is_selected_block {
-        Color::srgba(1.0, 1.0, 1.0, 0.065)
-    } else {
-        Color::srgba(1.0, 1.0, 1.0, 0.024)
-    };
-    let border = if is_selected_block {
-        Color::srgba(0.76, 0.79, 0.84, 0.56)
-    } else {
-        Color::srgba(0.46, 0.49, 0.54, 0.28)
-    };
+    // Feather-light borderless corner caption sitting softly inside the enclosing block frame.
     let title_col = if is_selected_block {
-        Color::srgba(0.86, 0.88, 0.91, 0.95)
+        Color::srgba(0.82, 0.85, 0.90, 0.82)
     } else {
-        Color::srgba(0.62, 0.65, 0.70, 0.86)
-    };
-    let meta_col = Color::srgba(0.50, 0.53, 0.58, 0.76);
-    let rule_col = if is_selected_block {
-        Color::srgba(0.72, 0.75, 0.80, 0.32)
-    } else {
-        Color::srgba(0.46, 0.49, 0.54, 0.18)
+        Color::srgba(0.58, 0.61, 0.67, 0.56)
     };
     let title = span.title.clone();
     commands
@@ -3135,46 +3128,31 @@ fn spawn_block_divider_row(
                 flex_shrink: 0.0,
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: px(6),
-                padding: UiRect::axes(px(8), px(2)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
+                align_items: AlignItems::FlexEnd,
+                padding: UiRect {
+                    left: px(7),
+                    right: px(6),
+                    top: px(8),
+                    bottom: px(2),
+                },
             }
-            BackgroundColor({bg})
-            BorderColor::all(border)
+            BackgroundColor({Color::NONE})
             BlockDividerRow {
                 block_id: {span.block_id.clone()},
                 first_cmd_idx: {first_cmd_idx},
                 start_line: {span.start_line},
                 end_line: {span.end_line},
             }
-            Tooltip("CFG Block divider — click to jump and focus this Block in Graph")
+            Tooltip("Focus Block in Graph")
             EntityCursor::System(SystemCursorIcon::Pointer)
             on(on_block_divider_press)
             Children [
                 Text({title})
                 TextFont {
-                    font: FontSourceTemplate::Handle(fonts::BOLD),
-                    font_size: FontSize::Px(10.0),
-                }
-                TextColor({title_col})
-                TextLayout { linebreak: LineBreak::NoWrap }
-                Pickable::IGNORE
-                --
-                Node {
-                    flex_grow: 1.0,
-                    height: px(1),
-                }
-                BackgroundColor({rule_col})
-                Pickable::IGNORE
-                --
-                Text({range_text})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
                     font_size: FontSize::Px(9.5),
                 }
-                TextColor({meta_col})
+                TextColor({title_col})
                 TextLayout { linebreak: LineBreak::NoWrap }
                 Pickable::IGNORE
             ]

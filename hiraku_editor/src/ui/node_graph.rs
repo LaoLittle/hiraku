@@ -896,7 +896,7 @@ pub fn node_graph_panel_scene() -> impl Scene {
                 }
                 ZIndex(80)
                 GraphContextMenuOverlay
-                BackgroundColor({Color::srgba(0.105, 0.112, 0.128, 0.98)})
+                BackgroundColor({Color::srgb(0.105, 0.112, 0.128)})
                 BorderColor::all(Color::srgb(0.24, 0.26, 0.31))
                 Pickable::default()
                 on(on_context_menu_backdrop_press)
