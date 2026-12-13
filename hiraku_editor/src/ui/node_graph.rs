@@ -188,6 +188,7 @@ pub struct GraphCanvasView {
     pub multi_selected_nodes: std::collections::BTreeSet<String>,
     pub hovered_task_handle: Option<String>,
     pub selected_task_handle: Option<String>,
+    pub last_locate_click: Option<f64>,
 }
 
 impl Default for GraphCanvasView {
@@ -214,6 +215,7 @@ impl Default for GraphCanvasView {
             multi_selected_nodes: std::collections::BTreeSet::new(),
             hovered_task_handle: None,
             selected_task_handle: None,
+            last_locate_click: None,
         }
     }
 }
@@ -876,6 +878,13 @@ pub fn node_graph_panel_scene() -> impl Scene {
                     }
                     Tooltip("Fit Graph to View")
                     on(on_fit_graph)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon_colored(Icon::Crosshair, 13.5, colors::PLAY_GREEN)} },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Locate Playing Unit (Click: current level, Double-click: Script Block)")
+                    on(on_locate_playing)
                 ]
                 --
                 // Right-click secondary context menu overlay (canvas / script / folder actions)
@@ -1049,6 +1058,116 @@ fn on_fit_graph(
     view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
 }
 
+fn on_locate_playing(
+    _: On<Activate>,
+    time: Res<Time>,
+    runtime_status: Option<Res<RuntimeControlStatus>>,
+    q_vp: Query<&ComputedNode, With<GraphViewport>>,
+    mut project: ResMut<EditorProject>,
+    mut view: ResMut<GraphCanvasView>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let now = time.elapsed_secs_f64();
+    let is_double_click = view
+        .last_locate_click
+        .is_some_and(|prev_t| (now - prev_t) < 0.42);
+    view.last_locate_click = if is_double_click { None } else { Some(now) };
+
+    let vp_size = q_vp
+        .single()
+        .map(|c| c.size() * c.inverse_scale_factor())
+        .unwrap_or(Vec2::new(720.0, 340.0));
+
+    let rt_script = runtime_status
+        .as_deref()
+        .and_then(|s| s.current_script.clone());
+    let rt_line = runtime_status.as_deref().and_then(|s| s.current_line);
+
+    if is_double_click {
+        let Some(target_script) = rt_script.or_else(|| project.active_tab.clone()) else {
+            return;
+        };
+        let target_line = if runtime_status
+            .as_deref()
+            .and_then(|s| s.current_script.as_deref())
+            == Some(target_script.as_str())
+        {
+            rt_line
+        } else {
+            project.selected_command_item().map(|c| c.line)
+        };
+        project.enter_script_scope(target_script.clone());
+        if let Some(line) = target_line {
+            project.jump_to_playing_line(&target_script, line);
+        }
+        let graph = active_display_graph(&project);
+        let target_node = target_line
+            .and_then(|l| graph.block_for_line(l).and_then(|id| graph.node(id)))
+            .or_else(|| graph.nodes.first());
+        if let Some(node) = target_node {
+            let node_id = node.id.clone();
+            let center_world = node.position + Vec2::new(118.0, 64.0);
+            view.target_zoom = 1.05;
+            view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
+            project.select_graph_node(Some(node_id));
+            redraw.write(RequestRedraw);
+        }
+        return;
+    }
+
+    // Single-click: locate the currently executing unit within the current graph scope
+    // (Root -> Folder/Script, Folder -> Script, Script -> Basic Block), with fallback to active tab.
+    let graph = active_display_graph(&project);
+    let target_node = match &project.graph_scope {
+        GraphScope::Script(scope_script) => {
+            if rt_script.as_deref() == Some(scope_script.as_str())
+                && let Some(line) = rt_line
+                && let Some(block_id) = graph.block_for_line(line)
+            {
+                graph.node(block_id)
+            } else if project.active_tab.as_deref() == Some(scope_script.as_str())
+                && let Some(sel_line) = project.selected_command_item().map(|c| c.line)
+                && let Some(block_id) = graph.block_for_line(sel_line)
+            {
+                graph.node(block_id)
+            } else {
+                graph.nodes.first()
+            }
+        }
+        GraphScope::Root | GraphScope::Folder(_) => {
+            let lookup_script = rt_script.as_deref().or(project.active_tab.as_deref());
+            lookup_script
+                .and_then(|s| graph.node_for_script(s).and_then(|id| graph.node(id)))
+                .or_else(|| {
+                    project
+                        .active_tab
+                        .as_deref()
+                        .and_then(|s| graph.node_for_script(s).and_then(|id| graph.node(id)))
+                })
+        }
+    };
+
+    if let Some(node) = target_node {
+        let node_id = node.id.clone();
+        let center_world = node.position + Vec2::new(118.0, 72.0);
+        view.target_zoom = view.target_zoom.clamp(0.85, 1.15);
+        view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
+        if let GraphScope::Script(scope_script) = &project.graph_scope.clone()
+            && rt_script.as_deref() == Some(scope_script.as_str())
+            && let Some(line) = rt_line
+        {
+            project.jump_to_playing_line(scope_script, line);
+        }
+        project.select_graph_node(Some(node_id));
+        redraw.write(RequestRedraw);
+    } else if let Some(playing) = rt_script {
+        project.log_info(format!(
+            "Currently playing `{playing}` (double-click Locate to jump directly to its Script Block)"
+        ));
+        project.bump();
+    }
+}
+
 fn on_viewport_press(
     press: On<PointerPress>,
     panel_win: PanelWindowQuery,
@@ -1093,6 +1212,7 @@ fn cursor_graph_positions(
     Some((local_pos, world_pos))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn on_node_card_press(
     mut press: On<PointerPress>,
     cards: Query<(&GraphNodeCard, &GraphNodeAnim)>,
@@ -1100,6 +1220,7 @@ fn on_node_card_press(
     panel_win: PanelWindowQuery,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     time: Res<Time>,
+    runtime_status: Option<Res<RuntimeControlStatus>>,
     mut project: ResMut<EditorProject>,
     mut view: ResMut<GraphCanvasView>,
     mut menu: ResMut<GraphContextMenuState>,
@@ -1166,8 +1287,9 @@ fn on_node_card_press(
                 project.enter_folder_scope(folder.clone());
                 view.target_offset = Vec2::new(32.0, 58.0);
                 view.target_zoom = 0.96;
-            } else if let Some((start_line, _end_line)) = card.block_line_range {
-                // Level 3: double-click a Basic Block to focus camera & jump Command List to its start.
+            } else if let Some((start_line, end_line)) = card.block_line_range {
+                // Level 3: double-click a Basic Block to focus camera & jump Command List.
+                // If this block is currently executing, jump straight to the active runtime command.
                 let vp_size = q_vp
                     .single()
                     .map(|(c, _)| c.size() * c.inverse_scale_factor())
@@ -1176,7 +1298,17 @@ fn on_node_card_press(
                 let center_world = anim.current + Vec2::new(118.0, 64.0);
                 view.target_offset = vp_size * 0.5 - center_world * view.target_zoom;
                 if let Some(script_path) = &card.primary_script {
-                    project.jump_to_script_line(script_path, start_line);
+                    let playing_line = runtime_status.as_deref().and_then(|s| {
+                        (s.current_script.as_deref() == Some(script_path.as_str()))
+                            .then_some(s.current_line)
+                            .flatten()
+                            .filter(|&l| card.is_playing || (l >= start_line && l <= end_line))
+                    });
+                    if let Some(line) = playing_line {
+                        project.jump_to_playing_line(script_path, line);
+                    } else {
+                        project.jump_to_script_line(script_path, start_line);
+                    }
                 }
             } else if let Some(script_path) = &card.primary_script {
                 // Level 1/2 -> Level 3: drill into Script Semantic Basic Block CFG (`Home > ... > Script`).
@@ -1202,9 +1334,19 @@ fn on_node_card_press(
         } else if !view.multi_selected_nodes.contains(&card.node_id) {
             view.multi_selected_nodes.clear();
         }
-        if let Some((start_line, _end_line)) = card.block_line_range {
+        if let Some((start_line, end_line)) = card.block_line_range {
             if let Some(script_path) = &card.primary_script {
-                project.jump_to_script_line(script_path, start_line);
+                let playing_line = runtime_status.as_deref().and_then(|s| {
+                    (s.current_script.as_deref() == Some(script_path.as_str()))
+                        .then_some(s.current_line)
+                        .flatten()
+                        .filter(|&l| card.is_playing || (l >= start_line && l <= end_line))
+                });
+                if let Some(line) = playing_line {
+                    project.jump_to_playing_line(script_path, line);
+                } else {
+                    project.jump_to_script_line(script_path, start_line);
+                }
             }
         } else if let Some(script_path) = &card.primary_script {
             project.open_script(script_path);

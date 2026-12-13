@@ -1074,6 +1074,28 @@ impl EditorProject {
         }
     }
 
+    /// Selects and scrolls Command List to the exact command covering a live runtime `line`
+    /// (matching the playing-row highlighter's `c.line <= line` max-by-line lookup).
+    pub fn jump_to_playing_line(&mut self, script_path: &str, line: usize) {
+        if self.active_tab.as_deref() != Some(script_path) {
+            self.open_script(script_path);
+        }
+        if let Some(doc) = self.documents.get(script_path) {
+            let best = doc
+                .commands
+                .iter()
+                .filter(|c| c.line <= line)
+                .max_by_key(|c| c.line)
+                .or_else(|| doc.commands.iter().find(|c| c.line >= line))
+                .or_else(|| doc.commands.first());
+            if let Some(cmd) = best {
+                self.selected_command = Some(cmd.id);
+                self.pending_scroll_to_command = Some(cmd.id);
+                self.bump();
+            }
+        }
+    }
+
     pub fn update_selected_command_fields(&mut self, fields: CommandFields) -> bool {
         self.apply_selected_command_fields(fields, false)
     }

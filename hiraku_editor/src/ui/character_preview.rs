@@ -48,7 +48,7 @@ use crate::ui::file_dialog::{
     FileDialogFilter, FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest,
 };
 use crate::ui::multi_window::{
-    DetachPanelButton, DetachPanelIcon, DetachablePanel, MultiWindowManager,
+    DetachPanelButton, DetachPanelIcon, DetachablePanel, MultiWindowManager, PanelWindowQuery,
     on_toggle_detach_panel_clicked,
 };
 
@@ -63,6 +63,8 @@ use crate::theme::colors;
 const MAX_COMPOSITE_DIM: u32 = 1400;
 const MAX_TEXTURE_LIGHTBOX_DIM: u32 = 1024;
 const MAX_CACHED_SOURCE_IMAGES: usize = 6;
+const CHAR_MIN_ZOOM: f32 = 0.25;
+const CHAR_MAX_ZOOM: f32 = 6.0;
 const LIGHTBOX_W: f32 = 680.0;
 const LIGHTBOX_H: f32 = 520.0;
 const LIGHTBOX_STAGE_W: f32 = 640.0;
@@ -306,7 +308,11 @@ pub struct CharacterPreviewState {
     pub backdrop: PreviewBackdrop,
     pub fit_to_stage: bool,
     pub zoom: f32,
+    pub target_zoom: f32,
     pub pan: Vec2,
+    pub target_pan: Vec2,
+    pub pending_fit_on_settle: bool,
+    pub canvas_transform_dirty: bool,
     pub chain_options: HksChainOptions,
     pub composite_handle: Option<Handle<Image>>,
     pub composite_size: UVec2,
@@ -349,7 +355,11 @@ impl Default for CharacterPreviewState {
             backdrop: PreviewBackdrop::Checker,
             fit_to_stage: true,
             zoom: 1.0,
+            target_zoom: 1.0,
             pan: Vec2::ZERO,
+            target_pan: Vec2::ZERO,
+            pending_fit_on_settle: false,
+            canvas_transform_dirty: true,
             chain_options: HksChainOptions::default(),
             composite_handle: None,
             composite_size: UVec2::ZERO,
@@ -530,6 +540,7 @@ impl Plugin for CharacterPreviewPlugin {
                     handle_preview_shortcuts,
                     handle_preview_pan_zoom_and_scroll,
                     sync_characters_workspace_ui,
+                    animate_character_canvas_transform,
                     sync_texture_lightbox_ui,
                 )
                     .chain(),
@@ -1302,23 +1313,80 @@ fn on_reload_catalog(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) 
     state.invalidate_catalog();
 }
 
+fn clamp_preview_pan(pan: Vec2, zoom: f32) -> Vec2 {
+    let limit = 1200.0 * zoom.max(1.0);
+    pan.clamp(Vec2::splat(-limit), Vec2::splat(limit))
+}
+
+fn apply_cursor_anchored_zoom(
+    target_zoom: f32,
+    target_pan: Vec2,
+    anchor: Vec2,
+    factor: f32,
+) -> (f32, Vec2) {
+    let old_z = target_zoom.clamp(CHAR_MIN_ZOOM, CHAR_MAX_ZOOM);
+    let new_z = (old_z * factor).clamp(CHAR_MIN_ZOOM, CHAR_MAX_ZOOM);
+    let ratio = new_z / old_z;
+    let new_pan = clamp_preview_pan(anchor - (anchor - target_pan) * ratio, new_z);
+    (new_z, new_pan)
+}
+
+fn step_coupled_preview_zoom(
+    zoom: f32,
+    target_zoom: f32,
+    pan: Vec2,
+    target_pan: Vec2,
+    dt: f32,
+) -> (f32, Vec2, bool) {
+    let t = 1.0 - (-18.0 * dt.clamp(0.0, 0.1)).exp();
+    let old_z = zoom.max(CHAR_MIN_ZOOM);
+    let dz_rem = target_zoom - old_z;
+    let dp_rem = target_pan - pan;
+    if dz_rem.abs() < 0.0005 && dp_rem.length() < 0.2 {
+        return (target_zoom, target_pan, false);
+    }
+    let next_z = if dz_rem.abs() < 0.0005 {
+        target_zoom
+    } else {
+        old_z + dz_rem * t
+    };
+    let next_pan = if dz_rem.abs() > 1e-4 {
+        // Couple pan progress strictly to zoom progress so the image point under the
+        // cursor stays locked with zero drift across every intermediate frame.
+        let alpha = ((next_z - old_z) / dz_rem).clamp(0.0, 1.0);
+        pan.lerp(target_pan, alpha)
+    } else if dp_rem.length() < 0.2 {
+        target_pan
+    } else {
+        pan + dp_rem * t
+    };
+    (next_z, next_pan, true)
+}
+
 fn on_zoom_out(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
     state.fit_to_stage = false;
-    state.zoom = (state.zoom / 1.25).clamp(0.25, 4.0);
-    state.ui_dirty = true;
+    state.pending_fit_on_settle = false;
+    let (nz, np) = apply_cursor_anchored_zoom(state.target_zoom, state.target_pan, Vec2::ZERO, 1.0 / 1.25);
+    state.target_zoom = nz;
+    state.target_pan = np;
+    state.canvas_transform_dirty = true;
 }
 
 fn on_zoom_in(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
     state.fit_to_stage = false;
-    state.zoom = (state.zoom * 1.25).clamp(0.25, 4.0);
-    state.ui_dirty = true;
+    state.pending_fit_on_settle = false;
+    let (nz, np) = apply_cursor_anchored_zoom(state.target_zoom, state.target_pan, Vec2::ZERO, 1.25);
+    state.target_zoom = nz;
+    state.target_pan = np;
+    state.canvas_transform_dirty = true;
 }
 
 fn on_zoom_fit(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
-    state.fit_to_stage = true;
-    state.zoom = 1.0;
-    state.pan = Vec2::ZERO;
-    state.ui_dirty = true;
+    state.fit_to_stage = false;
+    state.pending_fit_on_settle = true;
+    state.target_zoom = 1.0;
+    state.target_pan = Vec2::ZERO;
+    state.canvas_transform_dirty = true;
 }
 
 fn on_reset_poses(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
@@ -1417,8 +1485,12 @@ fn on_select_character_press(
             state.auto_pose_checked_for = None;
             state.selected_pose_category = "All".to_string();
             state.pan = Vec2::ZERO;
+            state.target_pan = Vec2::ZERO;
             state.fit_to_stage = true;
+            state.pending_fit_on_settle = false;
             state.zoom = 1.0;
+            state.target_zoom = 1.0;
+            state.canvas_transform_dirty = true;
             state.ui_dirty = true;
             state.render_dirty = true;
         }
@@ -1644,8 +1716,12 @@ fn consume_preview_requests(
                 state.auto_pose_checked_for = Some(character_id.clone());
                 state.selected_pose_category = "All".to_string();
                 state.pan = Vec2::ZERO;
+                state.target_pan = Vec2::ZERO;
                 state.fit_to_stage = true;
+                state.pending_fit_on_settle = false;
                 state.zoom = 1.0;
+                state.target_zoom = 1.0;
+                state.canvas_transform_dirty = true;
                 state.ui_dirty = true;
                 state.render_dirty = true;
             }
@@ -1676,26 +1752,23 @@ fn handle_preview_shortcuts(
     }
 }
 
-fn handle_preview_pan_zoom_and_scroll(
-    workspace_tab: Res<WorkbenchWorkspaceTab>,
-    multi_window: Res<MultiWindowManager>,
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
-    mut motion: MessageReader<MouseMotion>,
-    mut wheel: MessageReader<MouseWheel>,
-    hover_map: Res<HoverMap>,
-    parents: Query<&ChildOf>,
-    mut state: ResMut<CharacterPreviewState>,
-    mut q_stage: Query<(Entity, &mut EntityCursor), With<CharStageViewport>>,
-    mut q_roster_scroll: Query<
-        (Entity, &ComputedNode, &mut ScrollPosition),
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+struct CharPreviewScrollQueries<'w, 's> {
+    roster_scroll: Query<
+        'w,
+        's,
+        (Entity, &'static ComputedNode, &'static mut ScrollPosition),
         (
             With<CharRosterScrollArea>,
             Without<CharLeftScrollArea>,
             Without<CharLayersScrollArea>,
         ),
     >,
-    q_roster_body: Query<
-        &ComputedNode,
+    roster_body: Query<
+        'w,
+        's,
+        &'static ComputedNode,
         (
             With<CharRosterBody>,
             Without<CharRosterScrollArea>,
@@ -1703,16 +1776,20 @@ fn handle_preview_pan_zoom_and_scroll(
             Without<CharLayersScrollArea>,
         ),
     >,
-    mut q_left_scroll: Query<
-        (Entity, &ComputedNode, &mut ScrollPosition),
+    left_scroll: Query<
+        'w,
+        's,
+        (Entity, &'static ComputedNode, &'static mut ScrollPosition),
         (
             With<CharLeftScrollArea>,
             Without<CharRosterScrollArea>,
             Without<CharLayersScrollArea>,
         ),
     >,
-    q_left_body: Query<
-        &ComputedNode,
+    left_body: Query<
+        'w,
+        's,
+        &'static ComputedNode,
         (
             With<CharLeftBody>,
             Without<CharRosterScrollArea>,
@@ -1720,16 +1797,20 @@ fn handle_preview_pan_zoom_and_scroll(
             Without<CharLayersScrollArea>,
         ),
     >,
-    mut q_layers_scroll: Query<
-        (Entity, &ComputedNode, &mut ScrollPosition),
+    layers_scroll: Query<
+        'w,
+        's,
+        (Entity, &'static ComputedNode, &'static mut ScrollPosition),
         (
             With<CharLayersScrollArea>,
             Without<CharRosterScrollArea>,
             Without<CharLeftScrollArea>,
         ),
     >,
-    q_layers_body: Query<
-        &ComputedNode,
+    layers_body: Query<
+        'w,
+        's,
+        &'static ComputedNode,
         (
             With<CharLayersBody>,
             Without<CharRosterScrollArea>,
@@ -1737,6 +1818,21 @@ fn handle_preview_pan_zoom_and_scroll(
             Without<CharLeftScrollArea>,
         ),
     >,
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn handle_preview_pan_zoom_and_scroll(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    multi_window: Res<MultiWindowManager>,
+    panel_win: PanelWindowQuery,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
+    mut motion: MessageReader<MouseMotion>,
+    mut wheel: MessageReader<MouseWheel>,
+    hover_map: Res<HoverMap>,
+    parents: Query<&ChildOf>,
+    mut state: ResMut<CharacterPreviewState>,
+    mut q_stage: Query<(Entity, &ComputedNode, &UiGlobalTransform, &mut EntityCursor), With<CharStageViewport>>,
+    mut scrolls: CharPreviewScrollQueries,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let mut mouse_delta = Vec2::ZERO;
@@ -1750,18 +1846,20 @@ fn handle_preview_pan_zoom_and_scroll(
     {
         if state.panning {
             state.panning = false;
-            if let Ok((_, mut cursor)) = q_stage.single_mut() {
+            if let Ok((_, _, _, mut cursor)) = q_stage.single_mut() {
                 *cursor = EntityCursor::System(SystemCursorIcon::Grab);
             }
         }
     } else if state.panning {
-        if let Ok((_, mut cursor)) = q_stage.single_mut() {
+        if let Ok((_, _, _, mut cursor)) = q_stage.single_mut() {
             *cursor = EntityCursor::System(SystemCursorIcon::Grabbing);
         }
         if mouse_delta != Vec2::ZERO {
-            state.pan += mouse_delta;
-            state.pan = state.pan.clamp(Vec2::splat(-1200.0), Vec2::splat(1200.0));
-            state.ui_dirty = true;
+            state.fit_to_stage = false;
+            state.pending_fit_on_settle = false;
+            state.pan = clamp_preview_pan(state.pan + mouse_delta, state.zoom);
+            state.target_pan = state.pan;
+            state.canvas_transform_dirty = true;
             redraw.write(RequestRedraw);
         }
     }
@@ -1772,13 +1870,22 @@ fn handle_preview_pan_zoom_and_scroll(
     }
 
     let mut delta_y = 0.0f32;
+    let mut zoom_factor = 1.0f32;
+    let mut has_wheel = false;
     for ev in wheel.read() {
-        delta_y += match ev.unit {
-            MouseScrollUnit::Line => ev.y * 28.0,
-            MouseScrollUnit::Pixel => ev.y,
-        };
+        has_wheel = true;
+        match ev.unit {
+            MouseScrollUnit::Line => {
+                delta_y += ev.y * 28.0;
+                zoom_factor *= 1.14_f32.powf(ev.y);
+            }
+            MouseScrollUnit::Pixel => {
+                delta_y += ev.y;
+                zoom_factor *= (ev.y * 0.0055).clamp(-0.6, 0.6).exp();
+            }
+        }
     }
-    if delta_y.abs() < f32::EPSILON {
+    if !has_wheel || delta_y.abs() < f32::EPSILON {
         return;
     }
 
@@ -1789,25 +1896,39 @@ fn handle_preview_pan_zoom_and_scroll(
         })
     };
 
-    // Wheel zoom when hovering the center standing-art stage
-    if let Ok((stage_entity, _)) = q_stage.single()
+    // Smooth cursor-anchored wheel zoom when hovering the center standing-art stage
+    if let Ok((stage_entity, stage_computed, stage_tf, _)) = q_stage.single()
         && is_hovered(stage_entity)
     {
-        let factor = if delta_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
-        state.fit_to_stage = false;
-        state.zoom = (state.zoom * factor).clamp(0.25, 4.0);
-        state.ui_dirty = true;
+        let inv = stage_computed.inverse_scale_factor();
+        let stage_center_logical = stage_tf.to_scale_angle_translation().2 * inv;
+        let anchor = panel_win
+            .cursor(DetachablePanel::Characters)
+            .map(|c| c - stage_center_logical)
+            .unwrap_or(Vec2::ZERO);
+        if state.fit_to_stage {
+            state.fit_to_stage = false;
+            state.zoom = 1.0;
+            state.target_zoom = 1.0;
+        }
+        state.pending_fit_on_settle = false;
+        let (nz, np) =
+            apply_cursor_anchored_zoom(state.target_zoom, state.target_pan, anchor, zoom_factor);
+        state.target_zoom = nz;
+        state.target_pan = np;
+        state.canvas_transform_dirty = true;
         redraw.write(RequestRedraw);
         return;
     }
 
     // Scroll compact character roster box first when hovered
-    if let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = q_roster_scroll.single_mut()
+    if let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = scrolls.roster_scroll.single_mut()
         && is_hovered(scroll_entity)
     {
         let viewport_h =
             (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 8.0).max(1.0);
-        let content_h = q_roster_body
+        let content_h = scrolls
+            .roster_body
             .single()
             .ok()
             .map(|b| b.size().y * b.inverse_scale_factor())
@@ -1824,12 +1945,13 @@ fn handle_preview_pan_zoom_and_scroll(
     }
 
     // Scroll left roster/pose pane
-    if let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = q_left_scroll.single_mut()
+    if let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = scrolls.left_scroll.single_mut()
         && is_hovered(scroll_entity)
     {
         let viewport_h =
             (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 20.0).max(1.0);
-        let content_h = q_left_body
+        let content_h = scrolls
+            .left_body
             .single()
             .ok()
             .map(|b| b.size().y * b.inverse_scale_factor())
@@ -1844,12 +1966,13 @@ fn handle_preview_pan_zoom_and_scroll(
     }
 
     // Scroll right resolved layers pane
-    if let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = q_layers_scroll.single_mut()
+    if let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = scrolls.layers_scroll.single_mut()
         && is_hovered(scroll_entity)
     {
         let viewport_h =
             (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 16.0).max(1.0);
-        let content_h = q_layers_body
+        let content_h = scrolls
+            .layers_body
             .single()
             .ok()
             .map(|b| b.size().y * b.inverse_scale_factor())
@@ -2341,6 +2464,101 @@ fn sync_characters_workspace_ui(
     }
 
     state.ui_dirty = false;
+    state.canvas_transform_dirty = false;
+}
+
+/// Smoothly animates Character Preview `zoom` and `pan` toward their targets at 60/120fps
+/// without rebuilding the roster/pose/layers DOM trees, keeping the point under the cursor locked.
+fn animate_character_canvas_transform(
+    time: Res<Time>,
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    multi_window: Res<MultiWindowManager>,
+    mut state: ResMut<CharacterPreviewState>,
+    q_stage_computed: Query<&ComputedNode, With<CharStageViewport>>,
+    mut q_img: Query<&mut Node, With<CharCanvasImage>>,
+    mut q_zoom_lbl: Query<&mut Text, With<CharZoomLabel>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let chars_active = *workspace_tab == WorkbenchWorkspaceTab::Characters
+        || multi_window.is_detached(DetachablePanel::Characters);
+    if !chars_active {
+        return;
+    }
+
+    let (next_z, next_pan, animating) = step_coupled_preview_zoom(
+        state.zoom,
+        state.target_zoom,
+        state.pan,
+        state.target_pan,
+        time.delta_secs(),
+    );
+    let moved = animating
+        || (next_z - state.zoom).abs() > f32::EPSILON
+        || (next_pan - state.pan).length_squared() > f32::EPSILON;
+
+    if !moved && !state.canvas_transform_dirty {
+        return;
+    }
+
+    state.zoom = next_z;
+    state.pan = next_pan;
+    if !animating && state.pending_fit_on_settle {
+        state.fit_to_stage = true;
+        state.pending_fit_on_settle = false;
+    }
+    state.canvas_transform_dirty = false;
+
+    let stage_outer = q_stage_computed
+        .single()
+        .ok()
+        .map(|c| {
+            let s = c.size() * c.inverse_scale_factor();
+            if s.x > 40.0 && s.y > 40.0 {
+                s
+            } else {
+                Vec2::new(620.0, 620.0)
+            }
+        })
+        .unwrap_or(Vec2::new(620.0, 620.0));
+    let stage_size = (stage_outer - Vec2::splat(24.0)).max(Vec2::splat(120.0));
+
+    if let Ok(mut img_style) = q_img.single_mut()
+        && state.composite_handle.is_some()
+        && state.composite_size.x > 0
+        && state.composite_size.y > 0
+        && state.status_message.is_none()
+    {
+        let (disp_w, disp_h) = compute_display_dimensions(
+            state.composite_size,
+            stage_size,
+            state.fit_to_stage,
+            state.zoom,
+        );
+        let disp_w = if disp_w.is_finite() { disp_w.max(1.0) } else { 1.0 };
+        let disp_h = if disp_h.is_finite() { disp_h.max(1.0) } else { 1.0 };
+        let left = (stage_outer.x - disp_w) * 0.5 + state.pan.x;
+        let top = (stage_outer.y - disp_h) * 0.5 + state.pan.y;
+        img_style.position_type = PositionType::Absolute;
+        img_style.width = px(disp_w);
+        img_style.height = px(disp_h);
+        img_style.left = px(left);
+        img_style.top = px(top);
+    }
+
+    if let Ok(mut zoom_txt) = q_zoom_lbl.single_mut() {
+        let next_label = if state.fit_to_stage && state.pan.length() < 0.5 {
+            "Fit".to_string()
+        } else {
+            format!("{}%", (state.zoom * 100.0).round() as i32)
+        };
+        if zoom_txt.0 != next_label {
+            zoom_txt.0 = next_label;
+        }
+    }
+
+    if animating || moved {
+        redraw.write(RequestRedraw);
+    }
 }
 
 fn sync_texture_lightbox_ui(
@@ -3086,7 +3304,7 @@ pub fn compute_display_dimensions(
     let scale = if fit_to_stage {
         fit_scale
     } else {
-        fit_scale * zoom.clamp(0.25, 4.0)
+        fit_scale * zoom.clamp(CHAR_MIN_ZOOM, CHAR_MAX_ZOOM)
     };
     ((iw * scale).max(1.0), (ih * scale).max(1.0))
 }
@@ -4006,5 +4224,33 @@ bg("bg/room").show()
             ),
             "unexpected inserted source:\n{next}"
         );
+    }
+
+    #[test]
+    fn cursor_anchored_zoom_has_zero_drift_during_coupled_animation() {
+        let mut zoom = 1.0_f32;
+        let mut pan = Vec2::new(20.0, -15.0);
+        let anchor = Vec2::new(140.0, -95.0);
+        let image_pt_before = (anchor - pan) / zoom;
+
+        let (target_zoom, target_pan) = apply_cursor_anchored_zoom(zoom, pan, anchor, 2.4);
+        let image_pt_target = (anchor - target_pan) / target_zoom;
+        assert!((image_pt_before - image_pt_target).length() < 1e-4);
+
+        for _ in 0..40 {
+            let (nz, np, anim) = step_coupled_preview_zoom(zoom, target_zoom, pan, target_pan, 1.0 / 60.0);
+            zoom = nz;
+            pan = np;
+            let image_pt_now = (anchor - pan) / zoom;
+            assert!(
+                (image_pt_before - image_pt_now).length() < 1e-3,
+                "anchor drifted during frame: before={image_pt_before:?} now={image_pt_now:?}"
+            );
+            if !anim {
+                break;
+            }
+        }
+        assert!((zoom - target_zoom).abs() < 1e-3);
+        assert!((pan - target_pan).length() < 0.25);
     }
 }
