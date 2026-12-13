@@ -6,7 +6,7 @@ use super::{
 use hiraku_script::{Bytecode, LinkedProgram, ModuleId, ScriptSource};
 
 mod catalog;
-mod index;
+pub(crate) mod index;
 pub(crate) use catalog::{
     ProjectCatalogs, compile_full_story_program, compile_story_program,
     compile_story_program_beside, compile_story_program_detailed, project_sources,
@@ -81,6 +81,11 @@ fn story_entry(
         .paths
         .get(entry)
         .or_else(|| project.modules.get(entry))
+        .or_else(|| {
+            hiraku_script::project::canonical_module_name(entry)
+                .ok()
+                .and_then(|module| project.modules.get(&module))
+        })
         .copied()
         .ok_or_else(|| format!("story entry `{entry}` is missing"))?;
     Ok(StoryProgram::Project {
@@ -219,7 +224,9 @@ pub(crate) fn compile_library_project_with_pass(
     let story_sources: Vec<ScriptSource> = sources
         .into_iter()
         .map(|source| {
-            if is_ui_module_source(&source.source) {
+            if is_ui_module_source(&source.source)
+                || super::ui_contracts::is_ui_only_module(&source.source)
+            {
                 story_stub_for_ui_module(&source)
             } else {
                 source

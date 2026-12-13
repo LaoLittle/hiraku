@@ -241,7 +241,13 @@ impl ExecutionRuntime {
     pub(crate) fn program_for_path(&self, path: &str) -> Option<crate::script::story::StoryProgram> {
         // A call target is part of its caller's closure, not a reproducible
         // top-level entry image for a new session or checkpoint.
-        (self.entry_path() == Some(path)).then(|| self.entry_program())
+        let matches_entry = self.entry_path() == Some(path)
+            || self.program.modules.get(self.entry.0 as usize).is_some_and(|m| {
+                m.name.as_deref().is_some_and(|name| {
+                    hiraku_script::project::canonical_module_name(path).as_deref() == Ok(name)
+                })
+            });
+        matches_entry.then(|| self.entry_program())
     }
 
     pub(crate) fn current_script(&self) -> Option<&str> {
@@ -387,14 +393,16 @@ impl ExecutionRuntime {
         execution: ExecutionId,
         path: &str,
     ) -> Result<(), ExecutionRuntimeError> {
+        let target_module = hiraku_script::project::canonical_module_name(path).ok();
         let module = self.program.modules.iter().find(|module| {
             self.is_user_story_module(module.id)
-                && module
+                && (module
                     .bytecode
                     .debug
                     .source
                     .as_ref()
                     .is_some_and(|source| source.path == path)
+                    || (target_module.is_some() && module.name == target_module))
         })
         .ok_or_else(|| VmError::InvalidSnapshot("called story is not in the linked project".into()))?;
         let vm = Vm::new(module.execution_bytecode().clone())?;

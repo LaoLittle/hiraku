@@ -75,6 +75,37 @@ fn script_duration(value: Duration) -> Result<ScriptDuration, NativeError> {
 pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
     factory::register_hks(registry).expect("clock factory registration must be consistent");
     methods::register_hks(registry).expect("clock methods registration must be consistent");
+    for (selector_type, ty_name) in [
+        ("CountdownBuilder", "CountdownBuilder"),
+        ("Countdown", "Countdown"),
+    ] {
+        let sym = registry.define_type(ty_name);
+        let id = hiraku_script::native::stable_builtin_id(&format!("{selector_type}.onExpire"));
+        registry
+            .set_signature(
+                id,
+                hiraku_script::FunctionSignature {
+                    receiver: Some(hiraku_script::ScriptType::Named(sym)),
+                    parameters: vec![hiraku_script::ScriptType::Module],
+                    variadic: None,
+                    result: hiraku_script::ScriptType::Named(sym),
+                    auto_bounds: Vec::new(),
+                },
+            )
+            .expect("onExpire Module signature");
+        registry
+            .add_overload(
+                id,
+                hiraku_script::FunctionSignature {
+                    receiver: Some(hiraku_script::ScriptType::Named(sym)),
+                    parameters: vec![hiraku_script::ScriptType::String],
+                    variadic: None,
+                    result: hiraku_script::ScriptType::Named(sym),
+                    auto_bounds: Vec::new(),
+                },
+            )
+            .expect("onExpire String overload");
+    }
     #[cfg(test)]
     registry.register_fn("test.remaining", hiraku_script::NativeEffect::Query, methods::remaining)
         .expect("test query registers before the native schema is frozen");
@@ -122,12 +153,25 @@ mod methods {
         let PendingTimer::Create { name: target, .. } = context.clock.create(builder.0)? else { unreachable!() };
         *target = Some(name); Ok(builder)
     }
-    #[hks(name = "onExpire", selector = "CountdownBuilder", receiver)]
-    fn on_expire(context: &mut StoryHostContext, builder: CountdownBuilder, path: String) -> Result<CountdownBuilder, NativeError> {
+    #[hks(name = "onExpire", selector = "CountdownBuilder", receiver, raw)]
+    fn on_expire(context: &mut StoryHostContext, call: &hiraku_script::BuiltinCall) -> Result<hiraku_script::Value, NativeError> {
+        let Some(recv) = call.receiver.as_ref() else {
+            return Err(NativeError::message("onExpire requires a CountdownBuilder receiver"));
+        };
+        let [target] = call.arguments.as_slice() else {
+            return Err(NativeError::message("onExpire expects a Module or script path"));
+        };
+        let builder = <CountdownBuilder as hiraku_script::native::FromHksValue>::from_hks_value(recv)?;
+        let path = match &target.value {
+            hiraku_script::Value::Module(module) => crate::script::navigation::module_name_to_path(module),
+            hiraku_script::Value::String(path) => path.clone(),
+            _ => return Err(NativeError::TypeMismatch("Module")),
+        };
         let mut request = NavigationRequest::goto(path)?.with_origin(context.origin.clone());
         request.preload = Some(false);
         let PendingTimer::Create { navigation, .. } = context.clock.create(builder.0)? else { unreachable!() };
-        *navigation = Some(request); Ok(builder)
+        *navigation = Some(request);
+        Ok(hiraku_script::native::IntoHksValue::into_hks_value(builder))
     }
     #[hks(name = "commit", selector = "CountdownBuilder", receiver, statement_commit)]
     pub(crate) fn commit(context: &mut StoryHostContext, builder: CountdownBuilder) -> Result<Countdown, NativeError> {
@@ -144,12 +188,28 @@ mod methods {
         context.clock.validate_name(timer.0, &name)?;
         context.clock.get_mut(timer)?.name = Some(name); Ok(timer)
     }
-    #[hks(name = "onExpire", selector = "Countdown", receiver)]
-    pub(crate) fn identity_on_expire(context: &mut StoryHostContext, timer: Countdown, path: String) -> Result<Countdown, NativeError> {
+    pub(crate) fn set_identity_on_expire(context: &mut StoryHostContext, timer: Countdown, path: String) -> Result<Countdown, NativeError> {
         let mut request = NavigationRequest::goto(path)?.with_origin(context.origin.clone());
         request.preload = Some(false);
         context.clock.get_mut(timer)?.navigation = Some(request);
         Ok(timer)
+    }
+    #[hks(name = "onExpire", selector = "Countdown", receiver, raw)]
+    pub(crate) fn identity_on_expire(context: &mut StoryHostContext, call: &hiraku_script::BuiltinCall) -> Result<hiraku_script::Value, NativeError> {
+        let Some(recv) = call.receiver.as_ref() else {
+            return Err(NativeError::message("onExpire requires a Countdown receiver"));
+        };
+        let [target] = call.arguments.as_slice() else {
+            return Err(NativeError::message("onExpire expects a Module or script path"));
+        };
+        let timer = <Countdown as hiraku_script::native::FromHksValue>::from_hks_value(recv)?;
+        let path = match &target.value {
+            hiraku_script::Value::Module(module) => crate::script::navigation::module_name_to_path(module),
+            hiraku_script::Value::String(path) => path.clone(),
+            _ => return Err(NativeError::TypeMismatch("Module")),
+        };
+        let timer = set_identity_on_expire(context, timer, path)?;
+        Ok(hiraku_script::native::IntoHksValue::into_hks_value(timer))
     }
     #[hks(selector = "Countdown", receiver, effect = query)]
     pub(crate) fn remaining(context: &mut StoryHostContext, timer: Countdown) -> Result<ScriptDuration, NativeError> {
@@ -280,9 +340,9 @@ mod tests {
         let builder = methods::builder_pause(&mut host.context, builder).unwrap();
         let timer = methods::commit(&mut host.context, builder).unwrap();
         assert!(!host.context.clock.timers[&timer.0].running);
-        methods::identity_on_expire(&mut host.context, timer, "next.hks".into()).unwrap();
+        methods::set_identity_on_expire(&mut host.context, timer, "next.hks".into()).unwrap();
         let snapshot = host.snapshot();
-        assert!(methods::identity_on_expire(&mut host.context, timer, "".into()).is_err());
+        assert!(methods::set_identity_on_expire(&mut host.context, timer, "".into()).is_err());
         assert_eq!(host.snapshot(), snapshot);
         let mut host = StoryNativeHost::restore(snapshot);
         assert!(!host.advance_time(Duration::from_secs(60)));
@@ -293,7 +353,7 @@ mod tests {
         assert_eq!(host.due_navigation(), Some(timer.0));
         assert!(host.expire_navigation(timer.0).is_some());
         assert!(host.due_navigation().is_none());
-        assert!(methods::identity_on_expire(&mut host.context, Countdown(u64::MAX), "missing.hks".into()).is_err());
+        assert!(methods::set_identity_on_expire(&mut host.context, Countdown(u64::MAX), "missing.hks".into()).is_err());
     }
 }
 

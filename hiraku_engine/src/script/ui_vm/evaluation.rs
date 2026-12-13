@@ -681,8 +681,11 @@ pub(crate) fn ui_project_sources(
         if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
             namespaces.insert(std::sync::Arc::<str>::from(mod_name));
         }
-        if src.path == path
-            || crate::script::ui_contracts::is_ui_module_source(&src.source)
+        if src.path == path {
+            ui_sources.push(src.clone());
+        } else if crate::script::ui_contracts::is_modal_ui_screen_source(&src.source) {
+            ui_sources.push(crate::script::ui_contracts::story_stub_for_ui_module(src));
+        } else if crate::script::ui_contracts::is_ui_module_source(&src.source)
             || crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source)
         {
             ui_sources.push(src.clone());
@@ -757,6 +760,7 @@ pub(crate) fn check_ui_project_sources(
         crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
     ];
     let mut namespaces = std::collections::BTreeSet::new();
+    let mut modal_screen_paths = std::collections::BTreeSet::new();
     for src in &sources {
         if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
             namespaces.insert(std::sync::Arc::<str>::from(mod_name));
@@ -764,6 +768,9 @@ pub(crate) fn check_ui_project_sources(
         if let Ok(parsed) = hiraku_script::parse_program(&src.source) {
             let ui_fns = hiraku_ui::exported_ui_functions(&parsed);
             if !ui_fns.is_empty() {
+                if crate::script::ui_contracts::is_modal_ui_screen_source(&src.source) {
+                    modal_screen_paths.insert(src.path.clone());
+                }
                 compiled_sources.push(src.clone());
                 for func in ui_fns {
                     ui_entries.push((src.path.clone(), func));
@@ -794,12 +801,61 @@ pub(crate) fn check_ui_project_sources(
         globals.extend(base.globals().clone());
         base.with_globals(globals)
     };
+    let index = crate::script::project::index::StoryIndex::new(&sources, |_, _| {}).ok();
+    let prepared_by_path: BTreeMap<String, hiraku_script::ScriptSource> = compiled_sources
+        .iter()
+        .skip(2)
+        .map(|src| (src.path.clone(), src.clone()))
+        .collect();
+    let modal_stubs: BTreeMap<String, hiraku_script::ScriptSource> = compiled_sources
+        .iter()
+        .filter(|src| modal_screen_paths.contains(&src.path))
+        .map(|src| {
+            (
+                src.path.clone(),
+                crate::script::ui_contracts::story_stub_for_ui_module(src),
+            )
+        })
+        .collect();
     for (entry_path, entry_fn) in ui_entries {
-        let policy = ui_project_policy(&entry_path, &compiled_sources);
+        let entry_sources: Vec<hiraku_script::ScriptSource> = if let Some(selected) = index
+            .as_ref()
+            .and_then(|idx| idx.ui_sources_for(&sources, &entry_path).ok())
+        {
+            let mut list = vec![
+                ui_stdlib_source(),
+                crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
+            ];
+            for id in selected {
+                let src = &sources[id];
+                if src.path == entry_path {
+                    list.push(src.clone());
+                } else if let Some(stub) = modal_stubs.get(&src.path) {
+                    list.push(stub.clone());
+                } else if let Some(prepared) = prepared_by_path.get(&src.path) {
+                    list.push(prepared.clone());
+                }
+            }
+            list
+        } else {
+            compiled_sources
+                .iter()
+                .map(|src| {
+                    if src.path != entry_path
+                        && let Some(stub) = modal_stubs.get(&src.path)
+                    {
+                        stub.clone()
+                    } else {
+                        src.clone()
+                    }
+                })
+                .collect()
+        };
+        let policy = ui_project_policy(&entry_path, &entry_sources);
         if let Err(errors) = hiraku_ui::UiDocument::compile_function_checked_with_policy(
             &entry_path,
             Some(&entry_fn),
-            compiled_sources.clone(),
+            entry_sources,
             &manifest,
             &policy,
         ) {

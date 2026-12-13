@@ -12,6 +12,14 @@ pub mod references;
 /// Reserved segment names that cannot be used as script or folder names.
 pub const RESERVED_MODULE_SEGMENTS: &[&str] = &["root", "super", "self", "id"];
 
+/// Normalize a filesystem path segment (script stem or folder name) into its
+/// module identifier segment, converting hyphens `-` to underscores `_`
+/// (e.g. `b101-end` -> `b101_end`, `load-grid` -> `load_grid`), matching Cargo's
+/// crate-to-module naming convention.
+pub fn normalize_module_segment(segment: &str) -> String {
+    segment.replace('-', "_")
+}
+
 /// Validate a single module path segment (script stem or folder name).
 pub fn is_valid_module_segment(segment: &str) -> bool {
     let mut chars = segment.chars();
@@ -23,7 +31,8 @@ pub fn is_valid_module_segment(segment: &str) -> bool {
 }
 
 /// Derive a canonical dot-separated module name from a script path
-/// (e.g. `ch01/adv01.hks` -> `ch01.adv01`, `hdp://main/scripts/entry.hks` -> `scripts.entry`).
+/// (e.g. `ch01/adv01.hks` -> `ch01.adv01`, `scripts/b101-end.hks` -> `scripts.b101_end`,
+/// `hdp://main/scripts/entry.hks` -> `scripts.entry`).
 pub fn canonical_module_name(path: &str) -> Result<String, String> {
     let normalized = path.replace('\\', "/");
     let stripped = if let Some(rest) = normalized.strip_prefix("hdp://") {
@@ -41,15 +50,16 @@ pub fn canonical_module_name(path: &str) -> Result<String, String> {
         return Err(format!("empty script path `{path}`"));
     }
     let mut segments = Vec::new();
-    for (index, segment) in without_ext.split('/').enumerate() {
-        if !is_valid_module_segment(segment) {
+    for (index, raw_segment) in without_ext.split('/').enumerate() {
+        let segment = normalize_module_segment(raw_segment);
+        if !is_valid_module_segment(&segment) {
             return Err(format!(
-                "invalid module segment `{segment}` in `{path}`; script and folder names must be valid identifiers (letters, digits, `_`, not starting with a digit)"
+                "invalid module segment `{raw_segment}` in `{path}`; script and folder names must be valid identifiers (letters, digits, `_`, `-`, not starting with a digit)"
             ));
         }
-        if RESERVED_MODULE_SEGMENTS.contains(&segment) {
+        if RESERVED_MODULE_SEGMENTS.contains(&segment.as_str()) {
             return Err(format!(
-                "reserved name `{segment}` cannot be used as a script or folder name in `{path}`"
+                "reserved name `{raw_segment}` cannot be used as a script or folder name in `{path}`"
             ));
         }
         if index == 0 && segment == "intrinsics" {

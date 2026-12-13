@@ -48,21 +48,32 @@ pub(crate) fn is_ui_compatible_declaration_module(source: &str) -> bool {
     {
         return false;
     }
-    let story_only = story_only_api();
-    !program
-        .statements
-        .iter()
-        .any(|stmt| stmt_uses_story_only(stmt, story_only))
+    !program_uses_domain_api(&program, &domain_exclusive_apis().story_only)
 }
 
-struct StoryOnlyApi {
+/// Returns true if a `.hks` source uses UI-only globals, builtins, or selectors
+/// (such as `localization`, `history`, `count`, `item`, `preferences`, `canvas`,
+/// `text`, `image`, `button`), so story-domain compilation stubs it out cleanly.
+pub(crate) fn is_ui_only_module(source: &str) -> bool {
+    let Ok(program) = hiraku_script::parse_program(source) else {
+        return false;
+    };
+    program_uses_domain_api(&program, &domain_exclusive_apis().ui_only)
+}
+
+struct DomainApi {
     idents: std::collections::BTreeSet<String>,
     selectors: std::collections::BTreeSet<(String, String)>,
 }
 
-fn story_only_api() -> &'static StoryOnlyApi {
-    static API: std::sync::OnceLock<StoryOnlyApi> = std::sync::OnceLock::new();
-    API.get_or_init(|| {
+struct DomainExclusiveApis {
+    story_only: DomainApi,
+    ui_only: DomainApi,
+}
+
+fn domain_exclusive_apis() -> &'static DomainExclusiveApis {
+    static APIS: std::sync::OnceLock<DomainExclusiveApis> = std::sync::OnceLock::new();
+    APIS.get_or_init(|| {
         let collect_source_exports = |source: &str, out: &mut std::collections::BTreeSet<String>| {
             if let Ok(program) = hiraku_script::parse_program(source) {
                 for stmt in &program.statements {
@@ -124,60 +135,119 @@ fn story_only_api() -> &'static StoryOnlyApi {
             &mut ui_idents,
         );
 
-        StoryOnlyApi {
-            idents: story_idents.difference(&ui_idents).cloned().collect(),
-            selectors: story_selectors.difference(&ui_selectors).cloned().collect(),
+        DomainExclusiveApis {
+            story_only: DomainApi {
+                idents: story_idents.difference(&ui_idents).cloned().collect(),
+                selectors: story_selectors.difference(&ui_selectors).cloned().collect(),
+            },
+            ui_only: DomainApi {
+                idents: ui_idents.difference(&story_idents).cloned().collect(),
+                selectors: ui_selectors.difference(&story_selectors).cloned().collect(),
+            },
         }
     })
 }
 
-fn block_uses_story_only(block: &hiraku_script::Block, api: &StoryOnlyApi) -> bool {
-    block
-        .statements
-        .iter()
-        .any(|stmt| stmt_uses_story_only(stmt, api))
+fn program_uses_domain_api(program: &hiraku_script::Program, api: &DomainApi) -> bool {
+    let mut locals = std::collections::BTreeSet::new();
+    for stmt in &program.statements {
+        match stmt {
+            Stmt::Function { name, .. }
+            | Stmt::Global { name, .. }
+            | Stmt::Struct { name, .. }
+            | Stmt::Enum { name, .. }
+            | Stmt::TypeAlias { name, .. } => {
+                locals.insert(name.clone());
+            }
+            _ => {}
+        }
+    }
+    for stmt in &program.statements {
+        if stmt_uses_domain_api(stmt, api, &mut locals) {
+            return true;
+        }
+    }
+    false
 }
 
-fn stmt_uses_story_only(stmt: &Stmt, api: &StoryOnlyApi) -> bool {
+fn block_uses_domain_api(
+    block: &hiraku_script::Block,
+    api: &DomainApi,
+    outer_locals: &std::collections::BTreeSet<String>,
+) -> bool {
+    let mut locals = outer_locals.clone();
+    for stmt in &block.statements {
+        if stmt_uses_domain_api(stmt, api, &mut locals) {
+            return true;
+        }
+    }
+    false
+}
+
+fn stmt_uses_domain_api(
+    stmt: &Stmt,
+    api: &DomainApi,
+    locals: &mut std::collections::BTreeSet<String>,
+) -> bool {
     match stmt {
-        Stmt::Function { body, .. } => block_uses_story_only(body, api),
+        Stmt::Function {
+            parameters, body, ..
+        } => {
+            let mut fn_locals = locals.clone();
+            for param in parameters {
+                fn_locals.insert(param.name.clone());
+            }
+            block_uses_domain_api(body, api, &fn_locals)
+        }
         Stmt::Global { value, .. } => value
             .as_ref()
-            .is_some_and(|expr| expr_uses_story_only(expr, api)),
-        Stmt::Let { value, .. }
-        | Stmt::LetDestructure { value, .. }
-        | Stmt::Expr(value) => expr_uses_story_only(value, api),
+            .is_some_and(|expr| expr_uses_domain_api(expr, api, locals)),
+        Stmt::Let { name, value, .. } => {
+            let hit = expr_uses_domain_api(value, api, locals);
+            locals.insert(name.clone());
+            hit
+        }
+        Stmt::LetDestructure { names, value, .. } => {
+            let hit = expr_uses_domain_api(value, api, locals);
+            for (name, _) in names {
+                locals.insert(name.clone());
+            }
+            hit
+        }
+        Stmt::Expr(value) => expr_uses_domain_api(value, api, locals),
         Stmt::Assign { target, value, .. } => {
-            expr_uses_story_only(target, api) || expr_uses_story_only(value, api)
+            expr_uses_domain_api(target, api, locals) || expr_uses_domain_api(value, api, locals)
         }
         Stmt::Return { value, .. } => value
             .as_ref()
-            .is_some_and(|expr| expr_uses_story_only(expr, api)),
+            .is_some_and(|expr| expr_uses_domain_api(expr, api, locals)),
         Stmt::If {
             condition,
             then_block,
             else_block,
             ..
         } => {
-            expr_uses_story_only(condition, api)
-                || block_uses_story_only(then_block, api)
+            expr_uses_domain_api(condition, api, locals)
+                || block_uses_domain_api(then_block, api, locals)
                 || else_block
                     .as_ref()
-                    .is_some_and(|block| block_uses_story_only(block, api))
+                    .is_some_and(|block| block_uses_domain_api(block, api, locals))
         }
         Stmt::While {
             condition, body, ..
-        } => expr_uses_story_only(condition, api) || block_uses_story_only(body, api),
+        } => expr_uses_domain_api(condition, api, locals) || block_uses_domain_api(body, api, locals),
         Stmt::Extend { methods, .. } => methods
             .iter()
-            .any(|method| stmt_uses_story_only(method, api)),
+            .any(|method| stmt_uses_domain_api(method, api, &mut locals.clone())),
         Stmt::Property {
             getter, setter, ..
         } => {
-            block_uses_story_only(getter, api)
-                || setter
-                    .as_ref()
-                    .is_some_and(|(_, body)| block_uses_story_only(body, api))
+            block_uses_domain_api(getter, api, locals)
+                || setter.as_ref().is_some_and(|(param, body)| {
+                    let mut set_locals = locals.clone();
+                    set_locals.insert(param.clone());
+                    block_uses_domain_api(body, api, &set_locals)
+                })
         }
         Stmt::Struct { .. }
         | Stmt::Enum { .. }
@@ -187,17 +257,22 @@ fn stmt_uses_story_only(stmt: &Stmt, api: &StoryOnlyApi) -> bool {
     }
 }
 
-fn expr_uses_story_only(expr: &hiraku_script::Expr, api: &StoryOnlyApi) -> bool {
+fn expr_uses_domain_api(
+    expr: &hiraku_script::Expr,
+    api: &DomainApi,
+    locals: &std::collections::BTreeSet<String>,
+) -> bool {
     use hiraku_script::ExprKind;
     match &expr.kind {
-        ExprKind::Ident(name) => api.idents.contains(name),
+        ExprKind::Ident(name) => !locals.contains(name) && api.idents.contains(name),
         ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
             if let ExprKind::Ident(owner) = &object.kind
+                && !locals.contains(owner)
                 && api.selectors.contains(&(owner.clone(), name.clone()))
             {
                 return true;
             }
-            expr_uses_story_only(object, api)
+            expr_uses_domain_api(object, api, locals)
         }
         ExprKind::Call {
             callee,
@@ -205,39 +280,48 @@ fn expr_uses_story_only(expr: &hiraku_script::Expr, api: &StoryOnlyApi) -> bool 
             trailing_block,
             ..
         } => {
-            expr_uses_story_only(callee, api)
+            expr_uses_domain_api(callee, api, locals)
                 || arguments
                     .iter()
-                    .any(|arg| expr_uses_story_only(&arg.value, api))
+                    .any(|arg| expr_uses_domain_api(&arg.value, api, locals))
                 || trailing_block
                     .as_ref()
-                    .is_some_and(|block| block_uses_story_only(block, api))
+                    .is_some_and(|block| block_uses_domain_api(block, api, locals))
         }
         ExprKind::UnaryMinus(inner)
         | ExprKind::Not(inner)
         | ExprKind::NonNull(inner)
-        | ExprKind::Cast { value: inner, .. } => expr_uses_story_only(inner, api),
+        | ExprKind::Cast { value: inner, .. } => expr_uses_domain_api(inner, api, locals),
         ExprKind::Elvis { value, fallback } => {
-            expr_uses_story_only(value, api) || expr_uses_story_only(fallback, api)
+            expr_uses_domain_api(value, api, locals) || expr_uses_domain_api(fallback, api, locals)
         }
         ExprKind::Binary { left, right, .. } => {
-            expr_uses_story_only(left, api) || expr_uses_story_only(right, api)
+            expr_uses_domain_api(left, api, locals) || expr_uses_domain_api(right, api, locals)
         }
         ExprKind::Tuple(items) | ExprKind::List(items) => {
-            items.iter().any(|item| expr_uses_story_only(item, api))
+            items.iter().any(|item| expr_uses_domain_api(item, api, locals))
         }
         ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => fields
             .iter()
-            .any(|field| expr_uses_story_only(&field.value, api)),
+            .any(|field| expr_uses_domain_api(&field.value, api, locals)),
         ExprKind::When { value, arms } => {
-            expr_uses_story_only(value, api)
-                || arms
-                    .iter()
-                    .any(|arm| block_uses_story_only(&arm.body, api))
+            expr_uses_domain_api(value, api, locals)
+                || arms.iter().any(|arm| {
+                    let mut arm_locals = locals.clone();
+                    for binding in &arm.bindings {
+                        arm_locals.insert(binding.clone());
+                    }
+                    block_uses_domain_api(&arm.body, api, &arm_locals)
+                })
         }
-        ExprKind::Lambda { body, .. } | ExprKind::Block(body) => {
-            block_uses_story_only(body, api)
+        ExprKind::Lambda { parameters, body } => {
+            let mut lam_locals = locals.clone();
+            for param in parameters {
+                lam_locals.insert(param.name.clone());
+            }
+            block_uses_domain_api(body, api, &lam_locals)
         }
+        ExprKind::Block(body) => block_uses_domain_api(body, api, locals),
         ExprKind::ModuleRef { .. }
         | ExprKind::ModuleValue(_)
         | ExprKind::Unit
@@ -343,13 +427,82 @@ pub(crate) fn component_path(origin: &str, component: &str) -> String {
     crate::vfs::join_virtual_root(parent, component)
 }
 
-/// Build a lightweight Story-side declaration stub for a UI component module.
+/// Returns true if a `.hks` source exports a modal UI screen (`global fn ... -> UiNode`
+/// taking a `Fn(...) -> Unit` close callback parameter). Modal screens execute in their
+/// own isolated `UiComposition` when opened via `ui.open(...)`, so other UI entries that
+/// merely reference them (`ui.open(@settings.main)`) link against their declaration stub
+/// rather than executing their screen-local `global var` initializers.
+pub(crate) fn is_modal_ui_screen_source(source: &str) -> bool {
+    let Ok(program) = hiraku_script::parse_program(source) else {
+        return false;
+    };
+    program.statements.iter().any(|stmt| {
+        matches!(
+            stmt,
+            Stmt::Function {
+                exported: true,
+                return_type: Some(ret),
+                parameters,
+                ..
+            } if hiraku_ui::is_ui_node_type(ret)
+                && parameters.last().is_some_and(|param| {
+                    matches!(
+                        param.ty.as_ref().map(|t| &t.kind),
+                        Some(hiraku_script::TypeExprKind::Function { .. })
+                    )
+                })
+        )
+    })
+}
+
+fn collect_type_expr_roots(ty: &hiraku_script::TypeExpr, out: &mut std::collections::BTreeSet<String>) {
+    use hiraku_script::TypeExprKind;
+    match &ty.kind {
+        TypeExprKind::Named(name) => {
+            out.insert(name.clone());
+        }
+        TypeExprKind::Member { object, .. } => collect_type_expr_roots(object, out),
+        TypeExprKind::Tuple(items) | TypeExprKind::Union(items) => {
+            for item in items {
+                collect_type_expr_roots(item, out);
+            }
+        }
+        TypeExprKind::Function { parameters, result } => {
+            for p in parameters {
+                collect_type_expr_roots(p, out);
+            }
+            collect_type_expr_roots(result, out);
+        }
+        TypeExprKind::Applied { name, arguments } => {
+            out.insert(name.clone());
+            for arg in arguments {
+                collect_type_expr_roots(arg, out);
+            }
+        }
+        TypeExprKind::Nullable(inner) | TypeExprKind::List(inner) => {
+            collect_type_expr_roots(inner, out)
+        }
+        TypeExprKind::Record(fields) => {
+            for field in fields {
+                collect_type_expr_roots(&field.ty, out);
+            }
+        }
+        TypeExprKind::Qualified { owner, protocol } => {
+            collect_type_expr_roots(owner, out);
+            collect_type_expr_roots(protocol, out);
+        }
+        TypeExprKind::Unit => {}
+    }
+}
+
+/// Build a lightweight declaration stub for a UI component module.
 ///
-/// Preserves top-level static module bindings (`let m = @...`, `let .{ ... } = @...`),
-/// exported `struct` / `enum` / `type` declarations, and exported `-> UiNode`
-/// function signatures (with `{ unreachable() }` bodies) so story code can pass
-/// `@ui.title.title` to `ui.open` / `ui.set` / `ui.mount` with full static type
-/// inference and zero UI widget compilation in the story domain.
+/// Preserves exported `struct` / `enum` / `type` declarations, top-level static
+/// module bindings (`let m = @...`, `let .{ T } = @...`) referenced by those
+/// exported signatures, and exported `-> UiNode` function signatures (with
+/// `{ unreachable() }` bodies) so callers can pass `@ui.title.main` to
+/// `ui.open` / `ui.set` / `ui.mount` with full static type inference and without
+/// compiling UI widget bodies or screen-local initializers in the caller's domain.
 pub(crate) fn story_stub_for_ui_module(source: &ScriptSource) -> ScriptSource {
     let Ok(program) = hiraku_script::parse_program(&source.source) else {
         return ScriptSource {
@@ -358,6 +511,41 @@ pub(crate) fn story_stub_for_ui_module(source: &ScriptSource) -> ScriptSource {
             source: String::new(),
         };
     };
+    let mut needed_names = std::collections::BTreeSet::new();
+    for stmt in &program.statements {
+        match stmt {
+            Stmt::Struct { exported: true, ty, .. }
+            | Stmt::TypeAlias { exported: true, ty, .. } => {
+                collect_type_expr_roots(ty, &mut needed_names);
+            }
+            Stmt::Enum {
+                exported: true,
+                variants,
+                ..
+            } => {
+                for variant in variants {
+                    for field in &variant.fields {
+                        collect_type_expr_roots(field, &mut needed_names);
+                    }
+                }
+            }
+            Stmt::Function {
+                exported: true,
+                return_type: Some(ret),
+                parameters,
+                ..
+            } if hiraku_ui::is_ui_node_type(ret) => {
+                collect_type_expr_roots(ret, &mut needed_names);
+                for param in parameters {
+                    if let Some(ty) = &param.ty {
+                        collect_type_expr_roots(ty, &mut needed_names);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut out = String::new();
     for stmt in &program.statements {
         match stmt {
@@ -385,19 +573,30 @@ pub(crate) fn story_stub_for_ui_module(source: &ScriptSource) -> ScriptSource {
                     out.push('\n');
                 }
             }
-            Stmt::LetDestructure { span, .. } => {
-                if let Some(slice) = source.source.get(span.start..span.end) {
-                    out.push_str(slice);
+            Stmt::LetDestructure { names, value, .. } => {
+                let kept: Vec<&str> = names
+                    .iter()
+                    .filter(|(name, _)| needed_names.contains(name))
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                if !kept.is_empty()
+                    && let Some(val_slice) = source.source.get(value.span.start..value.span.end)
+                {
+                    out.push_str("let .{ ");
+                    out.push_str(&kept.join(", "));
+                    out.push_str(" } = ");
+                    out.push_str(val_slice);
                     out.push('\n');
                 }
             }
             Stmt::Let {
                 mutable: false,
+                name,
                 type_annotation: None,
                 value,
                 span,
                 ..
-            } if is_at_module_expr(value) => {
+            } if is_at_module_expr(value) && needed_names.contains(name) => {
                 if let Some(slice) = source.source.get(span.start..span.end) {
                     out.push_str(slice);
                     out.push('\n');

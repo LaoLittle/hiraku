@@ -18,7 +18,7 @@ use super::command_list::{
 use super::graph::{
     CachedScriptAnalysis, StoryGraph, build_folder_subgraph_cached, build_story_graph_cached,
     compute_auto_layout, display_script_name, find_unreachable_after_navigation,
-    nested_story_folder, resolve_relative_script,
+    nested_story_folder, resolve_relative_script, script_paths_match,
 };
 use super::workspace::{
     DraftSnapshot, ProjectMetadata, ProjectStructure, WorkspaceSession, canonicalize_clean,
@@ -781,6 +781,13 @@ impl EditorProject {
                 let resolved = resolve_relative_script(script_path, &raw_target);
                 if self.documents.contains_key(&resolved) {
                     return Some(resolved);
+                }
+                if let Some(matched) = self
+                    .documents
+                    .keys()
+                    .find(|k| script_paths_match(k, &resolved))
+                {
+                    return Some(matched.clone());
                 }
                 if self.documents.contains_key(&raw_target) {
                     return Some(raw_target);
@@ -2179,7 +2186,9 @@ impl EditorProject {
                         if !target.trim().is_empty() && !target.contains("${") =>
                     {
                         let resolved = resolve_relative_script(&path, target.trim());
-                        if !self.documents.contains_key(&resolved) {
+                        if !self.documents.contains_key(&resolved)
+                            && !self.documents.keys().any(|k| script_paths_match(k, &resolved))
+                        {
                             static_diags.push(EditorDiagnostic {
                                 path: path.clone(),
                                 line: Some(item.line),
@@ -2507,20 +2516,22 @@ impl EditorProject {
     /// Computes the cleanest relative script literal from `from_script` to `target_script`
     /// that round-trips through both `hiraku_engine` and `resolve_relative_script`.
     pub fn format_relative_script_target(from_script: &str, target_script: &str) -> String {
-        let from_dir: Vec<&str> = Path::new(from_script)
+        let from_dir: Vec<String> = Path::new(from_script)
             .parent()
             .map(|p| {
                 p.components()
                     .filter_map(|c| c.as_os_str().to_str())
                     .filter(|s| !s.is_empty() && *s != ".")
+                    .map(hiraku_script::project::normalize_module_segment)
                     .collect()
             })
             .unwrap_or_default();
         let target_clean = target_script.trim().trim_start_matches("./").trim_start_matches('/');
         let target_no_ext = target_clean.strip_suffix(".hks").unwrap_or(target_clean);
-        let target_parts: Vec<&str> = target_no_ext
+        let target_parts: Vec<String> = target_no_ext
             .split('/')
             .filter(|s| !s.is_empty() && *s != ".")
+            .map(hiraku_script::project::normalize_module_segment)
             .collect();
         if target_parts.is_empty() {
             return String::new();
@@ -2580,7 +2591,7 @@ impl EditorProject {
                             target,
                             ..
                         } if *cmd_is_call == is_call
-                            && resolve_relative_script(source_script, target) == target_script
+                            && script_paths_match(&resolve_relative_script(source_script, target), target_script)
                     )
             });
             if already_connected {
@@ -2637,7 +2648,7 @@ impl EditorProject {
                         target,
                         ..
                     } if *cmd_is_call == is_call
-                        && resolve_relative_script(source_script, target) == target_script
+                        && script_paths_match(&resolve_relative_script(source_script, target), target_script)
                 )
             }) else {
                 return false;
@@ -2689,7 +2700,7 @@ impl EditorProject {
                         target,
                         ..
                     } if *cmd_is_call == from_is_call
-                        && resolve_relative_script(source_script, target) == target_script
+                        && script_paths_match(&resolve_relative_script(source_script, target), target_script)
                 )
             }) else {
                 return false;
@@ -2893,7 +2904,7 @@ impl EditorProject {
                 target,
                 ..
             } if *cmd_is_call == is_call
-                && resolve_relative_script(source_script, target) == target_script =>
+                && script_paths_match(&resolve_relative_script(source_script, target), target_script) =>
             {
                 Some(cmd.line)
             }
@@ -2914,10 +2925,11 @@ impl EditorProject {
             .trim()
             .trim_end_matches(".hks")
             .trim_matches('/');
-        if !hiraku_script::project::is_valid_module_segment(stem)
-            || hiraku_script::project::RESERVED_MODULE_SEGMENTS.contains(&stem)
+        let norm_stem = hiraku_script::project::normalize_module_segment(stem);
+        if !hiraku_script::project::is_valid_module_segment(&norm_stem)
+            || hiraku_script::project::RESERVED_MODULE_SEGMENTS.contains(&norm_stem.as_str())
             || (Path::new(old_path).parent().is_none_or(|p| p.as_os_str().is_empty())
-                && stem == "intrinsics")
+                && norm_stem == "intrinsics")
         {
             return Err(format!(
                 "Invalid script name `{stem}` (must be a valid identifier and not reserved: root, super, self, id)"
@@ -2959,8 +2971,9 @@ impl EditorProject {
         raw_new_folder: &str,
     ) -> Result<usize, String> {
         let new_folder = raw_new_folder.trim().trim_matches('/');
-        if !hiraku_script::project::is_valid_module_segment(new_folder)
-            || hiraku_script::project::RESERVED_MODULE_SEGMENTS.contains(&new_folder)
+        let norm_folder = hiraku_script::project::normalize_module_segment(new_folder);
+        if !hiraku_script::project::is_valid_module_segment(&norm_folder)
+            || hiraku_script::project::RESERVED_MODULE_SEGMENTS.contains(&norm_folder.as_str())
         {
             return Err(format!(
                 "Invalid folder name `{new_folder}` (must be a valid identifier and not reserved: root, super, self, id)"
@@ -3218,7 +3231,7 @@ fn rewrite_script_nav_targets(
                     .map(|(idx, _)| idx)
                     .unwrap_or(after_ws2.len());
                 let lit = &after_ws2[..end_at];
-                if resolve_relative_script(src_path, lit) == old_target {
+                if script_paths_match(&resolve_relative_script(src_path, lit), old_target) {
                     let replacement =
                         EditorProject::format_relative_script_target(src_path, new_target);
                     let lit_start_in_tail = ws1 + 1 + ws2;
@@ -3233,7 +3246,7 @@ fn rewrite_script_nav_targets(
                 && let Some(end_q) = after_quote.find('"')
             {
                 let lit = &after_quote[..end_q];
-                if resolve_relative_script(src_path, lit) == old_target {
+                if script_paths_match(&resolve_relative_script(src_path, lit), old_target) {
                     let replacement =
                         EditorProject::format_relative_script_target(src_path, new_target);
                     let quote_start_in_tail = ws1 + 1 + ws2;
@@ -3952,7 +3965,8 @@ mod tests {
         // Reserved module segment names must be rejected cleanly on rename.
         assert!(project.rename_script(&renamed, "root").is_err());
         assert!(project.rename_script(&renamed, "super").is_err());
-        assert!(project.rename_script(&renamed, "bad-name").is_err());
+        assert!(project.rename_script(&renamed, "bad name").is_err());
+        assert!(project.rename_script(&renamed, "123bad").is_err());
 
         // Disconnect removes the call statement cleanly and updates graph edges.
         assert!(project.disconnect_scripts(&s1, &renamed, true));

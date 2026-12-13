@@ -28,14 +28,14 @@ struct Dependencies {
     dynamic_call: bool,
 }
 
-pub(super) struct StoryIndex {
+pub(crate) struct StoryIndex {
     paths: BTreeMap<String, usize>,
     modules: BTreeMap<String, usize>,
     units: Vec<Unit>,
 }
 
 impl StoryIndex {
-    pub(super) fn new(
+    pub(crate) fn new(
         sources: &[ScriptSource],
         mut visit: impl FnMut(usize, &Program),
     ) -> Result<Self, String> {
@@ -121,7 +121,73 @@ impl StoryIndex {
 
     /// Collect the entry's reachable closure (including `@` module dependencies,
     /// UI component stubs, `story.call(@...)` targets, and any extra retained libraries).
-    pub(super) fn sources_for(
+    /// Transitive dependency closure for a UI entry module.
+    ///
+    /// Does not recurse through story scripts (replaced by empty module stubs in UI
+    /// compilation) or non-entry modal UI screens (replaced by signature stubs), so
+    /// opening or checking a UI screen never drags in the project's story graph or
+    /// unrelated screens via `story.goto(@super.startup)` / `ui.open(...)`.
+    pub(crate) fn ui_sources_for(
+        &self,
+        sources: &[ScriptSource],
+        entry: &str,
+    ) -> Result<Vec<usize>, String> {
+        let &entry_id = self
+            .paths
+            .get(entry)
+            .or_else(|| self.modules.get(entry))
+            .or_else(|| {
+                canonical_module_name(entry)
+                    .ok()
+                    .and_then(|module| self.modules.get(&module))
+            })
+            .ok_or_else(|| format!("UI entry `{entry}` is missing"))?;
+        let mut selected = BTreeSet::new();
+        let mut pending = vec![entry_id];
+        while let Some(id) = pending.pop() {
+            if !selected.insert(id) {
+                continue;
+            }
+            if id != entry_id {
+                let src = &sources[id].source;
+                let is_modal = crate::script::ui_contracts::is_modal_ui_screen_source(src);
+                let keep_full = !is_modal
+                    && (crate::script::ui_contracts::is_ui_module_source(src)
+                        || crate::script::ui_contracts::is_ui_compatible_declaration_module(src));
+                if !keep_full {
+                    // Modal screens are replaced by declaration stubs that may still
+                    // preserve `@` type imports (e.g. `Reply`) referenced in their signature.
+                    if is_modal {
+                        let stub = crate::script::ui_contracts::story_stub_for_ui_module(&sources[id]);
+                        if let Ok(program) = hiraku_script::parse_program(&stub.source)
+                            && let Ok(facts) = SourceReferences::collect(&program, "story.call")
+                        {
+                            let origin_module = &self.units[id].module_name;
+                            for (anchor, segments) in &facts.module_refs {
+                                if let Some(target_id) =
+                                    self.resolve_at_module(origin_module, *anchor, segments)
+                                {
+                                    pending.push(target_id);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            let deps = self.units[id]
+                .dependencies
+                .get_or_init(|| self.dependencies(sources, id))
+                .as_ref()
+                .map_err(Clone::clone)?;
+            pending.extend(deps.modules.iter().copied());
+        }
+        let mut selected: Vec<_> = selected.into_iter().collect();
+        selected.sort_unstable_by(|&a, &b| sources[a].path.cmp(&sources[b].path));
+        Ok(selected)
+    }
+
+    pub(crate) fn sources_for(
         &self,
         sources: &[ScriptSource],
         entry: &str,
@@ -131,6 +197,11 @@ impl StoryIndex {
             .paths
             .get(entry)
             .or_else(|| self.modules.get(entry))
+            .or_else(|| {
+                canonical_module_name(entry)
+                    .ok()
+                    .and_then(|module| self.modules.get(&module))
+            })
             .ok_or_else(|| format!("story entry `{entry}` is missing"))?;
         let mut selected = BTreeSet::new();
         let mut pending = vec![entry_id];

@@ -436,18 +436,35 @@ mod native_ui {
     }
 
     /// Admit mounted overlays of one component above this modal and to its
-    /// input. The component path resolves like `ui.open`, relative to this UI;
-    /// mount handles are session-private, so components are the stable name.
-    #[hks(name = "allowOverlay", receiver)]
+    /// input. Accepts a UI component function reference (e.g. `@super.book_button.view`)
+    /// or a component path string.
+    #[hks(name = "allowOverlay", receiver, raw)]
     fn allow_overlay(
         context: &mut UiVmContext,
-        node: UiNodeHandle,
-        component: String,
-    ) -> Result<UiNodeHandle, NativeError> {
-        let component = crate::script::ui_contracts::component_path(
-            context.navigation_origin.as_deref().unwrap_or(""),
-            &component,
-        );
+        call: &hiraku_script::BuiltinCall,
+    ) -> Result<Value, NativeError> {
+        let Some(receiver) = call.receiver.as_ref() else {
+            return Err(NativeError::message(
+                "allowOverlay requires a screen or canvas receiver",
+            ));
+        };
+        let [target] = call.arguments.as_slice() else {
+            return Err(NativeError::message(
+                "allowOverlay expects a UI component function reference",
+            ));
+        };
+        let node = <UiNodeHandle as hiraku_script::native::FromHksValue>::from_hks_value(receiver)?;
+        let component = match &target.value {
+            Value::Function { .. } => crate::script::ui_contracts::resolve_ui_function_ref(
+                context.program.as_ref(),
+                &target.value,
+            )?,
+            Value::String(path) => crate::script::ui_contracts::component_path(
+                context.navigation_origin.as_deref().unwrap_or(""),
+                path,
+            ),
+            _ => return Err(NativeError::TypeMismatch("UI component function reference")),
+        };
         let draft = context.node_mut(node)?;
         if !matches!(draft.kind, UiDraftKind::Screen) {
             return Err(NativeError::message(
@@ -457,7 +474,7 @@ mod native_ui {
         if !draft.allowed_overlays.contains(&component) {
             draft.allowed_overlays.push(component);
         }
-        Ok(node)
+        Ok(node.into_hks_value())
     }
 
     /// Constrain wrapping without fixing the text's content-driven height.
@@ -2460,6 +2477,51 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
     application_actions::register_hks(&mut registry).expect("application UI actions register once");
     profile_api::register_hks(&mut registry).expect("profile API must register once");
     let ui_node_ty = ScriptType::Named(ui_node);
+    let allow_overlay_id = hiraku_script::native::stable_builtin_id("allowOverlay");
+    let overlay_p_sym = registry.define_type("__ui_overlay_P");
+    let overlay_p = ScriptType::TypeParameter(overlay_p_sym);
+    registry
+        .set_signature(
+            allow_overlay_id,
+            hiraku_script::FunctionSignature {
+                receiver: Some(ui_node_ty.clone()),
+                parameters: vec![ScriptType::Callable {
+                    parameters: Vec::new(),
+                    result: Box::new(ui_node_ty.clone()),
+                }],
+                variadic: None,
+                result: ui_node_ty.clone(),
+                auto_bounds: Vec::new(),
+            },
+        )
+        .expect("UiNode.allowOverlay fn() signature");
+    registry
+        .add_overload(
+            allow_overlay_id,
+            hiraku_script::FunctionSignature {
+                receiver: Some(ui_node_ty.clone()),
+                parameters: vec![ScriptType::Callable {
+                    parameters: vec![overlay_p],
+                    result: Box::new(ui_node_ty.clone()),
+                }],
+                variadic: None,
+                result: ui_node_ty.clone(),
+                auto_bounds: Vec::new(),
+            },
+        )
+        .expect("UiNode.allowOverlay fn(P) signature");
+    registry
+        .add_overload(
+            allow_overlay_id,
+            hiraku_script::FunctionSignature {
+                receiver: Some(ui_node_ty.clone()),
+                parameters: vec![ScriptType::String],
+                variadic: None,
+                result: ui_node_ty.clone(),
+                auto_bounds: Vec::new(),
+            },
+        )
+        .expect("UiNode.allowOverlay string signature");
     let ui_open_id = hiraku_script::native::stable_builtin_id("ui.open");
     let open_r_sym = registry.define_type("__ui_vm_open_R");
     let open_p_sym = registry.define_type("__ui_vm_open_P");
@@ -2627,13 +2689,15 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
         )
         .expect("__uiCloseRaw signature");
     super::display::register(&mut registry);
-    for (name, handler) in [
+    let complete_t = ScriptType::TypeParameter(registry.define_type("__ui_complete_T"));
+    for (name, param_ty, handler) in [
         (
             "complete",
+            complete_t,
             complete_ui
                 as fn(&mut UiVmContext, &hiraku_script::BuiltinCall) -> Result<Value, NativeError>,
         ),
-        ("close", close_ui),
+        ("close", ScriptType::Unit, close_ui),
     ] {
         let close = registry
             .register_selector_raw_fn("ui", name, hiraku_script::NativeEffect::Effect, handler)
@@ -2643,7 +2707,7 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
                 close,
                 hiraku_script::FunctionSignature {
                     receiver: None,
-                    parameters: vec![ScriptType::Unit],
+                    parameters: vec![param_ty],
                     variadic: None,
                     result: ScriptType::Named(ui_effect),
                     auto_bounds: Vec::new(),

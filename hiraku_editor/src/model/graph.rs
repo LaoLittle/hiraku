@@ -352,16 +352,28 @@ pub fn build_story_graph_cached<'a>(
         .map(|(p, _)| p.clone())
         .collect();
 
+    // Map normalized module names (`scripts.b101_end`) back to actual disk paths
+    // (`scripts/b101-end.hks`) so hyphenated filenames resolve identically to underscore refs.
+    let module_to_path: BTreeMap<String, String> = cache
+        .keys()
+        .filter_map(|p| {
+            hiraku_script::project::canonical_module_name(p)
+                .ok()
+                .map(|m| (m, p.clone()))
+        })
+        .collect();
+
     // 1. Compute interprocedural may-return reachability once from cached ASTs and extract
     //    AST transitions so Folder cards can order inline script previews in CFG order.
     let may_return = compute_script_may_return_cached(cache);
     let mut raw_links_by_script: BTreeMap<String, Vec<ExtractedLink>> = BTreeMap::new();
     for path in &story_paths {
-        let links = if let (Some(src), Some(entry)) = (source_for(path), cache.get(path)) {
+        let mut links = if let (Some(src), Some(entry)) = (source_for(path), cache.get(path)) {
             extract_script_links_cached(path, src, entry, &may_return)
         } else {
             Vec::new()
         };
+        canonicalize_link_targets(&mut links, &module_to_path);
         raw_links_by_script.insert(path.clone(), links);
     }
 
@@ -696,15 +708,25 @@ pub fn build_folder_subgraph_cached<'a>(
         });
     }
 
+    let module_to_path: BTreeMap<String, String> = cache
+        .keys()
+        .filter_map(|p| {
+            hiraku_script::project::canonical_module_name(p)
+                .ok()
+                .map(|m| (m, p.clone()))
+        })
+        .collect();
+
     // Extract reachable links per member script once from cached ASTs so we can fold sequential
     // `story.call` runs cleanly before creating edges.
     let mut links_by_script: BTreeMap<String, Vec<ExtractedLink>> = BTreeMap::new();
     for path in &member_scripts {
-        let links = if let (Some(src), Some(entry)) = (source_for(path), cache.get(path)) {
+        let mut links = if let (Some(src), Some(entry)) = (source_for(path), cache.get(path)) {
             extract_script_links_cached(path, src, entry, may_return)
         } else {
             Vec::new()
         };
+        canonicalize_link_targets(&mut links, &module_to_path);
         links_by_script.insert(path.clone(), links);
     }
 
@@ -1990,7 +2012,15 @@ fn analyze_expr_outcome(
                 && !value.trim().is_empty()
             {
                 let target = resolve_relative_script(script_path, &value);
-                if may_return.get(&target) == Some(&false) {
+                let target_returns = may_return.get(&target).copied().or_else(|| {
+                    let target_mod = hiraku_script::project::canonical_module_name(&target).ok()?;
+                    may_return.iter().find_map(|(k, &v)| {
+                        (hiraku_script::project::canonical_module_name(k).ok().as_deref()
+                            == Some(target_mod.as_str()))
+                        .then_some(v)
+                    })
+                });
+                if target_returns == Some(false) {
                     return BlockOutcome::DIVERGE;
                 }
             }
@@ -2664,6 +2694,36 @@ fn expr_callee_name(expr: &Expr) -> String {
             }
         }
         _ => String::new(),
+    }
+}
+
+/// Returns true if two project-relative script paths identify the same module
+/// (either exact path match or identical normalized canonical module name, so
+/// `scripts/b101_end.hks` matches `scripts/b101-end.hks`).
+pub fn script_paths_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (
+        hiraku_script::project::canonical_module_name(a),
+        hiraku_script::project::canonical_module_name(b),
+    ) {
+        (Ok(ma), Ok(mb)) => ma == mb,
+        _ => false,
+    }
+}
+
+fn canonicalize_link_targets(
+    links: &mut [ExtractedLink],
+    module_to_path: &BTreeMap<String, String>,
+) {
+    for link in links {
+        if !link.target_script.is_empty()
+            && let Ok(mod_name) = hiraku_script::project::canonical_module_name(&link.target_script)
+            && let Some(actual) = module_to_path.get(&mod_name)
+        {
+            link.target_script = actual.clone();
+        }
     }
 }
 

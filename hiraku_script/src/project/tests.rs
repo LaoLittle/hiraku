@@ -463,6 +463,29 @@ fn first_class_modules_and_at_resolution_rules() {
     // 8. Reject legacy `module` and `import` declarations with clear errors.
     let err = crate::parse_program("module foo").expect_err("module removed");
     assert!(err[0].message.contains("removed"));
+
+    // 9. Hyphenated filenames/folders normalize `-` to `_` (Cargo-style: `b101-end.hks` -> `@b101_end`),
+    //    and colliding `b101-end.hks` + `b101_end.hks` are rejected as duplicate modules.
+    let hyphen_project = compile_project(
+        vec![
+            source("scripts/b101.hks", "goto(@b101_end)"),
+            source("scripts/b101-end.hks", "global fn done() -> Int { 1 }"),
+        ],
+        &manifest,
+    )
+    .expect("hyphenated filename should normalize to underscore module name");
+    assert!(hyphen_project.modules.contains_key("scripts.b101_end"));
+    assert!(
+        compile_project(
+            vec![
+                source("scripts/b101-end.hks", "let x = 1"),
+                source("scripts/b101_end.hks", "let y = 2"),
+            ],
+            &manifest,
+        )
+        .is_err(),
+        "colliding hyphen/underscore module names must be rejected"
+    );
     let err = crate::parse_program("import foo").expect_err("import removed");
     assert!(err[0].message.contains("removed"));
 }

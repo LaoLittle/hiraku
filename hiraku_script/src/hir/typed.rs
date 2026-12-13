@@ -1015,11 +1015,11 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     }
 
     fn reject_native_enum_declaration(&mut self, name: &str, span: Span) -> bool {
-        if self
-            .manifest
-            .is_some_and(|manifest| manifest.native_enum(name).is_some())
-        {
-            self.error(format!("type `{name}` conflicts with a native enum; use a distinct name or module namespace"), span);
+        let unqualified = name.rsplit('.').next().unwrap_or(name);
+        if self.manifest.is_some_and(|manifest| {
+            manifest.native_enum(name).is_some() || manifest.native_enum(unqualified).is_some()
+        }) {
+            self.error(format!("type `{name}` conflicts with a native enum; use a distinct name"), span);
             true
         } else {
             false

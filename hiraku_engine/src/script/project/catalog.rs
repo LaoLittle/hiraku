@@ -260,7 +260,7 @@ impl ProjectCatalog {
         // transitive `@` dependency closure of `entry_path`. Non-UI story
         // modules in the closure are replaced with empty module stubs so
         // `story.goto(@...)` inside UI `.onClick` callbacks resolves cleanly.
-        let selected = self.story.sources_for(&self.sources, &entry_path, &[])?;
+        let selected = self.story.ui_sources_for(&self.sources, &entry_path)?;
         let mut sources = vec![
             crate::script::ui_vm::ui_stdlib_source(),
             crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
@@ -271,8 +271,11 @@ impl ProjectCatalog {
             if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
                 namespaces.insert(Arc::<str>::from(mod_name));
             }
-            if src.path == entry_path
-                || is_ui_module_source(&src.source)
+            if src.path == entry_path {
+                sources.push(src.clone());
+            } else if crate::script::ui_contracts::is_modal_ui_screen_source(&src.source) {
+                sources.push(crate::script::ui_contracts::story_stub_for_ui_module(src));
+            } else if is_ui_module_source(&src.source)
                 || crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source)
             {
                 sources.push(src.clone());
