@@ -9,6 +9,7 @@
 use std::sync::{Arc, Condvar, Mutex};
 
 use bevy::{
+    asset::RenderAssetUsages,
     feathers::{
         constants::{fonts, size},
         controls::{ButtonVariant, FeathersToolButton},
@@ -19,6 +20,10 @@ use bevy::{
     picking::{cursor::EntityCursor, pointer::PointerId},
     platform::time::Instant as BevyInstant,
     prelude::*,
+    render::{
+        render_resource::TextureFormat,
+        view::screenshot::{Screenshot, ScreenshotCaptured},
+    },
     text::{EditableText, FontSourceTemplate},
     ui::UiGlobalTransform,
     ui_widgets::Activate,
@@ -31,7 +36,7 @@ use hiraku_engine::{
         HirakuAction, HirakuActionInput, HirakuPointerId, HirakuPointerInput, HirakuPointerPhase,
         HirakuScrollInput, HirakuScrollUnit,
     },
-    runtime_control::RuntimeControlStatus,
+    runtime_control::{RestartState, RuntimeControl, RuntimeControlStatus},
 };
 
 use crate::icons::{self, Icon};
@@ -48,6 +53,120 @@ pub struct ViewportPlaybackState {
     pub paused: bool,
     pub focused: bool,
     pub hovered: bool,
+}
+
+#[derive(Clone)]
+pub struct PendingSeekLaunch {
+    pub command: RuntimeControl,
+    pub wait_frames: u8,
+}
+
+/// Freezes the Game Preview `ImageNode` on a captured snapshot of the previous frame while
+/// the runtime silently fast-forwards to an arbitrary target command line, then swaps
+/// cleanly back to the live `HirakuCanvas` once the destination frame is rendered.
+#[derive(Resource, Default)]
+pub struct ViewportSeekFreezeState {
+    pub pending_launch: Option<PendingSeekLaunch>,
+    pub capture_entity: Option<Entity>,
+    pub frozen_frame: Option<Handle<Image>>,
+    pub awaiting_seek_finish: bool,
+    pub observed_seek_active: bool,
+    pub wait_frames: u16,
+    pub unfreeze_countdown: u8,
+    pub seeking_label: Option<String>,
+}
+
+impl ViewportSeekFreezeState {
+    pub fn is_frozen(&self) -> bool {
+        self.pending_launch.is_some()
+            || self.awaiting_seek_finish
+            || self.unfreeze_countdown > 0
+    }
+
+    pub fn clear(&mut self, commands: &mut Commands, images: &mut Assets<Image>) {
+        if let Some(ent) = self.capture_entity.take() {
+            commands.entity(ent).try_despawn();
+        }
+        if let Some(handle) = self.frozen_frame.take() {
+            images.remove(&handle);
+        }
+        self.pending_launch = None;
+        self.awaiting_seek_finish = false;
+        self.observed_seek_active = false;
+        self.wait_frames = 0;
+        self.unfreeze_countdown = 0;
+        self.seeking_label = None;
+    }
+
+    /// Captures the current live `HirakuCanvas` texture (if not already frozen), holds the
+    /// frozen frame on screen, and queues `command` to dispatch immediately after capture.
+    pub fn begin_seek(
+        &mut self,
+        commands: &mut Commands,
+        canvas: Option<&HirakuCanvas>,
+        command: RuntimeControl,
+        label: String,
+        control: &mut MessageWriter<RuntimeControl>,
+        redraw: &mut MessageWriter<RequestRedraw>,
+    ) {
+        self.seeking_label = Some(label);
+        self.unfreeze_countdown = 0;
+        self.observed_seek_active = false;
+        self.wait_frames = 0;
+
+        // If we already hold a valid frozen frame (e.g. rapid consecutive jumps), dispatch right away!
+        if self.frozen_frame.is_some() {
+            self.pending_launch = None;
+            self.awaiting_seek_finish = true;
+            control.write(command);
+            redraw.write(RequestRedraw);
+            return;
+        }
+
+        if let Some(prev) = self.capture_entity.take() {
+            commands.entity(prev).try_despawn();
+        }
+
+        let Some(canvas) = canvas else {
+            self.pending_launch = None;
+            self.awaiting_seek_finish = true;
+            control.write(command);
+            redraw.write(RequestRedraw);
+            return;
+        };
+
+        let capture_ent = commands
+            .spawn(Screenshot::image(canvas.image.clone()))
+            .observe(
+                |ev: On<ScreenshotCaptured>,
+                 mut freeze: ResMut<ViewportSeekFreezeState>,
+                 mut images: ResMut<Assets<Image>>,
+                 mut redraw: MessageWriter<RequestRedraw>| {
+                    if freeze.capture_entity != Some(ev.entity) {
+                        return;
+                    }
+                    freeze.capture_entity = None;
+                    if let Some(old) = freeze.frozen_frame.take() {
+                        images.remove(&old);
+                    }
+                    let mut frozen = ev.image.clone();
+                    frozen.asset_usage = RenderAssetUsages::RENDER_WORLD;
+                    if frozen.texture_descriptor.format == TextureFormat::Rgba8Unorm {
+                        frozen.texture_descriptor.format = TextureFormat::Rgba8UnormSrgb;
+                    }
+                    freeze.frozen_frame = Some(images.add(frozen));
+                    redraw.write(RequestRedraw);
+                },
+            )
+            .id();
+        self.capture_entity = Some(capture_ent);
+        self.pending_launch = Some(PendingSeekLaunch {
+            command,
+            wait_frames: 0,
+        });
+        self.awaiting_seek_finish = false;
+        redraw.write(RequestRedraw);
+    }
 }
 
 #[derive(Component, Default, Clone, Copy)]
@@ -70,14 +189,17 @@ pub struct ViewportPlugin;
 impl Plugin for ViewportPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ViewportPlaybackState>()
+            .init_resource::<ViewportSeekFreezeState>()
             .add_systems(
                 Update,
                 (
+                    tick_seek_freeze_state,
                     sync_canvas_image_and_aspect,
                     sync_viewport_header_badges,
                     apply_editor_pause_to_scene_clock,
                     forward_focused_keyboard_to_hiraku.in_set(hiraku_engine::input::HirakuHostInput),
-                ),
+                )
+                    .chain(),
             )
             .add_systems(Last, schedule_runtime_redraw_deadline);
     }
@@ -484,9 +606,92 @@ fn on_canvas_scroll(
     ev.propagate(false);
 }
 
+fn tick_seek_freeze_state(
+    view_mode: Option<Res<AppViewMode>>,
+    status: Option<Res<RuntimeControlStatus>>,
+    mut freeze: ResMut<ViewportSeekFreezeState>,
+    mut control: MessageWriter<RuntimeControl>,
+    mut images: ResMut<Assets<Image>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
+) {
+    if view_mode.as_deref() == Some(&AppViewMode::Hub) {
+        if freeze.is_frozen() || freeze.frozen_frame.is_some() {
+            freeze.clear(&mut commands, &mut images);
+        }
+        return;
+    }
+    // Phase 1: Waiting up to 12 frames for the GPU Screenshot of the previous frame before launching seek.
+    let has_frozen = freeze.frozen_frame.is_some();
+    if let Some(pending) = freeze.pending_launch.as_mut() {
+        pending.wait_frames = pending.wait_frames.saturating_add(1);
+        let ready = has_frozen || pending.wait_frames >= 12;
+        if ready {
+            let launch = freeze.pending_launch.take().unwrap();
+            if let Some(ent) = freeze.capture_entity.take() {
+                commands.entity(ent).try_despawn();
+            }
+            control.write(launch.command);
+            freeze.awaiting_seek_finish = true;
+            freeze.observed_seek_active = false;
+            freeze.wait_frames = 0;
+        }
+        redraw.write(RequestRedraw);
+        return;
+    }
+
+    // Phase 2: Waiting for the engine to compile & finish fast-forwarding to the target line.
+    if freeze.awaiting_seek_finish {
+        freeze.wait_frames = freeze.wait_frames.saturating_add(1);
+        let Some(status) = status.as_deref() else {
+            if freeze.wait_frames > 30 {
+                freeze.clear(&mut commands, &mut images);
+            }
+            return;
+        };
+
+        if status.restart == RestartState::Failed {
+            freeze.clear(&mut commands, &mut images);
+            redraw.write(RequestRedraw);
+            return;
+        }
+
+        if status.seeking
+            || matches!(status.restart, RestartState::Compiling | RestartState::Applying)
+        {
+            freeze.observed_seek_active = true;
+            redraw.write(RequestRedraw);
+            return;
+        }
+
+        let finished_normally =
+            freeze.observed_seek_active && !status.seeking && status.restart == RestartState::Restarted;
+        let timed_out_idle = !freeze.observed_seek_active && freeze.wait_frames >= 25;
+        let safety_cap = freeze.wait_frames >= 1500;
+
+        if finished_normally || timed_out_idle || safety_cap {
+            freeze.awaiting_seek_finish = false;
+            // Let HirakuCanvas render 2 clean GPU frames of the destination scene before swapping back.
+            freeze.unfreeze_countdown = 2;
+        }
+        redraw.write(RequestRedraw);
+        return;
+    }
+
+    // Phase 3: Destination settle countdown before revealing the live canvas cleanly.
+    if freeze.unfreeze_countdown > 0 {
+        freeze.unfreeze_countdown -= 1;
+        if freeze.unfreeze_countdown == 0 {
+            freeze.clear(&mut commands, &mut images);
+        }
+        redraw.write(RequestRedraw);
+    }
+}
+
 fn sync_canvas_image_and_aspect(
     canvas: Option<Res<HirakuCanvas>>,
     playback: Res<ViewportPlaybackState>,
+    freeze: Res<ViewportSeekFreezeState>,
     q_frame: Query<&ComputedNode, With<GameViewportFrame>>,
     mut q_img: Query<(&mut ImageNode, &mut Node, &mut BorderColor), With<GameViewportImage>>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -506,8 +711,15 @@ fn sync_canvas_image_and_aspect(
     let Some(canvas) = canvas else {
         return;
     };
-    if image_node.image != canvas.image {
-        image_node.image = canvas.image.clone();
+    let display_image = if freeze.is_frozen()
+        && let Some(frozen) = freeze.frozen_frame.as_ref()
+    {
+        frozen
+    } else {
+        &canvas.image
+    };
+    if image_node.image != *display_image {
+        image_node.image = display_image.clone();
         redraw.write(RequestRedraw);
     }
 
@@ -537,27 +749,36 @@ fn sync_canvas_image_and_aspect(
 fn sync_viewport_header_badges(
     status: Option<Res<RuntimeControlStatus>>,
     playback: Res<ViewportPlaybackState>,
+    freeze: Res<ViewportSeekFreezeState>,
     layout: Res<EditorLayoutState>,
     mut q_badge: Query<&mut Text, (With<ViewportScriptBadge>, Without<ViewportExpandIcon>)>,
     mut q_expand_icon: Query<&mut Text, (With<ViewportExpandIcon>, Without<ViewportScriptBadge>)>,
 ) {
     if let Ok(mut text) = q_badge.single_mut() {
-        let script = status
-            .as_deref()
-            .and_then(|s| s.current_script.as_deref())
-            .unwrap_or("starting...");
-        let loc = match status.as_deref().and_then(|s| s.current_line) {
-            Some(line) => format!("{script}:{line}"),
-            None => script.to_string(),
-        };
-        let state = if playback.paused {
-            "Paused"
-        } else if playback.focused {
-            "Playing (Focused)"
+        let desired = if freeze.is_frozen() {
+            if let Some(label) = freeze.seeking_label.as_deref() {
+                format!("{label}  •  Jumping...")
+            } else {
+                "Jumping...".to_string()
+            }
         } else {
-            "Playing"
+            let script = status
+                .as_deref()
+                .and_then(|s| s.current_script.as_deref())
+                .unwrap_or("starting...");
+            let loc = match status.as_deref().and_then(|s| s.current_line) {
+                Some(line) => format!("{script}:{line}"),
+                None => script.to_string(),
+            };
+            let state = if playback.paused {
+                "Paused"
+            } else if playback.focused {
+                "Playing (Focused)"
+            } else {
+                "Playing"
+            };
+            format!("{loc}  •  {state}")
         };
-        let desired = format!("{loc}  •  {state}");
         if text.0 != desired {
             text.0 = desired;
         }

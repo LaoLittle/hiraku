@@ -21,9 +21,10 @@ use bevy::{
     text::{EditableText, FontSourceTemplate, TextEditChange},
     ui::InteractionDisabled,
     ui_widgets::Activate,
-    window::SystemCursorIcon,
+    window::{RequestRedraw, SystemCursorIcon},
 };
 use hiraku_engine::{
+    HirakuCanvas,
     input::{HirakuAction, HirakuActionInput},
     runtime_control::{RestartState, RuntimeControl, RuntimeControlStatus},
 };
@@ -34,7 +35,7 @@ use crate::model::EditorProject;
 use crate::theme::colors;
 use crate::ui::file_dialog::{FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest};
 use crate::ui::start_screen::{AppViewMode, OpenProjectRequest, ReturnToHubRequest};
-use crate::ui::viewport::ViewportPlaybackState;
+use crate::ui::viewport::{ViewportPlaybackState, ViewportSeekFreezeState};
 use crate::ui::window_chrome::{
     MACOS_TRAFFIC_LIGHT_PADDING, WindowDragRegion, on_titlebar_drag_press, window_controls_scene,
 };
@@ -532,77 +533,94 @@ fn on_step_clicked(
     actions.write(HirakuActionInput(HirakuAction::NextDialogue));
 }
 
-fn launch_preview_with_drafts(
-    project: &mut EditorProject,
-    playback: &mut ViewportPlaybackState,
-    control: &mut MessageWriter<RuntimeControl>,
-    target_script: Option<String>,
-    target_line: Option<usize>,
-) {
-    playback.paused = false;
-    project.mark_preview_synced();
-    let target_line = target_line.filter(|&l| l > 1);
-    if project.has_dirty_documents() {
-        let overlay = project.build_vfs_overlay();
-        control.write(RuntimeControl::RestartWithOverlayAtLine {
-            overlay,
-            entry_script: target_script.clone(),
-            target_line,
-        });
-        match (target_script, target_line) {
-            (Some(path), Some(line)) => {
-                project.log_info(format!("Previewing unsaved draft {path}:{line}..."));
-            }
-            (Some(path), None) => {
-                project.log_info(format!("Previewing unsaved draft {path}..."));
-            }
-            (None, _) => {
-                project.log_info("Previewing unsaved project drafts...");
-            }
-        }
-    } else if let Some(path) = target_script {
-        if let Some(line) = target_line {
-            control.write(RuntimeControl::PlayScriptAtLine {
-                path: path.clone(),
-                line,
-            });
-            project.log_info(format!("Running {path}:{line}..."));
-        } else {
-            control.write(RuntimeControl::PlayScript { path: path.clone() });
-            project.log_info(format!("Running {path}..."));
-        }
-    } else {
-        control.write(RuntimeControl::RestartSavedProject);
-        project.log_info("Restarting saved project...");
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn handle_preview_launch_requests(
     mut requests: MessageReader<PreviewLaunchRequest>,
+    canvas: Option<Res<HirakuCanvas>>,
     mut project: ResMut<EditorProject>,
     mut playback: ResMut<ViewportPlaybackState>,
+    mut freeze: ResMut<ViewportSeekFreezeState>,
+    mut images: ResMut<Assets<Image>>,
     mut control: MessageWriter<RuntimeControl>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
 ) {
     let mut latest = None;
     for req in requests.read() {
         latest = Some(req.clone());
     }
-    if let Some(req) = latest {
-        launch_preview_with_drafts(
-            &mut project,
-            &mut playback,
+    let Some(req) = latest else {
+        return;
+    };
+
+    playback.paused = false;
+    project.mark_preview_synced();
+    let target_script = req.script_path;
+    let target_line = req.target_line.filter(|&l| l > 1);
+
+    let (rt_cmd, seek_label) = if project.has_dirty_documents() {
+        let overlay = project.build_vfs_overlay();
+        let cmd = RuntimeControl::RestartWithOverlayAtLine {
+            overlay,
+            entry_script: target_script.clone(),
+            target_line,
+        };
+        let label = match (&target_script, target_line) {
+            (Some(path), Some(line)) => {
+                project.log_info(format!("Previewing unsaved draft {path}:{line}..."));
+                Some(format!("{path}:{line}"))
+            }
+            (Some(path), None) => {
+                project.log_info(format!("Previewing unsaved draft {path}..."));
+                None
+            }
+            (None, _) => {
+                project.log_info("Previewing unsaved project drafts...");
+                None
+            }
+        };
+        (cmd, label)
+    } else if let Some(path) = target_script {
+        if let Some(line) = target_line {
+            project.log_info(format!("Running {path}:{line}..."));
+            (
+                RuntimeControl::PlayScriptAtLine {
+                    path: path.clone(),
+                    line,
+                },
+                Some(format!("{path}:{line}")),
+            )
+        } else {
+            project.log_info(format!("Running {path}..."));
+            (RuntimeControl::PlayScript { path }, None)
+        }
+    } else {
+        project.log_info("Restarting saved project...");
+        (RuntimeControl::RestartSavedProject, None)
+    };
+
+    // For command-level jumps (`target_line > 1`), freeze the Game Preview on the previous frame
+    // while fast-forwarding silently in the background, then cut straight to the destination frame.
+    if let Some(label) = seek_label {
+        freeze.begin_seek(
+            &mut commands,
+            canvas.as_deref(),
+            rt_cmd,
+            label,
             &mut control,
-            req.script_path,
-            req.target_line,
+            &mut redraw,
         );
+    } else {
+        freeze.clear(&mut commands, &mut images);
+        control.write(rt_cmd);
+        redraw.write(RequestRedraw);
     }
 }
 
 fn on_run_active_script_clicked(
     _: On<Activate>,
-    mut playback: ResMut<ViewportPlaybackState>,
     mut project: ResMut<EditorProject>,
-    mut control: MessageWriter<RuntimeControl>,
+    mut preview_req: MessageWriter<PreviewLaunchRequest>,
 ) {
     let Some(path) = project.active_tab.clone() else {
         return;
@@ -617,16 +635,20 @@ fn on_run_active_script_clicked(
         project.bump();
         return;
     }
-    launch_preview_with_drafts(&mut project, &mut playback, &mut control, Some(path), None);
+    preview_req.write(PreviewLaunchRequest {
+        script_path: Some(path),
+        target_line: None,
+    });
 }
 
 fn on_restart_clicked(
     _: On<Activate>,
-    mut playback: ResMut<ViewportPlaybackState>,
-    mut project: ResMut<EditorProject>,
-    mut control: MessageWriter<RuntimeControl>,
+    mut preview_req: MessageWriter<PreviewLaunchRequest>,
 ) {
-    launch_preview_with_drafts(&mut project, &mut playback, &mut control, None, None);
+    preview_req.write(PreviewLaunchRequest {
+        script_path: None,
+        target_line: None,
+    });
 }
 
 fn on_undo_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
@@ -768,6 +790,7 @@ fn on_toggle_log_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
     project.toggle_log_window();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_editor_shortcuts(
     view_mode: Res<AppViewMode>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -776,9 +799,8 @@ fn handle_editor_shortcuts(
     runtime_status: Option<Res<RuntimeControlStatus>>,
     layout: Res<EditorLayoutState>,
     mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
-    mut playback: ResMut<ViewportPlaybackState>,
     mut project: ResMut<EditorProject>,
-    mut control: MessageWriter<RuntimeControl>,
+    mut preview_req: MessageWriter<PreviewLaunchRequest>,
 ) {
     if *view_mode != AppViewMode::Workbench {
         return;
@@ -814,15 +836,15 @@ fn handle_editor_shortcuts(
                 .is_some_and(|d| !crate::model::graph::is_library_module(&d.source))
         {
             let target_line = project.selected_command_item().map(|c| c.line);
-            launch_preview_with_drafts(
-                &mut project,
-                &mut playback,
-                &mut control,
-                Some(path),
+            preview_req.write(PreviewLaunchRequest {
+                script_path: Some(path),
                 target_line,
-            );
+            });
         } else {
-            launch_preview_with_drafts(&mut project, &mut playback, &mut control, None, None);
+            preview_req.write(PreviewLaunchRequest {
+                script_path: None,
+                target_line: None,
+            });
         }
         return;
     }

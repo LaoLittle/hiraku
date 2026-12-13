@@ -144,6 +144,9 @@ pub struct RuntimeControlStatus {
     pub current_script: Option<String>,
     /// 1-based line number of the currently active/paused statement in [`Self::current_script`].
     pub current_line: Option<usize>,
+    /// True while a host-requested command-level seek (`PlayScriptAtLine` / `RestartWithOverlayAtLine`)
+    /// is fast-forwarding toward its target line.
+    pub seeking: bool,
     /// Structured diagnostics from the most recent host compile/reload/switch attempt.
     pub diagnostics: Vec<RuntimeDiagnostic>,
     /// Human-readable error summary when [`Self::restart`] is [`RestartState::Failed`].
@@ -375,6 +378,7 @@ fn apply_compilation(
                 .target_line
                 .filter(|&line| line > 1)
                 .map(|line| HostLineSeek::new(prepared.path.clone(), line));
+            status.seeking = host_seek.0.is_some();
             queue.enqueue_host(ScriptCommand::Runtime(RuntimeCommand::Navigate {
                 request: NavigationRequest {
                     path: prepared.path,
@@ -547,6 +551,7 @@ fn apply_reloaded_world(
 fn report_current_script(
     runtime: Res<ScriptRuntimeState>,
     frontend: Option<Res<crate::scene::FrontendState>>,
+    host_seek: Option<Res<HostSeekTarget>>,
     mut status: ResMut<RuntimeControlStatus>,
 ) {
     if status.ready != frontend.is_some() {
@@ -558,6 +563,10 @@ fn report_current_script(
     let line = runtime.story().and_then(|story| story.current_line());
     if status.current_line != line {
         status.current_line = line;
+    }
+    let seeking = host_seek.as_deref().is_some_and(|h| h.0.is_some());
+    if status.seeking != seeking {
+        status.seeking = seeking;
     }
 }
 

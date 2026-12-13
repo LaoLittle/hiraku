@@ -3576,6 +3576,9 @@ fn sync_graph_selection_and_playing_styles(
     >,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    if runtime_status.as_deref().is_some_and(|s| s.seeking) {
+        return;
+    }
     let runtime_script = runtime_status
         .as_deref()
         .and_then(|s| s.current_script.as_deref());

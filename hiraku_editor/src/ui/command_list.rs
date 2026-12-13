@@ -2515,14 +2515,17 @@ fn rebuild_command_list_on_change(
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
+    let rt_seeking = runtime_status.as_deref().is_some_and(|s| s.seeking);
     let rt_script = runtime_status
         .as_deref()
         .and_then(|s| s.current_script.as_deref());
     let rt_line = runtime_status.as_deref().and_then(|s| s.current_line);
 
     // Only track the playing command when the live preview matches current edits and
-    // is executing the active tab (prevents stale line numbers highlighting newly inserted commands).
-    let playing_cmd_id = if !project.is_preview_outdated()
+    // is executing the active tab (hold steady without flickering while seeking silently).
+    let playing_cmd_id = if rt_seeking {
+        sync.last_playing_cmd
+    } else if !project.is_preview_outdated()
         && rt_script == project.active_tab.as_deref()
     {
         project.active_doc().and_then(|doc| {
