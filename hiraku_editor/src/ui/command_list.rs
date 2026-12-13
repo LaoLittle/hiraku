@@ -21,8 +21,8 @@ use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{
     AsyncExecMode, CommandFields, CommandItem, CommandKind, EditorProject, NewCommandPreset,
-    ScriptViewMode, TaskBindingAnalysis, analyze_task_bindings, command_subtree_end,
-    graph::display_script_name, movable_sibling_indices, task_color,
+    ScriptViewMode, TaskBindingAnalysis, command_subtree_end, graph::display_script_name,
+    movable_sibling_indices, task_color,
 };
 use crate::theme::{colors, command_accent};
 use crate::ui::toolbar::PreviewLaunchRequest;
@@ -123,6 +123,10 @@ struct CommandListSyncState {
     pending_tab_scroll_frames: u8,
     declarations_expanded: bool,
     last_declarations_expanded: bool,
+    cached_metrics_valid: bool,
+    cached_metrics_revision: u64,
+    cached_metrics_decl_expanded: bool,
+    cached_metrics: (usize, f32, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -643,17 +647,6 @@ fn build_visible_rows(
     out
 }
 
-fn cmd_index_to_visual_row(visible_rows: &[VisibleRow], cmd_idx: usize) -> usize {
-    for (row_pos, row) in visible_rows.iter().enumerate() {
-        if let VisibleRow::Command(c) = *row
-            && c >= cmd_idx
-        {
-            return row_pos;
-        }
-    }
-    visible_rows.len()
-}
-
 fn on_declarations_drawer_toggle(
     mut press: On<PointerPress>,
     mut sync: ResMut<CommandListSyncState>,
@@ -726,20 +719,33 @@ fn on_command_row_press(
                 && let Some((siblings, from_pos)) =
                     movable_sibling_indices(&doc.source, &doc.commands, row.command_index)
             {
-                let analysis = analyze_task_bindings(&doc.commands);
+                let analysis = &doc.task_analysis;
                 let visible_rows = build_visible_rows(
                     &doc.commands,
-                    &analysis,
+                    analysis,
                     sync.declarations_expanded,
                     project.selected_command,
                 );
+                // Single O(N) two-pointer sweep: both `siblings` and `visible_rows` are monotonic.
                 let mut slot_boundaries = Vec::with_capacity(siblings.len() + 1);
+                let mut vis_cursor = 0usize;
+                let mut advance_to = |cmd_idx: usize| -> usize {
+                    while vis_cursor < visible_rows.len() {
+                        if let VisibleRow::Command(c) = visible_rows[vis_cursor]
+                            && c >= cmd_idx
+                        {
+                            return vis_cursor;
+                        }
+                        vis_cursor += 1;
+                    }
+                    visible_rows.len()
+                };
                 for &s in &siblings {
-                    slot_boundaries.push(cmd_index_to_visual_row(&visible_rows, s));
+                    slot_boundaries.push(advance_to(s));
                 }
                 if let Some(&last_sib) = siblings.last() {
                     let end_cmd = command_subtree_end(&doc.commands, last_sib);
-                    slot_boundaries.push(cmd_index_to_visual_row(&visible_rows, end_cmd));
+                    slot_boundaries.push(advance_to(end_cmd));
                 }
                 let item = &doc.commands[row.command_index];
                 drag.active = Some(ActiveCommandDrag {
@@ -1142,17 +1148,66 @@ fn active_list_metrics(project: &EditorProject, declarations_expanded: bool) -> 
     };
     match project.script_view_mode {
         ScriptViewMode::Commands => {
-            let analysis = analyze_task_bindings(&doc.commands);
-            let visible = build_visible_rows(
+            let analysis = &doc.task_analysis;
+            let visible_count = count_visible_rows(
                 &doc.commands,
-                &analysis,
+                analysis,
                 declarations_expanded,
                 project.selected_command,
             );
-            (visible.len(), CMD_ROW_PITCH, 56.0)
+            (visible_count, CMD_ROW_PITCH, 56.0)
         }
         ScriptViewMode::Code => (doc.source.lines().count(), CODE_ROW_PITCH, 24.0),
     }
+}
+
+fn cached_active_list_metrics(
+    project: &EditorProject,
+    sync: &mut CommandListSyncState,
+) -> (usize, f32, f32) {
+    if sync.cached_metrics_valid
+        && sync.cached_metrics_revision == project.revision
+        && sync.cached_metrics_decl_expanded == sync.declarations_expanded
+    {
+        return sync.cached_metrics;
+    }
+    let metrics = active_list_metrics(project, sync.declarations_expanded);
+    sync.cached_metrics_valid = true;
+    sync.cached_metrics_revision = project.revision;
+    sync.cached_metrics_decl_expanded = sync.declarations_expanded;
+    sync.cached_metrics = metrics;
+    metrics
+}
+
+fn count_visible_rows(
+    commands: &[CommandItem],
+    analysis: &TaskBindingAnalysis,
+    declarations_expanded: bool,
+    selected_command: Option<usize>,
+) -> usize {
+    let decl_range = leading_declaration_range(commands);
+    let effective_expanded = declarations_expanded
+        || decl_range.is_some_and(|(s, e, _)| {
+            selected_command.is_some_and(|sel| sel >= s && sel < e)
+        });
+    let mut count = 0usize;
+    let mut idx = 0usize;
+    while idx < commands.len() {
+        if let Some((decl_start, decl_end, _)) = decl_range
+            && idx == decl_start
+        {
+            count += 1;
+            if !effective_expanded {
+                idx = decl_end;
+                continue;
+            }
+        }
+        if !analysis.folded_consumer_cmds.contains_key(&idx) {
+            count += 1;
+        }
+        idx += 1;
+    }
+    count
 }
 
 fn handle_tab_bar_scroll(
@@ -1276,7 +1331,7 @@ fn sync_active_tab_scroll(
 fn handle_command_list_scroll(
     hover_map: Res<HoverMap>,
     project: Res<EditorProject>,
-    sync: Res<CommandListSyncState>,
+    mut sync: ResMut<CommandListSyncState>,
     mut wheel: MessageReader<MouseWheel>,
     parents: Query<&ChildOf>,
     mut scroll_areas: Query<
@@ -1313,8 +1368,7 @@ fn handle_command_list_scroll(
     if hovered {
         let inv = scroll_computed.inverse_scale_factor();
         let viewport_h = (scroll_computed.size().y * inv - 12.0).max(120.0);
-        let (total_rows, pitch, extra_h) =
-            active_list_metrics(&project, sync.declarations_expanded);
+        let (total_rows, pitch, extra_h) = cached_active_list_metrics(&project, &mut sync);
         let computed_max = q_body
             .single()
             .ok()
@@ -1427,7 +1481,7 @@ fn rebuild_command_list_on_change(
     if tab_changed {
         sync.declarations_expanded = false;
     }
-    let (total_rows, pitch, extra_h) = active_list_metrics(&project, sync.declarations_expanded);
+    let (total_rows, pitch, extra_h) = cached_active_list_metrics(&project, &mut sync);
     let (scroll_y, viewport_h) = if let Ok((computed, mut scroll_pos)) = q_scroll.single_mut() {
         let vp_h = (computed.size().y * computed.inverse_scale_factor()).max(420.0);
         let max_scroll = compute_max_scroll_y(total_rows, pitch, vp_h, extra_h);
@@ -1436,10 +1490,10 @@ fn rebuild_command_list_on_change(
                 .active_doc()
                 .and_then(|doc| match project.script_view_mode {
                     ScriptViewMode::Commands => {
-                        let analysis = analyze_task_bindings(&doc.commands);
+                        let analysis = &doc.task_analysis;
                         let visible = build_visible_rows(
                             &doc.commands,
-                            &analysis,
+                            analysis,
                             sync.declarations_expanded,
                             Some(target_cmd_id),
                         );
@@ -1708,12 +1762,12 @@ fn rebuild_command_list_on_change(
                 return;
             }
 
-            // Analyze deferred task bindings (`let t = ...` <-> `t.await()`) and build
+            // Reuse cached deferred task bindings (`let t = ...` <-> `t.await()`) and build
             // visible row list (collapsible `Imports & Cast` drawer + auto-folded adjacent awaits).
-            let task_analysis = analyze_task_bindings(&doc.commands);
+            let task_analysis = &doc.task_analysis;
             let visible_rows = build_visible_rows(
                 &doc.commands,
-                &task_analysis,
+                task_analysis,
                 sync.declarations_expanded,
                 project.selected_command,
             );

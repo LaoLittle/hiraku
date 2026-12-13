@@ -1,7 +1,7 @@
 //! Async Task Producer <-> Consumer pairing (`par`, `seq`, `let h = ...`, `h.await()`),
 //! deferred-await splitting/folding helpers, and project-wide function signature indexing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bevy::prelude::Color;
 use hiraku_script::ast::{Stmt, TypeExpr, TypeExprKind};
@@ -50,6 +50,9 @@ pub struct TaskBindingAnalysis {
     /// Consumer `AwaitTask` indices whose handle is undefined or appears *before* its Producer.
     pub invalid_order_awaits: BTreeSet<usize>,
     pub unresolved_awaits: BTreeSet<usize>,
+    /// Pre-filtered non-adjacent tasks with at least one consumer after their producer:
+    /// `(task_index, producer_cmd_idx, last_consumer_cmd_idx)`.
+    pub deferred_spans: Vec<(usize, usize, usize)>,
 }
 
 impl TaskBindingAnalysis {
@@ -65,20 +68,12 @@ impl TaskBindingAnalysis {
     /// `(task_index, is_start, is_end)`.
     pub fn gutter_spans_at(&self, cmd_idx: usize) -> Vec<(usize, bool, bool)> {
         let mut out = Vec::new();
-        for (ti, t) in self.tasks.iter().enumerate() {
-            if t.is_adjacent_single_use || t.consumer_cmd_indices.is_empty() {
-                continue;
-            }
-            let Some(&last_consumer) = t.consumer_cmd_indices.iter().max() else {
-                continue;
-            };
-            if last_consumer <= t.producer_cmd_idx {
-                continue;
-            }
-            if cmd_idx >= t.producer_cmd_idx && cmd_idx <= last_consumer {
+        for &(ti, producer_idx, last_consumer) in &self.deferred_spans {
+            if cmd_idx >= producer_idx && cmd_idx <= last_consumer {
+                let t = &self.tasks[ti];
                 out.push((
                     ti,
-                    cmd_idx == t.producer_cmd_idx,
+                    cmd_idx == producer_idx,
                     t.consumer_cmd_indices.contains(&cmd_idx),
                 ));
             }
@@ -197,7 +192,10 @@ pub fn analyze_task_bindings(commands: &[CommandItem]) -> TaskBindingAnalysis {
     }
 
     // 4. Mark adjacent single-use pairs (`let t = ...` immediately followed by `t.await()`).
-    for task in &mut analysis.tasks {
+    // Collect all structural candidates first, then verify non-reuse in a single linear O(bytes)
+    // identifier scan over `commands` instead of an O(T * C * L) substring search per task.
+    let mut adjacent_candidates: Vec<(usize, usize, usize)> = Vec::new(); // (task_idx, prod_idx, cons_idx)
+    for (task_idx, task) in analysis.tasks.iter().enumerate() {
         if task.consumer_cmd_indices.len() == 1 {
             let consumer_idx = task.consumer_cmd_indices[0];
             let next_after = next_sibling_after_subtree(commands, task.producer_cmd_idx);
@@ -211,22 +209,70 @@ pub fn analyze_task_bindings(commands: &[CommandItem]) -> TaskBindingAnalysis {
                     }
                 )
             {
-                // Verify handle is not referenced in any other command's raw source.
-                let used_elsewhere = commands.iter().enumerate().any(|(i, c)| {
-                    i != task.producer_cmd_idx
-                        && i != consumer_idx
-                        && contains_ident(&c.raw_source, &task.handle)
-                });
-                if !used_elsewhere {
-                    task.is_adjacent_single_use = true;
-                    analysis
-                        .folded_consumer_cmds
-                        .insert(consumer_idx, task.producer_cmd_idx);
-                    analysis
-                        .folded_producer_cmds
-                        .insert(task.producer_cmd_idx, consumer_idx);
+                adjacent_candidates.push((task_idx, task.producer_cmd_idx, consumer_idx));
+            }
+        }
+    }
+
+    if !adjacent_candidates.is_empty() {
+        let mut used_elsewhere = vec![false; adjacent_candidates.len()];
+        let mut handle_buckets: HashMap<&str, Vec<usize>> =
+            HashMap::with_capacity(adjacent_candidates.len());
+        for (cand_pos, &(task_idx, _, _)) in adjacent_candidates.iter().enumerate() {
+            handle_buckets
+                .entry(analysis.tasks[task_idx].handle.as_str())
+                .or_default()
+                .push(cand_pos);
+        }
+
+        for (cmd_idx, cmd) in commands.iter().enumerate() {
+            let bytes = cmd.raw_source.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if is_ident_char(bytes[i]) {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() && is_ident_char(bytes[i]) {
+                        i += 1;
+                    }
+                    // Safe because all bytes in [start..i] are ASCII (`is_ident_char`).
+                    let token = &cmd.raw_source[start..i];
+                    if let Some(bucket) = handle_buckets.get(token) {
+                        for &cand_pos in bucket {
+                            if !used_elsewhere[cand_pos] {
+                                let (_, prod_idx, cons_idx) = adjacent_candidates[cand_pos];
+                                if cmd_idx != prod_idx && cmd_idx != cons_idx {
+                                    used_elsewhere[cand_pos] = true;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    i += 1;
                 }
             }
+        }
+
+        for (cand_pos, &(task_idx, prod_idx, cons_idx)) in adjacent_candidates.iter().enumerate() {
+            if !used_elsewhere[cand_pos] {
+                analysis.tasks[task_idx].is_adjacent_single_use = true;
+                analysis.folded_consumer_cmds.insert(cons_idx, prod_idx);
+                analysis.folded_producer_cmds.insert(prod_idx, cons_idx);
+            }
+        }
+    }
+
+    // 5. Pre-index non-adjacent deferred spans for fast Command List gutter rendering.
+    for (ti, t) in analysis.tasks.iter().enumerate() {
+        if t.is_adjacent_single_use || t.consumer_cmd_indices.is_empty() {
+            continue;
+        }
+        if let Some(&last_consumer) = t.consumer_cmd_indices.iter().max()
+            && last_consumer > t.producer_cmd_idx
+        {
+            analysis
+                .deferred_spans
+                .push((ti, t.producer_cmd_idx, last_consumer));
         }
     }
 
@@ -370,6 +416,7 @@ pub fn collect_project_functions(
     // 1. Local functions in active script first.
     if let Some(active) = active_script
         && let Some(doc) = project.documents.get(active)
+        && doc.source.contains("fn ")
     {
         collect_fn_sigs_from_source(&doc.source, active, None, &mut out, &mut seen);
     }
@@ -515,7 +562,36 @@ mod tests {
         assert_eq!(analysis.tasks.len(), 2);
         assert!(analysis.tasks[0].is_adjacent_single_use);
         assert!(!analysis.tasks[1].is_adjacent_single_use);
+        assert_eq!(analysis.deferred_spans.len(), 1);
         assert!(analysis.invalid_order_awaits.is_empty());
         assert!(analysis.unresolved_awaits.is_empty());
+    }
+
+    #[test]
+    fn adjacent_single_use_detection_respects_reused_handles_and_scales_linearly() {
+        let mut src = String::with_capacity(64 * 1024);
+        for i in 0..800 {
+            src.push_str(&format!(
+                "let t_{i} = scene.curtain(0).time(100ms)\nt_{i}.await()\n"
+            ));
+        }
+        // Reused handle referenced elsewhere must NOT be folded as adjacent single-use.
+        src.push_str("let shared_task = scene.curtain(1).time(100ms)\nshared_task.await()\n");
+        src.push_str("log(shared_task)\n");
+
+        let (cmds, err) = parse_command_list(&src);
+        assert!(err.is_none(), "parse err: {err:?}");
+        let start = std::time::Instant::now();
+        let analysis = analyze_task_bindings(&cmds);
+        let elapsed = start.elapsed();
+
+        assert_eq!(analysis.tasks.len(), 801);
+        assert_eq!(analysis.folded_consumer_cmds.len(), 800);
+        assert!(!analysis.tasks[800].is_adjacent_single_use);
+        assert!(
+            elapsed.as_millis() < 250,
+            "analyze_task_bindings took too long ({elapsed:?}) on 801 tasks / {} commands",
+            cmds.len()
+        );
     }
 }

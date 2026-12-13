@@ -33,7 +33,7 @@ use crate::layout::Tooltip;
 use crate::model::{
     AsyncExecMode, CommandFields, ConditionAtom, ConditionCombinator, ConditionNode, ConditionOp,
     DurationUnit, EditorProject, FluentModifierCall, NewCommandPreset, PointKind, ValueSourceMode,
-    active_task_candidates_before, analyze_task_bindings, classify_value_expr,
+    active_task_candidates_before, classify_value_expr,
     collect_project_functions, format_duration_expr, format_point_expr, parse_condition_tree,
     parse_duration_expr, parse_point_expr, serialize_condition_tree, story_fluent_schema,
 };
@@ -2899,7 +2899,7 @@ fn spawn_async_block_inspector(
         );
         // Show paired await jump button if found
         if let Some(doc) = project.active_doc() {
-            let analysis = analyze_task_bindings(&doc.commands);
+            let analysis = &doc.task_analysis;
             if let Some(info) = analysis.info_for_cmd(cmd_id)
                 && let Some(&consumer_cmd) = info.consumer_cmd_indices.first()
             {
@@ -3064,7 +3064,7 @@ fn spawn_await_task_inspector(
     spawn_text_field(commands, parent, "Handle Name", FieldBinding::TextA, handle);
 
     if let Some(doc) = project.active_doc() {
-        let analysis = analyze_task_bindings(&doc.commands);
+        let analysis = &doc.task_analysis;
         if analysis.unresolved_awaits.contains(&cmd_id) {
             spawn_multiline_readonly_notice(
                 commands,

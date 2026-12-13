@@ -9,6 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use bevy::prelude::*;
 use hiraku_script::ScriptSource;
 
+use super::async_tasks::{TaskBindingAnalysis, analyze_task_bindings};
 use super::command_list::{
     CommandFields, CommandItem, NewCommandPreset, apply_command_edit, delete_command,
     insert_command_after, insert_command_into_block, insert_else_into_if,
@@ -46,6 +47,7 @@ pub struct ScriptDocument {
     /// Cached exported UI component function names (empty for non-UI scripts).
     pub ui_export_fns: Vec<String>,
     pub commands: Vec<CommandItem>,
+    pub task_analysis: TaskBindingAnalysis,
     pub parse_error: Option<String>,
     pub undo_stack: Vec<String>,
     pub redo_stack: Vec<String>,
@@ -74,6 +76,7 @@ impl ScriptDocument {
             is_ui_script,
             ui_export_fns,
             commands: Vec::new(),
+            task_analysis: TaskBindingAnalysis::default(),
             parse_error: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -91,6 +94,7 @@ impl ScriptDocument {
             return;
         }
         let (commands, parse_error) = parse_command_list(&self.source);
+        self.task_analysis = analyze_task_bindings(&commands);
         self.commands = commands;
         self.parse_error = parse_error;
         self.parsed = true;
@@ -110,6 +114,7 @@ impl ScriptDocument {
         self.ui_export_fns = detect_ui_export_fns(&self.source);
         self.is_ui_script = !self.ui_export_fns.is_empty();
         let (commands, parse_error) = parse_command_list(&self.source);
+        self.task_analysis = analyze_task_bindings(&commands);
         self.commands = commands;
         self.parse_error = parse_error;
         self.parsed = true;
@@ -125,6 +130,7 @@ impl ScriptDocument {
         self.ui_export_fns = detect_ui_export_fns(&self.source);
         self.is_ui_script = !self.ui_export_fns.is_empty();
         let (commands, parse_error) = parse_command_list(&self.source);
+        self.task_analysis = analyze_task_bindings(&commands);
         self.commands = commands;
         self.parse_error = parse_error;
         self.parsed = true;
@@ -141,6 +147,7 @@ impl ScriptDocument {
         self.ui_export_fns = detect_ui_export_fns(&self.source);
         self.is_ui_script = !self.ui_export_fns.is_empty();
         let (commands, parse_error) = parse_command_list(&self.source);
+        self.task_analysis = analyze_task_bindings(&commands);
         self.commands = commands;
         self.parse_error = parse_error;
         self.parsed = true;
