@@ -82,6 +82,30 @@ pub enum GraphNodeKind {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossBlockTaskLink {
+    pub handle: String,
+    pub tag: String,
+    pub color_index: usize,
+    pub producer_block_id: String,
+    pub consumer_block_id: String,
+    pub producer_line: usize,
+    pub consumer_line: usize,
+    pub producer_cmd_idx: usize,
+    pub consumer_cmd_idx: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockTaskChip {
+    pub handle: String,
+    pub tag: String,
+    pub color_index: usize,
+    pub is_producer: bool,
+    pub paired_block_id: String,
+    pub paired_line: usize,
+    pub paired_cmd_idx: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct GraphNodeData {
     pub id: String,
@@ -91,6 +115,8 @@ pub struct GraphNodeData {
     pub position: Vec2,
     /// Outgoing ports displayed directly inside this node (ordered top-to-bottom).
     pub outgoing_ports: Vec<GraphPortData>,
+    /// Cross-block deferred async task chips (`↗ #1` on producer, `⏳ #1` on consumer).
+    pub task_chips: Vec<BlockTaskChip>,
 }
 
 const PORTAL_INDEGREE_THRESHOLD: usize = 4;
@@ -162,6 +188,8 @@ pub struct StoryGraph {
     pub script_to_node: BTreeMap<String, String>,
     /// Non-blocking visual backdrop frames (e.g. `while` / `for` loop blocks in Script CFG).
     pub groups: Vec<GraphGroupFrame>,
+    /// Cross-block deferred async task links (rendered as hover/select-only arcs, excluded from layout).
+    pub cross_block_tasks: Vec<CrossBlockTaskLink>,
 }
 
 impl StoryGraph {
@@ -419,6 +447,7 @@ pub fn build_story_graph_cached<'a>(
             kind: GraphNodeKind::Script { path: path.clone() },
             position: Vec2::ZERO,
             outgoing_ports: Vec::new(),
+            task_chips: Vec::new(),
         });
     }
 
@@ -442,6 +471,7 @@ pub fn build_story_graph_cached<'a>(
             kind: GraphNodeKind::Folder { folder, scripts },
             position: Vec2::ZERO,
             outgoing_ports: Vec::new(),
+            task_chips: Vec::new(),
         });
     }
 
@@ -600,6 +630,7 @@ pub fn build_story_graph_cached<'a>(
         edges,
         script_to_node,
         groups: Vec::new(),
+        cross_block_tasks: Vec::new(),
     };
 
     let mut positioned_count = 0usize;
@@ -705,6 +736,7 @@ pub fn build_folder_subgraph_cached<'a>(
             kind: GraphNodeKind::Script { path: path.clone() },
             position: Vec2::ZERO,
             outgoing_ports: Vec::new(),
+            task_chips: Vec::new(),
         });
     }
 
@@ -937,6 +969,7 @@ pub fn build_folder_subgraph_cached<'a>(
         edges,
         script_to_node,
         groups: Vec::new(),
+        cross_block_tasks: Vec::new(),
     };
     if let Some(preserved) = preserved_positions {
         let mut positioned_count = 0usize;
@@ -1018,9 +1051,74 @@ pub fn build_script_cfg_graph(
         edges: builder.edges,
         script_to_node: BTreeMap::new(),
         groups: builder.groups,
+        cross_block_tasks: Vec::new(),
     };
+    populate_cross_block_task_links(&mut graph, source);
     compute_auto_layout(&mut graph, script_path);
     graph
+}
+
+/// Analyzes deferred task bindings (`let h = ...` <-> `h.await()`) and records strictly
+/// cross-block links as hover/select-only metadata without adding them to `graph.edges`.
+fn populate_cross_block_task_links(graph: &mut StoryGraph, source: &str) {
+    let (commands, parse_err) = super::command_list::parse_command_list(source);
+    if parse_err.is_some() || commands.is_empty() {
+        return;
+    }
+    let analysis = super::async_tasks::analyze_task_bindings(&commands);
+    for info in &analysis.tasks {
+        if info.is_adjacent_single_use || info.consumer_cmd_indices.is_empty() {
+            continue;
+        }
+        let Some(prod_block) = graph.block_for_line(info.producer_line).map(str::to_string) else {
+            continue;
+        };
+        for (&consumer_cmd_idx, &consumer_line) in info
+            .consumer_cmd_indices
+            .iter()
+            .zip(info.consumer_lines.iter())
+        {
+            let Some(cons_block) = graph.block_for_line(consumer_line).map(str::to_string) else {
+                continue;
+            };
+            if prod_block == cons_block {
+                continue;
+            }
+            graph.cross_block_tasks.push(CrossBlockTaskLink {
+                handle: info.handle.clone(),
+                tag: info.tag.clone(),
+                color_index: info.color_index,
+                producer_block_id: prod_block.clone(),
+                consumer_block_id: cons_block.clone(),
+                producer_line: info.producer_line,
+                consumer_line,
+                producer_cmd_idx: info.producer_cmd_idx,
+                consumer_cmd_idx,
+            });
+            if let Some(prod_node) = graph.node_mut(&prod_block) {
+                prod_node.task_chips.push(BlockTaskChip {
+                    handle: info.handle.clone(),
+                    tag: info.tag.clone(),
+                    color_index: info.color_index,
+                    is_producer: true,
+                    paired_block_id: cons_block.clone(),
+                    paired_line: consumer_line,
+                    paired_cmd_idx: consumer_cmd_idx,
+                });
+            }
+            if let Some(cons_node) = graph.node_mut(&cons_block) {
+                cons_node.task_chips.push(BlockTaskChip {
+                    handle: info.handle.clone(),
+                    tag: info.tag.clone(),
+                    color_index: info.color_index,
+                    is_producer: false,
+                    paired_block_id: prod_block.clone(),
+                    paired_line: info.producer_line,
+                    paired_cmd_idx: info.producer_cmd_idx,
+                });
+            }
+        }
+    }
 }
 
 struct CfgLineIndex {
@@ -1107,6 +1205,7 @@ impl<'a> ScriptCfgBuilder<'a> {
             },
             position: Vec2::ZERO,
             outgoing_ports: Vec::new(),
+            task_chips: Vec::new(),
         });
     }
 
@@ -1135,6 +1234,7 @@ impl<'a> ScriptCfgBuilder<'a> {
             },
             position: Vec2::ZERO,
             outgoing_ports: Vec::new(),
+            task_chips: Vec::new(),
         });
         idx
     }
@@ -1761,38 +1861,82 @@ fn stmt_byte_span(stmt: &Stmt) -> (usize, usize) {
     }
 }
 
+fn try_summarize_async_expr(expr: &Expr) -> Option<String> {
+    let target = match &expr.kind {
+        ExprKind::Call {
+            callee, arguments, ..
+        } if arguments.is_empty() => {
+            if let ExprKind::Member { object, name } = &callee.kind
+                && name == "await"
+            {
+                object.as_ref()
+            } else {
+                expr
+            }
+        }
+        _ => expr,
+    };
+    if let ExprKind::Call {
+        callee,
+        arguments,
+        trailing_block: Some(blk),
+        ..
+    } = &target.kind
+        && arguments.is_empty()
+    {
+        let cname = expr_callee_name(callee);
+        if cname == "par" {
+            return Some(format!("\u{2551} Parallel ({})", blk.statements.len()));
+        } else if cname == "seq" {
+            return Some(format!("\u{2502} Sequence ({})", blk.statements.len()));
+        }
+    }
+    None
+}
+
 fn summarize_cfg_stmt(source: &str, stmt: &Stmt) -> Option<String> {
     match stmt {
-        Stmt::Expr(expr) => match &expr.kind {
-            ExprKind::Binary {
-                left,
-                op: BinaryOp::Colon,
-                right,
-            } => {
-                let spk = match &left.kind {
-                    ExprKind::String { value, .. } => value.trim().to_string(),
-                    _ => slice_trimmed(source, left.span.start..left.span.end),
-                };
-                let txt = match &right.kind {
-                    ExprKind::String { value, .. } => value.clone(),
-                    _ => slice_trimmed(source, right.span.start..right.span.end),
-                };
-                if spk.is_empty() {
-                    Some(format!("\"{}\"", truncate_cfg_text(&txt, 30)))
-                } else {
-                    Some(format!("{spk}: {}", truncate_cfg_text(&txt, 24)))
+        Stmt::Expr(expr) => {
+            if let Some(async_badge) = try_summarize_async_expr(expr) {
+                return Some(async_badge);
+            }
+            match &expr.kind {
+                ExprKind::Binary {
+                    left,
+                    op: BinaryOp::Colon,
+                    right,
+                } => {
+                    let spk = match &left.kind {
+                        ExprKind::String { value, .. } => value.trim().to_string(),
+                        _ => slice_trimmed(source, left.span.start..left.span.end),
+                    };
+                    let txt = match &right.kind {
+                        ExprKind::String { value, .. } => value.clone(),
+                        _ => slice_trimmed(source, right.span.start..right.span.end),
+                    };
+                    if spk.is_empty() {
+                        Some(format!("\"{}\"", truncate_cfg_text(&txt, 30)))
+                    } else {
+                        Some(format!("{spk}: {}", truncate_cfg_text(&txt, 24)))
+                    }
+                }
+                ExprKind::String { value, .. } => {
+                    Some(format!("\"{}\"", truncate_cfg_text(value, 32)))
+                }
+                _ => {
+                    let raw = slice_trimmed(source, expr.span.start..expr.span.end);
+                    let first = raw.lines().next().unwrap_or("").trim();
+                    (!first.is_empty()).then(|| truncate_cfg_text(first, 34))
                 }
             }
-            ExprKind::String { value, .. } => {
-                Some(format!("\"{}\"", truncate_cfg_text(value, 32)))
+        }
+        Stmt::Let { name, value, .. } => {
+            if let Some(async_badge) = try_summarize_async_expr(value) {
+                Some(format!("{async_badge} -> {name}"))
+            } else {
+                Some(format!("let {name} = ..."))
             }
-            _ => {
-                let raw = slice_trimmed(source, expr.span.start..expr.span.end);
-                let first = raw.lines().next().unwrap_or("").trim();
-                (!first.is_empty()).then(|| truncate_cfg_text(first, 34))
-            }
-        },
-        Stmt::Let { name, .. } => Some(format!("let {name} = ...")),
+        }
         Stmt::Assign { target, .. } => {
             let t = slice_trimmed(source, target.span.start..target.span.end);
             Some(format!("{} = ...", truncate_cfg_text(&t, 26)))
@@ -3390,5 +3534,54 @@ while round < 3 {
         let last_block = &cfg.nodes.last().unwrap().id;
         assert!(!cfg.groups[0].member_node_ids.contains(first_block));
         assert!(!cfg.groups[0].member_node_ids.contains(last_block));
+    }
+
+    #[test]
+    fn script_cfg_tracks_cross_block_await_links_without_polluting_layout_edges() {
+        let src = r#"
+let same = par {
+    wait(0.2s)
+}
+same.await()
+let cross = par {
+    bg("bg/room").fade(0.5s)
+    wait(0.2s)
+}
+if ready {
+    "Alice": "Inside branch"
+} else {
+    "Bob": "Other branch"
+}
+cross.await()
+"#;
+        let cfg = build_script_cfg_graph("async_cfg.hks", src, true, &BTreeMap::new());
+        // `same` is adjacent/same-block -> 0 cross-block links.
+        // `cross` spans across the `if/else` into the merge block -> 1 cross-block link.
+        assert_eq!(cfg.cross_block_tasks.len(), 1);
+        let link = &cfg.cross_block_tasks[0];
+        assert_eq!(link.handle, "cross");
+        assert_ne!(link.producer_block_id, link.consumer_block_id);
+        let prod_node = cfg.node(&link.producer_block_id).expect("producer block");
+        let cons_node = cfg.node(&link.consumer_block_id).expect("consumer block");
+        assert!(prod_node.task_chips.iter().any(|c| c.is_producer && c.handle == "cross"));
+        assert!(cons_node.task_chips.iter().any(|c| !c.is_producer && c.handle == "cross"));
+
+        // Verify `par { ... }` renders as inline `║ Parallel` preview inside the Basic Block
+        let GraphNodeKind::Block { preview_lines, .. } = &prod_node.kind else {
+            panic!("expected block node");
+        };
+        assert!(
+            preview_lines.iter().any(|l| l.contains("Parallel")),
+            "expected inline Parallel badge in preview_lines, got {preview_lines:?}"
+        );
+
+        // Verify the cross-block link was NOT added to CFG layout edges.
+        assert!(
+            !cfg.edges.iter().any(|e| {
+                e.source_node_id == link.producer_block_id
+                    && e.target_node_id == link.consumer_block_id
+            }),
+            "cross-block await link must not pollute Sugiyama CFG edges"
+        );
     }
 }

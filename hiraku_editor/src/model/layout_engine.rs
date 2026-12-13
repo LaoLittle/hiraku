@@ -1658,6 +1658,7 @@ mod tests {
                     is_entry_target: false,
                 })
                 .collect(),
+            task_chips: Vec::new(),
         }
     }
 
@@ -1684,6 +1685,7 @@ mod tests {
             edges,
             script_to_node,
             groups: Vec::new(),
+            cross_block_tasks: Vec::new(),
         }
     }
 

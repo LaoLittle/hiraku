@@ -186,6 +186,8 @@ pub struct GraphCanvasView {
     pub expanded_portal_target: Option<(String, String)>,
     pub wire_drag: Option<WireDragState>,
     pub multi_selected_nodes: std::collections::BTreeSet<String>,
+    pub hovered_task_handle: Option<String>,
+    pub selected_task_handle: Option<String>,
 }
 
 impl Default for GraphCanvasView {
@@ -210,6 +212,8 @@ impl Default for GraphCanvasView {
             expanded_portal_target: None,
             wire_drag: None,
             multi_selected_nodes: std::collections::BTreeSet::new(),
+            hovered_task_handle: None,
+            selected_task_handle: None,
         }
     }
 }
@@ -364,6 +368,14 @@ enum WireRole {
     PortalTargetStub,
     RerouteTrunk,
     DragPreview,
+    AsyncTaskLink,
+}
+
+#[derive(Component, Clone, Default)]
+struct BlockTaskChipButton {
+    handle: String,
+    paired_block_id: String,
+    paired_cmd_idx: usize,
 }
 
 #[derive(Component, Clone)]
@@ -1313,6 +1325,51 @@ fn on_portal_badge_press(
     }
     if project.documents.contains_key(&target_script) {
         project.open_script(&target_script);
+    }
+}
+
+fn on_task_chip_over(
+    over: On<PointerOver>,
+    q_chips: Query<&BlockTaskChipButton>,
+    mut view: ResMut<GraphCanvasView>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if let Ok(chip) = q_chips.get(over.event_target()) {
+        if view.hovered_task_handle.as_deref() != Some(chip.handle.as_str()) {
+            view.hovered_task_handle = Some(chip.handle.clone());
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+fn on_task_chip_out(
+    out: On<PointerOut>,
+    q_chips: Query<&BlockTaskChipButton>,
+    mut view: ResMut<GraphCanvasView>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if let Ok(chip) = q_chips.get(out.event_target())
+        && view.hovered_task_handle.as_deref() == Some(chip.handle.as_str())
+    {
+        view.hovered_task_handle = None;
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_task_chip_press(
+    mut press: On<PointerPress>,
+    q_chips: Query<&BlockTaskChipButton>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(chip) = q_chips.get(press.event_target()) {
+        project.selected_graph_node = Some(chip.paired_block_id.clone());
+        project.select_command(Some(chip.paired_cmd_idx));
+        project.pending_scroll_to_command = Some(chip.paired_cmd_idx);
+        project.bump();
+        press.propagate(false);
     }
 }
 
@@ -3131,6 +3188,46 @@ fn rebuild_graph_ui_on_change(
         .id();
     commands.entity(wire_layer_entity).add_child(preview_wire);
 
+    // 2a-bis. In Level-3 Script CFG, spawn hover/select-only dashed Bezier overlay wires for
+    //         strictly cross-block deferred async task links (`let t = ...` -> `t.await()`).
+    view.selected_task_handle = project.selected_command.and_then(|sel_cmd| {
+        display_graph
+            .cross_block_tasks
+            .iter()
+            .find(|l| l.producer_cmd_idx == sel_cmd || l.consumer_cmd_idx == sel_cmd)
+            .map(|l| l.handle.clone())
+    });
+    for (link_idx, link) in display_graph.cross_block_tasks.iter().enumerate() {
+        let task_mat = wire_materials.add(ConnectionMaterial::default());
+        let task_wire = commands
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    width: px(2),
+                    height: px(2),
+                    ..default()
+                },
+                Visibility::Hidden,
+                MaterialNode(task_mat),
+                Pickable::IGNORE,
+                GraphWireView {
+                    edge_key: link_idx,
+                    role: WireRole::AsyncTaskLink,
+                    source_node_id: link.producer_block_id.clone(),
+                    source_port_index: link.color_index,
+                    target_node_id: link.consumer_block_id.clone(),
+                    target_script: link.handle.clone(),
+                    conditional: true,
+                    is_call: true,
+                    was_truncated: false,
+                },
+            ))
+            .id();
+        commands.entity(wire_layer_entity).add_child(task_wire);
+    }
+
     // 2b. In Level-3 Script CFG, spawn fading outward exit rays for blocks that jump/call external scripts.
     if in_script_scope {
         let mut exit_key = usize::MAX / 2;
@@ -3757,6 +3854,70 @@ fn spawn_graph_node_card(
             commands.entity(preview_box).add_child(lbl);
         }
         commands.entity(card).add_child(preview_box);
+    }
+
+    // Level-3 cross-block deferred async task chips (`↗ #1` producer, `⏳ #1` consumer).
+    // Hovering a chip reveals the dashed cyan Bezier arc; clicking jumps to the paired block/line.
+    if !node.task_chips.is_empty() {
+        let chip_row = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(4),
+                    row_gap: px(3),
+                    margin: UiRect::top(px(2)),
+                }
+            })
+            .id();
+        for chip in &node.task_chips {
+            let color = crate::model::task_color(chip.color_index);
+            let label = if chip.is_producer {
+                format!("\u{2197} {} {}", chip.tag, chip.handle)
+            } else {
+                format!("\u{23F3} {} {}", chip.tag, chip.handle)
+            };
+            let tip = if chip.is_producer {
+                "Deferred async task start — hover to trace arc, click to jump to await"
+            } else {
+                "Deferred async await — hover to trace arc, click to jump to task start"
+            };
+            let pill = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(5), px(1)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    BackgroundColor({color.with_alpha(0.18)})
+                    BorderColor::all(color.with_alpha(0.65))
+                    BlockTaskChipButton {
+                        handle: {chip.handle.clone()},
+                        paired_block_id: {chip.paired_block_id.clone()},
+                        paired_cmd_idx: {chip.paired_cmd_idx},
+                    }
+                    Tooltip(tip)
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_task_chip_over)
+                    on(on_task_chip_out)
+                    on(on_task_chip_press)
+                    Children [
+                        Text({label})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(9.5),
+                        }
+                        TextColor({color})
+                        TextLayout { linebreak: LineBreak::NoWrap }
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(chip_row).add_child(pill);
+        }
+        commands.entity(card).add_child(chip_row);
     }
 
     // Folder scripts preview (capped to MAX_FOLDER_PREVIEW_SCRIPTS so 60-script chapters stay
@@ -5192,6 +5353,7 @@ fn update_wire_endpoints(
     }
 
     // Pass 2: Update all GPU Bezier wires (full wires, hover previews, fading portal stubs, external rays, drag preview).
+    let mut async_arc_active = false;
     let mut drag_preview_active = false;
     for (wire, mat_node, mut style, mut vis, wire_computed, wire_tf) in &mut q_wires {
         match wire.role {
@@ -5526,6 +5688,69 @@ fn update_wire_endpoints(
                     &mut materials,
                 );
             }
+            WireRole::AsyncTaskLink => {
+                let is_active = view.hovered_task_handle.as_deref()
+                    == Some(wire.target_script.as_str())
+                    || view.selected_task_handle.as_deref()
+                        == Some(wire.target_script.as_str());
+                if !is_active {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                    continue;
+                }
+                let (Some(&(src_min, src_max)), Some(&(dst_min, dst_max))) = (
+                    card_rects.get(wire.source_node_id.as_str()),
+                    card_rects.get(wire.target_node_id.as_str()),
+                ) else {
+                    if *vis != Visibility::Hidden {
+                        *vis = Visibility::Hidden;
+                    }
+                    continue;
+                };
+                async_arc_active = true;
+                let p0 = Vec2::new((src_min.x + src_max.x) * 0.5, src_min.y);
+                let p3 = Vec2::new((dst_min.x + dst_max.x) * 0.5, dst_min.y);
+                let dist = p0.distance(p3);
+                let lift = (dist * 0.24).clamp(40.0, 150.0) * scale_factor;
+                let top_y = p0.y.min(p3.y) - lift;
+                let p1 = Vec2::new(p0.x.lerp(p3.x, 0.28), top_y);
+                let p2 = Vec2::new(p0.x.lerp(p3.x, 0.72), top_y);
+                let approx_len = cubic_approx_len(p0, p1, p2, p3);
+                let base_color =
+                    crate::theme::color_to_linear_vec4(crate::model::task_color(wire.source_port_index));
+                let dash_count = (approx_len / (16.0 * scale_factor)).clamp(5.0, 48.0);
+                let width = (2.4 * zoom.clamp(0.55, 1.45)) * scale_factor;
+                apply_wire_bezier(
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    base_color,
+                    width,
+                    dash_count,
+                    0.55,
+                    elapsed * 1.65,
+                    0.0,
+                    wire.source_node_id.as_str(),
+                    wire.target_node_id.as_str(),
+                    &card_occluders,
+                    0.0,
+                    occ_corner_cap_phys,
+                    0.0,
+                    vp_top_left,
+                    vp_size,
+                    inv,
+                    scale_factor,
+                    pad_phys,
+                    &mat_node.0,
+                    &mut style,
+                    &mut vis,
+                    wire_computed,
+                    wire_tf,
+                    &mut materials,
+                );
+            }
             WireRole::RerouteTrunk => {
                 let ch_key = (wire.target_node_id.clone(), wire.target_script.clone());
                 let Some(rr) = reroute_map.get(&ch_key) else {
@@ -5598,7 +5823,7 @@ fn update_wire_endpoints(
         .and_then(|ek| truncated_map.get(&ek))
         .map(|m| m.target_channel_key.clone());
 
-    let mut need_redraw = drag_preview_active;
+    let mut need_redraw = drag_preview_active || async_arc_active;
     let margin_phys = 180.0 * scale_factor;
     let pill_scale = zoom.clamp(0.48, 1.70);
     let pill_h = (20.0 * pill_scale).round().clamp(11.0, 34.0);
