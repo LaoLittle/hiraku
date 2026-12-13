@@ -33,6 +33,7 @@ use crate::layout::Tooltip;
 use crate::model::{CommandFields, EditorProject, FluentModifierCall, NewCommandPreset, story_fluent_schema};
 use crate::theme::{colors, command_accent};
 use crate::ui::autocomplete::AutocompleteContext;
+use crate::ui::toolbar::PreviewLaunchRequest;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InspectorTab {
@@ -726,12 +727,27 @@ fn rebuild_inspector_on_change(
                             TextColor({colors::TEXT_PRIMARY})
                         ]
                         --
-                        Text({loc})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(11.0),
+                        Node {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(6),
                         }
-                        TextColor({colors::TEXT_MUTED})
+                        Children [
+                            Text({loc})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(11.0),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                            --
+                            @FeathersToolButton {
+                                @caption: bsn! { @{icons::button_icon_colored(Icon::Play, 12.0, colors::PLAY_GREEN)} },
+                                @variant: ButtonVariant::Plain,
+                            }
+                            Tooltip("Play Preview from This Command (Shift+F5)")
+                            on(on_play_from_selected_command)
+                        ]
                     ]
                 })
                 .id();
@@ -3459,4 +3475,29 @@ fn on_dropdown_option_press(
     if let Some(updated) = state.draft.clone() {
         project.apply_inspector_edit_and_save(updated);
     }
+}
+
+fn on_play_from_selected_command(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut preview_req: MessageWriter<PreviewLaunchRequest>,
+) {
+    let Some(path) = project.active_tab.clone() else {
+        return;
+    };
+    if project.is_ui_script(&path)
+        || project
+            .documents
+            .get(&path)
+            .is_some_and(|d| crate::model::graph::is_library_module(&d.source))
+    {
+        project.log_warn("Select a playable story .hks script (not UI or module) to run directly");
+        project.bump();
+        return;
+    }
+    let target_line = project.selected_command_item().map(|c| c.line);
+    preview_req.write(PreviewLaunchRequest {
+        script_path: Some(path),
+        target_line,
+    });
 }

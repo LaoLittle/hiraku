@@ -74,6 +74,8 @@ struct RuntimeFeedbackTracker {
 #[derive(Message, Clone, Debug)]
 pub struct PreviewLaunchRequest {
     pub script_path: Option<String>,
+    /// Optional 1-based line number inside `script_path` to fast-forward to (command-level jump).
+    pub target_line: Option<usize>,
 }
 
 pub struct ToolbarPlugin;
@@ -532,23 +534,40 @@ fn launch_preview_with_drafts(
     playback: &mut ViewportPlaybackState,
     control: &mut MessageWriter<RuntimeControl>,
     target_script: Option<String>,
+    target_line: Option<usize>,
 ) {
     playback.paused = false;
     project.mark_preview_synced();
+    let target_line = target_line.filter(|&l| l > 1);
     if project.has_dirty_documents() {
         let overlay = project.build_vfs_overlay();
-        control.write(RuntimeControl::RestartWithOverlay {
+        control.write(RuntimeControl::RestartWithOverlayAtLine {
             overlay,
             entry_script: target_script.clone(),
+            target_line,
         });
-        if let Some(path) = target_script {
-            project.log_info(format!("Previewing unsaved draft {path}..."));
-        } else {
-            project.log_info("Previewing unsaved project drafts...");
+        match (target_script, target_line) {
+            (Some(path), Some(line)) => {
+                project.log_info(format!("Previewing unsaved draft {path}:{line}..."));
+            }
+            (Some(path), None) => {
+                project.log_info(format!("Previewing unsaved draft {path}..."));
+            }
+            (None, _) => {
+                project.log_info("Previewing unsaved project drafts...");
+            }
         }
     } else if let Some(path) = target_script {
-        control.write(RuntimeControl::PlayScript { path: path.clone() });
-        project.log_info(format!("Running {path}..."));
+        if let Some(line) = target_line {
+            control.write(RuntimeControl::PlayScriptAtLine {
+                path: path.clone(),
+                line,
+            });
+            project.log_info(format!("Running {path}:{line}..."));
+        } else {
+            control.write(RuntimeControl::PlayScript { path: path.clone() });
+            project.log_info(format!("Running {path}..."));
+        }
     } else {
         control.write(RuntimeControl::RestartSavedProject);
         project.log_info("Restarting saved project...");
@@ -566,7 +585,13 @@ fn handle_preview_launch_requests(
         latest = Some(req.clone());
     }
     if let Some(req) = latest {
-        launch_preview_with_drafts(&mut project, &mut playback, &mut control, req.script_path);
+        launch_preview_with_drafts(
+            &mut project,
+            &mut playback,
+            &mut control,
+            req.script_path,
+            req.target_line,
+        );
     }
 }
 
@@ -589,7 +614,7 @@ fn on_run_active_script_clicked(
         project.bump();
         return;
     }
-    launch_preview_with_drafts(&mut project, &mut playback, &mut control, Some(path));
+    launch_preview_with_drafts(&mut project, &mut playback, &mut control, Some(path), None);
 }
 
 fn on_restart_clicked(
@@ -598,7 +623,7 @@ fn on_restart_clicked(
     mut project: ResMut<EditorProject>,
     mut control: MessageWriter<RuntimeControl>,
 ) {
-    launch_preview_with_drafts(&mut project, &mut playback, &mut control, None);
+    launch_preview_with_drafts(&mut project, &mut playback, &mut control, None, None);
 }
 
 fn on_undo_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
@@ -815,7 +840,25 @@ fn handle_editor_shortcuts(
     }
 
     if keys.just_pressed(KeyCode::F5) {
-        launch_preview_with_drafts(&mut project, &mut playback, &mut control, None);
+        if shift
+            && let Some(path) = project.active_tab.clone()
+            && !project.is_ui_script(&path)
+            && project
+                .documents
+                .get(&path)
+                .is_some_and(|d| !crate::model::graph::is_library_module(&d.source))
+        {
+            let target_line = project.selected_command_item().map(|c| c.line);
+            launch_preview_with_drafts(
+                &mut project,
+                &mut playback,
+                &mut control,
+                Some(path),
+                target_line,
+            );
+        } else {
+            launch_preview_with_drafts(&mut project, &mut playback, &mut control, None, None);
+        }
         return;
     }
 

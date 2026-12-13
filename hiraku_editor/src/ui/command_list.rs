@@ -579,13 +579,14 @@ fn on_command_row_press(
             sync.last_row_click = None;
             drag.active = None;
             if let Some(path) = project.active_tab.clone()
-                && project
-                    .documents
-                    .get(&path)
-                    .is_some_and(|d| !d.is_ui_script)
+                && let Some(doc) = project.documents.get(&path)
+                && !doc.is_ui_script
+                && !crate::model::graph::is_library_module(&doc.source)
             {
+                let target_line = doc.commands.get(row.command_index).map(|c| c.line);
                 preview_req.write(PreviewLaunchRequest {
                     script_path: Some(path),
+                    target_line,
                 });
             }
         } else {

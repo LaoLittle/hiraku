@@ -353,6 +353,12 @@ impl ExecutionRuntime {
         Some((section, vm.current_site_ordinal()))
     }
 
+    pub(crate) fn has_active_calls(&self) -> bool {
+        self.executions
+            .get(&ExecutionId::MAIN)
+            .is_some_and(|state| !state.callers.is_empty())
+    }
+
     #[cfg(test)]
     pub(crate) fn call_paths(&self) -> Vec<String> {
         let mut paths = Vec::new();

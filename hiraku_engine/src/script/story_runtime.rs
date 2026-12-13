@@ -454,6 +454,7 @@ impl StoryRuntime {
     }
     #[cfg(test)]
     pub(crate) fn narrative_path(&self) -> Option<&str> { self.execution.narrative_path() }
+    pub(crate) fn has_active_calls(&self) -> bool { self.execution.has_active_calls() }
     #[cfg(test)]
     pub(crate) fn call_paths(&self) -> Vec<String> { self.execution.call_paths() }
     pub(crate) fn entry_program(&self) -> crate::script::story::StoryProgram { self.execution.entry_program() }

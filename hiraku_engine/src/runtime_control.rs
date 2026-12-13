@@ -50,13 +50,47 @@ pub enum RuntimeControl {
     /// Reload saved catalogs and launch directly into a specific project-relative `.hks` script.
     /// Clears any active [`VfsOverlay`].
     PlayScript { path: String },
+    /// Reload saved catalogs, launch directly into a project-relative `.hks` script, and
+    /// fast-forward through preceding statements until reaching 1-based `line`.
+    /// Clears any active [`VfsOverlay`].
+    PlayScriptAtLine { path: String, line: usize },
     /// Apply an in-memory / path-redirected [`VfsOverlay`] on top of the current project root
     /// and restart the runtime (optionally launching directly into `entry_script`).
     RestartWithOverlay {
         overlay: VfsOverlay,
         entry_script: Option<String>,
     },
+    /// Apply an in-memory / path-redirected [`VfsOverlay`] on top of the current project root,
+    /// restart the runtime into `entry_script`, and optionally fast-forward to 1-based `target_line`.
+    RestartWithOverlayAtLine {
+        overlay: VfsOverlay,
+        entry_script: Option<String>,
+        target_line: Option<usize>,
+    },
 }
+
+/// Active host-requested command-level seek target (e.g. editor "Play from Line N").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HostLineSeek {
+    pub(crate) target_script: String,
+    pub(crate) target_line: usize,
+    pub(crate) frames_remaining: u32,
+    pub(crate) seen_target_script: bool,
+}
+
+impl HostLineSeek {
+    pub(crate) fn new(target_script: String, target_line: usize) -> Self {
+        Self {
+            target_script,
+            target_line,
+            frames_remaining: 1200,
+            seen_target_script: false,
+        }
+    }
+}
+
+#[derive(Resource, Default, Clone, Debug)]
+pub(crate) struct HostSeekTarget(pub(crate) Option<HostLineSeek>);
 
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RuntimeExitPolicy {
@@ -118,6 +152,7 @@ pub struct RuntimeControlStatus {
 
 struct PreparedRestartData {
     path: String,
+    target_line: Option<usize>,
     program: StoryProgram,
     vfs: Arc<HdpVfs>,
     frontend: PreparedFrontend,
@@ -141,6 +176,7 @@ pub(crate) fn install(app: &mut App) {
         .add_message::<RuntimeExitRequested>()
         .init_resource::<RuntimeExitPolicy>()
         .init_resource::<RuntimeControlStatus>()
+        .init_resource::<HostSeekTarget>()
         .init_resource::<RestartTask>()
         .add_systems(
             Update,
@@ -155,27 +191,39 @@ pub(crate) fn install(app: &mut App) {
 
 fn compile_request(current: &HdpVfs, request: RuntimeControl) -> PreparedRestart {
     // Build in isolation. Old workers and failed restarts retain the running source snapshot.
-    let (vfs, target_override, new_root, new_storage_root) = match request {
+    let (vfs, target_override, target_line, new_root, new_storage_root) = match request {
         RuntimeControl::RestartSavedProject => {
             let vfs = current.with_overlay(VfsOverlay::default());
-            (vfs, None, None, None)
+            (vfs, None, None, None, None)
         }
         RuntimeControl::SwitchProject(root) => {
-            (current.with_root(root.clone()), None, Some(root), None)
+            (current.with_root(root.clone()), None, None, Some(root), None)
         }
         RuntimeControl::SwitchProjectWithStorage { root, storage_root } => {
-            (current.with_root(root.clone()), None, Some(root), storage_root)
+            (current.with_root(root.clone()), None, None, Some(root), storage_root)
         }
         RuntimeControl::PlayScript { path } => {
             let vfs = current.with_overlay(VfsOverlay::default());
-            (vfs, Some(path), None, None)
+            (vfs, Some(path), None, None, None)
+        }
+        RuntimeControl::PlayScriptAtLine { path, line } => {
+            let vfs = current.with_overlay(VfsOverlay::default());
+            (vfs, Some(path), Some(line), None, None)
         }
         RuntimeControl::RestartWithOverlay {
             overlay,
             entry_script,
         } => {
             let vfs = current.with_overlay(overlay);
-            (vfs, entry_script, None, None)
+            (vfs, entry_script, None, None, None)
+        }
+        RuntimeControl::RestartWithOverlayAtLine {
+            overlay,
+            entry_script,
+            target_line,
+        } => {
+            let vfs = current.with_overlay(overlay);
+            (vfs, entry_script, target_line, None, None)
         }
     };
 
@@ -207,6 +255,7 @@ fn compile_request(current: &HdpVfs, request: RuntimeControl) -> PreparedRestart
 
     Ok(PreparedRestartData {
         path,
+        target_line: target_line.filter(|&l| l > 1),
         program,
         vfs: vfs.into(),
         frontend,
@@ -252,6 +301,7 @@ fn process_control(
     mut vfs: ResMut<VfsResource>,
     mut task: ResMut<RestartTask>,
     mut status: ResMut<RuntimeControlStatus>,
+    mut host_seek: ResMut<HostSeekTarget>,
     mut queue: ResMut<PendingScriptCommands>,
     mut redraw: crate::redraw::Redraw,
     exit: Option<Res<ExitDrain>>,
@@ -296,7 +346,9 @@ fn process_control(
             }],
         }),
     };
-    if let Some(world_data) = apply_compilation(result, &mut vfs, &mut queue, &mut status) {
+    if let Some(world_data) =
+        apply_compilation(result, &mut vfs, &mut queue, &mut status, &mut host_seek)
+    {
         apply_reloaded_world(world_data, &mut reload, &mut status);
     }
 }
@@ -313,11 +365,16 @@ fn apply_compilation(
     vfs: &mut VfsResource,
     queue: &mut PendingScriptCommands,
     status: &mut RuntimeControlStatus,
+    host_seek: &mut HostSeekTarget,
 ) -> Option<ReloadedWorldData> {
     match result {
         Ok(prepared) => {
             vfs.0 = prepared.vfs;
             queue.clear();
+            host_seek.0 = prepared
+                .target_line
+                .filter(|&line| line > 1)
+                .map(|line| HostLineSeek::new(prepared.path.clone(), line));
             queue.enqueue_host(ScriptCommand::Runtime(RuntimeCommand::Navigate {
                 request: NavigationRequest {
                     path: prepared.path,
@@ -550,6 +607,7 @@ mod tests {
         queue.enqueue(ScriptCommand::Runtime(RuntimeCommand::Log("keep".into())));
         let before = format!("{queue:?}");
         let mut status = RuntimeControlStatus::default();
+        let mut host_seek = HostSeekTarget::default();
         apply_compilation(
             Err(RestartFailure {
                 rendered: "synthetic compile error".into(),
@@ -564,6 +622,7 @@ mod tests {
             &mut VfsResource(HdpVfs::new("unused").into()),
             &mut queue,
             &mut status,
+            &mut host_seek,
         );
         assert_eq!(status.restart, RestartState::Failed);
         assert_eq!(status.diagnostics.len(), 1);
@@ -755,5 +814,52 @@ mod tests {
                 crate::script::capabilities::StoryEffect::Log(msg)
             )) if msg == "from-redirect"
         ));
+    }
+
+    #[test]
+    fn play_script_at_line_arms_host_seek_target_and_clears_for_line_one() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Fixture(std::env::temp_dir().join(format!(
+            "hiraku-seek-line-{}",
+            uuid::Uuid::new_v4()
+        )));
+        std::fs::create_dir_all(&root.0).unwrap();
+        std::fs::write(
+            root.0.join("scene.hks"),
+            "\"Line 1\"\n\"Line 2\"\n\"Line 3\"\n",
+        )
+        .unwrap();
+        let vfs = HdpVfs::new_with_config(&root.0, "settings.hson", "scene.hks");
+        let mut vfs_res = VfsResource(vfs.clone().into());
+        let mut queue = PendingScriptCommands::default();
+        let mut status = RuntimeControlStatus::default();
+        let mut host_seek = HostSeekTarget::default();
+
+        let prepared = compile_request(
+            &vfs,
+            RuntimeControl::PlayScriptAtLine {
+                path: "scene.hks".into(),
+                line: 3,
+            },
+        );
+        assert!(apply_compilation(prepared, &mut vfs_res, &mut queue, &mut status, &mut host_seek).is_some());
+        let seek = host_seek.0.as_ref().expect("host seek should be armed for line 3");
+        assert_eq!(seek.target_script, "scene.hks");
+        assert_eq!(seek.target_line, 3);
+
+        let prepared_line_1 = compile_request(
+            &vfs,
+            RuntimeControl::PlayScriptAtLine {
+                path: "scene.hks".into(),
+                line: 1,
+            },
+        );
+        assert!(apply_compilation(prepared_line_1, &mut vfs_res, &mut queue, &mut status, &mut host_seek).is_some());
+        assert!(host_seek.0.is_none(), "line 1 should not arm fast-forward seek");
     }
 }

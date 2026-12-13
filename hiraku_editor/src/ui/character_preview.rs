@@ -775,8 +775,12 @@ pub fn characters_workspace_scene() -> impl Scene {
                 on(on_stage_pan_press)
                 Children [
                     Node {
+                        position_type: PositionType::Absolute,
+                        left: px(0),
+                        top: px(0),
                         width: px(0),
                         height: px(0),
+                        flex_shrink: 0.0,
                         display: Display::None,
                     }
                     ImageNode::default()
@@ -1997,11 +2001,16 @@ fn sync_characters_workspace_ui(
     }
 
     // Track stage viewport resizes so Fit mode always scales crisply to fill the window.
-    let stage_size = q_stage_computed
+    let stage_outer = q_stage_computed
         .single()
         .ok()
-        .map(|c| (c.size() * c.inverse_scale_factor() - Vec2::splat(28.0)).max(Vec2::splat(160.0)))
-        .unwrap_or(Vec2::new(620.0, 620.0));
+        .and_then(|c| {
+            let inv = c.inverse_scale_factor();
+            let sz = c.size() * if inv.is_finite() && inv > 0.0 { inv } else { 1.0 };
+            (sz.x.is_finite() && sz.y.is_finite() && sz.x > 32.0 && sz.y > 32.0).then_some(sz)
+        })
+        .unwrap_or(Vec2::new(648.0, 648.0));
+    let stage_size = (stage_outer - Vec2::splat(28.0)).max(Vec2::splat(160.0));
     if (stage_size - state.last_stage_size).length_squared() > 4.0 {
         state.last_stage_size = stage_size;
         state.ui_dirty = true;
@@ -2138,12 +2147,17 @@ fn sync_characters_workspace_ui(
                 state.fit_to_stage,
                 state.zoom,
             );
+            let disp_w = if disp_w.is_finite() { disp_w.max(1.0) } else { 1.0 };
+            let disp_h = if disp_h.is_finite() { disp_h.max(1.0) } else { 1.0 };
+            let left = ((stage_outer.x - disp_w) * 0.5 + state.pan.x).round();
+            let top = ((stage_outer.y - disp_h) * 0.5 + state.pan.y).round();
             img_node.image = handle;
             img_style.display = Display::Flex;
+            img_style.position_type = PositionType::Absolute;
             img_style.width = px(disp_w);
             img_style.height = px(disp_h);
-            img_style.left = px(state.pan.x);
-            img_style.top = px(state.pan.y);
+            img_style.left = px(left);
+            img_style.top = px(top);
         } else {
             img_style.display = Display::None;
         }

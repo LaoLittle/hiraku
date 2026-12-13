@@ -463,6 +463,7 @@ pub(crate) fn advance_dialogue_on_input(
         Option<ResMut<super::playback::FastForward>>,
         Option<Res<PendingMovieWaits>>,
         Option<Res<DialogueHistoryState>>,
+        Option<ResMut<crate::runtime_control::HostSeekTarget>>,
     ),
     mut actions: MessageReader<crate::input::HirakuActionInput>,
     mut clicks: MessageReader<PointerClick>,
@@ -482,7 +483,7 @@ pub(crate) fn advance_dialogue_on_input(
     let (preferences, printer_settings) = preferences;
     let clear_on_advance = printer_settings.as_deref().is_some_and(|p| p.clear_on_advance);
     let (time, scene_clock) = clocks;
-    let (mut runtime, dependencies, mut scene, mut waits, mut pacing, movies, history) = execution;
+    let (mut runtime, dependencies, mut scene, mut waits, mut pacing, movies, history, mut host_seek) = execution;
     let mut action_advance = false;
     let mut restore_interface = false;
     for action in actions.read() {
@@ -526,6 +527,86 @@ pub(crate) fn advance_dialogue_on_input(
     if runtime.as_ref().is_some_and(|runtime| {
         runtime.story().is_some_and(|story| story.navigation_pending())
     }) {
+        return;
+    }
+
+    // Host-driven command-level seek (e.g. editor "Play from Line N"): fast-forward
+    // through earlier statements/dialogues until landing on target_line.
+    if let Some(seek_res) = host_seek.as_mut()
+        && let Some(seek) = seek_res.0.as_mut()
+    {
+        if !crate::storage::storage_ready()
+            || dependencies.as_ref().is_some_and(|d| d.loading)
+            || runtime.as_ref().is_some_and(|r| r.restore_pending)
+        {
+            redraw.request();
+            return;
+        }
+        let cur_script = runtime.as_deref().and_then(|r| r.current_script.as_deref());
+        let story_ref = runtime.as_deref().and_then(|r| r.story());
+        let cur_line = story_ref.and_then(|s| s.current_line());
+        let in_call = story_ref.is_some_and(|s| s.has_active_calls());
+        if cur_script == Some(seek.target_script.as_str()) {
+            seek.seen_target_script = true;
+        }
+        let arrived = cur_script == Some(seek.target_script.as_str())
+            && cur_line.is_some_and(|l| l >= seek.target_line);
+        let left_script = seek.seen_target_script
+            && !in_call
+            && cur_script.is_some_and(|s| s != seek.target_script.as_str());
+        let blocked_or_done = runtime.as_ref().is_some_and(|r| r.is_failed())
+            || choice_state.waiting.is_some()
+            || screen_state.active_root.is_some()
+            || screen_state.pending_root.is_some()
+            || (seek.seen_target_script && story_ref.is_none())
+            || seek.frames_remaining == 0;
+        if arrived || left_script || blocked_or_done {
+            seek_res.0 = None;
+            if let Some(pacing) = pacing.as_mut() {
+                pacing.active = false;
+                pacing.duration_scale = 1.0;
+                pacing.interruptible = false;
+            }
+            redraw.request();
+            return;
+        }
+        seek.frames_remaining = seek.frames_remaining.saturating_sub(1);
+        if dialogue_state.waiting.is_some() {
+            reveal_all_dialogue_chars(&mut dialogue_state, &mut dialogue_chars);
+            if advance_dialogue(
+                &mut dialogue_state,
+                &mut animations,
+                &mut dialogue_chars,
+                &mut responses,
+            ) {
+                finish_dialogue_advance(
+                    &mut commands,
+                    &mut dialogue_state,
+                    scene.as_deref_mut(),
+                    runtime.as_deref_mut(),
+                    clear_on_advance,
+                );
+            }
+        } else {
+            let _ = runtime
+                .as_mut()
+                .and_then(|r| r.story_mut())
+                .is_some_and(|s| s.click_skip_foreground());
+            if let Some(request) = runtime
+                .as_ref()
+                .and_then(|r| r.foreground_wait_request())
+                && let Some(wait) = waits.as_mut().and_then(|w| w.interrupt(request))
+            {
+                if let Some(id) = wait.animation_id {
+                    animations.completed.insert(id);
+                }
+                responses.write(ScriptResponseMessage {
+                    request: wait.done,
+                    response: ScriptResponse::Continue,
+                });
+            }
+        }
+        redraw.request();
         return;
     }
 

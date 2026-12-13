@@ -442,6 +442,10 @@ enum ContextMenuTarget {
     ScriptNode {
         path: String,
     },
+    BlockNode {
+        path: String,
+        start_line: usize,
+    },
     FolderNode {
         folder: String,
     },
@@ -501,6 +505,14 @@ enum GraphContextAction {
     OpenScript(String),
     InspectScriptCfg(String),
     RunScript(String),
+    RunScriptAtLine {
+        path: String,
+        line: usize,
+    },
+    JumpToBlockLine {
+        path: String,
+        line: usize,
+    },
     RenameScript(String),
     DeleteScript(String),
     OpenFolder(String),
@@ -1090,6 +1102,17 @@ fn on_node_card_press(
                         world_pos,
                         ContextMenuTarget::FolderNode {
                             folder: folder.clone(),
+                        },
+                    );
+                } else if let Some((start_line, _)) = card.block_line_range
+                    && let Some(path) = &card.primary_script
+                {
+                    menu.open_at(
+                        local_pos,
+                        world_pos,
+                        ContextMenuTarget::BlockNode {
+                            path: path.clone(),
+                            start_line,
                         },
                     );
                 } else if card.block_line_range.is_none()
@@ -6046,6 +6069,26 @@ fn rebuild_context_menu_on_change(
                 });
             }
         }
+        ContextMenuTarget::BlockNode { path, start_line } => {
+            items.push(MenuItemSpec::Action {
+                icon: Icon::Play,
+                label: format!("Play from Block (L{start_line})"),
+                action: GraphContextAction::RunScriptAtLine {
+                    path: path.clone(),
+                    line: *start_line,
+                },
+                danger: false,
+            });
+            items.push(MenuItemSpec::Action {
+                icon: Icon::Crosshair,
+                label: format!("Jump Command List to L{start_line}"),
+                action: GraphContextAction::JumpToBlockLine {
+                    path: path.clone(),
+                    line: *start_line,
+                },
+                danger: false,
+            });
+        }
         ContextMenuTarget::FolderNode { folder } => {
             items.push(MenuItemSpec::Action {
                 icon: Icon::FolderOpen,
@@ -6336,7 +6379,19 @@ fn on_context_action_press(
             playback.paused = false;
             preview_req.write(PreviewLaunchRequest {
                 script_path: Some(path),
+                target_line: None,
             });
+        }
+        GraphContextAction::RunScriptAtLine { path, line } => {
+            playback.paused = false;
+            project.jump_to_script_line(&path, line);
+            preview_req.write(PreviewLaunchRequest {
+                script_path: Some(path),
+                target_line: Some(line),
+            });
+        }
+        GraphContextAction::JumpToBlockLine { path, line } => {
+            project.jump_to_script_line(&path, line);
         }
         GraphContextAction::RenameScript(path) => {
             rename_modal.open_for_script(path);

@@ -100,7 +100,11 @@ pub(crate) fn update_fast_forward(
     mut runtime: ResMut<ScriptRuntimeState>,
     dependencies: Res<crate::dependencies::ScriptDependencies>,
     focus: Res<crate::input::HirakuTextFocus>,
-    (mut history, settings): (Option<ResMut<super::DialogueHistoryState>>, Option<Res<crate::UserSettings>>),
+    (mut history, settings, mut host_seek): (
+        Option<ResMut<super::DialogueHistoryState>>,
+        Option<Res<crate::UserSettings>>,
+        Option<ResMut<crate::runtime_control::HostSeekTarget>>,
+    ),
     mut scene: ResMut<SceneSharedState>,
     mut redraw: crate::redraw::Redraw,
 ) {
@@ -186,6 +190,46 @@ pub(crate) fn update_fast_forward(
         }
         if !policy.force_skip_unread { dialogue.fast_forward_held = false; }
     }
+    let mut host_seeking = false;
+    if let Some(seek_res) = host_seek.as_mut()
+        && let Some(seek) = seek_res.0.as_mut()
+    {
+        let cur_script = runtime.current_script.as_deref();
+        let story = runtime.story();
+        let cur_line = story.and_then(|s| s.current_line());
+        let in_call = story.is_some_and(|s| s.has_active_calls());
+        if cur_script == Some(seek.target_script.as_str()) {
+            seek.seen_target_script = true;
+        }
+        let arrived = cur_script == Some(seek.target_script.as_str())
+            && cur_line.is_some_and(|l| l >= seek.target_line);
+        let left_script = seek.seen_target_script
+            && !in_call
+            && cur_script.is_some_and(|s| s != seek.target_script.as_str());
+        let stopped = runtime.is_failed()
+            || choice.waiting.is_some()
+            || screens.active_root.is_some()
+            || screens.pending_root.is_some()
+            || (seek.seen_target_script && story.is_none())
+            || seek.frames_remaining == 0;
+        if arrived || left_script || stopped {
+            seek_res.0 = None;
+        } else {
+            host_seeking = true;
+        }
+    }
+
+    if host_seeking {
+        pacing.interruptible = true;
+        pacing.active = !dependencies.loading;
+        pacing.reveal_dialogue = false;
+        pacing.capturing_world = false;
+        pacing.text_only = false;
+        pacing.duration_scale = 0.0;
+        redraw.request();
+        return;
+    }
+
     let seek = history.as_deref().is_some_and(|h| h.seek.forward.is_some());
     let requested = permitted && !screens.interface_hidden && !movie_blocks_skip
         && (scene.0.input_mode.fast_forward || dialogue.fast_forward_held || seek && !input_captured);
