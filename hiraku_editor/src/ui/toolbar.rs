@@ -700,6 +700,7 @@ fn on_check_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
 fn on_build_hdp_clicked(
     _: On<Activate>,
     mut project: ResMut<EditorProject>,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     mut build_job: ResMut<HdpBuildJob>,
 ) {
     if build_job.rx.is_some() {
@@ -714,6 +715,16 @@ fn on_build_hdp_clicked(
         project.set_log_window_open(true);
         return;
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = build_job;
+        project.log_warn("HDP release packaging is only available in the desktop editor.");
+        project.set_log_window_open(true);
+        return;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let project_root = project.root.clone();
     let temp_dir = project.structure.temp_dir.clone();
     let build_dir = project.structure.build_dir.clone();
@@ -736,9 +747,11 @@ fn on_build_hdp_clicked(
         );
         let _ = tx.send(res);
     });
+    }
 }
 
 fn poll_hdp_build_job(
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     mut build_job: ResMut<HdpBuildJob>,
     mut project: ResMut<EditorProject>,
 ) {

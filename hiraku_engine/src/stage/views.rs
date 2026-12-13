@@ -146,11 +146,9 @@ pub(super) fn sync(
         }
         if let Some(entities) = rendered.views.get_mut(name) {
             if refresh_targets {
-                let image = images.add(Image::new_target_texture(
+                let image = images.add(crate::render::camera::new_canvas_target_image(
                     canvas.size.x,
                     canvas.size.y,
-                    TextureFormat::Rgba8Unorm,
-                    Some(TextureFormat::Rgba8UnormSrgb),
                 ));
                 commands
                     .entity(entities.camera)
@@ -211,11 +209,9 @@ pub(super) fn sync(
         }
         redraw.request();
         new_targets = true;
-        let image = images.add(Image::new_target_texture(
+        let image = images.add(crate::render::camera::new_canvas_target_image(
             canvas.size.x,
             canvas.size.y,
-            TextureFormat::Rgba8Unorm,
-            Some(TextureFormat::Rgba8UnormSrgb),
         ));
         let camera = commands
             .spawn((

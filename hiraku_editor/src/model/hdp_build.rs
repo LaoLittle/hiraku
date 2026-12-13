@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use bevy::platform::time::Instant;
 
 use hiraku_hdp::{PackOptions, PackageBuilder};
 use hiraku_video::container::MediaBytes;

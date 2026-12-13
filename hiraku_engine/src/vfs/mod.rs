@@ -406,6 +406,10 @@ impl HdpVfs {
         }
     }
 
+    pub(crate) fn overlay(&self) -> Arc<VfsOverlay> {
+        Arc::clone(&self.overlay)
+    }
+
     pub(crate) fn settings_path(&self) -> &str {
         &self.settings_path
     }

@@ -19,8 +19,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Sender};
-use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use bevy::math::Vec2;
 use hiraku_script::hson::{self, HsonMap, HsonValue};
@@ -255,7 +258,9 @@ pub enum AsyncDraftJob {
 }
 
 /// Non-blocking background thread handling all debounced `temp/drafts/` disk I/O off the UI thread.
+/// On `wasm32`, disk draft persistence is a no-op (working edits stay in memory).
 pub struct AsyncDraftWorker {
+    #[cfg(not(target_arch = "wasm32"))]
     tx: Sender<AsyncDraftJob>,
 }
 
@@ -266,6 +271,7 @@ impl Default for AsyncDraftWorker {
 }
 
 impl AsyncDraftWorker {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel::<AsyncDraftJob>();
         let _ = std::thread::Builder::new()
@@ -292,15 +298,26 @@ impl AsyncDraftWorker {
         Self { tx }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn new() -> Self {
+        Self {}
+    }
+
     pub fn enqueue_write(&self, drafts_dir: PathBuf, snapshot: DraftSnapshot) {
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = self.tx.send(AsyncDraftJob::Write {
             drafts_dir,
             snapshot,
         });
+        #[cfg(target_arch = "wasm32")]
+        let _ = (drafts_dir, snapshot);
     }
 
     pub fn enqueue_clear(&self, drafts_dir: PathBuf) {
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = self.tx.send(AsyncDraftJob::Clear { drafts_dir });
+        #[cfg(target_arch = "wasm32")]
+        let _ = drafts_dir;
     }
 }
 
@@ -538,10 +555,17 @@ fn default_projects_root() -> PathBuf {
 }
 
 pub fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    #[cfg(target_arch = "wasm32")]
+    {
+        (js_sys::Date::now() / 1000.0).max(0.0) as u64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
 }
 
 pub fn format_relative_time(epoch_secs: u64) -> String {

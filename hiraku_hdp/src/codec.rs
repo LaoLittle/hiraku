@@ -75,6 +75,7 @@ pub(crate) fn encode(
 ) -> Result<(CompressionMethod, Vec<u8>), HdpError> {
     match options.method {
         CompressionMethod::STORED => Ok((CompressionMethod::STORED, input.to_vec())),
+        #[cfg(not(target_arch = "wasm32"))]
         CompressionMethod::ZSTD => {
             let encoded = zstd::stream::encode_all(Cursor::new(input), options.level)?;
             if encoded.len().saturating_add(options.min_savings) >= input.len() {
@@ -83,6 +84,8 @@ pub(crate) fn encode(
                 Ok((CompressionMethod::ZSTD, encoded))
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        CompressionMethod::ZSTD => Ok((CompressionMethod::STORED, input.to_vec())),
         other => Err(HdpError::UnsupportedCompression(other.id())),
     }
 }
@@ -104,6 +107,7 @@ pub(crate) fn encode_stream(
             io::copy(input, &mut io::sink())?;
             Ok(CompressionMethod::STORED)
         }
+        #[cfg(not(target_arch = "wasm32"))]
         CompressionMethod::ZSTD => {
             let mut encoder = zstd::stream::write::Encoder::new(&mut *output, options.level)?;
             io::copy(input, &mut encoder)?;
@@ -113,6 +117,12 @@ pub(crate) fn encode_stream(
             } else {
                 Ok(CompressionMethod::ZSTD)
             }
+        }
+        #[cfg(target_arch = "wasm32")]
+        CompressionMethod::ZSTD => {
+            let _ = input_size;
+            io::copy(input, &mut io::sink())?;
+            Ok(CompressionMethod::STORED)
         }
         other => Err(HdpError::UnsupportedCompression(other.id())),
     }
@@ -125,7 +135,15 @@ pub(crate) fn decode(
 ) -> Result<(), HdpError> {
     match method {
         CompressionMethod::STORED => Ok(dest.extend_from_slice(input)),
+        #[cfg(not(target_arch = "wasm32"))]
         CompressionMethod::ZSTD => Ok(zstd::stream::copy_decode(Cursor::new(input), dest)?),
+        #[cfg(target_arch = "wasm32")]
+        CompressionMethod::ZSTD => {
+            let mut decoder = ruzstd::decoding::StreamingDecoder::new(Cursor::new(input))
+                .map_err(|err| HdpError::InvalidFormat(format!("zstd decode init failed: {err}")))?;
+            io::copy(&mut decoder, dest)?;
+            Ok(())
+        }
         other => Err(HdpError::UnsupportedCompression(other.id())),
     }
 }

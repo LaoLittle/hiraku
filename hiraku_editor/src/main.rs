@@ -261,6 +261,14 @@ fn run_headless(cli: &CliArgs) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = hiraku_editor::run_editor_with_options(hiraku_editor::EditorLaunchOptions::default());
+        return ExitCode::SUCCESS;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let cli = match parse_cli_args() {
         Ok(cli) => cli,
         Err((code, msg)) => {
@@ -287,5 +295,6 @@ fn main() -> ExitCode {
     }) {
         bevy::prelude::AppExit::Success => ExitCode::SUCCESS,
         bevy::prelude::AppExit::Error(code) => ExitCode::from(code.get()),
+    }
     }
 }

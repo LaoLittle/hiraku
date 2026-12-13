@@ -333,18 +333,31 @@ pub struct CameraVectorTween {
 }
 
 
+pub(crate) fn new_canvas_target_image(width: u32, height: u32) -> Image {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // WebGL2 lacks `DownlevelFlags::VIEW_FORMATS`, so target textures must not
+        // request an alternate `view_formats` slice.
+        Image::new_target_texture(width, height, TextureFormat::Rgba8UnormSrgb, None)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Image::new_target_texture(
+            width,
+            height,
+            TextureFormat::Rgba8Unorm,
+            Some(TextureFormat::Rgba8UnormSrgb),
+        )
+    }
+}
+
 pub fn setup_stage_cameras(
     commands: &mut Commands,
     images: &mut Assets<Image>,
     config: &RuntimeLaunchConfig,
 ) {
     let canvas_size = config.canvas_size.max(UVec2::ONE);
-    let canvas_image = images.add(Image::new_target_texture(
-        canvas_size.x,
-        canvas_size.y,
-        TextureFormat::Rgba8Unorm,
-        Some(TextureFormat::Rgba8UnormSrgb),
-    ));
+    let canvas_image = images.add(new_canvas_target_image(canvas_size.x, canvas_size.y));
     commands.insert_resource(HirakuCanvas {
         image: canvas_image.clone(),
         size: canvas_size,

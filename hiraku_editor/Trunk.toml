@@ -1,0 +1,13 @@
+[build]
+target = "index.html"
+dist = "dist"
+cargo_profile = "web-release"
+
+[watch]
+watch = ["src", "index.html", "demo_project"]
+ignore = ["dist"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080
+open = false

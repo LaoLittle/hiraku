@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use bevy::platform::time::Instant;
 use bevy::prelude::*;
 use hiraku_script::ScriptSource;
 
@@ -655,6 +655,149 @@ impl EditorProject {
         }
     }
 
+    /// Loads the bundled Demo Project purely in memory (used by Web/WASM builds where no host
+    /// filesystem is available). All project files are staged into `psd_overlay` so both
+    /// `hiraku_engine`'s VFS and Bevy's asset reader serve them live from memory.
+    pub fn load_embedded_demo() -> Self {
+        let workspace_root = PathBuf::from("/web_demo");
+        let root = workspace_root.join("project");
+        let structure = ProjectStructure {
+            workspace_root: workspace_root.clone(),
+            assets_dir: root.clone(),
+            temp_dir: workspace_root.join("temp"),
+            build_dir: workspace_root.join("build"),
+        };
+
+        let embedded_settings = include_str!("../../demo_project/project/settings.hson");
+        let embedded_scripts: &[(&str, &str)] = &[
+            ("startup.hks", include_str!("../../demo_project/project/startup.hks")),
+            ("scripts/entry.hks", include_str!("../../demo_project/project/scripts/entry.hks")),
+            ("scripts/route_a/day1.hks", include_str!("../../demo_project/project/scripts/route_a/day1.hks")),
+            ("scripts/route_a/day2.hks", include_str!("../../demo_project/project/scripts/route_a/day2.hks")),
+            ("scripts/route_b/scene_x.hks", include_str!("../../demo_project/project/scripts/route_b/scene_x.hks")),
+            ("scripts/route_b/scene_y.hks", include_str!("../../demo_project/project/scripts/route_b/scene_y.hks")),
+            ("scripts/secret_route.hks", include_str!("../../demo_project/project/scripts/secret_route.hks")),
+            ("ui/dialogue.hks", include_str!("../../demo_project/project/ui/dialogue.hks")),
+            ("ui/choice.hks", include_str!("../../demo_project/project/ui/choice.hks")),
+        ];
+
+        let mut psd_overlay = hiraku_engine::VfsOverlay::default();
+        psd_overlay.insert_text("settings.hson", embedded_settings);
+
+        let mut documents = BTreeMap::new();
+        let mut assets = AssetCatalogIndex::default();
+        for &(rel, src) in embedded_scripts {
+            psd_overlay.insert_text(rel, src);
+            let is_ui = rel.starts_with("ui/") || rel.ends_with(".ui.hks");
+            if is_ui {
+                assets.ui_scripts.push(rel.to_string());
+            }
+            documents.insert(
+                rel.to_string(),
+                ScriptDocument::from_source_lazy(rel.to_string(), src.to_string(), false),
+            );
+        }
+        assets.ui_scripts.sort();
+        assets.refresh_engine_catalog_with_overlay(&root, &psd_overlay);
+
+        let startup_script = "startup.hks".to_string();
+        let mut open_tabs = vec![startup_script.clone(), "scripts/entry.hks".to_string()];
+        open_tabs.retain(|p| documents.contains_key(p));
+        let active_tab = open_tabs.last().cloned();
+        if let Some(active) = active_tab.as_deref()
+            && let Some(doc) = documents.get_mut(active)
+        {
+            doc.ensure_parsed();
+        }
+
+        let graph_cache: BTreeMap<String, CachedScriptAnalysis> = documents
+            .iter()
+            .map(|(p, doc)| (p.clone(), CachedScriptAnalysis::from_source(p, &doc.source)))
+            .collect();
+        let (graph, script_may_return) = build_story_graph_cached(
+            |p| documents.get(p).map(|d| d.source.as_str()),
+            &graph_cache,
+            &startup_script,
+            &BTreeMap::new(),
+        );
+        let node_positions = graph
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.position))
+            .collect();
+        let selected_graph_node = active_tab
+            .as_deref()
+            .and_then(|p| graph.node_for_script(p))
+            .map(ToString::to_string);
+        let selected_command = active_tab
+            .as_deref()
+            .and_then(|p| documents.get(p))
+            .and_then(|doc| (!doc.commands.is_empty()).then_some(0));
+
+        let started_at = Instant::now();
+        let script_count = documents.len();
+        let name = "Hiraku Demo (Web)".to_string();
+        let initial_log = LogEntry {
+            seq: 1,
+            timestamp: "00:00".to_string(),
+            level: LogLevel::Info,
+            message: format!("Loaded bundled web project \"{name}\" ({script_count} scripts)"),
+            source_path: None,
+            source_line: None,
+        };
+
+        let mut project = Self {
+            root,
+            workspace_root,
+            structure,
+            metadata: ProjectMetadata::default(),
+            scoped_positions: BTreeMap::new(),
+            metadata_dirty: false,
+            session_dirty: false,
+            name,
+            settings_icon: None,
+            canvas_size: (1920, 1080),
+            startup_script,
+            documents,
+            open_tabs,
+            active_tab,
+            selected_command,
+            selected_graph_node,
+            graph_scope: GraphScope::Root,
+            expand_all_if_blocks: false,
+            show_call_wires: true,
+            show_line_numbers: true,
+            pending_scroll_to_command: None,
+            script_view_mode: ScriptViewMode::Commands,
+            layout_preset: LayoutPreset::default(),
+            initial_session: WorkspaceSession::default(),
+            search_query: String::new(),
+            graph,
+            graph_cache,
+            script_may_return,
+            node_positions,
+            pending_deletes: BTreeSet::new(),
+            draft_revision: 0,
+            preview_draft_revision: 0,
+            pending_recovery_drafts: None,
+            psd_overlay,
+            psd_sources: Vec::new(),
+            assets,
+            diagnostics: Vec::new(),
+            logs: vec![initial_log],
+            log_seq: 1,
+            log_revision: 1,
+            unread_errors: 0,
+            unread_warnings: 0,
+            log_window_open: false,
+            started_at,
+            revision: 1,
+            graph_revision: 1,
+        };
+        project.run_diagnostics();
+        project
+    }
+
     pub fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
@@ -852,10 +995,7 @@ impl EditorProject {
         } else {
             None
         };
-        let saved_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let saved_at = super::workspace::unix_now_secs();
         DraftSnapshot {
             saved_at,
             dirty_files,
@@ -2007,6 +2147,41 @@ impl EditorProject {
     }
 
     pub fn save_all_dirty(&mut self) -> Result<usize, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut saved = 0usize;
+            for doc in self.documents.values_mut() {
+                if doc.dirty {
+                    self.psd_overlay.insert_text(&doc.path, doc.source.clone());
+                    doc.disk_source = doc.source.clone();
+                    doc.dirty = false;
+                    saved += 1;
+                }
+            }
+            let pending_dels: Vec<String> = self.pending_deletes.iter().cloned().collect();
+            for rel in pending_dels {
+                self.psd_overlay.hide_path(&rel);
+                self.pending_deletes.remove(&rel);
+                saved += 1;
+            }
+            if self.metadata_dirty {
+                self.metadata.graph_positions = self.scoped_positions.clone();
+                self.metadata_dirty = false;
+                saved += 1;
+            }
+            self.pending_recovery_drafts = None;
+            self.mark_draft_dirty();
+            if saved == 0 {
+                self.log_info("All project changes already saved in browser session");
+            } else {
+                self.log_info(format!("Saved {saved} change(s) to browser session"));
+            }
+            self.bump();
+            return Ok(saved);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let mut saved = 0usize;
         let dirty_paths: Vec<String> = self
             .documents
@@ -2064,6 +2239,7 @@ impl EditorProject {
         }
         self.bump();
         Ok(saved)
+        }
     }
 
     /// Collects all `<var_name> -> <character_id>` bindings from `let`, `var`, `global let`, and

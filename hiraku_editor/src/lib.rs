@@ -29,9 +29,9 @@ use hiraku_engine::{
 use crate::automation::{AutomationConfig, AutomationPlugin, HeadlessRenderTarget};
 
 use crate::layout::{EditorLayoutPlugin, EditorLayoutState};
-use crate::model::{
-    EditorProject, ensure_silent_standby_project,
-};
+use crate::model::EditorProject;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::ensure_silent_standby_project;
 use crate::theme::editor_theme;
 use crate::ui::{
     asset_browser::AssetBrowserPlugin,
@@ -90,14 +90,34 @@ pub fn build_editor_app_with_script(
 }
 
 pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
+    #[cfg(target_arch = "wasm32")]
+    console_error_panic_hook::set_once();
+
     let project_root = opts.project_root;
     let initial_script = opts.initial_script;
     let headless = opts.headless;
     let automation_socket = opts.automation_socket;
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut hub_state = HubState::load();
-    let load_start = std::time::Instant::now();
+    let load_start = bevy::platform::time::Instant::now();
 
     let window_title = "Hiraku Editor".to_string();
+    #[cfg(target_arch = "wasm32")]
+    let (initial_view_mode, project, initial_paused, startup_summary) = {
+        let _ = (project_root, initial_script);
+        let project = EditorProject::load_embedded_demo();
+        let load_ms = load_start.elapsed().as_millis();
+        let summary = format!(
+            "Loaded bundled web project \"{}\" ({} scripts, {} graph nodes, {} edges) in {}ms",
+            project.name,
+            project.documents.len(),
+            project.graph.nodes.len(),
+            project.graph.edges.len(),
+            load_ms,
+        );
+        (AppViewMode::Workbench, project, false, summary)
+    };
+    #[cfg(not(target_arch = "wasm32"))]
     let (initial_view_mode, project, initial_paused, startup_summary) =
         if let Some(dir) = project_root {
             let dir = model::canonicalize_clean(&dir);
@@ -143,6 +163,10 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
 
     let mut launch = RuntimeLaunchConfig::directory(project.root.to_string_lossy().into_owned())
         .with_storage_root(project.structure.temp_dir.clone());
+    #[cfg(target_arch = "wasm32")]
+    {
+        launch = launch.with_initial_overlay(project.build_vfs_overlay());
+    }
     launch.window_title = window_title.clone();
     let asset_root = launch.asset_root.clone();
 
@@ -194,7 +218,11 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
                 }),
             FeathersPlugins,
         ))
-        .insert_resource(WinitSettings::desktop_app());
+        .insert_resource(if cfg!(target_arch = "wasm32") {
+            WinitSettings::game()
+        } else {
+            WinitSettings::desktop_app()
+        });
     }
 
     app.insert_resource(UiTheme(editor_theme()))
@@ -249,7 +277,39 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
         bevy::log::info!("{startup_summary}");
     });
 
+    #[cfg(target_arch = "wasm32")]
+    app.add_systems(PostUpdate, remap_generic_fonts_for_web);
+
     app
+}
+
+/// On `wasm32`, `system_font_discovery` is unavailable, so generic system fonts (`SystemUi`,
+/// `SansSerif`, `Monospace`, etc.) would fail to render. Remap any newly spawned or mutated
+/// `TextFont` using a generic family to Bevy Feathers' bundled FiraSans/FiraMono handles.
+#[cfg(target_arch = "wasm32")]
+fn remap_generic_fonts_for_web(
+    asset_server: Res<AssetServer>,
+    mut regular: Local<Option<Handle<Font>>>,
+    mut mono: Local<Option<Handle<Font>>>,
+    mut q_fonts: Query<&mut TextFont, Changed<TextFont>>,
+) {
+    use bevy::{feathers::constants::fonts, text::FontSource};
+    for mut tf in &mut q_fonts {
+        if matches!(tf.font, FontSource::Handle(_)) {
+            continue;
+        }
+        if tf.font == FontSource::monospace() || tf.font == FontSource::ui_monospace() {
+            let handle = mono
+                .get_or_insert_with(|| asset_server.load(fonts::MONO))
+                .clone();
+            tf.font = FontSource::Handle(handle);
+        } else {
+            let handle = regular
+                .get_or_insert_with(|| asset_server.load(fonts::REGULAR))
+                .clone();
+            tf.font = FontSource::Handle(handle);
+        }
+    }
 }
 
 pub fn run_editor(project_root: PathBuf) -> AppExit {

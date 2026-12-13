@@ -581,7 +581,7 @@ mod tests {
 
         let (cmds, err) = parse_command_list(&src);
         assert!(err.is_none(), "parse err: {err:?}");
-        let start = std::time::Instant::now();
+        let start = bevy::platform::time::Instant::now();
         let analysis = analyze_task_bindings(&cmds);
         let elapsed = start.elapsed();
 

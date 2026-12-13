@@ -361,6 +361,7 @@ struct ReloadedWorldData {
     presentation: PresentationSettings,
     new_root: Option<PathBuf>,
     new_storage_root: Option<PathBuf>,
+    new_overlay: Arc<VfsOverlay>,
 }
 
 fn apply_compilation(
@@ -372,6 +373,7 @@ fn apply_compilation(
 ) -> Option<ReloadedWorldData> {
     match result {
         Ok(prepared) => {
+            let new_overlay = prepared.vfs.overlay();
             vfs.0 = prepared.vfs;
             queue.clear();
             host_seek.0 = prepared
@@ -401,6 +403,7 @@ fn apply_compilation(
                 presentation: prepared.presentation,
                 new_root: prepared.new_root,
                 new_storage_root: prepared.new_storage_root,
+                new_overlay,
             })
         }
         Err(failure) => {
@@ -426,8 +429,13 @@ fn apply_reloaded_world(
         presentation,
         new_root,
         new_storage_root,
+        new_overlay,
     } = data;
 
+    #[cfg(not(target_os = "android"))]
+    if let Some(dynamic) = &ctx.dynamic_root {
+        dynamic.set_overlay(new_overlay);
+    }
     let switched_project = new_root.is_some();
     if let Some(root) = new_root {
         #[cfg(not(target_os = "android"))]

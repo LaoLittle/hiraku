@@ -4,3 +4,6 @@
 Cargo.lock
 /.vscode
 /hiraku_video/output.webm
+
+# Trunk WebAssembly output
+hiraku_editor/dist/

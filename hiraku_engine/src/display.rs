@@ -68,7 +68,7 @@ fn update_aspect(
         *target = RenderTarget::Image(output.image.clone().into());
         camera.order += 1;
     } else {
-        let image = images.add(Image::new_target_texture(wide.x, wide.y, TextureFormat::Rgba8Unorm, Some(TextureFormat::Rgba8UnormSrgb)));
+        let image = images.add(crate::render::camera::new_canvas_target_image(wide.x, wide.y));
         *target = RenderTarget::Image(image.clone().into());
         commands.entity(world).remove::<IsDefaultUiCamera>().insert(ExtendedStage);
         let layer = RenderLayers::layer(30);

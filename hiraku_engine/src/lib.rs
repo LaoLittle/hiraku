@@ -331,6 +331,10 @@ pub struct RuntimeLaunchConfig {
     /// platforms (`<storage_root>/saves` and `<storage_root>/config`).
     /// When `None`, defaults to the process workspace directory.
     pub storage_root: Option<std::path::PathBuf>,
+    /// Optional initial in-memory file overlay layered on top of `asset_root`.
+    /// Used by web/in-memory hosts (such as the Web Editor) to serve project
+    /// scripts and assets directly from memory without a host filesystem.
+    pub initial_overlay: Option<vfs::VfsOverlay>,
     /// Fallback logical resolution. Project `settings.hson`'s `canvasSize`
     /// takes precedence before the canvas and its cameras are created.
     pub canvas_size: UVec2,
@@ -369,6 +373,7 @@ impl Default for RuntimeLaunchConfig {
             window_title: "hiraku".to_string(),
             storage_namespace: "hiraku".to_string(),
             storage_root: None,
+            initial_overlay: None,
             canvas_size: UVec2::new(1920, 1080),
             camera_order: -1,
             camera_clear_color: ClearColorConfig::Default,
@@ -380,6 +385,12 @@ impl RuntimeLaunchConfig {
     /// Overrides the native persistent storage directory (`saves/` and `config/`).
     pub fn with_storage_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
         self.storage_root = Some(root.into());
+        self
+    }
+
+    /// Layers an initial in-memory [`vfs::VfsOverlay`] onto both VFS and Bevy's asset reader.
+    pub fn with_initial_overlay(mut self, overlay: vfs::VfsOverlay) -> Self {
+        self.initial_overlay = Some(overlay);
         self
     }
 
@@ -768,25 +779,33 @@ fn register_runtime_capture(app: &mut App) {
 /// This registers Hiraku's custom asset sources, which Bevy requires before
 /// `AssetPlugin` is built. After adding `DefaultPlugins`, add
 /// [`HirakuPluginGroup`] to install Hiraku's materials and runtime systems.
-pub fn configure_runtime_app(app: &mut App, config: RuntimeLaunchConfig) {
+pub fn configure_runtime_app(app: &mut App, mut config: RuntimeLaunchConfig) {
     if let Some(root) = &config.storage_root {
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = std::fs::create_dir_all(root);
         storage::set_storage_base_path(Some(root.clone()));
     }
-    vfs::register_platform_asset_source(
-        app,
-        &config.asset_root,
-        config.asset_mode == RuntimeAssetMode::Directory,
-    );
+    let initial_overlay = config.initial_overlay.take();
     let asset_root_path = std::path::PathBuf::from(&config.asset_root);
     let asset_mode = config.asset_mode;
     let archive_store = vfs::HdpArchiveStore::default();
-    let vfs = Arc::new(vfs::HdpVfs::new_with_config_and_store(
+    let mut vfs_inner = vfs::HdpVfs::new_with_config_and_store(
         asset_root_path,
         config.settings_path.clone(),
         config.default_startup_script.clone(),
         archive_store.clone(),
-    ));
+    );
+    if let Some(overlay) = initial_overlay {
+        vfs_inner = vfs_inner.with_overlay(overlay);
+    }
+    let initial_overlay_arc = vfs_inner.overlay();
+    vfs::register_platform_asset_source(
+        app,
+        &config.asset_root,
+        config.asset_mode == RuntimeAssetMode::Directory,
+        Some(initial_overlay_arc),
+    );
+    let vfs = Arc::new(vfs_inner);
 
     app.insert_resource(config);
     app.insert_resource(archive_store);

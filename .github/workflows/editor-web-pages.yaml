@@ -1,0 +1,93 @@
+name: Deploy Hiraku Editor (WebGPU) to GitHub Pages
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "hiraku_editor/**"
+      - "hiraku_engine/**"
+      - "hiraku_hdp/**"
+      - "hiraku_script/**"
+      - "hiraku_script_derive/**"
+      - "hiraku_ui/**"
+      - "hiraku_text/**"
+      - "hiraku_sprite3d/**"
+      - "hiraku_uastc/**"
+      - "hiraku_video/**"
+      - "hiraku_storage/**"
+      - "hiraku_errors/**"
+      - ".github/workflows/editor-web-pages.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Hiraku Editor (WebGPU / wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain (wasm32-unknown-unknown)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: hiraku-editor-webgpu-wasm32
+          cache-on-failure: true
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: trunk
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v6
+
+      - name: Build Hiraku Editor with Trunk (WebGPU)
+        working-directory: hiraku_editor
+        run: |
+          BASE_PATH="${{ steps.pages.outputs.base_path }}"
+          if [ -z "$BASE_PATH" ]; then
+            PUBLIC_URL="/"
+          else
+            PUBLIC_URL="${BASE_PATH%/}/"
+          fi
+          trunk build --cargo-profile web-release --public-url "$PUBLIC_URL"
+          touch dist/.nojekyll
+          ls -lh dist/
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: hiraku_editor/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

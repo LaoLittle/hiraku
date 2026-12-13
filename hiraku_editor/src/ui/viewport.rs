@@ -6,8 +6,14 @@
 //! - Forwards keyboard game controls (`Space`, `Enter`, `Escape`, `Digit1..9`, `Ctrl` skip) ONLY
 //!   when the Game Viewport is focused and no `EditableText` owns `InputFocus`.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
 
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::{
+    platform::time::Instant as BevyInstant,
+    winit::{EventLoopProxyWrapper, WinitUserEvent},
+};
 use bevy::{
     asset::RenderAssetUsages,
     feathers::{
@@ -18,7 +24,6 @@ use bevy::{
     input::mouse::MouseScrollUnit,
     input_focus::InputFocus,
     picking::{cursor::EntityCursor, pointer::PointerId},
-    platform::time::Instant as BevyInstant,
     prelude::*,
     render::{
         render_resource::TextureFormat,
@@ -28,10 +33,11 @@ use bevy::{
     ui::UiGlobalTransform,
     ui_widgets::Activate,
     window::{RequestRedraw, SystemCursorIcon},
-    winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use hiraku_engine::RuntimeRedrawDeadline;
 use hiraku_engine::{
-    HirakuCanvas, RuntimeRedrawDeadline, SceneClock,
+    HirakuCanvas, SceneClock,
     input::{
         HirakuAction, HirakuActionInput, HirakuPointerId, HirakuPointerInput, HirakuPointerPhase,
         HirakuScrollInput, HirakuScrollUnit,
@@ -205,6 +211,7 @@ impl Plugin for ViewportPlugin {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct DeadlineWakeThread {
     shared: Arc<(Mutex<Option<std::time::Instant>>, Condvar)>,
 }
@@ -212,6 +219,7 @@ struct DeadlineWakeThread {
 /// Bridges `hiraku_engine::RuntimeRedrawDeadline` into Bevy's reactive desktop event loop
 /// (`WinitSettings::desktop_app`) so timed script `delay().await()` and fade transitions wake
 /// on time instead of stalling on a black frame until the user moves the mouse.
+#[cfg(not(target_arch = "wasm32"))]
 fn schedule_runtime_redraw_deadline(
     view_mode: Option<Res<AppViewMode>>,
     deadlines: Option<ResMut<RuntimeRedrawDeadline>>,
@@ -289,6 +297,18 @@ fn schedule_runtime_redraw_deadline(
     {
         *guard = Some(target_std);
         cvar.notify_one();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn schedule_runtime_redraw_deadline(
+    deadlines: Option<ResMut<hiraku_engine::RuntimeRedrawDeadline>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if let Some(mut deadlines) = deadlines
+        && deadlines.take().is_some()
+    {
+        redraw.write(RequestRedraw);
     }
 }
 

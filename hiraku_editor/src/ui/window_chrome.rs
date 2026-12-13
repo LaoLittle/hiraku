@@ -18,8 +18,9 @@ use crate::theme::colors;
 /// Left clearance reserved on macOS so native traffic-light buttons sit centered in the top bar.
 pub const MACOS_TRAFFIC_LIGHT_PADDING: f32 = if cfg!(target_os = "macos") { 76.0 } else { 0.0 };
 
-/// Unified top-right window control buttons are shown on Windows and Linux (hidden on macOS).
-pub const SHOW_CUSTOM_WINDOW_CONTROLS: bool = !cfg!(target_os = "macos");
+/// Unified top-right window control buttons are shown on Windows and Linux (hidden on macOS and Web).
+pub const SHOW_CUSTOM_WINDOW_CONTROLS: bool =
+    !cfg!(target_os = "macos") && !cfg!(target_arch = "wasm32");
 
 const RESIZE_EDGE_PX: f32 = 5.0;
 
@@ -78,6 +79,20 @@ impl Plugin for WindowChromePlugin {
 
 /// Builds the OS-appropriate `Window` configuration for Hiraku Editor (primary and secondary windows).
 pub fn configure_editor_window(title: String, resolution: (u32, u32)) -> Window {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = resolution;
+        Window {
+            title,
+            resizable: true,
+            present_mode: bevy::window::PresentMode::AutoVsync,
+            decorations: true,
+            fit_canvas_to_parent: true,
+            canvas: Some("#hiraku-editor-canvas".to_string()),
+            prevent_default_event_handling: true,
+            ..default()
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         Window {
@@ -94,7 +109,7 @@ pub fn configure_editor_window(title: String, resolution: (u32, u32)) -> Window 
             ..default()
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     {
         Window {
             title,

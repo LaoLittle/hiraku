@@ -110,6 +110,14 @@ lto = true
 panic = "abort"
 codegen-units = 1
 
+[profile.web-release]
+inherits = "release"
+opt-level = "s"
+strip = true
+lto = "thin"
+panic = "abort"
+codegen-units = 1
+
 # Keep host-side image encoding optimized in tests and downstream build tools.
 [profile.dev.package.basis-universal-sys]
 opt-level = 3

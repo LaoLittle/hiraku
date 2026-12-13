@@ -269,19 +269,20 @@ impl Plugin for MultiWindowPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MultiWindowManager>()
             .add_message::<ToggleDetachPanelRequest>()
-            .add_message::<DockPanelRequest>()
-            .add_systems(
-                Update,
-                (
-                    handle_secondary_window_close_events,
-                    sync_file_picker_os_window,
-                    sync_editor_log_os_window,
-                    dock_workbench_panels_on_hub_return,
-                    process_detach_and_dock_requests,
-                    sync_detach_button_visuals,
-                )
-                    .chain(),
-            );
+            .add_message::<DockPanelRequest>();
+        #[cfg(not(target_arch = "wasm32"))]
+        app.add_systems(
+            Update,
+            (
+                handle_secondary_window_close_events,
+                sync_file_picker_os_window,
+                sync_editor_log_os_window,
+                dock_workbench_panels_on_hub_return,
+                process_detach_and_dock_requests,
+                sync_detach_button_visuals,
+            )
+                .chain(),
+        );
     }
 }
 
