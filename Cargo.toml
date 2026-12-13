@@ -41,15 +41,15 @@ uuid = "1.26.0"
 
 [workspace.dependencies.hiraku-engine]
 path = "hiraku_engine"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.hiraku-errors]
 path = "hiraku_errors"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.hiraku-hdp]
 path = "hiraku_hdp"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.hiraku-codec]
 package = "wcodecs"
@@ -57,35 +57,35 @@ git = "https://github.com/LaoLittle/wcodecs"
 
 [workspace.dependencies.hiraku-script]
 path = "hiraku_script"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.hiraku-script-derive]
 path = "hiraku_script_derive"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.hiraku-storage]
 path = "hiraku_storage"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.hiraku-video]
 path = "hiraku_video"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.hiraku-sprite3d]
 path = "hiraku_sprite3d"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.hiraku-ui]
 path = "hiraku_ui"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.hiraku-uastc]
 path = "hiraku_uastc"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.hiraku-text]
 path = "hiraku_text"
-version = "0.1.0"
+version = "0.2.0"
 
 [workspace.dependencies.bevy]
 version = "0.20"
