@@ -2889,10 +2889,12 @@ fn rebuild_command_list_on_change(
                     let top_y = (draw_start as f32) * CMD_ROW_PITCH + top_inset;
                     let bot_y = ((draw_end + 1) as f32) * CMD_ROW_PITCH - 1.0;
                     let frame_h = (bot_y - top_y).max(20.0);
+                    // Recessed interior ~15% darker than `PANEL_BG` (0.125, 0.130, 0.142) while
+                    // keeping the subtle neutral border color unchanged.
                     let frame_bg = if is_selected_block {
-                        Color::srgba(1.0, 1.0, 1.0, 0.032)
+                        Color::srgb(0.112, 0.118, 0.130)
                     } else {
-                        Color::srgba(1.0, 1.0, 1.0, 0.013)
+                        Color::srgb(0.106, 0.111, 0.121)
                     };
                     let frame_border = if is_selected_block {
                         Color::srgba(0.80, 0.84, 0.90, 0.34)
