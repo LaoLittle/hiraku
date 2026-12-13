@@ -1,0 +1,18 @@
+// Played when a new game starts.
+let playerName = "Hero"
+
+"Guide": "Welcome to Hiraku Editor! Select any command on the left to inspect or edit it."
+"Guide": "Choose a branch below to test the live embedded Game Viewport and Story Flow Graph."
+
+choice {
+    option("Follow Route A (Day 1)") {
+        story.goto(@route_a.day1)
+    }
+    option("Explore Route B (Scene X)") {
+        story.goto(@route_b.scene_x)
+    }
+    option("Visit Secret Route (Call)") {
+        story.call(@secret_route)
+        story.goto(@entry)
+    }
+}

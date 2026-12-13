@@ -1,0 +1,10 @@
+.{
+    schemaVersion: 1,
+    assetsDir: "project",
+    tempDir: "temp",
+    buildDir: "build",
+    description: "Hiraku Editor Demo Project",
+    graph: .{
+        positions: .{},
+    },
+}

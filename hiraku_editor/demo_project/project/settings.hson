@@ -1,0 +1,11 @@
+.{
+    startup: "startup.hks",
+    canvasSize: (1280, 720),
+    fonts: .{ path: "." },
+    texturesDir: ".",
+    charactersDir: ".",
+    backgroundsDir: ".",
+    soundeffectsDir: ".",
+    bgmDir: ".",
+    voiceDir: ".",
+}

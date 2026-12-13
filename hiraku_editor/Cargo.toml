@@ -1,0 +1,35 @@
+[package]
+name = "hiraku-editor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Standalone visual novel editor for the Hiraku engine built with Bevy 0.20, bevy_feathers, and bsn!"
+
+[dependencies]
+bevy = { version = "0.20", features = [
+    "3d",
+    "audio",
+    "ui",
+    "vorbis",
+    "jpeg",
+    "bevy_feathers",
+    "bevy_scene",
+    "serialize",
+    "system_clipboard",
+] }
+hiraku-engine = { git = "https://github.com/LaoLittle/hiraku.git" }
+hiraku-hdp = { git = "https://github.com/LaoLittle/hiraku.git" }
+hiraku-script = { git = "https://github.com/LaoLittle/hiraku.git" }
+hiraku-ui = { git = "https://github.com/LaoLittle/hiraku.git" }
+hiraku-video = { git = "https://github.com/LaoLittle/hiraku.git" }
+lucide-icons = "0.563"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.app-release]
+inherits = "release"
+strip = true
+lto = true
+panic = "abort"
+codegen-units = 1

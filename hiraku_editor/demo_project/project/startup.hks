@@ -1,0 +1,6 @@
+// Played when the engine is initialized.
+// Use to declare global variables and bind UI screens.
+ui.set(.dialogue, @ui.dialogue.view)
+ui.set(.choice, @ui.choice.view)
+
+story.goto(@scripts.entry)

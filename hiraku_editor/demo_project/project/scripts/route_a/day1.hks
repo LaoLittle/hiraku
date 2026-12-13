@@ -1,0 +1,5 @@
+// Route A - Day 1 opening scene.
+"Narrator": "Sunlight filters through the classroom window as Day 1 begins."
+delay().time(400ms).await()
+"Guide": "This script lives inside the RouteA folder group in the Graph view."
+story.goto(@day2)

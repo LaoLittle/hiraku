@@ -1,0 +1,4316 @@
+//! In-memory project state: loaded `.hks` documents, undo/redo stacks,
+//! asset catalog index, diagnostics, and Story Flow Graph synchronization.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use bevy::prelude::*;
+use hiraku_script::ScriptSource;
+
+use super::command_list::{
+    CommandFields, CommandItem, NewCommandPreset, apply_command_edit, delete_command,
+    insert_command_after, insert_command_into_block, insert_else_into_if,
+    insert_option_into_choice, move_top_level_command, parse_command_list,
+    reorder_command_in_siblings,
+};
+use super::graph::{
+    CachedScriptAnalysis, StoryGraph, build_folder_subgraph_cached, build_story_graph_cached,
+    compute_auto_layout, display_script_name, find_unreachable_after_navigation,
+    nested_story_folder, resolve_relative_script,
+};
+use super::workspace::{
+    DraftSnapshot, ProjectMetadata, ProjectStructure, WorkspaceSession, canonicalize_clean,
+    clear_draft_snapshot, load_draft_snapshot, load_project_metadata, load_workspace_session,
+    read_runtime_settings_summary, save_project_metadata, save_workspace_session, scope_key,
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GraphScope {
+    #[default]
+    Root,
+    Folder(String),
+    Script(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct ScriptDocument {
+    pub path: String,
+    pub source: String,
+    pub disk_source: String,
+    pub dirty: bool,
+    pub parsed: bool,
+    pub commands: Vec<CommandItem>,
+    pub parse_error: Option<String>,
+    pub undo_stack: Vec<String>,
+    pub redo_stack: Vec<String>,
+}
+
+impl ScriptDocument {
+    /// Creates a document without eagerly parsing its Command List AST (fast startup on large projects).
+    pub fn from_source_lazy(path: String, source: String, dirty: bool) -> Self {
+        Self {
+            path,
+            disk_source: if dirty { String::new() } else { source.clone() },
+            source,
+            dirty,
+            parsed: false,
+            commands: Vec::new(),
+            parse_error: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn from_source(path: String, source: String, dirty: bool) -> Self {
+        let mut doc = Self::from_source_lazy(path, source, dirty);
+        doc.ensure_parsed();
+        doc
+    }
+
+    pub fn ensure_parsed(&mut self) {
+        if self.parsed {
+            return;
+        }
+        let (commands, parse_error) = parse_command_list(&self.source);
+        self.commands = commands;
+        self.parse_error = parse_error;
+        self.parsed = true;
+    }
+
+    pub fn apply_new_source(&mut self, next: String) {
+        if next == self.source {
+            return;
+        }
+        self.undo_stack.push(self.source.clone());
+        if self.undo_stack.len() > 200 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.source = next;
+        self.dirty = self.source != self.disk_source;
+        let (commands, parse_error) = parse_command_list(&self.source);
+        self.commands = commands;
+        self.parse_error = parse_error;
+        self.parsed = true;
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.source.clone());
+        self.source = prev;
+        self.dirty = self.source != self.disk_source;
+        let (commands, parse_error) = parse_command_list(&self.source);
+        self.commands = commands;
+        self.parse_error = parse_error;
+        self.parsed = true;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.source.clone());
+        self.source = next;
+        self.dirty = self.source != self.disk_source;
+        let (commands, parse_error) = parse_command_list(&self.source);
+        self.commands = commands;
+        self.parse_error = parse_error;
+        self.parsed = true;
+        true
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AssetCatalogIndex {
+    pub textures: Vec<String>,
+    pub characters: Vec<String>,
+    pub audio: Vec<String>,
+    pub fonts: Vec<String>,
+    pub ui_scripts: Vec<String>,
+    /// Engine-resolved asset catalog loaded via `hiraku_engine::authoring::project_asset_catalog`
+    /// (preserves descriptor `name`, atlas regions, variants, and runtime audio IDs).
+    pub engine_catalog: hiraku_engine::authoring::ProjectAssetCatalog,
+}
+
+impl AssetCatalogIndex {
+    pub fn refresh_engine_catalog_with_overlay(
+        &mut self,
+        asset_root: &Path,
+        overlay: &hiraku_engine::VfsOverlay,
+    ) {
+        self.engine_catalog =
+            hiraku_engine::authoring::project_asset_catalog_with_overlay(asset_root, overlay);
+    }
+
+    pub fn refresh_engine_catalog(&mut self, asset_root: &Path) {
+        self.engine_catalog = hiraku_engine::authoring::project_asset_catalog(asset_root);
+    }
+
+    /// Returns `(movie_id, source_path)` pairs for all defined movies.
+    pub fn movie_candidates(&self) -> Vec<(String, String)> {
+        self.engine_catalog
+            .movies
+            .iter()
+            .map(|e| (e.id.clone(), e.source_path.clone()))
+            .collect()
+    }
+
+    /// Returns `(engine_id, source_path)` pairs for all defined textures.
+    pub fn texture_candidates(&self) -> Vec<(String, String)> {
+        if !self.engine_catalog.textures.is_empty() {
+            return self
+                .engine_catalog
+                .textures
+                .iter()
+                .map(|e| (e.id.clone(), e.source_path.clone()))
+                .collect();
+        }
+        self.textures
+            .iter()
+            .map(|p| {
+                let s = p.strip_prefix("textures/").unwrap_or(p);
+                let id = s.strip_suffix(".texture.hson").unwrap_or(s).to_string();
+                (id, p.clone())
+            })
+            .collect()
+    }
+
+    /// Returns true if `id` is defined in the engine-resolved texture catalog.
+    pub fn has_texture_id(&self, id: &str) -> bool {
+        self.engine_catalog
+            .textures
+            .iter()
+            .any(|e| e.id == id)
+    }
+
+    /// Picks a valid existing background/texture ID when inserting a new `bg(...)` command.
+    pub fn default_background_id(&self) -> Option<String> {
+        self.engine_catalog
+            .textures
+            .iter()
+            .find(|e| e.id.starts_with("bg/"))
+            .or_else(|| self.engine_catalog.textures.first())
+            .map(|e| e.id.clone())
+    }
+
+    /// Returns true if `id` is defined in the engine-resolved character catalog.
+    pub fn has_character_id(&self, id: &str) -> bool {
+        self.engine_catalog
+            .characters
+            .iter()
+            .any(|c| c.id == id)
+    }
+
+    /// Returns `(character_id, display_name)` pairs for all defined characters.
+    pub fn character_candidates(&self) -> Vec<(String, String)> {
+        if !self.engine_catalog.characters.is_empty() {
+            return self
+                .engine_catalog
+                .characters
+                .iter()
+                .map(|c| (c.id.clone(), c.display_name.clone()))
+                .collect();
+        }
+        self.characters
+            .iter()
+            .map(|p| {
+                let s = p.strip_prefix("characters/").unwrap_or(p);
+                let id = s.strip_suffix(".char.hson").unwrap_or(s).to_string();
+                (id.clone(), id)
+            })
+            .collect()
+    }
+
+    /// Returns `(audio_id, source_path)` pairs for the requested kind (`"bgm"`, `"sfx"`, `"voice"`, or `"all"`).
+    pub fn audio_candidates(&self, kind: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let push_slice = |out: &mut Vec<(String, String)>,
+                          slice: &[hiraku_engine::authoring::ProjectAssetEntry]| {
+            for e in slice {
+                out.push((e.id.clone(), e.source_path.clone()));
+            }
+        };
+        match kind {
+            "bgm" => push_slice(&mut out, &self.engine_catalog.music),
+            "sfx" => push_slice(&mut out, &self.engine_catalog.sfx),
+            "voice" => push_slice(&mut out, &self.engine_catalog.voices),
+            _ => {
+                push_slice(&mut out, &self.engine_catalog.music);
+                push_slice(&mut out, &self.engine_catalog.sfx);
+                push_slice(&mut out, &self.engine_catalog.voices);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+        self.audio
+            .iter()
+            .map(|p| {
+                let mut id = p.clone();
+                for ext in [".ogg", ".wav", ".flac", ".mp3"] {
+                    if let Some(stripped) = p.strip_suffix(ext) {
+                        id = stripped.to_string();
+                        break;
+                    }
+                }
+                (id, p.clone())
+            })
+            .collect()
+    }
+
+    pub fn has_audio_id(&self, kind: &str, id: &str) -> bool {
+        match kind {
+            "bgm" => self.engine_catalog.music.iter().any(|e| e.id == id),
+            "sfx" => self.engine_catalog.sfx.iter().any(|e| e.id == id),
+            "voice" => self.engine_catalog.voices.iter().any(|e| e.id == id),
+            _ => {
+                self.engine_catalog.music.iter().any(|e| e.id == id)
+                    || self.engine_catalog.sfx.iter().any(|e| e.id == id)
+                    || self.engine_catalog.voices.iter().any(|e| e.id == id)
+            }
+        }
+    }
+}
+
+/// Static `.params(...)` requirement inferred from the project's bound choice UI (`ui.set(.choice, ...)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceParamRequirement {
+    pub ui_path: String,
+    pub name: String,
+    pub type_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct EditorDiagnostic {
+    pub path: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub message: String,
+}
+
+impl EditorDiagnostic {
+    pub fn display_location(&self) -> String {
+        match (self.line, self.column) {
+            (Some(line), Some(col)) => format!("{}:{line}:{col}", self.path),
+            (Some(line), None) => format!("{}:{line}", self.path),
+            _ => self.path.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScriptViewMode {
+    #[default]
+    Commands,
+    Code,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayoutPreset {
+    #[default]
+    Wide,
+    GraphFocus,
+    ViewportFocus,
+}
+
+impl LayoutPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wide => "Wide",
+            Self::GraphFocus => "Graph",
+            Self::ViewportFocus => "Focus",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Wide => Self::GraphFocus,
+            Self::GraphFocus => Self::ViewportFocus,
+            Self::ViewportFocus => Self::Wide,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+    pub seq: u64,
+    pub timestamp: String,
+    pub level: LogLevel,
+    pub message: String,
+    pub source_path: Option<String>,
+    pub source_line: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobalSearchHit {
+    pub path: String,
+    pub command_index: Option<usize>,
+    pub line: Option<usize>,
+    pub preview: String,
+}
+
+#[derive(Resource)]
+pub struct EditorProject {
+    /// Runtime assets directory (`<workspace>/project/` for Workspace projects, or `<dir>` for legacy projects).
+    pub root: PathBuf,
+    /// Top-level workspace directory (`<workspace>/` for Workspace projects, or `<dir>` for legacy projects).
+    pub workspace_root: PathBuf,
+    pub structure: ProjectStructure,
+    pub metadata: ProjectMetadata,
+    /// Per-scope user-arranged graph node positions (`"root"`, `"folder:..."`, `"script:..."`).
+    pub scoped_positions: BTreeMap<String, BTreeMap<String, Vec2>>,
+    pub initial_session: WorkspaceSession,
+    pub metadata_dirty: bool,
+    pub session_dirty: bool,
+    pub name: String,
+    pub settings_icon: Option<String>,
+    pub canvas_size: (u32, u32),
+    pub startup_script: String,
+    pub documents: BTreeMap<String, ScriptDocument>,
+    pub open_tabs: Vec<String>,
+    pub active_tab: Option<String>,
+    pub selected_command: Option<usize>,
+    pub selected_graph_node: Option<String>,
+    pub graph_scope: GraphScope,
+    pub expand_all_if_blocks: bool,
+    pub show_call_wires: bool,
+    pub show_line_numbers: bool,
+    pub pending_scroll_to_command: Option<usize>,
+    pub script_view_mode: ScriptViewMode,
+    pub layout_preset: LayoutPreset,
+    pub search_query: String,
+    pub graph: StoryGraph,
+    pub graph_cache: BTreeMap<String, CachedScriptAnalysis>,
+    pub script_may_return: BTreeMap<String, bool>,
+    pub node_positions: BTreeMap<String, Vec2>,
+    /// Scripts deleted in memory that still exist on disk under `project/` until explicit save.
+    pub pending_deletes: BTreeSet<String>,
+    /// Monotonic counter bumped whenever any unsaved script/delete/metadata draft changes.
+    pub draft_revision: u64,
+    /// `draft_revision` at the moment live preview was last started or restarted.
+    pub preview_draft_revision: u64,
+    /// Unsaved drafts recovered from `temp/drafts/` on project open (awaiting user restore/discard).
+    pub pending_recovery_drafts: Option<DraftSnapshot>,
+    /// VFS redirect overlay pointing PSD-derived virtual paths to generated files inside `temp/psd_cache/`.
+    pub psd_overlay: hiraku_engine::VfsOverlay,
+    /// Relative paths of `.psd` source files discovered under `project/`.
+    pub psd_sources: Vec<String>,
+    pub assets: AssetCatalogIndex,
+    pub diagnostics: Vec<EditorDiagnostic>,
+    pub logs: Vec<LogEntry>,
+    pub log_seq: u64,
+    pub log_revision: u64,
+    pub unread_errors: usize,
+    pub unread_warnings: usize,
+    pub log_window_open: bool,
+    pub started_at: Instant,
+    pub revision: u64,
+    pub graph_revision: u64,
+}
+
+impl EditorProject {
+    pub fn load_directory(dir: impl AsRef<Path>) -> Self {
+        let dir_path = dir.as_ref();
+        let canonical = canonicalize_clean(dir_path);
+        let structure = ProjectStructure::detect(&canonical).unwrap_or_else(|| {
+            ProjectStructure {
+                workspace_root: canonical.clone(),
+                assets_dir: canonical.join("project"),
+                temp_dir: canonical.join("temp"),
+                build_dir: canonical.join("build"),
+            }
+        });
+        let workspace_root = structure.display_root().to_path_buf();
+        let root = structure.assets_dir().to_path_buf();
+
+        let metadata = load_project_metadata(&structure.project_manifest_path()).unwrap_or_default();
+        let scoped_positions = metadata.graph_positions.clone();
+
+        let session = load_workspace_session(&structure.workspace_session_path()).unwrap_or_default();
+        let settings_summary = read_runtime_settings_summary(&root.join("settings.hson"));
+        let name = settings_summary
+            .name
+            .or_else(|| {
+                workspace_root
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| "Untitled Project".to_string());
+        let settings_icon = settings_summary.icon;
+        let canvas_size = settings_summary.canvas_size.unwrap_or((1920, 1080));
+        let startup_script = settings_summary
+            .startup
+            .unwrap_or_else(|| "startup.hks".into());
+
+        let psd_sync = super::psd::sync_project_psd_caches(&root, &structure.temp_dir);
+        let psd_overlay = psd_sync.to_vfs_overlay();
+        let psd_sources = psd_sync.source_psds;
+
+        let mut documents = BTreeMap::new();
+        let mut assets = AssetCatalogIndex::default();
+        collect_project_files(&root, &root, &mut documents, &mut assets);
+        assets.textures.sort();
+        assets.characters.sort();
+        assets.audio.sort();
+        assets.fonts.sort();
+        assets.ui_scripts.sort();
+        assets.refresh_engine_catalog_with_overlay(&root, &psd_overlay);
+
+        // Restore previously open tabs from `temp/workspace.hson` when still valid;
+        // otherwise open startup + first non-module story script.
+        let mut open_tabs: Vec<String> = session
+            .open_tabs
+            .iter()
+            .filter(|p| documents.contains_key(p.as_str()))
+            .cloned()
+            .collect();
+        if open_tabs.is_empty() {
+            if documents.contains_key(&startup_script) {
+                open_tabs.push(startup_script.clone());
+            }
+            if let Some(entry) = documents
+                .iter()
+                .find(|(p, d)| {
+                    p.as_str() != startup_script
+                        && !super::graph::is_ui_script_source(&d.source)
+                        && !super::graph::is_library_module(&d.source)
+                })
+                .map(|(p, _)| p.clone())
+            {
+                open_tabs.push(entry);
+            }
+        }
+        let active_tab = session
+            .active_tab
+            .as_ref()
+            .filter(|p| open_tabs.iter().any(|t| t == *p))
+            .cloned()
+            .or_else(|| open_tabs.last().cloned())
+            .or_else(|| open_tabs.first().cloned());
+
+        // Validate restored graph scope against loaded documents.
+        let graph_scope = match &session.graph_scope {
+            GraphScope::Root => GraphScope::Root,
+            GraphScope::Folder(f) => {
+                let exists = documents
+                    .keys()
+                    .any(|k| nested_story_folder(k).as_deref() == Some(f.as_str()));
+                if exists {
+                    GraphScope::Folder(f.clone())
+                } else {
+                    GraphScope::Root
+                }
+            }
+            GraphScope::Script(s) => {
+                if documents
+                    .get(s.as_str())
+                    .is_some_and(|d| !super::graph::is_ui_script_source(&d.source))
+                {
+                    GraphScope::Script(s.clone())
+                } else {
+                    GraphScope::Root
+                }
+            }
+        };
+
+        // Lazily parse only the active tab on startup so 100+ script projects open instantaneously.
+        if let Some(active) = active_tab.as_deref()
+            && let Some(doc) = documents.get_mut(active)
+        {
+            doc.ensure_parsed();
+        }
+
+        let graph_cache: BTreeMap<String, CachedScriptAnalysis> = documents
+            .iter()
+            .map(|(p, doc)| (p.clone(), CachedScriptAnalysis::from_source(p, &doc.source)))
+            .collect();
+        let saved_root_positions = scoped_positions
+            .get("root")
+            .cloned()
+            .unwrap_or_default();
+        let (graph, script_may_return) = build_story_graph_cached(
+            |p| documents.get(p).map(|d| d.source.as_str()),
+            &graph_cache,
+            &startup_script,
+            &saved_root_positions,
+        );
+        let node_positions = graph
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.position))
+            .collect();
+        let selected_graph_node = active_tab
+            .as_deref()
+            .and_then(|p| graph.node_for_script(p))
+            .map(ToString::to_string);
+
+        let selected_command = active_tab
+            .as_deref()
+            .and_then(|p| documents.get(p))
+            .and_then(|doc| (!doc.commands.is_empty()).then_some(0));
+
+        let pending_recovery_drafts = load_draft_snapshot(&structure.drafts_dir());
+        let started_at = Instant::now();
+        let script_count = documents.len();
+        let initial_log = LogEntry {
+            seq: 1,
+            timestamp: "00:00".to_string(),
+            level: LogLevel::Info,
+            message: format!("Loaded project \"{name}\" ({script_count} scripts)"),
+            source_path: None,
+            source_line: None,
+        };
+
+        Self {
+            root,
+            workspace_root,
+            structure,
+            metadata,
+            scoped_positions,
+            metadata_dirty: false,
+            session_dirty: false,
+            name,
+            settings_icon,
+            canvas_size,
+            startup_script,
+            documents,
+            open_tabs,
+            active_tab,
+            selected_command,
+            selected_graph_node,
+            graph_scope,
+            expand_all_if_blocks: session.expand_all_if_blocks,
+            show_call_wires: session.show_call_wires,
+            show_line_numbers: session.show_line_numbers,
+            pending_scroll_to_command: None,
+            script_view_mode: ScriptViewMode::Commands,
+            layout_preset: session.layout_preset,
+            initial_session: session,
+            search_query: String::new(),
+            graph,
+            graph_cache,
+            script_may_return,
+            node_positions,
+            pending_deletes: BTreeSet::new(),
+            draft_revision: 0,
+            preview_draft_revision: 0,
+            pending_recovery_drafts,
+            psd_overlay,
+            psd_sources,
+            assets,
+            diagnostics: Vec::new(),
+            logs: vec![initial_log],
+            log_seq: 1,
+            log_revision: 1,
+            unread_errors: 0,
+            unread_warnings: 0,
+            log_window_open: false,
+            started_at,
+            revision: 1,
+            graph_revision: 1,
+        }
+    }
+
+    pub fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn bump_graph(&mut self) {
+        self.graph_revision = self.graph_revision.wrapping_add(1);
+        self.bump();
+    }
+
+    pub fn push_log(
+        &mut self,
+        level: LogLevel,
+        message: impl Into<String>,
+        source_path: Option<String>,
+        source_line: Option<usize>,
+    ) {
+        let secs = self.started_at.elapsed().as_secs();
+        let mins = secs / 60;
+        let rem = secs % 60;
+        self.log_seq = self.log_seq.wrapping_add(1);
+        self.logs.push(LogEntry {
+            seq: self.log_seq,
+            timestamp: format!("{mins:02}:{rem:02}"),
+            level,
+            message: message.into(),
+            source_path,
+            source_line,
+        });
+        if self.logs.len() > 300 {
+            let drain = self.logs.len() - 300;
+            self.logs.drain(..drain);
+        }
+        if !self.log_window_open {
+            match level {
+                LogLevel::Error => self.unread_errors += 1,
+                LogLevel::Warn => self.unread_warnings += 1,
+                LogLevel::Info => {}
+            }
+        }
+        self.log_revision = self.log_revision.wrapping_add(1);
+    }
+
+    pub fn log_info(&mut self, message: impl Into<String>) {
+        self.push_log(LogLevel::Info, message, None, None);
+    }
+
+    pub fn log_warn(&mut self, message: impl Into<String>) {
+        self.push_log(LogLevel::Warn, message, None, None);
+    }
+
+    pub fn log_error(&mut self, message: impl Into<String>) {
+        self.push_log(LogLevel::Error, message, None, None);
+    }
+
+    pub fn toggle_log_window(&mut self) {
+        self.log_window_open = !self.log_window_open;
+        if self.log_window_open {
+            self.unread_errors = 0;
+            self.unread_warnings = 0;
+        }
+        self.log_revision = self.log_revision.wrapping_add(1);
+    }
+
+    pub fn set_log_window_open(&mut self, open: bool) {
+        if self.log_window_open != open {
+            self.log_window_open = open;
+            if open {
+                self.unread_errors = 0;
+                self.unread_warnings = 0;
+            }
+            self.log_revision = self.log_revision.wrapping_add(1);
+        }
+    }
+
+    pub fn clear_logs(&mut self) {
+        self.logs.clear();
+        self.unread_errors = 0;
+        self.unread_warnings = 0;
+        self.log_revision = self.log_revision.wrapping_add(1);
+    }
+
+    pub fn active_doc(&self) -> Option<&ScriptDocument> {
+        self.active_tab.as_deref().and_then(|p| self.documents.get(p))
+    }
+
+    pub fn active_doc_mut(&mut self) -> Option<&mut ScriptDocument> {
+        let path = self.active_tab.clone()?;
+        self.documents.get_mut(&path)
+    }
+
+    pub fn selected_command_item(&self) -> Option<&CommandItem> {
+        let idx = self.selected_command?;
+        self.active_doc()?.commands.get(idx)
+    }
+
+    pub fn has_dirty_documents(&self) -> bool {
+        self.documents.values().any(|d| d.dirty) || !self.pending_deletes.is_empty()
+    }
+
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.has_dirty_documents() || self.metadata_dirty
+    }
+
+    pub fn unsaved_change_count(&self) -> usize {
+        self.documents.values().filter(|d| d.dirty).count()
+            + self.pending_deletes.len()
+            + usize::from(self.metadata_dirty)
+    }
+
+    pub fn mark_draft_dirty(&mut self) {
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+    }
+
+    pub fn is_preview_outdated(&self) -> bool {
+        self.draft_revision != self.preview_draft_revision
+    }
+
+    pub fn mark_preview_synced(&mut self) {
+        self.preview_draft_revision = self.draft_revision;
+    }
+
+    /// Inspects `ui.set(.choice, "...")` and parses the bound choice UI's `choiceOptions` closure
+    /// signature to determine whether options require a 3rd `.params(value)` argument.
+    pub fn detect_choice_param_requirement(&self) -> Option<ChoiceParamRequirement> {
+        let choice_ui_path = self.find_bound_choice_ui_path()?;
+        let ui_doc = self.documents.get(&choice_ui_path)?;
+        let (name, type_name) = parse_choice_options_third_param(&ui_doc.source)?;
+        Some(ChoiceParamRequirement {
+            ui_path: choice_ui_path,
+            name,
+            type_name,
+        })
+    }
+
+    fn find_bound_choice_ui_path(&self) -> Option<String> {
+        // Check startup script first, then other story scripts.
+        let mut order: Vec<&str> = Vec::with_capacity(self.documents.len());
+        if self.documents.contains_key(&self.startup_script) {
+            order.push(&self.startup_script);
+        }
+        for (path, doc) in &self.documents {
+            if path != &self.startup_script && !super::graph::is_ui_script_source(&doc.source) {
+                order.push(path);
+            }
+        }
+        for script_path in order {
+            let Some(doc) = self.documents.get(script_path) else {
+                continue;
+            };
+            if !doc.source.contains("ui.set") {
+                continue;
+            }
+            if let Some(raw_target) = extract_ui_set_choice_target(&doc.source) {
+                let resolved = resolve_relative_script(script_path, &raw_target);
+                if self.documents.contains_key(&resolved) {
+                    return Some(resolved);
+                }
+                if self.documents.contains_key(&raw_target) {
+                    return Some(raw_target);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn refresh_script_cache(&mut self, path: &str) {
+        if let Some(doc) = self.documents.get(path) {
+            self.graph_cache.insert(
+                path.to_string(),
+                CachedScriptAnalysis::from_source(path, &doc.source),
+            );
+        } else {
+            self.graph_cache.remove(path);
+        }
+    }
+
+    pub fn build_draft_snapshot(&self) -> DraftSnapshot {
+        let mut dirty_files = BTreeMap::new();
+        for (path, doc) in &self.documents {
+            if doc.dirty {
+                dirty_files.insert(path.clone(), doc.source.clone());
+            }
+        }
+        let project_metadata = if self.metadata_dirty {
+            let mut meta = self.metadata.clone();
+            meta.graph_positions = self.scoped_positions.clone();
+            Some(meta)
+        } else {
+            None
+        };
+        let saved_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        DraftSnapshot {
+            saved_at,
+            dirty_files,
+            pending_deletes: self.pending_deletes.clone(),
+            project_metadata,
+        }
+    }
+
+    /// Restores recovered drafts from `temp/drafts/` into the in-memory working buffer.
+    pub fn apply_recovered_drafts(&mut self) -> usize {
+        let Some(snap) = self.pending_recovery_drafts.take() else {
+            return 0;
+        };
+        let count = snap.change_count();
+        for (path, src) in snap.dirty_files {
+            self.pending_deletes.remove(&path);
+            let disk_source = self
+                .documents
+                .get(&path)
+                .map(|d| d.disk_source.clone())
+                .unwrap_or_default();
+            let mut doc = ScriptDocument::from_source_lazy(path.clone(), src, true);
+            doc.disk_source = disk_source;
+            doc.dirty = doc.source != doc.disk_source || !self.root.join(&path).is_file();
+            self.documents.insert(path.clone(), doc);
+            self.refresh_script_cache(&path);
+        }
+        for del_path in snap.pending_deletes {
+            if del_path != self.startup_script {
+                self.documents.remove(&del_path);
+                self.graph_cache.remove(&del_path);
+                self.open_tabs.retain(|t| t != &del_path);
+                self.pending_deletes.insert(del_path);
+            }
+        }
+        if let Some(meta) = snap.project_metadata {
+            self.scoped_positions = meta.graph_positions.clone();
+            if let Some(root_pos) = self.scoped_positions.get("root") {
+                self.node_positions = root_pos.clone();
+            }
+            self.metadata = meta;
+            self.metadata_dirty = true;
+        }
+        if let Some(active) = self.active_tab.clone() {
+            if let Some(doc) = self.documents.get_mut(&active) {
+                doc.ensure_parsed();
+            } else {
+                self.active_tab = self.open_tabs.last().cloned();
+            }
+        }
+        self.rebuild_graph();
+        self.mark_draft_dirty();
+        self.log_info(format!("Restored {count} unsaved draft change(s) from temp/"));
+        self.bump_graph();
+        count
+    }
+
+    /// Discards recovered drafts from `temp/drafts/` and clears the recovery banner.
+    pub fn discard_recovered_drafts(&mut self) {
+        self.pending_recovery_drafts = None;
+        clear_draft_snapshot(&self.structure.drafts_dir());
+        self.log_info("Discarded previous unsaved drafts");
+        self.bump();
+    }
+
+    /// Builds an in-memory `hiraku_engine::VfsOverlay` containing PSD cache redirects,
+    /// unsaved/new scripts, and pending deletions so live preview runs directly against `project/`
+    /// with zero disk I/O to `project/`.
+    pub fn build_vfs_overlay(&self) -> hiraku_engine::VfsOverlay {
+        let mut overlay = self.psd_overlay.clone();
+        for (rel, doc) in &self.documents {
+            if doc.dirty || !self.root.join(rel).is_file() {
+                overlay.insert_text(rel, doc.source.clone());
+            }
+        }
+        for rel in &self.pending_deletes {
+            overlay.hide_path(rel);
+        }
+        overlay
+    }
+
+    pub fn open_script(&mut self, path: &str) {
+        let Some(doc) = self.documents.get_mut(path) else {
+            return;
+        };
+        doc.ensure_parsed();
+        let initial_cmd = (!doc.commands.is_empty()).then_some(0);
+        if !self.open_tabs.iter().any(|p| p == path) {
+            self.open_tabs.push(path.to_string());
+        }
+        self.active_tab = Some(path.to_string());
+        self.selected_command = initial_cmd;
+        self.selected_graph_node = match &self.graph_scope {
+            GraphScope::Root => self.graph.node_for_script(path).map(ToString::to_string),
+            GraphScope::Folder(_) => Some(path.to_string()),
+            GraphScope::Script(scope_path) if scope_path == path => {
+                self.selected_graph_node.clone()
+            }
+            GraphScope::Script(_) => self.selected_graph_node.clone(),
+        };
+        self.session_dirty = true;
+        self.bump();
+    }
+
+    pub fn close_tab(&mut self, path: &str) {
+        let Some(pos) = self.open_tabs.iter().position(|p| p == path) else {
+            return;
+        };
+        if self.open_tabs.len() <= 1 {
+            return;
+        }
+        self.open_tabs.remove(pos);
+        if self.active_tab.as_deref() == Some(path) {
+            let next_idx = pos.min(self.open_tabs.len().saturating_sub(1));
+            self.active_tab = self.open_tabs.get(next_idx).cloned();
+            if let Some(doc) = self.active_doc_mut() {
+                doc.ensure_parsed();
+            }
+            self.selected_command = self
+                .active_doc()
+                .and_then(|d| (!d.commands.is_empty()).then_some(0));
+        }
+        self.session_dirty = true;
+        self.bump();
+    }
+
+    pub fn select_command(&mut self, idx: Option<usize>) {
+        self.selected_command = idx;
+        self.bump();
+    }
+
+    pub fn select_graph_node(&mut self, node_id: Option<String>) {
+        self.selected_graph_node = node_id;
+        self.bump();
+    }
+
+    pub fn enter_folder_scope(&mut self, folder: String) {
+        self.log_info(format!("Opened folder: Home > {folder}"));
+        if self
+            .active_tab
+            .as_deref()
+            .is_some_and(|p| nested_story_folder(p).as_deref() == Some(folder.as_str()))
+        {
+            self.selected_graph_node = self.active_tab.clone();
+        } else {
+            self.selected_graph_node = None;
+        }
+        self.graph_scope = GraphScope::Folder(folder);
+        self.session_dirty = true;
+        self.bump_graph();
+    }
+
+    /// Returns true if `path` is a loaded UI component script (`global fn ... -> UiNode`).
+    pub fn is_ui_script(&self, path: &str) -> bool {
+        self.documents
+            .get(path)
+            .is_some_and(|d| super::graph::is_ui_script_source(&d.source))
+    }
+
+    pub fn enter_script_scope(&mut self, path: String) {
+        if !self.documents.contains_key(&path) || self.is_ui_script(&path) {
+            return;
+        }
+        self.open_script(&path);
+        let name = display_script_name(&path);
+        if let Some(folder) = nested_story_folder(&path) {
+            self.log_info(format!("Script CFG: Home > {folder} > {name}"));
+        } else {
+            self.log_info(format!("Script CFG: Home > {name}"));
+        }
+        self.selected_graph_node = None;
+        self.graph_scope = GraphScope::Script(path);
+        self.session_dirty = true;
+        self.bump_graph();
+    }
+
+    /// Steps up one level in the 3-level Story Graph hierarchy (`Script -> Folder -> Root`).
+    pub fn step_up_graph_scope(&mut self) -> bool {
+        match self.graph_scope.clone() {
+            GraphScope::Root => false,
+            GraphScope::Folder(_) => {
+                self.graph_scope = GraphScope::Root;
+                self.session_dirty = true;
+                self.log_info("Graph scope: Home");
+                self.bump_graph();
+                true
+            }
+            GraphScope::Script(path) => {
+                if let Some(folder) = nested_story_folder(&path) {
+                    self.log_info(format!("Graph scope: Home > {folder}"));
+                    self.graph_scope = GraphScope::Folder(folder);
+                } else {
+                    self.log_info("Graph scope: Home");
+                    self.graph_scope = GraphScope::Root;
+                }
+                self.session_dirty = true;
+                self.bump_graph();
+                true
+            }
+        }
+    }
+
+    /// Selects the first command covering `line` in `script_path` and requests Command List auto-scroll.
+    pub fn jump_to_script_line(&mut self, script_path: &str, line: usize) {
+        if self.active_tab.as_deref() != Some(script_path) {
+            self.open_script(script_path);
+        }
+        if let Some(doc) = self.documents.get(script_path) {
+            let best = doc
+                .commands
+                .iter()
+                .find(|c| c.line >= line)
+                .or_else(|| doc.commands.iter().filter(|c| c.line <= line).max_by_key(|c| c.line))
+                .or_else(|| doc.commands.first());
+            if let Some(cmd) = best {
+                self.selected_command = Some(cmd.id);
+                self.pending_scroll_to_command = Some(cmd.id);
+                self.bump();
+            }
+        }
+    }
+
+    pub fn update_selected_command_fields(&mut self, fields: CommandFields) -> bool {
+        self.apply_selected_command_fields(fields, false)
+    }
+
+    /// Applies an Inspector edit directly to the active in-memory `.hks` document
+    /// without blocking on disk I/O (debounced async write persists to `temp/drafts/`).
+    pub fn apply_inspector_edit_and_save(&mut self, fields: CommandFields) -> bool {
+        self.apply_selected_command_fields(fields, true)
+    }
+
+    fn apply_selected_command_fields(&mut self, fields: CommandFields, quiet_log: bool) -> bool {
+        let Some(path) = self.active_tab.clone() else {
+            return false;
+        };
+        let Some(cmd_idx) = self.selected_command else {
+            return false;
+        };
+        let next_source = {
+            let Some(doc) = self.documents.get(&path) else {
+                return false;
+            };
+            let Some(item) = doc.commands.get(cmd_idx) else {
+                return false;
+            };
+            apply_command_edit(&doc.source, item, &fields)
+        };
+        let Some(next_source) = next_source else {
+            return false;
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            if doc.source == next_source {
+                return false;
+            }
+            doc.apply_new_source(next_source);
+            let max_idx = doc.commands.len().saturating_sub(1);
+            self.selected_command = (!doc.commands.is_empty()).then_some(cmd_idx.min(max_idx));
+        }
+        if !quiet_log {
+            self.log_info(format!("Updated {path}"));
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        let affects_graph = matches!(
+            fields,
+            CommandFields::Navigate { .. }
+                | CommandFields::Choice { .. }
+                | CommandFields::ChoiceOption { .. }
+                | CommandFields::If { .. }
+                | CommandFields::Else
+                | CommandFields::While { .. }
+                | CommandFields::Raw { .. }
+                | CommandFields::Comment { .. }
+        );
+        if affects_graph {
+            self.rebuild_graph();
+        } else if matches!(&self.graph_scope, GraphScope::Script(p) if p == &path) {
+            // Keep Level-3 Basic Block preview lines & line ranges live while editing.
+            self.graph_revision = self.graph_revision.wrapping_add(1);
+        }
+        self.bump();
+        true
+    }
+
+    pub fn replace_active_source(&mut self, next_source: String) {
+        let Some(path) = self.active_tab.clone() else {
+            return;
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            if let Some(sel) = self.selected_command
+                && sel >= doc.commands.len()
+            {
+                self.selected_command = (!doc.commands.is_empty()).then_some(doc.commands.len() - 1);
+            }
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.bump();
+    }
+
+    pub fn insert_command(&mut self, preset: NewCommandPreset) {
+        let Some(path) = self.active_tab.clone() else {
+            return;
+        };
+        let sel = self.selected_command;
+        // If a `ChoiceOption` header is currently selected, inserting any command adds it
+        // cleanly INSIDE that option's `{ ... }` body rather than breaking `choice { ... }` syntax.
+        if let Some(sel_idx) = sel
+            && let Some(doc) = self.documents.get(&path)
+            && doc
+                .commands
+                .get(sel_idx)
+                .is_some_and(|c| c.kind == super::CommandKind::ChoiceOption)
+        {
+            self.insert_command_inside_selected_block(preset);
+            return;
+        }
+        let preferred_bg = (preset == NewCommandPreset::Background)
+            .then(|| self.assets.default_background_id())
+            .flatten();
+        let preferred_char: Option<(String, Option<String>)> = (preset == NewCommandPreset::Character)
+            .then(|| {
+                self.assets
+                    .engine_catalog
+                    .characters
+                    .first()
+                    .map(|c| {
+                        let pose = c
+                            .poses
+                            .iter()
+                            .find(|p| p.eq_ignore_ascii_case("default"))
+                            .or_else(|| c.poses.iter().find(|p| !p.starts_with("clear/")))
+                            .cloned();
+                        (c.id.clone(), pose)
+                    })
+            })
+            .flatten();
+        let preferred_bgm = (preset == NewCommandPreset::Audio)
+            .then(|| self.assets.engine_catalog.music.first().map(|m| m.id.clone()))
+            .flatten();
+        let (next_source, target_sel_after_insert) = {
+            let Some(doc) = self.documents.get(&path) else {
+                return;
+            };
+            let after = sel.and_then(|i| doc.commands.get(i));
+            let target_sel = sel.map(|i| super::command_subtree_end(&doc.commands, i));
+            let mut src = insert_command_after(&doc.source, after, preset);
+            if let Some(bg_id) = preferred_bg {
+                let escaped = bg_id.replace('\\', "\\\\").replace('"', "\\\"");
+                src = src.replacen("bg(\"bg/default\")", &format!("bg(\"{escaped}\")"), 1);
+            }
+            if let Some((char_id, pose_opt)) = preferred_char {
+                let c_esc = char_id.replace('\\', "\\\\").replace('"', "\\\"");
+                let replacement = if let Some(pose) = pose_opt {
+                    let p_esc = pose.replace('\\', "\\\\").replace('"', "\\\"");
+                    format!("char(\"{c_esc}\").pose(\"{p_esc}\")")
+                } else {
+                    format!("char(\"{c_esc}\")")
+                };
+                src = src.replacen("char(\"Hero\").pose(\"neutral\")", &replacement, 1);
+            }
+            if let Some(bgm_id) = preferred_bgm {
+                let escaped = bgm_id.replace('\\', "\\\\").replace('"', "\\\"");
+                src = src.replacen("bgm(\"theme\")", &format!("bgm(\"{escaped}\")"), 1);
+            }
+            (src, target_sel)
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            let next_sel = target_sel_after_insert
+                .map(|i| i.min(doc.commands.len().saturating_sub(1)))
+                .unwrap_or_else(|| doc.commands.len().saturating_sub(1));
+            self.selected_command = (!doc.commands.is_empty()).then_some(next_sel);
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info(format!("Inserted {} command", preset.label()));
+        self.bump();
+    }
+
+    /// Binds a UI `.hks` component screen to a Hiraku UI role (`.title`, `.dialogue`, `.choice`, etc.)
+    /// inside `startup.hks`. For `.title`, also wires the title-screen launcher loop before the
+    /// first `story.goto(...)` when `startup.hks` does not yet call `ui.open(...)` for the title.
+    pub fn bind_ui_screen_in_startup(&mut self, ui_path: &str, role: &str) -> bool {
+        let Some(current_src) = self.documents.get("startup.hks").map(|d| d.source.clone()) else {
+            self.log_error("startup.hks not found in project");
+            return false;
+        };
+        let fn_name = self
+            .documents
+            .get(ui_path)
+            .and_then(|d| hiraku_script::parse_program(&d.source).ok())
+            .and_then(|p| hiraku_ui::exported_ui_functions(&p).into_iter().next())
+            .unwrap_or_else(|| role.to_string());
+        let mod_ref = Self::format_relative_script_target("startup.hks", ui_path);
+        let fn_ref = format!("{mod_ref}.{fn_name}");
+        let binding_line = format!("ui.set(.{role}, {fn_ref})");
+        let mut lines: Vec<String> = current_src.lines().map(ToString::to_string).collect();
+        let role_prefix = format!("ui.set(.{role},");
+        if let Some(idx) = lines.iter().position(|l| l.trim_start().starts_with(&role_prefix)) {
+            lines[idx] = binding_line;
+        } else {
+            let insert_at = lines
+                .iter()
+                .rposition(|l| l.trim_start().starts_with("ui.set("))
+                .map(|i| i + 1)
+                .unwrap_or_else(|| {
+                    lines
+                        .iter()
+                        .position(|l| !l.trim_start().starts_with("//") && !l.trim().is_empty())
+                        .unwrap_or(0)
+                });
+            lines.insert(insert_at, binding_line);
+        }
+
+        let any_doc_opens_title = self
+            .documents
+            .values()
+            .any(|d| d.source.contains("ui.open(.title") || d.source.contains(&format!("ui.open({fn_ref}")));
+        if role == "title" && !any_doc_opens_title {
+            // Wrap the first top-level `story.goto(...)` inside a clean title menu loop.
+            if let Some(goto_idx) = lines
+                .iter()
+                .position(|l| l.trim_start().starts_with("story.goto("))
+            {
+                let goto_stmt = lines.remove(goto_idx).trim().to_string();
+                let block = vec![
+                    "while true {".to_string(),
+                    format!("    let action = ui.open({fn_ref})"),
+                    "    if action == \"newGame\" {".to_string(),
+                    format!("        {goto_stmt}"),
+                    "    }".to_string(),
+                    "}".to_string(),
+                ];
+                for (offset, l) in block.into_iter().enumerate() {
+                    lines.insert(goto_idx + offset, l);
+                }
+            }
+        }
+
+        let mut next = lines.join("\n");
+        next.push('\n');
+        self.update_raw_source("startup.hks", next);
+        self.log_info(format!("Bound `.{role}` -> `{fn_ref}` in startup.hks"));
+        true
+    }
+
+    pub fn add_option_to_selected_choice(&mut self) {
+        let Some(path) = self.active_tab.clone() else {
+            return;
+        };
+        let Some(sel) = self.selected_command else {
+            return;
+        };
+        let next_source = {
+            let Some(doc) = self.documents.get(&path) else {
+                return;
+            };
+            insert_option_into_choice(&doc.source, &doc.commands, sel)
+        };
+        let Some(next_source) = next_source else {
+            return;
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            // Select the newly appended ChoiceOption.
+            if let Some(new_opt) = doc
+                .commands
+                .iter()
+                .rev()
+                .find(|c| c.kind == super::CommandKind::ChoiceOption)
+            {
+                self.selected_command = Some(new_opt.id);
+            }
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info("Added choice option");
+        self.bump();
+    }
+
+    pub fn add_else_to_selected_if(&mut self) {
+        let Some(path) = self.active_tab.clone() else {
+            return;
+        };
+        let Some(sel) = self.selected_command else {
+            return;
+        };
+        let next_source = {
+            let Some(doc) = self.documents.get(&path) else {
+                return;
+            };
+            let Some(item) = doc.commands.get(sel) else {
+                return;
+            };
+            insert_else_into_if(&doc.source, item)
+        };
+        let Some(next_source) = next_source else {
+            return;
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            if let Some(else_cmd) = doc
+                .commands
+                .iter()
+                .skip(sel + 1)
+                .find(|c| c.fields == CommandFields::Else)
+            {
+                self.selected_command = Some(else_cmd.id);
+            }
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info("Added else branch");
+        self.bump();
+    }
+
+    pub fn insert_command_inside_selected_block(&mut self, preset: NewCommandPreset) {
+        let Some(path) = self.active_tab.clone() else {
+            return;
+        };
+        let Some(sel) = self.selected_command else {
+            return;
+        };
+        let (next_source, target_sel) = {
+            let Some(doc) = self.documents.get(&path) else {
+                return;
+            };
+            let Some(item) = doc.commands.get(sel) else {
+                return;
+            };
+            let Some(src) = insert_command_into_block(&doc.source, item, preset) else {
+                return;
+            };
+            (src, super::command_subtree_end(&doc.commands, sel))
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            let next_sel = target_sel.min(doc.commands.len().saturating_sub(1));
+            self.selected_command = (!doc.commands.is_empty()).then_some(next_sel);
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info(format!("Added {} inside option", preset.label()));
+        self.bump();
+    }
+
+    pub fn delete_selected_command(&mut self) {
+        let Some(path) = self.active_tab.clone() else {
+            return;
+        };
+        let Some(sel) = self.selected_command else {
+            return;
+        };
+        let next_source = {
+            let Some(doc) = self.documents.get(&path) else {
+                return;
+            };
+            let Some(item) = doc.commands.get(sel) else {
+                return;
+            };
+            delete_command(&doc.source, item)
+        };
+        let Some(next_source) = next_source else {
+            return;
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            self.selected_command = (!doc.commands.is_empty())
+                .then_some(sel.min(doc.commands.len().saturating_sub(1)));
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info("Deleted command");
+        self.bump();
+    }
+
+    pub fn duplicate_selected_command(&mut self) {
+        let Some(path) = self.active_tab.clone() else {
+            return;
+        };
+        let Some(sel) = self.selected_command else {
+            return;
+        };
+        let next_source = {
+            let Some(doc) = self.documents.get(&path) else {
+                return;
+            };
+            let Some(item) = doc.commands.get(sel) else {
+                return;
+            };
+            let line_start = doc.source[..item.span.start]
+                .rfind('\n')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let line_end = doc.source[item.span.end..]
+                .find('\n')
+                .map(|off| item.span.end + off)
+                .unwrap_or(doc.source.len());
+            let snippet = &doc.source[line_start..line_end];
+            let mut out = String::with_capacity(doc.source.len() + snippet.len() + 2);
+            out.push_str(&doc.source[..line_end]);
+            out.push('\n');
+            out.push_str(snippet);
+            out.push_str(&doc.source[line_end..]);
+            out
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            let next_sel = (sel + 1).min(doc.commands.len().saturating_sub(1));
+            self.selected_command = (!doc.commands.is_empty()).then_some(next_sel);
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info("Duplicated command");
+        self.bump();
+    }
+
+    pub fn focus_playing(&mut self, script: &str, line: Option<usize>) {
+        if !self.documents.contains_key(script) {
+            return;
+        }
+        self.open_script(script);
+        if let Some(target_line) = line
+            && let Some(doc) = self.documents.get(script)
+        {
+            // Find the exact line match, or closest command at or before `target_line`.
+            let best = doc
+                .commands
+                .iter()
+                .filter(|c| c.line <= target_line)
+                .max_by_key(|c| c.line)
+                .or_else(|| doc.commands.first());
+            if let Some(cmd) = best {
+                self.selected_command = Some(cmd.id);
+            }
+        }
+        if let Some(node_id) = self.graph.node_for_script(script).map(ToString::to_string) {
+            self.selected_graph_node = Some(node_id);
+        }
+        self.log_info(match line {
+            Some(l) => format!("Focused {script}:{l}"),
+            None => format!("Focused {script}"),
+        });
+        self.bump();
+    }
+
+    pub fn search_project(&self, query: &str, limit: usize) -> Vec<GlobalSearchHit> {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        // 1. Script filename / path matches first (mirrors Naninovel Spotlight search).
+        for path in self.documents.keys() {
+            if path.to_ascii_lowercase().contains(&needle) {
+                hits.push(GlobalSearchHit {
+                    path: path.clone(),
+                    command_index: None,
+                    line: None,
+                    preview: format!("Script  {path}"),
+                });
+                if hits.len() >= limit {
+                    return hits;
+                }
+            }
+        }
+        // 2. Inline source/command content matches across all project scripts
+        //    (scans raw lines for unparsed docs so global search stays instant on 100+ scripts).
+        for (path, doc) in &self.documents {
+            if doc.parsed {
+                for item in &doc.commands {
+                    if item.summary.to_ascii_lowercase().contains(&needle)
+                        || item.raw_source.to_ascii_lowercase().contains(&needle)
+                    {
+                        hits.push(GlobalSearchHit {
+                            path: path.clone(),
+                            command_index: Some(item.id),
+                            line: Some(item.line),
+                            preview: item.summary.clone(),
+                        });
+                        if hits.len() >= limit {
+                            return hits;
+                        }
+                    }
+                }
+            } else {
+                for (line_idx, raw_line) in doc.source.lines().enumerate() {
+                    if raw_line.to_ascii_lowercase().contains(&needle) {
+                        hits.push(GlobalSearchHit {
+                            path: path.clone(),
+                            command_index: None,
+                            line: Some(line_idx + 1),
+                            preview: raw_line.trim().to_string(),
+                        });
+                        if hits.len() >= limit {
+                            return hits;
+                        }
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    pub fn move_selected_command(&mut self, delta: isize) {
+        let Some(path) = self.active_tab.clone() else {
+            return;
+        };
+        let Some(sel) = self.selected_command else {
+            return;
+        };
+        let result = {
+            let Some(doc) = self.documents.get(&path) else {
+                return;
+            };
+            move_top_level_command(&doc.source, &doc.commands, sel, delta)
+        };
+        let Some((next_source, next_sel)) = result else {
+            self.log_warn("Cannot move command further in this block");
+            return;
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            self.selected_command = Some(next_sel.min(doc.commands.len().saturating_sub(1)));
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.bump();
+    }
+
+    /// Reorders `from_idx` to `target_slot` within its movable sibling block (used by Command List drag-and-drop).
+    pub fn reorder_command_to_slot(&mut self, from_idx: usize, target_slot: usize) -> bool {
+        let Some(path) = self.active_tab.clone() else {
+            return false;
+        };
+        let result = {
+            let Some(doc) = self.documents.get(&path) else {
+                return false;
+            };
+            reorder_command_in_siblings(&doc.source, &doc.commands, from_idx, target_slot)
+        };
+        let Some((next_source, next_sel)) = result else {
+            return false;
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            self.selected_command = Some(next_sel.min(doc.commands.len().saturating_sub(1)));
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.bump();
+        true
+    }
+
+    pub fn format_active_script(&mut self) {
+        let Some(path) = self.active_tab.clone() else {
+            return;
+        };
+        let formatted = {
+            let Some(doc) = self.documents.get(&path) else {
+                return;
+            };
+            hiraku_script::format::format_source(
+                &doc.source,
+                hiraku_script::format::FormatOptions::default(),
+            )
+        };
+        match formatted {
+            Ok(text) => {
+                self.replace_active_source(text);
+                self.log_info(format!("Formatted {path}"));
+            }
+            Err(err) => {
+                self.log_error(format!("Format failed: {err:?}"));
+                self.bump();
+            }
+        }
+    }
+
+    /// Creates a new script (such as a `.ui.hks` screen) with explicit initial source in memory.
+    pub fn create_script_with_source(&mut self, path: &str, source: String) -> Result<String, String> {
+        let rel = path.trim().replace('\\', "/").trim_start_matches('/').to_string();
+        if rel.is_empty() || rel.contains("..") {
+            return Err(format!("invalid script path `{path}`"));
+        }
+        self.pending_deletes.remove(&rel);
+        let is_ui = super::graph::is_ui_script_source(&source);
+        self.documents.insert(
+            rel.clone(),
+            ScriptDocument::from_source(rel.clone(), source, true),
+        );
+        if is_ui && !self.assets.ui_scripts.contains(&rel) {
+            self.assets.ui_scripts.push(rel.clone());
+            self.assets.ui_scripts.sort();
+        }
+        self.mark_draft_dirty();
+        self.log_info(format!("Created {rel} (unsaved)"));
+        self.bump();
+        Ok(rel)
+    }
+
+    /// Updates a specific script document's raw source text with Undo/Redo support.
+    pub fn update_raw_source(&mut self, path: &str, new_source: String) {
+        let Some(doc) = self.documents.get_mut(path) else {
+            return;
+        };
+        if doc.source == new_source {
+            return;
+        }
+        let prev = std::mem::replace(&mut doc.source, new_source);
+        doc.undo_stack.push(prev);
+        if doc.undo_stack.len() > 80 {
+            doc.undo_stack.remove(0);
+        }
+        doc.redo_stack.clear();
+        doc.dirty = true;
+        doc.parsed = false;
+        self.mark_draft_dirty();
+        self.bump();
+    }
+
+    pub fn create_new_script(&mut self, folder: Option<&str>) {
+        self.create_new_script_at(folder, None);
+    }
+
+    /// Freezes all existing nodes' current coordinates in the active scope into `scoped_positions`
+    /// so adding a new node never causes existing nodes to jump or re-run global auto-layout.
+    fn snapshot_existing_scope_positions(&mut self, target_folder: Option<&str>) {
+        // Always ensure root nodes are recorded in `node_positions`.
+        for node in &self.graph.nodes {
+            self.node_positions
+                .entry(node.id.clone())
+                .or_insert(node.position);
+        }
+        if let Some(folder) = target_folder.filter(|f| !f.is_empty()) {
+            let folder_scope = GraphScope::Folder(folder.to_string());
+            let key = scope_key(&folder_scope);
+            let existing_graph = build_folder_subgraph_cached(
+                |p| self.documents.get(p).map(|d| d.source.as_str()),
+                &self.graph_cache,
+                folder,
+                &self.startup_script,
+                &self.script_may_return,
+                self.scoped_positions.get(&key),
+            );
+            let map = self.scoped_positions.entry(key).or_default();
+            for node in &existing_graph.nodes {
+                map.entry(node.id.clone()).or_insert(node.position);
+            }
+        }
+    }
+
+    pub fn create_new_script_at(&mut self, folder: Option<&str>, position: Option<Vec2>) -> String {
+        self.snapshot_existing_scope_positions(folder);
+        let prefix = match folder {
+            Some(f) if !f.is_empty() => format!("scripts/{f}"),
+            _ => "scripts".to_string(),
+        };
+        let mut idx = 1usize;
+        let path = loop {
+            let candidate = format!("{prefix}/scene_{idx}.hks");
+            if !self.documents.contains_key(&candidate) {
+                break candidate;
+            }
+            idx += 1;
+        };
+        let initial = format!(
+            "// New scene created in Hiraku Editor.\n\"Narrator\": \"Scene {idx} begins.\"\n"
+        );
+        // Keep newly created scripts purely in memory (debounced async writer persists to `temp/drafts/`;
+        // explicit Save writes to `project/`).
+        self.pending_deletes.remove(&path);
+        self.documents.insert(
+            path.clone(),
+            ScriptDocument::from_source(path.clone(), initial, true),
+        );
+        self.refresh_script_cache(&path);
+        if let Some(pos) = position {
+            match (&self.graph_scope, folder) {
+                (GraphScope::Folder(active_f), Some(f)) if active_f == f => {
+                    let key = scope_key(&self.graph_scope);
+                    self.scoped_positions
+                        .entry(key)
+                        .or_default()
+                        .insert(format!("script:{path}"), pos);
+                }
+                (_, Some(f)) if !f.is_empty() => {
+                    let node_id = format!("folder:{f}");
+                    self.scoped_positions
+                        .entry("root".to_string())
+                        .or_default()
+                        .insert(node_id.clone(), pos);
+                    self.node_positions.insert(node_id, pos);
+                }
+                _ => {
+                    let node_id = format!("script:{path}");
+                    self.scoped_positions
+                        .entry("root".to_string())
+                        .or_default()
+                        .insert(node_id.clone(), pos);
+                    self.node_positions.insert(node_id, pos);
+                }
+            }
+            self.metadata_dirty = true;
+        }
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.open_script(&path);
+        self.log_info(format!("Created {path} (unsaved)"));
+        self.bump_graph();
+        path
+    }
+
+    pub fn create_new_folder_script(&mut self) {
+        self.create_new_folder_script_at(None);
+    }
+
+    pub fn create_new_folder_script_at(&mut self, position: Option<Vec2>) -> String {
+        let mut idx = 1usize;
+        let folder = loop {
+            let candidate = format!("route_{idx}");
+            let prefix = format!("scripts/{candidate}/");
+            if !self.documents.keys().any(|k| k.starts_with(&prefix)) {
+                break candidate;
+            }
+            idx += 1;
+        };
+        self.create_new_script_at(Some(&folder), position)
+    }
+
+    fn delete_script_in_memory(&mut self, path: &str) -> bool {
+        if path == self.startup_script {
+            self.log_warn(format!("Cannot delete startup script `{path}`"));
+            self.bump();
+            return false;
+        }
+        if self.documents.remove(path).is_none() {
+            return false;
+        }
+        self.graph_cache.remove(path);
+        // Defer disk deletion until explicit Save; only record if the file actually exists in `project/`.
+        if self.root.join(path).is_file() {
+            self.pending_deletes.insert(path.to_string());
+        }
+        self.open_tabs.retain(|t| t != path);
+        if self.active_tab.as_deref() == Some(path) {
+            if self.open_tabs.is_empty()
+                && let Some(fallback) = self
+                    .documents
+                    .contains_key(&self.startup_script)
+                    .then(|| self.startup_script.clone())
+                    .or_else(|| self.documents.keys().next().cloned())
+            {
+                self.open_tabs.push(fallback);
+            }
+            self.active_tab = self.open_tabs.last().cloned();
+            if let Some(doc) = self.active_doc_mut() {
+                doc.ensure_parsed();
+            }
+            self.selected_command = self
+                .active_doc()
+                .and_then(|d| (!d.commands.is_empty()).then_some(0));
+        }
+        if matches!(&self.graph_scope, GraphScope::Script(p) if p == path) {
+            self.step_up_graph_scope();
+        }
+        let node_id = format!("script:{path}");
+        self.node_positions.remove(&node_id);
+        for scope_map in self.scoped_positions.values_mut() {
+            scope_map.remove(&node_id);
+        }
+        self.scoped_positions.remove(&format!("script:{path}"));
+        if self.selected_graph_node.as_deref() == Some(node_id.as_str()) {
+            self.selected_graph_node = None;
+        }
+        self.metadata_dirty = true;
+        self.session_dirty = true;
+        true
+    }
+
+    pub fn delete_script(&mut self, path: &str) -> bool {
+        if !self.delete_script_in_memory(path) {
+            return false;
+        }
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info(format!("Deleted {path} (unsaved)"));
+        self.bump_graph();
+        true
+    }
+
+    pub fn delete_folder(&mut self, folder: &str) -> usize {
+        let targets: Vec<String> = self
+            .documents
+            .keys()
+            .filter(|p| {
+                nested_story_folder(p).as_deref() == Some(folder)
+                    && p.as_str() != self.startup_script
+            })
+            .cloned()
+            .collect();
+        let mut deleted = 0usize;
+        for path in targets {
+            if self.delete_script_in_memory(&path) {
+                deleted += 1;
+            }
+        }
+        if deleted > 0 {
+            let folder_node_id = format!("folder:{folder}");
+            self.node_positions.remove(&folder_node_id);
+            for scope_map in self.scoped_positions.values_mut() {
+                scope_map.remove(&folder_node_id);
+            }
+            self.scoped_positions.remove(&folder_node_id);
+            if matches!(&self.graph_scope, GraphScope::Folder(f) if f == folder) {
+                self.graph_scope = GraphScope::Root;
+            }
+            self.metadata_dirty = true;
+            self.session_dirty = true;
+            self.mark_draft_dirty();
+            self.rebuild_graph();
+            self.log_info(format!(
+                "Deleted folder `{folder}` ({deleted} script(s), unsaved)"
+            ));
+            self.bump_graph();
+        }
+        deleted
+    }
+
+    pub fn undo_active(&mut self) -> bool {
+        let Some(path) = self.active_tab.clone() else {
+            return false;
+        };
+        let changed = self.documents.get_mut(&path).is_some_and(ScriptDocument::undo);
+        if changed {
+            self.refresh_script_cache(&path);
+            self.mark_draft_dirty();
+            self.rebuild_graph();
+            self.log_info(format!("Undo in {path}"));
+            self.bump();
+        }
+        changed
+    }
+
+    pub fn redo_active(&mut self) -> bool {
+        let Some(path) = self.active_tab.clone() else {
+            return false;
+        };
+        let changed = self.documents.get_mut(&path).is_some_and(ScriptDocument::redo);
+        if changed {
+            self.refresh_script_cache(&path);
+            self.mark_draft_dirty();
+            self.rebuild_graph();
+            self.log_info(format!("Redo in {path}"));
+            self.bump();
+        }
+        changed
+    }
+
+    pub fn save_all_dirty(&mut self) -> Result<usize, String> {
+        let mut saved = 0usize;
+        let dirty_paths: Vec<String> = self
+            .documents
+            .values()
+            .filter(|d| d.dirty)
+            .map(|d| d.path.clone())
+            .collect();
+
+        for rel in dirty_paths {
+            let full = self.root.join(&rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+            }
+            if let Some(doc) = self.documents.get_mut(&rel) {
+                fs::write(&full, &doc.source)
+                    .map_err(|e| format!("Failed writing {}: {e}", full.display()))?;
+                doc.disk_source = doc.source.clone();
+                doc.dirty = false;
+                saved += 1;
+            }
+        }
+        let pending_dels: Vec<String> = self.pending_deletes.iter().cloned().collect();
+        for rel in pending_dels {
+            let full = self.root.join(&rel);
+            if full.is_file() {
+                fs::remove_file(&full)
+                    .map_err(|e| format!("Failed deleting {}: {e}", full.display()))?;
+            }
+            if let Some(folder) = nested_story_folder(&rel) {
+                let folder_dir = self.root.join("scripts").join(&folder);
+                if folder_dir.is_dir()
+                    && fs::read_dir(&folder_dir).is_ok_and(|mut it| it.next().is_none())
+                {
+                    let _ = fs::remove_dir(&folder_dir);
+                }
+            }
+            self.pending_deletes.remove(&rel);
+            saved += 1;
+        }
+        if self.metadata_dirty {
+            self.metadata.graph_positions = self.scoped_positions.clone();
+            let target = self.structure.project_manifest_path();
+            save_project_metadata(&target, &self.metadata)?;
+            self.metadata_dirty = false;
+            saved += 1;
+        }
+        clear_draft_snapshot(&self.structure.drafts_dir());
+        self.pending_recovery_drafts = None;
+        self.mark_draft_dirty();
+        if saved == 0 {
+            self.log_info("All project changes already saved");
+        } else {
+            self.log_info(format!("Saved {saved} change(s) to project/"));
+        }
+        self.bump();
+        Ok(saved)
+    }
+
+    /// Collects all `<var_name> -> <character_id>` bindings from `let`, `var`, `global let`, and
+    /// `global var` declarations initialized with `char("<id>")` across all loaded non-UI scripts.
+    ///
+    /// Parses directly from `doc.source` (only for scripts containing `char(`) so lazily-unparsed
+    /// shared modules (such as `scripts/characters.hks`) are always discovered.
+    pub fn collect_actor_bindings(&self) -> BTreeMap<String, String> {
+        let mut bindings = BTreeMap::new();
+        for (path, doc) in &self.documents {
+            let _ = path;
+            if super::graph::is_ui_script_source(&doc.source) {
+                continue;
+            }
+            collect_actor_bindings_from_source(&doc.source, &mut bindings);
+        }
+        bindings
+    }
+
+    /// Resolves the character ID for a fluent call receiver (`char("<id>")` or an actor variable
+    /// bound via `let` / `var` / `global let` / `global var <var> = char("<id>")` locally or in any
+    /// loaded project module), falling back to a case-insensitive character catalog ID/display name match.
+    pub fn resolve_actor_character_id(
+        &self,
+        current_script: Option<&str>,
+        root_callee: &str,
+        receiver_is_var: bool,
+        root_args: &[String],
+    ) -> Option<String> {
+        if !receiver_is_var && root_callee == "char" {
+            return root_args.first().and_then(|s| unquote_hks_literal(s));
+        }
+        if receiver_is_var {
+            if let Some(script_path) = current_script
+                && let Some(doc) = self.documents.get(script_path)
+            {
+                let mut local = BTreeMap::new();
+                collect_actor_bindings_from_source(&doc.source, &mut local);
+                if let Some(id) = local.get(root_callee) {
+                    return Some(id.clone());
+                }
+            }
+            let global = self.collect_actor_bindings();
+            if let Some(id) = global.get(root_callee) {
+                return Some(id.clone());
+            }
+            if let Some(ch) = self.assets.engine_catalog.characters.iter().find(|c| {
+                c.id.eq_ignore_ascii_case(root_callee)
+                    || c.display_name.eq_ignore_ascii_case(root_callee)
+            }) {
+                return Some(ch.id.clone());
+            }
+        }
+        None
+    }
+
+    /// Re-scans the project's asset files on disk, refreshes `temp/psd_cache/`, and refreshes
+    /// the engine-resolved asset catalog.
+    pub fn refresh_assets(&mut self) {
+        let psd_sync = super::psd::sync_project_psd_caches(&self.root, &self.structure.temp_dir);
+        self.psd_overlay = psd_sync.to_vfs_overlay();
+        self.psd_sources = psd_sync.source_psds;
+
+        let mut assets = AssetCatalogIndex::default();
+        collect_project_assets_only(&self.root, &self.root, &mut assets);
+        assets.textures.sort();
+        assets.characters.sort();
+        assets.audio.sort();
+        assets.fonts.sort();
+        assets.ui_scripts.sort();
+        assets.refresh_engine_catalog_with_overlay(&self.root, &self.psd_overlay);
+        self.assets = assets;
+    }
+
+    pub fn run_diagnostics(&mut self) {
+        // Refresh the engine-resolved asset catalog so newly copied/edited descriptors are recognized.
+        self.assets
+            .refresh_engine_catalog_with_overlay(&self.root, &self.psd_overlay);
+
+        let all_sources: Vec<ScriptSource> = self
+            .documents
+            .values()
+            .map(|d| ScriptSource {
+                path: d.path.clone(),
+                namespace: None,
+                source: d.source.clone(),
+            })
+            .collect();
+
+        let mut diags = hiraku_engine::authoring::check_story_sources(all_sources.clone());
+        diags.extend(hiraku_engine::authoring::check_ui_sources(all_sources));
+        self.diagnostics = diags
+            .into_iter()
+            .map(|d| {
+                let first = d.labels.first();
+                let path = first
+                    .map(|l| l.source.as_str().to_string())
+                    .unwrap_or_else(|| self.startup_script.clone());
+                let (line, column) = first
+                    .and_then(|l| {
+                        self.documents
+                            .get(&path)
+                            .map(|doc| byte_offset_to_line_col(&doc.source, l.span.start))
+                    })
+                    .map_or((None, None), |(l, c)| (Some(l), Some(c)));
+                EditorDiagnostic {
+                    path,
+                    line,
+                    column,
+                    message: d.message,
+                }
+            })
+            .collect();
+
+        // Static asset-reference, character pose, & bound Choice UI `.params(...)` diagnostics across story scripts.
+        let choice_param_req = self.detect_choice_param_requirement();
+        let has_engine_textures = !self.assets.engine_catalog.textures.is_empty()
+            || self.assets.engine_catalog.warnings.is_empty();
+        let has_engine_characters = !self.assets.engine_catalog.characters.is_empty()
+            || self.assets.engine_catalog.warnings.is_empty();
+        let has_engine_audio = !self.assets.engine_catalog.music.is_empty()
+            || !self.assets.engine_catalog.sfx.is_empty()
+            || !self.assets.engine_catalog.voices.is_empty()
+            || self.assets.engine_catalog.warnings.is_empty();
+        let preview_catalog = hiraku_engine::authoring::AuthoringPreviewCatalog::load_with_overlay(
+            &self.root,
+            &self.psd_overlay,
+        )
+        .ok();
+        let global_actor_bindings = self.collect_actor_bindings();
+        let mut static_diags = Vec::new();
+        for (path, doc) in &self.documents {
+            let _ = path;
+            if super::graph::is_ui_script_source(&doc.source) {
+                continue;
+            }
+            let parsed_items;
+            let commands: &[CommandItem] = if doc.parsed {
+                &doc.commands
+            } else if doc.source.contains("bg(")
+                || doc.source.contains("bgm(")
+                || doc.source.contains("sfx(")
+                || doc.source.contains("voice(")
+                || doc.source.contains("char(")
+                || doc.source.contains(".pose(")
+                || (choice_param_req.is_some() && doc.source.contains("option("))
+            {
+                parsed_items = parse_command_list(&doc.source).0;
+                &parsed_items
+            } else {
+                continue;
+            };
+
+            let mut local_actor_bindings = BTreeMap::new();
+            collect_actor_bindings_from_source(&doc.source, &mut local_actor_bindings);
+
+            let resolve_bound_actor = |var_name: &str| -> Option<&str> {
+                local_actor_bindings
+                    .get(var_name)
+                    .or_else(|| global_actor_bindings.get(var_name))
+                    .map(String::as_str)
+            };
+
+            for item in commands {
+                match &item.fields {
+                    CommandFields::Background { asset, .. }
+                        if has_engine_textures && !asset.trim().is_empty() =>
+                    {
+                        if !self.assets.has_texture_id(asset.trim()) {
+                            static_diags.push(EditorDiagnostic {
+                                path: path.clone(),
+                                line: Some(item.line),
+                                column: None,
+                                message: format!("texture `{}` is not defined", asset.trim()),
+                            });
+                        }
+                    }
+                    CommandFields::Character { name, pose, .. }
+                        if has_engine_characters && !name.trim().is_empty() =>
+                    {
+                        let char_id = name.trim();
+                        if !self.assets.has_character_id(char_id) {
+                            static_diags.push(EditorDiagnostic {
+                                path: path.clone(),
+                                line: Some(item.line),
+                                column: None,
+                                message: format!("character `{char_id}` is not defined"),
+                            });
+                        } else if !pose.trim().is_empty() {
+                            validate_character_pose_diag(
+                                &self.assets,
+                                preview_catalog.as_ref(),
+                                path,
+                                item.line,
+                                char_id,
+                                pose.trim(),
+                                &mut static_diags,
+                            );
+                        }
+                    }
+                    CommandFields::Audio { kind, track, .. }
+                        if has_engine_audio && !track.trim().is_empty() =>
+                    {
+                        if !self.assets.has_audio_id(kind.trim(), track.trim()) {
+                            static_diags.push(EditorDiagnostic {
+                                path: path.clone(),
+                                line: Some(item.line),
+                                column: None,
+                                message: format!("{} `{}` is not defined", kind.trim(), track.trim()),
+                            });
+                        }
+                    }
+                    CommandFields::ChoiceOption { label, params, .. } => {
+                        if let Some(req) = &choice_param_req
+                            && params.trim().is_empty()
+                        {
+                            static_diags.push(EditorDiagnostic {
+                                path: path.clone(),
+                                line: Some(item.line),
+                                column: None,
+                                message: format!(
+                                    "choice option \"{label}\" is missing `.params(...)` required by `{}` (`{}: {}`)",
+                                    req.ui_path, req.name, req.type_name
+                                ),
+                            });
+                        }
+                    }
+                    CommandFields::Navigate { target, .. }
+                        if !target.trim().is_empty() && !target.contains("${") =>
+                    {
+                        let resolved = resolve_relative_script(&path, target.trim());
+                        if !self.documents.contains_key(&resolved) {
+                            static_diags.push(EditorDiagnostic {
+                                path: path.clone(),
+                                line: Some(item.line),
+                                column: None,
+                                message: format!(
+                                    "navigation target `{}` (resolved `{resolved}`) does not exist",
+                                    target.trim()
+                                ),
+                            });
+                        }
+                    }
+                    CommandFields::FluentCall {
+                        root_callee,
+                        receiver_is_var,
+                        builder_type,
+                        root_args,
+                        modifiers,
+                    } => {
+                        use hiraku_engine::authoring::{AssetHint, FluentParamKind};
+                        let schema = crate::model::story_fluent_schema();
+                        let resolved_actor_id: Option<String> =
+                            if !*receiver_is_var && root_callee == "char" {
+                                root_args.first().and_then(|a| unquote_hks_literal(a))
+                            } else if *receiver_is_var {
+                                resolve_bound_actor(root_callee).map(str::to_string)
+                            } else {
+                                None
+                            };
+
+                        let mut check_param = |hint: AssetHint, raw_arg: &str| {
+                            let Some(id) = unquote_hks_literal(raw_arg) else {
+                                return;
+                            };
+                            if id.is_empty() {
+                                return;
+                            }
+                            match hint {
+                                AssetHint::Texture if has_engine_textures && !self.assets.has_texture_id(&id) => {
+                                    static_diags.push(EditorDiagnostic {
+                                        path: path.clone(),
+                                        line: Some(item.line),
+                                        column: None,
+                                        message: format!("texture `{id}` is not defined"),
+                                    });
+                                }
+                                AssetHint::Character if has_engine_characters && !self.assets.has_character_id(&id) => {
+                                    static_diags.push(EditorDiagnostic {
+                                        path: path.clone(),
+                                        line: Some(item.line),
+                                        column: None,
+                                        message: format!("character `{id}` is not defined"),
+                                    });
+                                }
+                                AssetHint::CharacterPose if has_engine_characters => {
+                                    if let Some(char_id) = resolved_actor_id.as_deref()
+                                        && self.assets.has_character_id(char_id)
+                                    {
+                                        validate_character_pose_diag(
+                                            &self.assets,
+                                            preview_catalog.as_ref(),
+                                            path,
+                                            item.line,
+                                            char_id,
+                                            &id,
+                                            &mut static_diags,
+                                        );
+                                    }
+                                }
+                                AssetHint::Music if has_engine_audio && !self.assets.has_audio_id("bgm", &id) => {
+                                    static_diags.push(EditorDiagnostic {
+                                        path: path.clone(),
+                                        line: Some(item.line),
+                                        column: None,
+                                        message: format!("bgm `{id}` is not defined"),
+                                    });
+                                }
+                                AssetHint::Sfx if has_engine_audio && !self.assets.has_audio_id("sfx", &id) => {
+                                    static_diags.push(EditorDiagnostic {
+                                        path: path.clone(),
+                                        line: Some(item.line),
+                                        column: None,
+                                        message: format!("sfx `{id}` is not defined"),
+                                    });
+                                }
+                                AssetHint::Voice if has_engine_audio && !self.assets.has_audio_id("voice", &id) => {
+                                    static_diags.push(EditorDiagnostic {
+                                        path: path.clone(),
+                                        line: Some(item.line),
+                                        column: None,
+                                        message: format!("voice `{id}` is not defined"),
+                                    });
+                                }
+                                _ => {}
+                            }
+                        };
+                        if !*receiver_is_var
+                            && let Some(ctor) = schema.constructor(root_callee)
+                        {
+                            for (p, arg) in ctor.params.iter().zip(root_args.iter()) {
+                                if let FluentParamKind::String { asset_hint } = p.kind {
+                                    check_param(asset_hint, arg);
+                                }
+                            }
+                        }
+                        let mut cur_builder = builder_type.as_str();
+                        for m in modifiers {
+                            let Some(b) = schema.builder(cur_builder) else {
+                                break;
+                            };
+                            let Some(method) = b.methods.iter().find(|entry| entry.name == m.method) else {
+                                break;
+                            };
+                            for (p, arg) in method.params.iter().zip(m.args.iter()) {
+                                if let FluentParamKind::String { asset_hint } = p.kind {
+                                    check_param(asset_hint, arg);
+                                }
+                            }
+                            cur_builder = method.return_type.as_str();
+                        }
+                    }
+                    CommandFields::Raw { code }
+                        if has_engine_characters && code.contains(".pose(") =>
+                    {
+                        for (rel_line, char_id, pose_name) in
+                            extract_pose_calls_from_source(code, &local_actor_bindings, &global_actor_bindings)
+                        {
+                            let line = item.line + rel_line.saturating_sub(1);
+                            if self.assets.has_character_id(&char_id) {
+                                validate_character_pose_diag(
+                                    &self.assets,
+                                    preview_catalog.as_ref(),
+                                    path,
+                                    line,
+                                    &char_id,
+                                    &pose_name,
+                                    &mut static_diags,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.diagnostics.extend(static_diags);
+
+        let snapshot: BTreeMap<String, String> = self
+            .documents
+            .iter()
+            .map(|(k, v)| (k.clone(), v.source.clone()))
+            .collect();
+        let unreachable_warnings =
+            find_unreachable_after_navigation(&snapshot, &self.script_may_return);
+        for w in &unreachable_warnings {
+            self.push_log(
+                LogLevel::Warn,
+                format!("{}:{} — {}", w.path, w.line, w.message),
+                Some(w.path.clone()),
+                Some(w.line),
+            );
+        }
+
+        if self.diagnostics.is_empty() {
+            if unreachable_warnings.is_empty() {
+                self.log_info("Check passed: 0 issues");
+            } else {
+                self.log_warn(format!(
+                    "Check passed: 0 errors, {} unreachable warning(s)",
+                    unreachable_warnings.len()
+                ));
+            }
+        } else {
+            let count = self.diagnostics.len();
+            self.log_error(format!("Check found {count} issue(s)"));
+            let items: Vec<(String, Option<usize>, String)> = self
+                .diagnostics
+                .iter()
+                .map(|d| (d.path.clone(), d.line, format!("{} — {}", d.display_location(), d.message)))
+                .collect();
+            for (path, line, msg) in items {
+                self.push_log(LogLevel::Error, msg, Some(path), line);
+            }
+        }
+        self.bump();
+    }
+
+    pub fn apply_runtime_diagnostics(
+        &mut self,
+        diags: &[hiraku_engine::runtime_control::RuntimeDiagnostic],
+        last_error: Option<&str>,
+    ) {
+        self.diagnostics = diags
+            .iter()
+            .map(|d| EditorDiagnostic {
+                path: if d.path.is_empty() {
+                    self.startup_script.clone()
+                } else {
+                    d.path.clone()
+                },
+                line: d.line,
+                column: d.column,
+                message: d.message.clone(),
+            })
+            .collect();
+        if self.diagnostics.is_empty()
+            && let Some(err) = last_error
+        {
+            self.diagnostics.push(EditorDiagnostic {
+                path: self.startup_script.clone(),
+                line: None,
+                column: None,
+                message: err.to_string(),
+            });
+        }
+        if !self.diagnostics.is_empty() {
+            let count = self.diagnostics.len();
+            self.log_error(format!("Runtime error ({count} issue(s))"));
+            let items: Vec<(String, Option<usize>, String)> = self
+                .diagnostics
+                .iter()
+                .map(|d| (d.path.clone(), d.line, format!("{} — {}", d.display_location(), d.message)))
+                .collect();
+            for (path, line, msg) in items {
+                self.push_log(LogLevel::Error, msg, Some(path), line);
+            }
+        }
+        self.bump();
+    }
+
+    pub fn set_node_position(&mut self, node_id: String, pos: Vec2) {
+        let key = scope_key(&self.graph_scope);
+        self.scoped_positions
+            .entry(key)
+            .or_default()
+            .insert(node_id.clone(), pos);
+        if self.graph_scope == GraphScope::Root {
+            self.node_positions.insert(node_id.clone(), pos);
+            if let Some(node) = self.graph.node_mut(&node_id) {
+                node.position = pos;
+            }
+        }
+        self.metadata_dirty = true;
+        self.mark_draft_dirty();
+    }
+
+    pub fn positions_for_scope(&self, scope: &GraphScope) -> Option<&BTreeMap<String, Vec2>> {
+        self.scoped_positions.get(&scope_key(scope))
+    }
+
+    /// Saves only local session UI layout (`temp/workspace.hson`), leaving `project.hson`
+    /// untouched until explicit user Save.
+    pub fn persist_session_only(
+        &mut self,
+        left_width: f32,
+        right_width: f32,
+        viewport_ratio: f32,
+    ) {
+        if self.session_dirty {
+            let session = WorkspaceSession {
+                open_tabs: self.open_tabs.clone(),
+                active_tab: self.active_tab.clone(),
+                graph_scope: self.graph_scope.clone(),
+                show_call_wires: self.show_call_wires,
+                expand_all_if_blocks: self.expand_all_if_blocks,
+                show_line_numbers: self.show_line_numbers,
+                layout_preset: self.layout_preset,
+                left_width,
+                right_width,
+                viewport_ratio,
+            };
+            let target = self.structure.workspace_session_path();
+            if let Err(err) = save_workspace_session(&target, &session) {
+                self.log_warn(format!("Could not save workspace session: {err}"));
+            } else {
+                self.session_dirty = false;
+            }
+        }
+    }
+
+    pub fn persist_metadata_and_session(
+        &mut self,
+        left_width: f32,
+        right_width: f32,
+        viewport_ratio: f32,
+    ) {
+        if self.metadata_dirty {
+            self.metadata.graph_positions = self.scoped_positions.clone();
+            let target = self.structure.project_manifest_path();
+            if let Err(err) = save_project_metadata(&target, &self.metadata) {
+                self.log_warn(format!("Could not save editor metadata: {err}"));
+            } else {
+                self.metadata_dirty = false;
+            }
+        }
+        self.persist_session_only(left_width, right_width, viewport_ratio);
+    }
+
+    pub fn flush_metadata_and_session(
+        &mut self,
+        left_width: f32,
+        right_width: f32,
+        viewport_ratio: f32,
+    ) {
+        self.session_dirty = true;
+        self.persist_session_only(left_width, right_width, viewport_ratio);
+    }
+
+    pub fn rebuild_graph(&mut self) {
+        let (graph, may_return) = build_story_graph_cached(
+            |p| self.documents.get(p).map(|d| d.source.as_str()),
+            &self.graph_cache,
+            &self.startup_script,
+            &self.node_positions,
+        );
+        self.script_may_return = may_return;
+        self.graph = graph;
+        for node in &self.graph.nodes {
+            self.node_positions
+                .entry(node.id.clone())
+                .or_insert(node.position);
+        }
+        self.graph_revision = self.graph_revision.wrapping_add(1);
+    }
+
+    /// Computes the cleanest relative script literal from `from_script` to `target_script`
+    /// that round-trips through both `hiraku_engine` and `resolve_relative_script`.
+    pub fn format_relative_script_target(from_script: &str, target_script: &str) -> String {
+        let from_dir: Vec<&str> = Path::new(from_script)
+            .parent()
+            .map(|p| {
+                p.components()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .collect()
+            })
+            .unwrap_or_default();
+        let target_clean = target_script.trim().trim_start_matches("./").trim_start_matches('/');
+        let target_no_ext = target_clean.strip_suffix(".hks").unwrap_or(target_clean);
+        let target_parts: Vec<&str> = target_no_ext
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if target_parts.is_empty() {
+            return String::new();
+        }
+        // Same directory or nested child directory: `@adv02` or `@ch01.adv01`
+        if target_parts.len() > from_dir.len()
+            && target_parts[..from_dir.len()] == from_dir[..]
+        {
+            return format!("@{}", target_parts[from_dir.len()..].join("."));
+        }
+        // Immediate parent directory (or sibling under immediate parent): `@super.entry`
+        if !from_dir.is_empty() {
+            let parent_dir = &from_dir[..from_dir.len() - 1];
+            if target_parts.len() == parent_dir.len() + 1
+                && target_parts[..parent_dir.len()] == parent_dir[..]
+            {
+                return format!("@super.{}", target_parts[parent_dir.len()]);
+            }
+        }
+        // Cross-tree jump: `@root.scripts.ch02.adv01`
+        format!("@root.{}", target_parts.join("."))
+    }
+
+    /// Appends a `story.goto(...)` or `story.call(...)` transition from `source_script` to
+    /// `target_script` purely in memory (with full Undo/Redo support).
+    pub fn connect_scripts(
+        &mut self,
+        source_script: &str,
+        target_script: &str,
+        is_call: bool,
+    ) -> bool {
+        if source_script == target_script
+            || !self.documents.contains_key(source_script)
+            || !self.documents.contains_key(target_script)
+        {
+            return false;
+        }
+        let rel_target = Self::format_relative_script_target(source_script, target_script);
+        let stmt_line = if is_call {
+            format!("story.call({rel_target})")
+        } else {
+            format!("story.goto({rel_target})")
+        };
+
+        let next_source = {
+            let Some(doc) = self.documents.get_mut(source_script) else {
+                return false;
+            };
+            doc.ensure_parsed();
+            // Avoid inserting an exact duplicate top-level transition to the same target.
+            let already_connected = doc.commands.iter().any(|cmd| {
+                cmd.indent == 0
+                    && matches!(
+                        &cmd.fields,
+                        CommandFields::Navigate {
+                            is_call: cmd_is_call,
+                            target,
+                            ..
+                        } if *cmd_is_call == is_call
+                            && resolve_relative_script(source_script, target) == target_script
+                    )
+            });
+            if already_connected {
+                self.log_info(format!(
+                    "{} already connects to {}",
+                    display_script_name(source_script),
+                    display_script_name(target_script)
+                ));
+                return false;
+            }
+            let mut out = doc.source.clone();
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&stmt_line);
+            out.push('\n');
+            out
+        };
+
+        if let Some(doc) = self.documents.get_mut(source_script) {
+            doc.apply_new_source(next_source);
+        }
+        self.refresh_script_cache(source_script);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        let kind_label = if is_call { "call" } else { "goto" };
+        self.log_info(format!(
+            "Connected {} -> {} ({kind_label})",
+            display_script_name(source_script),
+            display_script_name(target_script)
+        ));
+        self.bump_graph();
+        true
+    }
+
+    /// Removes a matching `story.goto(...)` or `story.call(...)` statement from `source_script`
+    /// targeting `target_script` (with full Undo/Redo support).
+    pub fn disconnect_scripts(
+        &mut self,
+        source_script: &str,
+        target_script: &str,
+        is_call: bool,
+    ) -> bool {
+        let next_source = {
+            let Some(doc) = self.documents.get_mut(source_script) else {
+                return false;
+            };
+            doc.ensure_parsed();
+            let Some(item) = doc.commands.iter().rev().find(|cmd| {
+                matches!(
+                    &cmd.fields,
+                    CommandFields::Navigate {
+                        is_call: cmd_is_call,
+                        target,
+                        ..
+                    } if *cmd_is_call == is_call
+                        && resolve_relative_script(source_script, target) == target_script
+                )
+            }) else {
+                return false;
+            };
+            delete_command(&doc.source, item)
+        };
+        let Some(next_source) = next_source else {
+            return false;
+        };
+        if let Some(doc) = self.documents.get_mut(source_script) {
+            doc.apply_new_source(next_source);
+            if self.active_tab.as_deref() == Some(source_script)
+                && let Some(sel) = self.selected_command
+                && sel >= doc.commands.len()
+            {
+                self.selected_command =
+                    (!doc.commands.is_empty()).then_some(doc.commands.len().saturating_sub(1));
+            }
+        }
+        self.refresh_script_cache(source_script);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info(format!(
+            "Disconnected {} -> {}",
+            display_script_name(source_script),
+            display_script_name(target_script)
+        ));
+        self.bump_graph();
+        true
+    }
+
+    /// Switches an existing `story.goto(...)` ↔ `story.call(...)` link in `source_script`.
+    pub fn switch_script_connection_kind(
+        &mut self,
+        source_script: &str,
+        target_script: &str,
+        from_is_call: bool,
+    ) -> bool {
+        let next_source = {
+            let Some(doc) = self.documents.get_mut(source_script) else {
+                return false;
+            };
+            doc.ensure_parsed();
+            let Some(item) = doc.commands.iter().rev().find(|cmd| {
+                matches!(
+                    &cmd.fields,
+                    CommandFields::Navigate {
+                        is_call: cmd_is_call,
+                        target,
+                        ..
+                    } if *cmd_is_call == from_is_call
+                        && resolve_relative_script(source_script, target) == target_script
+                )
+            }) else {
+                return false;
+            };
+            let CommandFields::Navigate { target, reset, .. } = &item.fields else {
+                return false;
+            };
+            apply_command_edit(
+                &doc.source,
+                item,
+                &CommandFields::Navigate {
+                    is_call: !from_is_call,
+                    target: target.clone(),
+                    reset: reset.clone(),
+                },
+            )
+        };
+        let Some(next_source) = next_source else {
+            return false;
+        };
+        if let Some(doc) = self.documents.get_mut(source_script) {
+            doc.apply_new_source(next_source);
+        }
+        self.refresh_script_cache(source_script);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        let new_label = if from_is_call { "goto" } else { "call" };
+        self.log_info(format!(
+            "Switched {} -> {} to {new_label}",
+            display_script_name(source_script),
+            display_script_name(target_script)
+        ));
+        self.bump_graph();
+        true
+    }
+
+    /// Sets (connects/reconnects) or clears (`None` -> `""`) the target of the exact
+    /// `story.goto(...)` / `story.call(...)` statement at `source_line` in `source_script`.
+    pub fn set_connection_target_at_line(
+        &mut self,
+        source_script: &str,
+        source_line: usize,
+        target_script: Option<&str>,
+    ) -> bool {
+        if let Some(target) = target_script
+            && (source_script == target || !self.documents.contains_key(target))
+        {
+            return false;
+        }
+        let next_source = {
+            let Some(doc) = self.documents.get_mut(source_script) else {
+                return false;
+            };
+            doc.ensure_parsed();
+            let Some(item) = doc.commands.iter().find(|cmd| {
+                cmd.line == source_line && matches!(&cmd.fields, CommandFields::Navigate { .. })
+            }) else {
+                return false;
+            };
+            let CommandFields::Navigate { is_call, reset, .. } = &item.fields else {
+                return false;
+            };
+            let new_target = match target_script {
+                Some(t) => Self::format_relative_script_target(source_script, t),
+                None => String::new(),
+            };
+            apply_command_edit(
+                &doc.source,
+                item,
+                &CommandFields::Navigate {
+                    is_call: *is_call,
+                    target: new_target,
+                    reset: reset.clone(),
+                },
+            )
+        };
+        let Some(next_source) = next_source else {
+            return false;
+        };
+        if let Some(doc) = self.documents.get_mut(source_script) {
+            doc.apply_new_source(next_source);
+        }
+        self.refresh_script_cache(source_script);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        match target_script {
+            Some(t) => self.log_info(format!(
+                "Connected {}:{} -> {}",
+                display_script_name(source_script),
+                source_line,
+                display_script_name(t)
+            )),
+            None => self.log_info(format!(
+                "Unlinked {}:{}",
+                display_script_name(source_script),
+                source_line
+            )),
+        }
+        self.bump_graph();
+        true
+    }
+
+    /// Switches `story.goto` <-> `story.call` at the exact `source_line` in `source_script`.
+    pub fn switch_connection_kind_at_line(
+        &mut self,
+        source_script: &str,
+        source_line: usize,
+    ) -> bool {
+        let next_source = {
+            let Some(doc) = self.documents.get_mut(source_script) else {
+                return false;
+            };
+            doc.ensure_parsed();
+            let Some(item) = doc.commands.iter().find(|cmd| {
+                cmd.line == source_line && matches!(&cmd.fields, CommandFields::Navigate { .. })
+            }) else {
+                return false;
+            };
+            let CommandFields::Navigate {
+                is_call,
+                target,
+                reset,
+            } = &item.fields
+            else {
+                return false;
+            };
+            apply_command_edit(
+                &doc.source,
+                item,
+                &CommandFields::Navigate {
+                    is_call: !*is_call,
+                    target: target.clone(),
+                    reset: reset.clone(),
+                },
+            )
+        };
+        let Some(next_source) = next_source else {
+            return false;
+        };
+        if let Some(doc) = self.documents.get_mut(source_script) {
+            doc.apply_new_source(next_source);
+        }
+        self.refresh_script_cache(source_script);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.bump_graph();
+        true
+    }
+
+    /// Deletes the `story.goto` / `story.call` statement at `source_line` in `source_script`.
+    pub fn delete_connection_at_line(&mut self, source_script: &str, source_line: usize) -> bool {
+        let next_source = {
+            let Some(doc) = self.documents.get_mut(source_script) else {
+                return false;
+            };
+            doc.ensure_parsed();
+            let Some(item) = doc.commands.iter().find(|cmd| {
+                cmd.line == source_line && matches!(&cmd.fields, CommandFields::Navigate { .. })
+            }) else {
+                return false;
+            };
+            delete_command(&doc.source, item)
+        };
+        let Some(next_source) = next_source else {
+            return false;
+        };
+        if let Some(doc) = self.documents.get_mut(source_script) {
+            doc.apply_new_source(next_source);
+            if self.active_tab.as_deref() == Some(source_script)
+                && let Some(sel) = self.selected_command
+                && sel >= doc.commands.len()
+            {
+                self.selected_command =
+                    (!doc.commands.is_empty()).then_some(doc.commands.len().saturating_sub(1));
+            }
+        }
+        self.refresh_script_cache(source_script);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info(format!(
+            "Removed navigation command at {}:{}",
+            display_script_name(source_script),
+            source_line
+        ));
+        self.bump_graph();
+        true
+    }
+
+    /// Returns the 1-based line number of the transition statement from `source_script` to `target_script`.
+    pub fn find_connection_line(
+        &mut self,
+        source_script: &str,
+        target_script: &str,
+        is_call: bool,
+    ) -> Option<usize> {
+        let doc = self.documents.get_mut(source_script)?;
+        doc.ensure_parsed();
+        doc.commands.iter().rev().find_map(|cmd| match &cmd.fields {
+            CommandFields::Navigate {
+                is_call: cmd_is_call,
+                target,
+                ..
+            } if *cmd_is_call == is_call
+                && resolve_relative_script(source_script, target) == target_script =>
+            {
+                Some(cmd.line)
+            }
+            _ => None,
+        })
+    }
+
+    /// Safely renames a script purely in memory and automatically rewrites all
+    /// `story.goto(...)` / `story.call(...)` references across the entire project.
+    pub fn rename_script(&mut self, old_path: &str, raw_new_name: &str) -> Result<String, String> {
+        if old_path == self.startup_script {
+            return Err("Cannot rename startup script".to_string());
+        }
+        if !self.documents.contains_key(old_path) {
+            return Err(format!("Script `{old_path}` does not exist"));
+        }
+        let stem = raw_new_name
+            .trim()
+            .trim_end_matches(".hks")
+            .trim_matches('/');
+        if !hiraku_script::project::is_valid_module_segment(stem)
+            || hiraku_script::project::RESERVED_MODULE_SEGMENTS.contains(&stem)
+            || (Path::new(old_path).parent().is_none_or(|p| p.as_os_str().is_empty())
+                && stem == "intrinsics")
+        {
+            return Err(format!(
+                "Invalid script name `{stem}` (must be a valid identifier and not reserved: root, super, self, id)"
+            ));
+        }
+        let parent = Path::new(old_path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let new_path = if parent.is_empty() {
+            format!("{stem}.hks")
+        } else {
+            format!("{parent}/{stem}.hks")
+        };
+        if new_path == old_path {
+            return Ok(new_path);
+        }
+        if self.documents.contains_key(&new_path) {
+            return Err(format!("`{new_path}` already exists"));
+        }
+
+        let updated_refs = self.rename_script_inner(old_path, &new_path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info(format!(
+            "Renamed {} -> {} ({updated_refs} ref(s) updated, unsaved)",
+            display_script_name(old_path),
+            display_script_name(&new_path)
+        ));
+        self.bump_graph();
+        Ok(new_path)
+    }
+
+    /// Safely renames a route folder (`scripts/<old>/` -> `scripts/<new>/`) purely in memory
+    /// and rewrites all cross-script `story.goto`/`story.call` references.
+    pub fn rename_folder(
+        &mut self,
+        old_folder: &str,
+        raw_new_folder: &str,
+    ) -> Result<usize, String> {
+        let new_folder = raw_new_folder.trim().trim_matches('/');
+        if !hiraku_script::project::is_valid_module_segment(new_folder)
+            || hiraku_script::project::RESERVED_MODULE_SEGMENTS.contains(&new_folder)
+        {
+            return Err(format!(
+                "Invalid folder name `{new_folder}` (must be a valid identifier and not reserved: root, super, self, id)"
+            ));
+        }
+        if new_folder == old_folder {
+            return Ok(0);
+        }
+        let old_prefix = format!("scripts/{old_folder}/");
+        let new_prefix = format!("scripts/{new_folder}/");
+        let pairs: Vec<(String, String)> = self
+            .documents
+            .keys()
+            .filter(|p| p.starts_with(&old_prefix) && p.as_str() != self.startup_script)
+            .map(|old_p| {
+                let tail = old_p.strip_prefix(&old_prefix).unwrap_or(old_p);
+                (old_p.clone(), format!("{new_prefix}{tail}"))
+            })
+            .collect();
+        if pairs.is_empty() {
+            return Err(format!("Folder `{old_folder}` has no scripts"));
+        }
+        for (_, new_p) in &pairs {
+            if self.documents.contains_key(new_p) {
+                return Err(format!("Target `{new_p}` already exists"));
+            }
+        }
+
+        let mut total_refs = 0usize;
+        for (old_p, new_p) in &pairs {
+            total_refs += self.rename_script_inner(old_p, new_p);
+        }
+        let old_folder_id = format!("folder:{old_folder}");
+        let new_folder_id = format!("folder:{new_folder}");
+        if let Some(pos) = self.node_positions.remove(&old_folder_id) {
+            self.node_positions.insert(new_folder_id.clone(), pos);
+        }
+        for map in self.scoped_positions.values_mut() {
+            if let Some(pos) = map.remove(&old_folder_id) {
+                map.insert(new_folder_id.clone(), pos);
+            }
+        }
+        if let Some(folder_scope_map) = self.scoped_positions.remove(&old_folder_id) {
+            self.scoped_positions.insert(new_folder_id.clone(), folder_scope_map);
+        }
+        if matches!(&self.graph_scope, GraphScope::Folder(f) if f == old_folder) {
+            self.graph_scope = GraphScope::Folder(new_folder.to_string());
+        }
+        if self.selected_graph_node.as_deref() == Some(old_folder_id.as_str()) {
+            self.selected_graph_node = Some(new_folder_id);
+        }
+        self.metadata_dirty = true;
+        self.session_dirty = true;
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info(format!(
+            "Renamed folder `{old_folder}` -> `{new_folder}` ({} script(s), {total_refs} ref(s) updated, unsaved)",
+            pairs.len()
+        ));
+        self.bump_graph();
+        Ok(pairs.len())
+    }
+
+    fn rename_script_inner(&mut self, old_path: &str, new_path: &str) -> usize {
+        let Some(mut doc) = self.documents.remove(old_path) else {
+            return 0;
+        };
+        self.graph_cache.remove(old_path);
+        if self.root.join(old_path).is_file() {
+            self.pending_deletes.insert(old_path.to_string());
+        }
+        self.pending_deletes.remove(new_path);
+
+        doc.path = new_path.to_string();
+        doc.dirty = true;
+        self.documents.insert(new_path.to_string(), doc);
+        self.refresh_script_cache(new_path);
+
+        // Migrate tabs, scope, selection, and saved node positions.
+        for tab in &mut self.open_tabs {
+            if tab == old_path {
+                *tab = new_path.to_string();
+            }
+        }
+        if self.active_tab.as_deref() == Some(old_path) {
+            self.active_tab = Some(new_path.to_string());
+        }
+        if matches!(&self.graph_scope, GraphScope::Script(p) if p == old_path) {
+            self.graph_scope = GraphScope::Script(new_path.to_string());
+        }
+        let old_id = format!("script:{old_path}");
+        let new_id = format!("script:{new_path}");
+        if let Some(pos) = self.node_positions.remove(&old_id) {
+            self.node_positions.insert(new_id.clone(), pos);
+        }
+        for scope_map in self.scoped_positions.values_mut() {
+            if let Some(pos) = scope_map.remove(&old_id) {
+                scope_map.insert(new_id.clone(), pos);
+            }
+        }
+        if let Some(cfg_pos) = self.scoped_positions.remove(&old_id) {
+            self.scoped_positions.insert(new_id.clone(), cfg_pos);
+        }
+        if self.selected_graph_node.as_deref() == Some(old_id.as_str()) {
+            self.selected_graph_node = Some(new_id);
+        } else if self.selected_graph_node.as_deref() == Some(old_path) {
+            self.selected_graph_node = Some(new_path.to_string());
+        }
+        self.metadata_dirty = true;
+        self.session_dirty = true;
+
+        // Rewrite all `story.goto(...)` and `story.call(...)` references across the project.
+        let candidate_paths: Vec<String> = self
+            .documents
+            .iter()
+            .filter(|(_, d)| d.source.contains("story.goto") || d.source.contains("story.call"))
+            .map(|(p, _)| p.clone())
+            .collect();
+        let mut updated_refs = 0usize;
+        for src_path in candidate_paths {
+            let new_source_opt = self.documents.get(&src_path).and_then(|d| {
+                let (rewritten, count) =
+                    rewrite_script_nav_targets(&src_path, &d.source, old_path, new_path);
+                if count > 0 {
+                    Some((rewritten, count))
+                } else {
+                    None
+                }
+            });
+            if let Some((rewritten, count)) = new_source_opt {
+                if let Some(d) = self.documents.get_mut(&src_path) {
+                    d.apply_new_source(rewritten);
+                }
+                self.refresh_script_cache(&src_path);
+                updated_refs += count;
+            }
+        }
+        updated_refs
+    }
+
+    /// Toggles `// ` comment prefix on the currently selected command line (Cmd+/).
+    pub fn toggle_comment_selected_command(&mut self) -> bool {
+        let Some(path) = self.active_tab.clone() else {
+            return false;
+        };
+        let Some(sel) = self.selected_command else {
+            return false;
+        };
+        let next_source = {
+            let Some(doc) = self.documents.get(&path) else {
+                return false;
+            };
+            let Some(item) = doc.commands.get(sel) else {
+                return false;
+            };
+            let line_start = doc.source[..item.span.start]
+                .rfind('\n')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let line_end = doc.source[item.span.end..]
+                .find('\n')
+                .map(|off| item.span.end + off)
+                .unwrap_or(doc.source.len());
+            let line_slice = &doc.source[line_start..line_end];
+            // Only toggle single-line commands safely.
+            if line_slice.contains('\n') {
+                return false;
+            }
+            let indent_len = line_slice.len() - line_slice.trim_start().len();
+            let indent = &line_slice[..indent_len];
+            let body = &line_slice[indent_len..];
+            let toggled = if let Some(uncommented) = body.strip_prefix("// ") {
+                format!("{indent}{uncommented}")
+            } else if let Some(uncommented) = body.strip_prefix("//") {
+                format!("{indent}{uncommented}")
+            } else {
+                format!("{indent}// {body}")
+            };
+            let mut out = String::with_capacity(doc.source.len() + 4);
+            out.push_str(&doc.source[..line_start]);
+            out.push_str(&toggled);
+            out.push_str(&doc.source[line_end..]);
+            out
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            let max_idx = doc.commands.len().saturating_sub(1);
+            self.selected_command = (!doc.commands.is_empty()).then_some(sel.min(max_idx));
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.bump();
+        true
+    }
+
+    pub fn auto_layout_graph(&mut self) {
+        let key = scope_key(&self.graph_scope);
+        self.scoped_positions.remove(&key);
+        if self.graph_scope == GraphScope::Root {
+            compute_auto_layout(&mut self.graph, &self.startup_script);
+            self.node_positions.clear();
+            for node in &self.graph.nodes {
+                self.node_positions.insert(node.id.clone(), node.position);
+            }
+        }
+        self.metadata_dirty = true;
+        self.mark_draft_dirty();
+        self.log_info("Auto-arranged Story Graph");
+        self.bump_graph();
+    }
+}
+
+fn rewrite_script_nav_targets(
+    src_path: &str,
+    source: &str,
+    old_target: &str,
+    new_target: &str,
+) -> (String, usize) {
+    let mut out = String::with_capacity(source.len() + 32);
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+    let bytes = source.as_bytes();
+    while cursor < bytes.len() {
+        let rest = &source[cursor..];
+        let next_goto = rest.find("story.goto");
+        let next_call = rest.find("story.call");
+        let rel_hit = match (next_goto, next_call) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let Some(off) = rel_hit else {
+            out.push_str(rest);
+            break;
+        };
+        let call_pos = cursor + off;
+        let after_fn = call_pos + 10; // len("story.goto") == len("story.call") == 10
+        out.push_str(&source[cursor..after_fn]);
+        cursor = after_fn;
+
+        // Parse optional whitespace, `(`, optional whitespace, `"<literal>"`.
+        let tail = &source[cursor..];
+        let ws1 = tail.len() - tail.trim_start().len();
+        let tail_after_ws1 = &tail[ws1..];
+        if let Some(after_paren) = tail_after_ws1.strip_prefix('(') {
+            let ws2 = after_paren.len() - after_paren.trim_start().len();
+            let after_ws2 = &after_paren[ws2..];
+            if after_ws2.starts_with('@') {
+                let end_at = after_ws2
+                    .bytes()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, b)| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.'))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(after_ws2.len());
+                let lit = &after_ws2[..end_at];
+                if resolve_relative_script(src_path, lit) == old_target {
+                    let replacement =
+                        EditorProject::format_relative_script_target(src_path, new_target);
+                    let lit_start_in_tail = ws1 + 1 + ws2;
+                    let lit_end_in_tail = lit_start_in_tail + end_at;
+                    out.push_str(&tail[..lit_start_in_tail]);
+                    out.push_str(&replacement);
+                    cursor += lit_end_in_tail;
+                    count += 1;
+                    continue;
+                }
+            } else if let Some(after_quote) = after_ws2.strip_prefix('"')
+                && let Some(end_q) = after_quote.find('"')
+            {
+                let lit = &after_quote[..end_q];
+                if resolve_relative_script(src_path, lit) == old_target {
+                    let replacement =
+                        EditorProject::format_relative_script_target(src_path, new_target);
+                    let quote_start_in_tail = ws1 + 1 + ws2;
+                    let quote_end_in_tail = quote_start_in_tail + 1 + end_q + 1;
+                    out.push_str(&tail[..quote_start_in_tail]);
+                    out.push_str(&replacement);
+                    cursor += quote_end_in_tail;
+                    count += 1;
+                    continue;
+                }
+            }
+        }
+    }
+    (out, count)
+}
+
+fn byte_offset_to_line_col(source: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(source.len());
+    let prefix = &source[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let col = prefix
+        .rsplit_once('\n')
+        .map_or(prefix.chars().count(), |(_, tail)| tail.chars().count())
+        + 1;
+    (line, col)
+}
+
+fn collect_project_files(
+    root: &Path,
+    dir: &Path,
+    docs: &mut BTreeMap<String, ScriptDocument>,
+    assets: &mut AssetCatalogIndex,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if name.starts_with('.') || name == "target" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_project_files(root, &path, docs, assets);
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+
+        if rel_str.ends_with(".hks") {
+            if let Ok(source) = fs::read_to_string(&path) {
+                if super::graph::is_ui_script_source(&source) {
+                    assets.ui_scripts.push(rel_str.clone());
+                }
+                docs.insert(
+                    rel_str.clone(),
+                    ScriptDocument::from_source_lazy(rel_str, source, false),
+                );
+            }
+        } else if rel_str.ends_with(".texture.hson") {
+            assets.textures.push(rel_str);
+        } else if rel_str.ends_with(".char.hson") {
+            assets.characters.push(rel_str);
+        } else if rel_str.ends_with(".ogg")
+            || rel_str.ends_with(".wav")
+            || rel_str.ends_with(".flac")
+            || rel_str.ends_with(".mp3")
+            || rel_str.ends_with(".opus")
+        {
+            assets.audio.push(rel_str);
+        } else if rel_str.ends_with(".ttf")
+            || rel_str.ends_with(".otf")
+            || rel_str.ends_with(".ttc")
+        {
+            assets.fonts.push(rel_str);
+        }
+    }
+}
+
+fn collect_project_assets_only(root: &Path, dir: &Path, assets: &mut AssetCatalogIndex) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if name.starts_with('.') || name == "target" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_project_assets_only(root, &path, assets);
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+
+        if rel_str.ends_with(".hks") {
+            if let Ok(source) = fs::read_to_string(&path)
+                && super::graph::is_ui_script_source(&source)
+            {
+                assets.ui_scripts.push(rel_str);
+            }
+        } else if rel_str.ends_with(".texture.hson") {
+            assets.textures.push(rel_str);
+        } else if rel_str.ends_with(".char.hson") {
+            assets.characters.push(rel_str);
+        } else if rel_str.ends_with(".ogg")
+            || rel_str.ends_with(".wav")
+            || rel_str.ends_with(".flac")
+            || rel_str.ends_with(".mp3")
+            || rel_str.ends_with(".opus")
+        {
+            assets.audio.push(rel_str);
+        } else if rel_str.ends_with(".ttf")
+            || rel_str.ends_with(".otf")
+            || rel_str.ends_with(".ttc")
+        {
+            assets.fonts.push(rel_str);
+        }
+    }
+}
+
+fn validate_character_pose_diag(
+    assets: &AssetCatalogIndex,
+    preview_catalog: Option<&hiraku_engine::authoring::AuthoringPreviewCatalog>,
+    path: &str,
+    line: usize,
+    char_id: &str,
+    pose_name: &str,
+    out: &mut Vec<EditorDiagnostic>,
+) {
+    if let Some(catalog) = preview_catalog {
+        if let Err(err) = catalog.compose_character(char_id, &[pose_name.to_string()]) {
+            out.push(EditorDiagnostic {
+                path: path.to_string(),
+                line: Some(line),
+                column: None,
+                message: err,
+            });
+        }
+        return;
+    }
+    if let Some(ch) = assets
+        .engine_catalog
+        .characters
+        .iter()
+        .find(|c| c.id == char_id)
+        && !ch.poses.iter().any(|p| p == pose_name)
+    {
+        out.push(EditorDiagnostic {
+            path: path.to_string(),
+            line: Some(line),
+            column: None,
+            message: format!("character `{char_id}` has no pose named `{pose_name}`"),
+        });
+    }
+}
+
+fn collect_actor_bindings_from_source(source: &str, out: &mut BTreeMap<String, String>) {
+    if !source.contains("char(") {
+        return;
+    }
+    let Ok(program) = hiraku_script::parse_program(source) else {
+        return;
+    };
+    collect_actor_bindings_from_stmts(&program.statements, out);
+}
+
+fn collect_actor_bindings_from_stmts(
+    stmts: &[hiraku_script::ast::Stmt],
+    out: &mut BTreeMap<String, String>,
+) {
+    use hiraku_script::ast::{ExprKind, Stmt};
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                if let Some(char_id) = extract_char_call_id(value) {
+                    out.insert(name.clone(), char_id);
+                }
+            }
+            Stmt::Global {
+                name,
+                value: Some(value),
+                ..
+            } => {
+                if let Some(char_id) = extract_char_call_id(value) {
+                    out.insert(name.clone(), char_id);
+                }
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_actor_bindings_from_stmts(&then_block.statements, out);
+                if let Some(eb) = else_block {
+                    collect_actor_bindings_from_stmts(&eb.statements, out);
+                }
+            }
+            Stmt::While { body, .. } => {
+                collect_actor_bindings_from_stmts(&body.statements, out);
+            }
+            Stmt::Expr(expr) => match &expr.kind {
+                ExprKind::Call {
+                    trailing_block: Some(block),
+                    ..
+                }
+                | ExprKind::Block(block) => {
+                    collect_actor_bindings_from_stmts(&block.statements, out);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn extract_char_call_id(expr: &hiraku_script::ast::Expr) -> Option<String> {
+    use hiraku_script::ast::ExprKind;
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::Call {
+                callee, arguments, ..
+            } => match &callee.kind {
+                ExprKind::Ident(name) if name == "char" => {
+                    if let Some(arg) = arguments.first()
+                        && let ExprKind::String { value, .. } = &arg.value.kind
+                        && !value.trim().is_empty()
+                    {
+                        return Some(value.trim().to_string());
+                    }
+                    return None;
+                }
+                ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => {
+                    cur = object;
+                }
+                _ => return None,
+            },
+            ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => {
+                cur = object;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn extract_pose_calls_from_source(
+    source: &str,
+    local_bindings: &BTreeMap<String, String>,
+    global_bindings: &BTreeMap<String, String>,
+) -> Vec<(usize, String, String)> {
+    let Ok(program) = hiraku_script::parse_program(source) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_pose_calls_from_stmts(
+        source,
+        &program.statements,
+        local_bindings,
+        global_bindings,
+        &mut out,
+    );
+    out
+}
+
+fn collect_pose_calls_from_stmts(
+    source: &str,
+    stmts: &[hiraku_script::ast::Stmt],
+    local_bindings: &BTreeMap<String, String>,
+    global_bindings: &BTreeMap<String, String>,
+    out: &mut Vec<(usize, String, String)>,
+) {
+    use hiraku_script::ast::Stmt;
+    for stmt in stmts {
+        match stmt {
+            Stmt::Expr(expr) => {
+                collect_pose_calls_from_expr(source, expr, local_bindings, global_bindings, out);
+            }
+            Stmt::Let { value, .. } => {
+                collect_pose_calls_from_expr(source, value, local_bindings, global_bindings, out);
+            }
+            Stmt::Global {
+                value: Some(value), ..
+            } => {
+                collect_pose_calls_from_expr(source, value, local_bindings, global_bindings, out);
+            }
+            Stmt::Assign { value, .. } => {
+                collect_pose_calls_from_expr(source, value, local_bindings, global_bindings, out);
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_pose_calls_from_stmts(
+                    source,
+                    &then_block.statements,
+                    local_bindings,
+                    global_bindings,
+                    out,
+                );
+                if let Some(eb) = else_block {
+                    collect_pose_calls_from_stmts(
+                        source,
+                        &eb.statements,
+                        local_bindings,
+                        global_bindings,
+                        out,
+                    );
+                }
+            }
+            Stmt::While { body, .. } => {
+                collect_pose_calls_from_stmts(
+                    source,
+                    &body.statements,
+                    local_bindings,
+                    global_bindings,
+                    out,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_pose_calls_from_expr(
+    source: &str,
+    expr: &hiraku_script::ast::Expr,
+    local_bindings: &BTreeMap<String, String>,
+    global_bindings: &BTreeMap<String, String>,
+    out: &mut Vec<(usize, String, String)>,
+) {
+    use hiraku_script::ast::ExprKind;
+    match &expr.kind {
+        ExprKind::Call {
+            callee,
+            arguments,
+            trailing_block,
+            ..
+        } => {
+            if let ExprKind::Member { object, name } = &callee.kind {
+                if name == "pose"
+                    && let Some(arg) = arguments.first()
+                    && let ExprKind::String { value: pose, .. } = &arg.value.kind
+                    && !pose.trim().is_empty()
+                    && let Some(char_id) =
+                        resolve_expr_actor_id(object, local_bindings, global_bindings)
+                {
+                    let (line, _) = byte_offset_to_line_col(source, arg.value.span.start);
+                    out.push((line, char_id, pose.trim().to_string()));
+                }
+                collect_pose_calls_from_expr(source, object, local_bindings, global_bindings, out);
+            } else {
+                collect_pose_calls_from_expr(source, callee, local_bindings, global_bindings, out);
+            }
+            for arg in arguments {
+                collect_pose_calls_from_expr(
+                    source,
+                    &arg.value,
+                    local_bindings,
+                    global_bindings,
+                    out,
+                );
+            }
+            if let Some(block) = trailing_block {
+                collect_pose_calls_from_stmts(
+                    source,
+                    &block.statements,
+                    local_bindings,
+                    global_bindings,
+                    out,
+                );
+            }
+        }
+        ExprKind::Block(block) => {
+            collect_pose_calls_from_stmts(
+                source,
+                &block.statements,
+                local_bindings,
+                global_bindings,
+                out,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn resolve_expr_actor_id(
+    expr: &hiraku_script::ast::Expr,
+    local_bindings: &BTreeMap<String, String>,
+    global_bindings: &BTreeMap<String, String>,
+) -> Option<String> {
+    use hiraku_script::ast::ExprKind;
+    if let Some(id) = extract_char_call_id(expr) {
+        return Some(id);
+    }
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::Ident(var_name) => {
+                return local_bindings
+                    .get(var_name)
+                    .or_else(|| global_bindings.get(var_name))
+                    .cloned();
+            }
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => {
+                    cur = object;
+                }
+                _ => return None,
+            },
+            ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => {
+                cur = object;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn extract_ui_set_choice_target(source: &str) -> Option<String> {
+    let parsed = hiraku_script::parse_program(source).ok()?;
+    for stmt in &parsed.statements {
+        if let hiraku_script::ast::Stmt::Expr(expr) = stmt
+            && let Some(target) = find_ui_set_choice_in_expr(expr)
+        {
+            return Some(target);
+        }
+    }
+    None
+}
+
+fn find_ui_set_choice_in_expr(expr: &hiraku_script::ast::Expr) -> Option<String> {
+    use hiraku_script::ast::ExprKind;
+    if let ExprKind::Call {
+        callee, arguments, ..
+    } = &expr.kind
+        && let ExprKind::Member { object, name } = &callee.kind
+        && matches!(&object.kind, ExprKind::Ident(n) if n == "ui")
+        && name == "set"
+        && arguments.len() == 2
+        && let ExprKind::Symbol(role) = &arguments[0].value.kind
+        && role == "choice"
+    {
+        if let Some((anchor, segments)) = super::graph::flatten_at_module_ref(&arguments[1].value)
+            && segments.len() >= 2
+        {
+            // Drop the trailing exported function name (e.g. `@ui.choice.choice` -> `@ui.choice`)
+            let mut out = String::from("@");
+            match anchor {
+                hiraku_script::ast::ModuleAnchor::Local => {}
+                hiraku_script::ast::ModuleAnchor::Root => out.push_str("root."),
+                hiraku_script::ast::ModuleAnchor::Super => out.push_str("super."),
+            }
+            out.push_str(&segments[..segments.len() - 1].join("."));
+            return Some(out);
+        }
+        if let ExprKind::String { value: path, .. } = &arguments[1].value.kind {
+            return Some(path.clone());
+        }
+    }
+    None
+}
+
+/// Parses `choiceOptions { index: Int, label: String, <name>: <Type> -> ... }` from a choice UI source.
+/// Returns `Some((name, type_name))` when a 3rd parameter is declared, or `None` for 2-param UIs.
+fn parse_choice_options_third_param(source: &str) -> Option<(String, String)> {
+    let idx = source.find("choiceOptions")?;
+    let rest = &source[idx + "choiceOptions".len()..];
+    let brace = rest.find('{')?;
+    let after_brace = &rest[brace + 1..];
+    let arrow = after_brace.find("->")?;
+    let header = after_brace[..arrow].trim();
+    if header.contains('\n') && header.contains('}') {
+        return None;
+    }
+    let params: Vec<&str> = header
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let third = params.get(2)?;
+    let (name, ty) = match third.split_once(':') {
+        Some((n, t)) => (n.trim().to_string(), t.trim().to_string()),
+        None => (third.trim().to_string(), "Value".to_string()),
+    };
+    (!name.is_empty()).then_some((name, ty))
+}
+
+fn unquote_hks_literal(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                other => out.push(other),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_demo_project_and_passes_engine_diagnostics() {
+        let demo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo_project");
+        let mut project = EditorProject::load_directory(&demo_dir);
+        assert_eq!(project.root, canonicalize_clean(&demo_dir.join("project")));
+        assert!(project.documents.contains_key("startup.hks"));
+        assert!(project.documents.contains_key("scripts/entry.hks"));
+        assert!(project.graph.nodes.len() >= 5);
+        project.run_diagnostics();
+        assert!(
+            project.diagnostics.is_empty(),
+            "demo_project diagnostics: {:?}",
+            project.diagnostics
+        );
+        hiraku_engine::validate_configured_story_project(
+            &project.root,
+            "settings.hson",
+            "startup.hks",
+        )
+        .expect("demo_project/project should pass full hiraku_engine validation");
+    }
+
+    #[test]
+    fn edit_command_updates_graph_and_supports_undo_redo() {
+        let demo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo_project");
+        let mut project = EditorProject::load_directory(&demo_dir);
+        project.open_script("scripts/entry.hks");
+        let orig = project.active_doc().unwrap().source.clone();
+
+        project.insert_command(NewCommandPreset::Dialogue);
+        assert!(project.has_dirty_documents());
+        assert_ne!(project.active_doc().unwrap().source, orig);
+
+        assert!(project.undo_active());
+        assert_eq!(project.active_doc().unwrap().source, orig);
+        assert!(!project.has_dirty_documents());
+
+        assert!(project.redo_active());
+        assert!(project.has_dirty_documents());
+    }
+
+    #[test]
+    fn scaffolded_workspace_validates_with_engine_and_persists_node_positions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_editor_scaffold_engine_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let ws_root =
+            super::super::workspace::scaffold_new_project(&tmp, "Moonlit Tale", (1920, 1080))
+                .expect("scaffold project");
+        let mut project = EditorProject::load_directory(&ws_root);
+        assert_eq!(project.workspace_root, ws_root);
+        assert_eq!(project.root, ws_root.join("project"));
+        assert_eq!(project.name, "Moonlit Tale");
+        assert_eq!(project.canvas_size, (1920, 1080));
+
+        project.run_diagnostics();
+        assert!(
+            project.diagnostics.is_empty(),
+            "scaffolded project diagnostics: {:?}",
+            project.diagnostics
+        );
+        hiraku_engine::validate_configured_story_project(
+            &project.root,
+            "settings.hson",
+            "startup.hks",
+        )
+        .expect("scaffolded project/ should pass full hiraku_engine validation");
+
+        // Drag a node in Root scope and one in Script scope, then persist & reload.
+        project.set_node_position("script:startup.hks".into(), Vec2::new(412.0, 228.0));
+        project.enter_script_scope("scripts/entry.hks".into());
+        project.set_node_position("block:0".into(), Vec2::new(64.0, 96.0));
+        project.persist_metadata_and_session(360.0, 320.0, 0.45);
+
+        let reloaded = EditorProject::load_directory(&ws_root);
+        assert_eq!(
+            reloaded.node_positions.get("script:startup.hks").copied(),
+            Some(Vec2::new(412.0, 228.0))
+        );
+        assert_eq!(
+            reloaded.graph_scope,
+            GraphScope::Script("scripts/entry.hks".into())
+        );
+        assert_eq!(
+            reloaded
+                .positions_for_scope(&GraphScope::Script("scripts/entry.hks".into()))
+                .and_then(|m| m.get("block:0").copied()),
+            Some(Vec2::new(64.0, 96.0))
+        );
+        assert_eq!(reloaded.initial_session.left_width, 360.0);
+
+        // Create script purely in memory, verify `project/` stays untouched until Save,
+        // verify `temp/drafts/` crash recovery roundtrips, then save and defer-delete cleanly.
+        let mut p2 = EditorProject::load_directory(&ws_root);
+        let created = p2.create_new_script_at(None, Some(Vec2::new(777.0, 333.0)));
+        assert!(
+            !p2.root.join(&created).exists(),
+            "new script must stay in memory until explicit Save"
+        );
+        assert!(p2.has_unsaved_changes());
+        assert_eq!(
+            p2.node_positions.get(&format!("script:{created}")).copied(),
+            Some(Vec2::new(777.0, 333.0))
+        );
+
+        // Simulate debounced async write to `temp/drafts/` and reload recovery.
+        let snap = p2.build_draft_snapshot();
+        crate::model::save_draft_snapshot(&p2.structure.drafts_dir(), &snap)
+            .expect("draft snapshot should persist under temp/drafts/");
+        let mut recovered = EditorProject::load_directory(&ws_root);
+        assert!(recovered.pending_recovery_drafts.is_some());
+        assert!(recovered.apply_recovered_drafts() >= 1);
+        assert!(recovered.documents.contains_key(&created));
+
+        // Explicit Save flushes to `project/` and clears `temp/drafts/`.
+        recovered.save_all_dirty().expect("save should flush to project/");
+        assert!(recovered.root.join(&created).is_file());
+        assert!(!recovered.has_unsaved_changes());
+        assert!(crate::model::load_draft_snapshot(&recovered.structure.drafts_dir()).is_none());
+
+        // Deferred delete keeps `project/` intact until explicit Save; startup stays protected.
+        assert!(!recovered.delete_script("startup.hks"), "startup script must be protected");
+        assert!(recovered.delete_script(&created));
+        assert!(!recovered.documents.contains_key(&created));
+        assert!(
+            recovered.root.join(&created).is_file(),
+            "deletion must remain pending until explicit Save"
+        );
+        recovered.save_all_dirty().expect("save should execute pending deletes");
+        assert!(!recovered.root.join(&created).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wire_authoring_and_safe_rename_rewrite_references_and_support_undo() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_editor_wire_rename_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws_root = crate::model::scaffold_new_project(&tmp, "WireTest", (1920, 1080))
+            .expect("scaffold should succeed");
+        let mut project = EditorProject::load_directory(&ws_root);
+
+        // Create two in-memory scripts and connect them via Goto -> Switch to Call -> Rename -> Disconnect.
+        let s1 = project.create_new_script_at(None, Some(Vec2::new(300.0, 100.0)));
+        let s2 = project.create_new_script_at(None, Some(Vec2::new(620.0, 100.0)));
+        assert!(project.connect_scripts(&s1, &s2, false));
+        assert!(project.documents[&s1].source.contains("story.goto(@scene_2)"));
+        assert!(project.graph.edges.iter().any(|e| {
+            e.source_node_id == format!("script:{s1}")
+                && e.target_node_id == format!("script:{s2}")
+                && !e.is_call
+        }));
+
+        assert!(project.switch_script_connection_kind(&s1, &s2, false));
+        assert!(project.documents[&s1].source.contains("story.call(@scene_2)"));
+        assert!(project.graph.edges.iter().any(|e| {
+            e.source_node_id == format!("script:{s1}")
+                && e.target_node_id == format!("script:{s2}")
+                && e.is_call
+        }));
+
+        // Safe rename must rewrite `story.call(@scene_2)` -> `story.call(@climax)` automatically.
+        let renamed = project
+            .rename_script(&s2, "climax")
+            .expect("rename should succeed");
+        assert_eq!(renamed, "scripts/climax.hks");
+        assert!(project.documents[&s1].source.contains("story.call(@climax)"));
+        assert!(project.graph.edges.iter().any(|e| {
+            e.source_node_id == format!("script:{s1}")
+                && e.target_node_id == "script:scripts/climax.hks"
+                && e.is_call
+        }));
+
+        // Reserved module segment names must be rejected cleanly on rename.
+        assert!(project.rename_script(&renamed, "root").is_err());
+        assert!(project.rename_script(&renamed, "super").is_err());
+        assert!(project.rename_script(&renamed, "bad-name").is_err());
+
+        // Disconnect removes the call statement cleanly and updates graph edges.
+        assert!(project.disconnect_scripts(&s1, &renamed, true));
+        assert!(!project.documents[&s1].source.contains("climax"));
+
+        // Comment toggle comments & uncomments selected command cleanly.
+        project.open_script(&s1);
+        project.select_command(Some(0));
+        assert!(project.toggle_comment_selected_command());
+        assert!(project.toggle_comment_selected_command());
+
+        // `project/` must still be completely untouched until explicit Save.
+        assert!(!project.root.join(&s1).exists());
+        assert!(!project.root.join(&renamed).exists());
+        project.save_all_dirty().expect("save should succeed");
+        assert!(project.root.join(&s1).is_file());
+        assert!(project.root.join(&renamed).is_file());
+
+        // Regression test: creating a new script inside Root or Folder scope must NEVER move existing nodes.
+        let before_root: BTreeMap<String, Vec2> = project
+            .graph
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.position))
+            .collect();
+        let _s3 = project.create_new_script_at(None, Some(Vec2::new(980.0, 420.0)));
+        for (id, prev_pos) in &before_root {
+            let now_pos = project.graph.node(id).map(|n| n.position);
+            assert_eq!(
+                now_pos,
+                Some(*prev_pos),
+                "existing root node `{id}` must not move when creating a new script"
+            );
+        }
+
+        // Folder scope: create folder with 2 scripts, enter folder, snapshot positions, then add 3rd script.
+        let f1 = project.create_new_script_at(Some("route_x"), None);
+        let f2 = project.create_new_script_at(Some("route_x"), None);
+        assert!(project.connect_scripts(&f1, &f2, false));
+        project.enter_folder_scope("route_x".to_string());
+        // Clear any pre-existing folder positions to reproduce entering an untouched folder.
+        project.scoped_positions.remove("folder:route_x");
+        let before_folder_graph = build_folder_subgraph_cached(
+            |p| project.documents.get(p).map(|d| d.source.as_str()),
+            &project.graph_cache,
+            "route_x",
+            &project.startup_script,
+            &project.script_may_return,
+            project.positions_for_scope(&project.graph_scope),
+        );
+        let before_folder: BTreeMap<String, Vec2> = before_folder_graph
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.position))
+            .collect();
+        let f3 = project.create_new_script_at(Some("route_x"), Some(Vec2::new(820.0, 260.0)));
+        let after_folder_graph = build_folder_subgraph_cached(
+            |p| project.documents.get(p).map(|d| d.source.as_str()),
+            &project.graph_cache,
+            "route_x",
+            &project.startup_script,
+            &project.script_may_return,
+            project.positions_for_scope(&project.graph_scope),
+        );
+        for (id, prev_pos) in &before_folder {
+            assert_eq!(
+                after_folder_graph.node(id).map(|n| n.position),
+                Some(*prev_pos),
+                "existing folder node `{id}` must stay stationary when adding `{f3}`"
+            );
+        }
+        assert_eq!(
+            after_folder_graph
+                .node(&format!("script:{f3}"))
+                .map(|n| n.position),
+            Some(Vec2::new(820.0, 260.0))
+        );
+
+        // Unconnected Goto & Call ports from Command List can coexist, bind by line, and unlink cleanly.
+        project.open_script(&f3);
+        project.insert_command(NewCommandPreset::Navigate);
+        project.insert_command(NewCommandPreset::Call);
+        let f3_graph = build_folder_subgraph_cached(
+            |p| project.documents.get(p).map(|d| d.source.as_str()),
+            &project.graph_cache,
+            "route_x",
+            &project.startup_script,
+            &project.script_may_return,
+            project.positions_for_scope(&project.graph_scope),
+        );
+        let f3_node = f3_graph
+            .node(&format!("script:{f3}"))
+            .expect("f3 node should exist");
+        let unconnected: Vec<_> = f3_node
+            .outgoing_ports
+            .iter()
+            .filter(|p| p.is_unconnected)
+            .collect();
+        assert_eq!(unconnected.len(), 2, "both Goto and Call must appear as unconnected ports");
+        let goto_line = unconnected.iter().find(|p| !p.is_call).unwrap().source_line;
+        let call_line = unconnected.iter().find(|p| p.is_call).unwrap().source_line;
+        assert!(project.set_connection_target_at_line(&f3, goto_line, Some(&f1)));
+        assert!(project.set_connection_target_at_line(&f3, call_line, Some(&f2)));
+        assert!(project.documents[&f3].source.contains("story.goto(@scene_1)"));
+        assert!(project.documents[&f3].source.contains("story.call(@scene_2)"));
+        assert!(project.set_connection_target_at_line(&f3, goto_line, None));
+        assert!(project.documents[&f3].source.contains("story.goto(\"\")"));
+        // Reconnect before validating the whole project with `hiraku_engine`,
+        // since `story.goto` requires a `Module` target (`@scene_1`), not `""`.
+        assert!(project.set_connection_target_at_line(&f3, goto_line, Some(&f1)));
+        assert!(project.documents[&f3].source.contains("story.goto(@scene_1)"));
+
+        // Regression test: in-memory VfsOverlay validates both `startup.hks` and newly created
+        // unsaved folder/scripts directly in `hiraku_engine` with zero temp disk staging or symlinks.
+        let unsaved_folder_script =
+            project.create_new_folder_script_at(Some(Vec2::new(500.0, 500.0)));
+        assert!(!project.root.join(&unsaved_folder_script).exists());
+        let orig_startup = fs::read_to_string(project.root.join("startup.hks")).unwrap();
+        hiraku_engine::validate_configured_story_project_with_overlay(
+            &project.root,
+            "settings.hson",
+            "startup.hks",
+            project.build_vfs_overlay(),
+            None,
+        )
+        .expect("project with in-memory VfsOverlay must pass full hiraku_engine validation");
+        hiraku_engine::validate_configured_story_project_with_overlay(
+            &project.root,
+            "settings.hson",
+            "startup.hks",
+            project.build_vfs_overlay(),
+            Some(&unsaved_folder_script),
+        )
+        .expect("unsaved script inside new folder must run directly via VfsOverlay");
+        assert_eq!(
+            fs::read_to_string(project.root.join("startup.hks")).unwrap(),
+            orig_startup,
+            "VfsOverlay preview must never modify project/ files"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn engine_asset_catalog_and_choice_params_diagnostics_work_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_editor_advise_diag_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let ws = super::super::workspace::scaffold_new_project(&tmp, "DiagTest", (1920, 1080))
+            .expect("scaffold");
+
+        // Write a texture descriptor whose engine `name` differs from its filename!
+        let bg_dir = ws.join("project/textures/backgrounds");
+        fs::create_dir_all(&bg_dir).unwrap();
+        fs::write(bg_dir.join("Background_019_002.png"), b"").unwrap();
+        fs::write(
+            bg_dir.join("Background_019_002.texture.hson"),
+            ".{ name: \"bg/019/002\", image: \"Background_019_002.png\" }\n",
+        )
+        .unwrap();
+
+        // Switch choice UI to require a 3rd parameter `danger: Bool`.
+        fs::write(
+            ws.join("project/ui/choice.hks"),
+            "global fn view() -> UiNode {\n    canvas {\n        choiceOptions { index: Int, label: String, danger: Bool ->\n            button(index) { text(label) }\n        }\n    }\n}\n",
+        )
+        .unwrap();
+
+        // Author entry.hks with one valid bg, one missing bg, and one choice option missing `.params(...)`.
+        fs::write(
+            ws.join("project/scripts/entry.hks"),
+            "bg(\"bg/019/002\").frame(50, 50, 1.125, 0, 1).time(300ms)\nbg(\"bg/default\").time(500ms)\nchoice(\"Pick\") {\n    option(\"One\") {\n        \"Narrator\": \"Hi\"\n    }\n    option(\"Two\") {\n        \"Narrator\": \"Bye\"\n    }.params(false)\n}\n",
+        )
+        .unwrap();
+
+        let mut project = EditorProject::load_directory(&ws);
+        // Engine catalog resolves the descriptor's `name` (`bg/019/002`), NOT `backgrounds/Background_019_002`.
+        assert!(project.assets.has_texture_id("bg/019/002"));
+        assert!(!project.assets.has_texture_id("backgrounds/Background_019_002"));
+        assert_eq!(
+            project.assets.default_background_id().as_deref(),
+            Some("bg/019/002")
+        );
+
+        let req = project
+            .detect_choice_param_requirement()
+            .expect("should detect danger: Bool from choice.ui.hks");
+        assert_eq!(req.name, "danger");
+        assert_eq!(req.type_name, "Bool");
+
+        project.run_diagnostics();
+        assert!(
+            project.diagnostics.iter().any(|d| d.path == "scripts/entry.hks"
+                && d.line == Some(2)
+                && d.message.contains("bg/default")),
+            "expected missing texture diagnostic at line 2, got: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            !project
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("bg/019/002")),
+            "valid descriptor-named texture must not be flagged"
+        );
+        assert!(
+            project.diagnostics.iter().any(|d| d.path == "scripts/entry.hks"
+                && d.line == Some(4)
+                && d.message.contains("danger: Bool")),
+            "expected missing .params(danger: Bool) at line 4, got: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            !project.diagnostics.iter().any(|d| d.line == Some(7)),
+            "option with .params(false) must not be flagged"
+        );
+
+        // Switching back to 2-param choice UI removes the `.params` diagnostic cleanly.
+        project
+            .documents
+            .get_mut("ui/choice.hks")
+            .unwrap()
+            .apply_new_source(
+                "global fn view() -> UiNode {\n    canvas {\n        choiceOptions { index: Int, label: String ->\n            button(index) { text(label) }\n        }\n    }\n}\n"
+                    .into(),
+            );
+        assert!(project.detect_choice_param_requirement().is_none());
+        project.run_diagnostics();
+        assert!(
+            !project
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("missing `.params(...)`"))
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cross_module_actor_pose_diagnostics_catch_typos_and_allow_valid_poses() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_editor_pose_diag_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let ws = super::super::workspace::scaffold_new_project(&tmp, "PoseDiagTest", (1920, 1080))
+            .expect("scaffold");
+        let assets = ws.join("project");
+
+        // Define a synthetic character "alpha" with one expression ("Default") and one direct part ("part_wink").
+        let tex_dir = assets.join("textures/characters");
+        fs::create_dir_all(&tex_dir).unwrap();
+        fs::write(tex_dir.join("AlphaAtlas.png"), b"").unwrap();
+        fs::write(
+            tex_dir.join("alpha.texture.hson"),
+            ".{\n    image: \"AlphaAtlas.png\",\n    regions: .{\n        \"alpha/body\": (0, 0, 1, 1),\n        \"alpha/wink\": (0, 0, 1, 1),\n    },\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            assets.join("characters/Alpha.char.hson"),
+            ".{\n    name: \"alpha\",\n    slots: [\"body\", \"eyes\"],\n    parts: .{\n        \"body\": .{ texture: \"alpha/body\", slot: \"body\", offset: (0, 0), layer: 1 },\n        \"part_wink\": .{ texture: \"alpha/wink\", slot: \"eyes\", offset: (0, 0), layer: 2 },\n    },\n    expressions: .{\n        \"Default\": .{ parts: [\"body\"] },\n    },\n    basis: [\"Default\"],\n}\n",
+        )
+        .unwrap();
+
+        // Shared actor module (remains unopened / lazily unparsed at load time).
+        fs::write(
+            assets.join("scripts/actors.hks"),
+            "global let hero = char(\"alpha\")\n",
+        )
+        .unwrap();
+
+        // Entry script uses valid expression pose, valid direct part pose, and invalid typos across
+        // Character, FluentCall, and Raw (`seq { ... }`) commands.
+        fs::write(
+            assets.join("scripts/entry.hks"),
+            "let .{ hero } = @actors\n\
+             hero.pose(\"Default\").pose(\"part_wink\").show()\n\
+             char(\"alpha\").pose(\"Default\").show()\n\
+             char(\"alpha\").pose(\"TypoCharPose\").show()\n\
+             hero.pose(\"Default\").pose(\"TypoFluentPose\").show()\n\
+             seq {\n\
+                 hero.pose(\"TypoRawPose\").show()\n\
+             }\n\
+             \"Narrator\": \"Done\"\n",
+        )
+        .unwrap();
+
+        let mut project = EditorProject::load_directory(&ws);
+        // Verify cross-module actor lookup works even before `scripts/actors.hks` is opened/parsed.
+        assert_eq!(
+            project
+                .resolve_actor_character_id(Some("scripts/entry.hks"), "hero", true, &[])
+                .as_deref(),
+            Some("alpha")
+        );
+
+        project.run_diagnostics();
+        assert!(
+            project.diagnostics.iter().any(|d| d.path == "scripts/entry.hks"
+                && d.line == Some(4)
+                && d.message.contains("TypoCharPose")),
+            "expected invalid Character pose diagnostic at line 4, got: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            project.diagnostics.iter().any(|d| d.path == "scripts/entry.hks"
+                && d.line == Some(5)
+                && d.message.contains("TypoFluentPose")),
+            "expected invalid FluentCall pose diagnostic at line 5, got: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            project.diagnostics.iter().any(|d| d.path == "scripts/entry.hks"
+                && d.line == Some(7)
+                && d.message.contains("TypoRawPose")),
+            "expected invalid Raw-block pose diagnostic at line 7, got: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            !project
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("Default") || d.message.contains("part_wink")),
+            "valid expression & part poses must not be flagged: {:?}",
+            project.diagnostics
+        );
+
+        // Replacing typos with valid cross-module poses clears all diagnostics.
+        project
+            .documents
+            .get_mut("scripts/entry.hks")
+            .unwrap()
+            .apply_new_source(
+                "let .{ hero } = @actors\n\
+                 hero.pose(\"Default\").pose(\"part_wink\").show()\n\
+                 char(\"alpha\").pose(\"Default\").show()\n\
+                 \"Narrator\": \"Clean\"\n"
+                    .into(),
+            );
+        project.run_diagnostics();
+        assert!(
+            project.diagnostics.is_empty(),
+            "valid cross-module poses should pass with 0 diagnostics, got: {:?}",
+            project.diagnostics
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

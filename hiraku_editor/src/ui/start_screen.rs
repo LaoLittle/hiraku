@@ -1,0 +1,2508 @@
+//! Unity Hub-inspired Start Screen (`Hiraku Hub`) built with Bevy 0.20 `bsn!`,
+//! official `bevy_feathers` widgets, and Lucide icons.
+//!
+//! Features:
+//! - Left sidebar card: `Projects` and `Settings` tabs
+//! - Right main card (`Projects`): Search bar, `Import` button, primary `+ New project` button,
+//!   project list table (star, icon, name + path, Workspace/Assets pill, resolution, modified time,
+//!   remove button), and centered empty state with `Import project` + `+ New project` buttons
+//! - `Settings` view: default projects folder picker, default canvas resolution presets,
+//!   default editor toggles, and `hub.hson` storage info
+//! - `New Project` modal dialog scaffolding `<root>/project.hson`, `project/`, `temp/`, `build/`, `.gitignore`
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use bevy::{
+    asset::RenderAssetUsages,
+    ecs::system::SystemParam,
+    feathers::{
+        constants::fonts,
+        controls::{
+            ButtonVariant, FeathersButton, FeathersTextInput, FeathersTextInputContainer,
+            FeathersToolButton,
+        },
+        display::caption,
+        font_styles::InheritableFont,
+    },
+    image::{CompressedImageFormats, ImageSampler, ImageType},
+    input::mouse::{MouseScrollUnit, MouseWheel},
+    input_focus::{FocusCause, InputFocus},
+    picking::{cursor::EntityCursor, hover::HoverMap},
+    prelude::*,
+    text::{EditableText, FontSourceTemplate, TextEdit, TextEditChange},
+    ui_widgets::Activate,
+    window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
+};
+use hiraku_engine::runtime_control::RuntimeControl;
+
+use crate::icons::{self, Icon};
+use crate::layout::{EditorLayoutState, Tooltip};
+use crate::model::{
+    EditorProject, HubConfig, HubProjectSummary, ProjectStructure, ensure_silent_standby_project,
+    format_relative_time, hub_config_file, scaffold_new_project,
+};
+use crate::theme::colors;
+use crate::ui::file_dialog::{
+    FileDialogMode, FileDialogPurpose, FileDialogResult, FileDialogState, OpenFileDialogRequest,
+};
+use crate::ui::window_chrome::{
+    MACOS_TRAFFIC_LIGHT_PADDING, WindowDragRegion, on_titlebar_drag_press, window_controls_scene,
+};
+use crate::ui::viewport::ViewportPlaybackState;
+
+const HUB_CANVAS_BG: Color = Color::srgb(0.067, 0.071, 0.078);
+const HUB_CARD_BG: Color = Color::srgb(0.094, 0.098, 0.110);
+const HUB_CARD_BORDER: Color = Color::srgb(0.155, 0.165, 0.188);
+const HUB_SIDEBAR_ACTIVE: Color = Color::srgb(0.155, 0.168, 0.198);
+const HUB_SIDEBAR_HOVER: Color = Color::srgb(0.125, 0.135, 0.158);
+const HUB_ROW_HOVER: Color = Color::srgb(0.125, 0.133, 0.152);
+const HUB_ROW_BORDER: Color = Color::srgb(0.135, 0.143, 0.162);
+const HUB_BLUE_ACCENT: Color = Color::srgb(0.24, 0.52, 0.94);
+
+const CANVAS_PRESETS: &[(u32, u32, &str)] = &[
+    (1920, 1080, "1920 × 1080  (Full HD 16:9)"),
+    (2560, 1440, "2560 × 1440  (QHD 16:9)"),
+    (1280, 720, "1280 × 720  (HD 16:9)"),
+];
+
+/// Top-level application screen mode: Start Screen (`Hub`) vs active Editor (`Workbench`).
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppViewMode {
+    #[default]
+    Hub,
+    Workbench,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HubTab {
+    #[default]
+    Projects,
+    Settings,
+}
+
+/// Request message to open any valid Hiraku project directory into the Editor Workbench.
+#[derive(Message, Clone, Debug)]
+pub struct OpenProjectRequest {
+    pub dir: PathBuf,
+    pub initial_script: Option<String>,
+}
+
+/// Request message to flush state and return from Editor Workbench to the Hiraku Hub Start Screen.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct ReturnToHubRequest;
+
+/// Persistent UI state for the Hiraku Hub Start Screen.
+#[derive(Resource)]
+pub struct HubState {
+    pub config: HubConfig,
+    pub tab: HubTab,
+    pub search_query: String,
+    pub new_modal_open: bool,
+    pub new_name: String,
+    pub new_location: PathBuf,
+    pub new_canvas: (u32, u32),
+    pub status_message: Option<(bool, String)>,
+    pub pending_name_seed: bool,
+    pub revision: u64,
+}
+
+impl HubState {
+    pub fn load() -> Self {
+        let config = HubConfig::load();
+        let new_location = config.default_projects_dir.clone();
+        let new_canvas = config.default_canvas_size;
+        Self {
+            config,
+            tab: HubTab::Projects,
+            search_query: String::new(),
+            new_modal_open: false,
+            new_name: "My Visual Novel".to_string(),
+            new_location,
+            new_canvas,
+            status_message: None,
+            pending_name_seed: false,
+            revision: 1,
+        }
+    }
+
+    pub fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn set_error(&mut self, msg: impl Into<String>) {
+        self.status_message = Some((true, msg.into()));
+        self.bump();
+    }
+
+    pub fn open_new_modal(&mut self) {
+        self.new_location = self.config.default_projects_dir.clone();
+        self.new_canvas = self.config.default_canvas_size;
+        self.new_name = next_available_project_name(&self.new_location, "My Visual Novel");
+        self.status_message = None;
+        self.new_modal_open = true;
+        self.pending_name_seed = true;
+        self.bump();
+    }
+}
+
+#[derive(Resource, Default)]
+struct HubSyncState {
+    last_revision: u64,
+    last_view_mode: Option<AppViewMode>,
+}
+
+#[derive(Resource, Default)]
+struct HubIconCache {
+    handles: HashMap<PathBuf, Option<Handle<Image>>>,
+}
+
+impl HubIconCache {
+    fn get_or_load(&mut self, path: &Path, images: &mut Assets<Image>) -> Option<Handle<Image>> {
+        if let Some(cached) = self.handles.get(path) {
+            return cached.clone();
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        let loaded = std::fs::read(path).ok().and_then(|bytes| {
+            let mut img = Image::from_buffer(
+                &bytes,
+                ImageType::Extension(&ext),
+                CompressedImageFormats::NONE,
+                true,
+                ImageSampler::linear(),
+                RenderAssetUsages::RENDER_WORLD,
+            )
+            .ok()?;
+            img.sampler = ImageSampler::linear();
+            Some(images.add(img))
+        });
+        self.handles.insert(path.to_path_buf(), loaded.clone());
+        loaded
+    }
+}
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct HubRootNode;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubNavItem(HubTab);
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubProjectsView;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubSettingsView;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubSearchInput;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubStatusBanner;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubStatusBannerLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubProjectsTableHeader;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubProjectsScrollArea;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubProjectsListContainer;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubSettingsContainer;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubNewProjectModal;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubNewNameInput;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubNewLocationLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubNewPreviewLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubNewModalErrorLabel;
+
+#[derive(Component, Default, Clone)]
+struct HubProjectRow {
+    path: PathBuf,
+    exists: bool,
+}
+
+#[derive(Component, Default, Clone)]
+struct HubStarButton(PathBuf);
+
+#[derive(Component, Default, Clone)]
+struct HubRemoveButton(PathBuf);
+
+#[derive(Component, Default, Clone, Copy)]
+struct ModalResolutionChip(u32, u32);
+
+#[derive(Component, Default, Clone, Copy)]
+struct SettingsResolutionChip(u32, u32);
+
+#[derive(Component, Default, Clone, Copy)]
+enum SettingsToggleKind {
+    #[default]
+    LineNumbers,
+    CallWires,
+    ExpandAllIfs,
+}
+
+pub struct StartScreenPlugin;
+
+impl Plugin for StartScreenPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_message::<OpenProjectRequest>()
+            .add_message::<ReturnToHubRequest>()
+            .init_resource::<HubSyncState>()
+            .init_resource::<HubIconCache>()
+            .add_systems(
+                Update,
+                (
+                    handle_open_project_requests,
+                    handle_return_to_hub_requests,
+                    handle_hub_file_dialog_results,
+                    rebuild_hub_on_change,
+                    seed_new_project_name_input,
+                    handle_hub_scroll_and_keys,
+                )
+                    .chain(),
+            );
+    }
+}
+
+/// Top-level Unity Hub-style Start Screen UI tree (`HubRootNode`).
+pub fn start_screen_scene() -> impl Scene {
+    bsn! {
+        Node {
+            width: percent(100),
+            height: percent(100),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            overflow: Overflow::clip(),
+        }
+        HubRootNode
+        BackgroundColor({HUB_CANVAS_BG})
+        Children [
+            // Top bar (frameless draggable titlebar; macOS reserves traffic lights on left, Windows/Linux show controls on right)
+            Node {
+                width: percent(100),
+                height: px(42),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect {
+                    left: px(if MACOS_TRAFFIC_LIGHT_PADDING > 0.0 {
+                        MACOS_TRAFFIC_LIGHT_PADDING + 8.0
+                    } else {
+                        16.0
+                    }),
+                    right: px(8.0),
+                    top: px(0.0),
+                    bottom: px(0.0),
+                },
+            }
+            WindowDragRegion
+            on(on_titlebar_drag_press)
+            Children [
+                Text("Hiraku Editor")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(14.5),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                Pickable::IGNORE
+                --
+                @window_controls_scene(false)
+            ]
+            --
+            // Two-column rounded-card layout: Left Sidebar + Right Main Content
+            Node {
+                width: percent(100),
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_height: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Stretch,
+                padding: UiRect {
+                    left: px(12),
+                    right: px(12),
+                    top: px(0),
+                    bottom: px(12),
+                },
+                column_gap: px(10),
+            }
+            Children [
+                // Left sidebar card (`Projects` & `Settings`)
+                Node {
+                    width: px(190),
+                    height: percent(100),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(px(10)),
+                    row_gap: px(4),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(10)),
+                }
+                BackgroundColor({HUB_CARD_BG})
+                BorderColor::all(HUB_CARD_BORDER)
+                Children [
+                    @sidebar_nav_button(HubTab::Projects, Icon::Folder, "Projects")
+                    --
+                    @sidebar_nav_button(HubTab::Settings, Icon::Settings, "Settings")
+                ]
+                --
+                // Right main card
+                Node {
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_width: px(0),
+                    height: percent(100),
+                    min_height: px(0),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(10)),
+                    overflow: Overflow::clip(),
+                }
+                BackgroundColor({HUB_CARD_BG})
+                BorderColor::all(HUB_CARD_BORDER)
+                Children [
+                    // === Projects View ===
+                    Node {
+                        width: percent(100),
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        min_height: px(0),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                    }
+                    HubProjectsView
+                    Children [
+                        // Header bar: Title + Search + Import + New project
+                        Node {
+                            width: percent(100),
+                            height: px(64),
+                            flex_shrink: 0.0,
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::SpaceBetween,
+                            padding: UiRect::horizontal(px(22)),
+                            column_gap: px(12),
+                        }
+                        Children [
+                            Text("Projects")
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(22.0),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                            --
+                            Node {
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(8),
+                            }
+                            Children [
+                                @FeathersTextInputContainer
+                                Node {
+                                    width: px(196),
+                                    height: px(32),
+                                    flex_grow: 0.0,
+                                    align_items: AlignItems::Center,
+                                    column_gap: px(6),
+                                    padding: UiRect::horizontal(px(8)),
+                                }
+                                Children [
+                                    @{icons::icon(Icon::Search, 13.0, colors::TEXT_MUTED)}
+                                    --
+                                    @FeathersTextInput
+                                    HubSearchInput
+                                    InheritableFont {
+                                        font: fonts::REGULAR,
+                                        font_size: FontSize::Px(12.5),
+                                    }
+                                    on(on_hub_search_changed)
+                                ]
+                                --
+                                @FeathersButton {
+                                    @caption: bsn_list! {
+                                        @{icons::button_icon(Icon::FolderOpen, 13.5)}
+                                        --
+                                        Node { margin: UiRect::left(px(6)) }
+                                        @caption("Import")
+                                    },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Import existing Hiraku project from disk")
+                                on(on_import_project_clicked)
+                                --
+                                @FeathersButton {
+                                    @caption: bsn_list! {
+                                        @{icons::button_icon(Icon::Plus, 14.0)}
+                                        --
+                                        Node { margin: UiRect::left(px(5)) }
+                                        @caption("New project")
+                                    },
+                                    @variant: ButtonVariant::Primary,
+                                }
+                                Tooltip("Create a new Hiraku workspace project")
+                                on(on_open_new_modal_clicked)
+                            ]
+                        ]
+                        --
+                        // Optional feedback banner (hidden when None)
+                        Node {
+                            width: percent(100),
+                            flex_shrink: 0.0,
+                            display: Display::None,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            padding: UiRect::axes(px(22), px(8)),
+                            border: UiRect::vertical(px(1)),
+                        }
+                        HubStatusBanner
+                        BackgroundColor({Color::srgba(0.45, 0.14, 0.14, 0.32)})
+                        BorderColor::all(colors::ERROR_RED.with_alpha(0.45))
+                        Children [
+                            Text("")
+                            HubStatusBannerLabel
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                font_size: FontSize::Px(12.0),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                        ]
+                        --
+                        // Table column header row
+                        Node {
+                            width: percent(100),
+                            height: px(34),
+                            flex_shrink: 0.0,
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            padding: UiRect::horizontal(px(22)),
+                            column_gap: px(12),
+                            border: UiRect::bottom(px(1)),
+                        }
+                        HubProjectsTableHeader
+                        BorderColor::all(HUB_ROW_BORDER)
+                        Children [
+                            Node { width: px(24), flex_shrink: 0.0, justify_content: JustifyContent::Center }
+                            Children [ @{icons::icon(Icon::Star, 12.0, colors::TEXT_MUTED)} ]
+                            --
+                            Node { flex_grow: 1.0, flex_basis: px(0), min_width: px(0) }
+                            Children [
+                                Text("Name")
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                                    font_size: FontSize::Px(11.5),
+                                }
+                                TextColor({colors::TEXT_MUTED})
+                            ]
+                            --
+                            Node { width: px(108), flex_shrink: 0.0 }
+                            Children [
+                                Text("Resolution")
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                                    font_size: FontSize::Px(11.5),
+                                }
+                                TextColor({colors::TEXT_MUTED})
+                            ]
+                            --
+                            Node { width: px(100), flex_shrink: 0.0 }
+                            Children [
+                                Text("Modified")
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                                    font_size: FontSize::Px(11.5),
+                                }
+                                TextColor({colors::TEXT_MUTED})
+                            ]
+                            --
+                            Node { width: px(42), flex_shrink: 0.0 }
+                        ]
+                        --
+                        // Scrollable projects list or centered empty state
+                        Node {
+                            width: percent(100),
+                            flex_grow: 1.0,
+                            flex_basis: px(0),
+                            min_height: px(0),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            overflow: Overflow::scroll_y(),
+                        }
+                        HubProjectsScrollArea
+                        Children [
+                            Node {
+                                width: percent(100),
+                                flex_shrink: 0.0,
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Column,
+                            }
+                            HubProjectsListContainer
+                        ]
+                    ]
+                    --
+                    // === Settings View ===
+                    Node {
+                        width: percent(100),
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        min_height: px(0),
+                        display: Display::None,
+                        flex_direction: FlexDirection::Column,
+                        overflow: Overflow::scroll_y(),
+                    }
+                    HubSettingsView
+                    Children [
+                        Node {
+                            width: percent(100),
+                            flex_shrink: 0.0,
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            padding: UiRect::all(px(24)),
+                            row_gap: px(18),
+                        }
+                        HubSettingsContainer
+                    ]
+                ]
+            ]
+            --
+            // === New Project Modal Dialog ===
+            @new_project_modal_scene()
+        ]
+    }
+}
+
+fn sidebar_nav_button(tab: HubTab, glyph: Icon, label: &'static str) -> impl Scene {
+    let is_default_active = tab == HubTab::Projects;
+    let bg = if is_default_active {
+        HUB_SIDEBAR_ACTIVE
+    } else {
+        Color::NONE
+    };
+    let fg = if is_default_active {
+        colors::TEXT_PRIMARY
+    } else {
+        colors::TEXT_MUTED
+    };
+    bsn! {
+        Node {
+            width: percent(100),
+            height: px(36),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            padding: UiRect::horizontal(px(12)),
+            column_gap: px(10),
+            border_radius: BorderRadius::all(px(6)),
+        }
+        HubNavItem(tab)
+        BackgroundColor({bg})
+        EntityCursor::System(SystemCursorIcon::Pointer)
+        on(on_nav_item_press)
+        on(on_nav_item_over)
+        on(on_nav_item_out)
+        Children [
+            @{icons::icon(glyph, 15.0, fg)}
+            --
+            Text({label})
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                font_size: FontSize::Px(13.5),
+            }
+            TextColor({fg})
+            Pickable::IGNORE
+        ]
+    }
+}
+
+fn new_project_modal_scene() -> impl Scene {
+    bsn! {
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            top: px(0),
+            width: percent(100),
+            height: percent(100),
+            display: Display::None,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+        }
+        ZIndex(95)
+        HubNewProjectModal
+        BackgroundColor({Color::srgba(0.0, 0.0, 0.0, 0.62)})
+        Pickable::default()
+        Children [
+            Node {
+                width: px(548),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(22)),
+                row_gap: px(14),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(10)),
+            }
+            BackgroundColor({Color::srgb(0.112, 0.118, 0.132)})
+            BorderColor::all(Color::srgb(0.22, 0.235, 0.27))
+            Children [
+                // Header
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                }
+                Children [
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(8),
+                    }
+                    Children [
+                        @{icons::icon(Icon::FolderPlus, 16.0, HUB_BLUE_ACCENT)}
+                        --
+                        Text("New Hiraku Project")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(16.0),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                    ]
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon(Icon::X, 14.0)} },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Close (Esc)")
+                    on(on_close_new_modal_clicked)
+                ]
+                --
+                // Project Name input
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(5),
+                }
+                Children [
+                    Text("Project Name")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(12.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    --
+                    @FeathersTextInputContainer
+                    Node {
+                        width: percent(100),
+                        height: px(32),
+                        align_items: AlignItems::Center,
+                        padding: UiRect::horizontal(px(8)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(5)),
+                    }
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        @FeathersTextInput
+                        HubNewNameInput
+                        InheritableFont {
+                            font: fonts::REGULAR,
+                            font_size: FontSize::Px(13.0),
+                        }
+                        on(on_new_name_changed)
+                    ]
+                ]
+                --
+                // Location picker row
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(5),
+                }
+                Children [
+                    Text("Location")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(12.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    --
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(8),
+                    }
+                    Children [
+                        Node {
+                            flex_grow: 1.0,
+                            flex_basis: px(0),
+                            min_width: px(0),
+                            height: px(32),
+                            display: Display::Flex,
+                            align_items: AlignItems::Center,
+                            padding: UiRect::horizontal(px(10)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(5)),
+                            overflow: Overflow::clip(),
+                        }
+                        BackgroundColor({colors::GRAPH_BG})
+                        BorderColor::all(colors::PANEL_BORDER)
+                        Children [
+                            Text("")
+                            HubNewLocationLabel
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(11.5),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                        ]
+                        --
+                        @FeathersButton {
+                            @caption: bsn! { @caption("Browse...") },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        on(on_browse_new_location_clicked)
+                    ]
+                ]
+                --
+                // Canvas Resolution chips
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(6),
+                }
+                Children [
+                    Text("Canvas Resolution")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(12.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    --
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: px(6),
+                        row_gap: px(6),
+                    }
+                    Children [
+                        @modal_resolution_chip(1920, 1080, "1920 × 1080")
+                        --
+                        @modal_resolution_chip(2560, 1440, "2560 × 1440")
+                        --
+                        @modal_resolution_chip(1280, 720, "1280 × 720")
+                    ]
+                ]
+                --
+                // Directory layout preview box
+                Node {
+                    width: percent(100),
+                    padding: UiRect::all(px(10)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(6)),
+                    overflow: Overflow::clip(),
+                }
+                BackgroundColor({colors::GRAPH_BG})
+                BorderColor::all(HUB_ROW_BORDER)
+                Children [
+                    Text("")
+                    HubNewPreviewLabel
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                ]
+                --
+                // Error label (hidden unless non-empty)
+                Node {
+                    width: percent(100),
+                    display: Display::None,
+                }
+                HubNewModalErrorLabel
+                Children [
+                    Text("")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.5),
+                    }
+                    TextColor({colors::ERROR_RED})
+                ]
+                --
+                // Action footer
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::FlexEnd,
+                    column_gap: px(8),
+                }
+                Children [
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Cancel") },
+                        @variant: ButtonVariant::Normal,
+                    }
+                    on(on_close_new_modal_clicked)
+                    --
+                    @FeathersButton {
+                        @caption: bsn_list! {
+                            @{icons::button_icon(Icon::Plus, 13.5)}
+                            --
+                            Node { margin: UiRect::left(px(5)) }
+                            @caption("Create project")
+                        },
+                        @variant: ButtonVariant::Primary,
+                    }
+                    on(on_confirm_create_project_clicked)
+                ]
+            ]
+        ]
+    }
+}
+
+fn modal_resolution_chip(w: u32, h: u32, label: &'static str) -> impl Scene {
+    bsn! {
+        Node {
+            padding: UiRect::axes(px(10), px(5)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(5)),
+        }
+        ModalResolutionChip(w, h)
+        BackgroundColor({colors::GRAPH_PORT_BG})
+        BorderColor::all(colors::PANEL_BORDER)
+        EntityCursor::System(SystemCursorIcon::Pointer)
+        on(on_modal_resolution_press)
+        Children [
+            Text({label})
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::MONO),
+                font_size: FontSize::Px(11.5),
+            }
+            TextColor({colors::TEXT_PRIMARY})
+            Pickable::IGNORE
+        ]
+    }
+}
+
+// === Event Observers ===
+
+fn on_nav_item_press(
+    mut press: On<PointerPress>,
+    items: Query<&HubNavItem>,
+    mut hub: ResMut<HubState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(&HubNavItem(tab)) = items.get(press.event_target()) {
+        hub.tab = tab;
+        hub.status_message = None;
+        hub.bump();
+        press.propagate(false);
+    }
+}
+
+fn on_nav_item_over(
+    over: On<PointerOver>,
+    hub: Res<HubState>,
+    mut q: Query<(&HubNavItem, &mut BackgroundColor)>,
+) {
+    if let Ok((&HubNavItem(tab), mut bg)) = q.get_mut(over.event_target())
+        && hub.tab != tab
+    {
+        bg.0 = HUB_SIDEBAR_HOVER;
+    }
+}
+
+fn on_nav_item_out(
+    out: On<PointerOut>,
+    hub: Res<HubState>,
+    mut q: Query<(&HubNavItem, &mut BackgroundColor)>,
+) {
+    if let Ok((&HubNavItem(tab), mut bg)) = q.get_mut(out.event_target()) {
+        bg.0 = if hub.tab == tab {
+            HUB_SIDEBAR_ACTIVE
+        } else {
+            Color::NONE
+        };
+    }
+}
+
+fn on_hub_search_changed(
+    _: On<TextEditChange>,
+    q_input: Single<&EditableText, With<HubSearchInput>>,
+    mut hub: ResMut<HubState>,
+) {
+    let next = q_input.value().to_string();
+    if hub.search_query != next {
+        hub.search_query = next;
+        hub.bump();
+    }
+}
+
+fn on_import_project_clicked(
+    _: On<Activate>,
+    hub: Res<HubState>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Hiraku Project Folder".to_string(),
+        mode: FileDialogMode::PickFolder,
+        initial_dir: hub
+            .config
+            .default_projects_dir
+            .is_dir()
+            .then(|| hub.config.default_projects_dir.clone()),
+        filters: Vec::new(),
+        purpose: FileDialogPurpose::HubImportProject,
+    });
+}
+
+fn on_open_new_modal_clicked(_: On<Activate>, mut hub: ResMut<HubState>) {
+    hub.open_new_modal();
+}
+
+fn on_close_new_modal_clicked(_: On<Activate>, mut hub: ResMut<HubState>) {
+    hub.new_modal_open = false;
+    hub.status_message = None;
+    hub.bump();
+}
+
+fn on_new_name_changed(
+    _: On<TextEditChange>,
+    q_input: Single<&EditableText, With<HubNewNameInput>>,
+    mut hub: ResMut<HubState>,
+) {
+    let next = q_input.value().to_string();
+    if hub.new_name != next {
+        hub.new_name = next;
+        hub.status_message = None;
+        hub.bump();
+    }
+}
+
+fn on_browse_new_location_clicked(
+    _: On<Activate>,
+    hub: Res<HubState>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    let initial_dir = if hub.new_location.is_dir() {
+        Some(hub.new_location.clone())
+    } else {
+        hub.new_location
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+    };
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Choose Parent Directory for New Project".to_string(),
+        mode: FileDialogMode::PickFolder,
+        initial_dir,
+        filters: Vec::new(),
+        purpose: FileDialogPurpose::HubNewProjectParent,
+    });
+}
+
+fn on_modal_resolution_press(
+    mut press: On<PointerPress>,
+    chips: Query<&ModalResolutionChip>,
+    mut hub: ResMut<HubState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(&ModalResolutionChip(w, h)) = chips.get(press.event_target()) {
+        hub.new_canvas = (w, h);
+        hub.bump();
+        press.propagate(false);
+    }
+}
+
+fn create_new_project_from_hub(
+    hub: &mut HubState,
+    open_writer: &mut MessageWriter<OpenProjectRequest>,
+) {
+    let name = hub.new_name.trim().to_string();
+    let location = hub.new_location.clone();
+    let canvas = hub.new_canvas;
+    match scaffold_new_project(&location, &name, canvas) {
+        Ok(created_root) => {
+            hub.new_modal_open = false;
+            hub.status_message = None;
+            hub.config.default_projects_dir = location;
+            hub.config.register_project(&created_root);
+            let _ = hub.config.save();
+            hub.bump();
+            open_writer.write(OpenProjectRequest {
+                dir: created_root,
+                initial_script: None,
+            });
+        }
+        Err(err) => {
+            hub.set_error(err);
+        }
+    }
+}
+
+fn on_confirm_create_project_clicked(
+    _: On<Activate>,
+    mut hub: ResMut<HubState>,
+    mut open_writer: MessageWriter<OpenProjectRequest>,
+) {
+    create_new_project_from_hub(&mut hub, &mut open_writer);
+}
+
+fn on_project_row_press(
+    mut press: On<PointerPress>,
+    rows: Query<&HubProjectRow>,
+    mut hub: ResMut<HubState>,
+    mut open_writer: MessageWriter<OpenProjectRequest>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(row) = rows.get(press.event_target()) {
+        press.propagate(false);
+        if !row.exists {
+            hub.set_error(format!(
+                "Project directory not found on disk: {}",
+                row.path.display()
+            ));
+            return;
+        }
+        open_writer.write(OpenProjectRequest {
+            dir: row.path.clone(),
+            initial_script: None,
+        });
+    }
+}
+
+fn on_project_row_over(
+    over: On<PointerOver>,
+    mut q: Query<&mut BackgroundColor, With<HubProjectRow>>,
+) {
+    if let Ok(mut bg) = q.get_mut(over.event_target()) {
+        bg.0 = HUB_ROW_HOVER;
+    }
+}
+
+fn on_project_row_out(
+    out: On<PointerOut>,
+    mut q: Query<&mut BackgroundColor, With<HubProjectRow>>,
+) {
+    if let Ok(mut bg) = q.get_mut(out.event_target()) {
+        bg.0 = Color::NONE;
+    }
+}
+
+fn on_star_button_press(
+    mut press: On<PointerPress>,
+    btns: Query<&HubStarButton>,
+    mut hub: ResMut<HubState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(HubStarButton(path)) = btns.get(press.event_target()) {
+        let p = path.clone();
+        hub.config.toggle_star(&p);
+        let _ = hub.config.save();
+        hub.bump();
+        press.propagate(false);
+    }
+}
+
+fn on_remove_button_press(
+    mut press: On<PointerPress>,
+    btns: Query<&HubRemoveButton>,
+    mut hub: ResMut<HubState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(HubRemoveButton(path)) = btns.get(press.event_target()) {
+        let p = path.clone();
+        hub.config.remove_project(&p);
+        let _ = hub.config.save();
+        hub.bump();
+        press.propagate(false);
+    }
+}
+
+fn on_settings_browse_dir_clicked(
+    _: On<Activate>,
+    hub: Res<HubState>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Choose Default Projects Directory".to_string(),
+        mode: FileDialogMode::PickFolder,
+        initial_dir: hub
+            .config
+            .default_projects_dir
+            .is_dir()
+            .then(|| hub.config.default_projects_dir.clone()),
+        filters: Vec::new(),
+        purpose: FileDialogPurpose::HubDefaultProjectsDir,
+    });
+}
+
+fn handle_hub_file_dialog_results(
+    mut results: MessageReader<FileDialogResult>,
+    mut hub: ResMut<HubState>,
+    mut open_writer: MessageWriter<OpenProjectRequest>,
+) {
+    for res in results.read() {
+        let Some(dir) = res.paths.first().cloned() else {
+            continue;
+        };
+        match res.purpose {
+            FileDialogPurpose::HubImportProject => {
+                let Some(structure) = ProjectStructure::detect(&dir) else {
+                    hub.set_error(format!(
+                        "Selected folder is not a Hiraku Editor project (missing project.hson or project/settings.hson): {}",
+                        dir.display()
+                    ));
+                    continue;
+                };
+                let root = structure.display_root().to_path_buf();
+                hub.config.register_project(&root);
+                let _ = hub.config.save();
+                hub.status_message = None;
+                hub.bump();
+                open_writer.write(OpenProjectRequest {
+                    dir: root,
+                    initial_script: None,
+                });
+            }
+            FileDialogPurpose::HubNewProjectParent => {
+                hub.new_location = dir;
+                hub.status_message = None;
+                hub.bump();
+            }
+            FileDialogPurpose::HubDefaultProjectsDir => {
+                hub.config.default_projects_dir = dir;
+                let _ = hub.config.save();
+                hub.bump();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn on_settings_resolution_press(
+    mut press: On<PointerPress>,
+    chips: Query<&SettingsResolutionChip>,
+    mut hub: ResMut<HubState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(&SettingsResolutionChip(w, h)) = chips.get(press.event_target()) {
+        hub.config.default_canvas_size = (w, h);
+        let _ = hub.config.save();
+        hub.bump();
+        press.propagate(false);
+    }
+}
+
+fn on_settings_toggle_press(
+    mut press: On<PointerPress>,
+    toggles: Query<&SettingsToggleKind>,
+    mut hub: ResMut<HubState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(&kind) = toggles.get(press.event_target()) {
+        match kind {
+            SettingsToggleKind::LineNumbers => {
+                hub.config.show_line_numbers = !hub.config.show_line_numbers;
+            }
+            SettingsToggleKind::CallWires => {
+                hub.config.show_call_wires = !hub.config.show_call_wires;
+            }
+            SettingsToggleKind::ExpandAllIfs => {
+                hub.config.expand_all_if_blocks = !hub.config.expand_all_if_blocks;
+            }
+        }
+        let _ = hub.config.save();
+        hub.bump();
+        press.propagate(false);
+    }
+}
+
+// === Systems ===
+
+fn handle_open_project_requests(
+    mut requests: MessageReader<OpenProjectRequest>,
+    mut view_mode: ResMut<AppViewMode>,
+    mut project: ResMut<EditorProject>,
+    mut layout: ResMut<EditorLayoutState>,
+    mut hub: ResMut<HubState>,
+    mut playback: ResMut<ViewportPlaybackState>,
+    mut control: MessageWriter<RuntimeControl>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Some(req) = requests.read().last().cloned() else {
+        return;
+    };
+    let coming_from_hub = *view_mode == AppViewMode::Hub;
+
+    if *view_mode == AppViewMode::Workbench {
+        project.flush_metadata_and_session(
+            layout.left_width,
+            layout.right_width,
+            layout.viewport_ratio,
+        );
+    }
+
+    let Some(structure) = ProjectStructure::detect(&req.dir) else {
+        let msg = format!(
+            "Selected folder is not a Hiraku Editor project (missing project.hson or project/settings.hson): {}",
+            req.dir.display()
+        );
+        if *view_mode == AppViewMode::Hub {
+            hub.set_error(msg);
+        } else {
+            project.log_warn(msg);
+            project.bump();
+        }
+        return;
+    };
+
+    let prev_rev = project.revision.wrapping_add(1);
+    let prev_graph_rev = project.graph_revision.wrapping_add(1);
+    let mut loaded = EditorProject::load_directory(structure.display_root());
+    // Apply Hub default editor toggles for brand-new projects without a workspace session yet.
+    if !loaded.structure.workspace_session_path().is_file() {
+        loaded.show_line_numbers = hub.config.show_line_numbers;
+        loaded.show_call_wires = hub.config.show_call_wires;
+        loaded.expand_all_if_blocks = hub.config.expand_all_if_blocks;
+    }
+    if let Some(script) = req.initial_script.as_deref() {
+        loaded.open_script(script);
+    }
+    loaded.revision = prev_rev;
+    loaded.graph_revision = prev_graph_rev;
+
+    layout.left_width = loaded.initial_session.left_width;
+    layout.right_width = loaded.initial_session.right_width;
+    layout.viewport_ratio = loaded.initial_session.viewport_ratio;
+    layout.viewport_maximized = false;
+
+    let runtime_assets_dir = loaded.root.clone();
+    let workspace_root = loaded.workspace_root.clone();
+
+    *project = loaded;
+    project.bump_graph();
+
+    hub.config.register_project(&workspace_root);
+    let _ = hub.config.save();
+    hub.status_message = None;
+    hub.new_modal_open = false;
+    hub.bump();
+
+    playback.paused = false;
+    *view_mode = AppViewMode::Workbench;
+    if coming_from_hub && let Ok(mut window) = windows.single_mut() {
+        let (w, h) = crate::WORKBENCH_WINDOW_SIZE;
+        window.resolution.set(w as f32, h as f32);
+    }
+    let runtime_storage_dir = project.structure.temp_dir.clone();
+    control.write(RuntimeControl::SwitchProjectWithStorage {
+        root: runtime_assets_dir,
+        storage_root: Some(runtime_storage_dir),
+    });
+    redraw.write(RequestRedraw);
+}
+
+fn handle_return_to_hub_requests(
+    mut requests: MessageReader<ReturnToHubRequest>,
+    mut view_mode: ResMut<AppViewMode>,
+    mut project: ResMut<EditorProject>,
+    layout: Res<EditorLayoutState>,
+    mut hub: ResMut<HubState>,
+    mut playback: ResMut<ViewportPlaybackState>,
+    mut control: MessageWriter<RuntimeControl>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if requests.read().count() == 0 {
+        return;
+    }
+    let was_workbench = *view_mode == AppViewMode::Workbench;
+    if was_workbench {
+        project.flush_metadata_and_session(
+            layout.left_width,
+            layout.right_width,
+            layout.viewport_ratio,
+        );
+        project.set_log_window_open(false);
+        hub.config.register_project(&project.workspace_root);
+        let _ = hub.config.save();
+
+        // Tear down the active project runtime (audio/stage/scripts) and park on silent standby.
+        let standby = ensure_silent_standby_project();
+        let standby_assets = standby.join("project");
+        let prev_rev = project.revision.wrapping_add(1);
+        let prev_graph_rev = project.graph_revision.wrapping_add(1);
+        let mut idle = EditorProject::load_directory(&standby);
+        idle.revision = prev_rev;
+        idle.graph_revision = prev_graph_rev;
+        let standby_storage = idle.structure.temp_dir.clone();
+        *project = idle;
+        control.write(RuntimeControl::SwitchProjectWithStorage {
+            root: standby_assets,
+            storage_root: Some(standby_storage),
+        });
+    }
+    playback.paused = true;
+    *view_mode = AppViewMode::Hub;
+    hub.tab = HubTab::Projects;
+    hub.status_message = None;
+    hub.bump();
+    if was_workbench && let Ok(mut window) = windows.single_mut() {
+        let (w, h) = crate::HUB_WINDOW_SIZE;
+        window.resolution.set(w as f32, h as f32);
+    }
+    redraw.write(RequestRedraw);
+}
+
+fn seed_new_project_name_input(
+    mut hub: ResMut<HubState>,
+    mut focus: ResMut<InputFocus>,
+    mut q_input: Query<(Entity, &mut EditableText), With<HubNewNameInput>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if !hub.pending_name_seed || !hub.new_modal_open {
+        return;
+    }
+    if let Ok((entity, mut editable)) = q_input.single_mut() {
+        editable.queue_edit(TextEdit::SelectAll);
+        editable.queue_edit(TextEdit::Insert(hub.new_name.clone().into()));
+        focus.set(entity, FocusCause::Navigated);
+        hub.pending_name_seed = false;
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn handle_hub_scroll_and_keys(
+    view_mode: Res<AppViewMode>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut wheel: MessageReader<MouseWheel>,
+    hover_map: Res<HoverMap>,
+    parents: Query<&ChildOf>,
+    file_dialog: Res<FileDialogState>,
+    mut hub: ResMut<HubState>,
+    mut open_writer: MessageWriter<OpenProjectRequest>,
+    mut q_scroll: Query<(Entity, &mut ScrollPosition, &ComputedNode), With<HubProjectsScrollArea>>,
+    q_list: Query<&ComputedNode, With<HubProjectsListContainer>>,
+) {
+    if *view_mode != AppViewMode::Hub || file_dialog.open {
+        wheel.clear();
+        return;
+    }
+    if hub.new_modal_open {
+        if keys.just_pressed(KeyCode::Escape) {
+            hub.new_modal_open = false;
+            hub.status_message = None;
+            hub.bump();
+            return;
+        }
+        if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::NumpadEnter) {
+            create_new_project_from_hub(&mut hub, &mut open_writer);
+            return;
+        }
+    }
+
+    let mut dy = 0.0f32;
+    for ev in wheel.read() {
+        dy += match ev.unit {
+            MouseScrollUnit::Line => ev.y * 36.0,
+            MouseScrollUnit::Pixel => ev.y,
+        };
+    }
+    if dy.abs() < f32::EPSILON {
+        return;
+    }
+    let Ok((scroll_ent, mut scroll_pos, scroll_comp)) = q_scroll.single_mut() else {
+        return;
+    };
+    let hovered = hover_map.values().any(|map| {
+        map.keys().any(|&ent| {
+            ent == scroll_ent || parents.iter_ancestors(ent).any(|a| a == scroll_ent)
+        })
+    });
+    if !hovered {
+        return;
+    }
+    let vp_h = scroll_comp.size().y * scroll_comp.inverse_scale_factor();
+    let content_h = q_list
+        .single()
+        .map(|c| c.size().y * c.inverse_scale_factor())
+        .unwrap_or(0.0);
+    let max_scroll = (content_h - vp_h).max(0.0);
+    scroll_pos.y = (scroll_pos.y - dy).clamp(0.0, max_scroll);
+}
+
+#[derive(SystemParam)]
+struct HubRebuildQueries<'w, 's> {
+    q_nav: Query<'w, 's, (&'static HubNavItem, &'static mut BackgroundColor, &'static Children)>,
+    q_text_color: Query<'w, 's, &'static mut TextColor>,
+    q_projects_view: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<HubProjectsView>,
+            Without<HubSettingsView>,
+            Without<HubNewProjectModal>,
+            Without<HubStatusBanner>,
+            Without<HubProjectsTableHeader>,
+            Without<HubNewModalErrorLabel>,
+        ),
+    >,
+    q_settings_view: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<HubSettingsView>,
+            Without<HubProjectsView>,
+            Without<HubNewProjectModal>,
+            Without<HubStatusBanner>,
+            Without<HubProjectsTableHeader>,
+            Without<HubNewModalErrorLabel>,
+        ),
+    >,
+    q_modal: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<HubNewProjectModal>,
+            Without<HubProjectsView>,
+            Without<HubSettingsView>,
+            Without<HubStatusBanner>,
+            Without<HubProjectsTableHeader>,
+            Without<HubNewModalErrorLabel>,
+        ),
+    >,
+    q_banner: Query<
+        'w,
+        's,
+        (
+            &'static mut Node,
+            &'static mut BackgroundColor,
+            &'static mut BorderColor,
+        ),
+        (
+            With<HubStatusBanner>,
+            Without<HubNavItem>,
+            Without<HubProjectsView>,
+            Without<HubSettingsView>,
+            Without<HubNewProjectModal>,
+            Without<HubProjectsTableHeader>,
+            Without<HubNewModalErrorLabel>,
+            Without<ModalResolutionChip>,
+        ),
+    >,
+    q_table_hdr: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<HubProjectsTableHeader>,
+            Without<HubProjectsView>,
+            Without<HubSettingsView>,
+            Without<HubNewProjectModal>,
+            Without<HubStatusBanner>,
+            Without<HubNewModalErrorLabel>,
+        ),
+    >,
+    q_banner_lbl: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<HubStatusBannerLabel>,
+            Without<HubNewLocationLabel>,
+            Without<HubNewPreviewLabel>,
+            Without<HubNewModalErrorLabel>,
+        ),
+    >,
+    q_modal_loc: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<HubNewLocationLabel>,
+            Without<HubStatusBannerLabel>,
+            Without<HubNewPreviewLabel>,
+            Without<HubNewModalErrorLabel>,
+        ),
+    >,
+    q_modal_preview: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<HubNewPreviewLabel>,
+            Without<HubStatusBannerLabel>,
+            Without<HubNewLocationLabel>,
+            Without<HubNewModalErrorLabel>,
+        ),
+    >,
+    q_modal_err: Query<
+        'w,
+        's,
+        (&'static mut Node, &'static Children),
+        (
+            With<HubNewModalErrorLabel>,
+            Without<HubProjectsView>,
+            Without<HubSettingsView>,
+            Without<HubNewProjectModal>,
+            Without<HubStatusBanner>,
+            Without<HubProjectsTableHeader>,
+        ),
+    >,
+    q_any_text: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            Without<HubStatusBannerLabel>,
+            Without<HubNewLocationLabel>,
+            Without<HubNewPreviewLabel>,
+        ),
+    >,
+    q_modal_chips: Query<
+        'w,
+        's,
+        (
+            &'static ModalResolutionChip,
+            &'static mut BackgroundColor,
+            &'static mut BorderColor,
+        ),
+        (Without<HubNavItem>, Without<HubStatusBanner>),
+    >,
+    q_list_container: Query<'w, 's, Entity, With<HubProjectsListContainer>>,
+    q_settings_container: Query<'w, 's, Entity, With<HubSettingsContainer>>,
+}
+
+fn rebuild_hub_on_change(
+    view_mode: Res<AppViewMode>,
+    hub: Res<HubState>,
+    mut sync: ResMut<HubSyncState>,
+    mut icon_cache: ResMut<HubIconCache>,
+    mut images: ResMut<Assets<Image>>,
+    mut ui: HubRebuildQueries,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
+) {
+    if *view_mode != AppViewMode::Hub {
+        sync.last_view_mode = Some(*view_mode);
+        return;
+    }
+    if sync.last_revision == hub.revision && sync.last_view_mode == Some(AppViewMode::Hub) {
+        return;
+    }
+    sync.last_revision = hub.revision;
+    sync.last_view_mode = Some(AppViewMode::Hub);
+    redraw.write(RequestRedraw);
+
+    // 1. Update sidebar nav item active highlight.
+    for (&HubNavItem(tab), mut bg, children) in &mut ui.q_nav {
+        let active = hub.tab == tab;
+        bg.0 = if active {
+            HUB_SIDEBAR_ACTIVE
+        } else {
+            Color::NONE
+        };
+        let fg = if active {
+            colors::TEXT_PRIMARY
+        } else {
+            colors::TEXT_MUTED
+        };
+        for child in children.iter() {
+            if let Ok(mut tc) = ui.q_text_color.get_mut(child) {
+                tc.0 = fg;
+            }
+        }
+    }
+
+    // 2. Toggle Projects vs Settings right card views.
+    if let Ok(mut node) = ui.q_projects_view.single_mut() {
+        node.display = if hub.tab == HubTab::Projects {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    if let Ok(mut node) = ui.q_settings_view.single_mut() {
+        node.display = if hub.tab == HubTab::Settings {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+
+    // 3. Update status banner (when modal is closed).
+    if let Ok((mut b_node, mut b_bg, mut b_border)) = ui.q_banner.single_mut() {
+        if !hub.new_modal_open
+            && let Some((is_err, msg)) = &hub.status_message
+        {
+            b_node.display = Display::Flex;
+            b_bg.0 = if *is_err {
+                Color::srgba(0.45, 0.14, 0.14, 0.34)
+            } else {
+                Color::srgba(0.14, 0.30, 0.45, 0.34)
+            };
+            *b_border = BorderColor::all(if *is_err {
+                colors::ERROR_RED.with_alpha(0.48)
+            } else {
+                HUB_BLUE_ACCENT.with_alpha(0.48)
+            });
+            if let Ok(mut lbl) = ui.q_banner_lbl.single_mut() {
+                lbl.0 = msg.clone();
+            }
+        } else {
+            b_node.display = Display::None;
+        }
+    }
+
+    // 4. Sync New Project Modal visibility and dynamic labels.
+    if let Ok(mut modal_node) = ui.q_modal.single_mut() {
+        modal_node.display = if hub.new_modal_open {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+    if hub.new_modal_open {
+        if let Ok(mut loc_lbl) = ui.q_modal_loc.single_mut() {
+            loc_lbl.0 = hub.new_location.to_string_lossy().into_owned();
+        }
+        if let Ok(mut preview_lbl) = ui.q_modal_preview.single_mut() {
+            let slug = preview_slug(&hub.new_name);
+            preview_lbl.0 = format!(
+                "{}/{slug}/  ({} × {})\n  ├── project.hson   (editor metadata & graph layout)\n  ├── project/       (scripts, textures, characters, audio, fonts, ui)\n  ├── temp/          (local session, gitignored)\n  └── build/         (exported HDP outputs, gitignored)",
+                hub.new_location.display(),
+                hub.new_canvas.0,
+                hub.new_canvas.1,
+            );
+        }
+        if let Ok((mut err_node, children)) = ui.q_modal_err.single_mut() {
+            let msg = match &hub.status_message {
+                Some((true, msg)) => msg.clone(),
+                _ => String::new(),
+            };
+            err_node.display = if msg.is_empty() {
+                Display::None
+            } else {
+                Display::Flex
+            };
+            for child in children.iter() {
+                if let Ok(mut err_lbl) = ui.q_any_text.get_mut(child) {
+                    err_lbl.0 = msg.clone();
+                }
+            }
+        }
+        for (&ModalResolutionChip(w, h), mut bg, mut border) in &mut ui.q_modal_chips {
+            let active = hub.new_canvas == (w, h);
+            bg.0 = if active {
+                colors::ROW_SELECTED_BG
+            } else {
+                colors::GRAPH_PORT_BG
+            };
+            *border = BorderColor::all(if active {
+                colors::ROW_SELECTED_BORDER
+            } else {
+                colors::PANEL_BORDER
+            });
+        }
+    }
+
+    // 5. Rebuild Projects list or centered Empty State.
+    let all_projects = hub.config.inspect_projects();
+    if let Ok(mut hdr) = ui.q_table_hdr.single_mut() {
+        hdr.display = if all_projects.is_empty() {
+            Display::None
+        } else {
+            Display::Flex
+        };
+    }
+    if let Ok(list_ent) = ui.q_list_container.single() {
+        commands.entity(list_ent).despawn_children();
+        if all_projects.is_empty() {
+            spawn_empty_projects_state(&mut commands, list_ent);
+        } else {
+            let needle = hub.search_query.trim().to_ascii_lowercase();
+            let filtered: Vec<&HubProjectSummary> = all_projects
+                .iter()
+                .filter(|p| {
+                    needle.is_empty()
+                        || p.name.to_ascii_lowercase().contains(&needle)
+                        || p.path
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .contains(&needle)
+                })
+                .collect();
+            if filtered.is_empty() {
+                spawn_no_search_matches(&mut commands, list_ent, &hub.search_query);
+            } else {
+                for summary in filtered {
+                    let icon_handle = summary
+                        .icon_path
+                        .as_deref()
+                        .and_then(|p| icon_cache.get_or_load(p, &mut images));
+                    spawn_project_row(&mut commands, list_ent, summary, icon_handle);
+                }
+            }
+        }
+    }
+
+    // 6. Rebuild Settings view when active.
+    if hub.tab == HubTab::Settings
+        && let Ok(settings_ent) = ui.q_settings_container.single()
+    {
+        commands.entity(settings_ent).despawn_children();
+        spawn_settings_content(&mut commands, settings_ent, &hub.config);
+    }
+}
+
+fn spawn_empty_projects_state(commands: &mut Commands, parent: Entity) {
+    let empty = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                min_height: px(360),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                row_gap: px(12),
+                padding: UiRect::all(px(32)),
+            }
+            Children [
+                @{icons::icon(Icon::Box, 52.0, Color::srgb(0.42, 0.45, 0.52))}
+                --
+                Text("No projects")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(19.0),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                --
+                Text("Import an existing Hiraku project from disk, or create a new workspace project to begin.")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(13.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+                --
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(10),
+                    margin: UiRect::top(px(10)),
+                }
+                Children [
+                    @FeathersButton {
+                        @caption: bsn_list! {
+                            @{icons::button_icon(Icon::FolderOpen, 14.0)}
+                            --
+                            Node { margin: UiRect::left(px(6)) }
+                            @caption("Import project")
+                        },
+                        @variant: ButtonVariant::Normal,
+                    }
+                    on(on_import_project_clicked)
+                    --
+                    @FeathersButton {
+                        @caption: bsn_list! {
+                            @{icons::button_icon(Icon::Plus, 14.0)}
+                            --
+                            Node { margin: UiRect::left(px(5)) }
+                            @caption("New project")
+                        },
+                        @variant: ButtonVariant::Primary,
+                    }
+                    on(on_open_new_modal_clicked)
+                ]
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(empty);
+}
+
+fn spawn_no_search_matches(commands: &mut Commands, parent: Entity, query: &str) {
+    let msg = format!("No projects match \"{query}\"");
+    let empty = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                min_height: px(240),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                row_gap: px(8),
+            }
+            Children [
+                @{icons::icon(Icon::Search, 28.0, colors::TEXT_MUTED)}
+                --
+                Text({msg})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(13.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(empty);
+}
+
+fn spawn_project_row(
+    commands: &mut Commands,
+    parent: Entity,
+    summary: &HubProjectSummary,
+    icon_handle: Option<Handle<Image>>,
+) {
+    let star_color = if summary.starred {
+        Color::srgb(0.95, 0.76, 0.24)
+    } else {
+        Color::srgb(0.36, 0.39, 0.45)
+    };
+    let title = if summary.exists {
+        summary.name.clone()
+    } else {
+        format!("{} (Missing)", summary.name)
+    };
+    let title_color = if summary.exists {
+        colors::TEXT_PRIMARY
+    } else {
+        colors::ERROR_RED
+    };
+    let path_str = summary.path.to_string_lossy().into_owned();
+    let res_label = format!("{} × {}", summary.canvas_size.0, summary.canvas_size.1);
+    let mod_label = format_relative_time(summary.modified_secs);
+
+    let row_path = summary.path.clone();
+    let star_path = summary.path.clone();
+    let remove_path = summary.path.clone();
+
+    let icon_slot = if let Some(handle) = icon_handle {
+        commands
+            .spawn((
+                Node {
+                    width: px(32),
+                    height: px(32),
+                    flex_shrink: 0.0,
+                    border_radius: BorderRadius::all(px(6)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                ImageNode::new(handle),
+                Pickable::IGNORE,
+            ))
+            .id()
+    } else {
+        commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: px(32),
+                    height: px(32),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(6)),
+                }
+                BackgroundColor({colors::PANEL_HEADER_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Pickable::IGNORE
+                Children [
+                    @{icons::icon(Icon::Box, 16.0, HUB_BLUE_ACCENT)}
+                ]
+            })
+            .id()
+    };
+
+    let name_block = commands
+        .spawn_scene(bsn! {
+            Node {
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_width: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(12),
+                overflow: Overflow::clip(),
+            }
+            Pickable::IGNORE
+        })
+        .id();
+
+    let name_texts = commands
+        .spawn_scene(bsn! {
+            Node {
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_width: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(2),
+                overflow: Overflow::clip(),
+            }
+            Pickable::IGNORE
+            Children [
+                Text({title})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(13.5),
+                }
+                TextColor({title_color})
+                Pickable::IGNORE
+                --
+                Text({path_str})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(11.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+                Pickable::IGNORE
+            ]
+        })
+        .id();
+    commands
+        .entity(name_block)
+        .add_children(&[icon_slot, name_texts]);
+
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                height: px(60),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                padding: UiRect::horizontal(px(22)),
+                column_gap: px(12),
+                border: UiRect::bottom(px(1)),
+            }
+            BackgroundColor({Color::NONE})
+            BorderColor::all(HUB_ROW_BORDER)
+            HubProjectRow { path: {row_path}, exists: {summary.exists} }
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_project_row_press)
+            on(on_project_row_over)
+            on(on_project_row_out)
+        })
+        .id();
+
+    let star_btn = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: px(24),
+                height: px(24),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                border_radius: BorderRadius::all(px(4)),
+            }
+            HubStarButton({star_path})
+            Tooltip("Pin / Unpin project")
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_star_button_press)
+            Children [
+                @{icons::icon(Icon::Star, 13.5, star_color)}
+            ]
+        })
+        .id();
+
+    let res_col = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: px(108),
+                flex_shrink: 0.0,
+            }
+            Pickable::IGNORE
+            Children [
+                Text({res_label})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(11.5),
+                }
+                TextColor({colors::TEXT_MUTED})
+                Pickable::IGNORE
+            ]
+        })
+        .id();
+
+    let mod_col = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: px(100),
+                flex_shrink: 0.0,
+            }
+            Pickable::IGNORE
+            Children [
+                Text({mod_label})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(11.5),
+                }
+                TextColor({colors::TEXT_MUTED})
+                Pickable::IGNORE
+            ]
+        })
+        .id();
+
+    let remove_btn = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: px(42),
+                height: px(28),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                border_radius: BorderRadius::all(px(4)),
+            }
+            HubRemoveButton({remove_path})
+            Tooltip("Remove from project list (keeps files on disk)")
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_remove_button_press)
+            Children [
+                @{icons::icon(Icon::X, 13.5, colors::TEXT_MUTED)}
+            ]
+        })
+        .id();
+
+    commands.entity(row).add_children(&[
+        star_btn,
+        name_block,
+        res_col,
+        mod_col,
+        remove_btn,
+    ]);
+    commands.entity(parent).add_child(row);
+}
+
+fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConfig) {
+    let dir_str = cfg.default_projects_dir.to_string_lossy().into_owned();
+    let hub_file_str = hub_config_file().to_string_lossy().into_owned();
+
+    let header = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(4),
+                padding: UiRect::bottom(px(8)),
+                border: UiRect::bottom(px(1)),
+            }
+            BorderColor::all(HUB_ROW_BORDER)
+            Children [
+                Text("Settings")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(22.0),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                --
+                Text("Configure default locations, canvas resolution, and editor preferences for new Hiraku projects.")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(12.5),
+                }
+                TextColor({colors::TEXT_MUTED})
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(header);
+
+    // Section 1: Default Projects Directory
+    let dir_section = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                max_width: px(680),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(8),
+                padding: UiRect::all(px(16)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(8)),
+            }
+            BackgroundColor({colors::PANEL_BG})
+            BorderColor::all(HUB_ROW_BORDER)
+            Children [
+                Text("Default Projects Directory")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(13.5),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(8),
+                }
+                Children [
+                    Node {
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        min_width: px(0),
+                        height: px(32),
+                        display: Display::Flex,
+                        align_items: AlignItems::Center,
+                        padding: UiRect::horizontal(px(10)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(5)),
+                        overflow: Overflow::clip(),
+                    }
+                    BackgroundColor({colors::GRAPH_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        Text({dir_str})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(11.5),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                    ]
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Browse...") },
+                        @variant: ButtonVariant::Normal,
+                    }
+                    on(on_settings_browse_dir_clicked)
+                ]
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(dir_section);
+
+    // Section 2: Default Canvas Resolution
+    let res_section = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                max_width: px(680),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(10),
+                padding: UiRect::all(px(16)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(8)),
+            }
+            BackgroundColor({colors::PANEL_BG})
+            BorderColor::all(HUB_ROW_BORDER)
+            Children [
+                Text("Default Canvas Resolution")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(13.5),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+            ]
+        })
+        .id();
+    let chips_row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(8),
+                row_gap: px(8),
+            }
+        })
+        .id();
+    for &(w, h, label) in CANVAS_PRESETS {
+        let active = cfg.default_canvas_size == (w, h);
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(12), px(7)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(5)),
+                }
+                SettingsResolutionChip(w, h)
+                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_settings_resolution_press)
+                Children [
+                    Text({label})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(12.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(chips_row).add_child(chip);
+    }
+    commands.entity(res_section).add_child(chips_row);
+    commands.entity(parent).add_child(res_section);
+
+    // Section 3: Editor Defaults
+    let editor_section = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                max_width: px(680),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(8),
+                padding: UiRect::all(px(16)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(8)),
+            }
+            BackgroundColor({colors::PANEL_BG})
+            BorderColor::all(HUB_ROW_BORDER)
+            Children [
+                Text("Editor Defaults")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(13.5),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+            ]
+        })
+        .id();
+    for (kind, title, desc, enabled) in [
+        (
+            SettingsToggleKind::LineNumbers,
+            "Show Command Line Numbers",
+            "Display source line numbers along the left gutter of the Command List.",
+            cfg.show_line_numbers,
+        ),
+        (
+            SettingsToggleKind::CallWires,
+            "Show Call Wires in Story Graph",
+            "Render dashed cyan call wires in addition to direct goto flow wires.",
+            cfg.show_call_wires,
+        ),
+        (
+            SettingsToggleKind::ExpandAllIfs,
+            "Expand All If Blocks in Script CFG",
+            "Show every small guard if-statement as its own Basic Block node instead of folding micro-ifs.",
+            cfg.expand_all_if_blocks,
+        ),
+    ] {
+        let toggle_row = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect::axes(px(10), px(8)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(6)),
+                }
+                BackgroundColor({colors::GRAPH_BG})
+                BorderColor::all(HUB_ROW_BORDER)
+                kind
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_settings_toggle_press)
+                Children [
+                    Node {
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        min_width: px(0),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(2),
+                    }
+                    Pickable::IGNORE
+                    Children [
+                        Text({title})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(12.5),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                        --
+                        Text({desc})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    Node {
+                        padding: UiRect::axes(px(10), px(4)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BackgroundColor({if enabled { HUB_BLUE_ACCENT } else { colors::PANEL_HEADER_BG }})
+                    Pickable::IGNORE
+                    Children [
+                        Text({if enabled { "ON" } else { "OFF" }})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(10.5),
+                        }
+                        TextColor({if enabled { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                        Pickable::IGNORE
+                    ]
+                ]
+            })
+            .id();
+        commands.entity(editor_section).add_child(toggle_row);
+    }
+    commands.entity(parent).add_child(editor_section);
+
+    // Section 4: Hub Config Path & Workspace Spec
+    let about_text = format!(
+        "Projects Registry: {hub_file_str}\nStandard Workspace Layout: project.hson + project/ (HDP root) + temp/ + build/"
+    );
+    let about = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                max_width: px(680),
+                padding: UiRect::all(px(14)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(8)),
+            }
+            BackgroundColor({colors::GRAPH_BG})
+            BorderColor::all(HUB_ROW_BORDER)
+            Children [
+                Text({about_text})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(11.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+                TextLayout { linebreak: LineBreak::AnyCharacter }
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(about);
+}
+
+fn next_available_project_name(parent_dir: &Path, base_name: &str) -> String {
+    let base = base_name.trim();
+    let base = if base.is_empty() {
+        "My Visual Novel"
+    } else {
+        base
+    };
+    if !parent_dir.join(preview_slug(base)).exists() {
+        return base.to_string();
+    }
+    for idx in 2..=999 {
+        let candidate = format!("{base} {idx}");
+        if !parent_dir.join(preview_slug(&candidate)).exists() {
+            return candidate;
+        }
+    }
+    base.to_string()
+}
+
+fn preview_slug(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().chars() {
+        if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else if ch.is_whitespace() && !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "hiraku_project".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_available_project_name_avoids_existing_folder_collisions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_start_screen_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        assert_eq!(
+            next_available_project_name(&tmp, "My Visual Novel"),
+            "My Visual Novel"
+        );
+        std::fs::create_dir_all(tmp.join("My_Visual_Novel")).unwrap();
+        assert_eq!(
+            next_available_project_name(&tmp, "My Visual Novel"),
+            "My Visual Novel 2"
+        );
+        std::fs::create_dir_all(tmp.join("My_Visual_Novel_2")).unwrap();
+        assert_eq!(
+            next_available_project_name(&tmp, "My Visual Novel"),
+            "My Visual Novel 3"
+        );
+        assert_eq!(preview_slug("星光物语 01"), "星光物语_01");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -1,0 +1,3462 @@
+//! Right column: Context-sensitive Inspector built with Bevy 0.20 `bsn!` and `bevy_feathers`.
+//!
+//! - In Command mode (matching Naninovel's Inspector): displays the selected command's
+//!   type banner and structured two-column Feathers form fields (`FeathersTextInput`,
+//!   `FeathersCheckbox`, `FeathersButton`) with lossless write-back to `.hks`.
+//! - In Project mode: displays script browser, asset catalogs, and `hiraku_engine::authoring`
+//!   compiler diagnostics.
+
+use bevy::{
+    feathers::{
+        constants::{fonts, size},
+        controls::{
+            ButtonVariant, FeathersCheckbox, FeathersTextInput, FeathersTextInputContainer,
+            FeathersToolButton,
+        },
+        display::caption,
+        font_styles::InheritableFont,
+    },
+    input::mouse::{MouseScrollUnit, MouseWheel},
+    input_focus::InputFocus,
+    picking::{cursor::EntityCursor, hover::HoverMap},
+    prelude::*,
+    text::{EditableText, FontSourceTemplate, TextEdit, TextEditChange},
+    ui::Checked,
+    ui_widgets::{Activate, ValueChange},
+    window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
+};
+
+use hiraku_engine::authoring::{AssetHint, FluentParamKind, FluentParamSchema};
+
+use crate::icons::{self, Icon};
+use crate::layout::Tooltip;
+use crate::model::{CommandFields, EditorProject, FluentModifierCall, NewCommandPreset, story_fluent_schema};
+use crate::theme::{colors, command_accent};
+use crate::ui::autocomplete::AutocompleteContext;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InspectorTab {
+    #[default]
+    Command,
+    Project,
+}
+
+#[derive(Resource, Default)]
+struct InspectorState {
+    tab: InspectorTab,
+    last_revision: u64,
+    last_tab: InspectorTab,
+    last_active_script: Option<String>,
+    last_selected_command: Option<usize>,
+    draft: Option<CommandFields>,
+    pending_text_seed: bool,
+}
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct InspectorScrollArea;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct InspectorBody;
+
+#[derive(Component, Default, Clone, Copy)]
+struct InspectorSourcePreview;
+
+#[derive(Component, Clone, Copy, Default, PartialEq, Eq)]
+enum FieldBinding {
+    #[default]
+    TextA,
+    TextB,
+    TextC,
+    TextD,
+    BoolFlag,
+    BoolFlagB,
+    BoolFlagC,
+    ModeSelect,
+}
+
+#[derive(Component, Clone, Default)]
+struct InitialFieldValue(String);
+
+#[derive(Component, Clone, Default)]
+struct OpenProjectScriptRow {
+    path: String,
+}
+
+#[derive(Component, Clone, Default)]
+struct QuickPickChip {
+    binding: FieldBinding,
+    value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+enum DropdownTarget {
+    #[default]
+    None,
+    BackgroundTransition,
+    DialogueSpeaker,
+    FluentRootArg {
+        arg_index: usize,
+    },
+    FluentModifierArg {
+        mod_index: usize,
+        arg_index: usize,
+    },
+    AddFluentModifier {
+        current_builder: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct DropdownOption {
+    label: String,
+    insert_value: String,
+    detail: String,
+    selected: bool,
+}
+
+#[derive(Resource, Default)]
+struct InspectorDropdownState {
+    open: bool,
+    just_opened: bool,
+    revision: u64,
+    last_built_revision: u64,
+    anchor_below: Vec2,
+    anchor_above_y: f32,
+    anchor_width: f32,
+    target: DropdownTarget,
+    items: Vec<DropdownOption>,
+    last_project_revision: u64,
+    last_selected_command: Option<usize>,
+    last_active_script: Option<String>,
+    last_tab: InspectorTab,
+}
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct InspectorDropdownRoot;
+
+#[derive(Component, Clone, Default)]
+struct DropdownTrigger {
+    target: DropdownTarget,
+}
+
+#[derive(Component, Clone, Copy, Default)]
+struct DropdownOptionItem {
+    index: usize,
+}
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct FluentFieldBinding {
+    mod_index: Option<usize>,
+    arg_index: usize,
+}
+
+#[derive(Component, Clone, Copy, Default)]
+struct RemoveFluentModifierBtn(usize);
+
+#[derive(Component, Default, Clone, Copy)]
+struct ToggleDialogueSpeakerModeBtn;
+
+pub struct InspectorPlugin;
+
+impl Plugin for InspectorPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<InspectorState>()
+            .init_resource::<InspectorDropdownState>()
+            .add_systems(
+                Update,
+                (
+                    rebuild_inspector_on_change,
+                    seed_initial_text_inputs,
+                    handle_inspector_scroll,
+                    dismiss_dropdown_on_context_or_input,
+                    rebuild_dropdown_overlay_on_change,
+                ),
+            );
+    }
+}
+
+/// Floating schema/enum/asset dropdown mounted directly under `WorkbenchRootNode` so it never clips.
+pub fn inspector_dropdown_overlay_scene() -> impl Scene {
+    bsn! {
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            top: px(0),
+            min_width: px(210),
+            max_width: px(320),
+            max_height: px(260),
+            display: Display::None,
+            flex_direction: FlexDirection::Column,
+            padding: UiRect::all(px(4)),
+            row_gap: px(2),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(6)),
+            overflow: Overflow {
+                x: OverflowAxis::Clip,
+                y: OverflowAxis::Scroll,
+            },
+        }
+        ZIndex(135)
+        InspectorDropdownRoot
+        ScrollPosition::default()
+        BackgroundColor({Color::srgb(0.105, 0.118, 0.138)})
+        BorderColor::all(colors::GRAPH_NODE_SELECTED_BORDER.with_alpha(0.65))
+        Pickable::default()
+    }
+}
+
+pub fn inspector_panel_scene() -> impl Scene {
+    bsn! {
+        Node {
+            width: percent(100),
+            height: percent(100),
+            min_height: px(0),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(6)),
+        }
+        BackgroundColor({colors::PANEL_BG})
+        BorderColor::all(colors::PANEL_BORDER)
+        Children [
+            // Header bar: Inspector title + Command / Project tabs
+            Node {
+                width: percent(100),
+                height: px(32),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect::horizontal(px(10)),
+                column_gap: px(6),
+                border: UiRect::bottom(px(1)),
+            }
+            BackgroundColor({colors::PANEL_HEADER_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(6),
+                }
+                Children [
+                    @{icons::icon(Icon::SlidersHorizontal, 13.5, colors::TEXT_MUTED)}
+                    --
+                    Text("Inspector")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: size::MEDIUM_FONT,
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                ]
+                --
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(4),
+                }
+                Children [
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon(Icon::Code, 13.5)} },
+                        @variant: ButtonVariant::Normal,
+                    }
+                    Tooltip("Command Inspector")
+                    on(on_select_command_tab)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @{icons::button_icon(Icon::FolderTree, 13.5)} },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Project Overview & Diagnostics")
+                    on(on_select_project_tab)
+                ]
+            ]
+            --
+            // Scrollable Inspector content
+            Node {
+                width: percent(100),
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_height: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                overflow: Overflow {
+                    x: OverflowAxis::Clip,
+                    y: OverflowAxis::Scroll,
+                },
+                padding: UiRect::all(px(10)),
+            }
+            InspectorScrollArea
+            ScrollPosition::default()
+            Pickable::default()
+            Children [
+                Node {
+                    width: percent(100),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(8),
+                }
+                InspectorBody
+            ]
+        ]
+    }
+}
+
+fn on_select_command_tab(_: On<Activate>, mut state: ResMut<InspectorState>) {
+    state.tab = InspectorTab::Command;
+}
+
+fn on_select_project_tab(_: On<Activate>, mut state: ResMut<InspectorState>) {
+    state.tab = InspectorTab::Project;
+}
+
+fn on_field_text_changed(
+    change: On<TextEditChange>,
+    focus: Res<InputFocus>,
+    q_inputs: Query<(&FieldBinding, &EditableText)>,
+    q_fluent_inputs: Query<(&FluentFieldBinding, &EditableText), Without<FieldBinding>>,
+    mut q_preview: Query<&mut Text, With<InspectorSourcePreview>>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    // Only commit live auto-save when the user is actively typing in this focused field;
+    // ignore programmatic `seed_initial_text_inputs` edits so multi-line or initial text never mutates disk.
+    if state.pending_text_seed || focus.get() != Some(change.event_target()) {
+        return;
+    }
+    if let Ok((fluent_binding, editable)) = q_fluent_inputs.get(change.event_target()) {
+        let val = editable.value().to_string();
+        let Some(draft) = state.draft.as_mut() else {
+            return;
+        };
+        let CommandFields::FluentCall {
+            root_args,
+            modifiers,
+            ..
+        } = draft
+        else {
+            return;
+        };
+        let slot = match fluent_binding.mod_index {
+            None => root_args.get_mut(fluent_binding.arg_index),
+            Some(m) => modifiers
+                .get_mut(m)
+                .and_then(|entry| entry.args.get_mut(fluent_binding.arg_index)),
+        };
+        let Some(slot) = slot else {
+            return;
+        };
+        if *slot == val {
+            return;
+        }
+        *slot = val;
+        if let Some(updated) = state.draft.clone()
+            && project.apply_inspector_edit_and_save(updated)
+        {
+            state.last_revision = project.revision;
+            if let Ok(mut preview) = q_preview.single_mut()
+                && let Some(item) = project.selected_command_item()
+            {
+                preview.0 = truncate_multiline(&item.raw_source, 8, 480);
+            }
+        }
+        return;
+    }
+    let Ok((&binding, editable)) = q_inputs.get(change.event_target()) else {
+        return;
+    };
+    let val = editable.value().to_string();
+    let Some(draft) = state.draft.as_mut() else {
+        return;
+    };
+    let slot = match (draft, binding) {
+        (CommandFields::Comment { text }, FieldBinding::TextA) => text,
+        (CommandFields::Dialogue { speaker, .. }, FieldBinding::TextA) => speaker,
+        (CommandFields::Dialogue { text, .. }, FieldBinding::TextB) => text,
+        (CommandFields::Background { asset, .. }, FieldBinding::TextA) => asset,
+        (CommandFields::Background { transition, .. }, FieldBinding::TextB) => transition,
+        (CommandFields::Background { duration, .. }, FieldBinding::TextC) => duration,
+        (CommandFields::Background { frame, .. }, FieldBinding::TextD) => frame,
+        (CommandFields::Character { name, .. }, FieldBinding::TextA) => name,
+        (CommandFields::Character { pose, .. }, FieldBinding::TextB) => pose,
+        (CommandFields::Character { slot, .. }, FieldBinding::TextC) => slot,
+        (CommandFields::Character { duration, .. }, FieldBinding::TextD) => duration,
+        (CommandFields::Audio { track, .. }, FieldBinding::TextA) => track,
+        (CommandFields::Audio { channel, .. }, FieldBinding::TextB) => channel,
+        (CommandFields::Audio { volume, .. }, FieldBinding::TextC) => volume,
+        (CommandFields::Audio { duration, .. }, FieldBinding::TextD) => duration,
+        (CommandFields::AudioStop { channel, .. }, FieldBinding::TextA) => channel,
+        (CommandFields::AudioStop { duration, .. }, FieldBinding::TextB) => duration,
+        (CommandFields::Choice { prompt }, FieldBinding::TextA) => prompt,
+        (CommandFields::ChoiceOption { label, .. }, FieldBinding::TextA) => label,
+        (CommandFields::ChoiceOption { enable, .. }, FieldBinding::TextB) => enable,
+        (CommandFields::ChoiceOption { params, .. }, FieldBinding::TextC) => params,
+        (CommandFields::If { condition, .. }, FieldBinding::TextA) => condition,
+        (CommandFields::While { condition }, FieldBinding::TextA) => condition,
+        (CommandFields::Wait { duration, .. }, FieldBinding::TextA) => duration,
+        (CommandFields::Navigate { target, .. }, FieldBinding::TextA) => target,
+        (CommandFields::Navigate { reset, .. }, FieldBinding::TextB) => reset,
+        (CommandFields::Variable { name, .. }, FieldBinding::TextA) => name,
+        (CommandFields::Variable { expr, .. }, FieldBinding::TextB) => expr,
+        (CommandFields::Assign { target, .. }, FieldBinding::TextA) => target,
+        (CommandFields::Assign { expr, .. }, FieldBinding::TextB) => expr,
+        (CommandFields::Raw { code }, FieldBinding::TextA) => code,
+        _ => return,
+    };
+    if *slot == val {
+        return;
+    }
+    *slot = val;
+    if let Some(updated) = state.draft.clone()
+        && project.apply_inspector_edit_and_save(updated)
+    {
+        // Keep focus & cursor inside the active FeathersTextInput without rebuilding InspectorBody.
+        state.last_revision = project.revision;
+        if let Ok(mut preview) = q_preview.single_mut()
+            && let Some(item) = project.selected_command_item()
+        {
+            preview.0 = truncate_multiline(&item.raw_source, 8, 480);
+        }
+    }
+}
+
+fn on_field_bool_changed(
+    change: On<ValueChange<bool>>,
+    q_checks: Query<&FieldBinding>,
+    mut q_preview: Query<&mut Text, With<InspectorSourcePreview>>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+    mut commands: Commands,
+) {
+    let Ok(&binding) = q_checks.get(change.source) else {
+        return;
+    };
+    if !matches!(
+        binding,
+        FieldBinding::BoolFlag | FieldBinding::BoolFlagB | FieldBinding::BoolFlagC
+    ) {
+        return;
+    }
+    if change.value {
+        commands.entity(change.source).insert(Checked);
+    } else {
+        commands.entity(change.source).remove::<Checked>();
+    }
+    let Some(draft) = state.draft.as_mut() else {
+        return;
+    };
+    let flag = match (draft, binding) {
+        (CommandFields::Background { awaited, .. }, FieldBinding::BoolFlag) => awaited,
+        (CommandFields::Character { awaited, .. }, FieldBinding::BoolFlag) => awaited,
+        (CommandFields::Audio { awaited, .. }, FieldBinding::BoolFlag) => awaited,
+        (CommandFields::AudioStop { awaited, .. }, FieldBinding::BoolFlag) => awaited,
+        (CommandFields::Wait { unscaled, .. }, FieldBinding::BoolFlag) => unscaled,
+        (CommandFields::Wait { interruptible, .. }, FieldBinding::BoolFlagB) => interruptible,
+        (CommandFields::Wait { awaited, .. }, FieldBinding::BoolFlagC) => awaited,
+        (CommandFields::Navigate { is_call, .. }, FieldBinding::BoolFlag) => is_call,
+        (CommandFields::Variable { mutable, .. }, FieldBinding::BoolFlag) => mutable,
+        _ => return,
+    };
+    if *flag == change.value {
+        return;
+    }
+    *flag = change.value;
+    if let Some(updated) = state.draft.clone()
+        && project.apply_inspector_edit_and_save(updated)
+    {
+        state.last_revision = project.revision;
+        if let Ok(mut preview) = q_preview.single_mut()
+            && let Some(item) = project.selected_command_item()
+        {
+            preview.0 = truncate_multiline(&item.raw_source, 8, 480);
+        }
+    }
+}
+
+fn on_add_choice_option_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.add_option_to_selected_choice();
+}
+
+fn on_add_option_dialogue_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.insert_command_inside_selected_block(NewCommandPreset::Dialogue);
+}
+
+fn on_add_option_goto_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.insert_command_inside_selected_block(NewCommandPreset::Navigate);
+}
+
+fn on_add_else_branch_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.add_else_to_selected_if();
+}
+
+fn on_project_script_press(
+    mut press: On<PointerPress>,
+    rows: Query<&OpenProjectScriptRow>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<InspectorState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(row) = rows.get(press.event_target()) {
+        project.open_script(&row.path);
+        state.tab = InspectorTab::Command;
+        press.propagate(false);
+    }
+}
+
+fn on_quick_pick_chip_press(
+    mut press: On<PointerPress>,
+    chips: Query<&QuickPickChip>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(chip) = chips.get(press.event_target()) else {
+        return;
+    };
+    let Some(draft) = state.draft.as_mut() else {
+        return;
+    };
+    let text = chip.value.clone();
+    match (draft, chip.binding) {
+        (CommandFields::Background { asset, .. }, FieldBinding::TextA) => *asset = text,
+        (CommandFields::Background { frame, .. }, FieldBinding::ModeSelect) => *frame = text,
+        (CommandFields::ChoiceOption { params, .. }, FieldBinding::TextC) => *params = text,
+        (CommandFields::Character { name, .. }, FieldBinding::TextA) => *name = text,
+        (CommandFields::Character { visibility, .. }, FieldBinding::ModeSelect) => {
+            *visibility = text;
+        }
+        (CommandFields::Audio { kind, duration, .. }, FieldBinding::ModeSelect) => {
+            if text == "voice" {
+                duration.clear();
+            }
+            *kind = text;
+        }
+        (CommandFields::Audio { track, .. }, FieldBinding::TextA) => *track = text,
+        (CommandFields::AudioStop { is_bgm, channel, .. }, FieldBinding::ModeSelect) => {
+            *is_bgm = text == "bgm";
+            if !*is_bgm && channel.trim().is_empty() {
+                *channel = "se1".to_string();
+            }
+        }
+        (CommandFields::Navigate { target, .. }, FieldBinding::TextA) => *target = text,
+        _ => return,
+    }
+    if let Some(updated) = state.draft.clone() {
+        project.apply_inspector_edit_and_save(updated);
+    }
+    press.propagate(false);
+}
+
+fn handle_inspector_scroll(
+    hover_map: Res<HoverMap>,
+    mut wheel: MessageReader<MouseWheel>,
+    parents: Query<&ChildOf>,
+    mut scroll_areas: Query<
+        (Entity, &ComputedNode, &mut ScrollPosition),
+        With<InspectorScrollArea>,
+    >,
+    q_body: Query<&ComputedNode, (With<InspectorBody>, Without<InspectorScrollArea>)>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = scroll_areas.single_mut() else {
+        return;
+    };
+    let mut delta_y = 0.0f32;
+    for ev in wheel.read() {
+        delta_y += match ev.unit {
+            MouseScrollUnit::Line => ev.y * 28.0,
+            MouseScrollUnit::Pixel => ev.y,
+        };
+    }
+    if delta_y.abs() < f32::EPSILON {
+        return;
+    }
+    let hovered = hover_map.values().any(|map| {
+        map.keys().any(|&ent| {
+            ent == scroll_entity
+                || parents
+                    .iter_ancestors(ent)
+                    .any(|anc| anc == scroll_entity)
+        })
+    });
+    if hovered {
+        let viewport_h = (scroll_computed.size().y * scroll_computed.inverse_scale_factor() - 20.0)
+            .max(1.0);
+        let content_h = q_body
+            .single()
+            .ok()
+            .map(|b| b.size().y * b.inverse_scale_factor())
+            .unwrap_or(0.0);
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
+        if (next_y - scroll_pos.y).abs() > 0.01 {
+            scroll_pos.y = next_y;
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+fn seed_initial_text_inputs(
+    mut state: ResMut<InspectorState>,
+    mut q_inputs: Query<(Entity, &InitialFieldValue, &mut EditableText)>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
+) {
+    if !state.pending_text_seed {
+        return;
+    }
+    let mut seeded_any = false;
+    for (ent, init, mut editable) in &mut q_inputs {
+        editable.queue_edit(TextEdit::SelectAll);
+        editable.queue_edit(TextEdit::Insert(init.0.clone().into()));
+        editable.queue_edit(TextEdit::LineStart(false));
+        commands.entity(ent).remove::<InitialFieldValue>();
+        seeded_any = true;
+    }
+    if seeded_any {
+        state.pending_text_seed = false;
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn rebuild_inspector_on_change(
+    project: Res<EditorProject>,
+    mut state: ResMut<InspectorState>,
+    mut q_scroll: Query<&mut ScrollPosition, With<InspectorScrollArea>>,
+    q_body: Query<Entity, With<InspectorBody>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
+) {
+    if state.last_revision == project.revision && state.last_tab == state.tab {
+        return;
+    }
+    let Ok(body_entity) = q_body.single() else {
+        return;
+    };
+    let should_reset_scroll = state.last_tab != state.tab
+        || state.last_active_script != project.active_tab
+        || state.last_selected_command != project.selected_command;
+    if should_reset_scroll
+        && let Ok(mut scroll_pos) = q_scroll.single_mut()
+    {
+        scroll_pos.y = 0.0;
+    }
+    state.last_revision = project.revision;
+    state.last_tab = state.tab;
+    state.last_active_script = project.active_tab.clone();
+    state.last_selected_command = project.selected_command;
+    redraw.write(RequestRedraw);
+
+    commands.entity(body_entity).despawn_children();
+
+    match state.tab {
+        InspectorTab::Command => {
+            let Some(item) = project.selected_command_item() else {
+                state.draft = None;
+                let msg = commands
+                    .spawn_scene(bsn! {
+                        Text("Select a command in the left Command List to inspect and edit its parameters.")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                    })
+                    .id();
+                commands.entity(body_entity).add_child(msg);
+                return;
+            };
+
+            state.draft = Some(item.fields.clone());
+            state.pending_text_seed = true;
+
+            let accent = command_accent(item.kind);
+            let cmd_glyph = icons::command_icon(item.kind);
+            let title = item.kind.label().to_string();
+            let loc = format!("Line {}", item.line);
+
+            // Command type header banner (mirrors Naninovel's Command Line header)
+            let header = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        padding: UiRect::axes(px(8), px(6)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(5)),
+                    }
+                    BackgroundColor({colors::PANEL_HEADER_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        Node {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(8),
+                        }
+                        Children [
+                            Node {
+                                width: px(24),
+                                height: px(20),
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                border_radius: BorderRadius::all(px(4)),
+                            }
+                            BackgroundColor({accent.with_alpha(0.18)})
+                            Children [
+                                @{icons::icon(cmd_glyph, 12.5, accent)}
+                            ]
+                            --
+                            Text({title})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(13.0),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                        ]
+                        --
+                        Text({loc})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                    ]
+                })
+                .id();
+            commands.entity(body_entity).add_child(header);
+
+            // Structured form rows
+            match &item.fields {
+                CommandFields::Comment { text } => {
+                    spawn_text_field(&mut commands, body_entity, "Comment", FieldBinding::TextA, text);
+                }
+                CommandFields::Dialogue {
+                    speaker,
+                    speaker_is_ident,
+                    text,
+                } => {
+                    spawn_text_field(&mut commands, body_entity, "Speaker", FieldBinding::TextA, speaker);
+                    spawn_dialogue_speaker_controls(
+                        &mut commands,
+                        body_entity,
+                        speaker,
+                        *speaker_is_ident,
+                        &project,
+                    );
+                    spawn_text_field(&mut commands, body_entity, "Text", FieldBinding::TextB, text);
+                }
+                CommandFields::Background {
+                    asset,
+                    transition,
+                    duration,
+                    frame,
+                    extra_chain,
+                    awaited,
+                } => {
+                    spawn_text_field(&mut commands, body_entity, "Asset ID", FieldBinding::TextA, asset);
+                    if !asset.trim().is_empty()
+                        && (!project.assets.engine_catalog.textures.is_empty()
+                            || project.assets.engine_catalog.warnings.is_empty())
+                        && !project.assets.has_texture_id(asset.trim())
+                    {
+                        spawn_inline_warning(
+                            &mut commands,
+                            body_entity,
+                            &format!("Texture `{}` is not defined in this project.", asset.trim()),
+                        );
+                    }
+                    let tex_ids: Vec<String> = project
+                        .assets
+                        .texture_candidates()
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    spawn_quick_pick_chips(
+                        &mut commands,
+                        body_entity,
+                        FieldBinding::TextA,
+                        &tex_ids,
+                        asset,
+                    );
+                    let current_frame_mode = if frame.trim().is_empty() {
+                        ""
+                    } else if frame.trim() == "50, 50, 1.125, 0, 1" {
+                        "50, 50, 1.125, 0, 1"
+                    } else {
+                        "custom"
+                    };
+                    spawn_mode_chips(
+                        &mut commands,
+                        body_entity,
+                        "Framing",
+                        &[
+                            ("", "Fit (Full)"),
+                            ("50, 50, 1.125, 0, 1", "Cover (16:9)"),
+                        ],
+                        current_frame_mode,
+                    );
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Frame",
+                        FieldBinding::TextD,
+                        frame,
+                    );
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Transition",
+                        FieldBinding::TextB,
+                        transition,
+                    );
+                    spawn_dropdown_trigger_row(
+                        &mut commands,
+                        body_entity,
+                        "Enum",
+                        transition,
+                        "Pick PictureTransition...",
+                        DropdownTarget::BackgroundTransition,
+                    );
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Duration",
+                        FieldBinding::TextC,
+                        duration,
+                    );
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Await (.await())",
+                        FieldBinding::BoolFlag,
+                        *awaited,
+                    );
+                    if !extra_chain.trim().is_empty() {
+                        spawn_inline_note(
+                            &mut commands,
+                            body_entity,
+                            &format!("Preserved modifiers: {}", extra_chain.trim()),
+                        );
+                    }
+                }
+                CommandFields::Character {
+                    name,
+                    pose,
+                    slot,
+                    visibility,
+                    duration,
+                    awaited,
+                } => {
+                    spawn_text_field(&mut commands, body_entity, "Character", FieldBinding::TextA, name);
+                    let char_ids: Vec<String> = project
+                        .assets
+                        .character_candidates()
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    spawn_quick_pick_chips(
+                        &mut commands,
+                        body_entity,
+                        FieldBinding::TextA,
+                        &char_ids,
+                        name,
+                    );
+                    spawn_mode_chips(
+                        &mut commands,
+                        body_entity,
+                        "Visibility",
+                        &[("", "Keep"), ("show", "Show"), ("hide", "Hide")],
+                        visibility,
+                    );
+                    spawn_text_field(&mut commands, body_entity, "Pose", FieldBinding::TextB, pose);
+                    spawn_text_field(&mut commands, body_entity, "Position", FieldBinding::TextC, slot);
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Duration",
+                        FieldBinding::TextD,
+                        duration,
+                    );
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Await (.await())",
+                        FieldBinding::BoolFlag,
+                        *awaited,
+                    );
+                }
+                CommandFields::Audio {
+                    kind,
+                    track,
+                    channel,
+                    volume,
+                    duration,
+                    awaited,
+                } => {
+                    spawn_mode_chips(
+                        &mut commands,
+                        body_entity,
+                        "Kind",
+                        &[("bgm", "BGM"), ("sfx", "SFX"), ("voice", "Voice")],
+                        kind,
+                    );
+                    spawn_text_field(&mut commands, body_entity, "Track ID", FieldBinding::TextA, track);
+                    if !track.trim().is_empty()
+                        && (!project.assets.engine_catalog.music.is_empty()
+                            || !project.assets.engine_catalog.sfx.is_empty()
+                            || !project.assets.engine_catalog.voices.is_empty()
+                            || project.assets.engine_catalog.warnings.is_empty())
+                        && !project.assets.has_audio_id(kind.trim(), track.trim())
+                    {
+                        spawn_inline_warning(
+                            &mut commands,
+                            body_entity,
+                            &format!("{} `{}` is not defined in this project.", kind.trim(), track.trim()),
+                        );
+                    }
+                    let audio_ids: Vec<String> = project
+                        .assets
+                        .audio_candidates(kind.trim())
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    spawn_quick_pick_chips(
+                        &mut commands,
+                        body_entity,
+                        FieldBinding::TextA,
+                        &audio_ids,
+                        track,
+                    );
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Channel",
+                        FieldBinding::TextB,
+                        channel,
+                    );
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Volume",
+                        FieldBinding::TextC,
+                        volume,
+                    );
+                    if kind != "voice" {
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Fade Time",
+                            FieldBinding::TextD,
+                            duration,
+                        );
+                    }
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Await (.await())",
+                        FieldBinding::BoolFlag,
+                        *awaited,
+                    );
+                }
+                CommandFields::AudioStop {
+                    is_bgm,
+                    channel,
+                    duration,
+                    awaited,
+                } => {
+                    spawn_mode_chips(
+                        &mut commands,
+                        body_entity,
+                        "Target",
+                        &[("bgm", "BGM (.bgm)"), ("named", "Named (.named)")],
+                        if *is_bgm { "bgm" } else { "named" },
+                    );
+                    if !*is_bgm {
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Channel",
+                            FieldBinding::TextA,
+                            channel,
+                        );
+                    }
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Fade Time",
+                        FieldBinding::TextB,
+                        duration,
+                    );
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Await (.await())",
+                        FieldBinding::BoolFlag,
+                        *awaited,
+                    );
+                }
+                CommandFields::Choice { prompt } => {
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Prompt",
+                        FieldBinding::TextA,
+                        prompt,
+                    );
+                    let action_row = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(6),
+                                padding: UiRect::left(px(100)),
+                            }
+                            Children [
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::Plus, 13.5)} },
+                                    @variant: ButtonVariant::Primary,
+                                }
+                                Tooltip("Add Choice Option")
+                                on(on_add_choice_option_clicked)
+                            ]
+                        })
+                        .id();
+                    commands.entity(body_entity).add_child(action_row);
+                }
+                CommandFields::ChoiceOption {
+                    label,
+                    enable,
+                    params,
+                } => {
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Summary",
+                        FieldBinding::TextA,
+                        label,
+                    );
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Enable When",
+                        FieldBinding::TextB,
+                        enable,
+                    );
+                    let param_req = project.detect_choice_param_requirement();
+                    let param_label = param_req
+                        .as_ref()
+                        .map(|r| format!("{} ({})", r.name, r.type_name))
+                        .unwrap_or_else(|| "UI Params".to_string());
+                    if let Some(req) = &param_req {
+                        if params.trim().is_empty() {
+                            spawn_inline_warning(
+                                &mut commands,
+                                body_entity,
+                                &format!(
+                                    "Missing `.params(...)` — `{}` requires `{}: {}`.",
+                                    req.ui_path, req.name, req.type_name
+                                ),
+                            );
+                        } else {
+                            spawn_inline_note(
+                                &mut commands,
+                                body_entity,
+                                &format!("Choice UI `{}` expects `{}: {}`.", req.ui_path, req.name, req.type_name),
+                            );
+                        }
+                        if req.type_name == "Bool" {
+                            spawn_bound_chips(
+                                &mut commands,
+                                body_entity,
+                                &param_label,
+                                FieldBinding::TextC,
+                                &[("", "Unset"), ("true", "True"), ("false", "False")],
+                                params.trim(),
+                            );
+                        }
+                    }
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        &param_label,
+                        FieldBinding::TextC,
+                        params,
+                    );
+                    let action_row = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(6),
+                                padding: UiRect::left(px(100)),
+                            }
+                            Children [
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::Plus, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Sibling Option")
+                                on(on_add_choice_option_clicked)
+                                --
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::MessageSquare, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Dialogue Inside Option")
+                                on(on_add_option_dialogue_clicked)
+                                --
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::ArrowRight, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Goto Inside Option")
+                                on(on_add_option_goto_clicked)
+                            ]
+                        })
+                        .id();
+                    commands.entity(body_entity).add_child(action_row);
+                }
+                CommandFields::If {
+                    condition,
+                    has_else,
+                    ..
+                } => {
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Condition",
+                        FieldBinding::TextA,
+                        condition,
+                    );
+                    let action_row = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(6),
+                                padding: UiRect::left(px(100)),
+                            }
+                            Children [
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::MessageSquare, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Dialogue Inside Branch")
+                                on(on_add_option_dialogue_clicked)
+                                --
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::ArrowRight, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Goto Inside Branch")
+                                on(on_add_option_goto_clicked)
+                            ]
+                        })
+                        .id();
+                    if !*has_else {
+                        let else_btn = commands
+                            .spawn_scene(bsn! {
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::GitFork, 13.0)} },
+                                    @variant: ButtonVariant::Primary,
+                                }
+                                Tooltip("Add Else Branch")
+                                on(on_add_else_branch_clicked)
+                            })
+                            .id();
+                        commands.entity(action_row).add_child(else_btn);
+                    }
+                    commands.entity(body_entity).add_child(action_row);
+                }
+                CommandFields::Else => {
+                    let action_row = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(6),
+                                padding: UiRect::left(px(100)),
+                            }
+                            Children [
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::MessageSquare, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Dialogue Inside Else")
+                                on(on_add_option_dialogue_clicked)
+                                --
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::ArrowRight, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Goto Inside Else")
+                                on(on_add_option_goto_clicked)
+                            ]
+                        })
+                        .id();
+                    commands.entity(body_entity).add_child(action_row);
+                }
+                CommandFields::While { condition } => {
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Condition",
+                        FieldBinding::TextA,
+                        condition,
+                    );
+                    let action_row = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(6),
+                                padding: UiRect::left(px(100)),
+                            }
+                            Children [
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::MessageSquare, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Dialogue Inside Loop")
+                                on(on_add_option_dialogue_clicked)
+                                --
+                                @FeathersToolButton {
+                                    @caption: bsn! { @{icons::button_icon(Icon::ArrowRight, 13.0)} },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                Tooltip("Add Goto Inside Loop")
+                                on(on_add_option_goto_clicked)
+                            ]
+                        })
+                        .id();
+                    commands.entity(body_entity).add_child(action_row);
+                }
+                CommandFields::Wait {
+                    duration,
+                    unscaled,
+                    interruptible,
+                    awaited,
+                } => {
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Duration",
+                        FieldBinding::TextA,
+                        duration,
+                    );
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Unscaled (.unscaled())",
+                        FieldBinding::BoolFlag,
+                        *unscaled,
+                    );
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Interruptible (.interruptible())",
+                        FieldBinding::BoolFlagB,
+                        *interruptible,
+                    );
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Await (.await())",
+                        FieldBinding::BoolFlagC,
+                        *awaited,
+                    );
+                }
+                CommandFields::Navigate {
+                    is_call,
+                    target,
+                    reset,
+                } => {
+                    spawn_bool_field(
+                        &mut commands,
+                        body_entity,
+                        "Call (Gosub)",
+                        FieldBinding::BoolFlag,
+                        *is_call,
+                    );
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Target Path",
+                        FieldBinding::TextA,
+                        target,
+                    );
+                    let active_script = project.active_tab.as_deref().unwrap_or("startup.hks");
+                    let story_scripts: Vec<String> = project
+                        .documents
+                        .keys()
+                        .filter(|p| !project.is_ui_script(p))
+                        .map(|p| EditorProject::format_relative_script_target(active_script, p))
+                        .collect();
+                    spawn_quick_pick_chips(
+                        &mut commands,
+                        body_entity,
+                        FieldBinding::TextA,
+                        &story_scripts,
+                        target,
+                    );
+                    spawn_text_field(
+                        &mut commands,
+                        body_entity,
+                        "Options",
+                        FieldBinding::TextB,
+                        reset,
+                    );
+                }
+                CommandFields::Variable {
+                    mutable,
+                    name,
+                    expr,
+                } => {
+                    if expr.contains('\n') {
+                        spawn_multiline_readonly_notice(
+                            &mut commands,
+                            body_entity,
+                            "Multi-line block expression — switch to Code view to edit directly.",
+                        );
+                    } else {
+                        spawn_bool_field(
+                            &mut commands,
+                            body_entity,
+                            "Mutable (var)",
+                            FieldBinding::BoolFlag,
+                            *mutable,
+                        );
+                        spawn_text_field(&mut commands, body_entity, "Identifier", FieldBinding::TextA, name);
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Expression",
+                            FieldBinding::TextB,
+                            expr,
+                        );
+                    }
+                }
+                CommandFields::Assign { target, expr } => {
+                    if expr.contains('\n') {
+                        spawn_multiline_readonly_notice(
+                            &mut commands,
+                            body_entity,
+                            "Multi-line assignment — switch to Code view to edit directly.",
+                        );
+                    } else {
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Target",
+                            FieldBinding::TextA,
+                            target,
+                        );
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Value",
+                            FieldBinding::TextB,
+                            expr,
+                        );
+                    }
+                }
+                CommandFields::FluentCall {
+                    root_callee,
+                    receiver_is_var,
+                    builder_type,
+                    root_args,
+                    modifiers,
+                } => {
+                    spawn_fluent_call_inspector(
+                        &mut commands,
+                        body_entity,
+                        &project,
+                        root_callee,
+                        *receiver_is_var,
+                        builder_type,
+                        root_args,
+                        modifiers,
+                    );
+                }
+                CommandFields::Raw { code } => {
+                    if code.contains('\n') {
+                        spawn_multiline_readonly_notice(
+                            &mut commands,
+                            body_entity,
+                            "Multi-line HKS block — edit its nested statements below or switch to Code view.",
+                        );
+                    } else {
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "HKS Source",
+                            FieldBinding::TextA,
+                            code,
+                        );
+                    }
+                }
+            }
+
+            // Raw HKS preview box (auto-updated live as parameters change, clipped cleanly)
+            let raw_preview = truncate_multiline(&item.raw_source, 8, 480);
+            let preview_box = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        min_width: px(0),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(4),
+                        padding: UiRect::all(px(8)),
+                        margin: UiRect::top(px(6)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                        overflow: Overflow::clip(),
+                    }
+                    BackgroundColor({colors::GRAPH_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        Text("Source Preview")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        --
+                        Text({raw_preview})
+                        InspectorSourcePreview
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        TextLayout { linebreak: LineBreak::AnyCharacter }
+                    ]
+                })
+                .id();
+            commands.entity(body_entity).add_child(preview_box);
+
+            // Active script Mutations & Navigation context summary (mirrors Naninovel Script Inspector)
+            spawn_script_context_summary(&mut commands, body_entity, &project);
+        }
+        InspectorTab::Project => {
+            spawn_project_overview(&mut commands, body_entity, &project);
+        }
+    }
+}
+
+fn infer_autocomplete_context(label: &str) -> Option<AutocompleteContext> {
+    match label {
+        "Text" | "Prompt" | "Summary" => Some(AutocompleteContext::RichText),
+        "Speaker" => Some(AutocompleteContext::Speaker),
+        "Asset ID" => Some(AutocompleteContext::Background),
+        "Character" => Some(AutocompleteContext::Character),
+        "Track ID" => Some(AutocompleteContext::Audio),
+        "Target Path" => Some(AutocompleteContext::ScriptTarget),
+        "Condition" | "Expression" | "Value" | "Target" | "HKS Source" | "Enable When" => {
+            Some(AutocompleteContext::HksCode)
+        }
+        _ => None,
+    }
+}
+
+fn spawn_text_field(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    binding: FieldBinding,
+    initial: &str,
+) {
+    let label_str = label.to_string();
+    let init_val = initial.to_string();
+    let ac_ctx = infer_autocomplete_context(label);
+    let assigned = !initial.trim().is_empty();
+    let label_color = if assigned {
+        colors::TEXT_PRIMARY
+    } else {
+        colors::FIELD_UNASSIGNED_TEXT
+    };
+    let box_border = if assigned {
+        colors::FIELD_ASSIGNED_BORDER
+    } else {
+        colors::FIELD_UNASSIGNED_BORDER
+    };
+    let input_entity = commands
+        .spawn_scene(bsn! {
+            @FeathersTextInput
+            binding
+            InitialFieldValue({init_val})
+            InheritableFont {
+                font: fonts::MONO,
+                font_size: size::COMPACT_FONT,
+            }
+            on(on_field_text_changed)
+        })
+        .id();
+    if let Some(ctx) = ac_ctx {
+        commands.entity(input_entity).insert(ctx);
+    }
+    let container_entity = commands
+        .spawn_scene(bsn! {
+            @FeathersTextInputContainer
+            Node {
+                flex_grow: 1.0,
+                min_width: px(0),
+                min_height: px(25),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BorderColor::all(box_border)
+        })
+        .id();
+    commands.entity(container_entity).add_child(input_entity);
+
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+            }
+            Children [
+                Node {
+                    width: px(92),
+                    flex_shrink: 0.0,
+                    overflow: Overflow::clip(),
+                }
+                Children [
+                    Text({label_str})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.5),
+                    }
+                    TextColor({label_color})
+                ]
+            ]
+        })
+        .id();
+    commands.entity(row).add_child(container_entity);
+    commands.entity(parent).add_child(row);
+}
+
+fn spawn_quick_pick_chips(
+    commands: &mut Commands,
+    parent: Entity,
+    binding: FieldBinding,
+    candidates: &[String],
+    current: &str,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let container = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(4),
+                padding: UiRect::left(px(100)),
+            }
+        })
+        .id();
+    for item in candidates.iter().take(6) {
+        let active = item == current;
+        let label = item
+            .rsplit('/')
+            .next()
+            .unwrap_or(item)
+            .to_string();
+        let val = item.clone();
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(6), px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(3)),
+                }
+                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                QuickPickChip {
+                    binding: {binding},
+                    value: {val},
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_quick_pick_chip_press)
+                Children [
+                    Text({label})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                ]
+            })
+            .id();
+        commands.entity(container).add_child(chip);
+    }
+    commands.entity(parent).add_child(container);
+}
+
+fn spawn_script_context_summary(
+    commands: &mut Commands,
+    parent: Entity,
+    project: &EditorProject,
+) {
+    let Some(active_path) = project.active_tab.as_deref() else {
+        return;
+    };
+    let Some(doc) = project.documents.get(active_path) else {
+        return;
+    };
+    let mutations: Vec<String> = doc
+        .commands
+        .iter()
+        .filter_map(|c| match &c.fields {
+            CommandFields::Variable { name, expr, .. } if !name.is_empty() => {
+                let short_expr = truncate_single_line(expr, 28);
+                Some(format!("{name} = {short_expr}"))
+            }
+            CommandFields::Assign { target, expr } if !target.is_empty() => {
+                let short_expr = truncate_single_line(expr, 28);
+                Some(format!("{target} = {short_expr}"))
+            }
+            _ => None,
+        })
+        .take(5)
+        .collect();
+    let incoming: Vec<String> = project
+        .graph
+        .nodes
+        .iter()
+        .flat_map(|n| n.outgoing_ports.iter())
+        .filter(|p| p.target_script == active_path)
+        .map(|p| p.source_script.clone())
+        .take(5)
+        .collect();
+    let outgoing: Vec<String> = project
+        .graph
+        .nodes
+        .iter()
+        .flat_map(|n| n.outgoing_ports.iter())
+        .filter(|p| p.source_script == active_path)
+        .map(|p| {
+            if p.is_call {
+                format!("call {}", p.target_label)
+            } else {
+                format!("goto {}", p.target_label)
+            }
+        })
+        .take(5)
+        .collect();
+
+    if mutations.is_empty() && incoming.is_empty() && outgoing.is_empty() {
+        return;
+    }
+
+    let mut lines = Vec::new();
+    if !mutations.is_empty() {
+        lines.push(format!("Mutations:\n  {}", mutations.join("\n  ")));
+    }
+    if !incoming.is_empty() {
+        lines.push(format!("From: {}", incoming.join(", ")));
+    }
+    if !outgoing.is_empty() {
+        lines.push(format!("To: {}", outgoing.join(", ")));
+    }
+    let summary_text = lines.join("\n");
+
+    let card = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                min_width: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(4),
+                padding: UiRect::all(px(8)),
+                margin: UiRect::top(px(4)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+                overflow: Overflow::clip(),
+            }
+            BackgroundColor({colors::GRAPH_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Text("Script Navigation & Mutations")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(11.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+                --
+                Text({summary_text})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(10.5),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                TextLayout { linebreak: LineBreak::AnyCharacter }
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(card);
+}
+
+fn spawn_multiline_readonly_notice(commands: &mut Commands, parent: Entity, msg: &str) {
+    let note = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                padding: UiRect::all(px(8)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({colors::GRAPH_PORT_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Text({msg.to_string()})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(11.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(note);
+}
+
+fn truncate_single_line(s: &str, max_chars: usize) -> String {
+    let first = s.lines().next().unwrap_or("").trim();
+    let has_more_lines = s.contains('\n');
+    let mut chars = first.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() || has_more_lines {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn truncate_multiline(s: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut truncated = false;
+    for (i, line) in s.lines().enumerate() {
+        if i >= max_lines {
+            truncated = true;
+            break;
+        }
+        if i > 0 {
+            out.push('\n');
+        }
+        for ch in line.chars() {
+            if out.chars().count() >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        out.push_str("\n...");
+    }
+    out
+}
+
+fn spawn_mode_chips(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    options: &[(&str, &str)],
+    current: &str,
+) {
+    let label_str = label.to_string();
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+            }
+            Children [
+                Node {
+                    width: px(92),
+                    flex_shrink: 0.0,
+                    overflow: Overflow::clip(),
+                }
+                Children [
+                    Text({label_str})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                ]
+            ]
+        })
+        .id();
+    let chips = commands
+        .spawn_scene(bsn! {
+            Node {
+                flex_grow: 1.0,
+                min_width: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(4),
+            }
+        })
+        .id();
+    for &(val, display_lbl) in options {
+        let active = val == current;
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(8), px(3)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                QuickPickChip {
+                    binding: FieldBinding::ModeSelect,
+                    value: {val.to_string()},
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_quick_pick_chip_press)
+                Children [
+                    Text({display_lbl.to_string()})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(chips).add_child(chip);
+    }
+    commands.entity(row).add_child(chips);
+    commands.entity(parent).add_child(row);
+}
+
+fn spawn_bound_chips(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    binding: FieldBinding,
+    options: &[(&str, &str)],
+    current: &str,
+) {
+    let label_str = label.to_string();
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+            }
+            Children [
+                Node {
+                    width: px(92),
+                    flex_shrink: 0.0,
+                }
+                Children [
+                    Text({label_str})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                ]
+            ]
+        })
+        .id();
+    let chips = commands
+        .spawn(Node {
+            flex_grow: 1.0,
+            min_width: px(0),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            column_gap: px(4),
+            row_gap: px(4),
+            ..default()
+        })
+        .id();
+    for &(val, display_lbl) in options {
+        let active = current == val;
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(7), px(3)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                QuickPickChip {
+                    binding: {binding},
+                    value: {val.to_string()},
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_quick_pick_chip_press)
+                Children [
+                    Text({display_lbl.to_string()})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(chips).add_child(chip);
+    }
+    commands.entity(row).add_child(chips);
+    commands.entity(parent).add_child(row);
+}
+
+fn spawn_inline_warning(commands: &mut Commands, parent: Entity, message: &str) {
+    let text = message.to_string();
+    let banner = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                padding: UiRect::axes(px(8), px(5)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({Color::srgba(0.45, 0.24, 0.08, 0.35)})
+            BorderColor::all(colors::PAUSE_AMBER.with_alpha(0.65))
+            Children [
+                Text({text})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(11.0),
+                }
+                TextColor({colors::PAUSE_AMBER})
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(banner);
+}
+
+fn spawn_inline_note(commands: &mut Commands, parent: Entity, message: &str) {
+    let text = message.to_string();
+    let note = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                padding: UiRect::axes(px(8), px(4)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({colors::GRAPH_PORT_BG})
+            Children [
+                Text({text})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(10.5),
+                }
+                TextColor({colors::TEXT_MUTED})
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(note);
+}
+
+fn spawn_bool_field(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    binding: FieldBinding,
+    checked: bool,
+) {
+    let label_str = label.to_string();
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                padding: UiRect::vertical(px(2)),
+            }
+            Children [
+                @FeathersCheckbox {
+                    @caption: bsn! { @caption({label_str}) },
+                }
+                binding
+                on(on_field_bool_changed)
+            ]
+        })
+        .id();
+    // Apply initial `Checked` state on the checkbox child.
+    if checked {
+        commands.queue(move |world: &mut World| {
+            let checkbox_ent = world
+                .get::<Children>(row)
+                .and_then(|children| children.first().copied());
+            if let Some(ent) = checkbox_ent {
+                world.entity_mut(ent).insert(Checked);
+            }
+        });
+    }
+    commands.entity(parent).add_child(row);
+}
+
+fn spawn_project_overview(commands: &mut Commands, parent: Entity, project: &EditorProject) {
+    let mut header_info = format!(
+        "Workspace: {}\nAssets: {}\nResolution: {}×{}  |  Startup: {}\nScripts: {}  |  Textures: {}  |  Audio: {}",
+        project.workspace_root.display(),
+        project.root.display(),
+        project.canvas_size.0,
+        project.canvas_size.1,
+        project.startup_script,
+        project.documents.len(),
+        project.assets.textures.len(),
+        project.assets.audio.len(),
+    );
+    if let Some(icon) = &project.settings_icon {
+        header_info.push_str(&format!("\nIcon: {icon}"));
+    }
+    if !project.metadata.author.is_empty() {
+        header_info.push_str(&format!("\nAuthor: {}", project.metadata.author));
+    }
+    if !project.metadata.description.is_empty() {
+        header_info.push_str(&format!("\nDescription: {}", project.metadata.description));
+    }
+    let summary = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                min_width: px(0),
+                padding: UiRect::all(px(8)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+                overflow: Overflow::clip(),
+            }
+            BackgroundColor({colors::GRAPH_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Text({header_info})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(11.0),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                TextLayout { linebreak: LineBreak::AnyCharacter }
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(summary);
+
+    // Diagnostics section
+    let diag_title = format!("Diagnostics ({})", project.diagnostics.len());
+    let diag_hdr = commands
+        .spawn_scene(bsn! {
+            Text({diag_title})
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::BOLD),
+                font_size: FontSize::Px(12.0),
+            }
+            TextColor({if project.diagnostics.is_empty() { colors::PLAY_GREEN } else { colors::ERROR_RED }})
+        })
+        .id();
+    commands.entity(parent).add_child(diag_hdr);
+
+    for diag in project.diagnostics.iter().take(12) {
+        let msg = format!("{}: {}", diag.display_location(), diag.message);
+        let diag_path = diag.path.clone();
+        let row = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::FlexStart,
+                    column_gap: px(6),
+                    padding: UiRect::all(px(6)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({Color::srgba(0.45, 0.14, 0.14, 0.35)})
+                OpenProjectScriptRow { path: {diag_path} }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_project_script_press)
+                Children [
+                    @{icons::icon(Icon::CircleAlert, 12.5, colors::ERROR_RED)}
+                    --
+                    Text({msg})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::ERROR_RED})
+                ]
+            })
+            .id();
+        commands.entity(parent).add_child(row);
+    }
+
+    // Project scripts browser (filtered by search query and capped so 600-script projects stay instant)
+    const MAX_PROJECT_SCRIPTS_SHOWN: usize = 80;
+    let query = project.search_query.trim().to_ascii_lowercase();
+    let matching: Vec<(&String, &crate::model::ScriptDocument)> = project
+        .documents
+        .iter()
+        .filter(|(p, _)| query.is_empty() || p.to_ascii_lowercase().contains(&query))
+        .collect();
+    let total_matching = matching.len();
+    let scripts_hdr = commands
+        .spawn_scene(bsn! {
+            Text({if query.is_empty() {
+                format!("Project Scripts ({total_matching})")
+            } else {
+                format!("Project Scripts ({total_matching} matching)")
+            }})
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::BOLD),
+                font_size: FontSize::Px(12.0),
+            }
+            TextColor({colors::TEXT_PRIMARY})
+        })
+        .id();
+    commands.entity(parent).add_child(scripts_hdr);
+
+    for (path, doc) in matching.iter().take(MAX_PROJECT_SCRIPTS_SHOWN) {
+        let active = project.active_tab.as_deref() == Some(path.as_str());
+        let label = if doc.dirty {
+            format!("{path} *")
+        } else {
+            (*path).clone()
+        };
+        let row = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(6),
+                    padding: UiRect::axes(px(8), px(4)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                OpenProjectScriptRow { path: {(*path).clone()} }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_project_script_press)
+                Children [
+                    @{icons::icon(
+                        if project.is_ui_script(path) { Icon::LayoutPanelTop } else { Icon::FileText },
+                        12.0,
+                        if active { colors::GRAPH_NODE_SELECTED_BORDER } else { colors::TEXT_MUTED },
+                    )}
+                    --
+                    Text({label})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(11.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                ]
+            })
+            .id();
+        commands.entity(parent).add_child(row);
+    }
+
+    if total_matching > MAX_PROJECT_SCRIPTS_SHOWN {
+        let extra = total_matching - MAX_PROJECT_SCRIPTS_SHOWN;
+        let more_note = commands
+            .spawn_scene(bsn! {
+                Text({format!("+{extra} more scripts — use the top Search bar to filter")})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(10.5),
+                }
+                TextColor({colors::TEXT_MUTED})
+            })
+            .id();
+        commands.entity(parent).add_child(more_note);
+    }
+}
+
+fn spawn_dialogue_speaker_controls(
+    commands: &mut Commands,
+    parent: Entity,
+    speaker: &str,
+    speaker_is_ident: bool,
+    project: &EditorProject,
+) {
+    let mode_lbl = if speaker_is_ident {
+        "Mode: Identifier (actor: ...)"
+    } else {
+        "Mode: String (\"Speaker\": ...)"
+    };
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+                padding: UiRect::left(px(100)),
+            }
+        })
+        .id();
+    let mode_btn = commands
+        .spawn_scene(bsn! {
+            Node {
+                padding: UiRect::axes(px(8), px(4)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({if speaker_is_ident { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+            BorderColor::all(if speaker_is_ident { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+            ToggleDialogueSpeakerModeBtn
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_toggle_dialogue_speaker_mode)
+            Children [
+                Text({mode_lbl.to_string()})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(10.5),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                Pickable::IGNORE
+            ]
+        })
+        .id();
+    commands.entity(row).add_child(mode_btn);
+
+    if !project.assets.engine_catalog.characters.is_empty() {
+        let pick_lbl = if speaker.trim().is_empty() {
+            "Characters...".to_string()
+        } else {
+            format!("Pick ({})", speaker.trim())
+        };
+        let char_btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                    padding: UiRect::axes(px(8), px(4)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({colors::GRAPH_PORT_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                DropdownTrigger {
+                    target: DropdownTarget::DialogueSpeaker,
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_dropdown_trigger_press)
+                Children [
+                    Text({pick_lbl})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    Pickable::IGNORE
+                    --
+                    @{icons::icon(Icon::ChevronDown, 11.0, colors::TEXT_MUTED)}
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(row).add_child(char_btn);
+    }
+    commands.entity(parent).add_child(row);
+}
+
+fn on_toggle_dialogue_speaker_mode(
+    mut press: On<PointerPress>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Some(CommandFields::Dialogue {
+        speaker_is_ident, ..
+    }) = state.draft.as_mut()
+    else {
+        return;
+    };
+    *speaker_is_ident = !*speaker_is_ident;
+    if let Some(updated) = state.draft.clone() {
+        project.apply_inspector_edit_and_save(updated);
+    }
+    press.propagate(false);
+}
+
+fn spawn_dropdown_trigger_row(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    current_value: &str,
+    placeholder: &str,
+    target: DropdownTarget,
+) {
+    let display = if current_value.trim().is_empty() {
+        placeholder.to_string()
+    } else {
+        current_value.trim().to_string()
+    };
+    let label_str = label.to_string();
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+            }
+            Children [
+                Node {
+                    width: px(92),
+                    flex_shrink: 0.0,
+                    overflow: Overflow::clip(),
+                }
+                Children [
+                    Text({label_str})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                ]
+            ]
+        })
+        .id();
+    let btn = commands
+        .spawn_scene(bsn! {
+            Node {
+                flex_grow: 1.0,
+                min_width: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect::axes(px(8), px(4)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({colors::GRAPH_PORT_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            DropdownTrigger { target: {target} }
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_dropdown_trigger_press)
+            Children [
+                Text({display})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(11.0),
+                }
+                TextColor({if current_value.trim().is_empty() { colors::TEXT_MUTED } else { colors::TEXT_PRIMARY }})
+                Pickable::IGNORE
+                --
+                @{icons::icon(Icon::ChevronDown, 12.0, colors::TEXT_MUTED)}
+                Pickable::IGNORE
+            ]
+        })
+        .id();
+    commands.entity(row).add_child(btn);
+    commands.entity(parent).add_child(row);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_fluent_call_inspector(
+    commands: &mut Commands,
+    parent: Entity,
+    project: &EditorProject,
+    root_callee: &str,
+    receiver_is_var: bool,
+    builder_type: &str,
+    root_args: &[String],
+    modifiers: &[FluentModifierCall],
+) {
+    let schema = story_fluent_schema();
+    let root_kind = if receiver_is_var {
+        format!("Actor Var · {builder_type}")
+    } else {
+        format!("Fluent Call · {builder_type}")
+    };
+    let card = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect::axes(px(8), px(5)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({colors::GRAPH_PORT_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Text({root_callee.to_string()})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(12.0),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                --
+                Text({root_kind})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(10.5),
+                }
+                TextColor({colors::TEXT_MUTED})
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(card);
+
+    if !receiver_is_var
+        && let Some(ctor) = schema.constructor(root_callee)
+    {
+        for (idx, param) in ctor.params.iter().enumerate() {
+            let Some(val) = root_args.get(idx) else {
+                continue;
+            };
+            let lbl = fluent_param_label(idx, param, ctor.params.len() == 1);
+            spawn_fluent_param_control(
+                commands,
+                parent,
+                project,
+                &lbl,
+                param,
+                val,
+                FluentFieldBinding {
+                    mod_index: None,
+                    arg_index: idx,
+                },
+                DropdownTarget::FluentRootArg { arg_index: idx },
+            );
+        }
+    }
+
+    let mut cur_builder = builder_type;
+    for (mod_idx, m) in modifiers.iter().enumerate() {
+        let method_schema = schema
+            .builder(cur_builder)
+            .and_then(|b| b.methods.iter().find(|entry| entry.name == m.method));
+        let mod_header = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect::axes(px(6), px(3)),
+                    margin: UiRect::top(px(4)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({colors::PANEL_HEADER_BG})
+                Children [
+                    Text({format!(".{}({})", m.method, m.args.join(", "))})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                ]
+            })
+            .id();
+        let remove_btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(5), px(2)),
+                    border_radius: BorderRadius::all(px(3)),
+                }
+                BackgroundColor({Color::NONE})
+                RemoveFluentModifierBtn(mod_idx)
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_remove_fluent_modifier)
+                Children [
+                    @{icons::icon(Icon::X, 11.0, colors::TEXT_MUTED)}
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(mod_header).add_child(remove_btn);
+        commands.entity(parent).add_child(mod_header);
+
+        for (arg_idx, val) in m.args.iter().enumerate() {
+            let param_schema = method_schema
+                .and_then(|ms| ms.params.get(arg_idx))
+                .cloned()
+                .unwrap_or(FluentParamSchema {
+                    kind: FluentParamKind::Any,
+                    optional: false,
+                });
+            let lbl = fluent_param_label(
+                arg_idx,
+                &param_schema,
+                m.args.len() == 1,
+            );
+            spawn_fluent_param_control(
+                commands,
+                parent,
+                project,
+                &lbl,
+                &param_schema,
+                val,
+                FluentFieldBinding {
+                    mod_index: Some(mod_idx),
+                    arg_index: arg_idx,
+                },
+                DropdownTarget::FluentModifierArg {
+                    mod_index: mod_idx,
+                    arg_index: arg_idx,
+                },
+            );
+        }
+
+        if let Some(ms) = method_schema {
+            cur_builder = ms.return_type.as_str();
+        }
+    }
+
+    if schema.builder(cur_builder).is_some() {
+        let add_target = DropdownTarget::AddFluentModifier {
+            current_builder: cur_builder.to_string(),
+        };
+        let add_btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    column_gap: px(6),
+                    padding: UiRect::axes(px(8), px(5)),
+                    margin: UiRect::top(px(4)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({colors::GRAPH_PORT_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                DropdownTrigger {
+                    target: {add_target},
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_dropdown_trigger_press)
+                Children [
+                    @{icons::icon(Icon::Plus, 12.0, colors::TEXT_PRIMARY)}
+                    Pickable::IGNORE
+                    --
+                    Text("Add Property")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                    --
+                    @{icons::icon(Icon::ChevronDown, 11.0, colors::TEXT_MUTED)}
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(parent).add_child(add_btn);
+    }
+}
+
+fn fluent_param_label(index: usize, param: &FluentParamSchema, single: bool) -> String {
+    match &param.kind {
+        FluentParamKind::Enum { enum_names } if single => {
+            enum_names.first().cloned().unwrap_or_else(|| "Enum".into())
+        }
+        FluentParamKind::Duration if single => "Duration".into(),
+        FluentParamKind::Bool if single => "Enabled".into(),
+        FluentParamKind::String { asset_hint } if single => match asset_hint {
+            AssetHint::Texture => "Texture".into(),
+            AssetHint::Character => "Character".into(),
+            AssetHint::CharacterPose => "Pose".into(),
+            AssetHint::Music => "Music".into(),
+            AssetHint::Sfx => "SFX".into(),
+            AssetHint::Voice => "Voice".into(),
+            AssetHint::Script => "Script".into(),
+            AssetHint::Stage => "Stage".into(),
+            AssetHint::Movie => "Movie".into(),
+            AssetHint::Effect => "Effect".into(),
+            AssetHint::None => "Value".into(),
+        },
+        _ if single => "Value".into(),
+        _ => format!("Arg {}", index + 1),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_fluent_param_control(
+    commands: &mut Commands,
+    parent: Entity,
+    _project: &EditorProject,
+    label: &str,
+    param: &FluentParamSchema,
+    value: &str,
+    binding: FluentFieldBinding,
+    dropdown_target: DropdownTarget,
+) {
+    let input_entity = commands
+        .spawn_scene(bsn! {
+            @FeathersTextInput
+            binding
+            InitialFieldValue({value.to_string()})
+            InheritableFont {
+                font: fonts::MONO,
+                font_size: size::COMPACT_FONT,
+            }
+            AutocompleteContext::HksCode
+            on(on_field_text_changed)
+        })
+        .id();
+    let assigned = !value.trim().is_empty();
+    let container_entity = commands
+        .spawn_scene(bsn! {
+            @FeathersTextInputContainer
+            Node {
+                flex_grow: 1.0,
+                min_width: px(0),
+                min_height: px(25),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BorderColor::all(if assigned { colors::FIELD_ASSIGNED_BORDER } else { colors::FIELD_UNASSIGNED_BORDER })
+        })
+        .id();
+    commands.entity(container_entity).add_child(input_entity);
+
+    let has_dropdown = match &param.kind {
+        FluentParamKind::Enum { .. } | FluentParamKind::Bool => true,
+        FluentParamKind::String { asset_hint } => !matches!(asset_hint, AssetHint::None),
+        _ => false,
+    };
+
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+            }
+            Children [
+                Node {
+                    width: px(92),
+                    flex_shrink: 0.0,
+                    overflow: Overflow::clip(),
+                }
+                Children [
+                    Text({label.to_string()})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({if assigned { colors::TEXT_PRIMARY } else { colors::FIELD_UNASSIGNED_TEXT }})
+                ]
+            ]
+        })
+        .id();
+    commands.entity(row).add_child(container_entity);
+
+    if has_dropdown {
+        let drop_btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    height: px(25),
+                    padding: UiRect::horizontal(px(6)),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({colors::GRAPH_PORT_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                DropdownTrigger { target: {dropdown_target} }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_dropdown_trigger_press)
+                Children [
+                    @{icons::icon(Icon::ChevronDown, 12.0, colors::TEXT_PRIMARY)}
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(row).add_child(drop_btn);
+    }
+    commands.entity(parent).add_child(row);
+}
+
+fn on_remove_fluent_modifier(
+    mut press: On<PointerPress>,
+    q_btns: Query<&RemoveFluentModifierBtn>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(btn) = q_btns.get(press.event_target()) else {
+        return;
+    };
+    let Some(CommandFields::FluentCall { modifiers, .. }) = state.draft.as_mut() else {
+        return;
+    };
+    if btn.0 < modifiers.len() {
+        modifiers.remove(btn.0);
+        if let Some(updated) = state.draft.clone() {
+            project.apply_inspector_edit_and_save(updated);
+        }
+    }
+    press.propagate(false);
+}
+
+fn on_dropdown_trigger_press(
+    mut press: On<PointerPress>,
+    q_triggers: Query<(&DropdownTrigger, &UiGlobalTransform, &ComputedNode)>,
+    state: Res<InspectorState>,
+    project: Res<EditorProject>,
+    mut dropdown: ResMut<InspectorDropdownState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok((trigger, tf, computed)) = q_triggers.get(press.event_target()) else {
+        return;
+    };
+    press.propagate(false);
+
+    if dropdown.open && dropdown.target == trigger.target {
+        dropdown.open = false;
+        dropdown.revision = dropdown.revision.wrapping_add(1);
+        return;
+    }
+
+    let Some(draft) = state.draft.as_ref() else {
+        return;
+    };
+    let options = build_dropdown_options(&trigger.target, draft, &project);
+    if options.is_empty() {
+        dropdown.open = false;
+        dropdown.revision = dropdown.revision.wrapping_add(1);
+        return;
+    }
+
+    let inv = computed.inverse_scale_factor();
+    let (_, _, center) = tf.to_scale_angle_translation();
+    let half = computed.size() * 0.5;
+    dropdown.open = true;
+    dropdown.just_opened = true;
+    dropdown.target = trigger.target.clone();
+    dropdown.items = options;
+    dropdown.anchor_below = Vec2::new((center.x - half.x) * inv, (center.y + half.y) * inv + 4.0);
+    dropdown.anchor_above_y = (center.y - half.y) * inv - 4.0;
+    dropdown.anchor_width = (computed.size().x * inv).max(210.0);
+    dropdown.last_project_revision = project.revision;
+    dropdown.last_selected_command = project.selected_command;
+    dropdown.last_active_script = project.active_tab.clone();
+    dropdown.last_tab = state.tab;
+    dropdown.revision = dropdown.revision.wrapping_add(1);
+}
+
+fn build_dropdown_options(
+    target: &DropdownTarget,
+    draft: &CommandFields,
+    project: &EditorProject,
+) -> Vec<DropdownOption> {
+    let schema = story_fluent_schema();
+    match target {
+        DropdownTarget::BackgroundTransition => {
+            let current = match draft {
+                CommandFields::Background { transition, .. } => transition.trim(),
+                _ => "",
+            };
+            let Some(en) = schema.enum_schema("PictureTransition") else {
+                return Vec::new();
+            };
+            en.variants
+                .iter()
+                .map(|v| {
+                    let val = format!(".{}", v.name);
+                    DropdownOption {
+                        selected: current == val,
+                        label: val.clone(),
+                        insert_value: val,
+                        detail: "PictureTransition".to_string(),
+                    }
+                })
+                .collect()
+        }
+        DropdownTarget::DialogueSpeaker => {
+            let current = match draft {
+                CommandFields::Dialogue { speaker, .. } => speaker.trim(),
+                _ => "",
+            };
+            project
+                .assets
+                .engine_catalog
+                .characters
+                .iter()
+                .map(|c| DropdownOption {
+                    selected: current.eq_ignore_ascii_case(&c.id)
+                        || current.eq_ignore_ascii_case(&c.display_name),
+                    label: if c.display_name.is_empty() || c.display_name == c.id {
+                        c.id.clone()
+                    } else {
+                        format!("{} ({})", c.id, c.display_name)
+                    },
+                    insert_value: c.id.clone(),
+                    detail: format!("{} poses", c.poses.len()),
+                })
+                .collect()
+        }
+        DropdownTarget::FluentRootArg { arg_index } => {
+            let CommandFields::FluentCall {
+                root_callee,
+                receiver_is_var,
+                root_args,
+                ..
+            } = draft
+            else {
+                return Vec::new();
+            };
+            if *receiver_is_var {
+                return Vec::new();
+            }
+            let Some(ctor) = schema.constructor(root_callee) else {
+                return Vec::new();
+            };
+            let Some(param) = ctor.params.get(*arg_index) else {
+                return Vec::new();
+            };
+            let current = root_args.get(*arg_index).map(String::as_str).unwrap_or("");
+            options_for_param(param, current, project, None)
+        }
+        DropdownTarget::FluentModifierArg {
+            mod_index,
+            arg_index,
+        } => {
+            let CommandFields::FluentCall {
+                root_callee,
+                receiver_is_var,
+                builder_type,
+                root_args,
+                modifiers,
+            } = draft
+            else {
+                return Vec::new();
+            };
+            let mut cur_builder = builder_type.as_str();
+            let mut found_param = None;
+            for (idx, m) in modifiers.iter().enumerate() {
+                let Some(b) = schema.builder(cur_builder) else {
+                    break;
+                };
+                let Some(ms) = b.methods.iter().find(|entry| entry.name == m.method) else {
+                    break;
+                };
+                if idx == *mod_index {
+                    found_param = ms.params.get(*arg_index).cloned();
+                    break;
+                }
+                cur_builder = ms.return_type.as_str();
+            }
+            let Some(param) = found_param else {
+                return Vec::new();
+            };
+            let current = modifiers
+                .get(*mod_index)
+                .and_then(|m| m.args.get(*arg_index))
+                .map(String::as_str)
+                .unwrap_or("");
+            let actor_hint = infer_actor_character_id(project, root_callee, *receiver_is_var, root_args);
+            options_for_param(&param, current, project, actor_hint.as_deref())
+        }
+        DropdownTarget::AddFluentModifier { current_builder } => {
+            let Some(builder) = schema.builder(current_builder) else {
+                return Vec::new();
+            };
+            builder
+                .methods
+                .iter()
+                .map(|m| {
+                    let sig = if m.params.is_empty() {
+                        "()".to_string()
+                    } else {
+                        format!(
+                            "({})",
+                            m.params
+                                .iter()
+                                .map(short_param_kind_name)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    DropdownOption {
+                        label: format!(".{}{sig}", m.name),
+                        insert_value: m.name.clone(),
+                        detail: m.return_type.clone(),
+                        selected: false,
+                    }
+                })
+                .collect()
+        }
+        DropdownTarget::None => Vec::new(),
+    }
+}
+
+fn short_param_kind_name(param: &FluentParamSchema) -> String {
+    let base = match &param.kind {
+        FluentParamKind::Bool => "Bool".to_string(),
+        FluentParamKind::Int => "Int".to_string(),
+        FluentParamKind::Float => "Float".to_string(),
+        FluentParamKind::Duration => "Duration".to_string(),
+        FluentParamKind::String { asset_hint } => match asset_hint {
+            AssetHint::CharacterPose => "Pose".into(),
+            AssetHint::Texture => "Texture".into(),
+            AssetHint::Music => "Music".into(),
+            AssetHint::Sfx => "SFX".into(),
+            AssetHint::Voice => "Voice".into(),
+            AssetHint::Script => "Script".into(),
+            _ => "String".into(),
+        },
+        FluentParamKind::Enum { enum_names } => enum_names.join(" | "),
+        FluentParamKind::Handle { type_name } => type_name.clone(),
+        FluentParamKind::Any => "Any".to_string(),
+    };
+    if param.optional {
+        format!("{base}?")
+    } else {
+        base
+    }
+}
+
+fn options_for_param(
+    param: &FluentParamSchema,
+    current: &str,
+    project: &EditorProject,
+    actor_char_id: Option<&str>,
+) -> Vec<DropdownOption> {
+    let schema = story_fluent_schema();
+    match &param.kind {
+        FluentParamKind::Enum { enum_names } => {
+            let mut out = Vec::new();
+            for enum_name in enum_names {
+                if let Some(en) = schema.enum_schema(enum_name) {
+                    for variant in &en.variants {
+                        let insert_value = if variant.params.is_empty() {
+                            format!(".{}", variant.name)
+                        } else {
+                            let args: Vec<String> = variant
+                                .params
+                                .iter()
+                                .map(|pk| default_expr_for_kind(pk, project, None))
+                                .collect();
+                            format!(".{}({})", variant.name, args.join(", "))
+                        };
+                        out.push(DropdownOption {
+                            selected: current.trim() == insert_value
+                                || current.trim().starts_with(&format!(".{}(", variant.name)),
+                            label: insert_value.clone(),
+                            insert_value,
+                            detail: enum_name.clone(),
+                        });
+                    }
+                }
+            }
+            out
+        }
+        FluentParamKind::Bool => ["true", "false"]
+            .into_iter()
+            .map(|b| DropdownOption {
+                selected: current.trim() == b,
+                label: b.to_string(),
+                insert_value: b.to_string(),
+                detail: "Bool".to_string(),
+            })
+            .collect(),
+        FluentParamKind::String { asset_hint } => match asset_hint {
+            AssetHint::Texture => project
+                .assets
+                .texture_candidates()
+                .into_iter()
+                .map(|(id, src)| {
+                    let quoted = format!("\"{}\"", crate::model::command_list::escape_hks_string(&id));
+                    DropdownOption {
+                        selected: current.trim() == quoted,
+                        label: id,
+                        insert_value: quoted,
+                        detail: src,
+                    }
+                })
+                .collect(),
+            AssetHint::Music => project
+                .assets
+                .audio_candidates("bgm")
+                .into_iter()
+                .map(|(id, src)| {
+                    let quoted = format!("\"{}\"", crate::model::command_list::escape_hks_string(&id));
+                    DropdownOption {
+                        selected: current.trim() == quoted,
+                        label: id,
+                        insert_value: quoted,
+                        detail: src,
+                    }
+                })
+                .collect(),
+            AssetHint::Sfx => project
+                .assets
+                .audio_candidates("sfx")
+                .into_iter()
+                .map(|(id, src)| {
+                    let quoted = format!("\"{}\"", crate::model::command_list::escape_hks_string(&id));
+                    DropdownOption {
+                        selected: current.trim() == quoted,
+                        label: id,
+                        insert_value: quoted,
+                        detail: src,
+                    }
+                })
+                .collect(),
+            AssetHint::Voice => project
+                .assets
+                .audio_candidates("voice")
+                .into_iter()
+                .map(|(id, src)| {
+                    let quoted = format!("\"{}\"", crate::model::command_list::escape_hks_string(&id));
+                    DropdownOption {
+                        selected: current.trim() == quoted,
+                        label: id,
+                        insert_value: quoted,
+                        detail: src,
+                    }
+                })
+                .collect(),
+            AssetHint::Character => project
+                .assets
+                .engine_catalog
+                .characters
+                .iter()
+                .map(|c| {
+                    let quoted = format!("\"{}\"", crate::model::command_list::escape_hks_string(&c.id));
+                    DropdownOption {
+                        selected: current.trim() == quoted,
+                        label: c.id.clone(),
+                        insert_value: quoted,
+                        detail: c.display_name.clone(),
+                    }
+                })
+                .collect(),
+            AssetHint::CharacterPose => {
+                let mut out = Vec::new();
+                for c in &project.assets.engine_catalog.characters {
+                    if let Some(target_char) = actor_char_id
+                        && !c.id.eq_ignore_ascii_case(target_char)
+                        && !c.display_name.eq_ignore_ascii_case(target_char)
+                    {
+                        continue;
+                    }
+                    for pose in &c.poses {
+                        let quoted = format!("\"{}\"", crate::model::command_list::escape_hks_string(pose));
+                        out.push(DropdownOption {
+                            selected: current.trim() == quoted,
+                            label: pose.clone(),
+                            insert_value: quoted,
+                            detail: c.id.clone(),
+                        });
+                    }
+                }
+                if out.is_empty() && actor_char_id.is_some() {
+                    return options_for_param(param, current, project, None);
+                }
+                out
+            }
+            AssetHint::Script => {
+                let active_script = project.active_tab.as_deref().unwrap_or("startup.hks");
+                project
+                    .documents
+                    .keys()
+                    .filter(|p| !project.is_ui_script(p))
+                    .map(|p| {
+                        let target_at = EditorProject::format_relative_script_target(active_script, p);
+                        DropdownOption {
+                            selected: current.trim() == target_at,
+                            label: target_at.clone(),
+                            insert_value: target_at,
+                            detail: p.clone(),
+                        }
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn infer_actor_character_id(
+    project: &EditorProject,
+    root_callee: &str,
+    receiver_is_var: bool,
+    root_args: &[String],
+) -> Option<String> {
+    project.resolve_actor_character_id(
+        project.active_tab.as_deref(),
+        root_callee,
+        receiver_is_var,
+        root_args,
+    )
+}
+
+fn default_expr_for_kind(
+    kind: &FluentParamKind,
+    project: &EditorProject,
+    actor_char_id: Option<&str>,
+) -> String {
+    let schema = story_fluent_schema();
+    match kind {
+        FluentParamKind::Bool => "false".into(),
+        FluentParamKind::Int => "0".into(),
+        FluentParamKind::Float => "1.0".into(),
+        FluentParamKind::Duration => "0.5s".into(),
+        FluentParamKind::String { asset_hint } => match asset_hint {
+            AssetHint::CharacterPose => project
+                .assets
+                .engine_catalog
+                .characters
+                .iter()
+                .find(|c| {
+                    actor_char_id
+                        .map(|t| c.id.eq_ignore_ascii_case(t) || c.display_name.eq_ignore_ascii_case(t))
+                        .unwrap_or(true)
+                })
+                .and_then(|c| c.poses.first())
+                .map(|p| format!("\"{}\"", crate::model::command_list::escape_hks_string(p)))
+                .unwrap_or_else(|| "\"\"".into()),
+            AssetHint::Texture => project
+                .assets
+                .texture_candidates()
+                .first()
+                .map(|(id, _)| format!("\"{}\"", crate::model::command_list::escape_hks_string(id)))
+                .unwrap_or_else(|| "\"\"".into()),
+            _ => "\"\"".into(),
+        },
+        FluentParamKind::Enum { enum_names } => enum_names
+            .first()
+            .and_then(|en| schema.enum_schema(en))
+            .and_then(|en| en.variants.first())
+            .map(|v| {
+                if v.params.is_empty() {
+                    format!(".{}", v.name)
+                } else {
+                    let args: Vec<String> = v
+                        .params
+                        .iter()
+                        .map(|pk| default_expr_for_kind(pk, project, None))
+                        .collect();
+                    format!(".{}({})", v.name, args.join(", "))
+                }
+            })
+            .unwrap_or_else(|| ".".into()),
+        FluentParamKind::Handle { .. } | FluentParamKind::Any => "\"\"".into(),
+    }
+}
+
+fn dismiss_dropdown_on_context_or_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    hover_map: Res<HoverMap>,
+    parents: Query<&ChildOf>,
+    q_root: Query<Entity, With<InspectorDropdownRoot>>,
+    state: Res<InspectorState>,
+    project: Res<EditorProject>,
+    mut dropdown: ResMut<InspectorDropdownState>,
+) {
+    if !dropdown.open {
+        dropdown.just_opened = false;
+        return;
+    }
+    if dropdown.just_opened {
+        dropdown.just_opened = false;
+        return;
+    }
+    let context_changed = dropdown.last_tab != state.tab
+        || dropdown.last_selected_command != project.selected_command
+        || dropdown.last_active_script != project.active_tab;
+    if context_changed || keys.just_pressed(KeyCode::Escape) {
+        dropdown.open = false;
+        dropdown.revision = dropdown.revision.wrapping_add(1);
+        return;
+    }
+    if mouse.just_pressed(MouseButton::Left) {
+        let Ok(root_ent) = q_root.single() else {
+            return;
+        };
+        let inside_dropdown = hover_map.values().any(|map| {
+            map.keys().any(|&ent| {
+                ent == root_ent || parents.iter_ancestors(ent).any(|anc| anc == root_ent)
+            })
+        });
+        if !inside_dropdown {
+            dropdown.open = false;
+            dropdown.revision = dropdown.revision.wrapping_add(1);
+        }
+    }
+}
+
+fn rebuild_dropdown_overlay_on_change(
+    mut commands: Commands,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut dropdown: ResMut<InspectorDropdownState>,
+    mut q_root: Query<(Entity, &mut Node, &mut ScrollPosition), With<InspectorDropdownRoot>>,
+) {
+    if dropdown.last_built_revision == dropdown.revision {
+        return;
+    }
+    dropdown.last_built_revision = dropdown.revision;
+
+    let Ok((root_entity, mut style, mut scroll)) = q_root.single_mut() else {
+        return;
+    };
+    commands.entity(root_entity).despawn_children();
+    scroll.y = 0.0;
+
+    if !dropdown.open || dropdown.items.is_empty() {
+        style.display = Display::None;
+        return;
+    }
+
+    let win_size = windows
+        .single()
+        .map(|w| Vec2::new(w.width(), w.height()))
+        .unwrap_or(Vec2::new(1540.0, 920.0));
+    let est_h = (dropdown.items.len().min(10) as f32) * 26.0 + 10.0;
+    let width = dropdown.anchor_width.clamp(210.0, 320.0);
+    let x = dropdown.anchor_below.x.clamp(8.0, (win_size.x - width - 8.0).max(8.0));
+    let y = if dropdown.anchor_below.y + est_h > win_size.y - 12.0 {
+        (dropdown.anchor_above_y - est_h).max(8.0)
+    } else {
+        dropdown.anchor_below.y.max(8.0)
+    };
+    style.left = px(x);
+    style.top = px(y);
+    style.width = px(width);
+    style.display = Display::Flex;
+
+    for (idx, item) in dropdown.items.iter().enumerate() {
+        let bg = if item.selected {
+            colors::ROW_SELECTED_BG
+        } else {
+            Color::NONE
+        };
+        let label = item.label.clone();
+        let detail = item.detail.clone();
+        let row = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: px(8),
+                    padding: UiRect::axes(px(8), px(4)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({bg})
+                DropdownOptionItem { index: {idx} }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_dropdown_option_over)
+                on(on_dropdown_option_out)
+                on(on_dropdown_option_press)
+                Children [
+                    Text({label})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                    --
+                    Text({detail})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(root_entity).add_child(row);
+    }
+}
+
+fn on_dropdown_option_over(
+    over: On<PointerOver>,
+    dropdown: Res<InspectorDropdownState>,
+    mut q_rows: Query<(&DropdownOptionItem, &mut BackgroundColor)>,
+) {
+    if let Ok((item, mut bg)) = q_rows.get_mut(over.event_target())
+        && dropdown.items.get(item.index).is_some_and(|opt| !opt.selected)
+    {
+        bg.0 = colors::ROW_HOVER;
+    }
+}
+
+fn on_dropdown_option_out(
+    out: On<PointerOut>,
+    dropdown: Res<InspectorDropdownState>,
+    mut q_rows: Query<(&DropdownOptionItem, &mut BackgroundColor)>,
+) {
+    if let Ok((item, mut bg)) = q_rows.get_mut(out.event_target()) {
+        let selected = dropdown.items.get(item.index).is_some_and(|opt| opt.selected);
+        bg.0 = if selected {
+            colors::ROW_SELECTED_BG
+        } else {
+            Color::NONE
+        };
+    }
+}
+
+fn on_dropdown_option_press(
+    mut press: On<PointerPress>,
+    q_rows: Query<&DropdownOptionItem>,
+    mut dropdown: ResMut<InspectorDropdownState>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(row) = q_rows.get(press.event_target()) else {
+        return;
+    };
+    let Some(opt) = dropdown.items.get(row.index).cloned() else {
+        return;
+    };
+    let target = dropdown.target.clone();
+    dropdown.open = false;
+    dropdown.revision = dropdown.revision.wrapping_add(1);
+    press.propagate(false);
+
+    let Some(draft) = state.draft.as_mut() else {
+        return;
+    };
+    let schema = story_fluent_schema();
+    match target {
+        DropdownTarget::BackgroundTransition => {
+            if let CommandFields::Background { transition, .. } = draft {
+                *transition = opt.insert_value;
+            }
+        }
+        DropdownTarget::DialogueSpeaker => {
+            if let CommandFields::Dialogue { speaker, .. } = draft {
+                *speaker = opt.insert_value;
+            }
+        }
+        DropdownTarget::FluentRootArg { arg_index } => {
+            if let CommandFields::FluentCall { root_args, .. } = draft
+                && let Some(slot) = root_args.get_mut(arg_index)
+            {
+                *slot = opt.insert_value;
+            }
+        }
+        DropdownTarget::FluentModifierArg {
+            mod_index,
+            arg_index,
+        } => {
+            if let CommandFields::FluentCall { modifiers, .. } = draft
+                && let Some(m) = modifiers.get_mut(mod_index)
+                && let Some(slot) = m.args.get_mut(arg_index)
+            {
+                *slot = opt.insert_value;
+            }
+        }
+        DropdownTarget::AddFluentModifier { current_builder } => {
+            if let CommandFields::FluentCall {
+                root_callee,
+                receiver_is_var,
+                root_args,
+                modifiers,
+                ..
+            } = draft
+                && let Some(builder) = schema.builder(&current_builder)
+                && let Some(ms) = builder.methods.iter().find(|entry| entry.name == opt.insert_value)
+            {
+                let actor_hint = infer_actor_character_id(
+                    &project,
+                    root_callee,
+                    *receiver_is_var,
+                    root_args,
+                );
+                let default_args: Vec<String> = ms
+                    .params
+                    .iter()
+                    .filter(|p| !p.optional)
+                    .map(|p| default_expr_for_kind(&p.kind, &project, actor_hint.as_deref()))
+                    .collect();
+                modifiers.push(FluentModifierCall {
+                    method: ms.name.clone(),
+                    args: default_args,
+                });
+            }
+        }
+        DropdownTarget::None => return,
+    }
+
+    if let Some(updated) = state.draft.clone() {
+        project.apply_inspector_edit_and_save(updated);
+    }
+}
