@@ -1085,7 +1085,9 @@ fn collect_expr_stmt(
             }
             "story.goto" | "story.call" => {
                 let is_call = root_name == "story.call";
-                let target_opt = root_args.first().and_then(|a| expr_as_string(&a.value));
+                let target_opt = root_args
+                    .first()
+                    .and_then(|a| super::graph::extract_nav_target(&a.value));
                 let target = target_opt.clone().unwrap_or_else(|| {
                     root_args
                         .first()
@@ -1422,14 +1424,20 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
             reset,
         } => {
             let fn_name = if *is_call { "story.call" } else { "story.goto" };
-            if reset.trim().is_empty() {
-                format!("{fn_name}(\"{}\")", escape_hks_string(target.trim()))
+            let t = target.trim();
+            let arg = if t.starts_with('@') {
+                t.to_string()
+            } else if t.is_empty() {
+                "\"\"".to_string()
+            } else if !t.contains('/') && !t.ends_with(".hks") && t.split('.').all(hiraku_script::project::is_valid_module_segment) {
+                format!("@{t}")
             } else {
-                format!(
-                    "{fn_name}(\"{}\", {})",
-                    escape_hks_string(target.trim()),
-                    reset.trim()
-                )
+                format!("\"{}\"", escape_hks_string(t))
+            };
+            if reset.trim().is_empty() {
+                format!("{fn_name}({arg})")
+            } else {
+                format!("{fn_name}({arg}, {})", reset.trim())
             }
         }
         CommandFields::Variable {
@@ -2365,6 +2373,7 @@ fn stmt_span(stmt: &Stmt) -> Range<usize> {
         | Stmt::TypeAlias { span, .. }
         | Stmt::Function { span, .. }
         | Stmt::Let { span, .. }
+        | Stmt::LetDestructure { span, .. }
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::If { span, .. }

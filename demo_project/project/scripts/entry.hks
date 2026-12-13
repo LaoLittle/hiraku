@@ -6,13 +6,13 @@ let playerName = "Hero"
 
 choice {
     option("Follow Route A (Day 1)") {
-        story.goto("route_a/day1.hks")
+        story.goto(@route_a.day1)
     }
     option("Explore Route B (Scene X)") {
-        story.goto("route_b/scene_x.hks")
+        story.goto(@route_b.scene_x)
     }
     option("Visit Secret Route (Call)") {
-        story.call("secret_route.hks")
-        story.goto("entry.hks")
+        story.call(@secret_route)
+        story.goto(@entry)
     }
 }

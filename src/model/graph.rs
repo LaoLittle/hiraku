@@ -28,7 +28,7 @@ pub struct CachedScriptAnalysis {
 impl CachedScriptAnalysis {
     pub fn from_source(path: &str, source: &str) -> Self {
         let is_story_script = path.ends_with(".hks")
-            && !hiraku_ui::is_ui_source_path(path)
+            && !is_ui_script_source(source)
             && !is_library_module(source);
         if !is_story_script {
             return Self {
@@ -204,17 +204,115 @@ struct ExtractedLink {
     source_line: usize,
 }
 
-/// Returns true when a `.hks` file begins with a `module <name>` declaration (library module,
-/// not a standalone story entry).
+/// Returns true if a `.hks` source exports at least one `global fn ... -> UiNode`.
+pub fn is_ui_script_source(source: &str) -> bool {
+    if !source.contains("UiNode") {
+        return false;
+    }
+    hiraku_script::parse_program(source)
+        .is_ok_and(|program| hiraku_ui::has_ui_component_exports(&program))
+}
+
+/// Flatten a `@...` module reference expression (`@adv02`, `@ch01.adv01`, `@super.entry`,
+/// `@root.scripts.ch02.adv01`) into its anchor and dot-separated path segments.
+pub fn flatten_at_module_ref(expr: &Expr) -> Option<(hiraku_script::ast::ModuleAnchor, Vec<String>)> {
+    match &expr.kind {
+        ExprKind::ModuleRef { anchor, name } => {
+            let mut segs = Vec::new();
+            if let Some(n) = name {
+                segs.push(n.clone());
+            }
+            Some((*anchor, segs))
+        }
+        ExprKind::Member { object, name } => {
+            let (anchor, mut segs) = flatten_at_module_ref(object)?;
+            segs.push(name.clone());
+            Some((anchor, segs))
+        }
+        _ => None,
+    }
+}
+
+/// Format an AST navigation argument (`@ch01.adv01`, `@super.entry`, `@root.entry`,
+/// or a legacy string literal) into its raw target spelling.
+pub fn extract_nav_target(expr: &Expr) -> Option<String> {
+    if let Some((anchor, segments)) = flatten_at_module_ref(expr) {
+        let mut out = String::from("@");
+        match anchor {
+            hiraku_script::ast::ModuleAnchor::Local => {}
+            hiraku_script::ast::ModuleAnchor::Root => {
+                out.push_str("root");
+                if !segments.is_empty() {
+                    out.push('.');
+                }
+            }
+            hiraku_script::ast::ModuleAnchor::Super => {
+                out.push_str("super");
+                if !segments.is_empty() {
+                    out.push('.');
+                }
+            }
+        }
+        out.push_str(&segments.join("."));
+        return Some(out);
+    }
+    match &expr.kind {
+        ExprKind::ModuleValue(canonical) => Some(format!("@root.{canonical}")),
+        ExprKind::String { value, .. } => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Returns true when a `.hks` file is a legacy `module <name>` file or a pure
+/// declaration-only data/helper module (only `global`/`fn`/`struct`/`enum`/`type`
+/// declarations and static `@` bindings, with zero top-level imperative statements).
 pub fn is_library_module(source: &str) -> bool {
     for line in source.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with("//") {
             continue;
         }
-        return t.starts_with("module ");
+        if t.starts_with("module ") {
+            return true;
+        }
+        break;
     }
-    false
+    let Ok(program) = hiraku_script::parse_program(source) else {
+        return false;
+    };
+    if program.statements.is_empty() {
+        return false;
+    }
+    let has_export = program.statements.iter().any(|stmt| {
+        matches!(
+            stmt,
+            Stmt::Struct { exported: true, .. }
+                | Stmt::Enum { exported: true, .. }
+                | Stmt::TypeAlias { exported: true, .. }
+                | Stmt::Function { exported: true, .. }
+                | Stmt::Global { .. }
+        )
+    });
+    has_export
+        && program.statements.iter().all(|stmt| {
+            matches!(
+                stmt,
+                Stmt::Struct { .. }
+                    | Stmt::Enum { .. }
+                    | Stmt::TypeAlias { .. }
+                    | Stmt::Function { .. }
+                    | Stmt::Extend { .. }
+                    | Stmt::Protocol { .. }
+                    | Stmt::Property { .. }
+                    | Stmt::Global { .. }
+                    | Stmt::LetDestructure { .. }
+                    | Stmt::Let {
+                        mutable: false,
+                        type_annotation: None,
+                        ..
+                    }
+            )
+        })
 }
 
 /// Builds a Story Flow Graph from all story `.hks` documents, preserving existing
@@ -1632,6 +1730,7 @@ fn stmt_byte_span(stmt: &Stmt) -> (usize, usize) {
         | Stmt::TypeAlias { span, .. }
         | Stmt::Function { span, .. }
         | Stmt::Let { span, .. }
+        | Stmt::LetDestructure { span, .. }
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::If { span, .. }
@@ -1876,8 +1975,8 @@ fn analyze_expr_outcome(
         } => {
             let name = expr_callee_name(callee);
             if name == "story.goto" {
-                let is_unconnected = arguments.first().is_some_and(|a| {
-                    matches!(&a.value.kind, ExprKind::String { value, .. } if value.trim().is_empty())
+                let is_unconnected = arguments.first().is_none_or(|a| {
+                    extract_nav_target(&a.value).is_some_and(|v| v.trim().is_empty())
                 });
                 return if is_unconnected {
                     BlockOutcome::NORMAL
@@ -1887,10 +1986,10 @@ fn analyze_expr_outcome(
             }
             if name == "story.call"
                 && let Some(first) = arguments.first()
-                && let ExprKind::String { value, .. } = &first.value.kind
+                && let Some(value) = extract_nav_target(&first.value)
                 && !value.trim().is_empty()
             {
-                let target = resolve_relative_script(script_path, value);
+                let target = resolve_relative_script(script_path, &value);
                 if may_return.get(&target) == Some(&false) {
                     return BlockOutcome::DIVERGE;
                 }
@@ -1910,7 +2009,7 @@ pub fn find_unreachable_after_navigation(
 ) -> Vec<UnreachableCodeWarning> {
     let mut warnings = Vec::new();
     for (path, src) in documents {
-        if !path.ends_with(".hks") || hiraku_ui::is_ui_source_path(path) || is_library_module(src) {
+        if !path.ends_with(".hks") || is_ui_script_source(src) || is_library_module(src) {
             continue;
         }
         if !src.contains("story.goto") && !src.contains("story.call") {
@@ -2015,11 +2114,12 @@ fn describe_diverging_stmt(script_path: &str, stmt: &Stmt) -> String {
                 }
                 if name == "story.call"
                     && let Some(first) = arguments.first()
-                    && let ExprKind::String { value, .. } = &first.value.kind
+                    && let Some(value) = extract_nav_target(&first.value)
+                    && !value.trim().is_empty()
                 {
-                    let resolved = resolve_relative_script(script_path, value);
+                    let resolved = resolve_relative_script(script_path, &value);
                     return format!(
-                        "non-returning `story.call(\"{resolved}\")` (callee always terminates via `story.goto`)"
+                        "non-returning `story.call({value})` (`{resolved}` always terminates via `story.goto`)"
                     );
                 }
             }
@@ -2351,12 +2451,12 @@ fn walk_expr_links(
             let name = expr_callee_name(callee);
             if name == "story.goto" || name == "story.call" {
                 if let Some(first) = arguments.first()
-                    && let ExprKind::String { value, .. } = &first.value.kind
+                    && let Some(value) = extract_nav_target(&first.value)
                 {
                     let resolved = if value.trim().is_empty() {
                         String::new()
                     } else {
-                        resolve_relative_script(script_path, value)
+                        resolve_relative_script(script_path, &value)
                     };
                     let condition = if conditions.is_empty() {
                         None
@@ -2568,10 +2668,49 @@ fn expr_callee_name(expr: &Expr) -> String {
 }
 
 pub fn resolve_relative_script(from_script: &str, target: &str) -> String {
-    if let Some(res) = target.strip_prefix("res:/") {
+    let trimmed = target.trim();
+    if let Some(at_body) = trimmed.strip_prefix('@') {
+        let segs: Vec<&str> = at_body.split('.').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            return String::new();
+        }
+        let from_dir: Vec<&str> = Path::new(from_script)
+            .parent()
+            .map(|p| {
+                p.components()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut parts: Vec<String> = match segs[0] {
+            "root" => segs[1..].iter().map(|s| (*s).to_string()).collect(),
+            "super" => {
+                let mut p: Vec<String> = from_dir
+                    .iter()
+                    .take(from_dir.len().saturating_sub(1))
+                    .map(|s| (*s).to_string())
+                    .collect();
+                p.extend(segs[1..].iter().map(|s| (*s).to_string()));
+                p
+            }
+            _ => {
+                let mut p: Vec<String> = from_dir.iter().map(|s| (*s).to_string()).collect();
+                p.extend(segs.iter().map(|s| (*s).to_string()));
+                p
+            }
+        };
+        if let Some(last) = parts.last_mut()
+            && !last.ends_with(".hks")
+        {
+            last.push_str(".hks");
+        }
+        return parts.join("/");
+    }
+    if let Some(res) = trimmed.strip_prefix("res:/") {
         return normalize_rel_path(Path::new(res.trim_start_matches('/')));
     }
-    let target_clean = target.trim_start_matches("./");
+    let target_clean = trimmed.trim_start_matches("./");
     if target_clean.starts_with('/') {
         return normalize_rel_path(Path::new(target_clean.trim_start_matches('/')));
     }

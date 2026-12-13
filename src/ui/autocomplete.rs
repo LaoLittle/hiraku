@@ -144,8 +144,8 @@ const RICH_TEXT_DIRECTIVES: &[(&str, &str, &str, usize)] = &[
 
 /// Standard Hiraku script API snippets & keywords for Raw / Expression / Code completion.
 const HKS_CODE_SNIPPETS: &[(&str, &str, &str, usize)] = &[
-    ("story.goto", "story.goto(\"\")", "Jump to script", 2),
-    ("story.call", "story.call(\"\")", "Call script & return", 2),
+    ("story.goto", "story.goto(@)", "Jump to script module", 1),
+    ("story.call", "story.call(@)", "Call script module & return", 1),
     ("scene.background", "scene.background(\"\")", "Set background CG", 2),
     ("scene.clear", "scene.clear()", "Clear active scene", 0),
     ("character.show", "character.show(\"\", \"\")", "Show character sprite", 6),
@@ -180,8 +180,10 @@ pub fn compute_suggestions(
             let active = project.active_tab.as_deref().unwrap_or("startup.hks");
             let replace_chars = prefix.chars().count();
             let mut out = Vec::new();
-            for path in project.documents.keys() {
-                if !path.ends_with(".hks") || hiraku_ui::is_ui_source_path(path) {
+            for (path, doc) in &project.documents {
+                if !path.ends_with(".hks")
+                    || crate::model::graph::is_ui_script_source(&doc.source)
+                {
                     continue;
                 }
                 let rel = EditorProject::format_relative_script_target(active, path);
@@ -233,9 +235,66 @@ pub fn compute_suggestions(
             if !rich.is_empty() {
                 return rich;
             }
+            // Offer `@` module path completions (e.g. `@adv02`, `@super.entry`, `@root.ui.title.title`).
+            let at_mods = compute_at_module_suggestions(prefix, project);
+            if !at_mods.is_empty() {
+                return at_mods;
+            }
             compute_hks_code_suggestions(prefix, env_vars)
         }
     }
+}
+
+fn compute_at_module_suggestions(
+    prefix: &str,
+    project: &EditorProject,
+) -> Vec<CompletionSuggestion> {
+    let Some(at_idx) = prefix.rfind('@') else {
+        return Vec::new();
+    };
+    let token = &prefix[at_idx..];
+    if token.chars().skip(1).any(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')) {
+        return Vec::new();
+    }
+    let replace_chars = token.chars().count();
+    let lower = token.to_ascii_lowercase();
+    let active = project.active_tab.as_deref().unwrap_or("startup.hks");
+    let mut out = Vec::new();
+    for (path, doc) in &project.documents {
+        if !path.ends_with(".hks") {
+            continue;
+        }
+        let mod_ref = EditorProject::format_relative_script_target(active, path);
+        if mod_ref.is_empty() {
+            continue;
+        }
+        if crate::model::graph::is_ui_script_source(&doc.source) {
+            if let Ok(program) = hiraku_script::parse_program(&doc.source) {
+                for fn_name in hiraku_ui::exported_ui_functions(&program) {
+                    let full = format!("{mod_ref}.{fn_name}");
+                    if lower == "@" || full.to_ascii_lowercase().contains(&lower) {
+                        out.push(CompletionSuggestion {
+                            label: full.clone(),
+                            insert_text: full,
+                            detail: format!("UI fn ({path})"),
+                            caret_back_chars: 0,
+                            replace_chars,
+                        });
+                    }
+                }
+            }
+        } else if lower == "@" || mod_ref.to_ascii_lowercase().contains(&lower) {
+            out.push(CompletionSuggestion {
+                label: mod_ref.clone(),
+                insert_text: mod_ref,
+                detail: display_script_name(path),
+                caret_back_chars: 0,
+                replace_chars,
+            });
+        }
+    }
+    out.truncate(10);
+    out
 }
 
 fn compute_rich_text_suggestions(prefix: &str, env_vars: &[String]) -> Vec<CompletionSuggestion> {
@@ -771,5 +830,29 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].label, "story.goto");
         assert_eq!(hits[0].replace_chars, 7);
+    }
+
+    #[test]
+    fn at_prefix_completes_relative_modules_and_exported_ui_functions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_editor_at_complete_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = crate::model::workspace::scaffold_new_project_at(&tmp, "AtTest", (1920, 1080))
+            .expect("scaffold workspace");
+        let mut project = EditorProject::load_directory(&ws);
+        project.active_tab = Some("startup.hks".into());
+
+        let all = compute_at_module_suggestions("story.goto(@", &project);
+        assert!(all.iter().any(|s| s.label == "@scripts.entry"));
+        assert!(all.iter().any(|s| s.label == "@ui.dialogue.view"));
+
+        let filtered = compute_at_module_suggestions("ui.set(.dialogue, @ui.d", &project);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].label, "@ui.dialogue.view");
+        assert_eq!(filtered[0].replace_chars, 5);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

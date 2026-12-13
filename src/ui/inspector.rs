@@ -1307,11 +1307,12 @@ fn rebuild_inspector_on_change(
                         FieldBinding::TextA,
                         target,
                     );
+                    let active_script = project.active_tab.as_deref().unwrap_or("startup.hks");
                     let story_scripts: Vec<String> = project
                         .documents
                         .keys()
-                        .filter(|p| !hiraku_ui::is_ui_source_path(p))
-                        .cloned()
+                        .filter(|p| !project.is_ui_script(p))
+                        .map(|p| EditorProject::format_relative_script_target(active_script, p))
                         .collect();
                     spawn_quick_pick_chips(
                         &mut commands,
@@ -2185,7 +2186,7 @@ fn spawn_project_overview(commands: &mut Commands, parent: Entity, project: &Edi
                 on(on_project_script_press)
                 Children [
                     @{icons::icon(
-                        if hiraku_ui::is_ui_source_path(path) { Icon::LayoutPanelTop } else { Icon::FileText },
+                        if project.is_ui_script(path) { Icon::LayoutPanelTop } else { Icon::FileText },
                         12.0,
                         if active { colors::GRAPH_NODE_SELECTED_BORDER } else { colors::TEXT_MUTED },
                     )}
@@ -3120,20 +3121,23 @@ fn options_for_param(
                 }
                 out
             }
-            AssetHint::Script => project
-                .documents
-                .keys()
-                .filter(|p| !hiraku_ui::is_ui_source_path(p))
-                .map(|p| {
-                    let quoted = format!("\"{}\"", crate::model::command_list::escape_hks_string(p));
-                    DropdownOption {
-                        selected: current.trim() == quoted,
-                        label: p.clone(),
-                        insert_value: quoted,
-                        detail: "Script".to_string(),
-                    }
-                })
-                .collect(),
+            AssetHint::Script => {
+                let active_script = project.active_tab.as_deref().unwrap_or("startup.hks");
+                project
+                    .documents
+                    .keys()
+                    .filter(|p| !project.is_ui_script(p))
+                    .map(|p| {
+                        let target_at = EditorProject::format_relative_script_target(active_script, p);
+                        DropdownOption {
+                            selected: current.trim() == target_at,
+                            label: target_at.clone(),
+                            insert_value: target_at,
+                            detail: p.clone(),
+                        }
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         },
         _ => Vec::new(),

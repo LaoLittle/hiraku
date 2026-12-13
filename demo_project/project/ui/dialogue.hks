@@ -1,9 +1,4 @@
-import ui.widgets.*
-
-type Result = Unit
-
-@ui
-global fn main(args: .{}) -> UiNode {
+global fn view() -> UiNode {
     canvas {
         column {
             text(dialogue.speaker).fontSize(24).color(0.45, 0.78, 1.0, 1.0)

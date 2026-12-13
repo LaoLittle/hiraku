@@ -928,7 +928,7 @@ fn on_toggle_script_cfg(
         }
         GraphScope::Root | GraphScope::Folder(_) => {
             if let Some(active) = project.active_tab.clone()
-                && !hiraku_ui::is_ui_source_path(&active)
+                && !project.is_ui_script(&active)
             {
                 project.enter_script_scope(active);
                 view.target_offset = Vec2::new(32.0, 58.0);
@@ -1250,7 +1250,7 @@ fn on_portal_badge_press(
     // Inside Level-3 Script CFG, clicking a cross-script `goto`/`call` portal opens that target script's CFG!
     if matches!(project.graph_scope, GraphScope::Script(_))
         && project.documents.contains_key(&target_script)
-        && !hiraku_ui::is_ui_source_path(&target_script)
+        && !project.is_ui_script(&target_script)
     {
         project.enter_script_scope(target_script);
         view.target_offset = Vec2::new(32.0, 58.0);

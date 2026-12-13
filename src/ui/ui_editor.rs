@@ -737,11 +737,7 @@ fn collect_ui_doc_paths(project: &EditorProject) -> Vec<String> {
     let mut paths: Vec<String> = project
         .documents
         .iter()
-        .filter(|(p, d)| {
-            hiraku_ui::is_ui_source_path(p)
-                && p.ends_with(".ui.hks")
-                && !crate::model::graph::is_library_module(&d.source)
-        })
+        .filter(|(p, d)| p.ends_with(".hks") && crate::model::graph::is_ui_script_source(&d.source))
         .map(|(p, _)| p.clone())
         .collect();
     paths.sort();
@@ -769,7 +765,7 @@ fn sync_ui_editor_model(
     if doc_missing {
         state.active_doc = ui_paths
             .iter()
-            .find(|p| p.ends_with("dialogue.ui.hks"))
+            .find(|p| p.ends_with("dialogue.hks") || p.ends_with("dialogue.ui.hks"))
             .or_else(|| ui_paths.first())
             .cloned();
         state.selected_widget = None;
@@ -805,41 +801,11 @@ fn sync_ui_editor_model(
             && let Some(doc) = project.documents.get(&path)
         {
             state.model = parse_ui_document(&doc.source, project.canvas_size);
-            // Validate the active `.ui.hks` entrypoint plus UI-domain `module ...` libraries,
-            // role-binding story scripts (`ui.set(...)` / `model `), and any `.ui.hks` screens
-            // referenced by the active doc or role bindings so `ui.open(.save, ...)` resolves
-            // without compiling unrelated story scripts or dozens of unreferenced UI screens.
-            let role_docs: Vec<&crate::model::ScriptDocument> = project
-                .documents
-                .values()
-                .filter(|d| {
-                    !hiraku_ui::is_ui_source_path(&d.path)
-                        && (d.path == "startup.hks"
-                            || d.source.contains("ui.set(")
-                            || d.source.contains("model "))
-                })
-                .collect();
+            // Validate the active UI `.hks` component alongside project modules so
+            // `@` references (`@root.startup`, `@super...`, shared helpers) resolve cleanly.
             let relevant_sources: Vec<ScriptSource> = project
                 .documents
                 .values()
-                .filter(|d| {
-                    if d.path == path {
-                        return true;
-                    }
-                    if !hiraku_ui::is_ui_source_path(&d.path) {
-                        return d.path == "startup.hks"
-                            || d.source.contains("ui.set(")
-                            || d.source.contains("model ");
-                    }
-                    if crate::model::graph::is_library_module(&d.source) {
-                        return true;
-                    }
-                    let file_name = d.path.rsplit('/').next().unwrap_or(&d.path);
-                    let stem = file_name.strip_suffix(".ui.hks").unwrap_or(file_name);
-                    doc.source.contains(&d.path)
-                        || doc.source.contains(&format!(".{stem}"))
-                        || role_docs.iter().any(|rd| rd.source.contains(&d.path))
-                })
                 .map(|d| ScriptSource {
                     path: d.path.clone(),
                     namespace: None,
@@ -937,8 +903,8 @@ fn on_create_ui_template_press(
     let mut path = base.to_string();
     let mut idx = 2usize;
     while project.documents.contains_key(&path) {
-        let stem = base.strip_suffix(".ui.hks").unwrap_or("ui/screen");
-        path = format!("{stem}_{idx}.ui.hks");
+        let stem = base.strip_suffix(".hks").unwrap_or("ui/screen");
+        path = format!("{stem}_{idx}.hks");
         idx += 1;
     }
     let template_src = ui_screen_template(btn.0, project.canvas_size);
@@ -1090,7 +1056,7 @@ fn on_bind_ui_screen_to_startup(
         .rsplit('/')
         .next()
         .unwrap_or(&path)
-        .strip_suffix(".ui.hks")
+        .strip_suffix(".hks")
         .unwrap_or("title")
         .to_ascii_lowercase();
     let role = match stem.as_str() {
@@ -1658,7 +1624,7 @@ fn rebuild_ui_editor_views(
                 let short = doc_path
                     .strip_prefix("ui/")
                     .unwrap_or(doc_path)
-                    .strip_suffix(".ui.hks")
+                    .strip_suffix(".hks")
                     .unwrap_or(doc_path)
                     .to_string();
                 let chip = commands

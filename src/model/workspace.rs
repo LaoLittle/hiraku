@@ -778,26 +778,26 @@ pub fn scaffold_new_project_at(
     // 4. Starter scripts (`startup.hks` + `scripts/entry.hks`) & default UI screens
     fs::write(
         assets_dir.join("startup.hks"),
-        "// Startup entry script.\nui.set(.dialogue, \"ui/dialogue.ui.hks\")\nui.set(.choice, \"ui/choice.ui.hks\")\nstory.goto(\"scripts/entry.hks\")\n",
+        "// Startup entry script.\nui.set(.dialogue, @ui.dialogue.view)\nui.set(.choice, @ui.choice.view)\nstory.goto(@scripts.entry)\n",
     )
     .map_err(|e| format!("Failed writing startup.hks: {e}"))?;
 
     let entry_body = format!(
-        "// Opening scene for {clean_name}.\n\"Narrator\": \"Welcome to {escaped_name}!\"\n\"Narrator\": \"Edit this script in the left Command List or double-click nodes in the Story Graph.\"\n\nchoice(\"What happens next?\") {{\n    option(\"Begin Adventure\") {{\n        \"Narrator\": \"Your story begins here.\"\n    }}\n    option(\"Replay Opening\") {{\n        story.goto(\"entry.hks\")\n    }}\n}}\n"
+        "// Opening scene for {clean_name}.\n\"Narrator\": \"Welcome to {escaped_name}!\"\n\"Narrator\": \"Edit this script in the left Command List or double-click nodes in the Story Graph.\"\n\nchoice(\"What happens next?\") {{\n    option(\"Begin Adventure\") {{\n        \"Narrator\": \"Your story begins here.\"\n    }}\n    option(\"Replay Opening\") {{\n        story.goto(@entry)\n    }}\n}}\n"
     );
     fs::write(scripts_dir.join("entry.hks"), entry_body)
         .map_err(|e| format!("Failed writing scripts/entry.hks: {e}"))?;
 
     fs::write(
-        ui_dir.join("dialogue.ui.hks"),
+        ui_dir.join("dialogue.hks"),
         default_dialogue_ui_hks(canvas_size),
     )
-    .map_err(|e| format!("Failed writing ui/dialogue.ui.hks: {e}"))?;
+    .map_err(|e| format!("Failed writing ui/dialogue.hks: {e}"))?;
     fs::write(
-        ui_dir.join("choice.ui.hks"),
+        ui_dir.join("choice.hks"),
         default_choice_ui_hks(canvas_size),
     )
-    .map_err(|e| format!("Failed writing ui/choice.ui.hks: {e}"))?;
+    .map_err(|e| format!("Failed writing ui/choice.hks: {e}"))?;
 
     // 5. Initial temp/workspace.hson
     let session = WorkspaceSession {
@@ -1155,10 +1155,7 @@ fn default_dialogue_ui_hks(canvas_size: (u32, u32)) -> String {
     let pad = (30.0 * scale).round() as u32;
     let gap = (14.0 * scale).round() as u32;
     format!(
-        "import ui.widgets.*\n\n\
-         type Result = Unit\n\n\
-         @ui\n\
-         global fn main(args: .{{}}) -> UiNode {{\n\
+        "global fn view() -> UiNode {{\n\
              canvas {{\n\
                  column {{\n\
                      text(dialogue.speaker).fontSize({speaker_size}).color(0.55, 0.80, 1.0, 1.0)\n\
@@ -1182,10 +1179,7 @@ fn default_choice_ui_hks(canvas_size: (u32, u32)) -> String {
     let gap = (18.0 * scale).round() as u32;
     let outer_gap = (28.0 * scale).round() as u32;
     format!(
-        "import ui.widgets.*\n\n\
-         type Result = Unit\n\n\
-         @ui\n\
-         global fn main(args: .{{}}) -> UiNode {{\n\
+        "global fn view() -> UiNode {{\n\
              canvas {{\n\
                  column {{\n\
                      if choice.prompt != \"\" {{\n\

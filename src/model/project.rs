@@ -486,7 +486,7 @@ impl EditorProject {
                 .iter()
                 .find(|(p, d)| {
                     p.as_str() != startup_script
-                        && !hiraku_ui::is_ui_source_path(p)
+                        && !super::graph::is_ui_script_source(&d.source)
                         && !super::graph::is_library_module(&d.source)
                 })
                 .map(|(p, _)| p.clone())
@@ -516,7 +516,10 @@ impl EditorProject {
                 }
             }
             GraphScope::Script(s) => {
-                if documents.contains_key(s.as_str()) && !hiraku_ui::is_ui_source_path(s) {
+                if documents
+                    .get(s.as_str())
+                    .is_some_and(|d| !super::graph::is_ui_script_source(&d.source))
+                {
                     GraphScope::Script(s.clone())
                 } else {
                     GraphScope::Root
@@ -762,8 +765,8 @@ impl EditorProject {
         if self.documents.contains_key(&self.startup_script) {
             order.push(&self.startup_script);
         }
-        for path in self.documents.keys() {
-            if path != &self.startup_script && !hiraku_ui::is_ui_source_path(path) {
+        for (path, doc) in &self.documents {
+            if path != &self.startup_script && !super::graph::is_ui_script_source(&doc.source) {
                 order.push(path);
             }
         }
@@ -968,8 +971,15 @@ impl EditorProject {
         self.bump_graph();
     }
 
+    /// Returns true if `path` is a loaded UI component script (`global fn ... -> UiNode`).
+    pub fn is_ui_script(&self, path: &str) -> bool {
+        self.documents
+            .get(path)
+            .is_some_and(|d| super::graph::is_ui_script_source(&d.source))
+    }
+
     pub fn enter_script_scope(&mut self, path: String) {
-        if !self.documents.contains_key(&path) || hiraku_ui::is_ui_source_path(&path) {
+        if !self.documents.contains_key(&path) || self.is_ui_script(&path) {
             return;
         }
         self.open_script(&path);
@@ -1193,15 +1203,23 @@ impl EditorProject {
         self.bump();
     }
 
-    /// Binds a `.ui.hks` screen to a Hiraku UI role (`.title`, `.dialogue`, `.choice`, etc.)
+    /// Binds a UI `.hks` component screen to a Hiraku UI role (`.title`, `.dialogue`, `.choice`, etc.)
     /// inside `startup.hks`. For `.title`, also wires the title-screen launcher loop before the
-    /// first `story.goto(...)` when `startup.hks` does not yet call `ui.open(.title, ...)`.
+    /// first `story.goto(...)` when `startup.hks` does not yet call `ui.open(...)` for the title.
     pub fn bind_ui_screen_in_startup(&mut self, ui_path: &str, role: &str) -> bool {
         let Some(current_src) = self.documents.get("startup.hks").map(|d| d.source.clone()) else {
             self.log_error("startup.hks not found in project");
             return false;
         };
-        let binding_line = format!("ui.set(.{role}, \"{ui_path}\")");
+        let fn_name = self
+            .documents
+            .get(ui_path)
+            .and_then(|d| hiraku_script::parse_program(&d.source).ok())
+            .and_then(|p| hiraku_ui::exported_ui_functions(&p).into_iter().next())
+            .unwrap_or_else(|| role.to_string());
+        let mod_ref = Self::format_relative_script_target("startup.hks", ui_path);
+        let fn_ref = format!("{mod_ref}.{fn_name}");
+        let binding_line = format!("ui.set(.{role}, {fn_ref})");
         let mut lines: Vec<String> = current_src.lines().map(ToString::to_string).collect();
         let role_prefix = format!("ui.set(.{role},");
         if let Some(idx) = lines.iter().position(|l| l.trim_start().starts_with(&role_prefix)) {
@@ -1223,7 +1241,7 @@ impl EditorProject {
         let any_doc_opens_title = self
             .documents
             .values()
-            .any(|d| d.source.contains("ui.open(.title"));
+            .any(|d| d.source.contains("ui.open(.title") || d.source.contains(&format!("ui.open({fn_ref}")));
         if role == "title" && !any_doc_opens_title {
             // Wrap the first top-level `story.goto(...)` inside a clean title menu loop.
             if let Some(goto_idx) = lines
@@ -1233,7 +1251,7 @@ impl EditorProject {
                 let goto_stmt = lines.remove(goto_idx).trim().to_string();
                 let block = vec![
                     "while true {".to_string(),
-                    "    let action = ui.open(.title, .{})".to_string(),
+                    format!("    let action = ui.open({fn_ref})"),
                     "    if action == \"newGame\" {".to_string(),
                     format!("        {goto_stmt}"),
                     "    }".to_string(),
@@ -1248,7 +1266,7 @@ impl EditorProject {
         let mut next = lines.join("\n");
         next.push('\n');
         self.update_raw_source("startup.hks", next);
-        self.log_info(format!("Bound `.{role}` -> `{ui_path}` in startup.hks"));
+        self.log_info(format!("Bound `.{role}` -> `{fn_ref}` in startup.hks"));
         true
     }
 
@@ -1599,11 +1617,12 @@ impl EditorProject {
             return Err(format!("invalid script path `{path}`"));
         }
         self.pending_deletes.remove(&rel);
+        let is_ui = super::graph::is_ui_script_source(&source);
         self.documents.insert(
             rel.clone(),
             ScriptDocument::from_source(rel.clone(), source, true),
         );
-        if hiraku_ui::is_ui_source_path(&rel) && !self.assets.ui_scripts.contains(&rel) {
+        if is_ui && !self.assets.ui_scripts.contains(&rel) {
             self.assets.ui_scripts.push(rel.clone());
             self.assets.ui_scripts.sort();
         }
@@ -1939,7 +1958,8 @@ impl EditorProject {
     pub fn collect_actor_bindings(&self) -> BTreeMap<String, String> {
         let mut bindings = BTreeMap::new();
         for (path, doc) in &self.documents {
-            if hiraku_ui::is_ui_source_path(path) {
+            let _ = path;
+            if super::graph::is_ui_script_source(&doc.source) {
                 continue;
             }
             collect_actor_bindings_from_source(&doc.source, &mut bindings);
@@ -2060,7 +2080,8 @@ impl EditorProject {
         let global_actor_bindings = self.collect_actor_bindings();
         let mut static_diags = Vec::new();
         for (path, doc) in &self.documents {
-            if hiraku_ui::is_ui_source_path(path) {
+            let _ = path;
+            if super::graph::is_ui_script_source(&doc.source) {
                 continue;
             }
             let parsed_items;
@@ -2486,7 +2507,7 @@ impl EditorProject {
     /// Computes the cleanest relative script literal from `from_script` to `target_script`
     /// that round-trips through both `hiraku_engine` and `resolve_relative_script`.
     pub fn format_relative_script_target(from_script: &str, target_script: &str) -> String {
-        let from_parts: Vec<&str> = Path::new(from_script)
+        let from_dir: Vec<&str> = Path::new(from_script)
             .parent()
             .map(|p| {
                 p.components()
@@ -2495,25 +2516,32 @@ impl EditorProject {
                     .collect()
             })
             .unwrap_or_default();
-        let target_parts: Vec<&str> = target_script
+        let target_clean = target_script.trim().trim_start_matches("./").trim_start_matches('/');
+        let target_no_ext = target_clean.strip_suffix(".hks").unwrap_or(target_clean);
+        let target_parts: Vec<&str> = target_no_ext
             .split('/')
             .filter(|s| !s.is_empty() && *s != ".")
             .collect();
-        let mut common = 0usize;
-        while common < from_parts.len()
-            && common + 1 < target_parts.len()
-            && from_parts[common] == target_parts[common]
+        if target_parts.is_empty() {
+            return String::new();
+        }
+        // Same directory or nested child directory: `@adv02` or `@ch01.adv01`
+        if target_parts.len() > from_dir.len()
+            && target_parts[..from_dir.len()] == from_dir[..]
         {
-            common += 1;
+            return format!("@{}", target_parts[from_dir.len()..].join("."));
         }
-        let mut rel = Vec::new();
-        for _ in common..from_parts.len() {
-            rel.push("..");
+        // Immediate parent directory (or sibling under immediate parent): `@super.entry`
+        if !from_dir.is_empty() {
+            let parent_dir = &from_dir[..from_dir.len() - 1];
+            if target_parts.len() == parent_dir.len() + 1
+                && target_parts[..parent_dir.len()] == parent_dir[..]
+            {
+                return format!("@super.{}", target_parts[parent_dir.len()]);
+            }
         }
-        for part in &target_parts[common..] {
-            rel.push(*part);
-        }
-        rel.join("/")
+        // Cross-tree jump: `@root.scripts.ch02.adv01`
+        format!("@root.{}", target_parts.join("."))
     }
 
     /// Appends a `story.goto(...)` or `story.call(...)` transition from `source_script` to
@@ -2532,9 +2560,9 @@ impl EditorProject {
         }
         let rel_target = Self::format_relative_script_target(source_script, target_script);
         let stmt_line = if is_call {
-            format!("story.call(\"{rel_target}\")")
+            format!("story.call({rel_target})")
         } else {
-            format!("story.goto(\"{rel_target}\")")
+            format!("story.goto({rel_target})")
         };
 
         let next_source = {
@@ -2886,12 +2914,14 @@ impl EditorProject {
             .trim()
             .trim_end_matches(".hks")
             .trim_matches('/');
-        if stem.is_empty()
-            || stem.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
-            || stem == "."
-            || stem == ".."
+        if !hiraku_script::project::is_valid_module_segment(stem)
+            || hiraku_script::project::RESERVED_MODULE_SEGMENTS.contains(&stem)
+            || (Path::new(old_path).parent().is_none_or(|p| p.as_os_str().is_empty())
+                && stem == "intrinsics")
         {
-            return Err("Invalid script name".to_string());
+            return Err(format!(
+                "Invalid script name `{stem}` (must be a valid identifier and not reserved: root, super, self, id)"
+            ));
         }
         let parent = Path::new(old_path)
             .parent()
@@ -2929,12 +2959,12 @@ impl EditorProject {
         raw_new_folder: &str,
     ) -> Result<usize, String> {
         let new_folder = raw_new_folder.trim().trim_matches('/');
-        if new_folder.is_empty()
-            || new_folder.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
-            || new_folder == "."
-            || new_folder == ".."
+        if !hiraku_script::project::is_valid_module_segment(new_folder)
+            || hiraku_script::project::RESERVED_MODULE_SEGMENTS.contains(&new_folder)
         {
-            return Err("Invalid folder name".to_string());
+            return Err(format!(
+                "Invalid folder name `{new_folder}` (must be a valid identifier and not reserved: root, super, self, id)"
+            ));
         }
         if new_folder == old_folder {
             return Ok(0);
@@ -3179,23 +3209,38 @@ fn rewrite_script_nav_targets(
         if let Some(after_paren) = tail_after_ws1.strip_prefix('(') {
             let ws2 = after_paren.len() - after_paren.trim_start().len();
             let after_ws2 = &after_paren[ws2..];
-            if let Some(after_quote) = after_ws2.strip_prefix('"')
+            if after_ws2.starts_with('@') {
+                let end_at = after_ws2
+                    .bytes()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, b)| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.'))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(after_ws2.len());
+                let lit = &after_ws2[..end_at];
+                if resolve_relative_script(src_path, lit) == old_target {
+                    let replacement =
+                        EditorProject::format_relative_script_target(src_path, new_target);
+                    let lit_start_in_tail = ws1 + 1 + ws2;
+                    let lit_end_in_tail = lit_start_in_tail + end_at;
+                    out.push_str(&tail[..lit_start_in_tail]);
+                    out.push_str(&replacement);
+                    cursor += lit_end_in_tail;
+                    count += 1;
+                    continue;
+                }
+            } else if let Some(after_quote) = after_ws2.strip_prefix('"')
                 && let Some(end_q) = after_quote.find('"')
             {
                 let lit = &after_quote[..end_q];
                 if resolve_relative_script(src_path, lit) == old_target {
-                    let replacement = if lit.starts_with("res:/") {
-                        format!("res:/{new_target}")
-                    } else if lit.starts_with('/') {
-                        format!("/{new_target}")
-                    } else {
-                        EditorProject::format_relative_script_target(src_path, new_target)
-                    };
-                    let lit_start_in_tail = ws1 + 1 + ws2 + 1;
-                    let lit_end_in_tail = lit_start_in_tail + end_q;
-                    out.push_str(&tail[..lit_start_in_tail]);
+                    let replacement =
+                        EditorProject::format_relative_script_target(src_path, new_target);
+                    let quote_start_in_tail = ws1 + 1 + ws2;
+                    let quote_end_in_tail = quote_start_in_tail + 1 + end_q + 1;
+                    out.push_str(&tail[..quote_start_in_tail]);
                     out.push_str(&replacement);
-                    cursor += lit_end_in_tail;
+                    cursor += quote_end_in_tail;
                     count += 1;
                     continue;
                 }
@@ -3247,7 +3292,7 @@ fn collect_project_files(
 
         if rel_str.ends_with(".hks") {
             if let Ok(source) = fs::read_to_string(&path) {
-                if hiraku_ui::is_ui_source_path(&rel_str) {
+                if super::graph::is_ui_script_source(&source) {
                     assets.ui_scripts.push(rel_str.clone());
                 }
                 docs.insert(
@@ -3300,7 +3345,9 @@ fn collect_project_assets_only(root: &Path, dir: &Path, assets: &mut AssetCatalo
             .join("/");
 
         if rel_str.ends_with(".hks") {
-            if hiraku_ui::is_ui_source_path(&rel_str) {
+            if let Ok(source) = fs::read_to_string(&path)
+                && super::graph::is_ui_script_source(&source)
+            {
                 assets.ui_scripts.push(rel_str);
             }
         } else if rel_str.ends_with(".texture.hson") {
@@ -3644,9 +3691,23 @@ fn find_ui_set_choice_in_expr(expr: &hiraku_script::ast::Expr) -> Option<String>
         && arguments.len() == 2
         && let ExprKind::Symbol(role) = &arguments[0].value.kind
         && role == "choice"
-        && let ExprKind::String { value: path, .. } = &arguments[1].value.kind
     {
-        return Some(path.clone());
+        if let Some((anchor, segments)) = super::graph::flatten_at_module_ref(&arguments[1].value)
+            && segments.len() >= 2
+        {
+            // Drop the trailing exported function name (e.g. `@ui.choice.choice` -> `@ui.choice`)
+            let mut out = String::from("@");
+            match anchor {
+                hiraku_script::ast::ModuleAnchor::Local => {}
+                hiraku_script::ast::ModuleAnchor::Root => out.push_str("root."),
+                hiraku_script::ast::ModuleAnchor::Super => out.push_str("super."),
+            }
+            out.push_str(&segments[..segments.len() - 1].join("."));
+            return Some(out);
+        }
+        if let ExprKind::String { value: path, .. } = &arguments[1].value.kind {
+            return Some(path.clone());
+        }
     }
     None
 }
@@ -3861,7 +3922,7 @@ mod tests {
         let s1 = project.create_new_script_at(None, Some(Vec2::new(300.0, 100.0)));
         let s2 = project.create_new_script_at(None, Some(Vec2::new(620.0, 100.0)));
         assert!(project.connect_scripts(&s1, &s2, false));
-        assert!(project.documents[&s1].source.contains("story.goto(\"scene_2.hks\")"));
+        assert!(project.documents[&s1].source.contains("story.goto(@scene_2)"));
         assert!(project.graph.edges.iter().any(|e| {
             e.source_node_id == format!("script:{s1}")
                 && e.target_node_id == format!("script:{s2}")
@@ -3869,28 +3930,33 @@ mod tests {
         }));
 
         assert!(project.switch_script_connection_kind(&s1, &s2, false));
-        assert!(project.documents[&s1].source.contains("story.call(\"scene_2.hks\")"));
+        assert!(project.documents[&s1].source.contains("story.call(@scene_2)"));
         assert!(project.graph.edges.iter().any(|e| {
             e.source_node_id == format!("script:{s1}")
                 && e.target_node_id == format!("script:{s2}")
                 && e.is_call
         }));
 
-        // Safe rename must rewrite `story.call("scene_2.hks")` -> `story.call("climax.hks")` automatically.
+        // Safe rename must rewrite `story.call(@scene_2)` -> `story.call(@climax)` automatically.
         let renamed = project
             .rename_script(&s2, "climax")
             .expect("rename should succeed");
         assert_eq!(renamed, "scripts/climax.hks");
-        assert!(project.documents[&s1].source.contains("story.call(\"climax.hks\")"));
+        assert!(project.documents[&s1].source.contains("story.call(@climax)"));
         assert!(project.graph.edges.iter().any(|e| {
             e.source_node_id == format!("script:{s1}")
                 && e.target_node_id == "script:scripts/climax.hks"
                 && e.is_call
         }));
 
+        // Reserved module segment names must be rejected cleanly on rename.
+        assert!(project.rename_script(&renamed, "root").is_err());
+        assert!(project.rename_script(&renamed, "super").is_err());
+        assert!(project.rename_script(&renamed, "bad-name").is_err());
+
         // Disconnect removes the call statement cleanly and updates graph edges.
         assert!(project.disconnect_scripts(&s1, &renamed, true));
-        assert!(!project.documents[&s1].source.contains("climax.hks"));
+        assert!(!project.documents[&s1].source.contains("climax"));
 
         // Comment toggle comments & uncomments selected command cleanly.
         project.open_script(&s1);
@@ -3990,10 +4056,14 @@ mod tests {
         let call_line = unconnected.iter().find(|p| p.is_call).unwrap().source_line;
         assert!(project.set_connection_target_at_line(&f3, goto_line, Some(&f1)));
         assert!(project.set_connection_target_at_line(&f3, call_line, Some(&f2)));
-        assert!(project.documents[&f3].source.contains("story.goto(\"scene_1.hks\")"));
-        assert!(project.documents[&f3].source.contains("story.call(\"scene_2.hks\")"));
+        assert!(project.documents[&f3].source.contains("story.goto(@scene_1)"));
+        assert!(project.documents[&f3].source.contains("story.call(@scene_2)"));
         assert!(project.set_connection_target_at_line(&f3, goto_line, None));
         assert!(project.documents[&f3].source.contains("story.goto(\"\")"));
+        // Reconnect before validating the whole project with `hiraku_engine`,
+        // since `story.goto` requires a `Module` target (`@scene_1`), not `""`.
+        assert!(project.set_connection_target_at_line(&f3, goto_line, Some(&f1)));
+        assert!(project.documents[&f3].source.contains("story.goto(@scene_1)"));
 
         // Regression test: in-memory VfsOverlay validates both `startup.hks` and newly created
         // unsaved folder/scripts directly in `hiraku_engine` with zero temp disk staging or symlinks.
@@ -4053,8 +4123,8 @@ mod tests {
 
         // Switch choice UI to require a 3rd parameter `danger: Bool`.
         fs::write(
-            ws.join("project/ui/choice.ui.hks"),
-            "import ui.widgets.*\ntype Result = Unit\n@ui\nglobal fn main(args: .{}) -> UiNode {\n    canvas {\n        choiceOptions { index: Int, label: String, danger: Bool ->\n            button(index) { text(label) }\n        }\n    }\n}\n",
+            ws.join("project/ui/choice.hks"),
+            "global fn view() -> UiNode {\n    canvas {\n        choiceOptions { index: Int, label: String, danger: Bool ->\n            button(index) { text(label) }\n        }\n    }\n}\n",
         )
         .unwrap();
 
@@ -4110,10 +4180,10 @@ mod tests {
         // Switching back to 2-param choice UI removes the `.params` diagnostic cleanly.
         project
             .documents
-            .get_mut("ui/choice.ui.hks")
+            .get_mut("ui/choice.hks")
             .unwrap()
             .apply_new_source(
-                "import ui.widgets.*\ntype Result = Unit\n@ui\nglobal fn main(args: .{}) -> UiNode {\n    canvas {\n        choiceOptions { index: Int, label: String ->\n            button(index) { text(label) }\n        }\n    }\n}\n"
+                "global fn view() -> UiNode {\n    canvas {\n        choiceOptions { index: Int, label: String ->\n            button(index) { text(label) }\n        }\n    }\n}\n"
                     .into(),
             );
         assert!(project.detect_choice_param_requirement().is_none());
@@ -4162,7 +4232,7 @@ mod tests {
         // Shared actor module (remains unopened / lazily unparsed at load time).
         fs::write(
             assets.join("scripts/actors.hks"),
-            "module actors\nglobal let hero = char(\"alpha\")\n",
+            "global let hero = char(\"alpha\")\n",
         )
         .unwrap();
 
@@ -4170,7 +4240,7 @@ mod tests {
         // Character, FluentCall, and Raw (`seq { ... }`) commands.
         fs::write(
             assets.join("scripts/entry.hks"),
-            "import actors.*\n\
+            "let .{ hero } = @actors\n\
              hero.pose(\"Default\").pose(\"part_wink\").show()\n\
              char(\"alpha\").pose(\"Default\").show()\n\
              char(\"alpha\").pose(\"TypoCharPose\").show()\n\
@@ -4228,7 +4298,7 @@ mod tests {
             .get_mut("scripts/entry.hks")
             .unwrap()
             .apply_new_source(
-                "import actors.*\n\
+                "let .{ hero } = @actors\n\
                  hero.pose(\"Default\").pose(\"part_wink\").show()\n\
                  char(\"alpha\").pose(\"Default\").show()\n\
                  \"Narrator\": \"Clean\"\n"

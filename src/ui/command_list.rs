@@ -579,7 +579,10 @@ fn on_command_row_press(
             sync.last_row_click = None;
             drag.active = None;
             if let Some(path) = project.active_tab.clone()
-                && !hiraku_ui::is_ui_source_path(&path)
+                && project
+                    .documents
+                    .get(&path)
+                    .is_some_and(|d| !crate::model::graph::is_ui_script_source(&d.source))
             {
                 preview_req.write(PreviewLaunchRequest {
                     script_path: Some(path),
@@ -1378,7 +1381,7 @@ fn rebuild_command_list_on_change(
                     on(on_tab_press)
                     Children [
                         @{icons::icon(
-                            if hiraku_ui::is_ui_source_path(path) { Icon::LayoutPanelTop } else { Icon::FileText },
+                            if project.is_ui_script(path) { Icon::LayoutPanelTop } else { Icon::FileText },
                             11.5,
                             if is_active { colors::GRAPH_NODE_SELECTED_BORDER } else { colors::TEXT_MUTED },
                         )}

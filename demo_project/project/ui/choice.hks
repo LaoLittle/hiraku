@@ -1,9 +1,4 @@
-import ui.widgets.*
-
-type Result = Unit
-
-@ui
-global fn main(args: .{}) -> UiNode {
+global fn view() -> UiNode {
     canvas {
         column {
             if choice.prompt != "" {

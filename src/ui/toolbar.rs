@@ -579,7 +579,7 @@ fn on_run_active_script_clicked(
     let Some(path) = project.active_tab.clone() else {
         return;
     };
-    if hiraku_ui::is_ui_source_path(&path)
+    if project.is_ui_script(&path)
         || project
             .documents
             .get(&path)

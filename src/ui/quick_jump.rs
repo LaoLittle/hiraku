@@ -552,7 +552,7 @@ fn sync_quick_jump_modal(
         project
             .documents
             .keys()
-            .filter(|p| !hiraku_ui::is_ui_source_path(p))
+            .filter(|p| !project.is_ui_script(p))
             .take(12)
             .map(|p| GlobalSearchHit {
                 path: p.clone(),

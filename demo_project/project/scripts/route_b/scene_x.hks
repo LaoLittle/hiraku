@@ -1,4 +1,4 @@
 // Route B - Scene X investigation.
 "Guide": "You chose Route B. Notice how folder groups keep related scenes tidy."
 delay().time(300ms).await()
-story.goto("scene_y.hks")
+story.goto(@scene_y)
