@@ -15,12 +15,17 @@ use std::collections::HashMap;
 use bevy::{
     camera::{RenderTarget, visibility::RenderLayers},
     ecs::system::SystemParam,
+    feathers::{
+        constants::fonts,
+        controls::{ButtonVariant, FeathersToolButton},
+    },
     prelude::*,
+    text::FontSourceTemplate,
     ui_widgets::Activate,
-    window::{PrimaryWindow, RequestRedraw, WindowCloseRequested, WindowClosed, WindowRef, WindowResolution},
+    window::{PrimaryWindow, RequestRedraw, WindowCloseRequested, WindowClosed, WindowRef},
 };
 
-use crate::icons::Icon;
+use crate::icons::{self, Icon};
 use crate::layout::{
     CenterBottomGraphSlot, CenterTopViewportSlot, EDITOR_RENDER_LAYER, EditorLayoutState,
     EditorRootNode, Tooltip, WorkbenchCharactersBody, WorkbenchRootNode, WorkbenchUiBody,
@@ -30,12 +35,16 @@ use crate::model::EditorProject;
 use crate::theme::colors;
 use crate::ui::{
     character_preview::CharactersWorkspaceRoot,
-    file_dialog::{FileDialogBackdrop, FileDialogFrame, FileDialogState},
+    file_dialog::{FileDialogBackdrop, FileDialogFrame, FileDialogHeader, FileDialogState},
     log_window::FloatingLogWindow,
     node_graph::NodeGraphPanelRoot,
     start_screen::AppViewMode,
     ui_editor::UiEditorWorkspaceRoot,
     viewport::GameViewportPanelRoot,
+    window_chrome::{
+        MACOS_TRAFFIC_LIGHT_PADDING, WindowChromeTarget, WindowDragRegion,
+        configure_editor_window, on_titlebar_drag_press, window_controls_scene_for,
+    },
 };
 
 /// Editor panels & dialogs that can run in their own independent native OS window.
@@ -53,12 +62,23 @@ pub enum DetachablePanel {
 impl DetachablePanel {
     pub fn default_window_title(self) -> &'static str {
         match self {
-            Self::GameViewport => "Hiraku Editor — Game Preview",
-            Self::NodeGraph => "Hiraku Editor — Story Graph",
-            Self::Characters => "Hiraku Editor — Characters",
-            Self::UiEditor => "Hiraku Editor — UI Editor",
-            Self::EditorLog => "Hiraku Editor — Editor Log",
+            Self::GameViewport => "Game Preview",
+            Self::NodeGraph => "Story Flow Graph",
+            Self::Characters => "Characters",
+            Self::UiEditor => "UI Editor",
+            Self::EditorLog => "Editor Log",
             Self::FilePicker => "Select File",
+        }
+    }
+
+    pub fn chrome_icon_and_color(self) -> (Icon, Color) {
+        match self {
+            Self::GameViewport => (Icon::MonitorPlay, colors::PLAY_GREEN),
+            Self::NodeGraph => (Icon::Workflow, colors::GRAPH_NODE_SELECTED_BORDER),
+            Self::Characters => (Icon::Sparkles, colors::CALL_CYAN),
+            Self::UiEditor => (Icon::LayoutGrid, colors::GRAPH_NODE_SELECTED_BORDER),
+            Self::EditorLog => (Icon::ScrollText, colors::GRAPH_NODE_SELECTED_BORDER),
+            Self::FilePicker => (Icon::FolderOpen, colors::GRAPH_NODE_SELECTED_BORDER),
         }
     }
 
@@ -78,13 +98,17 @@ impl DetachablePanel {
     }
 }
 
-/// Active native OS window & UI camera pair backing a detached panel.
+/// Active native OS window, UI camera, and frameless chrome shell backing a detached panel.
 #[derive(Clone, Copy, Debug)]
 pub struct DetachedWindowInfo {
     pub window: Entity,
     pub camera: Entity,
+    pub shell_root: Entity,
     pub panel_root: Entity,
 }
+
+#[derive(Component, Clone, Copy, Debug, Default)]
+struct SecondaryWindowTitleLabel(DetachablePanel);
 
 /// Request to toggle (pop out or dock back) a panel's independent native OS window.
 #[derive(Message, Clone, Copy, Debug)]
@@ -261,20 +285,15 @@ impl Plugin for MultiWindowPlugin {
     }
 }
 
-fn spawn_secondary_window_and_camera(
+fn spawn_secondary_window_shell(
     commands: &mut Commands,
+    panel: DetachablePanel,
     title: String,
     width: u32,
     height: u32,
-) -> (Entity, Entity) {
+) -> (Entity, Entity, Entity, Entity) {
     let win_entity = commands
-        .spawn(Window {
-            title,
-            resolution: WindowResolution::new(width, height),
-            resizable: true,
-            decorations: true,
-            ..default()
-        })
+        .spawn(configure_editor_window(title.clone(), (width, height)))
         .id();
     let cam_entity = commands
         .spawn((
@@ -287,7 +306,127 @@ fn spawn_secondary_window_and_camera(
             RenderLayers::layer(EDITOR_RENDER_LAYER),
         ))
         .id();
-    (win_entity, cam_entity)
+
+    let (glyph, icon_color) = panel.chrome_icon_and_color();
+    let left_pad = if MACOS_TRAFFIC_LIGHT_PADDING > 0.0 {
+        MACOS_TRAFFIC_LIGHT_PADDING + 8.0
+    } else {
+        12.0
+    };
+    let show_dock_btn = panel.is_workbench_only();
+    let dock_display = if show_dock_btn {
+        Display::Flex
+    } else {
+        Display::None
+    };
+
+    let shell_root = commands
+        .spawn((
+            Node {
+                width: percent(100),
+                height: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Stretch,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(colors::WORKSPACE_BG),
+            UiTargetCamera(cam_entity),
+        ))
+        .id();
+
+    let titlebar = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                height: px(38),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect {
+                    left: px(left_pad),
+                    right: px(8.0),
+                    top: px(0.0),
+                    bottom: px(0.0),
+                },
+                border: UiRect::bottom(px(1)),
+            }
+            BackgroundColor({colors::TOOLBAR_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            WindowDragRegion
+            WindowChromeTarget({Some(win_entity)})
+            on(on_titlebar_drag_press)
+            Children [
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(7),
+                }
+                Pickable::IGNORE
+                Children [
+                    @{icons::icon(glyph, 14.0, icon_color)}
+                    --
+                    Text({title})
+                    SecondaryWindowTitleLabel(panel)
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(12.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+                --
+                Node {
+                    height: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                }
+                Children [
+                    Node {
+                        display: {dock_display},
+                        align_items: AlignItems::Center,
+                    }
+                    Children [
+                        @FeathersToolButton {
+                            @caption: bsn! { @{icons::button_icon(Icon::ArrowDownLeft, 13.0)} },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        DetachPanelButton(panel)
+                        Tooltip("Dock Back to Main Window")
+                        on(on_dock_panel_clicked)
+                    ]
+                    --
+                    @window_controls_scene_for(Some(win_entity), show_dock_btn)
+                ]
+            ]
+        })
+        .id();
+
+    let content_slot = commands
+        .spawn(Node {
+            width: percent(100),
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            min_height: px(0),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            overflow: Overflow::clip(),
+            ..default()
+        })
+        .id();
+
+    commands
+        .entity(shell_root)
+        .add_children(&[titlebar, content_slot]);
+
+    (win_entity, cam_entity, shell_root, content_slot)
 }
 
 #[derive(SystemParam)]
@@ -305,6 +444,7 @@ struct PanelRootQueries<'w, 's> {
     log_root: Query<'w, 's, Entity, With<FloatingLogWindow>>,
     file_backdrop: Query<'w, 's, Entity, With<FileDialogBackdrop>>,
     file_frame: Query<'w, 's, Entity, With<FileDialogFrame>>,
+    file_header: Query<'w, 's, Entity, With<FileDialogHeader>>,
 }
 
 impl<'w, 's> PanelRootQueries<'w, 's> {
@@ -352,12 +492,13 @@ fn detach_panel_now(
 
     let (w, h) = panel.default_window_size();
     let title = title_override.unwrap_or_else(|| panel.default_window_title().to_string());
-    let (win_entity, cam_entity) = spawn_secondary_window_and_camera(commands, title, w, h);
+    let (win_entity, cam_entity, shell_root, content_slot) =
+        spawn_secondary_window_shell(commands, panel, title, w, h);
 
     commands
         .entity(panel_root)
-        .remove::<ChildOf>()
-        .insert(UiTargetCamera(cam_entity));
+        .remove::<UiTargetCamera>()
+        .insert(ChildOf(content_slot));
 
     match panel {
         DetachablePanel::GameViewport => {
@@ -426,6 +567,11 @@ fn detach_panel_now(
                 fn_node.border = UiRect::ZERO;
                 fn_node.border_radius = BorderRadius::ZERO;
             }
+            if let Ok(hdr_ent) = roots.file_header.single()
+                && let Ok(mut hdr_node) = q_nodes.get_mut(hdr_ent)
+            {
+                hdr_node.display = Display::None;
+            }
         }
     }
 
@@ -434,6 +580,7 @@ fn detach_panel_now(
         DetachedWindowInfo {
             window: win_entity,
             camera: cam_entity,
+            shell_root,
             panel_root,
         },
     );
@@ -459,6 +606,8 @@ fn dock_panel_now(
             .entity(info.panel_root)
             .remove::<UiTargetCamera>()
             .insert(ChildOf(parent));
+    } else {
+        commands.entity(info.panel_root).remove::<ChildOf>();
     }
 
     match panel {
@@ -508,9 +657,15 @@ fn dock_panel_now(
                 fn_node.border = UiRect::all(px(1));
                 fn_node.border_radius = BorderRadius::all(px(8));
             }
+            if let Ok(hdr_ent) = roots.file_header.single()
+                && let Ok(mut hdr_node) = q_nodes.get_mut(hdr_ent)
+            {
+                hdr_node.display = Display::Flex;
+            }
         }
     }
 
+    commands.entity(info.shell_root).despawn();
     commands.entity(info.camera).despawn();
     if q_windows.contains(info.window) {
         commands.entity(info.window).despawn();
@@ -589,6 +744,7 @@ fn sync_file_picker_os_window(
     mut q_bg: Query<&mut BackgroundColor>,
     q_win_entities: Query<Entity, With<Window>>,
     mut q_win_titles: Query<&mut Window>,
+    mut q_bar_titles: Query<(&SecondaryWindowTitleLabel, &mut Text)>,
     mut layout: ResMut<EditorLayoutState>,
     mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -618,6 +774,11 @@ fn sync_file_picker_os_window(
             && win.title != file_dialog.title
         {
             win.title = file_dialog.title.clone();
+        }
+        for (lbl, mut text) in &mut q_bar_titles {
+            if lbl.0 == DetachablePanel::FilePicker && text.0 != file_dialog.title {
+                text.0 = file_dialog.title.clone();
+            }
         }
     } else if !file_dialog.open && is_detached {
         dock_panel_now(
@@ -804,6 +965,7 @@ mod tests {
         let primary_cam = Entity::from_bits(10);
         let win_a = Entity::from_bits(20);
         let cam_a = Entity::from_bits(21);
+        let shell_a = Entity::from_bits(23);
         let root_a = Entity::from_bits(22);
 
         assert!(!mgr.is_detached(DetachablePanel::GameViewport));
@@ -815,6 +977,7 @@ mod tests {
             DetachedWindowInfo {
                 window: win_a,
                 camera: cam_a,
+                shell_root: shell_a,
                 panel_root: root_a,
             },
         );

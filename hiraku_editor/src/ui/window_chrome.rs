@@ -3,11 +3,13 @@
 //! - Windows / Linux: borderless window (`decorations = false`) with unified top-right
 //!   Minimize / Maximize-Restore / Close controls, titlebar drag/double-click, and edge resize.
 
+use std::collections::HashMap;
+
 use bevy::{
     math::CompassOctant,
     picking::cursor::EntityCursor,
     prelude::*,
-    window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
+    window::{PrimaryWindow, RequestRedraw, SystemCursorIcon, WindowCloseRequested, WindowClosed},
 };
 
 use crate::icons::{self, Icon};
@@ -23,13 +25,30 @@ const RESIZE_EDGE_PX: f32 = 5.0;
 
 #[derive(Resource, Default)]
 pub struct WindowChromeState {
-    pub is_maximized: bool,
-    last_titlebar_click: Option<f64>,
+    maximized: HashMap<Entity, bool>,
+    last_titlebar_click: HashMap<Entity, f64>,
+}
+
+impl WindowChromeState {
+    pub fn is_maximized(&self, window: Entity) -> bool {
+        self.maximized.get(&window).copied().unwrap_or(false)
+    }
+
+    fn toggle_maximized(&mut self, window: Entity) -> bool {
+        let next = !self.is_maximized(window);
+        self.maximized.insert(window, next);
+        next
+    }
 }
 
 /// Marker placed on empty titlebar / toolbar background regions that can drag-move the window.
 #[derive(Component, Default, Clone, Copy)]
 pub struct WindowDragRegion;
+
+/// Optional OS window entity targeted by a `WindowDragRegion` or window control button.
+/// `None` targets the `PrimaryWindow`.
+#[derive(Component, Default, Clone, Copy)]
+pub struct WindowChromeTarget(pub Option<Entity>);
 
 #[derive(Component, Clone, Copy, Default)]
 enum WindowControlKind {
@@ -46,18 +65,25 @@ pub struct WindowChromePlugin;
 
 impl Plugin for WindowChromePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<WindowChromeState>()
-            .add_systems(Update, (handle_frameless_window_resize, sync_maximize_icon));
+        app.init_resource::<WindowChromeState>().add_systems(
+            Update,
+            (
+                cleanup_closed_window_chrome_state,
+                handle_frameless_window_resize,
+                sync_maximize_icon,
+            ),
+        );
     }
 }
 
-/// Builds the OS-appropriate `Window` configuration for Hiraku Editor.
+/// Builds the OS-appropriate `Window` configuration for Hiraku Editor (primary and secondary windows).
 pub fn configure_editor_window(title: String, resolution: (u32, u32)) -> Window {
     #[cfg(target_os = "macos")]
     {
         Window {
             title,
             resolution: resolution.into(),
+            resizable: true,
             present_mode: bevy::window::PresentMode::AutoVsync,
             decorations: true,
             fullsize_content_view: true,
@@ -73,6 +99,7 @@ pub fn configure_editor_window(title: String, resolution: (u32, u32)) -> Window 
         Window {
             title,
             resolution: resolution.into(),
+            resizable: true,
             present_mode: bevy::window::PresentMode::AutoVsync,
             decorations: false,
             ..default()
@@ -80,13 +107,26 @@ pub fn configure_editor_window(title: String, resolution: (u32, u32)) -> Window 
     }
 }
 
-/// Observer attached to `WindowDragRegion` nodes (Hub top bar & Workbench toolbar) so
-/// clicking empty header space starts a native OS drag move and double-clicking maximizes/restores.
+fn cleanup_closed_window_chrome_state(
+    mut closed: MessageReader<WindowClosed>,
+    mut chrome: ResMut<WindowChromeState>,
+) {
+    for ev in closed.read() {
+        chrome.maximized.remove(&ev.window);
+        chrome.last_titlebar_click.remove(&ev.window);
+    }
+}
+
+/// Observer attached to `WindowDragRegion` nodes (Hub top bar, Workbench toolbar, and secondary
+/// OS window titlebars) so clicking empty header space starts a native OS drag move and
+/// double-clicking maximizes/restores that window.
 pub fn on_titlebar_drag_press(
     mut press: On<PointerPress>,
     time: Res<Time>,
     mut chrome: ResMut<WindowChromeState>,
-    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    q_target: Query<&WindowChromeTarget>,
+    primary: Query<Entity, With<PrimaryWindow>>,
+    mut windows: Query<&mut Window>,
 ) {
     if press.button != PointerButton::Primary {
         return;
@@ -95,28 +135,43 @@ pub fn on_titlebar_drag_press(
     if press.event_target() != press.original_event_target() {
         return;
     }
-    let Ok(mut window) = windows.single_mut() else {
+    let Some(target_win) = q_target
+        .get(press.event_target())
+        .ok()
+        .and_then(|t| t.0)
+        .or_else(|| primary.single().ok())
+    else {
+        return;
+    };
+    let Ok(mut window) = windows.get_mut(target_win) else {
         return;
     };
     let now = time.elapsed_secs_f64();
     let is_double_click = chrome
         .last_titlebar_click
+        .get(&target_win)
         .is_some_and(|prev| (now - prev) < 0.36);
 
     if is_double_click {
-        chrome.last_titlebar_click = None;
-        chrome.is_maximized = !chrome.is_maximized;
-        window.set_maximized(chrome.is_maximized);
+        chrome.last_titlebar_click.remove(&target_win);
+        let next = chrome.toggle_maximized(target_win);
+        window.set_maximized(next);
     } else {
-        chrome.last_titlebar_click = Some(now);
+        chrome.last_titlebar_click.insert(target_win, now);
         window.start_drag_move();
     }
     press.propagate(false);
 }
 
-/// Unified Windows / Linux top-right window controls (`Minimize`, `Maximize/Restore`, `Close`).
-/// Automatically hidden on macOS where native traffic lights are used.
+/// Unified Windows / Linux top-right window controls (`Minimize`, `Maximize/Restore`, `Close`)
+/// targeting the primary window. Automatically hidden on macOS where native traffic lights are used.
 pub fn window_controls_scene(show_divider: bool) -> impl Scene {
+    window_controls_scene_for(None, show_divider)
+}
+
+/// Unified Windows / Linux top-right window controls targeting `target_window` (or `PrimaryWindow`
+/// when `None`). Automatically hidden on macOS where native traffic lights are used.
+pub fn window_controls_scene_for(target_window: Option<Entity>, show_divider: bool) -> impl Scene {
     let display = if SHOW_CUSTOM_WINDOW_CONTROLS {
         Display::Flex
     } else {
@@ -147,16 +202,16 @@ pub fn window_controls_scene(show_divider: bool) -> impl Scene {
             BackgroundColor({colors::PANEL_BORDER})
             Pickable::IGNORE
             --
-            @window_control_button(WindowControlKind::Minimize, Icon::Minus, 13.0)
+            @window_control_button(target_window, WindowControlKind::Minimize, Icon::Minus, 13.0)
             --
-            @window_maximize_button()
+            @window_maximize_button(target_window)
             --
-            @window_control_button(WindowControlKind::Close, Icon::X, 13.5)
+            @window_control_button(target_window, WindowControlKind::Close, Icon::X, 13.5)
         ]
     }
 }
 
-fn window_maximize_button() -> impl Scene {
+fn window_maximize_button(target_window: Option<Entity>) -> impl Scene {
     bsn! {
         Node {
             width: px(34),
@@ -168,6 +223,7 @@ fn window_maximize_button() -> impl Scene {
         }
         BackgroundColor({Color::NONE})
         WindowControlKind::Maximize
+        WindowChromeTarget({target_window})
         EntityCursor::System(SystemCursorIcon::Pointer)
         on(on_window_control_over)
         on(on_window_control_out)
@@ -175,11 +231,17 @@ fn window_maximize_button() -> impl Scene {
         Children [
             @{icons::icon(Icon::Square, 11.0, colors::TEXT_PRIMARY)}
             WindowMaximizeIcon
+            WindowChromeTarget({target_window})
         ]
     }
 }
 
-fn window_control_button(kind: WindowControlKind, glyph: Icon, icon_size: f32) -> impl Scene {
+fn window_control_button(
+    target_window: Option<Entity>,
+    kind: WindowControlKind,
+    glyph: Icon,
+    icon_size: f32,
+) -> impl Scene {
     bsn! {
         Node {
             width: px(34),
@@ -191,6 +253,7 @@ fn window_control_button(kind: WindowControlKind, glyph: Icon, icon_size: f32) -
         }
         BackgroundColor({Color::NONE})
         kind
+        WindowChromeTarget({target_window})
         EntityCursor::System(SystemCursorIcon::Pointer)
         on(on_window_control_over)
         on(on_window_control_out)
@@ -230,77 +293,97 @@ fn on_window_control_out(
 
 fn on_window_control_press(
     mut press: On<PointerPress>,
-    q_btn: Query<&WindowControlKind>,
+    q_btn: Query<(&WindowControlKind, Option<&WindowChromeTarget>)>,
     mut chrome: ResMut<WindowChromeState>,
-    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    primary: Query<Entity, With<PrimaryWindow>>,
+    mut windows: Query<&mut Window>,
+    mut close_requests: MessageWriter<WindowCloseRequested>,
     mut app_exit: MessageWriter<AppExit>,
 ) {
     if press.button != PointerButton::Primary {
         return;
     }
-    let Ok(&kind) = q_btn.get(press.event_target()) else {
+    let Ok((&kind, target)) = q_btn.get(press.event_target()) else {
         return;
     };
     press.propagate(false);
+    let primary_entity = primary.single().ok();
+    let Some(target_win) = target.and_then(|t| t.0).or(primary_entity) else {
+        return;
+    };
     match kind {
         WindowControlKind::Minimize => {
-            if let Ok(mut window) = windows.single_mut() {
+            if let Ok(mut window) = windows.get_mut(target_win) {
                 window.set_minimized(true);
             }
         }
         WindowControlKind::Maximize => {
-            if let Ok(mut window) = windows.single_mut() {
-                chrome.is_maximized = !chrome.is_maximized;
-                window.set_maximized(chrome.is_maximized);
+            if let Ok(mut window) = windows.get_mut(target_win) {
+                let next = chrome.toggle_maximized(target_win);
+                window.set_maximized(next);
             }
         }
         WindowControlKind::Close => {
-            app_exit.write(AppExit::Success);
+            if Some(target_win) == primary_entity {
+                app_exit.write(AppExit::Success);
+            } else {
+                close_requests.write(WindowCloseRequested { window: target_win });
+            }
         }
     }
 }
 
 fn sync_maximize_icon(
     chrome: Res<WindowChromeState>,
-    mut q_icons: Query<&mut Text, With<WindowMaximizeIcon>>,
-    mut last_state: Local<Option<bool>>,
+    primary: Query<Entity, With<PrimaryWindow>>,
+    mut q_icons: Query<(&mut Text, Option<&WindowChromeTarget>), With<WindowMaximizeIcon>>,
 ) {
-    if *last_state == Some(chrome.is_maximized) {
+    if !chrome.is_changed() {
         return;
     }
-    *last_state = Some(chrome.is_maximized);
-    let glyph = if chrome.is_maximized {
-        Icon::Copy.unicode()
-    } else {
-        Icon::Square.unicode()
-    };
-    for mut text in &mut q_icons {
-        text.0 = String::from(glyph);
+    let primary_entity = primary.single().ok();
+    for (mut text, target) in &mut q_icons {
+        let Some(win) = target.and_then(|t| t.0).or(primary_entity) else {
+            continue;
+        };
+        let glyph = if chrome.is_maximized(win) {
+            Icon::Copy.unicode()
+        } else {
+            Icon::Square.unicode()
+        };
+        let desired = String::from(glyph);
+        if text.0 != desired {
+            text.0 = desired;
+        }
     }
 }
 
 /// Detects cursor proximity to window edges/corners on borderless Windows/Linux windows
-/// and initiates native OS drag-resize on left-button press.
+/// (primary and secondary) and initiates native OS drag-resize on left-button press.
 fn handle_frameless_window_resize(
     mouse: Res<ButtonInput<MouseButton>>,
     chrome: Res<WindowChromeState>,
-    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut windows: Query<(Entity, &mut Window)>,
 ) {
-    if !SHOW_CUSTOM_WINDOW_CONTROLS || chrome.is_maximized {
+    if !SHOW_CUSTOM_WINDOW_CONTROLS {
         return;
     }
     if !mouse.just_pressed(MouseButton::Left) {
         return;
     }
-    let Ok(mut window) = windows.single_mut() else {
-        return;
-    };
-    let Some(cursor) = window.cursor_position() else {
-        return;
-    };
-    if let Some(direction) = detect_resize_octant(cursor, Vec2::new(window.width(), window.height()))
-    {
-        window.start_drag_resize(direction);
+    for (win_entity, mut window) in &mut windows {
+        if chrome.is_maximized(win_entity) {
+            continue;
+        }
+        let Some(cursor) = window.cursor_position() else {
+            continue;
+        };
+        if let Some(direction) =
+            detect_resize_octant(cursor, Vec2::new(window.width(), window.height()))
+        {
+            window.start_drag_resize(direction);
+            break;
+        }
     }
 }
 

@@ -42,7 +42,6 @@ use crate::ui::multi_window::{
     DetachPanelButton, DetachPanelIcon, DetachablePanel, on_toggle_detach_panel_clicked,
 };
 use crate::ui::start_screen::AppViewMode;
-use crate::ui::toolbar::PreviewLaunchRequest;
 
 #[derive(Resource, Default)]
 pub struct ViewportPlaybackState {
@@ -62,9 +61,6 @@ pub struct GameViewportImage;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct ViewportScriptBadge;
-
-#[derive(Component, Default, Clone, Copy)]
-pub struct ViewportOutdatedBadge;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct ViewportExpandIcon;
@@ -235,28 +231,6 @@ pub fn viewport_panel_scene() -> impl Scene {
                         @label_dim("Booting...")
                         ViewportScriptBadge
                     ]
-                    --
-                    Node {
-                        display: Display::None,
-                        padding: UiRect::axes(px(6), px(2)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                    }
-                    ViewportOutdatedBadge
-                    BackgroundColor({Color::srgba(0.45, 0.28, 0.08, 0.35)})
-                    BorderColor::all(colors::PAUSE_AMBER.with_alpha(0.65))
-                    EntityCursor::System(SystemCursorIcon::Pointer)
-                    Tooltip("Scripts changed since preview started — click or press F5 to replay")
-                    on(on_viewport_outdated_press)
-                    Children [
-                        Text("Outdated · F5")
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::REGULAR),
-                            font_size: FontSize::Px(10.5),
-                        }
-                        TextColor({colors::PAUSE_AMBER})
-                        Pickable::IGNORE
-                    ]
                 ]
                 --
                 Node {
@@ -348,17 +322,6 @@ fn on_viewport_location_press(
         let line = status.as_deref().and_then(|s| s.current_line);
         project.focus_playing(&script, line);
     }
-    press.propagate(false);
-}
-
-fn on_viewport_outdated_press(
-    mut press: On<PointerPress>,
-    mut preview_req: MessageWriter<PreviewLaunchRequest>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    preview_req.write(PreviewLaunchRequest { script_path: None });
     press.propagate(false);
 }
 
@@ -573,11 +536,9 @@ fn sync_canvas_image_and_aspect(
 
 fn sync_viewport_header_badges(
     status: Option<Res<RuntimeControlStatus>>,
-    project: Res<EditorProject>,
     playback: Res<ViewportPlaybackState>,
     layout: Res<EditorLayoutState>,
     mut q_badge: Query<&mut Text, (With<ViewportScriptBadge>, Without<ViewportExpandIcon>)>,
-    mut q_outdated: Query<&mut Node, With<ViewportOutdatedBadge>>,
     mut q_expand_icon: Query<&mut Text, (With<ViewportExpandIcon>, Without<ViewportScriptBadge>)>,
 ) {
     if let Ok(mut text) = q_badge.single_mut() {
@@ -599,16 +560,6 @@ fn sync_viewport_header_badges(
         let desired = format!("{loc}  •  {state}");
         if text.0 != desired {
             text.0 = desired;
-        }
-    }
-    if let Ok(mut outdated_node) = q_outdated.single_mut() {
-        let desired = if project.is_preview_outdated() {
-            Display::Flex
-        } else {
-            Display::None
-        };
-        if outdated_node.display != desired {
-            outdated_node.display = desired;
         }
     }
     if let Ok(mut icon_text) = q_expand_icon.single_mut() {

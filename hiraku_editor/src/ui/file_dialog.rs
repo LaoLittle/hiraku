@@ -287,6 +287,9 @@ pub struct FileDialogBackdrop;
 pub struct FileDialogFrame;
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct FileDialogHeader;
+
+#[derive(Component, Default, Clone, Copy)]
 struct FileDialogTitleText;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -412,6 +415,7 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                     padding: UiRect::horizontal(px(12)),
                     border: UiRect::bottom(px(1)),
                 }
+                FileDialogHeader
                 BackgroundColor({colors::PANEL_HEADER_BG})
                 BorderColor::all(colors::PANEL_BORDER)
                 Children [
