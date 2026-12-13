@@ -2397,9 +2397,9 @@ fn mock_preview_text(literal: Option<&str>, raw: Option<&str>) -> String {
     }
     let expr = raw.unwrap_or("");
     if expr.contains("dialogue.speaker") || expr.contains("nameFirst") || expr.contains("fallbackName") {
-        "Speaker / 说话人".to_string()
+        "Speaker".to_string()
     } else if expr.contains("dialogue.text") || expr.contains("printerPage") {
-        "「这里是 Hiraku UI Editor 实时预览文本，可直接拖拽或微调位置与字号。」".to_string()
+        "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.".to_string()
     } else if expr.contains("choice.prompt") {
         "接下来要怎么做？".to_string()
     } else if expr == "label" {
