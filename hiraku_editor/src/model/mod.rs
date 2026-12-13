@@ -1,5 +1,7 @@
 pub mod asset_import;
+pub mod async_tasks;
 pub mod command_list;
+pub mod condition_expr;
 pub mod graph;
 pub mod hdp_build;
 pub mod layout_engine;
@@ -16,11 +18,22 @@ pub use asset_import::{
 };
 pub use hdp_build::{HdpBuildOptions, HdpBuildReport, build_hdp_package};
 pub use psd::{PsdCacheSyncResult, sync_project_psd_caches};
+pub use async_tasks::{
+    ActiveTaskCandidate, ProjectFunctionSig, ProjectParamSig, TaskBindingAnalysis, TaskHandleInfo,
+    active_task_candidates_before, analyze_task_bindings, collect_project_functions,
+    next_unique_task_handle, producer_handle_name, split_command_to_deferred_await, task_color,
+};
 pub use command_list::{
-    CommandFields, CommandItem, CommandKind, FluentModifierCall, NewCommandPreset,
+    AsyncExecMode, CommandFields, CommandItem, CommandKind, FluentModifierCall, NewCommandPreset,
     apply_command_edit, command_subtree_end, delete_command, insert_command_after,
     insert_else_into_if, movable_sibling_indices, move_top_level_command, parse_command_list,
     reorder_command_in_siblings, story_fluent_schema,
+};
+pub use condition_expr::{
+    ConditionAtom, ConditionCombinator, ConditionNode, ConditionOp, ConditionTree, DurationUnit,
+    PointKind, ValueSourceMode, classify_value_expr, format_duration_expr, format_point_expr,
+    humanize_condition, parse_condition_tree, parse_duration_expr, parse_inline_call_expr,
+    parse_point_expr, serialize_condition_tree,
 };
 pub use graph::{
     BasicBlockKind, CachedScriptAnalysis, GraphEdge, GraphGroupFrame, GraphGroupKind,

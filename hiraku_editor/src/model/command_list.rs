@@ -31,6 +31,11 @@ pub enum CommandKind {
     Variable,
     Ui,
     ControlFlow,
+    Parallel,
+    Sequence,
+    AwaitTask,
+    Action,
+    Declaration,
     Raw,
 }
 
@@ -49,6 +54,11 @@ impl CommandKind {
             Self::Variable => "Variable",
             Self::Ui => "UI / Printer",
             Self::ControlFlow => "Control Flow",
+            Self::Parallel => "Parallel Block",
+            Self::Sequence => "Sequence Block",
+            Self::AwaitTask => "Await Task",
+            Self::Action => "Action Call",
+            Self::Declaration => "Import / Cast",
             Self::Raw => "Script Statement",
         }
     }
@@ -67,7 +77,32 @@ impl CommandKind {
             Self::Variable => "VAR",
             Self::Ui => "UI",
             Self::ControlFlow => "IF",
+            Self::Parallel => "PAR",
+            Self::Sequence => "SEQ",
+            Self::AwaitTask => "AWAIT",
+            Self::Action => "ACT",
+            Self::Declaration => "DEF",
             Self::Raw => "HKS",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncExecMode {
+    /// `par { ... }.await()` / `seq { ... }.await()`
+    WaitHere,
+    /// `par { ... }` / `seq { ... }` (background fire-and-forget)
+    Background,
+    /// `let handle = par { ... }` (track handle for deferred `handle.await()`)
+    Handle,
+}
+
+impl AsyncExecMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WaitHere => "Wait Here",
+            Self::Background => "Background",
+            Self::Handle => "Wait Later",
         }
     }
 }
@@ -161,6 +196,23 @@ pub enum CommandFields {
         builder_type: String,
         root_args: Vec<String>,
         modifiers: Vec<FluentModifierCall>,
+        /// Non-empty when bound via `let <handle_name> = <fluent_call>` for deferred `.await()`.
+        handle_name: String,
+    },
+    AsyncBlock {
+        is_par: bool,
+        exec_mode: AsyncExecMode,
+        handle_name: String,
+    },
+    AwaitTask {
+        handle: String,
+        is_cancel: bool,
+    },
+    ActionCall {
+        callee: String,
+        args: Vec<String>,
+        awaited: bool,
+        handle_name: String,
     },
     Raw {
         code: String,
@@ -188,7 +240,11 @@ pub enum NewCommandPreset {
     Choice,
     If,
     While,
+    Parallel,
+    Sequence,
+    AwaitTask,
     Wait,
+    ActionCall,
     Navigate,
     Call,
     Variable,
@@ -197,7 +253,7 @@ pub enum NewCommandPreset {
 }
 
 impl NewCommandPreset {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 17] = [
         Self::Dialogue,
         Self::Background,
         Self::Character,
@@ -205,7 +261,11 @@ impl NewCommandPreset {
         Self::Choice,
         Self::If,
         Self::While,
+        Self::Parallel,
+        Self::Sequence,
+        Self::AwaitTask,
         Self::Wait,
+        Self::ActionCall,
         Self::Navigate,
         Self::Call,
         Self::Variable,
@@ -222,7 +282,11 @@ impl NewCommandPreset {
             Self::Choice => "Choice Block",
             Self::If => "If Branch",
             Self::While => "While Loop",
+            Self::Parallel => "Parallel Block",
+            Self::Sequence => "Sequence Block",
+            Self::AwaitTask => "Await Task",
             Self::Wait => "Wait / Delay",
+            Self::ActionCall => "Action / Call Fn",
             Self::Navigate => "Goto Script",
             Self::Call => "Call Script",
             Self::Variable => "Variable",
@@ -242,7 +306,11 @@ impl NewCommandPreset {
             }
             Self::If => "if flag {\n    \"Narrator\": \"Condition matched.\"\n}",
             Self::While => "while flag {\n    delay().time(100ms).await()\n}",
+            Self::Parallel => "par {\n    delay().time(500ms)\n}.await()",
+            Self::Sequence => "seq {\n    delay().time(500ms)\n}.await()",
+            Self::AwaitTask => "task_1.await()",
             Self::Wait => "delay().time(500ms).await()",
+            Self::ActionCall => "printer.hide().await()",
             Self::Navigate => "story.goto(\"\")",
             Self::Call => "story.call(\"\")",
             Self::Variable => "let flag = true",
@@ -363,6 +431,25 @@ fn collect_stmt(
 ) {
     match stmt {
         Stmt::Expr(expr) => collect_expr_stmt(source, line_idx, expr, indent, out),
+        Stmt::LetDestructure {
+            names,
+            value,
+            span,
+        } => {
+            let val_src = slice(source, value.span.start..value.span.end);
+            let joined: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).collect();
+            let raw = slice(source, span.start..span.end);
+            out.push(CommandItem {
+                id: 0,
+                indent,
+                kind: CommandKind::Declaration,
+                span: span.start..span.end,
+                line: line_idx.line_at(span.start),
+                summary: format!("Import {} from {}", joined.join(", "), collapse_single_line(&val_src)),
+                raw_source: raw.clone(),
+                fields: CommandFields::Raw { code: raw },
+            });
+        }
         Stmt::Let {
             mutable,
             name,
@@ -370,16 +457,119 @@ fn collect_stmt(
             span,
             ..
         } => {
+            // 1. `let h = par { ... }` or `let h = seq { ... }` -> first-class AsyncBlock container!
+            if !*mutable
+                && let Some((is_par, block, _awaited)) = try_extract_async_block(value)
+            {
+                let kind = if is_par {
+                    CommandKind::Parallel
+                } else {
+                    CommandKind::Sequence
+                };
+                let label = if is_par { "Parallel" } else { "Sequence" };
+                let count = block.statements.len();
+                out.push(CommandItem {
+                    id: 0,
+                    indent,
+                    kind,
+                    span: span.start..span.end,
+                    line: line_idx.line_at(span.start),
+                    summary: format!("{label} ({count}) → {name}"),
+                    raw_source: slice(source, span.start..span.end),
+                    fields: CommandFields::AsyncBlock {
+                        is_par,
+                        exec_mode: AsyncExecMode::Handle,
+                        handle_name: name.clone(),
+                    },
+                });
+                for child in &block.statements {
+                    collect_stmt(source, line_idx, child, indent + 1, out);
+                }
+                return;
+            }
+
+            // 2. `let alice = char("alice")` or `let mod = @root.common` -> Declaration (collapsible Imports & Cast)
+            let is_cast_or_module_import = !*mutable
+                && (matches!(&value.kind, ExprKind::ModuleRef { .. })
+                    || matches!(
+                        &value.kind,
+                        ExprKind::Call { callee, trailing_block: None, .. }
+                            if callee_name(callee) == "char"
+                    ));
+
+            // 3. `let reveal = scene.revealComposition().time(2000ms)` -> FluentCall with handle_name
+            if !*mutable
+                && !is_cast_or_module_import
+                && let Some((
+                    kind,
+                    summary,
+                    CommandFields::FluentCall {
+                        root_callee,
+                        receiver_is_var,
+                        builder_type,
+                        root_args,
+                        modifiers,
+                        ..
+                    },
+                )) = try_parse_fluent_call(source, value)
+            {
+                out.push(CommandItem {
+                    id: 0,
+                    indent,
+                    kind,
+                    span: span.start..span.end,
+                    line: line_idx.line_at(span.start),
+                    summary: format!("{summary} → {name}"),
+                    raw_source: slice(source, span.start..span.end),
+                    fields: CommandFields::FluentCall {
+                        root_callee,
+                        receiver_is_var,
+                        builder_type,
+                        root_args,
+                        modifiers,
+                        handle_name: name.clone(),
+                    },
+                });
+                return;
+            }
+
+            // 4. `let res = ui.open(@...)` / `let t = someFn(...)` -> ActionCall with handle_name
+            if !*mutable
+                && !is_cast_or_module_import
+                && let Some((kind, summary, fields)) =
+                    try_parse_action_call(source, value, Some(name.clone()))
+            {
+                out.push(CommandItem {
+                    id: 0,
+                    indent,
+                    kind,
+                    span: span.start..span.end,
+                    line: line_idx.line_at(span.start),
+                    summary,
+                    raw_source: slice(source, span.start..span.end),
+                    fields,
+                });
+                return;
+            }
+
             let val_src = slice(source, value.span.start..value.span.end);
             let kw = if *mutable { "var" } else { "let" };
             let val_summary = collapse_single_line(&val_src);
             out.push(CommandItem {
                 id: 0,
                 indent,
-                kind: CommandKind::Variable,
+                kind: if is_cast_or_module_import {
+                    CommandKind::Declaration
+                } else {
+                    CommandKind::Variable
+                },
                 span: span.start..span.end,
                 line: line_idx.line_at(span.start),
-                summary: format!("{kw} {name} = {val_summary}"),
+                summary: if is_cast_or_module_import {
+                    format!("Cast / Alias {name} = {val_summary}")
+                } else {
+                    format!("{kw} {name} = {val_summary}")
+                },
                 raw_source: slice(source, span.start..span.end),
                 fields: CommandFields::Variable {
                     mutable: *mutable,
@@ -387,7 +577,7 @@ fn collect_stmt(
                     expr: val_src,
                 },
             });
-            // If RHS is a `par { ... }` call, also expose nested commands.
+            // If RHS has a trailing block, also expose nested commands.
             if let ExprKind::Call {
                 trailing_block: Some(block),
                 ..
@@ -434,13 +624,14 @@ fn collect_stmt(
             span,
         } => {
             let cond_src = slice(source, condition.span.start..condition.span.end);
+            let human = super::condition_expr::humanize_condition(&cond_src);
             out.push(CommandItem {
                 id: 0,
                 indent,
                 kind: CommandKind::ControlFlow,
                 span: span.start..span.end,
                 line: line_idx.line_at(span.start),
-                summary: format!("while {cond_src}"),
+                summary: format!("While {human}"),
                 raw_source: slice(source, span.start..span.end),
                 fields: CommandFields::While {
                     condition: cond_src,
@@ -456,10 +647,10 @@ fn collect_stmt(
             out.push(CommandItem {
                 id: 0,
                 indent,
-                kind: CommandKind::ControlFlow,
+                kind: CommandKind::Declaration,
                 span: span.start..span.end,
                 line: line_idx.line_at(span.start),
-                summary: format!("fn {name}(...)"),
+                summary: format!("Function {name}(...)"),
                 raw_source: slice(source, span.start..span.end),
                 fields: CommandFields::Raw {
                     code: slice(source, span.start..span.end),
@@ -500,14 +691,15 @@ fn collect_if_stmt(
     out: &mut Vec<CommandItem>,
 ) {
     let cond_src = slice(source, condition.span.start..condition.span.end);
-    let prefix = if is_else_if { "else if" } else { "if" };
+    let prefix = if is_else_if { "Else when" } else { "When" };
+    let human = super::condition_expr::humanize_condition(&cond_src);
     out.push(CommandItem {
         id: 0,
         indent,
         kind: CommandKind::ControlFlow,
         span: span.clone(),
         line: line_idx.line_at(span.start),
-        summary: format!("{prefix} {cond_src}"),
+        summary: format!("{prefix} {human}"),
         raw_source: slice(source, span),
         fields: CommandFields::If {
             condition: cond_src,
@@ -546,7 +738,7 @@ fn collect_if_stmt(
                 kind: CommandKind::ControlFlow,
                 span: else_span.clone(),
                 line: line_idx.line_at(else_span.start),
-                summary: "else".to_string(),
+                summary: "Otherwise".to_string(),
                 raw_source: slice(source, else_span),
                 fields: CommandFields::Else,
             });
@@ -1127,6 +1319,19 @@ fn collect_expr_stmt(
                 return;
             }
             name if name.starts_with("ui.") || name.starts_with("printer.") => {
+                if let Some((kind, summary, fields)) = try_parse_action_call(source, expr, None) {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary,
+                        raw_source: raw,
+                        fields,
+                    });
+                    return;
+                }
                 let first_line = raw.lines().next().unwrap_or("").trim().to_string();
                 out.push(CommandItem {
                     id: 0,
@@ -1144,7 +1349,77 @@ fn collect_expr_stmt(
         }
     }
 
+    // 1. Standalone `par { ... }` / `par { ... }.await()` / `seq { ... }` / `seq { ... }.await()`
+    if let Some((is_par, block, awaited)) = try_extract_async_block(expr) {
+        let kind = if is_par {
+            CommandKind::Parallel
+        } else {
+            CommandKind::Sequence
+        };
+        let label = if is_par { "Parallel" } else { "Sequence" };
+        let count = block.statements.len();
+        let exec_mode = if awaited {
+            AsyncExecMode::WaitHere
+        } else {
+            AsyncExecMode::Background
+        };
+        let summary = if awaited {
+            format!("{label} ({count}) · Wait")
+        } else {
+            format!("{label} ({count}) · Background")
+        };
+        out.push(CommandItem {
+            id: 0,
+            indent,
+            kind,
+            span,
+            line: line_idx.line_at(expr.span.start),
+            summary,
+            raw_source: raw,
+            fields: CommandFields::AsyncBlock {
+                is_par,
+                exec_mode,
+                handle_name: String::new(),
+            },
+        });
+        for child in &block.statements {
+            collect_stmt(source, line_idx, child, indent + 1, out);
+        }
+        return;
+    }
+
+    // 2. Standalone deferred `handle.await()` / `handle.cancel()`
+    if let Some((handle, is_cancel)) = try_parse_await_task(expr) {
+        let verb = if is_cancel { "Cancel" } else { "Await" };
+        out.push(CommandItem {
+            id: 0,
+            indent,
+            kind: CommandKind::AwaitTask,
+            span,
+            line: line_idx.line_at(expr.span.start),
+            summary: format!("{verb} {handle}"),
+            raw_source: raw,
+            fields: CommandFields::AwaitTask { handle, is_cancel },
+        });
+        return;
+    }
+
     if let Some((kind, summary, fields)) = try_parse_fluent_call(source, expr) {
+        out.push(CommandItem {
+            id: 0,
+            indent,
+            kind,
+            span,
+            line: line_idx.line_at(expr.span.start),
+            summary,
+            raw_source: raw,
+            fields,
+        });
+        return;
+    }
+
+    // 3. General builtin or user-defined function calls (`profile.write(...)`, `beginAdvUi()`, `@mod.fn(...)`)
+    if let Some((kind, summary, fields)) = try_parse_action_call(source, expr, None) {
         out.push(CommandItem {
             id: 0,
             indent,
@@ -1456,6 +1731,7 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
             receiver_is_var,
             root_args,
             modifiers,
+            handle_name,
             ..
         } => {
             let mut s = if *receiver_is_var {
@@ -1466,7 +1742,63 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
             for m in modifiers {
                 s.push_str(&format!(".{}({})", m.method.trim(), m.args.join(", ")));
             }
-            s
+            if !handle_name.trim().is_empty() {
+                format!("let {} = {s}", handle_name.trim())
+            } else {
+                s
+            }
+        }
+        CommandFields::AsyncBlock {
+            is_par,
+            exec_mode,
+            handle_name,
+        } => {
+            let existing = &source[item.span.clone()];
+            let body_part = if let Some(open_rel) = find_top_level_open_brace(existing)
+                && let Some(close_rel) = find_matching_brace(existing, open_rel)
+            {
+                &existing[open_rel..=close_rel]
+            } else {
+                "{\n    delay().time(500ms)\n}"
+            };
+            let kw = if *is_par { "par" } else { "seq" };
+            match exec_mode {
+                AsyncExecMode::WaitHere => format!("{kw} {body_part}.await()"),
+                AsyncExecMode::Background => format!("{kw} {body_part}"),
+                AsyncExecMode::Handle => {
+                    let h = if handle_name.trim().is_empty() {
+                        "task_1"
+                    } else {
+                        handle_name.trim()
+                    };
+                    format!("let {h} = {kw} {body_part}")
+                }
+            }
+        }
+        CommandFields::AwaitTask { handle, is_cancel } => {
+            let h = if handle.trim().is_empty() {
+                "task_1"
+            } else {
+                handle.trim()
+            };
+            let method = if *is_cancel { "cancel" } else { "await" };
+            format!("{h}.{method}()")
+        }
+        CommandFields::ActionCall {
+            callee,
+            args,
+            awaited,
+            handle_name,
+        } => {
+            let mut call = format!("{}({})", callee.trim(), args.join(", "));
+            if *awaited {
+                call.push_str(".await()");
+            }
+            if !handle_name.trim().is_empty() {
+                format!("let {} = {call}", handle_name.trim())
+            } else {
+                call
+            }
         }
         CommandFields::Raw { code } => code.clone(),
     };
@@ -2139,6 +2471,7 @@ fn try_parse_fluent_call(
                     builder_type: ctor.builder_type.clone(),
                     root_args,
                     modifiers,
+                    handle_name: String::new(),
                 },
             ));
         }
@@ -2196,11 +2529,188 @@ fn try_parse_fluent_call(
                 builder_type: "Actor".to_string(),
                 root_args: Vec::new(),
                 modifiers,
+                handle_name: String::new(),
             },
         ));
     }
 
     None
+}
+
+/// Extracts `par { ... }`, `par { ... }.await()`, `seq { ... }`, or `seq { ... }.await()`.
+fn try_extract_async_block(expr: &Expr) -> Option<(bool, &Block, bool)> {
+    // Case A: `par { ... }.await()` or `seq { ... }.await()`
+    if let ExprKind::Call {
+        callee,
+        arguments,
+        trailing_block: None,
+        ..
+    } = &expr.kind
+        && arguments.is_empty()
+        && let ExprKind::Member { object, name } = &callee.kind
+        && name == "await"
+        && let Some((is_par, block, false)) = try_extract_async_block(object)
+    {
+        return Some((is_par, block, true));
+    }
+
+    // Case B: `par { ... }` or `seq { ... }`
+    if let ExprKind::Call {
+        callee,
+        arguments,
+        trailing_block: Some(block),
+        ..
+    } = &expr.kind
+        && arguments.is_empty()
+        && let ExprKind::Ident(name) = &callee.kind
+        && (name == "par" || name == "seq")
+    {
+        return Some((name == "par", block, false));
+    }
+
+    None
+}
+
+/// Extracts standalone `<ident>.await()` or `<ident>.cancel()`.
+fn try_parse_await_task(expr: &Expr) -> Option<(String, bool)> {
+    let ExprKind::Call {
+        callee,
+        arguments,
+        trailing_block: None,
+        ..
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if !arguments.is_empty() {
+        return None;
+    }
+    let ExprKind::Member { object, name } = &callee.kind else {
+        return None;
+    };
+    if name != "await" && name != "cancel" {
+        return None;
+    }
+    let ExprKind::Ident(handle) = &object.kind else {
+        return None;
+    };
+    Some((handle.clone(), name == "cancel"))
+}
+
+/// Extracts a general single call (`ui.set(...)`, `printer.hide().await()`, `profile.write(...)`,
+/// `beginAdvUi()`, `@common.fadeOut(500ms)`), optionally awaited or bound to `handle_name`.
+fn try_parse_action_call(
+    source: &str,
+    expr: &Expr,
+    handle_name: Option<String>,
+) -> Option<(CommandKind, String, CommandFields)> {
+    let (inner, awaited) = if let ExprKind::Call {
+        callee,
+        arguments,
+        trailing_block: None,
+        ..
+    } = &expr.kind
+        && arguments.is_empty()
+        && let ExprKind::Member { object, name } = &callee.kind
+        && name == "await"
+    {
+        (object.as_ref(), true)
+    } else {
+        (expr, false)
+    };
+
+    let ExprKind::Call {
+        callee,
+        arguments,
+        trailing_block: None,
+        ..
+    } = &inner.kind
+    else {
+        return None;
+    };
+
+    let callee_str = slice(source, callee.span.start..callee.span.end);
+    if callee_str.is_empty() || callee_str.contains('\n') {
+        return None;
+    }
+    // Reject chained calls on non-path receivers like `foo().bar()` (handled by FluentCall or Raw)
+    fn is_callable_path(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Ident(_) | ExprKind::ModuleRef { .. } => true,
+            ExprKind::Member { object, .. } => is_callable_path(object),
+            _ => false,
+        }
+    }
+    if !is_callable_path(callee) {
+        return None;
+    }
+
+    let args: Vec<String> = arguments
+        .iter()
+        .map(|a| slice(source, a.value.span.start..a.value.span.end))
+        .collect();
+
+    let kind = if callee_str.starts_with("ui.") || callee_str.starts_with("printer.") {
+        CommandKind::Ui
+    } else if callee_str.starts_with("stage.") || callee_str.starts_with("scene.") {
+        CommandKind::Background
+    } else if callee_str.starts_with("audio.") {
+        CommandKind::Audio
+    } else {
+        CommandKind::Action
+    };
+
+    let handle_str = handle_name.unwrap_or_default();
+    let summary = format_action_summary(&callee_str, &args, awaited, &handle_str);
+    Some((
+        kind,
+        summary,
+        CommandFields::ActionCall {
+            callee: callee_str,
+            args,
+            awaited,
+            handle_name: handle_str,
+        },
+    ))
+}
+
+fn format_action_summary(callee: &str, args: &[String], awaited: bool, handle: &str) -> String {
+    let base = match callee {
+        "ui.set" if args.len() >= 2 => {
+            let role = args[0].trim().trim_start_matches('.');
+            format!("Bind UI · {role} → {}", args[1].trim())
+        }
+        "ui.open" if !args.is_empty() => format!("Open UI {}", args[0].trim()),
+        "ui.close" if !args.is_empty() => {
+            format!("Close UI · {}", args[0].trim().trim_start_matches('.'))
+        }
+        "printer.hide" => "Hide Dialogue Box".to_string(),
+        "printer.show" => "Show Dialogue Box".to_string(),
+        "printer.clear" => "Clear Dialogue Box".to_string(),
+        "profile.write" if args.len() >= 2 => {
+            format!("Save Flag {} = {}", args[0].trim(), args[1].trim())
+        }
+        "storage.save" if !args.is_empty() => format!("Save Slot {}", args[0].trim()),
+        "storage.load" if !args.is_empty() => format!("Load Slot {}", args[0].trim()),
+        "stage.open" if !args.is_empty() => format!("Open Stage {}", args[0].trim()),
+        "input.disable" => "Disable Input".to_string(),
+        "input.enable" => "Enable Input".to_string(),
+        _ => {
+            if args.is_empty() {
+                format!("{callee}()")
+            } else {
+                format!("{callee}({})", args.join(", "))
+            }
+        }
+    };
+    let mut out = base;
+    if awaited {
+        out.push_str(" · Wait");
+    }
+    if !handle.is_empty() {
+        out.push_str(&format!(" → {handle}"));
+    }
+    out
 }
 
 /// Parses an `AudioStopTarget` argument: `.bgm` -> `Some((true, ""))`,
@@ -2501,7 +3011,7 @@ choice {
         let (items, err) = parse_command_list(src);
         assert!(err.is_none(), "unexpected parse error: {err:?}");
         assert_eq!(items.len(), 6);
-        assert_eq!(items[0].summary, "if a > 1");
+        assert_eq!(items[0].summary, "When a > 1");
         assert_eq!(items[0].indent, 0);
         assert_eq!(
             items[0].fields,
@@ -2512,7 +3022,7 @@ choice {
             }
         );
         assert_eq!(items[1].indent, 1);
-        assert_eq!(items[2].summary, "else if b == 2");
+        assert_eq!(items[2].summary, "Else when b == 2");
         assert_eq!(items[2].indent, 0);
         assert_eq!(
             items[2].fields,
@@ -2523,7 +3033,7 @@ choice {
             }
         );
         assert_eq!(items[3].indent, 1);
-        assert_eq!(items[4].summary, "else");
+        assert_eq!(items[4].summary, "Otherwise");
         assert_eq!(items[4].indent, 0);
         assert_eq!(items[4].fields, CommandFields::Else);
         assert_eq!(items[5].indent, 1);
@@ -2735,7 +3245,10 @@ bgm("theme").looped()
         assert_eq!(new_idx, 0);
 
         // Move whole `if/else` block down past "E" (preserving nested body intact).
-        let if_idx = items.iter().position(|c| c.summary.starts_with("if flag")).unwrap();
+        let if_idx = items
+            .iter()
+            .position(|c| matches!(&c.fields, CommandFields::If { condition, .. } if condition == "flag"))
+            .unwrap();
         let (siblings, _) = movable_sibling_indices(src, &items, if_idx).unwrap();
         assert_eq!(siblings.len(), 3, "top-level siblings: A, if/else, E");
         let (moved_down, new_if_idx) =
@@ -2743,7 +3256,10 @@ bgm("theme").looped()
         assert!(moved_down.starts_with("\"A\": \"one\"\n\"E\": \"last\"\nif flag {"));
         let (reparsed, err2) = parse_command_list(&moved_down);
         assert!(err2.is_none());
-        assert!(reparsed[new_if_idx].summary.starts_with("if flag"));
+        assert!(matches!(
+            &reparsed[new_if_idx].fields,
+            CommandFields::If { condition, .. } if condition == "flag"
+        ));
 
         // Reorder nested siblings inside `if` without crossing into `else`.
         let b_idx = items.iter().position(|c| c.summary.contains("in_if_1")).unwrap();
@@ -2905,5 +3421,83 @@ bgm("theme").looped()
         )
         .expect("should apply while edit");
         assert!(edited.contains("while true {\n    \"Alice\": \"Try again.\"\n}"));
+    }
+
+    #[test]
+    fn parses_and_edits_par_seq_await_action_and_declarations() {
+        let src = r#"let .{ hero, guide } = @root.cast
+let intro_anim = par {
+    bg("bg/room").fade(0.5s)
+    wait(0.2s)
+}
+ui.open(@root.ui.hud)
+hero: "Welcome!"
+intro_anim.await()
+seq {
+    wait(0.1s)
+}.await()
+"#;
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none(), "unexpected parse error: {err:?}");
+        assert_eq!(items[0].kind, CommandKind::Declaration);
+        assert_eq!(items[1].kind, CommandKind::Parallel);
+        assert_eq!(
+            items[1].fields,
+            CommandFields::AsyncBlock {
+                is_par: true,
+                exec_mode: AsyncExecMode::Handle,
+                handle_name: "intro_anim".into(),
+            }
+        );
+        assert_eq!(items[2].indent, 1);
+        assert_eq!(items[3].indent, 1);
+        let ui_item = items
+            .iter()
+            .find(|c| matches!(&c.fields, CommandFields::ActionCall { callee, .. } if callee == "ui.open"))
+            .expect("ui.open should parse as ActionCall");
+        assert_eq!(ui_item.kind, CommandKind::Ui);
+        let await_item = items
+            .iter()
+            .find(|c| matches!(&c.fields, CommandFields::AwaitTask { handle, is_cancel: false } if handle == "intro_anim"))
+            .expect("intro_anim.await() should parse as AwaitTask");
+        assert_eq!(await_item.kind, CommandKind::AwaitTask);
+        let seq_item = items
+            .iter()
+            .find(|c| c.kind == CommandKind::Sequence)
+            .expect("seq { ... }.await() should parse as Sequence");
+        assert_eq!(
+            seq_item.fields,
+            CommandFields::AsyncBlock {
+                is_par: false,
+                exec_mode: AsyncExecMode::WaitHere,
+                handle_name: String::new(),
+            }
+        );
+
+        // Losslessly switch `seq { ... }.await()` to `par { ... }` (background) preserving body
+        let edited_seq = apply_command_edit(
+            src,
+            seq_item,
+            &CommandFields::AsyncBlock {
+                is_par: true,
+                exec_mode: AsyncExecMode::Background,
+                handle_name: String::new(),
+            },
+        )
+        .expect("should edit async block");
+        assert!(edited_seq.contains("par {\n    wait(0.1s)\n}"));
+        assert!(!edited_seq.contains("seq {"));
+
+        // Losslessly switch `intro_anim.await()` to `intro_anim.cancel()`
+        let edited_await = apply_command_edit(
+            src,
+            await_item,
+            &CommandFields::AwaitTask {
+                handle: "intro_anim".into(),
+                is_cancel: true,
+            },
+        )
+        .expect("should edit await task");
+        assert!(edited_await.contains("intro_anim.cancel()"));
     }
 }

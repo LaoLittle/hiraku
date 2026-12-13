@@ -65,6 +65,12 @@ pub mod colors {
     pub const PAUSE_AMBER: Color = Color::srgb(0.92, 0.72, 0.32);
     pub const ERROR_RED: Color = Color::srgb(0.94, 0.40, 0.40);
     pub const DIRTY_DOT: Color = Color::srgb(0.95, 0.75, 0.32);
+
+    pub const CMD_PARALLEL: Color = Color::srgb(0.28, 0.82, 0.88);
+    pub const CMD_SEQUENCE: Color = Color::srgb(0.70, 0.56, 0.96);
+    pub const CMD_AWAIT: Color = Color::srgb(0.36, 0.84, 0.76);
+    pub const CMD_ACTION: Color = Color::srgb(0.56, 0.78, 0.96);
+    pub const CMD_DECLARATION: Color = Color::srgb(0.56, 0.60, 0.68);
 }
 
 pub fn command_accent(kind: CommandKind) -> Color {
@@ -80,6 +86,11 @@ pub fn command_accent(kind: CommandKind) -> Color {
         CommandKind::Variable => Color::srgb(0.84, 0.66, 0.96),
         CommandKind::Ui => Color::srgb(0.66, 0.74, 0.86),
         CommandKind::ControlFlow => Color::srgb(0.92, 0.56, 0.68),
+        CommandKind::Parallel => colors::CMD_PARALLEL,
+        CommandKind::Sequence => colors::CMD_SEQUENCE,
+        CommandKind::AwaitTask => colors::CMD_AWAIT,
+        CommandKind::Action => colors::CMD_ACTION,
+        CommandKind::Declaration => colors::CMD_DECLARATION,
         CommandKind::Raw => Color::srgb(0.68, 0.71, 0.76),
     }
 }

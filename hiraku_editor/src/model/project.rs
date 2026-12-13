@@ -1397,8 +1397,54 @@ impl EditorProject {
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
         self.rebuild_graph();
-        self.log_info(format!("Added {} inside option", preset.label()));
+        self.log_info(format!("Added {} inside block", preset.label()));
         self.bump();
+    }
+
+    /// Splits the selected async command (`par`/`seq`/fluent/action) into a named task handle
+    /// (`let task_N = ...`) plus a trailing `task_N.await()` line so the user can drag the await
+    /// row down for deferred synchronization.
+    pub fn split_selected_command_to_deferred_await(&mut self) -> bool {
+        let Some(path) = self.active_tab.clone() else {
+            return false;
+        };
+        let Some(sel) = self.selected_command else {
+            return false;
+        };
+        let result = {
+            let Some(doc) = self.documents.get(&path) else {
+                return false;
+            };
+            let Some(item) = doc.commands.get(sel) else {
+                return false;
+            };
+            let handle = super::next_unique_task_handle(&doc.source, "task");
+            super::split_command_to_deferred_await(&doc.source, item, &handle)
+                .map(|src| (src, handle))
+        };
+        let Some((next_source, handle)) = result else {
+            return false;
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            self.selected_command = doc
+                .commands
+                .iter()
+                .find(|c| {
+                    matches!(
+                        &c.fields,
+                        CommandFields::AwaitTask { handle: h, .. } if h == &handle
+                    )
+                })
+                .map(|c| c.id)
+                .or(Some(sel.min(doc.commands.len().saturating_sub(1))));
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info(format!("Split deferred await `{handle}`"));
+        self.bump();
+        true
     }
 
     pub fn delete_selected_command(&mut self) {
@@ -2227,6 +2273,7 @@ impl EditorProject {
                         builder_type,
                         root_args,
                         modifiers,
+                        ..
                     } => {
                         use hiraku_engine::authoring::{AssetHint, FluentParamKind};
                         let schema = crate::model::story_fluent_schema();

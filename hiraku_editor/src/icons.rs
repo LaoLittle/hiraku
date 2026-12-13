@@ -87,6 +87,11 @@ pub fn command_icon(kind: CommandKind) -> Icon {
         CommandKind::Variable => Icon::SlidersHorizontal,
         CommandKind::Ui => Icon::LayoutPanelTop,
         CommandKind::ControlFlow => Icon::GitFork,
+        CommandKind::Parallel => Icon::Layers,
+        CommandKind::Sequence => Icon::List,
+        CommandKind::AwaitTask => Icon::Clock,
+        CommandKind::Action => Icon::Sparkles,
+        CommandKind::Declaration => Icon::FileText,
         CommandKind::Raw => Icon::Code,
     }
 }

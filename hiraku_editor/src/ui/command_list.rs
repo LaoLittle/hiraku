@@ -20,8 +20,9 @@ use hiraku_engine::runtime_control::RuntimeControlStatus;
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{
-    CommandItem, CommandKind, EditorProject, NewCommandPreset, ScriptViewMode,
-    command_subtree_end, graph::display_script_name, movable_sibling_indices,
+    AsyncExecMode, CommandFields, CommandItem, CommandKind, EditorProject, NewCommandPreset,
+    ScriptViewMode, TaskBindingAnalysis, analyze_task_bindings, command_subtree_end,
+    graph::display_script_name, movable_sibling_indices, task_color,
 };
 use crate::theme::{colors, command_accent};
 use crate::ui::toolbar::PreviewLaunchRequest;
@@ -74,6 +75,14 @@ struct CommandRowButton {
     playing: bool,
 }
 
+#[derive(Component, Clone, Copy, Default)]
+struct DeclarationsDrawerToggle;
+
+#[derive(Component, Clone, Copy, Default)]
+struct TaskBadgeJumpButton {
+    target_cmd_id: usize,
+}
+
 #[derive(Component, Clone, Default)]
 struct SearchResultRow {
     path: String,
@@ -112,6 +121,8 @@ struct CommandListSyncState {
     last_cull_viewport_h: f32,
     last_cull_row_count: usize,
     pending_tab_scroll_frames: u8,
+    declarations_expanded: bool,
+    last_declarations_expanded: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -398,6 +409,14 @@ pub fn command_list_panel_scene() -> impl Scene {
                     --
                     @preset_button(Icon::Clock, "Insert Wait", NewCommandPreset::Wait)
                     --
+                    @preset_button(Icon::Layers, "Insert Parallel Block (par)", NewCommandPreset::Parallel)
+                    --
+                    @preset_button(Icon::List, "Insert Sequence Block (seq)", NewCommandPreset::Sequence)
+                    --
+                    @preset_button(Icon::Hourglass, "Insert Await Task", NewCommandPreset::AwaitTask)
+                    --
+                    @preset_button(Icon::Sparkles, "Insert Function / Action Call", NewCommandPreset::ActionCall)
+                    --
                     @preset_button(Icon::ArrowRight, "Insert Goto", NewCommandPreset::Navigate)
                     --
                     @preset_button(Icon::CornerDownRight, "Insert Call", NewCommandPreset::Call)
@@ -555,6 +574,114 @@ fn on_tab_close_press(
     }
 }
 
+#[derive(Clone, Debug)]
+enum VisibleRow {
+    DeclarationsHeader { count: usize, expanded: bool },
+    Command(usize),
+}
+
+fn leading_declaration_range(commands: &[CommandItem]) -> Option<(usize, usize, usize)> {
+    let mut start = None;
+    let mut i = 0;
+    while i < commands.len() {
+        let item = &commands[i];
+        if item.indent == 0 && item.kind == CommandKind::Comment {
+            i += 1;
+            continue;
+        }
+        if item.indent == 0 && item.kind == CommandKind::Declaration {
+            start = Some(i);
+        }
+        break;
+    }
+    let decl_start = start?;
+    let mut end = decl_start;
+    let mut count = 0usize;
+    while end < commands.len() {
+        let item = &commands[end];
+        if item.indent == 0 && item.kind == CommandKind::Declaration {
+            count += 1;
+            end = command_subtree_end(commands, end);
+        } else {
+            break;
+        }
+    }
+    (count > 0).then_some((decl_start, end, count))
+}
+
+fn build_visible_rows(
+    commands: &[CommandItem],
+    analysis: &TaskBindingAnalysis,
+    declarations_expanded: bool,
+    selected_cmd: Option<usize>,
+) -> Vec<VisibleRow> {
+    let decl_range = leading_declaration_range(commands);
+    let effective_expanded = declarations_expanded
+        || decl_range.is_some_and(|(s, e, _)| {
+            selected_cmd.is_some_and(|sel| sel >= s && sel < e)
+        });
+    let mut out = Vec::with_capacity(commands.len() + 1);
+    let mut idx = 0usize;
+    while idx < commands.len() {
+        if let Some((decl_start, decl_end, count)) = decl_range
+            && idx == decl_start
+        {
+            out.push(VisibleRow::DeclarationsHeader {
+                count,
+                expanded: effective_expanded,
+            });
+            if !effective_expanded {
+                idx = decl_end;
+                continue;
+            }
+        }
+        if !analysis.folded_consumer_cmds.contains_key(&idx) {
+            out.push(VisibleRow::Command(idx));
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn cmd_index_to_visual_row(visible_rows: &[VisibleRow], cmd_idx: usize) -> usize {
+    for (row_pos, row) in visible_rows.iter().enumerate() {
+        if let VisibleRow::Command(c) = *row
+            && c >= cmd_idx
+        {
+            return row_pos;
+        }
+    }
+    visible_rows.len()
+}
+
+fn on_declarations_drawer_toggle(
+    mut press: On<PointerPress>,
+    mut sync: ResMut<CommandListSyncState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    sync.declarations_expanded = !sync.declarations_expanded;
+    redraw.write(RequestRedraw);
+    press.propagate(false);
+}
+
+fn on_task_badge_jump_press(
+    mut press: On<PointerPress>,
+    badges: Query<&TaskBadgeJumpButton>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(badge) = badges.get(press.event_target()) {
+        project.select_command(Some(badge.target_cmd_id));
+        project.pending_scroll_to_command = Some(badge.target_cmd_id);
+        press.propagate(false);
+    }
+}
+
 fn on_command_row_press(
     mut press: On<PointerPress>,
     rows: Query<&CommandRowButton>,
@@ -599,12 +726,20 @@ fn on_command_row_press(
                 && let Some((siblings, from_pos)) =
                     movable_sibling_indices(&doc.source, &doc.commands, row.command_index)
             {
+                let analysis = analyze_task_bindings(&doc.commands);
+                let visible_rows = build_visible_rows(
+                    &doc.commands,
+                    &analysis,
+                    sync.declarations_expanded,
+                    project.selected_command,
+                );
                 let mut slot_boundaries = Vec::with_capacity(siblings.len() + 1);
                 for &s in &siblings {
-                    slot_boundaries.push(s);
+                    slot_boundaries.push(cmd_index_to_visual_row(&visible_rows, s));
                 }
                 if let Some(&last_sib) = siblings.last() {
-                    slot_boundaries.push(command_subtree_end(&doc.commands, last_sib));
+                    let end_cmd = command_subtree_end(&doc.commands, last_sib);
+                    slot_boundaries.push(cmd_index_to_visual_row(&visible_rows, end_cmd));
                 }
                 let item = &doc.commands[row.command_index];
                 drag.active = Some(ActiveCommandDrag {
@@ -768,8 +903,8 @@ fn update_command_list_drag(
             *ghost_border = BorderColor::all(active.accent.with_alpha(0.75));
         }
         for (row, mut bg, mut border) in &mut q_rows {
-            if row.row_position >= active.source_cmd_id
-                && row.row_position < active.source_subtree_end
+            if row.command_index >= active.source_cmd_id
+                && row.command_index < active.source_subtree_end
             {
                 bg.0 = Color::srgba(0.18, 0.22, 0.28, 0.35);
                 *border = BorderColor::all(colors::PANEL_BORDER.with_alpha(0.6));
@@ -787,7 +922,7 @@ fn update_command_list_drag(
 
         // Smooth edge auto-scroll when dragging near the top or bottom of the list viewport.
         let edge_zone = 28.0f32;
-        let (total_rows, pitch, extra_h) = active_list_metrics(&project);
+        let (total_rows, pitch, extra_h) = active_list_metrics(&project, sync.declarations_expanded);
         let max_scroll = compute_max_scroll_y(total_rows, pitch, (vp_size.y - 12.0).max(120.0), extra_h);
         if cursor_local_y < edge_zone && scroll_pos.y > 0.0 {
             let factor = ((edge_zone - cursor_local_y.max(0.0)) / edge_zone).clamp(0.15, 1.0);
@@ -998,7 +1133,7 @@ fn compute_virtual_window(
     (first, last, bucket)
 }
 
-fn active_list_metrics(project: &EditorProject) -> (usize, f32, f32) {
+fn active_list_metrics(project: &EditorProject, declarations_expanded: bool) -> (usize, f32, f32) {
     if !project.search_query.trim().is_empty() {
         return (26, CMD_ROW_PITCH, 48.0);
     }
@@ -1006,7 +1141,16 @@ fn active_list_metrics(project: &EditorProject) -> (usize, f32, f32) {
         return (0, CMD_ROW_PITCH, 0.0);
     };
     match project.script_view_mode {
-        ScriptViewMode::Commands => (doc.commands.len(), CMD_ROW_PITCH, 56.0),
+        ScriptViewMode::Commands => {
+            let analysis = analyze_task_bindings(&doc.commands);
+            let visible = build_visible_rows(
+                &doc.commands,
+                &analysis,
+                declarations_expanded,
+                project.selected_command,
+            );
+            (visible.len(), CMD_ROW_PITCH, 56.0)
+        }
         ScriptViewMode::Code => (doc.source.lines().count(), CODE_ROW_PITCH, 24.0),
     }
 }
@@ -1132,6 +1276,7 @@ fn sync_active_tab_scroll(
 fn handle_command_list_scroll(
     hover_map: Res<HoverMap>,
     project: Res<EditorProject>,
+    sync: Res<CommandListSyncState>,
     mut wheel: MessageReader<MouseWheel>,
     parents: Query<&ChildOf>,
     mut scroll_areas: Query<
@@ -1168,7 +1313,8 @@ fn handle_command_list_scroll(
     if hovered {
         let inv = scroll_computed.inverse_scale_factor();
         let viewport_h = (scroll_computed.size().y * inv - 12.0).max(120.0);
-        let (total_rows, pitch, extra_h) = active_list_metrics(&project);
+        let (total_rows, pitch, extra_h) =
+            active_list_metrics(&project, sync.declarations_expanded);
         let computed_max = q_body
             .single()
             .ok()
@@ -1278,7 +1424,10 @@ fn rebuild_command_list_on_change(
         None
     };
     let tab_changed = sync.last_active_tab != project.active_tab;
-    let (total_rows, pitch, extra_h) = active_list_metrics(&project);
+    if tab_changed {
+        sync.declarations_expanded = false;
+    }
+    let (total_rows, pitch, extra_h) = active_list_metrics(&project, sync.declarations_expanded);
     let (scroll_y, viewport_h) = if let Ok((computed, mut scroll_pos)) = q_scroll.single_mut() {
         let vp_h = (computed.size().y * computed.inverse_scale_factor()).max(420.0);
         let max_scroll = compute_max_scroll_y(total_rows, pitch, vp_h, extra_h);
@@ -1286,7 +1435,21 @@ fn rebuild_command_list_on_change(
             let target_row = project
                 .active_doc()
                 .and_then(|doc| match project.script_view_mode {
-                    ScriptViewMode::Commands => doc.commands.iter().position(|c| c.id == target_cmd_id),
+                    ScriptViewMode::Commands => {
+                        let analysis = analyze_task_bindings(&doc.commands);
+                        let visible = build_visible_rows(
+                            &doc.commands,
+                            &analysis,
+                            sync.declarations_expanded,
+                            Some(target_cmd_id),
+                        );
+                        let effective_id = analysis
+                            .folded_consumer_cmds
+                            .get(&target_cmd_id)
+                            .copied()
+                            .unwrap_or(target_cmd_id);
+                        visible.iter().position(|r| matches!(r, VisibleRow::Command(id) if *id == effective_id))
+                    }
                     ScriptViewMode::Code => doc
                         .commands
                         .iter()
@@ -1315,6 +1478,7 @@ fn rebuild_command_list_on_change(
     if sync.last_revision == project.revision
         && sync.last_playing_cmd == playing_cmd_id
         && sync.last_window_bucket == window_bucket
+        && sync.last_declarations_expanded == sync.declarations_expanded
     {
         return;
     }
@@ -1329,6 +1493,7 @@ fn rebuild_command_list_on_change(
     sync.last_playing_cmd = playing_cmd_id;
     sync.last_window_bucket = window_bucket;
     sync.last_active_tab = project.active_tab.clone();
+    sync.last_declarations_expanded = sync.declarations_expanded;
     sync.last_cull_row_count = usize::MAX;
     redraw.write(RequestRedraw);
 
@@ -1543,9 +1708,54 @@ fn rebuild_command_list_on_change(
                 return;
             }
 
+            // Analyze deferred task bindings (`let t = ...` <-> `t.await()`) and build
+            // visible row list (collapsible `Imports & Cast` drawer + auto-folded adjacent awaits).
+            let task_analysis = analyze_task_bindings(&doc.commands);
+            let visible_rows = build_visible_rows(
+                &doc.commands,
+                &task_analysis,
+                sync.declarations_expanded,
+                project.selected_command,
+            );
+
+            // Track enclosing block kind per indent level so Parallel (double cyan rail) and
+            // Sequence (purple rail) blocks have immediately distinguishable visual containers.
+            let mut indent_kinds_by_cmd: Vec<Vec<CommandKind>> =
+                vec![Vec::new(); doc.commands.len()];
+            let mut active_block_stack: Vec<(usize, CommandKind)> = Vec::new();
+            for (idx, item) in doc.commands.iter().enumerate() {
+                while active_block_stack
+                    .last()
+                    .is_some_and(|(lvl, _)| *lvl >= item.indent)
+                {
+                    active_block_stack.pop();
+                }
+                let mut kinds = Vec::with_capacity(item.indent);
+                for level in 1..=item.indent {
+                    let owner = active_block_stack
+                        .iter()
+                        .rev()
+                        .find(|(lvl, _)| *lvl == level - 1)
+                        .map(|(_, k)| *k)
+                        .unwrap_or(CommandKind::ControlFlow);
+                    kinds.push(owner);
+                }
+                indent_kinds_by_cmd[idx] = kinds;
+                if matches!(
+                    item.kind,
+                    CommandKind::Parallel
+                        | CommandKind::Sequence
+                        | CommandKind::ControlFlow
+                        | CommandKind::Choice
+                        | CommandKind::ChoiceOption
+                        | CommandKind::Declaration
+                ) {
+                    active_block_stack.push((item.indent, item.kind));
+                }
+            }
+
             // Compute the range of indented child rows owned by the currently selected parent block
-            // so their vertical indent guides highlight bright blue (mirroring Naninovel's
-            // `_line-inspected-indent-outline`).
+            // so their vertical indent guides highlight bright blue.
             let selected_child_indent: Option<(usize, usize, usize)> =
                 project.selected_command.and_then(|sel_id| {
                     let parent_pos = doc.commands.iter().position(|c| c.id == sel_id)?;
@@ -1559,7 +1769,7 @@ fn rebuild_command_list_on_change(
                     (end_pos > parent_pos + 1).then_some((parent_pos + 1, end_pos, parent_indent + 1))
                 });
 
-            let total = doc.commands.len();
+            let total = visible_rows.len();
             let first_visible = first_visible.min(total);
             let last_visible = last_visible.min(total);
 
@@ -1579,23 +1789,42 @@ fn rebuild_command_list_on_change(
                 commands.entity(body_entity).add_child(spacer);
             }
 
-            for pos in first_visible..last_visible {
-                let item = &doc.commands[pos];
-                let selected = project.selected_command == Some(item.id);
-                let playing = playing_cmd_id == Some(item.id);
-                let highlighted_guide_level = selected_child_indent.and_then(|(s, e, lvl)| {
-                    (pos >= s && pos < e).then_some(lvl)
-                });
-                let row = spawn_command_row(
-                    &mut commands,
-                    pos,
-                    item,
-                    selected,
-                    playing,
-                    project.show_line_numbers,
-                    highlighted_guide_level,
-                );
-                commands.entity(body_entity).add_child(row);
+            for row_pos in first_visible..last_visible {
+                match visible_rows[row_pos] {
+                    VisibleRow::DeclarationsHeader { count, expanded } => {
+                        let header = spawn_declarations_drawer_row(&mut commands, count, expanded);
+                        commands.entity(body_entity).add_child(header);
+                    }
+                    VisibleRow::Command(cmd_idx) => {
+                        let item = &doc.commands[cmd_idx];
+                        let selected = project.selected_command == Some(item.id);
+                        let playing = playing_cmd_id == Some(item.id);
+                        let highlighted_guide_level = selected_child_indent.and_then(|(s, e, lvl)| {
+                            (cmd_idx >= s && cmd_idx < e).then_some(lvl)
+                        });
+                        let active_lanes: Vec<(usize, bool, bool)> = task_analysis
+                            .gutter_spans_at(cmd_idx)
+                            .into_iter()
+                            .take(3)
+                            .map(|(ti, is_start, is_end)| {
+                                (task_analysis.tasks[ti].color_index, is_start, is_end)
+                            })
+                            .collect();
+                        let row = spawn_command_row(
+                            &mut commands,
+                            row_pos,
+                            item,
+                            selected,
+                            playing,
+                            project.show_line_numbers,
+                            highlighted_guide_level,
+                            &indent_kinds_by_cmd[cmd_idx],
+                            &task_analysis,
+                            &active_lanes,
+                        );
+                        commands.entity(body_entity).add_child(row);
+                    }
+                }
             }
 
             if last_visible < total {
@@ -1715,6 +1944,54 @@ fn rebuild_command_list_on_change(
     }
 }
 
+fn spawn_declarations_drawer_row(
+    commands: &mut Commands,
+    count: usize,
+    expanded: bool,
+) -> Entity {
+    let chevron = if expanded {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    let label = format!("Imports & Cast ({count})");
+    commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                height: px(CMD_ROW_HEIGHT),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+                padding: UiRect::axes(px(8), px(2)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({Color::srgba(0.14, 0.16, 0.21, 0.72)})
+            BorderColor::all(colors::PANEL_BORDER)
+            DeclarationsDrawerToggle
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_declarations_drawer_toggle)
+            Children [
+                @{icons::icon(chevron, 11.5, colors::TEXT_MUTED)}
+                --
+                @{icons::icon(Icon::FileText, 11.5, colors::CMD_DECLARATION)}
+                --
+                Text({label})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(11.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+                TextLayout { linebreak: LineBreak::NoWrap }
+            ]
+        })
+        .id()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_command_row(
     commands: &mut Commands,
     row_position: usize,
@@ -1723,11 +2000,18 @@ fn spawn_command_row(
     playing: bool,
     show_line_numbers: bool,
     highlighted_guide_level: Option<usize>,
+    indent_owner_kinds: &[CommandKind],
+    task_analysis: &TaskBindingAnalysis,
+    active_lanes: &[(usize, bool, bool)],
 ) -> Entity {
     let accent = command_accent(item.kind);
     let cmd_glyph = icons::command_icon(item.kind);
     let is_comment = item.kind == CommandKind::Comment;
-    let text_color = if is_comment {
+    let is_invalid_await = task_analysis.invalid_order_awaits.contains(&item.id)
+        || task_analysis.unresolved_awaits.contains(&item.id);
+    let text_color = if is_invalid_await {
+        colors::ERROR_RED
+    } else if is_comment {
         colors::TEXT_COMMENT
     } else {
         colors::TEXT_PRIMARY
@@ -1736,6 +2020,8 @@ fn spawn_command_row(
         colors::ROW_SELECTED_BG
     } else if playing {
         colors::ROW_PLAYING_BG
+    } else if is_invalid_await {
+        Color::srgba(0.45, 0.12, 0.12, 0.25)
     } else {
         Color::NONE
     };
@@ -1743,8 +2029,15 @@ fn spawn_command_row(
         colors::ROW_PLAYING_BORDER
     } else if selected {
         colors::ROW_SELECTED_BORDER
+    } else if is_invalid_await {
+        colors::ERROR_RED.with_alpha(0.6)
     } else {
         Color::NONE
+    };
+    let gutter_extra_px = if active_lanes.is_empty() {
+        0.0
+    } else {
+        (active_lanes.len() as f32) * 4.0 + 3.0
     };
     let indent_px = (item.indent as f32) * 16.0;
     let line_str = if playing {
@@ -1752,7 +2045,7 @@ fn spawn_command_row(
     } else {
         format!("{:>3}", item.line)
     };
-    let summary = truncate_display(&item.summary, 64);
+    let summary = truncate_display(&item.summary, 58);
 
     let row = commands
         .spawn_scene(bsn! {
@@ -1765,7 +2058,7 @@ fn spawn_command_row(
                 align_items: AlignItems::Center,
                 column_gap: px(6),
                 padding: UiRect {
-                    left: px(6.0 + indent_px),
+                    left: px(6.0 + gutter_extra_px + indent_px),
                     right: px(6.0),
                     top: px(2.0),
                     bottom: px(2.0),
@@ -1833,34 +2126,227 @@ fn spawn_command_row(
         })
         .id();
 
-    // Render per-level vertical indent guide lines (highlighting active parent's children in blue,
-    // matching Naninovel's `_line-inspected-indent-outline`).
-    for level in 1..=item.indent {
-        let is_active_branch = highlighted_guide_level == Some(level);
-        let guide_x = (level as f32) * 16.0 - 4.0;
-        let guide_color = if is_active_branch {
-            colors::ROW_SELECTED_BORDER
+    // Right-side status / task link pills
+    if let Some(info) = task_analysis.info_for_cmd(item.id) {
+        if info.producer_cmd_idx == item.id {
+            if info.is_adjacent_single_use {
+                spawn_static_pill(commands, row, "Wait", colors::CMD_PARALLEL);
+            } else if let Some(&consumer_cmd) = info.consumer_cmd_indices.first() {
+                let color = task_color(info.color_index);
+                let label = format!("\u{2197} {}", info.tag);
+                spawn_task_jump_pill(
+                    commands,
+                    row,
+                    &label,
+                    color,
+                    consumer_cmd,
+                    "Click to jump to await",
+                );
+            }
         } else {
-            colors::INDENT_GUIDE
-        };
-        let guide_width = if is_active_branch { 2.0 } else { 1.0 };
-        let guide = commands
+            let invalid = task_analysis.invalid_order_awaits.contains(&item.id);
+            let color = if invalid {
+                colors::ERROR_RED
+            } else {
+                task_color(info.color_index)
+            };
+            let label = if invalid {
+                format!("! {}", info.tag)
+            } else {
+                format!("\u{23F3} {}", info.tag)
+            };
+            spawn_task_jump_pill(
+                commands,
+                row,
+                &label,
+                color,
+                info.producer_cmd_idx,
+                if invalid {
+                    "Await appears before task start — click to jump to producer"
+                } else {
+                    "Click to jump to task start"
+                },
+            );
+        }
+    } else if task_analysis.unresolved_awaits.contains(&item.id) {
+        spawn_static_pill(commands, row, "? missing", colors::ERROR_RED);
+    } else if let CommandFields::AsyncBlock { exec_mode, .. } = &item.fields {
+        match exec_mode {
+            AsyncExecMode::WaitHere => spawn_static_pill(commands, row, "Wait", colors::CMD_PARALLEL),
+            AsyncExecMode::Background => spawn_static_pill(commands, row, "BG", colors::TEXT_MUTED),
+            AsyncExecMode::Handle => {}
+        }
+    }
+
+    // Task Lifecycle Gutter vertical bars on the far left of spanned rows.
+    for (lane_idx, &(color_idx, is_start, is_end)) in active_lanes.iter().enumerate() {
+        let lane_x = 3.0 + (lane_idx as f32) * 4.0;
+        let lane_color = task_color(color_idx);
+        let top_px = if is_start { 6.0 } else { -2.0 };
+        let bottom_px = if is_end { 6.0 } else { -2.0 };
+        let bar = commands
             .spawn_scene(bsn! {
                 Node {
                     position_type: PositionType::Absolute,
-                    left: px(guide_x),
-                    top: px(0),
-                    bottom: px(0),
-                    width: px(guide_width),
+                    left: px(lane_x),
+                    top: px(top_px),
+                    bottom: px(bottom_px),
+                    width: px(2),
+                    border_radius: BorderRadius::all(px(1)),
                 }
-                BackgroundColor({guide_color})
+                BackgroundColor({lane_color.with_alpha(0.85)})
                 Pickable::IGNORE
             })
             .id();
-        commands.entity(row).add_child(guide);
+        commands.entity(row).add_child(bar);
+        if is_start || is_end {
+            let dot_top = if is_start { 4.0 } else { CMD_ROW_HEIGHT - 9.0 };
+            let cap = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(lane_x - 1.5),
+                        top: px(dot_top),
+                        width: px(5),
+                        height: px(5),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    BackgroundColor({lane_color})
+                    Pickable::IGNORE
+                })
+                .id();
+            commands.entity(row).add_child(cap);
+        }
+    }
+
+    // Render per-level vertical indent guide lines (double cyan rail for `par`, purple rail for `seq`,
+    // bright blue for children of the selected parent block).
+    for level in 1..=item.indent {
+        let is_active_branch = highlighted_guide_level == Some(level);
+        let owner_kind = indent_owner_kinds
+            .get(level - 1)
+            .copied()
+            .unwrap_or(CommandKind::ControlFlow);
+        let guide_x = gutter_extra_px + (level as f32) * 16.0 - 4.0;
+        if owner_kind == CommandKind::Parallel {
+            let rail_color = if is_active_branch {
+                colors::CMD_PARALLEL
+            } else {
+                colors::CMD_PARALLEL.with_alpha(0.55)
+            };
+            for offset in [-1.5f32, 1.5f32] {
+                let guide = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(guide_x + offset),
+                            top: px(0),
+                            bottom: px(0),
+                            width: px(1.5),
+                        }
+                        BackgroundColor({rail_color})
+                        Pickable::IGNORE
+                    })
+                    .id();
+                commands.entity(row).add_child(guide);
+            }
+        } else {
+            let guide_color = if is_active_branch {
+                colors::ROW_SELECTED_BORDER
+            } else if owner_kind == CommandKind::Sequence {
+                colors::CMD_SEQUENCE.with_alpha(0.62)
+            } else {
+                colors::INDENT_GUIDE
+            };
+            let guide_width = if is_active_branch || owner_kind == CommandKind::Sequence {
+                2.0
+            } else {
+                1.0
+            };
+            let guide = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(guide_x),
+                        top: px(0),
+                        bottom: px(0),
+                        width: px(guide_width),
+                    }
+                    BackgroundColor({guide_color})
+                    Pickable::IGNORE
+                })
+                .id();
+            commands.entity(row).add_child(guide);
+        }
     }
 
     row
+}
+
+fn spawn_static_pill(commands: &mut Commands, parent: Entity, text: &str, color: Color) {
+    let label = text.to_string();
+    let pill = commands
+        .spawn_scene(bsn! {
+            Node {
+                flex_shrink: 0.0,
+                padding: UiRect::axes(px(5), px(1)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(3)),
+            }
+            BackgroundColor({color.with_alpha(0.16)})
+            BorderColor::all(color.with_alpha(0.45))
+            Pickable::IGNORE
+            Children [
+                Text({label})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(9.5),
+                }
+                TextColor({color})
+                TextLayout { linebreak: LineBreak::NoWrap }
+                Pickable::IGNORE
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(pill);
+}
+
+fn spawn_task_jump_pill(
+    commands: &mut Commands,
+    parent: Entity,
+    text: &str,
+    color: Color,
+    target_cmd_id: usize,
+    tip: &'static str,
+) {
+    let label = text.to_string();
+    let pill = commands
+        .spawn_scene(bsn! {
+            Node {
+                flex_shrink: 0.0,
+                padding: UiRect::axes(px(5), px(1)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(3)),
+            }
+            BackgroundColor({color.with_alpha(0.20)})
+            BorderColor::all(color.with_alpha(0.65))
+            TaskBadgeJumpButton { target_cmd_id: {target_cmd_id} }
+            Tooltip(tip)
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_task_badge_jump_press)
+            Children [
+                Text({label})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(9.5),
+                }
+                TextColor({color})
+                TextLayout { linebreak: LineBreak::NoWrap }
+                Pickable::IGNORE
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(pill);
 }
 
 fn truncate_display(s: &str, max_chars: usize) -> String {

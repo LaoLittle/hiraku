@@ -30,7 +30,11 @@ use hiraku_engine::authoring::{AssetHint, FluentParamKind, FluentParamSchema};
 
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
-use crate::model::{CommandFields, EditorProject, FluentModifierCall, NewCommandPreset, story_fluent_schema};
+use crate::model::{
+    AsyncExecMode, CommandFields, EditorProject, FluentModifierCall, NewCommandPreset,
+    active_task_candidates_before, analyze_task_bindings, collect_project_functions,
+    story_fluent_schema,
+};
 use crate::theme::{colors, command_accent};
 use crate::ui::autocomplete::AutocompleteContext;
 use crate::ui::toolbar::PreviewLaunchRequest;
@@ -51,6 +55,8 @@ struct InspectorState {
     last_selected_command: Option<usize>,
     draft: Option<CommandFields>,
     pending_text_seed: bool,
+    source_preview_expanded: bool,
+    last_source_preview_expanded: bool,
 }
 
 #[derive(Component, Default, Clone, Copy)]
@@ -105,6 +111,8 @@ enum DropdownTarget {
     AddFluentModifier {
         current_builder: String,
     },
+    AwaitTaskTarget,
+    ActionCallee,
 }
 
 #[derive(Clone, Debug)]
@@ -156,6 +164,34 @@ struct RemoveFluentModifierBtn(usize);
 
 #[derive(Component, Default, Clone, Copy)]
 struct ToggleDialogueSpeakerModeBtn;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ToggleSourcePreviewBtn;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ActionArgFieldBinding {
+    arg_index: usize,
+}
+
+#[derive(Component, Default, Clone, Copy)]
+struct RemoveActionArgBtn(usize);
+
+#[derive(Component, Default, Clone, Copy)]
+struct AddActionArgBtn;
+
+#[derive(Component, Default, Clone, Copy)]
+struct SplitDeferredAwaitBtn;
+
+#[derive(Component, Clone, Copy, Default)]
+struct JumpToCommandBtn {
+    cmd_id: usize,
+}
+
+#[derive(Component, Clone, Default)]
+struct JumpToScriptLineBtn {
+    path: String,
+    line: usize,
+}
 
 pub struct InspectorPlugin;
 
@@ -320,6 +356,10 @@ fn on_field_text_changed(
     focus: Res<InputFocus>,
     q_inputs: Query<(&FieldBinding, &EditableText)>,
     q_fluent_inputs: Query<(&FluentFieldBinding, &EditableText), Without<FieldBinding>>,
+    q_action_inputs: Query<
+        (&ActionArgFieldBinding, &EditableText),
+        (Without<FieldBinding>, Without<FluentFieldBinding>),
+    >,
     mut q_preview: Query<&mut Text, With<InspectorSourcePreview>>,
     mut state: ResMut<InspectorState>,
     mut project: ResMut<EditorProject>,
@@ -327,6 +367,33 @@ fn on_field_text_changed(
     // Only commit live auto-save when the user is actively typing in this focused field;
     // ignore programmatic `seed_initial_text_inputs` edits so multi-line or initial text never mutates disk.
     if state.pending_text_seed || focus.get() != Some(change.event_target()) {
+        return;
+    }
+    if let Ok((action_binding, editable)) = q_action_inputs.get(change.event_target()) {
+        let val = editable.value().to_string();
+        let Some(draft) = state.draft.as_mut() else {
+            return;
+        };
+        let CommandFields::ActionCall { args, .. } = draft else {
+            return;
+        };
+        let Some(slot) = args.get_mut(action_binding.arg_index) else {
+            return;
+        };
+        if *slot == val {
+            return;
+        }
+        *slot = val;
+        if let Some(updated) = state.draft.clone()
+            && project.apply_inspector_edit_and_save(updated)
+        {
+            state.last_revision = project.revision;
+            if let Ok(mut preview) = q_preview.single_mut()
+                && let Some(item) = project.selected_command_item()
+            {
+                preview.0 = truncate_multiline(&item.raw_source, 8, 480);
+            }
+        }
         return;
     }
     if let Ok((fluent_binding, editable)) = q_fluent_inputs.get(change.event_target()) {
@@ -405,6 +472,11 @@ fn on_field_text_changed(
         (CommandFields::Variable { expr, .. }, FieldBinding::TextB) => expr,
         (CommandFields::Assign { target, .. }, FieldBinding::TextA) => target,
         (CommandFields::Assign { expr, .. }, FieldBinding::TextB) => expr,
+        (CommandFields::AsyncBlock { handle_name, .. }, FieldBinding::TextA) => handle_name,
+        (CommandFields::AwaitTask { handle, .. }, FieldBinding::TextA) => handle,
+        (CommandFields::ActionCall { callee, .. }, FieldBinding::TextA) => callee,
+        (CommandFields::ActionCall { handle_name, .. }, FieldBinding::TextB) => handle_name,
+        (CommandFields::FluentCall { handle_name, .. }, FieldBinding::TextA) => handle_name,
         (CommandFields::Raw { code }, FieldBinding::TextA) => code,
         _ => return,
     };
@@ -460,6 +532,8 @@ fn on_field_bool_changed(
         (CommandFields::Wait { awaited, .. }, FieldBinding::BoolFlagC) => awaited,
         (CommandFields::Navigate { is_call, .. }, FieldBinding::BoolFlag) => is_call,
         (CommandFields::Variable { mutable, .. }, FieldBinding::BoolFlag) => mutable,
+        (CommandFields::ActionCall { awaited, .. }, FieldBinding::BoolFlag) => awaited,
+        (CommandFields::AwaitTask { is_cancel, .. }, FieldBinding::BoolFlag) => is_cancel,
         _ => return,
     };
     if *flag == change.value {
@@ -548,6 +622,32 @@ fn on_quick_pick_chip_press(
             }
         }
         (CommandFields::Navigate { target, .. }, FieldBinding::TextA) => *target = text,
+        (
+            CommandFields::AsyncBlock {
+                is_par,
+                exec_mode,
+                handle_name,
+            },
+            FieldBinding::ModeSelect,
+        ) => match text.as_str() {
+            "par" => *is_par = true,
+            "seq" => *is_par = false,
+            "wait" => *exec_mode = AsyncExecMode::WaitHere,
+            "bg" => *exec_mode = AsyncExecMode::Background,
+            "handle" => {
+                if handle_name.trim().is_empty() {
+                    *handle_name = "task_1".to_string();
+                }
+                *exec_mode = AsyncExecMode::Handle;
+            }
+            _ => {}
+        },
+        (CommandFields::AwaitTask { is_cancel, .. }, FieldBinding::ModeSelect) => {
+            *is_cancel = text == "cancel";
+        }
+        (CommandFields::AwaitTask { handle, .. }, FieldBinding::TextA) => {
+            *handle = text;
+        }
         _ => return,
     }
     if let Some(updated) = state.draft.clone() {
@@ -636,7 +736,10 @@ fn rebuild_inspector_on_change(
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
-    if state.last_revision == project.revision && state.last_tab == state.tab {
+    if state.last_revision == project.revision
+        && state.last_tab == state.tab
+        && state.last_source_preview_expanded == state.source_preview_expanded
+    {
         return;
     }
     let Ok(body_entity) = q_body.single() else {
@@ -654,6 +757,7 @@ fn rebuild_inspector_on_change(
     state.last_tab = state.tab;
     state.last_active_script = project.active_tab.clone();
     state.last_selected_command = project.selected_command;
+    state.last_source_preview_expanded = state.source_preview_expanded;
     redraw.write(RequestRedraw);
 
     commands.entity(body_entity).despawn_children();
@@ -1398,22 +1502,67 @@ fn rebuild_inspector_on_change(
                         );
                     }
                 }
+                CommandFields::AsyncBlock {
+                    is_par,
+                    exec_mode,
+                    handle_name,
+                } => {
+                    spawn_async_block_inspector(
+                        &mut commands,
+                        body_entity,
+                        &project,
+                        item.id,
+                        *is_par,
+                        *exec_mode,
+                        handle_name,
+                    );
+                }
+                CommandFields::AwaitTask { handle, is_cancel } => {
+                    spawn_await_task_inspector(
+                        &mut commands,
+                        body_entity,
+                        &project,
+                        item.id,
+                        handle,
+                        *is_cancel,
+                    );
+                }
+                CommandFields::ActionCall {
+                    callee,
+                    args,
+                    awaited,
+                    handle_name,
+                } => {
+                    spawn_action_call_inspector(
+                        &mut commands,
+                        body_entity,
+                        &project,
+                        item.id,
+                        callee,
+                        args,
+                        *awaited,
+                        handle_name,
+                    );
+                }
                 CommandFields::FluentCall {
                     root_callee,
                     receiver_is_var,
                     builder_type,
                     root_args,
                     modifiers,
+                    handle_name,
                 } => {
                     spawn_fluent_call_inspector(
                         &mut commands,
                         body_entity,
                         &project,
+                        item.id,
                         root_callee,
                         *receiver_is_var,
                         builder_type,
                         root_args,
                         modifiers,
+                        handle_name,
                     );
                 }
                 CommandFields::Raw { code } => {
@@ -1435,8 +1584,15 @@ fn rebuild_inspector_on_change(
                 }
             }
 
-            // Raw HKS preview box (auto-updated live as parameters change, clipped cleanly)
+            // Collapsible Raw HKS preview drawer (collapsed by default so normal visual authoring
+            // stays clean without raw script clutter, while remaining one click away).
             let raw_preview = truncate_multiline(&item.raw_source, 8, 480);
+            let preview_expanded = state.source_preview_expanded;
+            let preview_chevron = if preview_expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
             let preview_box = commands
                 .spawn_scene(bsn! {
                     Node {
@@ -1445,7 +1601,7 @@ fn rebuild_inspector_on_change(
                         display: Display::Flex,
                         flex_direction: FlexDirection::Column,
                         row_gap: px(4),
-                        padding: UiRect::all(px(8)),
+                        padding: UiRect::axes(px(8), px(5)),
                         margin: UiRect::top(px(6)),
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(4)),
@@ -1454,14 +1610,32 @@ fn rebuild_inspector_on_change(
                     BackgroundColor({colors::GRAPH_BG})
                     BorderColor::all(colors::PANEL_BORDER)
                     Children [
-                        Text("Source Preview")
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::REGULAR),
-                            font_size: FontSize::Px(11.0),
+                        Node {
+                            width: percent(100),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(5),
                         }
-                        TextColor({colors::TEXT_MUTED})
+                        ToggleSourcePreviewBtn
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_toggle_source_preview)
+                        Children [
+                            @{icons::icon(preview_chevron, 11.5, colors::TEXT_MUTED)}
+                            --
+                            Text("Source Preview")
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                font_size: FontSize::Px(11.0),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                            Pickable::IGNORE
+                        ]
                         --
                         Text({raw_preview})
+                        Node {
+                            display: {if preview_expanded { Display::Flex } else { Display::None }},
+                        }
                         InspectorSourcePreview
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::MONO),
@@ -2424,16 +2598,574 @@ fn spawn_dropdown_trigger_row(
     commands.entity(parent).add_child(row);
 }
 
+fn default_action_arg_expr(type_hint: &str) -> String {
+    match type_hint {
+        "Bool" => "false".to_string(),
+        "Int" => "0".to_string(),
+        "Float" => "1.0".to_string(),
+        "Duration" => "0.5s".to_string(),
+        "String" => "\"\"".to_string(),
+        "Module" => "@startup".to_string(),
+        _ => "\"\"".to_string(),
+    }
+}
+
+fn on_toggle_source_preview(
+    mut press: On<PointerPress>,
+    mut state: ResMut<InspectorState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    state.source_preview_expanded = !state.source_preview_expanded;
+    press.propagate(false);
+}
+
+fn on_split_deferred_await_press(
+    mut press: On<PointerPress>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    project.split_selected_command_to_deferred_await();
+    press.propagate(false);
+}
+
+fn on_jump_to_command_press(
+    mut press: On<PointerPress>,
+    q_btns: Query<&JumpToCommandBtn>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(btn) = q_btns.get(press.event_target()) {
+        project.select_command(Some(btn.cmd_id));
+        project.pending_scroll_to_command = Some(btn.cmd_id);
+        press.propagate(false);
+    }
+}
+
+fn on_jump_to_script_line_press(
+    mut press: On<PointerPress>,
+    q_btns: Query<&JumpToScriptLineBtn>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(btn) = q_btns.get(press.event_target()) {
+        project.focus_playing(&btn.path, Some(btn.line));
+        press.propagate(false);
+    }
+}
+
+fn on_add_action_arg_press(
+    mut press: On<PointerPress>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Some(CommandFields::ActionCall { args, .. }) = state.draft.as_mut() {
+        args.push("\"\"".to_string());
+        if let Some(updated) = state.draft.clone() {
+            project.apply_inspector_edit_and_save(updated);
+        }
+    }
+    press.propagate(false);
+}
+
+fn on_remove_action_arg_press(
+    mut press: On<PointerPress>,
+    q_btns: Query<&RemoveActionArgBtn>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(btn) = q_btns.get(press.event_target()) else {
+        return;
+    };
+    if let Some(CommandFields::ActionCall { args, .. }) = state.draft.as_mut()
+        && btn.0 < args.len()
+    {
+        args.remove(btn.0);
+        if let Some(updated) = state.draft.clone() {
+            project.apply_inspector_edit_and_save(updated);
+        }
+    }
+    press.propagate(false);
+}
+
+fn spawn_async_block_inspector(
+    commands: &mut Commands,
+    parent: Entity,
+    project: &EditorProject,
+    cmd_id: usize,
+    is_parallel: bool,
+    mode: AsyncExecMode,
+    handle_name: &str,
+) {
+    // 1. Block kind switcher: Parallel (par) vs Sequence (seq)
+    let kind_choices: &[(&str, &str)] = &[("par", "Parallel (par)"), ("seq", "Sequence (seq)")];
+    let current_kind = if is_parallel { "par" } else { "seq" };
+    spawn_mode_chips(
+        commands,
+        parent,
+        "Group Type",
+        kind_choices,
+        current_kind,
+    );
+
+    // 2. Execution / Await timing mode
+    let mode_choices: &[(&str, &str)] = &[
+        ("wait", "Wait Here"),
+        ("bg", "Background"),
+        ("handle", "Wait Later"),
+    ];
+    let current_mode = match mode {
+        AsyncExecMode::WaitHere => "wait",
+        AsyncExecMode::Background => "bg",
+        AsyncExecMode::Handle => "handle",
+    };
+    spawn_mode_chips(
+        commands,
+        parent,
+        "Timing",
+        mode_choices,
+        current_mode,
+    );
+
+    if mode == AsyncExecMode::Handle {
+        spawn_text_field(
+            commands,
+            parent,
+            "Task Handle",
+            FieldBinding::TextA,
+            handle_name,
+        );
+        // Show paired await jump button if found
+        if let Some(doc) = project.active_doc() {
+            let analysis = analyze_task_bindings(&doc.commands);
+            if let Some(info) = analysis.info_for_cmd(cmd_id)
+                && let Some(&consumer_cmd) = info.consumer_cmd_indices.first()
+            {
+                let consumer_line = info.consumer_lines.first().copied().unwrap_or(0);
+                let btn = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::Center,
+                            column_gap: px(6),
+                            padding: UiRect::axes(px(8), px(5)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        BackgroundColor({colors::GRAPH_PORT_BG})
+                        BorderColor::all(colors::CMD_AWAIT.with_alpha(0.6))
+                        JumpToCommandBtn { cmd_id: {consumer_cmd} }
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_jump_to_command_press)
+                        Children [
+                            @{icons::icon(Icon::CornerDownRight, 12.0, colors::CMD_AWAIT)}
+                            --
+                            Text({format!("Jump to Await ({} · L{})", info.tag, consumer_line)})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                font_size: FontSize::Px(11.0),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(parent).add_child(btn);
+            }
+        }
+    } else {
+        // One-click Split Deferred Await button
+        let split_btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    column_gap: px(6),
+                    padding: UiRect::axes(px(8), px(5)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({colors::GRAPH_PORT_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                SplitDeferredAwaitBtn
+                Tooltip("Convert to named task handle + separate await row you can drag down")
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_split_deferred_await_press)
+                Children [
+                    @{icons::icon(Icon::Hourglass, 12.0, colors::CMD_AWAIT)}
+                    --
+                    Text("Split Deferred Await (Wait Later)")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(parent).add_child(split_btn);
+    }
+
+    // Quick add-inside-block buttons
+    let action_row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+                padding: UiRect::left(px(100)),
+            }
+            Children [
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Image, 13.0)} },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Add Background Inside Group")
+                on(on_add_inside_bg_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::User, 13.0)} },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Add Character Inside Group")
+                on(on_add_inside_char_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Music, 13.0)} },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Add Audio Inside Group")
+                on(on_add_inside_audio_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Clock, 13.0)} },
+                    @variant: ButtonVariant::Normal,
+                }
+                Tooltip("Add Wait Inside Group")
+                on(on_add_inside_wait_clicked)
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(action_row);
+}
+
+fn on_add_inside_bg_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.insert_command_inside_selected_block(NewCommandPreset::Background);
+}
+
+fn on_add_inside_char_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.insert_command_inside_selected_block(NewCommandPreset::Character);
+}
+
+fn on_add_inside_audio_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.insert_command_inside_selected_block(NewCommandPreset::Audio);
+}
+
+fn on_add_inside_wait_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+    project.insert_command_inside_selected_block(NewCommandPreset::Wait);
+}
+
+fn spawn_await_task_inspector(
+    commands: &mut Commands,
+    parent: Entity,
+    project: &EditorProject,
+    cmd_id: usize,
+    handle: &str,
+    is_cancel: bool,
+) {
+    let mode_choices: &[(&str, &str)] = &[("await", "Await Completion"), ("cancel", "Cancel Task")];
+    spawn_mode_chips(
+        commands,
+        parent,
+        "Action",
+        mode_choices,
+        if is_cancel { "cancel" } else { "await" },
+    );
+
+    spawn_dropdown_trigger_row(
+        commands,
+        parent,
+        "Target Task",
+        handle,
+        "Select started task...",
+        DropdownTarget::AwaitTaskTarget,
+    );
+    spawn_text_field(commands, parent, "Handle Name", FieldBinding::TextA, handle);
+
+    if let Some(doc) = project.active_doc() {
+        let analysis = analyze_task_bindings(&doc.commands);
+        if analysis.unresolved_awaits.contains(&cmd_id) {
+            spawn_multiline_readonly_notice(
+                commands,
+                parent,
+                "No task producer found for this handle in the current script.",
+            );
+        } else if let Some(info) = analysis.info_for_cmd(cmd_id) {
+            if analysis.invalid_order_awaits.contains(&cmd_id) {
+                spawn_multiline_readonly_notice(
+                    commands,
+                    parent,
+                    "Warning: this await appears BEFORE its task starts! Drag it below the producer.",
+                );
+            }
+            let btn = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::Center,
+                        column_gap: px(6),
+                        padding: UiRect::axes(px(8), px(5)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BackgroundColor({colors::GRAPH_PORT_BG})
+                    BorderColor::all(colors::CMD_AWAIT.with_alpha(0.6))
+                    JumpToCommandBtn { cmd_id: {info.producer_cmd_idx} }
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_jump_to_command_press)
+                    Children [
+                        @{icons::icon(Icon::ArrowUp, 12.0, colors::CMD_AWAIT)}
+                        --
+                        Text({format!("Jump to Task Start ({} · L{})", info.tag, info.producer_line)})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(parent).add_child(btn);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_action_call_inspector(
+    commands: &mut Commands,
+    parent: Entity,
+    project: &EditorProject,
+    _cmd_id: usize,
+    callee: &str,
+    args: &[String],
+    awaited: bool,
+    handle_name: &str,
+) {
+    let catalog = collect_project_functions(project, project.active_tab.as_deref());
+    let matched_sig = catalog.iter().find(|s| s.call_name == callee.trim());
+
+    spawn_dropdown_trigger_row(
+        commands,
+        parent,
+        "Function",
+        callee,
+        "Pick function...",
+        DropdownTarget::ActionCallee,
+    );
+    spawn_text_field(commands, parent, "Callee", FieldBinding::TextA, callee);
+
+    if let Some(sig) = matched_sig
+        && let (Some(src_path), Some(src_line)) = (&sig.source_path, sig.line)
+    {
+        let target_path = src_path.clone();
+        let jump_btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    column_gap: px(6),
+                    padding: UiRect::axes(px(8), px(4)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({colors::GRAPH_PORT_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                JumpToScriptLineBtn { path: {target_path}, line: {src_line} }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_jump_to_script_line_press)
+                Children [
+                    @{icons::icon(Icon::ExternalLink, 11.5, colors::CMD_ACTION)}
+                    --
+                    Text({format!("Go to Definition ({src_path}:{src_line})")})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(parent).add_child(jump_btn);
+    }
+
+    // Arguments with parameter names from signature (when available)
+    for (idx, arg_val) in args.iter().enumerate() {
+        let param_label = matched_sig
+            .and_then(|s| s.params.get(idx))
+            .map(|p| {
+                if p.type_name.is_empty() || p.type_name == "Any" {
+                    p.name.clone()
+                } else {
+                    format!("{} ({})", p.name, p.type_name)
+                }
+            })
+            .unwrap_or_else(|| format!("Arg {}", idx + 1));
+
+        let input_entity = commands
+            .spawn_scene(bsn! {
+                @FeathersTextInput
+                ActionArgFieldBinding { arg_index: {idx} }
+                InitialFieldValue({arg_val.clone()})
+                InheritableFont {
+                    font: fonts::MONO,
+                    font_size: size::COMPACT_FONT,
+                }
+                AutocompleteContext::HksCode
+                on(on_field_text_changed)
+            })
+            .id();
+        let assigned = !arg_val.trim().is_empty();
+        let container_entity = commands
+            .spawn_scene(bsn! {
+                @FeathersTextInputContainer
+                Node {
+                    flex_grow: 1.0,
+                    min_width: px(0),
+                    min_height: px(25),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BorderColor::all(if assigned { colors::FIELD_ASSIGNED_BORDER } else { colors::FIELD_UNASSIGNED_BORDER })
+            })
+            .id();
+        commands.entity(container_entity).add_child(input_entity);
+
+        let row = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(6),
+                }
+                Children [
+                    Node {
+                        width: px(92),
+                        flex_shrink: 0.0,
+                        overflow: Overflow::clip(),
+                    }
+                    Children [
+                        Text({param_label})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({if assigned { colors::TEXT_PRIMARY } else { colors::FIELD_UNASSIGNED_TEXT }})
+                    ]
+                ]
+            })
+            .id();
+        commands.entity(row).add_child(container_entity);
+
+        let remove_btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(4), px(2)),
+                    border_radius: BorderRadius::all(px(3)),
+                }
+                RemoveActionArgBtn(idx)
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_remove_action_arg_press)
+                Children [
+                    @{icons::icon(Icon::X, 11.0, colors::TEXT_MUTED)}
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(row).add_child(remove_btn);
+        commands.entity(parent).add_child(row);
+    }
+
+    let add_arg_btn = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                column_gap: px(5),
+                padding: UiRect::axes(px(8), px(4)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({colors::GRAPH_PORT_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            AddActionArgBtn
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_add_action_arg_press)
+            Children [
+                @{icons::icon(Icon::Plus, 11.5, colors::TEXT_PRIMARY)}
+                --
+                Text("Add Argument")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(11.0),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                Pickable::IGNORE
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(add_arg_btn);
+
+    spawn_bool_field(commands, parent, "Await (.await())", FieldBinding::BoolFlag, awaited);
+    spawn_text_field(commands, parent, "Save Result / Handle", FieldBinding::TextB, handle_name);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_fluent_call_inspector(
     commands: &mut Commands,
     parent: Entity,
     project: &EditorProject,
+    _cmd_id: usize,
     root_callee: &str,
     receiver_is_var: bool,
     builder_type: &str,
     root_args: &[String],
     modifiers: &[FluentModifierCall],
+    handle_name: &str,
 ) {
     let schema = story_fluent_schema();
     let root_kind = if receiver_is_var {
@@ -2624,6 +3356,45 @@ fn spawn_fluent_call_inspector(
             })
             .id();
         commands.entity(parent).add_child(add_btn);
+    }
+
+    // Optional Task Handle / Split Deferred Await controls for fluent async operations
+    if !handle_name.trim().is_empty() {
+        spawn_text_field(commands, parent, "Task Handle", FieldBinding::TextA, handle_name);
+    } else {
+        let split_btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    column_gap: px(6),
+                    padding: UiRect::axes(px(8), px(4)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({colors::GRAPH_PORT_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                SplitDeferredAwaitBtn
+                Tooltip("Capture task handle + insert separate await row you can drag down")
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_split_deferred_await_press)
+                Children [
+                    @{icons::icon(Icon::Hourglass, 11.5, colors::CMD_AWAIT)}
+                    --
+                    Text("Wait Later (Split Await)")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(parent).add_child(split_btn);
     }
 }
 
@@ -2908,6 +3679,7 @@ fn build_dropdown_options(
                 builder_type,
                 root_args,
                 modifiers,
+                ..
             } = draft
             else {
                 return Vec::new();
@@ -2963,6 +3735,56 @@ fn build_dropdown_options(
                         insert_value: m.name.clone(),
                         detail: m.return_type.clone(),
                         selected: false,
+                    }
+                })
+                .collect()
+        }
+        DropdownTarget::AwaitTaskTarget => {
+            let current = match draft {
+                CommandFields::AwaitTask { handle, .. } => handle.trim(),
+                _ => "",
+            };
+            let Some(doc) = project.active_doc() else {
+                return Vec::new();
+            };
+            let cur_cmd = project.selected_command.unwrap_or(doc.commands.len());
+            active_task_candidates_before(&doc.commands, cur_cmd)
+                .into_iter()
+                .map(|cand| DropdownOption {
+                    selected: current == cand.handle,
+                    label: cand.handle.clone(),
+                    insert_value: cand.handle,
+                    detail: format!("L{} {}", cand.line, cand.label),
+                })
+                .collect()
+        }
+        DropdownTarget::ActionCallee => {
+            let current = match draft {
+                CommandFields::ActionCall { callee, .. } => callee.trim(),
+                _ => "",
+            };
+            collect_project_functions(project, project.active_tab.as_deref())
+                .into_iter()
+                .map(|sig| {
+                    let params_str = sig
+                        .params
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let detail = if sig.is_builtin {
+                        format!("builtin -> {}", sig.return_type)
+                    } else {
+                        sig.source_path
+                            .as_deref()
+                            .unwrap_or("local")
+                            .to_string()
+                    };
+                    DropdownOption {
+                        selected: current == sig.call_name,
+                        label: format!("{}({params_str})", sig.call_name),
+                        insert_value: sig.call_name,
+                        detail,
                     }
                 })
                 .collect()
@@ -3467,6 +4289,26 @@ fn on_dropdown_option_press(
                     method: ms.name.clone(),
                     args: default_args,
                 });
+            }
+        }
+        DropdownTarget::AwaitTaskTarget => {
+            if let CommandFields::AwaitTask { handle, .. } = draft {
+                *handle = opt.insert_value;
+            }
+        }
+        DropdownTarget::ActionCallee => {
+            if let CommandFields::ActionCall { callee, args, .. } = draft {
+                *callee = opt.insert_value.clone();
+                if let Some(sig) = collect_project_functions(&project, project.active_tab.as_deref())
+                    .into_iter()
+                    .find(|s| s.call_name == opt.insert_value)
+                {
+                    let target_count = sig.params.len();
+                    while args.len() < target_count {
+                        let p = &sig.params[args.len()];
+                        args.push(default_action_arg_expr(&p.type_name));
+                    }
+                }
             }
         }
         DropdownTarget::None => return,
