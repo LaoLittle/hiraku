@@ -18,7 +18,8 @@ members = [
     "hiraku_uastc/build", 
     "hiraku_tools",
     "hiraku_text",
-    "hiraku_worker"
+    "hiraku_worker",
+    "hiraku_editor"
 ]
 exclude = ["patches/wgpu-hal"]
 

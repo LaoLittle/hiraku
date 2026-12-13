@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -92,6 +93,8 @@ jobs:
           pkg-config \
           libfontconfig1-dev \
           libwayland-dev \
+          libx11-dev \
+          libxkbcommon-dev \
           libasound2-dev \
           libudev-dev \
           clang \
@@ -118,11 +121,21 @@ jobs:
           then
             cross build \
               --profile app-release \
-              --target ${{ matrix.target }}
+              --target ${{ matrix.target }} \
+              -p hiraku-app
+            cross build \
+              --profile app-release \
+              --target ${{ matrix.target }} \
+              -p hiraku-editor
           else
             cargo build \
               --profile app-release \
-              --target ${{ matrix.target }}
+              --target ${{ matrix.target }} \
+              -p hiraku-app
+            cargo build \
+              --profile app-release \
+              --target ${{ matrix.target }} \
+              -p hiraku-editor
           fi
 
 
@@ -141,6 +154,10 @@ jobs:
             target/${{ matrix.target }}/app-release/hiraku-app${EXT} \
             dist/hiraku-app-${{ matrix.name }}${EXT}
 
+          cp \
+            target/${{ matrix.target }}/app-release/hiraku-editor${EXT} \
+            dist/hiraku-editor-${{ matrix.name }}${EXT}
+
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -152,6 +169,7 @@ jobs:
 
   release:
     name: Create Release
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
 
