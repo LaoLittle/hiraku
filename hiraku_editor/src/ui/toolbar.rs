@@ -4,7 +4,7 @@
 //! Blender-style workspace top bar:
 //! - Left: Hub Home, Project switcher, Workspace Tabs (`Story` | `Characters`), and Search filter
 //! - Right: Right-aligned Playback Transport (`Play/Pause`, `Step`, `Run File`, `Restart`),
-//!   followed by `Undo`, `Redo`, `Save`, `Check`, `Layout`, `Log`, and OS window controls
+//!   followed by `Undo`, `Redo`, `Save`, `Check`, `Build`, `Log`, and OS window controls
 
 use bevy::{
     feathers::{
@@ -30,7 +30,7 @@ use hiraku_engine::{
 
 use crate::icons::{self, Icon};
 use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard, WorkbenchWorkspaceTab};
-use crate::model::{EditorProject, LayoutPreset};
+use crate::model::EditorProject;
 use crate::theme::colors;
 use crate::ui::file_dialog::{FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest};
 use crate::ui::start_screen::{AppViewMode, OpenProjectRequest, ReturnToHubRequest};
@@ -62,9 +62,6 @@ pub struct PlayPauseIcon;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct SaveDirtyDot;
-
-#[derive(Component, Default, Clone, Copy)]
-pub struct LayoutButtonIcon;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct LogStatusDot;
@@ -430,18 +427,8 @@ pub fn toolbar_scene() -> impl Scene {
                     @caption: bsn! { @{icons::button_icon(Icon::Package, 14.0)} },
                     @variant: ButtonVariant::Normal,
                 }
-                Tooltip("Build Release HDP Package (excludes PSD, transcodes videos via ffmpeg)")
+                Tooltip("Build")
                 on(on_build_hdp_clicked)
-                --
-                @FeathersToolButton {
-                    @caption: bsn! {
-                        @{icons::button_icon(Icon::Columns3, 14.0)}
-                        LayoutButtonIcon
-                    },
-                    @variant: ButtonVariant::Plain,
-                }
-                Tooltip("Cycle Layout Preset")
-                on(on_layout_cycle_clicked)
                 --
                 @FeathersToolButton {
                     @caption: bsn_list! {
@@ -777,17 +764,6 @@ fn poll_hdp_build_job(
     project.bump();
 }
 
-fn on_layout_cycle_clicked(
-    _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut layout: ResMut<EditorLayoutState>,
-) {
-    layout.viewport_maximized = false;
-    project.layout_preset = project.layout_preset.next();
-    project.session_dirty = true;
-    project.bump();
-}
-
 fn on_toggle_log_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
     project.toggle_log_window();
 }
@@ -965,7 +941,6 @@ fn sync_toolbar_labels(
         (
             With<ProjectTitleLabel>,
             Without<PlayPauseIcon>,
-            Without<LayoutButtonIcon>,
             Without<WorkspaceTabLabel>,
         ),
     >,
@@ -974,16 +949,6 @@ fn sync_toolbar_labels(
         (
             With<PlayPauseIcon>,
             Without<ProjectTitleLabel>,
-            Without<LayoutButtonIcon>,
-            Without<WorkspaceTabLabel>,
-        ),
-    >,
-    mut q_layout_icon: Query<
-        &mut Text,
-        (
-            With<LayoutButtonIcon>,
-            Without<ProjectTitleLabel>,
-            Without<PlayPauseIcon>,
             Without<WorkspaceTabLabel>,
         ),
     >,
@@ -1023,17 +988,6 @@ fn sync_toolbar_labels(
         } else {
             Icon::Pause.unicode()
         });
-        if icon_text.0 != desired {
-            icon_text.0 = desired;
-        }
-    }
-    if let Ok(mut icon_text) = q_layout_icon.single_mut() {
-        let glyph = match project.layout_preset {
-            LayoutPreset::Wide => Icon::Columns3,
-            LayoutPreset::GraphFocus => Icon::Workflow,
-            LayoutPreset::ViewportFocus => Icon::AppWindow,
-        };
-        let desired = String::from(glyph.unicode());
         if icon_text.0 != desired {
             icon_text.0 = desired;
         }
