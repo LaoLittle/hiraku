@@ -1001,10 +1001,25 @@ fn compile_project_impl(
             }
         }
     }
+    let embedded_preludes: std::collections::BTreeSet<usize> = sources
+        .iter()
+        .enumerate()
+        .filter(|(_, source)| source.path.starts_with("embedded://") && source.namespace.is_some())
+        .map(|(index, _)| index)
+        .collect();
+    let effect_dependencies: Vec<Vec<usize>> = dependencies
+        .iter()
+        .map(|deps| {
+            deps.iter()
+                .copied()
+                .filter(|dep| !embedded_preludes.contains(dep))
+                .collect()
+        })
+        .collect();
     let (neutral, effect_errors) = crate::module_effects::analyze_with_init_requirements(
         &parsed,
         &namespaces,
-        &dependencies,
+        &effect_dependencies,
         &require_library_init,
         natives,
     );

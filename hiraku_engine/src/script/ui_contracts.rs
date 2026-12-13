@@ -1199,4 +1199,86 @@ mod tests {
             "story-only actor declaration modules must not cause UI compile errors: {diags:?}"
         );
     }
+
+    #[test]
+    fn modal_record_alias_result_matches_and_resumes_story() {
+        let root = std::env::temp_dir().join(format!(
+            "hiraku-modal-record-alias-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("common")).unwrap();
+        std::fs::create_dir_all(root.join("ui")).unwrap();
+        std::fs::write(
+            root.join("common/results.hks"),
+            "global type Reply = .{ selection: String, spent: Float }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ui/modal.hks"),
+            r#"let .{ Reply } = @root.common.results
+global fn ask(args: .{ label: String }, close: Fn(Reply) -> Unit) -> UiNode {
+    canvas {
+        button { text(args.label) }.onClick { close(Reply.{ selection: "yes", spent: 1.5 }) }
+    }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("startup.hks"),
+            r#"global var picked = ""
+let reply = ui.open(@root.ui.modal.ask, .{ label: "Confirm" })
+picked = reply.selection
+"#,
+        )
+        .unwrap();
+
+        let vfs = crate::vfs::HdpVfs::new_with_config(&root, "settings.hson", "startup.hks");
+        let textures = TextureCatalog::default();
+        let terms = TermCatalog::default();
+
+        // 1. Evaluate the UI component and run its onClick handler to produce the encoded UiPayload
+        let screen = evaluate_ui_project_with_args(
+            &vfs,
+            "ui.modal::ask",
+            UiContext::default(),
+            &textures,
+            &terms,
+            &[crate::script::ui::UiPayload::plain(&Value::Map(
+                [("label".to_string(), Value::String("Confirm".into()))].into(),
+            ))
+            .unwrap()],
+        )
+        .expect("modal renders");
+        let ScreenNode::Button(btn) = &screen.children[0] else {
+            panic!("expected button child, got {:?}", screen.children);
+        };
+        let (effects, _) = evaluate_ui_callback_with_args(
+            btn.on_click.as_ref().expect("button onClick"),
+            &BTreeMap::new(),
+            &crate::ui::UiModels::default(),
+            Vec::new(),
+        )
+        .expect("onClick callback executes");
+        let payload = match effects.as_slice() {
+            [UiEffect::CloseUi { value }] => value.clone(),
+            other => panic!("expected CloseUi(Reply), got {other:?}"),
+        };
+
+        // 2. Compile the story, run up to ui.open, then deliver the UiPayload via prepare_ui_response
+        let program = crate::script::project::compile_story_program(&vfs, "startup.hks")
+            .expect("story compiles");
+        let mut story = StoryRuntime::new(program).expect("story initializes");
+        let event = story.step().expect("story steps").expect("expected OpenUi");
+        assert!(matches!(event, StoryRuntimeEvent::OpenUi { .. }), "got {event:?}");
+        let request_id = crate::script::story::ScriptRequestId(1);
+        story.bind_boundary_request(request_id).expect("bind boundary");
+
+        assert!(
+            story.prepare_ui_response(request_id, &payload),
+            "Reply record alias payload must pass decode_ui_payload and ui_result_matches"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

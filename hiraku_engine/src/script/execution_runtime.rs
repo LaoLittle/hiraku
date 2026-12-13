@@ -614,15 +614,19 @@ impl ExecutionRuntime {
             return false;
         };
         let canonical = format!("{module_name}.{fn_name}");
-        let Some(symbol) = module
+        let Some(fn_idx) = module
             .bytecode
             .symbols
             .find(&canonical)
-            .or_else(|| module.bytecode.symbols.find(fn_name))
+            .and_then(|symbol| module.bytecode.function_index(symbol))
+            .or_else(|| {
+                module
+                    .bytecode
+                    .symbols
+                    .find(fn_name)
+                    .and_then(|symbol| module.bytecode.function_index(symbol))
+            })
         else {
-            return false;
-        };
-        let Some(fn_idx) = module.bytecode.function_index(symbol) else {
             return false;
         };
         let sig = &module.bytecode.functions()[fn_idx].signature;

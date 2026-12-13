@@ -68,8 +68,32 @@ pub(super) fn argument_matches(value: &Value, ty: &T, heap: &crate::ObjectHeap) 
                     (T::List(element), Value::List(values)) => values.into_iter().map(|value| (value, element.as_ref())).collect(),
                     (T::Record(fields), Value::Map(values)) if fields.len() == values.len() && values.keys().all(|name| fields.contains_key(name)) =>
                         values.into_iter().map(|(name, value)| (value, &fields[&name])).collect(),
+                    (T::Record(fields), Value::Typed { value, .. }) => {
+                        let mut value = *value;
+                        let mut seen = BTreeSet::new();
+                        while let Value::Object(id) = value {
+                            remaining = remaining.checked_sub(1).ok_or_else(crate::objects::graph::budget_error)?;
+                            if !seen.insert(id) { return Err(VmError::CyclicHostValue); }
+                            value = heap.get(id)?;
+                        }
+                        let Value::Map(values) = value else { results.push(false); continue; };
+                        if fields.len() != values.len() || !values.keys().all(|name| fields.contains_key(name)) { results.push(false); continue; }
+                        values.into_iter().map(|(name, value)| (value, &fields[&name])).collect()
+                    }
                     (T::PartialRecord(fields), Value::Map(values)) if values.keys().all(|name| fields.contains_key(name)) =>
                         values.into_iter().map(|(name, value)| (value, &fields[&name])).collect(),
+                    (T::PartialRecord(fields), Value::Typed { value, .. }) => {
+                        let mut value = *value;
+                        let mut seen = BTreeSet::new();
+                        while let Value::Object(id) = value {
+                            remaining = remaining.checked_sub(1).ok_or_else(crate::objects::graph::budget_error)?;
+                            if !seen.insert(id) { return Err(VmError::CyclicHostValue); }
+                            value = heap.get(id)?;
+                        }
+                        let Value::Map(values) = value else { results.push(false); continue; };
+                        if !values.keys().all(|name| fields.contains_key(name)) { results.push(false); continue; }
+                        values.into_iter().map(|(name, value)| (value, &fields[&name])).collect()
+                    }
                     (T::Map(key, element), Value::Map(values)) if **key == T::String =>
                         values.into_values().map(|value| (value, element.as_ref())).collect(),
                     (T::Union(types), value) => { pending.push(Work::Union(value, types, 0, depth)); continue; }
