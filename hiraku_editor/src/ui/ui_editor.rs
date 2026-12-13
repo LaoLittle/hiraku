@@ -2884,9 +2884,9 @@ fn mock_preview_text(literal: Option<&str>, raw: Option<&str>) -> String {
     } else if expr.contains("dialogue.text") || expr.contains("printerPage") {
         "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.".to_string()
     } else if expr.contains("choice.prompt") {
-        "接下来要怎么做？".to_string()
+        "Choice Prompt".to_string()
     } else if expr == "label" {
-        "选项按钮预览".to_string()
+        "Choice Option".to_string()
     } else if !expr.is_empty() {
         format!("{{{expr}}}")
     } else {
