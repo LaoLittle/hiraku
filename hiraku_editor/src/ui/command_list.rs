@@ -2382,12 +2382,22 @@ fn sync_active_tab_scroll(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn handle_command_list_scroll(
     hover_map: Res<HoverMap>,
     project: Res<EditorProject>,
     mut sync: ResMut<CommandListSyncState>,
+    mut seam: ResMut<CommandSeamAddState>,
     mut wheel: MessageReader<MouseWheel>,
     parents: Query<&ChildOf>,
+    q_viewport: Query<
+        Entity,
+        (
+            With<CommandListScrollViewport>,
+            Without<CommandListScrollArea>,
+            Without<CommandListBody>,
+        ),
+    >,
     mut scroll_areas: Query<
         (Entity, &ComputedNode, &mut ScrollPosition),
         With<CommandListScrollArea>,
@@ -2410,12 +2420,14 @@ fn handle_command_list_scroll(
         return;
     }
 
+    let viewport_entity = q_viewport.single().ok();
     let hovered = hover_map.values().any(|map| {
         map.keys().any(|&entity| {
             entity == scroll_entity
+                || viewport_entity == Some(entity)
                 || parents
                     .iter_ancestors(entity)
-                    .any(|anc| anc == scroll_entity)
+                    .any(|anc| anc == scroll_entity || viewport_entity == Some(anc))
         })
     });
 
@@ -2437,6 +2449,8 @@ fn handle_command_list_scroll(
         let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
         if (next_y - scroll_pos.y).abs() > 0.01 {
             scroll_pos.y = next_y;
+            seam.seam_hovered = false;
+            seam.hovered_row = None;
             redraw.write(RequestRedraw);
         }
     }
