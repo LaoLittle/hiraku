@@ -544,6 +544,8 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                     )
                 ]
                 --
+                @log_window::status_bar_scene()
+                --
                 @character_preview::texture_preview_lightbox_scene()
                 --
                 @log_window::log_window_overlay_scene()

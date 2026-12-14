@@ -327,6 +327,13 @@ pub enum ScriptViewMode {
     Code,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BottomDrawerTab {
+    #[default]
+    Problems,
+    Logs,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLevel {
     Info,
@@ -399,12 +406,14 @@ pub struct EditorProject {
     pub psd_sources: Vec<String>,
     pub assets: AssetCatalogIndex,
     pub diagnostics: Vec<EditorDiagnostic>,
+    pub warnings: Vec<EditorDiagnostic>,
     pub logs: Vec<LogEntry>,
     pub log_seq: u64,
     pub log_revision: u64,
     pub unread_errors: usize,
     pub unread_warnings: usize,
     pub log_window_open: bool,
+    pub bottom_drawer_tab: BottomDrawerTab,
     pub started_at: Instant,
     pub revision: u64,
     pub content_revision: u64,
@@ -567,6 +576,18 @@ impl EditorProject {
             source_line: None,
         };
 
+        let initial_warnings: Vec<EditorDiagnostic> = assets
+            .engine_catalog
+            .warnings
+            .iter()
+            .map(|msg| EditorDiagnostic {
+                path: "settings.hson".to_string(),
+                line: None,
+                column: None,
+                message: msg.clone(),
+            })
+            .collect();
+
         Self {
             root,
             workspace_root,
@@ -604,12 +625,14 @@ impl EditorProject {
             psd_sources,
             assets,
             diagnostics: Vec::new(),
+            warnings: initial_warnings,
             logs: vec![initial_log],
             log_seq: 1,
             log_revision: 1,
             unread_errors: 0,
             unread_warnings: 0,
             log_window_open: false,
+            bottom_drawer_tab: BottomDrawerTab::Problems,
             started_at,
             revision: 1,
             content_revision: 1,
@@ -746,12 +769,14 @@ impl EditorProject {
             psd_sources: Vec::new(),
             assets,
             diagnostics: Vec::new(),
+            warnings: Vec::new(),
             logs: vec![initial_log],
             log_seq: 1,
             log_revision: 1,
             unread_errors: 0,
             unread_warnings: 0,
             log_window_open: false,
+            bottom_drawer_tab: BottomDrawerTab::Problems,
             started_at,
             revision: 1,
             content_revision: 1,
@@ -821,12 +846,43 @@ impl EditorProject {
         self.push_log(LogLevel::Error, message, None, None);
     }
 
-    pub fn toggle_log_window(&mut self) {
-        self.log_window_open = !self.log_window_open;
-        if self.log_window_open {
+    pub fn error_count(&self) -> usize {
+        self.diagnostics.len()
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.warnings.len()
+    }
+
+    pub fn toggle_problems_drawer(&mut self) {
+        if self.log_window_open && self.bottom_drawer_tab == BottomDrawerTab::Problems {
+            self.log_window_open = false;
+        } else {
+            self.bottom_drawer_tab = BottomDrawerTab::Problems;
+            self.log_window_open = true;
             self.unread_errors = 0;
             self.unread_warnings = 0;
         }
+        self.log_revision = self.log_revision.wrapping_add(1);
+    }
+
+    pub fn toggle_logs_drawer(&mut self) {
+        if self.log_window_open && self.bottom_drawer_tab == BottomDrawerTab::Logs {
+            self.log_window_open = false;
+        } else {
+            self.bottom_drawer_tab = BottomDrawerTab::Logs;
+            self.log_window_open = true;
+            self.unread_errors = 0;
+            self.unread_warnings = 0;
+        }
+        self.log_revision = self.log_revision.wrapping_add(1);
+    }
+
+    pub fn open_logs_drawer(&mut self) {
+        self.bottom_drawer_tab = BottomDrawerTab::Logs;
+        self.log_window_open = true;
+        self.unread_errors = 0;
+        self.unread_warnings = 0;
         self.log_revision = self.log_revision.wrapping_add(1);
     }
 
@@ -2588,7 +2644,25 @@ impl EditorProject {
             .collect();
         let unreachable_warnings =
             find_unreachable_after_navigation(&snapshot, &self.script_may_return);
+        self.warnings = self
+            .assets
+            .engine_catalog
+            .warnings
+            .iter()
+            .map(|msg| EditorDiagnostic {
+                path: "settings.hson".to_string(),
+                line: None,
+                column: None,
+                message: msg.clone(),
+            })
+            .collect();
         for w in &unreachable_warnings {
+            self.warnings.push(EditorDiagnostic {
+                path: w.path.clone(),
+                line: Some(w.line),
+                column: None,
+                message: w.message.clone(),
+            });
             self.push_log(
                 LogLevel::Warn,
                 format!("{}:{} — {}", w.path, w.line, w.message),
@@ -2618,6 +2692,7 @@ impl EditorProject {
                 self.push_log(LogLevel::Error, msg, Some(path), line);
             }
         }
+        self.log_revision = self.log_revision.wrapping_add(1);
         self.bump();
     }
 
@@ -2661,6 +2736,7 @@ impl EditorProject {
                 self.push_log(LogLevel::Error, msg, Some(path), line);
             }
         }
+        self.log_revision = self.log_revision.wrapping_add(1);
         self.bump();
     }
 

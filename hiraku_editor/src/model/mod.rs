@@ -42,8 +42,8 @@ pub use graph::{
     extract_script_block_spans, innermost_block_span,
 };
 pub use project::{
-    AssetCatalogIndex, ChoiceParamRequirement, EditorDiagnostic, EditorProject, GraphScope,
-    LogEntry, LogLevel, ScriptDocument, ScriptViewMode,
+    AssetCatalogIndex, BottomDrawerTab, ChoiceParamRequirement, EditorDiagnostic, EditorProject,
+    GraphScope, LogEntry, LogLevel, ScriptDocument, ScriptViewMode,
 };
 pub use workspace::{
     AsyncDraftWorker, DraftSnapshot, HubConfig, HubProjectEntry, HubProjectSummary,

@@ -64,9 +64,6 @@ pub struct PlayPauseIcon;
 #[derive(Component, Default, Clone, Copy)]
 pub struct SaveDirtyDot;
 
-#[derive(Component, Default, Clone, Copy)]
-pub struct LogStatusDot;
-
 #[derive(Component, Default, Clone, Copy, PartialEq, Eq)]
 struct WorkspaceTabButton(WorkbenchWorkspaceTab);
 
@@ -431,25 +428,6 @@ pub fn toolbar_scene() -> impl Scene {
                 Tooltip("Build")
                 on(on_build_hdp_clicked)
                 --
-                @FeathersToolButton {
-                    @caption: bsn_list! {
-                        @{icons::button_icon(Icon::ScrollText, 14.0)}
-                        --
-                        Node {
-                            width: px(6),
-                            height: px(6),
-                            margin: UiRect::left(px(4)),
-                            border_radius: BorderRadius::all(px(3)),
-                        }
-                        LogStatusDot
-                        BackgroundColor({Color::NONE})
-                        Pickable::IGNORE
-                    },
-                    @variant: ButtonVariant::Normal,
-                }
-                Tooltip("Toggle Editor Log")
-                on(on_toggle_log_clicked)
-                --
                 @window_controls_scene(true)
             ]
         ]
@@ -698,21 +676,21 @@ fn on_build_hdp_clicked(
 ) {
     if build_job.rx.is_some() {
         project.log_warn("HDP build is already running in background...");
-        project.set_log_window_open(true);
+        project.open_logs_drawer();
         return;
     }
     if project.has_unsaved_changes()
         && let Err(err) = project.save_all_dirty()
     {
         project.log_error(format!("Save before HDP build failed: {err}"));
-        project.set_log_window_open(true);
+        project.open_logs_drawer();
         return;
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = build_job;
         project.log_warn("HDP release packaging is only available in the desktop editor.");
-        project.set_log_window_open(true);
+        project.open_logs_drawer();
         return;
     }
 
@@ -726,7 +704,7 @@ fn on_build_hdp_clicked(
     project.log_info(format!(
         "Building release HDP package for \"{name}\" (excluding .psd, transcoding non-AV1 videos via ffmpeg)..."
     ));
-    project.set_log_window_open(true);
+    project.open_logs_drawer();
 
     let (tx, rx) = std::sync::mpsc::channel();
     build_job.rx = Some(std::sync::Mutex::new(rx));
@@ -788,12 +766,8 @@ fn poll_hdp_build_job(
             project.log_error(format!("HDP build failed: {err}"));
         }
     }
-    project.set_log_window_open(true);
+    project.open_logs_drawer();
     project.bump();
-}
-
-fn on_toggle_log_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
-    project.toggle_log_window();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -963,7 +937,6 @@ fn sync_toolbar_labels(
     project: Res<EditorProject>,
     playback: Res<ViewportPlaybackState>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
-    runtime_status: Option<Res<RuntimeControlStatus>>,
     mut q_title: Query<
         &mut Text,
         (
@@ -984,21 +957,12 @@ fn sync_toolbar_labels(
         &mut BackgroundColor,
         (
             With<SaveDirtyDot>,
-            Without<LogStatusDot>,
-            Without<WorkspaceTabButton>,
-        ),
-    >,
-    mut q_log_dot: Query<
-        &mut BackgroundColor,
-        (
-            With<LogStatusDot>,
-            Without<SaveDirtyDot>,
             Without<WorkspaceTabButton>,
         ),
     >,
     mut q_tab_btns: Query<
         (&WorkspaceTabButton, &mut BackgroundColor, &mut BorderColor),
-        (Without<SaveDirtyDot>, Without<LogStatusDot>),
+        Without<SaveDirtyDot>,
     >,
     mut q_tab_labels: Query<(&WorkspaceTabLabel, &mut TextColor)>,
 ) {
@@ -1024,23 +988,6 @@ fn sync_toolbar_labels(
         let color = if dirty { colors::DIRTY_DOT } else { Color::NONE };
         if save_dot.0 != color {
             save_dot.0 = color;
-        }
-    }
-    if let Ok(mut dot_bg) = q_log_dot.single_mut() {
-        let compile_failed =
-            runtime_status.as_deref().map(|s| s.restart) == Some(RestartState::Failed);
-        let color = if compile_failed || project.unread_errors > 0 || !project.diagnostics.is_empty()
-        {
-            colors::ERROR_RED
-        } else if project.unread_warnings > 0 {
-            colors::PAUSE_AMBER
-        } else if project.log_window_open {
-            colors::GRAPH_NODE_SELECTED_BORDER
-        } else {
-            colors::PLAY_GREEN.with_alpha(0.55)
-        };
-        if dot_bg.0 != color {
-            dot_bg.0 = color;
         }
     }
     for (btn, mut bg, mut border) in &mut q_tab_btns {

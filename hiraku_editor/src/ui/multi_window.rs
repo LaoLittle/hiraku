@@ -624,9 +624,10 @@ fn dock_panel_now(
             if let Ok(mut n) = q_nodes.get_mut(info.panel_root) {
                 n.position_type = PositionType::Absolute;
                 n.left = Val::Auto;
-                n.right = px(12);
-                n.top = px(46);
-                n.width = px(540);
+                n.top = Val::Auto;
+                n.right = px(10);
+                n.bottom = px(crate::ui::log_window::STATUS_BAR_HEIGHT + 4.0);
+                n.width = px(560);
                 n.height = px(340);
                 n.border = UiRect::all(px(1));
                 n.border_radius = BorderRadius::all(px(8));
