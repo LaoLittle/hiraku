@@ -896,6 +896,7 @@ fn apply_ui_source_edit(project: &mut EditorProject, state: &mut UiEditorState, 
     let Some(path) = state.active_doc.clone() else {
         return;
     };
+    state.model = parse_ui_document(&new_source, project.canvas_size);
     project.update_raw_source(&path, new_source);
     state.left_dirty = true;
     state.canvas_dirty = true;
