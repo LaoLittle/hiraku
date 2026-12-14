@@ -225,12 +225,6 @@ impl StoryRuntime {
             .or_else(|| self.pending_request())
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn owns_effect_request(&self, request: ScriptRequestId) -> bool {
-        self.task_requests.contains_key(&request)
-    }
-
     pub(crate) fn bind_boundary_request(
         &mut self,
         request: ScriptRequestId,

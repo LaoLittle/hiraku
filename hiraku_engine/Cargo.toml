@@ -32,7 +32,6 @@ thiserror.workspace = true
 uuid.workspace = true
 time.workspace = true
 blake3 = "1"
-rand_pcg.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bevy = { workspace = true, features = ["system_font_discovery"] }

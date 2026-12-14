@@ -72,25 +72,38 @@ fn bare_native_enum_name_is_reserved_for_every_nominal_declaration_kind() {
         "enum WireRole { ready }", "struct WireRole {}", "type WireRole = Int",
         "global enum WireRole { ready }", "global struct WireRole {}", "global type WireRole = Int",
     ] {
-        let sources = vec![source("embedded://test/main.hks", declaration)];
-        compile_project(sources.clone(), &manifest).expect_err("native enum identity is reserved");
-        resolve_project_metadata(&sources, &manifest).expect_err("declaration metadata reserves the same identity");
+        for path in ["embedded://test/main.hks", "main.hks", "authored/role.hks"] {
+            let sources = vec![source(path, declaration)];
+            compile_project(sources.clone(), &manifest).expect_err("native enum identity is reserved across bare and module scopes");
+            resolve_project_metadata(&sources, &manifest).expect_err("declaration metadata reserves the same identity");
+        }
     }
 }
 
 #[test]
-fn other_enums_including_namespaced_homonyms_cannot_be_passed_as_native() {
+fn other_enums_with_matching_variants_cannot_be_passed_as_native() {
     let registry = registry();
     let manifest = registry.manifest();
-    for text in [
-        "enum Other { ready }\nlet role = Other.ready\ntakeRole(role)",
-        "enum WireRole { ready }\nlet role = WireRole.ready\ntakeRole(role)",
+    for sources in [
+        vec![source("main.hks", "enum Other { ready }\nlet role = Other.ready\ntakeRole(role)")],
+        vec![
+            source("authored.hks", "global enum CustomRole { ready }"),
+            source("main.hks", "let .{ CustomRole } = @authored\nlet role = CustomRole.ready\ntakeRole(role)"),
+        ],
     ] {
-        compile_project(vec![source("main.hks", text)], &manifest)
+        let errors = compile_project(sources, &manifest)
             .expect_err("an unrelated enum cannot satisfy the native parameter");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.error.message.contains("expects") || e.error.message.contains("expected")),
+            "{errors:?}"
+        );
     }
-    let output = run(vec![source("main.hks",
-        "enum WireRole { ready }\nlet role = WireRole.ready\nremember(31)")], &manifest, &registry);
+    let output = run(vec![
+        source("authored.hks", "global enum CustomRole { ready }"),
+        source("main.hks", "let .{ CustomRole } = @authored\nlet role = CustomRole.ready\nremember(31)"),
+    ], &manifest, &registry);
     assert_eq!(output, [Value::Int(31)]);
 }
 

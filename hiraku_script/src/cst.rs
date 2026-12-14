@@ -131,10 +131,9 @@ impl SyntaxTree {
         match parse(&source) {
             Ok(ast) => {
                 let spans = ast
-                    .module
+                    .statements
                     .iter()
-                    .map(|module| module.span)
-                    .chain(ast.statements.iter().map(statement_span))
+                    .map(statement_span)
                     .collect::<Vec<_>>();
                 let children = std::mem::take(&mut tree.nodes[0].children);
                 let mut children = children.into_iter().peekable();
@@ -196,7 +195,6 @@ pub fn statement_span(statement: &Stmt) -> Span {
         | Stmt::Property { span, .. }
         | Stmt::Extend { span, .. }
         | Stmt::Protocol { span, .. }
-        | Stmt::Import { span, .. }
         | Stmt::Enum { span, .. }
         | Stmt::Struct { span, .. }
         | Stmt::TypeAlias { span, .. }

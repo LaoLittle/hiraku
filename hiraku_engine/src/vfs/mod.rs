@@ -44,8 +44,6 @@ pub(crate) const DEFAULT_STARTUP_SCRIPT: &str = "hdp://main.hdp/startup.hks";
 pub(crate) const RESOURCE_ROOT_PREFIX: &str = "res:/";
 pub(crate) const DEFAULT_RESOURCE_ROOT: &str = "hdp://main.hdp/";
 pub(crate) const HDP_SOURCE_ID: &str = "hdp";
-#[cfg(test)]
-pub(crate) const DEFAULT_BACKGROUNDS_DIR: &str = "backgrounds";
 pub(crate) const DEFAULT_BGM_DIR: &str = "bgm";
 pub(crate) const DEFAULT_SOUNDEFFECTS_DIR: &str = "soundeffects";
 pub(crate) const DEFAULT_VOICE_DIR: &str = "voice";
@@ -532,15 +530,6 @@ impl HdpVfs {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn load_backgrounds_dir_path(&self, base: Option<&str>) -> Result<String, VfsError> {
-        self.load_directory_path(
-            base,
-            |settings| settings.backgrounds_dir.clone(),
-            DEFAULT_BACKGROUNDS_DIR,
-        )
-    }
-
     pub(crate) fn load_bgm_dir_path(&self, base: Option<&str>) -> Result<String, VfsError> {
         self.load_directory_path(base, |settings| settings.bgm_dir.clone(), DEFAULT_BGM_DIR)
     }
@@ -568,30 +557,6 @@ impl HdpVfs {
             DEFAULT_MOVIES_DIR,
         )
     }
-
-    #[cfg(test)]
-    pub(crate) fn resolve_background_path(
-        &self,
-        base: Option<&str>,
-        requested: &str,
-    ) -> Result<String, VfsError> {
-        self.resolve_content_path(base, requested, |vfs, base| {
-            vfs.load_backgrounds_dir_path(base)
-        })
-    }
-
-
-    #[cfg(test)]
-    pub(crate) fn resolve_soundeffect_path(
-        &self,
-        base: Option<&str>,
-        requested: &str,
-    ) -> Result<String, VfsError> {
-        self.resolve_content_path(base, requested, |vfs, base| {
-            vfs.load_soundeffects_dir_path(base)
-        })
-    }
-
 
     pub(crate) fn load_resource_root_path(&self) -> Result<Option<String>, VfsError> {
         match self.load_settings_file() {
@@ -650,21 +615,6 @@ impl HdpVfs {
         };
         let directory = configured(&settings).unwrap_or_else(|| default.to_string());
         Ok(self.resolve_path(Some(&settings_path), &directory))
-    }
-
-    #[cfg(test)]
-    fn resolve_content_path(
-        &self,
-        base: Option<&str>,
-        requested: &str,
-        directory: impl FnOnce(&Self, Option<&str>) -> Result<String, VfsError>,
-    ) -> Result<String, VfsError> {
-        if is_explicit_asset_uri(requested) {
-            return Ok(self.resolve_path(base, requested));
-        }
-
-        let root = directory(self, base)?;
-        Ok(join_virtual_root(&root, requested))
     }
 
     pub(crate) fn resolve_path(&self, base: Option<&str>, requested: &str) -> String {
@@ -1064,11 +1014,6 @@ fn normalize_resource_root_path(path: &str) -> String {
     }
 }
 
-#[cfg(test)]
-fn is_explicit_asset_uri(path: &str) -> bool {
-    path.starts_with("hdp://") || path.starts_with(RESOURCE_ROOT_PREFIX)
-}
-
 fn normalize_reader_path(path: &str) -> String {
     normalize_relative_path(Path::new(path))
         .to_string_lossy()
@@ -1151,15 +1096,14 @@ mod tests {
     }
 
     #[test]
-    fn resolves_relative_content_names_from_settings_directories() {
-        let root = std::env::temp_dir().join(format!("hiraku-vfs-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&root);
+    fn loads_configured_font_descriptors_from_settings_directories() {
+        let root = std::env::temp_dir().join(format!("hiraku-vfs-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("font-pack")).unwrap();
         std::fs::write(
             root.join("settings.hson"),
-            ".{ backgroundsDir: \"art/backgrounds\", soundeffectsDir: \"audio/sfx\", fonts: .{ path: \"font-pack\" } }",
+            ".{ soundeffectsDir: \"audio/sfx\", fonts: .{ path: \"font-pack\" } }",
         )
         .unwrap();
-        std::fs::create_dir_all(root.join("font-pack")).unwrap();
         std::fs::write(root.join("font-pack/Regular.otf"), b"font").unwrap();
         std::fs::write(
             root.join("font-pack/regular.font.hson"),
@@ -1170,40 +1114,15 @@ mod tests {
 
         let vfs = HdpVfs::new_with_config(&root, "settings.hson", "startup.hks");
         assert_eq!(
-            vfs.resolve_background_path(Some("scripts/chapter.story.hks"), "forest.png")
-                .unwrap(),
-            "art/backgrounds/forest.png"
-        );
-        assert_eq!(
-            vfs.resolve_soundeffect_path(Some("scripts/chapter.story.hks"), "click.wav")
-                .unwrap(),
-            "audio/sfx/click.wav"
+            vfs.load_soundeffects_dir_path(None).unwrap(),
+            "audio/sfx"
         );
         assert_eq!(
             vfs.load_font_paths().unwrap(),
             vec!["font-pack/Regular.otf".to_string()]
         );
 
-        let _ = std::fs::remove_file(root.join("settings.hson"));
-        let _ = std::fs::remove_file(root.join("font-pack/Regular.otf"));
-        let _ = std::fs::remove_file(root.join("font-pack/regular.font.hson"));
-        let _ = std::fs::remove_file(root.join("font-pack/readme.txt"));
-        let _ = std::fs::remove_dir(root.join("font-pack"));
-        let _ = std::fs::remove_dir(&root);
-    }
-
-    #[test]
-    fn resolves_relative_content_names_inside_an_hdp() {
-        let vfs = HdpVfs::new("assets");
-
-        assert_eq!(
-            vfs.resolve_background_path(
-                Some("hdp://side-story.hdp/scripts/chapter.story.hks"),
-                "forest.png"
-            )
-            .unwrap(),
-            "hdp://side-story.hdp/backgrounds/forest.png"
-        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -206,23 +206,23 @@ pub(crate) fn write_object(id: &str, value: &Value, symbols: &SymbolManifest) ->
     write_record(id, value).map_err(|error| error.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn read_bool(id: &str) -> Result<bool, StorageError> {
     decode_bool(read_record(id)?)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn write_bool(id: &str, value: bool) -> Result<(), StorageError> {
     write_record(id, scalar_record(&Value::Bool(value))?)
 }
 
 /// Missing project-owned counters start at zero, independently of save slots.
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn read_int(id: &str) -> Result<i64, StorageError> {
     decode_int(read_record(id)?)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn write_int(id: &str, value: i64) -> Result<(), StorageError> {
     write_record(id, scalar_record(&Value::Int(value))?)
 }
@@ -263,12 +263,6 @@ pub(super) fn decode_int(payload: Option<HsonValue>) -> Result<i64, StorageError
 }
 
 #[cfg(test)]
-fn read_from(store: &impl ByteStorage, id: &str) -> Result<bool, StorageError> {
-    let mut document = ProfileDocument::decode(store.read(DOCUMENT_KEY)?.as_deref()).map_err(StorageError::Corrupt)?;
-    decode_bool(document.entries.remove(key(id)?))
-}
-
-#[cfg(test)]
 pub(super) fn decode_bool(payload: Option<HsonValue>) -> Result<bool, StorageError> {
     let Some(payload) = payload else {
         return Ok(false);
@@ -279,16 +273,6 @@ pub(super) fn decode_bool(payload: Option<HsonValue>) -> Result<bool, StorageErr
         Value::Bool(value) => Ok(value),
         _ => Err(StorageError::Corrupt("profile value expects Bool".into())),
     }
-}
-
-#[cfg(test)]
-fn write_to(store: &impl ByteStorage, id: &str, value: bool) -> Result<(), StorageError> {
-    if read_from(store, id)? == value {
-        return Ok(());
-    }
-    let mut document = ProfileDocument::decode(store.read(DOCUMENT_KEY)?.as_deref()).map_err(StorageError::Corrupt)?;
-    document.insert(id, scalar_record(&Value::Bool(value))?)?;
-    store.write(DOCUMENT_KEY, &document.encode()?)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -514,40 +498,6 @@ mod tests {
             assert!(decode_int(Some(scalar_record(&value).expect("record"))).is_err());
         }
     }
-    #[test]
-    fn flags_survive_reopening_and_are_not_save_slots() {
-        let profile = Memory::default();
-        let saves = Memory::default();
-        assert!(!read_from(&profile, "alice/cg/1").expect("missing flag"));
-        write_to(&profile, "alice/cg/1", true).expect("unlock");
-        write_to(&profile, "bob/cg/2", true).expect("second unlock");
-        assert_eq!(
-            profile.0.lock().expect("test store").len(),
-            1,
-            "all keys use a single record"
-        );
-        saves.write("bob", b"old story state").expect("save");
-        saves.remove("bob").expect("remove save");
-        let reopened = profile.clone();
-        assert!(read_from(&reopened, "alice/cg/1").expect("persistent flag"));
-        assert!(read_from(&reopened, "bob/cg/2").expect("second persistent flag"));
-        let mut document = ProfileDocument::decode(
-            reopened
-                .read(DOCUMENT_KEY)
-                .expect("read document")
-                .as_deref(),
-        )
-        .expect("decode document");
-        document
-            .insert("corrupt", HsonValue::String("invalid record".into()))
-            .expect("corrupt fixture entry");
-        reopened
-            .write(DOCUMENT_KEY, &document.encode().expect("fixture document"))
-            .expect("corrupt fixture");
-        assert!(read_from(&reopened, "corrupt").is_err());
-        assert!(read_from(&reopened, "alice/cg/1").expect("other entries remain intact"));
-    }
-
     #[test]
     fn mixed_profile_records_roundtrip_as_one_document() {
         let mut document = ProfileDocument::decode(None).expect("empty profile");

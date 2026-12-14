@@ -359,7 +359,6 @@ impl<'budget> TypeContext<'budget> {
             }
             Stmt::Extend { .. }
             | Stmt::Protocol { .. }
-            | Stmt::Import { .. }
             | Stmt::LetDestructure { .. } => {}
         }
     }

@@ -1,7 +1,7 @@
 pub(crate) mod deferred_image;
 mod materialization;
 pub(crate) use materialization::{build_screen_ui_children, screen_root_node, apply_screen_layout, apply_live_layout_bindings};
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use materialization::spawn_screen_node_entity;
 mod bindings;
 pub(crate) use bindings::{update_builtin_ui_models, update_ui_text_bindings, UiReactiveGeometry, update_ui_geometry, update_ui_reactive_bindings, refresh_local_binding};

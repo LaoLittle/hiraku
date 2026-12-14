@@ -95,7 +95,7 @@ impl Server {
                 json!({"serverInfo":{"name":"hiraku-lsp","version":env!("CARGO_PKG_VERSION")},"capabilities":{
                     "positionEncoding":"utf-16", "textDocumentSync":{"openClose":true,"change":2},
                     "documentFormattingProvider":true,"documentSymbolProvider":true,"foldingRangeProvider":true,
-                    "completionProvider":{"triggerCharacters":["."],"resolveProvider":false}
+                    "completionProvider":{"triggerCharacters":[".", "@"],"resolveProvider":false}
                 }}),
             );
         }
@@ -171,14 +171,6 @@ impl Server {
             "textDocument/documentSymbol" => {
                 let mut symbols = Vec::new();
                 if let Some(ast) = &document.tree.ast {
-                    if let Some(module) = &ast.module {
-                        symbols.push(json!({
-                            "name": module.name,
-                            "kind": 2,
-                            "range": range(source, module.span),
-                            "selectionRange": range(source, module.span),
-                        }));
-                    }
                     for statement in &ast.statements {
                         let (name, kind) = match statement {
                             Stmt::Function { name, .. } => (name, 12),

@@ -5,20 +5,20 @@ use hiraku_hdp::dependencies::{ResourceGraph, ResourceNode};
 type Resources = (BTreeSet<String>, BTreeSet<String>);
 pub(super) fn build(
     statements: &[Stmt],
+    module_name: Option<&str>,
+    is_ui_file: bool,
     mut resources: impl FnMut(&Stmt) -> Result<Resources, ToolError>,
 ) -> Result<ResourceGraph, ToolError> {
     let mut graph = ResourceGraph::default();
-    graph.entry = sequence(statements, None, &mut graph, &mut resources)?;
-    for statement in statements {
-        if let Stmt::Function {
-            attributes, name, ..
-        } = statement
-            && attributes
-                .iter()
-                .any(|a| matches!(a.name.as_str(), "main" | "ui" | "screen"))
-        {
-            graph.entry = graph.functions.get(name).copied();
-            break;
+    graph.entry = sequence(statements, None, module_name, &mut graph, &mut resources)?;
+    if graph.entry.is_none() {
+        for statement in statements {
+            if let Stmt::Function { name, .. } = statement
+                && super::is_ui_function(statement, is_ui_file)
+            {
+                graph.entry = graph.functions.get(name).copied();
+                break;
+            }
         }
     }
     Ok(graph)
@@ -27,21 +27,32 @@ pub(super) fn build(
 fn sequence(
     statements: &[Stmt],
     next: Option<usize>,
+    module_name: Option<&str>,
     graph: &mut ResourceGraph,
     resources: &mut impl FnMut(&Stmt) -> Result<Resources, ToolError>,
 ) -> Result<Option<usize>, ToolError> {
     let mut next = next;
     for stmt in statements.iter().rev() {
-        if let Stmt::Function { name, body, .. } = stmt {
-            if let Some(entry) = sequence(&body.statements, None, graph, resources)? {
+        if let Stmt::Function {
+            name,
+            exported,
+            body,
+            ..
+        } = stmt
+        {
+            if let Some(entry) = sequence(&body.statements, None, None, graph, resources)? {
                 graph.functions.insert(name.clone(), entry);
+                if *exported
+                    && let Some(module) = module_name
+                {
+                    graph.functions.insert(format!("{module}::{name}"), entry);
+                }
             }
             continue;
         }
         if matches!(
             stmt,
-            Stmt::Import { .. }
-                | Stmt::TypeAlias { .. }
+            Stmt::TypeAlias { .. }
                 | Stmt::Struct { .. }
                 | Stmt::Enum { .. }
                 | Stmt::Extend { .. }
@@ -67,9 +78,9 @@ fn sequence(
                 else_block,
                 ..
             } => {
-                let yes = sequence(&then_block.statements, next, graph, resources)?;
+                let yes = sequence(&then_block.statements, next, None, graph, resources)?;
                 let no = if let Some(body) = else_block {
-                    sequence(&body.statements, next, graph, resources)?
+                    sequence(&body.statements, next, None, graph, resources)?
                 } else {
                     next
                 };
@@ -83,7 +94,7 @@ fn sequence(
             Stmt::While {
                 condition, body, ..
             } => {
-                let enter = sequence(&body.statements, Some(id), graph, resources)?;
+                let enter = sequence(&body.statements, Some(id), None, graph, resources)?;
                 graph.nodes[id].next = enter.into_iter().chain(next).collect();
                 body.statements.clear();
                 prune(condition, &mut closures);
@@ -112,7 +123,7 @@ fn sequence(
         // Closures are possible execution paths, not eagerly evaluated values.
         // Parent continuation is retained as another possible path.
         for closure in closures {
-            if let Some(entry) = sequence(&closure.statements, None, graph, resources)? {
+            if let Some(entry) = sequence(&closure.statements, None, None, graph, resources)? {
                 graph.nodes[id].next.push(entry);
             }
         }
@@ -128,7 +139,6 @@ fn span(stmt: &Stmt) -> [usize; 2] {
         | Stmt::Property { span, .. }
         | Stmt::Extend { span, .. }
         | Stmt::Protocol { span, .. }
-        | Stmt::Import { span, .. }
         | Stmt::TypeAlias { span, .. }
         | Stmt::Struct { span, .. }
         | Stmt::Enum { span, .. }

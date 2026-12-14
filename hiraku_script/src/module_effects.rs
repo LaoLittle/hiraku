@@ -602,7 +602,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 self.bind(name.clone(), Binding::default());
             }
             Stmt::Function { .. } | Stmt::Property { .. } | Stmt::Protocol { .. }
-            | Stmt::Import { .. } | Stmt::Struct { .. } | Stmt::Enum { .. }
+            | Stmt::Struct { .. } | Stmt::Enum { .. }
             | Stmt::TypeAlias { .. } | Stmt::LetDestructure { .. } => {}
         }
     }
@@ -844,7 +844,7 @@ fn native_type_name(ty: &ScriptType, natives: &BuiltinManifest) -> Option<String
 fn statement_span(statement: &Stmt) -> Span {
     match statement {
         Stmt::Return { span, .. } | Stmt::Property { span, .. } | Stmt::Extend { span, .. }
-        | Stmt::Protocol { span, .. } | Stmt::Import { span, .. } | Stmt::Enum { span, .. }
+        | Stmt::Protocol { span, .. } | Stmt::Enum { span, .. }
         | Stmt::Struct { span, .. } | Stmt::TypeAlias { span, .. } | Stmt::Function { span, .. }
         | Stmt::Let { span, .. } | Stmt::LetDestructure { span, .. } | Stmt::Global { span, .. } | Stmt::Assign { span, .. }
         | Stmt::If { span, .. } | Stmt::While { span, .. } => *span,

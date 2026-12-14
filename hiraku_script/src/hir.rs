@@ -161,11 +161,6 @@ fn enqueue_statement<'a>(statement: &'a Stmt, work: &mut Vec<SymbolWork<'a>>) {
                 work.push(SymbolWork::Statement(method));
             }
         }
-        Stmt::Import { path, .. } => {
-            if !path.is_empty() {
-                work.push(SymbolWork::Name(std::borrow::Cow::Owned(path.join("."))));
-            }
-        }
         Stmt::Enum {
             name,
             type_parameters,

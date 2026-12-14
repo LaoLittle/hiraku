@@ -1,6 +1,6 @@
-//! Structured AST model and lossless span-based editor for Hiraku `.ui.hks` documents.
+//! Structured AST model and lossless span-based editor for Hiraku UI component documents (`ui/*.hks`).
 //!
-//! Parses any `.ui.hks` file via `hiraku_script::parse_program`, extracts its visual widget
+//! Parses any UI `.hks` file via `hiraku_script::parse_program`, extracts its visual widget
 //! hierarchy (`canvas`, `column`, `row`, `image`, `text`, `button`, `choiceOptions`, `slider`,
 //! `toggle`, `textInput`, `scroll`, and common helper patterns such as `art(asset, x, y, w, h)`),
 //! resolves logical canvas rectangles for both `.abs(x, y)` and `.rel(px, py)` coordinates, and

@@ -30,7 +30,7 @@ use bevy::{text::FontSource, window::RequestRedraw};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::icons::LucideIconGlyph;
 use crate::icons::{self, Icon};
-use crate::model::{AsyncDraftWorker, EditorProject, LayoutPreset};
+use crate::model::{AsyncDraftWorker, EditorProject};
 use crate::theme::colors;
 use crate::ui::{
     asset_browser, autocomplete, character_preview, command_list, file_dialog, inspector,
@@ -780,7 +780,6 @@ fn handle_split_handle_drag(
 
 fn apply_layout_dimensions(
     layout: Res<EditorLayoutState>,
-    project: Res<EditorProject>,
     multi: Res<MultiWindowManager>,
     mut left: Query<
         &mut Node,
@@ -868,10 +867,7 @@ fn apply_layout_dimensions(
 ) {
     let vp_detached = multi.is_detached(DetachablePanel::GameViewport);
     let graph_detached = multi.is_detached(DetachablePanel::NodeGraph);
-    let maximized =
-        !vp_detached && (layout.viewport_maximized || project.layout_preset == LayoutPreset::ViewportFocus);
-    let graph_focus =
-        !graph_detached && !layout.viewport_maximized && project.layout_preset == LayoutPreset::GraphFocus;
+    let maximized = !vp_detached && layout.viewport_maximized;
 
     if let Ok(mut node) = left.single_mut() {
         let d = if maximized { Display::None } else { Display::Flex };
@@ -900,7 +896,7 @@ fn apply_layout_dimensions(
         }
     }
     if let Ok(mut node) = top.single_mut() {
-        let d = if graph_focus || vp_detached {
+        let d = if vp_detached {
             Display::None
         } else {
             Display::Flex
@@ -943,7 +939,7 @@ fn apply_layout_dimensions(
                 if maximized { Display::None } else { Display::Flex }
             }
             SplitHandle::CenterHorizontal => {
-                if maximized || graph_focus || vp_detached || graph_detached {
+                if maximized || vp_detached || graph_detached {
                     Display::None
                 } else {
                     Display::Flex

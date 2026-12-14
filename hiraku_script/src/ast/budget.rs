@@ -47,7 +47,6 @@ impl<'a> Admission<'a> {
                 | Stmt::Property { span, .. }
                 | Stmt::Extend { span, .. }
                 | Stmt::Protocol { span, .. }
-                | Stmt::Import { span, .. }
                 | Stmt::Enum { span, .. }
                 | Stmt::Struct { span, .. }
                 | Stmt::TypeAlias { span, .. }
@@ -142,9 +141,6 @@ impl<'a> Admission<'a> {
                         many!(Text, type_parameters);
                         many!(Text, associated_types);
                         many!(Statement, methods);
-                    }
-                    Stmt::Import { path, .. } => {
-                        many!(Text, path);
                     }
                     Stmt::Enum {
                         name,

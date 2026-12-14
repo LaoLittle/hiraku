@@ -79,11 +79,6 @@ impl TextureCatalog {
             .map(|(id, def)| (id.clone(), def.path.clone(), def.rect))
             .collect()
     }
-
-    #[cfg(test)]
-    pub(crate) fn image_paths(&self) -> impl Iterator<Item = &String> {
-        self.0.iter().flat_map(|data| data.metadata.keys())
-    }
 }
 
 /// Dissolve coverage is authored over the entire image, not an atlas region.

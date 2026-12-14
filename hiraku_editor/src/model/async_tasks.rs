@@ -60,10 +60,6 @@ impl TaskBindingAnalysis {
         self.cmd_to_task.get(&cmd_idx).and_then(|&i| self.tasks.get(i))
     }
 
-    pub fn info_for_handle(&self, handle: &str) -> Option<&TaskHandleInfo> {
-        self.tasks.iter().find(|t| t.handle == handle)
-    }
-
     /// Returns all active task handles spanning across `cmd_idx` (for Command List gutter lanes):
     /// `(task_index, is_start, is_end)`.
     pub fn gutter_spans_at(&self, cmd_idx: usize) -> Vec<(usize, bool, bool)> {
@@ -523,19 +519,16 @@ fn builtin_action_signatures() -> Vec<ProjectFunctionSig> {
     vec![
         mk("ui.set", &[("role", "UiRole"), ("screen", "UiComponent")], "Unit"),
         mk("ui.open", &[("screen", "UiComponent"), ("args", "Record")], "Any"),
-        mk("ui.close", &[("role", "UiRole")], "Unit"),
-        mk("printer.show", &[], "Task"),
+        mk("printer.show", &[], "Unit"),
         mk("printer.hide", &[], "Task"),
         mk("printer.clear", &[], "Unit"),
+        mk("story.input", &[("options", "Record")], "Unit"),
         mk("profile.write", &[("key", "String"), ("value", "Any")], "Unit"),
         mk("profile.read", &[("key", "String"), ("default", "Any")], "Any"),
         mk("storage.save", &[("slot", "String")], "Unit"),
         mk("storage.load", &[("slot", "String")], "Unit"),
         mk("storage.delete", &[("slot", "String")], "Unit"),
         mk("stage.open", &[("path", "String")], "Task"),
-        mk("stage.close", &[], "Unit"),
-        mk("input.enable", &[], "Unit"),
-        mk("input.disable", &[], "Unit"),
         mk("log", &[("message", "String")], "Unit"),
     ]
 }

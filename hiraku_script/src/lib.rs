@@ -54,9 +54,9 @@
 //! Save session globals once, root them during collection, and use
 //! [`GlobalRevision`] to invalidate views without exporting the whole model.
 //!
-//! A leading `module name` declares an importable, once-per-session library.
-//! `import name` enables qualified exports; `import name.*` enables lexical
-//! unqualified exports. Named libraries never add implicit root globals.
+//! Modules are first-class values derived from file and directory paths (`@foo`,
+//! `@root.ui.title`, `@super.common`), bound locally with `let m = @module` or
+//! destructured with `let .{ member } = @module`.
 //!
 //! The bundled `std/core.hks` defines panic/todo/unreachable and numeric methods.
 //! Only compiler operations in [`intrinsics`] receive dedicated lowering;

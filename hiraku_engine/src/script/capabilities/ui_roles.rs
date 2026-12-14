@@ -54,7 +54,7 @@ impl<'de> Deserialize<'de> for UiRole {
     }
 }
 
-/// Strings are source-relative components; named roles have distinct identity.
+/// Resolved UI component functions and named roles have distinct identity.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) enum UiTarget {
     Component(std::sync::Arc<String>),
@@ -64,12 +64,6 @@ pub(crate) enum UiTarget {
 impl UiTarget {
     pub(crate) fn literal(&self) -> &str {
         match self { Self::Component(path) => path, Self::Role(role) => role.as_key() }
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn decode(value: &Value, codec: Option<UiRoleCodec>) -> Result<Self, NativeError> {
-        Self::decode_with_program(value, codec, None)
     }
 
     pub(crate) fn decode_with_program(
@@ -82,7 +76,6 @@ impl UiTarget {
                 crate::script::ui_contracts::resolve_ui_function_ref(program, value)
                     .map(|component| Self::Component(std::sync::Arc::new(component)))
             }
-            Value::String(path) => Ok(Self::Component(std::sync::Arc::new(path.clone()))),
             value => codec
                 .ok_or(NativeError::TypeMismatch("UiRole"))?
                 .decode(value)

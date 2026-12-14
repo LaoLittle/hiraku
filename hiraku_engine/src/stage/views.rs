@@ -4,7 +4,6 @@ use crate::render::world_sprite::WorldSprite;
 use bevy::{
     camera::{RenderTarget, visibility::RenderLayers},
     prelude::*,
-    render::render_resource::TextureFormat,
 };
 use std::collections::BTreeMap;
 

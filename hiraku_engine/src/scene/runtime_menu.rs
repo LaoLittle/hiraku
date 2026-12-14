@@ -95,24 +95,6 @@ async fn prepare_load_after_writes(request: SaveLoadRequest) -> PreparedLoad {
     prepare_load(request)
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(super) fn load_for_playback(slot: &str, vfs: VfsResource, settings: UserSettings) -> PreparedLoad {
-    let mut runtime = ScriptRuntimeState::default();
-    let generation = runtime.generation();
-    let prepared = futures_lite::future::block_on(prepare_load_after_writes(SaveLoadRequest {
-        slot: slot.into(), vfs, settings, history: None, program: None,
-    }));
-    let save = finish_prepared_load(&mut runtime, generation, None, prepared)?.ok_or("slot load superseded")?;
-    Ok((save, runtime))
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(super) fn apply_loaded_game_for_playback(app: &mut App, save: crate::state::SaveGameData) {
-    let mut save = Some(save);
-    app.add_systems(Startup, move |mut ctx: RuntimeMenuContext| {
-        finish_load(&mut ctx, save.take().expect("startup applies a prepared load exactly once"));
-    });
-}
 fn finish_prepared_load(
     runtime: &mut ScriptRuntimeState,
     generation: crate::script::story::RuntimeGeneration,
@@ -1142,8 +1124,31 @@ mod tests {
         (runtime, request)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn story_load_commits_prepared_fixture_without_resuming_obsolete_or_cancelled_execution() {
+        const CHILD: &str = "HIRAKU_STORY_LOAD_COMMIT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let scratch = std::env::temp_dir().join(format!(
+                "hiraku-story-load-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&scratch).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&scratch)
+                .args([
+                    "--exact",
+                    "scene::runtime_menu::tests::story_load_commits_prepared_fixture_without_resuming_obsolete_or_cancelled_execution",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&scratch);
+            assert!(status.success());
+            return;
+        }
+        hiraku_storage::initialize_runtime("story-load-commit", Vec::new());
         let program = crate::script::story::compile_story_fixture(
             "memory://storage_restored.hks", "log(\"checkpoint\"); log(\"loaded execution\")", &[],
         ).unwrap();
@@ -1155,7 +1160,8 @@ mod tests {
             &saved, &SceneSharedState::default(),
         ).unwrap();
         let slot = format!("storage-load-{}", uuid::Uuid::new_v4().simple());
-        crate::storage::write_save_data_to_root(&crate::storage::save_root_path(), &slot, &data).unwrap();
+        let receipt = crate::storage::write_save_data_to_root(&crate::storage::save_root_path(), &slot, &data).unwrap();
+        futures_lite::future::block_on(receipt.wait()).unwrap();
         let prepare = || prepare_load(SaveLoadRequest {
             slot: slot.clone(), history: None, vfs: synthetic_vfs(),
             settings: UserSettings::default(), program: Some(program.clone()),
@@ -1191,7 +1197,8 @@ mod tests {
         assert!(matches!(ui_caller.story_mut().unwrap().step().unwrap(),
             Some(crate::script::story::StoryRuntimeEvent::Effect(crate::script::capabilities::StoryEffect::Log(value)))
                 if value == "checkpoint"));
-        crate::storage::delete_save_slot(&slot).unwrap();
+        let delete_receipt = crate::storage::delete_save_slot(&slot).unwrap();
+        futures_lite::future::block_on(delete_receipt.wait()).unwrap();
     }
 
     #[test]
@@ -1277,15 +1284,18 @@ mod tests {
     fn load_waits_for_previously_accepted_save_preparation_and_publication() {
         const CHILD: &str = "HIRAKU_ORDERED_LOAD_TEST";
         if std::env::var_os(CHILD).is_none() {
-            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            let root = std::env::temp_dir().join(format!("hiraku-ordered-load-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&root)
                 .args(["--exact", "scene::runtime_menu::tests::load_waits_for_previously_accepted_save_preparation_and_publication", "--nocapture"])
-                .env(CHILD, "1").status().unwrap().success());
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success());
             return;
         }
-        let original = std::env::current_dir().unwrap();
-        let root = std::env::temp_dir().join(format!("hiraku-ordered-load-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::env::set_current_dir(&root).unwrap();
         hiraku_storage::initialize_runtime("ordered-load", Vec::new());
         let program = crate::script::story::compile_story_fixture(
             "memory://ordered_load.hks", "log(\"checkpoint\"); log(\"newly saved execution\")", &[],
@@ -1304,15 +1314,14 @@ mod tests {
         }));
         assert!(futures_lite::future::block_on(futures_lite::future::poll_once(&mut load)).is_none(),
             "the load must not read the still-missing slot before accepted preparation publishes it");
-        crate::storage::write_save_data_to_root(&crate::storage::save_root_path(), "ordered", &data).unwrap();
+        let receipt = crate::storage::write_save_data_to_root(&crate::storage::save_root_path(), "ordered", &data).unwrap();
+        futures_lite::future::block_on(receipt.wait()).unwrap();
         drop(preparation);
         let result = futures_lite::future::block_on(load);
         assert!(finish_prepared_load(&mut live, generation, Some(owner), result).unwrap().is_some());
         assert!(matches!(live.story_mut().unwrap().step().unwrap(),
             Some(crate::script::story::StoryRuntimeEvent::Effect(crate::script::capabilities::StoryEffect::Log(value)))
                 if value == "newly saved execution"));
-        std::env::set_current_dir(original).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

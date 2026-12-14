@@ -87,30 +87,6 @@ fn record_replay_response(runtime: &mut ScriptRuntimeState, response: &ScriptRes
 
 
 /// UI components under the conventional `ui/` directory are package-rooted.
-/// Other relative paths remain relative to the declaring script. Persisted
-/// canonical paths pass through unchanged, which also repairs older saves that
-/// retained `ui/...` and were restored from a script subdirectory.
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn resolve_ui_component_path(
-    vfs: &VfsResource,
-    current_script: Option<&str>,
-    component: &str,
-) -> String {
-    if component.starts_with("ui/") {
-        if let Some((archive, _)) = current_script
-            .and_then(|path| path.strip_prefix("hdp://"))
-            .and_then(|path| path.split_once('/'))
-        {
-            return vfs
-                .0
-                .resolve_path(None, &format!("hdp://{archive}/{component}"));
-        }
-        return vfs.0.resolve_path(None, component);
-    }
-    vfs.0.resolve_path(current_script, component)
-}
-
 fn record_native_progress(runtime: &mut ScriptRuntimeState) {
     if let Some(path) = runtime.story().and_then(StoryRuntime::current_script)
         && runtime.current_script.as_deref() != Some(path)

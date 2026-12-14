@@ -452,8 +452,6 @@ impl StoryRuntime {
         self.execution
             .current_source_line_for_execution(ExecutionId::MAIN)
     }
-    #[cfg(test)]
-    pub(crate) fn narrative_path(&self) -> Option<&str> { self.execution.narrative_path() }
     pub(crate) fn has_active_calls(&self) -> bool { self.execution.has_active_calls() }
     #[cfg(test)]
     pub(crate) fn call_paths(&self) -> Vec<String> { self.execution.call_paths() }

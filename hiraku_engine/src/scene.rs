@@ -29,8 +29,6 @@ mod choice;
 pub(crate) mod clipping;
 mod command_runtime;
 pub(crate) use command_runtime::ui_preparation::{initial_history_model, initial_dialogue_model};
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use command_runtime::playback_surface::assert_loaded_surface;
 pub(crate) mod composition;
 pub(crate) mod curtain;
 mod dialogue;

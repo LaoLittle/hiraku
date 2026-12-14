@@ -1,6 +1,6 @@
 use crate::storage::snapshots::{Deserialize, ObjectHeap, Serialize, StorageError, StoryRuntimeSnapshot, bhson};
 #[cfg(test)]
-use crate::storage::snapshots::{PreparedSnapshots, SharedSnapshots};
+use crate::storage::snapshots::PreparedSnapshots;
 use bevy::prelude::*;
 use crate::{script::replay::{ReplayEvent, ReplayEvents, ReplayJournal, ReplayPoint}, state::SaveGameData};
 use std::{collections::HashMap, sync::Arc};
@@ -47,8 +47,8 @@ struct ReplayLookup {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Tables {
     format: u32,
-    heaps: Vec<ObjectHeap>,
-    references: Vec<u32>,
+    pub(super) heaps: Vec<ObjectHeap>,
+    pub(super) references: Vec<u32>,
     snapshots: Vec<StoryRuntimeSnapshot>,
     current: Option<u32>,
     history: Vec<History>,
@@ -56,7 +56,7 @@ pub(super) struct Tables {
     points: Vec<u32>,
     checkpoints: Vec<Checkpoint>,
     replay_nodes: Vec<ReplayNode>,
-    text_contexts: Vec<Arc<hiraku_text::template::TextSnapshot>>,
+    pub(super) text_contexts: Vec<Arc<hiraku_text::template::TextSnapshot>>,
     text_references: Vec<u32>,
 }
 
@@ -294,64 +294,6 @@ pub(super) fn prepare_borrowed(
     Ok(tables)
 }
 
-#[cfg(test)]
-pub(super) fn prepare(saved: SharedSnapshots) -> Result<Tables, StorageError> {
-    let mut tables = Tables {
-        format: 2,
-        heaps: saved.heaps,
-        references: saved.references,
-        snapshots: Vec::new(),
-        current: None,
-        history: Vec::new(),
-        points: Vec::new(),
-        checkpoints: Vec::new(),
-        replay_nodes: Vec::new(),
-        text_contexts: saved.text_contexts,
-        text_references: saved.text_references,
-    };
-    tables.current = saved.current.map(|s| tables.snapshot(s)).transpose()?;
-    let mut journals = ReplayLookup::default();
-    let mut checkpoints = HashMap::new();
-    let mut history = Vec::with_capacity(saved.history.len());
-    let mut intern = |checkpoint: Arc<SaveGameData>| -> Result<u32, StorageError> {
-        let identity = Arc::as_ptr(&checkpoint) as usize;
-        if let Some((_, id)) = checkpoints.get(&identity) {
-            return Ok(*id);
-        }
-        let mut state = match Arc::try_unwrap(checkpoint) {
-            Ok(state) => state,
-            Err(shared) => {
-                let state = (*shared).clone();
-                // Hold the owner so the allocator cannot recycle its address.
-                checkpoints.insert(identity, (shared, index(tables.checkpoints.len())?));
-                state
-            }
-        };
-        if !state.history_records.is_empty() || !state.dialogue_history.is_empty() || !state.seek_points.is_empty() {
-            return Err(invalid("nested history checkpoint"));
-        }
-        let snapshot = state.vm_snapshot.take().map(|s| tables.snapshot(s)).transpose()?;
-        let replay = state.replay.as_ref().map(|j| tables.journal(j, &mut journals)).transpose()?;
-        state.replay = None;
-        let id = index(tables.checkpoints.len())?;
-        tables.checkpoints.push(Checkpoint { state, snapshot, replay });
-        Ok(id)
-    };
-    for record in saved.history {
-        let checkpoint = record.checkpoint.map(&mut intern).transpose()?;
-        history.push(History {
-            id: record.id,
-            checkpoint,
-            text: record.text,
-            speaker: record.speaker,
-        });
-    }
-    let points = saved.points.into_iter().map(intern).collect::<Result<Vec<_>, _>>()?;
-    tables.history = history;
-    tables.points = points;
-    Ok(tables)
-}
-
 pub(super) fn decode_restored(
     bytes: &[u8],
 ) -> Result<
@@ -541,122 +483,12 @@ pub(super) fn decode_restored(
 }
 
 #[cfg(test)]
-pub(super) fn decode(bytes: &[u8]) -> Result<SharedSnapshots, StorageError> {
-    let tables: Tables = bhson::from_slice_with_limits(bytes, crate::storage::payload::BHSON_LIMITS).map_err(invalid)?;
-    if tables.format != 2 {
-        return Err(invalid("unsupported table version"));
-    }
-    for (id, node) in tables.replay_nodes.iter().enumerate() {
-        if node
-            .previous
-            .is_some_and(|previous| previous as usize >= id)
-        {
-            return Err(invalid("replay references must point backwards"));
-        }
-    }
-    let snapshot = |id: u32| {
-        tables
-            .snapshots
-            .get(id as usize)
-            .cloned()
-            .ok_or_else(|| invalid("unknown snapshot index"))
-    };
-    let mut checkpoints = Vec::new();
-    for checkpoint in tables.checkpoints {
-        let mut state = checkpoint.state;
-        if state.vm_snapshot.is_some()
-            || state.replay.is_some()
-            || !state.history_records.is_empty()
-            || !state.dialogue_history.is_empty()
-            || !state.seek_points.is_empty()
-        {
-            return Err(invalid("unexpected inline checkpoint state"));
-        }
-        state.vm_snapshot = checkpoint.snapshot.map(snapshot).transpose()?;
-        state.replay = checkpoint
-            .replay
-            .map(|journal| {
-                let mut events = Vec::new();
-                let mut tail = journal.tail;
-                while let Some(id) = tail {
-                    let node = tables
-                        .replay_nodes
-                        .get(id as usize)
-                        .ok_or_else(|| invalid("unknown replay index"))?;
-                    events.push(node.event.clone());
-                    tail = node.previous;
-                }
-                events.reverse();
-                Ok::<_, StorageError>(ReplayJournal {
-                    version: journal.version,
-                    entry_script: journal.entry_script,
-                    random_seed: journal.random_seed,
-                    destination: journal.destination,
-                    complete: journal.complete,
-                    events: ReplayEvents::from_shared(events),
-                })
-            })
-            .transpose()?;
-        checkpoints.push(Arc::new(state));
-    }
-    let points = tables.points.into_iter().enumerate().map(|(index, id)| {
-        let checkpoint = checkpoints.get(id as usize).ok_or_else(|| invalid("unknown seek checkpoint"))?;
-        let cursor = checkpoint.seek_cursor;
-        if cursor.count != index + 1 || !(cursor.scene || cursor.choice || cursor.origin) {
-            return Err(invalid("invalid seek checkpoint prefix"));
-        }
-        Ok(checkpoint.clone())
-    }).collect::<Result<Vec<_>, _>>()?;
-    let history = tables
-        .history
-        .into_iter()
-        .map(|record| {
-            Ok(crate::state::HistoryRecord {
-                id: record.id,
-                text: record.text,
-                speaker: record.speaker,
-                checkpoint: record
-                    .checkpoint
-                    .map(|id| {
-                        checkpoints
-                            .get(id as usize)
-                            .cloned()
-                            .ok_or_else(|| invalid("unknown checkpoint index"))
-                    })
-                    .transpose()?,
-            })
-        })
-        .collect::<Result<Vec<_>, StorageError>>()?;
-    Ok(SharedSnapshots {
-        heaps: tables.heaps,
-        references: tables.references,
-        current: tables.current.map(snapshot).transpose()?,
-        history,
-        points,
-        text_contexts: tables.text_contexts,
-        text_references: tables.text_references,
-    })
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn empty() -> SharedSnapshots {
-        SharedSnapshots {
-            heaps: Vec::new(),
-            references: Vec::new(),
-            current: None,
-            history: Vec::new(),
-            points: Vec::new(),
-            text_contexts: Vec::new(),
-            text_references: Vec::new(),
-        }
-    }
-
     #[test]
     fn history_replay_prefixes_are_stored_once_and_roundtrip_exactly() {
-        let mut saved = empty();
+        let mut history = Vec::new();
         let mut journal = ReplayJournal::new("alice.hks".into(), 42);
         for id in 1..=100 {
             journal.events.push(ReplayEvent::Input {
@@ -667,7 +499,7 @@ mod tests {
                 },
                 value: crate::state::StoredValue::String("bob".repeat(100)),
             });
-            saved.history.push(crate::state::HistoryRecord {
+            history.push(crate::state::HistoryRecord {
                 id,
                 speaker: None,
                 checkpoint: Some(Arc::new(SaveGameData {
@@ -677,10 +509,12 @@ mod tests {
                 text: Vec::new(),
             });
         }
-        let inline_size = bhson::to_vec(&saved).expect("baseline").len();
-        let expected = saved.history.clone();
-        let bytes = PreparedSnapshots { tables: prepare(saved).expect("prepare indexed tables") }
-            .encode().expect("indexed encoding");
+        let inline_size = bhson::to_vec(&history).expect("baseline").len();
+        let bytes = PreparedSnapshots {
+            tables: prepare_borrowed(None, &history, &[]).expect("prepare indexed tables"),
+        }
+        .encode()
+        .expect("indexed encoding");
         let wire: Tables = bhson::from_slice(&bytes).expect("tables");
         assert_eq!(wire.replay_nodes.len(), 100, "not 5050 repeated events");
         assert!(
@@ -688,12 +522,12 @@ mod tests {
             "{} vs {inline_size}",
             bytes.len()
         );
-        let restored = decode(&bytes).expect("decode");
-        let first = restored.history[0]
+        let (_, restored_history, _) = decode_restored(&bytes).expect("decode");
+        let first = restored_history[0]
             .checkpoint
             .as_ref()
             .expect("first checkpoint");
-        let last = restored.history[99]
+        let last = restored_history[99]
             .checkpoint
             .as_ref()
             .expect("last checkpoint");
@@ -717,7 +551,7 @@ mod tests {
             ),
             "restoring prefixes must not duplicate event payloads"
         );
-        for (before, after) in expected.iter().zip(&restored.history) {
+        for (before, after) in history.iter().zip(&restored_history) {
             assert_eq!(
                 before.checkpoint.as_ref().expect("before").replay,
                 after.checkpoint.as_ref().expect("after").replay
@@ -736,24 +570,27 @@ mod tests {
             }
         }
         let snapshot = story.snapshot().expect("snapshot");
-        let mut saved = empty();
-        saved.current = Some(snapshot.clone());
-        saved.history = (1..=4).map(|id| crate::state::HistoryRecord {
-            id,
-            speaker: None,
-            checkpoint: Some(Arc::new(SaveGameData {
-                vm_snapshot: Some(snapshot.clone()),
-                ..Default::default()
-            })),
-            text: Vec::new(),
-        }).collect();
-        let bytes = PreparedSnapshots { tables: prepare(saved).expect("prepare tables") }
-            .encode().expect("encode");
+        let history: Vec<_> = (1..=4)
+            .map(|id| crate::state::HistoryRecord {
+                id,
+                speaker: None,
+                checkpoint: Some(Arc::new(SaveGameData {
+                    vm_snapshot: Some(snapshot.clone()),
+                    ..Default::default()
+                })),
+                text: Vec::new(),
+            })
+            .collect();
+        let bytes = PreparedSnapshots {
+            tables: prepare_borrowed(Some(&snapshot), &history, &[]).expect("prepare tables"),
+        }
+        .encode()
+        .expect("encode");
         let mut wire: Tables = bhson::from_slice(&bytes).expect("tables");
         assert_eq!(wire.snapshots.len(), 1);
         assert!(wire.checkpoints.iter().all(|checkpoint| checkpoint.snapshot == wire.current));
         wire.current = Some(u32::MAX);
-        assert!(decode(&bhson::to_vec(&wire).expect("corrupt fixture")).is_err());
+        assert!(decode_restored(&bhson::to_vec(&wire).expect("corrupt fixture")).is_err());
         wire.current = None;
         wire.replay_nodes.push(ReplayNode {
             previous: Some(0),
@@ -762,6 +599,6 @@ mod tests {
                 digest: "alice".into(),
             }),
         });
-        assert!(decode(&bhson::to_vec(&wire).expect("cyclic fixture")).is_err());
+        assert!(decode_restored(&bhson::to_vec(&wire).expect("cyclic fixture")).is_err());
     }
 }

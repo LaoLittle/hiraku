@@ -697,9 +697,6 @@ impl<'a> Scope<'a> {
         program: &mut Program,
     ) -> Result<(BTreeSet<Arc<str>>, Vec<usize>), Vec<CompileError>> {
         self.push_scope();
-        program
-            .statements
-            .retain(|stmt| !matches!(stmt, Stmt::Import { .. }));
         // Pre-pass: collect top-level static module bindings (`let m = @...` and
         // `let .{ ... } = @...`) so functions declared anywhere in the file can
         // reference them with zero runtime cost.
@@ -758,7 +755,7 @@ impl<'a> Scope<'a> {
             return;
         }
         match statement {
-            Stmt::Import { .. } | Stmt::LetDestructure { .. } => {}
+            Stmt::LetDestructure { .. } => {}
             Stmt::Global {
                 name,
                 type_annotation,

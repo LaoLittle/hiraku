@@ -9,8 +9,12 @@ fn expands_read_only_story_values() {
     )]));
 
     assert_eq!(
-        context.expand("Hello ${playerName}").expect("value exists"),
+        context.expand_binding("Hello ${playerName}").expect("value exists"),
         "Hello alice"
+    );
+    assert_eq!(
+        context.expand_binding("Hello ${liveSignal}").expect("preserves live signal"),
+        "Hello ${liveSignal}"
     );
     for (nanos, expected) in [
         (1, "0.000000001s"),
@@ -21,7 +25,6 @@ fn expands_read_only_story_values() {
             "remaining".into(),
             StoredValue::Duration(hiraku_script::ScriptDuration::from_nanos(nanos)),
         )]));
-        assert_eq!(context.expand("${remaining}").unwrap(), expected);
         assert_eq!(context.expand_binding("${remaining}").unwrap(), expected);
     }
     let mut models = crate::ui::UiModels::default();
@@ -32,7 +35,7 @@ fn expands_read_only_story_values() {
     let mut context = UiContext::default();
     context.update_models(&models);
     assert_eq!(
-        context.expand("${book.state.bookVersions.count}").unwrap(),
+        context.expand_binding("${book.state.bookVersions.count}").unwrap(),
         "1"
     );
     models.set(

@@ -17,44 +17,19 @@ env:
 jobs:
   build:
     name: Build ${{ matrix.name }}
-    env:
-      CROSS_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_PRE_BUILD: >-
-                  dpkg --add-architecture riscv64 &&
-                  apt-get update &&
-                  apt-get install -y --no-install-recommends
-                  pkg-config
-                  libasound2-dev:riscv64
-                  libfontconfig1-dev:riscv64
-                  libudev-dev:riscv64
-                  libwayland-dev:riscv64
 
     strategy:
       fail-fast: false
 
       matrix:
         include:
-
           - name: linux-x64
             os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
 
-          #- name: linux-arm64
-          #  os: ubuntu-24.04-arm
-          #  target: aarch64-unknown-linux-gnu
-
-          #- name: linux-riscv64
-          #  os: ubuntu-latest
-          #  target: riscv64gc-unknown-linux-gnu
-
-
           - name: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-
-          #- name: windows-arm64
-          #  os: windows-latest
-          #  target: aarch64-pc-windows-msvc
-
 
           - name: macos-x64
             os: macos-latest
@@ -106,37 +81,20 @@ jobs:
       - name: Install NASM
         if: |
           matrix.name == 'macos-x64' ||
-          matrix.name == 'linux-x64'  
+          matrix.name == 'linux-x64'
         uses: ilammy/setup-nasm@v1
-
-      - name: Install cross
-        if: matrix.name == 'linux-riscv64'
-        run: cargo install cross
-
 
       - name: Build
         shell: bash
         run: |
-          if [[ "${{ matrix.name }}" == "linux-riscv64" ]]
-          then
-            cross build \
-              --profile app-release \
-              --target ${{ matrix.target }} \
-              -p hiraku-app
-            cross build \
-              --profile app-release \
-              --target ${{ matrix.target }} \
-              -p hiraku-editor
-          else
-            cargo build \
-              --profile app-release \
-              --target ${{ matrix.target }} \
-              -p hiraku-app
-            cargo build \
-              --profile app-release \
-              --target ${{ matrix.target }} \
-              -p hiraku-editor
-          fi
+          cargo build \
+            --profile app-release \
+            --target ${{ matrix.target }} \
+            -p hiraku-app
+          cargo build \
+            --profile app-release \
+            --target ${{ matrix.target }} \
+            -p hiraku-editor
 
 
       - name: Package

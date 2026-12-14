@@ -10,8 +10,6 @@ mod ingress;
 mod navigation_sources;
 mod ui_commands;
 pub(super) mod ui_preparation;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(super) mod playback_surface;
 
 use navigation_sources::{NavigationProgram, NavigationSource};
 #[cfg(test)]

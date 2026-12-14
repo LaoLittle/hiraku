@@ -1900,7 +1900,7 @@ write_cg(true)
 while true {
     let action = open_title()
     if action == "newGame" {
-        story.goto("entry.hks")
+        story.goto(@entry)
     }
 }
 "#;

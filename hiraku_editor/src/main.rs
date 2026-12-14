@@ -1,3 +1,5 @@
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;

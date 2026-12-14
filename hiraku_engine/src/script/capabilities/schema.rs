@@ -39,9 +39,6 @@ pub(crate) fn compile_story_bytecode_with_options(
             .collect::<Vec<_>>();
         render_diagnostics(&diagnostics, &sources, render_options)
     })?;
-    if program.module.is_some() {
-        return Err("a library module cannot be compiled as a standalone story entry".into());
-    }
     if !program.warnings.is_empty() {
         let diagnostics = program
             .warnings
@@ -80,32 +77,6 @@ pub(crate) fn engine_globals(settings: &UserSettings) -> BTreeMap<String, Value>
             ),
         ])),
     )])
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn apply_engine_globals(
-    globals: &BTreeMap<String, Value>,
-    settings: &mut UserSettings,
-) -> Result<(), String> {
-    let Some(Value::Map(fields)) = globals.get("settings") else {
-        return Err("engine global `settings` is missing or not a record".to_string());
-    };
-    settings.bgm_volume = setting_number(fields, "bgmVolume")?;
-    settings.voice_volume = setting_number(fields, "voiceVolume")?;
-    settings.sfx_volume = setting_number(fields, "sfxVolume")?;
-    Ok(())
-}
-
-#[cfg(test)]
-fn setting_number(fields: &BTreeMap<String, Value>, name: &str) -> Result<f32, String> {
-    let Some(Value::Number(value)) = fields.get(name) else {
-        return Err(format!("settings.{name} is missing or not a Number"));
-    };
-    if !value.is_finite() || !(0.0..=1.0).contains(value) {
-        return Err(format!("settings.{name} must be between 0 and 1"));
-    }
-    Ok(*value as f32)
 }
 
 #[hiraku_script::hks_module("display", effect = query)]

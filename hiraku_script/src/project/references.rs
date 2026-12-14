@@ -34,7 +34,6 @@ impl SourceExports {
 
 #[derive(Default)]
 pub struct SourceReferences {
-    pub imports: Vec<(String, bool)>,
     /// Static `@` module paths referenced anywhere in the file, with their anchor and trailing segments.
     pub module_refs: Vec<(crate::ast::ModuleAnchor, Vec<String>)>,
     /// Static `@` module arguments passed to terminal jump calls (`story.goto(@target)`,
@@ -57,9 +56,6 @@ impl SourceReferences {
         let mut walker = Walker { facts: Self::default(), scopes: vec![BTreeSet::new()], watched, interpolation_depth: 0, exhausted: false };
         for stmt in &program.statements {
             if let Some((name, _)) = crate::named::declaration(stmt) { walker.bind(name); }
-            if let Stmt::Import { path, wildcard, .. } = stmt {
-                walker.facts.imports.push((path.join("."), *wildcard));
-            }
         }
         for stmt in &program.statements { walker.statement(stmt); }
         if walker.exhausted { Err("string interpolation depth budget exceeded") } else { Ok(walker.facts) }
@@ -109,7 +105,6 @@ impl Walker<'_> {
 
     fn statement(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::Import { .. } => {}
             Stmt::Return { value, .. } => if let Some(value) = value { self.expr(value); },
             Stmt::Let { name, type_annotation, value, .. } => {
                 if let Some(ty) = type_annotation { self.ty(ty); }

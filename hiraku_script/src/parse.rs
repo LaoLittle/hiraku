@@ -77,15 +77,7 @@ pub(crate) fn parse_interpolation(source: &str, literal: Span) -> Result<Program
     for token in &mut tokens {
         token.span = literal;
     }
-    let program = Parser::new(tokens).parse_program()?;
-    if program.module.is_some() {
-        return Err(vec![ParseError {
-            kind: ParseErrorKind::Syntax,
-            message: "module declaration is not allowed inside an interpolation".into(),
-            span: literal,
-        }]);
-    }
-    Ok(program)
+    Parser::new(tokens).parse_program()
 }
 
 fn parse_program_with_template_expressions(
@@ -849,10 +841,10 @@ impl Parser {
         self.error_here(
             "`module` declarations have been removed; module names are derived from file and folder paths",
         );
-        let declaration = self.parse_module();
+        let span = self.skip_removed_dotted_header("module");
         Stmt::Expr(Expr {
             kind: ExprKind::Unit,
-            span: declaration.span,
+            span,
         })
     }
 
@@ -860,7 +852,11 @@ impl Parser {
         self.error_here(
             "`import` has been removed; bind a module with `let name = @module` or `let .{ member } = @module` instead",
         );
-        self.parse_import()
+        let span = self.skip_removed_dotted_header("import");
+        Stmt::Expr(Expr {
+            kind: ExprKind::Unit,
+            span,
+        })
     }
 
     fn parse_legacy_extend(&mut self) -> Stmt {
@@ -981,79 +977,28 @@ impl Parser {
         statement
     }
 
-    fn parse_module(&mut self) -> ModuleDeclaration {
+    fn skip_removed_dotted_header(&mut self, keyword: &str) -> Span {
         self.charge_syntax(1);
         let start = self.advance().span;
-        let mut name = String::new();
         let mut end = start;
         loop {
-            if let TokenKind::Ident(segment) = &self.current().kind {
-                name.push_str(segment);
+            if matches!(self.current().kind, TokenKind::Ident(_)) {
+                self.charge_syntax(1);
                 end = self.advance().span;
             } else {
-                self.error_here("expected an identifier in module name");
+                self.error_here(&format!("expected an identifier in {keyword} path"));
                 break;
             }
             if !self.at(TokenKind::Dot) {
                 break;
             }
             self.advance();
-            name.push('.');
-        }
-        if !matches!(
-            self.current().kind,
-            TokenKind::Newline | TokenKind::Semi | TokenKind::Eof
-        ) {
-            self.error_here("expected a newline or semicolon after module declaration");
-        }
-        ModuleDeclaration {
-            name,
-            span: Span::join(&start, &end),
-        }
-    }
-
-    fn parse_import(&mut self) -> Stmt {
-        let start = self.advance();
-        let mut path = Vec::new();
-        let mut wildcard = false;
-        let mut end = start.span;
-        loop {
-            match self.advance() {
-                Token {
-                    kind: TokenKind::Ident(name),
-                    span,
-                } => {
-                    self.charge_syntax(1);
-                    path.push(name);
-                    end = span;
-                }
-                token => {
-                    self.errors.push(ParseError {
-                        kind: ParseErrorKind::Syntax,
-                        message: "expected an identifier in import path".to_string(),
-                        span: token.span,
-                    });
-                    break;
-                }
-            }
-            if !self.at(TokenKind::Dot) {
-                break;
-            }
-            self.advance();
-            if self.at(TokenKind::Star) {
+            if keyword == "import" && self.at(TokenKind::Star) {
                 end = self.advance().span;
-                wildcard = true;
                 break;
             }
         }
-        if path.is_empty() {
-            self.error_here("import path cannot be empty");
-        }
-        Stmt::Import {
-            path,
-            wildcard,
-            span: Span::join(&start.span, &end),
-        }
+        Span::join(&start, &end)
     }
 
     fn parse_function(&mut self, exported: bool) -> Stmt {

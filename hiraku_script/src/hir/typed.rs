@@ -632,8 +632,6 @@ struct Lowerer<'hir, 'manifest> {
     enums: BTreeMap<String, Arc<Stmt>>,
     type_parameters: Vec<BTreeMap<String, ScriptType>>,
     type_expansions: Vec<String>,
-    named_imports: BTreeMap<String, String>,
-    wildcard_imports: Vec<String>,
     current_function: Option<HirFunctionId>,
     return_context: Vec<Option<ScriptType>>,
     refinements: Vec<BTreeMap<HirLocalId, ScriptType>>,
@@ -680,36 +678,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             ))
             .expect("normalized HIR symbols are unique")
         });
-        let mut named_imports = BTreeMap::new();
-        let mut wildcard_imports = Vec::new();
-        let mut import_errors = Vec::new();
-        for statement in &program.statements {
-            let Stmt::Import {
-                path,
-                wildcard,
-                span,
-            } = statement
-            else {
-                continue;
-            };
-            let qualified = path.join(".");
-            if *wildcard {
-                if !wildcard_imports.contains(&qualified) {
-                    wildcard_imports.push(qualified);
-                }
-            } else if let Some(local) = path.last() {
-                if let Some(existing) = named_imports.insert(local.clone(), qualified.clone())
-                    && existing != qualified
-                {
-                    import_errors.push(LoweringError {
-                        message: format!(
-                            "imported name `{local}` refers to both `{existing}` and `{qualified}`"
-                        ),
-                        span: *span,
-                    });
-                }
-            }
-        }
         let mut native_enum_schemas = BTreeMap::new();
         if let Some(manifest) = manifest {
             manifest.visit_enum_schemas(|ty| {
@@ -769,12 +737,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             enums: BTreeMap::new(),
             type_parameters: Vec::new(),
             type_expansions: Vec::new(),
-            named_imports,
-            wildcard_imports,
             current_function: None,
             return_context: Vec::new(),
             refinements: Vec::new(),
-            errors: import_errors,
+            errors: Vec::new(),
             numeric_hints: BTreeSet::new(),
             inferred_numeric: BTreeSet::new(),
             immutable_any_types: BTreeMap::new(),
@@ -810,7 +776,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 !matches!(
                     statement,
                     Stmt::Enum { .. }
-                        | Stmt::Import { .. }
                         | Stmt::TypeAlias { .. }
                         | Stmt::Struct { .. }
                         | Stmt::Function { .. }
@@ -941,7 +906,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .expect("native enum name");
                 if let Some(declaration) = self.external_types.get(name) {
                     self.errors.push(LoweringError {
-                        message: format!("type `{name}` conflicts with a native enum; use a distinct name or module namespace"),
+                        message: format!("type `{name}` conflicts with a native enum; use a distinct name"),
                         span: statement_span(declaration),
                     });
                 }
@@ -1653,10 +1618,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     self.check_assignment(&expected, &actual, *span);
                 }
                 (HirStmtKind::Return(value), *span)
-            }
-            Stmt::Import { span, .. } => {
-                self.error("imports are only allowed at module scope", *span);
-                return None;
             }
             Stmt::LetDestructure { span, .. } => {
                 self.error(
@@ -5203,8 +5164,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 span,
             );
         }
-        let imported = self.imported_name(name, span);
-        let symbol = self.symbol(&imported);
         if let Some(global) = self.global_names.get(&symbol).copied() {
             return self.alloc_typed_expression(
                 HirExprKind::Global(global),
@@ -5212,18 +5171,10 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 span,
             );
         }
-        if let Some(builtin) = self
-            .manifest
-            .and_then(|manifest| manifest.resolve(&imported))
-        {
-            self.check_literal_reference(builtin, span);
-            let ty = self.native_callable_type(builtin);
-            return self.alloc_expression(HirExprKind::Builtin(builtin), ty, span);
-        }
         if !self.external_functions.contains_key(&symbol) {
             self.error(
                 format!(
-                    "unknown identifier `{name}`; declare it or import its definition before use"
+                    "unknown identifier `{name}`; declare it or bind its module with `@` before use"
                 ),
                 span,
             );
@@ -5444,8 +5395,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             if let Some(builtin) = self.manifest.and_then(|manifest| manifest.resolve(name)) {
                 return ResolvedFunction::Builtin(builtin);
             }
-            let imported = self.imported_name(name, callee.span);
-            return ResolvedFunction::External(self.symbol(&imported));
+            return ResolvedFunction::External(symbol);
         }
         if let ExprKind::Symbol(name) = &callee.kind
             && let Some(member) = self
@@ -5518,36 +5468,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 .map_or(ScriptType::Any, |signature| signature.result.clone()),
             ResolvedFunction::Dynamic => ScriptType::Any,
         }
-    }
-
-    fn imported_name(&mut self, name: &str, span: Span) -> String {
-        if let Some(imported) = self.named_imports.get(name) {
-            return imported.clone();
-        }
-        let mut found = None;
-        let mut ambiguous = false;
-        for namespace in &self.wildcard_imports {
-            let qualified = format!("{namespace}.{name}");
-            let symbol = self.symbols.get(&qualified);
-            if self
-                .manifest
-                .is_some_and(|manifest| manifest.resolve(&qualified).is_some())
-                || symbol.is_some_and(|symbol| {
-                    self.external_functions.contains_key(&symbol)
-                        || self.global_names.contains_key(&symbol)
-                })
-            {
-                ambiguous |= found.is_some();
-                found = Some(qualified);
-            }
-        }
-        if ambiguous {
-            self.error(
-                format!("ambiguous imported name `{name}`; qualify its module"),
-                span,
-            );
-        }
-        found.unwrap_or_else(|| name.to_owned())
     }
 
     fn generic_signature(
@@ -6964,8 +6884,7 @@ fn source_end(program: &Program) -> usize {
 
 fn statement_span(statement: &Stmt) -> Span {
     match statement {
-        Stmt::Return { span, .. } => *span,
-        Stmt::Import { span, .. }
+        Stmt::Return { span, .. }
         | Stmt::TypeAlias { span, .. }
         | Stmt::Struct { span, .. }
         | Stmt::Enum { span, .. }

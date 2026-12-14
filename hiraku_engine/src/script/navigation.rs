@@ -111,12 +111,11 @@ impl NavigationRequest {
     pub(crate) fn from_goto_call(call: &BuiltinCall) -> Result<Self, NativeError> {
         if !(1..=2).contains(&call.arguments.len()) {
             return Err(NativeError::message(
-                "story.goto expects a path and optional options record",
+                "story.goto expects a Module target and optional options record",
             ));
         }
         let path = match &call.arguments[0].value {
             Value::Module(module) => module_name_to_path(module),
-            Value::String(path) => path.clone(),
             _ => {
                 return Err(NativeError::TypeMismatch("Module"));
             }

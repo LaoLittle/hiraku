@@ -90,11 +90,6 @@ pub enum Stmt {
         methods: Vec<Stmt>,
         span: Span,
     },
-    Import {
-        path: Vec<String>,
-        wildcard: bool,
-        span: Span,
-    },
     /// A nominal record declaration; unlike a transparent type alias its
     /// identity is the declaring module and name.
     Enum {

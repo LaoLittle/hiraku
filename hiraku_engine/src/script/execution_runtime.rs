@@ -261,23 +261,6 @@ impl ExecutionRuntime {
             state.callers.iter().filter(|(_, vm)| matches!(vm.status(), VmStatus::Ready)).count())
     }
 
-    /// Narrative owning the main input boundary, independent of the helper
-    /// that implements it. A saved Ready caller is a story.call; ordinary HKS
-    /// calls suspend WaitingForHost and must not change the walkthrough path.
-    #[cfg(test)]
-    pub(crate) fn narrative_path(&self) -> Option<&str> {
-        let state = self.executions.get(&ExecutionId::MAIN)?;
-        let Some(caller) = state.callers.iter().rposition(|(_, vm)| matches!(vm.status(), VmStatus::Ready)) else {
-            return self.entry_path();
-        };
-        let depth = caller + 1;
-        let module = match &state.initializer {
-            Some((_, owner, at, _)) if *at == depth => *owner,
-            _ => state.callers.get(depth).map_or(state.module, |(module, _)| *module),
-        };
-        self.program.modules[module.0 as usize].bytecode.debug.source.as_ref().map(|s| s.path.as_str())
-    }
-
     fn is_user_story_module(&self, module: hiraku_script::ModuleId) -> bool {
         let module = &self.program.modules[module.0 as usize];
         !module

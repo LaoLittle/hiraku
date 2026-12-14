@@ -35,7 +35,6 @@ futures-lite = "2.6.1"
 prost = "0.14.4"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.20"
-rustc-hash = "2.1.3"
 bumpalo = "3.20.3"
 uuid = "1.26.0"
 
@@ -95,10 +94,6 @@ features = ["3d", "audio", "ui", "vorbis", "jpeg"]
 [workspace.dependencies.time]
 version = "0.3"
 features = ["wasm-bindgen"]
-
-[workspace.dependencies.rand_pcg]
-version = "0.10"
-default-features = false
 
 [workspace.dependencies.crossbeam-channel]
 version = "0.5"

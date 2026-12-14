@@ -123,27 +123,6 @@ impl UiContext {
         );
     }
 
-    #[cfg(test)]
-    pub(crate) fn expand(&self, input: &str) -> Result<String, UiContextError> {
-        let mut output = String::new();
-        let mut rest = input;
-        while let Some(start) = rest.find("${") {
-            output.push_str(&rest[..start]);
-            let after = &rest[start + 2..];
-            let end = after.find('}').ok_or_else(|| {
-                UiContextError::Template(format!("unterminated story binding in `{input}`"))
-            })?;
-            let key = &after[..end];
-            let value = self.story_value(key).ok_or_else(|| {
-                UiContextError::Template(format!("unknown story binding `{key}`"))
-            })?;
-            output.push_str(&display_value(value)?);
-            rest = &after[end + 1..];
-        }
-        output.push_str(rest);
-        Ok(output)
-    }
-
     /// Expands values captured from the story while preserving unknown paths
     /// for the ECS-owned live signal resolver.
     pub(crate) fn expand_binding(&self, input: &str) -> Result<String, UiContextError> {

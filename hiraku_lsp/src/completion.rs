@@ -6,7 +6,7 @@
 //! supply their own public API catalogue; there is no engine dependency here.
 use hiraku_script::{
     Stmt,
-    cst::{SyntaxKind, SyntaxToken, SyntaxTree},
+    cst::{SyntaxToken, SyntaxTree},
     lex::{LiteralKind, TokenKind},
     span::Span,
 };
@@ -23,7 +23,8 @@ pub enum CompletionKind {
 }
 
 /// A public project or host symbol. Qualified names such as `ui.open` produce
-/// member completions after `ui.` and unqualified ones after `import ui.*`.
+/// member completions after `ui.` or `@module.` and unqualified ones via
+/// `let .{ member } = @module`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionSymbol {
     pub name: String,
@@ -56,7 +57,6 @@ pub fn exported_symbols_for_module(module: Option<&str>, source: &str) -> Vec<Co
     let Some(ast) = &tree.ast else {
         return Vec::new();
     };
-    let module_prefix = module.or_else(|| ast.module.as_ref().map(|m| m.name.as_str()));
     ast.statements
         .iter()
         .filter_map(|statement| {
@@ -103,7 +103,7 @@ pub fn exported_symbols_for_module(module: Option<&str>, source: &str) -> Vec<Co
                 .collect::<Vec<_>>()
                 .join(" ");
             Some(CompletionSymbol {
-                name: module_prefix.map_or_else(
+                name: module.map_or_else(
                     || name.clone(),
                     |prefix| format!("{prefix}.{name}"),
                 ),
@@ -144,7 +144,57 @@ pub fn complete_tree(
         .filter(|token| !trivia(token.kind))
         .collect();
     let before = tokens.partition_point(|token| token.span.end <= replacement.start);
-    let qualifier = qualifier(tree, &tokens, before);
+    let bindings = module_bindings(tree, &tokens, byte_offset);
+
+    if let Some(at_path) = at_module_prefix(tree, &tokens, before) {
+        let mut candidates = BTreeMap::new();
+        if at_path.is_empty() {
+            for anchor in ["root", "super"] {
+                add(
+                    &mut candidates,
+                    anchor,
+                    CompletionKind::Keyword,
+                    "module anchor",
+                    prefix,
+                    replacement,
+                );
+            }
+            for symbol in symbols {
+                if symbol.name.contains('.') {
+                    add_path(&mut candidates, &symbol.name, symbol, prefix, replacement);
+                }
+            }
+        } else if at_path == "root" || at_path == "super" {
+            for symbol in symbols {
+                if symbol.name.contains('.') {
+                    add_path(&mut candidates, &symbol.name, symbol, prefix, replacement);
+                }
+            }
+        } else {
+            let normalized = at_path
+                .strip_prefix("root.")
+                .or_else(|| at_path.strip_prefix("super."))
+                .unwrap_or(&at_path);
+            let dot_prefix = format!("{normalized}.");
+            for symbol in symbols {
+                if let Some(rest) = symbol.name.strip_prefix(&dot_prefix) {
+                    add_path(&mut candidates, rest, symbol, prefix, replacement);
+                }
+            }
+        }
+        return candidates.into_values().collect();
+    }
+
+    let qualifier = qualifier(tree, &tokens, before).map(|q| {
+        if let Some((first, rest)) = q.split_once('.') {
+            if let Some(target) = bindings.aliases.get(first) {
+                return format!("{target}.{rest}");
+            }
+        } else if let Some(target) = bindings.aliases.get(&q) {
+            return target.clone();
+        }
+        q
+    });
     // A leading-dot expression needs a contextual receiver type. Do not offer
     // arbitrary root functions as enum variants or static methods.
     if qualifier.as_deref() == Some("") {
@@ -157,7 +207,6 @@ pub fn complete_tree(
     {
         return Vec::new();
     }
-    let imports = imports(tree, &tokens, byte_offset);
     let mut candidates = BTreeMap::new();
     for symbol in symbols {
         if let Some(qualifier) = &qualifier {
@@ -166,14 +215,33 @@ pub fn complete_tree(
             }
         } else {
             add_path(&mut candidates, &symbol.name, symbol, prefix, replacement);
-            for import in &imports {
-                if let Some(name) = import.expose(&symbol.name) {
-                    add_path(&mut candidates, name, symbol, prefix, replacement);
+            for (local_name, target_mod) in &bindings.destructured {
+                if symbol.name == format!("{target_mod}.{local_name}") {
+                    add(
+                        &mut candidates,
+                        local_name,
+                        symbol.kind,
+                        &symbol.detail,
+                        prefix,
+                        replacement,
+                    );
                 }
             }
         }
     }
     if qualifier.is_none() {
+        for (local_name, target_mod) in &bindings.destructured {
+            if !candidates.contains_key(local_name) {
+                add(
+                    &mut candidates,
+                    local_name,
+                    CompletionKind::Variable,
+                    &format!("from @{target_mod}"),
+                    prefix,
+                    replacement,
+                );
+            }
+        }
         for keyword in KEYWORDS {
             add(
                 &mut candidates,
@@ -365,57 +433,139 @@ fn add(
     }
 }
 
-struct Import {
-    path: String,
-    wildcard: bool,
+fn at_module_prefix(
+    tree: &SyntaxTree,
+    tokens: &[&SyntaxToken],
+    before: usize,
+) -> Option<String> {
+    if before == 0 {
+        return None;
+    }
+    if tokens[before - 1].kind == TokenKind::At {
+        return Some(String::new());
+    }
+    if tokens[before - 1].kind != TokenKind::Dot {
+        return None;
+    }
+    let mut i = before;
+    let mut segments = Vec::new();
+    loop {
+        i -= 1; // dot
+        if i == 0 || tokens[i - 1].kind != TokenKind::Ident {
+            return None;
+        }
+        i -= 1;
+        segments.push(tree.token_text(tokens[i]));
+        if i > 0 && tokens[i - 1].kind == TokenKind::At {
+            segments.reverse();
+            return Some(segments.join("."));
+        }
+        if i == 0 || tokens[i - 1].kind != TokenKind::Dot {
+            return None;
+        }
+    }
 }
-impl Import {
-    fn expose<'a>(&self, symbol: &'a str) -> Option<&'a str> {
-        if self.wildcard {
-            symbol.strip_prefix(&format!("{}.", self.path))
-        } else if self.path == symbol {
-            symbol.rsplit('.').next()
+
+#[derive(Default)]
+struct ModuleBindings {
+    aliases: BTreeMap<String, String>,
+    destructured: Vec<(String, String)>,
+}
+
+fn parse_at_path_tokens(
+    tree: &SyntaxTree,
+    tokens: &[&SyntaxToken],
+    at_idx: usize,
+) -> Option<String> {
+    if tokens.get(at_idx)?.kind != TokenKind::At {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut i = at_idx + 1;
+    while i < tokens.len() && tokens[i].kind == TokenKind::Ident {
+        segments.push(tree.token_text(tokens[i]));
+        if i + 1 < tokens.len()
+            && tokens[i + 1].kind == TokenKind::Dot
+            && !tree.source[tokens[i].span.end..tokens[i + 1].span.start].contains('\n')
+        {
+            i += 2;
         } else {
-            None
+            break;
         }
     }
+    if segments.is_empty() {
+        return None;
+    }
+    let raw = segments.join(".");
+    Some(
+        raw.strip_prefix("root.")
+            .or_else(|| raw.strip_prefix("super."))
+            .unwrap_or(&raw)
+            .to_owned(),
+    )
 }
-fn imports(tree: &SyntaxTree, tokens: &[&SyntaxToken], cursor: usize) -> Vec<Import> {
-    let mut result = Vec::new();
-    for (i, token) in tokens.iter().enumerate() {
-        if tree.token_text(token) != "import" {
-            continue;
+
+fn module_bindings(tree: &SyntaxTree, tokens: &[&SyntaxToken], cursor: usize) -> ModuleBindings {
+    let mut out = ModuleBindings::default();
+    let mut scopes = vec![(0usize, tree.source.len())];
+    let mut stack = vec![0usize];
+    let mut token_scope = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        token_scope.push(*stack.last().expect("root scope"));
+        if token.kind == TokenKind::OpenBrace {
+            let id = scopes.len();
+            scopes.push((token.span.end, tree.source.len()));
+            stack.push(id);
+        } else if token.kind == TokenKind::CloseBrace && stack.len() > 1 {
+            let id = stack.pop().expect("nested scope");
+            scopes[id].1 = token.span.start;
         }
-        if tree.nodes.iter().any(|node| {
-            node.kind == SyntaxKind::Braces
-                && node.span.start < token.span.start
-                && token.span.end <= node.span.end
-                && !(node.span.start < cursor && cursor <= node.span.end)
-        }) {
-            continue;
-        }
-        let mut path = String::new();
-        let mut wildcard = false;
-        for token in &tokens[i + 1..] {
-            if tree.source[tokens[i].span.end..token.span.start].contains('\n') {
-                break;
-            }
-            match token.kind {
-                TokenKind::Ident => path.push_str(tree.token_text(token)),
-                TokenKind::Dot => path.push('.'),
-                TokenKind::Star => {
-                    wildcard = true;
-                    break;
-                }
-                _ => break,
-            }
-        }
-        result.push(Import {
-            path: path.trim_end_matches('.').into(),
-            wildcard,
-        });
     }
-    result
+    let mut i = 0;
+    while i < tokens.len() {
+        let (s_start, s_end) = scopes[token_scope[i]];
+        let in_scope = s_start <= cursor && cursor <= s_end && tokens[i].span.start < cursor;
+        if in_scope && tree.token_text(tokens[i]) == "let" {
+            // Pattern 1: `let alias = @mod.path`
+            if i + 3 < tokens.len()
+                && tokens[i + 1].kind == TokenKind::Ident
+                && tokens[i + 2].kind == TokenKind::Eq
+                && tokens[i + 3].kind == TokenKind::At
+            {
+                let alias = tree.token_text(tokens[i + 1]).to_owned();
+                if let Some(mod_path) = parse_at_path_tokens(tree, tokens, i + 3) {
+                    out.aliases.insert(alias, mod_path);
+                }
+            }
+            // Pattern 2: `let .{ a, b } = @mod.path`
+            else if i + 3 < tokens.len()
+                && tokens[i + 1].kind == TokenKind::Dot
+                && tokens[i + 2].kind == TokenKind::OpenBrace
+            {
+                let mut names = Vec::new();
+                let mut j = i + 3;
+                while j < tokens.len() && tokens[j].kind != TokenKind::CloseBrace {
+                    if tokens[j].kind == TokenKind::Ident {
+                        names.push(tree.token_text(tokens[j]).to_owned());
+                    }
+                    j += 1;
+                }
+                if j + 2 < tokens.len()
+                    && tokens[j].kind == TokenKind::CloseBrace
+                    && tokens[j + 1].kind == TokenKind::Eq
+                    && tokens[j + 2].kind == TokenKind::At
+                    && tokens[j + 2].span.start < cursor
+                    && let Some(mod_path) = parse_at_path_tokens(tree, tokens, j + 2)
+                {
+                    for n in names {
+                        out.destructured.push((n, mod_path.clone()));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 fn declaration_kind(keyword: &str) -> Option<CompletionKind> {
@@ -761,5 +911,45 @@ mod tests {
         let symbols =
             exported_symbols_for_module(Some("trial.helpers"), "global fn answer() { 42 }");
         assert_eq!(symbols[0].name, "trial.helpers.answer");
+    }
+
+    #[test]
+    fn completes_at_module_paths_and_first_class_module_bindings() {
+        let mut symbols = exported_symbols_for_module(
+            Some("trial.helpers"),
+            "global fn answer() -> Int { 42 }\nglobal let limit: Int = 3",
+        );
+        symbols.extend(api());
+
+        let at_root = {
+            let src = "story.goto(@|)";
+            let cur = src.find('|').unwrap();
+            complete(&src.replacen('|', "", 1), cur, &symbols)
+        };
+        let root_labels = names(&at_root);
+        assert!(root_labels.contains(&"root"));
+        assert!(root_labels.contains(&"super"));
+        assert!(root_labels.contains(&"trial"));
+
+        let at_sub = {
+            let src = "story.goto(@trial.|)";
+            let cur = src.find('|').unwrap();
+            complete(&src.replacen('|', "", 1), cur, &symbols)
+        };
+        assert_eq!(names(&at_sub), ["helpers"]);
+
+        let via_alias = {
+            let src = "let h = @trial.helpers\nh.|";
+            let cur = src.find('|').unwrap();
+            complete(&src.replacen('|', "", 1), cur, &symbols)
+        };
+        assert_eq!(names(&via_alias), ["answer", "limit"]);
+
+        let via_destructure = {
+            let src = "let .{ answer } = @trial.helpers\nans|";
+            let cur = src.find('|').unwrap();
+            complete(&src.replacen('|', "", 1), cur, &symbols)
+        };
+        assert!(names(&via_destructure).contains(&"answer"));
     }
 }

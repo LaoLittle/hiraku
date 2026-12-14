@@ -25,27 +25,14 @@ thread_local! {
     static ALLOCATIONS: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
 }
 
-/// Process-wide live and peak heap bytes of the test binary. Cheap relaxed
-/// counters: approximate under races, exact for single-threaded phases.
-static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Live heap bytes now and the peak since the last call; resets the peak.
-pub(crate) fn take_heap() -> (usize, usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let live = LIVE.load(Relaxed);
-    (live, PEAK.swap(live, Relaxed).max(live))
-}
-
-fn grow(size: usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let live = LIVE.fetch_add(size, Relaxed) + size;
-    PEAK.fetch_max(live, Relaxed);
-}
+static MEASURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct CountingAllocator;
 
 fn record_allocation(size: usize) {
+    if !MEASURING.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let _ = ALLOCATIONS.try_with(|counter| {
         if let Some((calls, bytes)) = counter.get() {
             counter.set(Some((calls + 1, bytes + size as u64)));
@@ -59,7 +46,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
             record_allocation(layout.size());
-            grow(layout.size());
         }
         pointer
     }
@@ -68,7 +54,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
             record_allocation(layout.size());
-            grow(layout.size());
         }
         pointer
     }
@@ -77,15 +62,12 @@ unsafe impl GlobalAlloc for CountingAllocator {
         let pointer = unsafe { System.realloc(pointer, layout, new_size) };
         if !pointer.is_null() {
             record_allocation(new_size);
-            LIVE.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
-            grow(new_size);
         }
         pointer
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         unsafe { System.dealloc(pointer, layout) };
-        LIVE.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -96,6 +78,7 @@ struct AllocationScope;
 
 impl Drop for AllocationScope {
     fn drop(&mut self) {
+        MEASURING.store(false, std::sync::atomic::Ordering::Relaxed);
         ALLOCATIONS.with(|counter| counter.set(None));
     }
 }
@@ -105,6 +88,7 @@ fn measure<T>(run: impl FnOnce() -> T) -> (T, Duration, u64, u64) {
         assert!(counter.get().is_none(), "measurements cannot nest");
         counter.set(Some((0, 0)));
     });
+    MEASURING.store(true, std::sync::atomic::Ordering::Relaxed);
     let scope = AllocationScope;
     let started = Instant::now();
     let value = run();
@@ -214,7 +198,6 @@ const SAVE_PAGE: &str = r#"fn slot(key: String) -> UiNode {
         button { text("Save") }.onClick { storage.save(key) }
     }
 }
-@ui
 global fn main(args: .{}) -> UiNode {
     canvas {
         var index = 0

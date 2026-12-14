@@ -3687,79 +3687,75 @@ fn find_bound_actor_var_in_project(project: &EditorProject, character_id: &str) 
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ParsedImport {
-    Wildcard {
-        module: String,
+enum ParsedModuleBinding {
+    Alias {
+        alias: String,
+        target_suffix: String,
     },
-    Symbol {
-        module: String,
-        symbol: String,
-        alias: Option<String>,
+    Destructure {
+        names: Vec<String>,
+        target_suffix: String,
     },
 }
 
-fn parse_module_declaration(source: &str) -> Option<String> {
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("module ") {
-            let mod_name = rest
-                .split("//")
-                .next()
-                .unwrap_or(rest)
-                .trim()
-                .trim_end_matches(';');
-            if !mod_name.is_empty() {
-                return Some(mod_name.to_string());
-            }
-        }
-    }
-    None
+fn normalize_at_binding_suffix(rhs: &str) -> Option<String> {
+    let at_rest = rhs.trim().strip_prefix('@')?;
+    let cleaned = at_rest
+        .split("//")
+        .next()
+        .unwrap_or(at_rest)
+        .trim()
+        .trim_end_matches(';');
+    let stripped = cleaned
+        .strip_prefix("root.")
+        .or_else(|| cleaned.strip_prefix("super."))
+        .unwrap_or(cleaned);
+    (!stripped.is_empty()).then(|| stripped.to_owned())
 }
 
-fn parse_imports(source: &str) -> Vec<ParsedImport> {
+fn parse_module_bindings(source: &str) -> Vec<ParsedModuleBinding> {
     let mut out = Vec::new();
     for line in source.lines() {
         let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("import ") else {
+        let Some(rest) = trimmed.strip_prefix("let ") else {
             continue;
         };
-        let cleaned = rest
-            .split("//")
-            .next()
-            .unwrap_or(rest)
-            .trim()
-            .trim_end_matches(';');
-        if let Some(module) = cleaned.strip_suffix(".*") {
-            let module = module.trim();
-            if !module.is_empty() {
-                out.push(ParsedImport::Wildcard {
-                    module: module.to_string(),
+        let Some((lhs, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        let Some(target_suffix) = normalize_at_binding_suffix(rhs) else {
+            continue;
+        };
+        let lhs = lhs.trim();
+        if let Some(inner) = lhs.strip_prefix(".{").and_then(|s| s.strip_suffix('}')) {
+            let names: Vec<String> = inner
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !names.is_empty() {
+                out.push(ParsedModuleBinding::Destructure {
+                    names,
+                    target_suffix,
                 });
             }
-            continue;
-        }
-        let (path_part, alias) = match cleaned.split_once(" as ") {
-            Some((lhs, rhs)) => {
-                let a = rhs.trim();
-                (lhs.trim(), (!a.is_empty()).then(|| a.to_string()))
-            }
-            None => (cleaned, None),
-        };
-        if let Some((module, symbol)) = path_part.rsplit_once('.')
-            && !module.is_empty()
-            && !symbol.is_empty()
+        } else if !lhs.is_empty()
+            && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
-            out.push(ParsedImport::Symbol {
-                module: module.to_string(),
-                symbol: symbol.to_string(),
-                alias,
+            out.push(ParsedModuleBinding::Alias {
+                alias: lhs.to_owned(),
+                target_suffix,
             });
         }
     }
     out
+}
+
+fn module_matches_suffix(path: &str, suffix: &str) -> bool {
+    let Ok(canonical) = hiraku_script::project::canonical_module_name(path) else {
+        return false;
+    };
+    canonical == suffix || canonical.ends_with(&format!(".{suffix}"))
 }
 
 fn match_char_binding_line(line: &str, character_id: &str, exported_only: bool) -> Option<String> {
@@ -3767,8 +3763,6 @@ fn match_char_binding_line(line: &str, character_id: &str, exported_only: bool) 
     let rest = trimmed
         .strip_prefix("global let ")
         .or_else(|| trimmed.strip_prefix("global var "))
-        .or_else(|| trimmed.strip_prefix("export let "))
-        .or_else(|| trimmed.strip_prefix("export var "))
         .or_else(|| (!exported_only).then(|| trimmed.strip_prefix("let ")).flatten())
         .or_else(|| (!exported_only).then(|| trimmed.strip_prefix("var ")).flatten())?;
     let (lhs, rhs) = rest.split_once('=')?;
@@ -3806,28 +3800,32 @@ pub fn find_bound_actor_var_in_sources<'a>(
     let docs: Vec<(&str, &str)> = project_sources.into_iter().collect();
 
     if let Some(src) = active_source {
-        let imports = parse_imports(src);
-        if !imports.is_empty() {
-            for &(_path, doc_src) in &docs {
-                let Some(mod_name) = parse_module_declaration(doc_src) else {
-                    continue;
-                };
-                for imp in &imports {
-                    match imp {
-                        ParsedImport::Wildcard { module } if module == &mod_name => {
-                            if let Some(var) = find_bound_actor_var(doc_src, character_id) {
-                                return Some(var);
+        let bindings = parse_module_bindings(src);
+        if !bindings.is_empty() {
+            for &(path, doc_src) in &docs {
+                for binding in &bindings {
+                    match binding {
+                        ParsedModuleBinding::Destructure {
+                            names,
+                            target_suffix,
+                        } if module_matches_suffix(path, target_suffix) => {
+                            for line in doc_src.lines() {
+                                if let Some(var) = match_char_binding_line(line, character_id, true)
+                                    && names.iter().any(|n| n == &var)
+                                {
+                                    return Some(var);
+                                }
                             }
                         }
-                        ParsedImport::Symbol {
-                            module,
-                            symbol,
+                        ParsedModuleBinding::Alias {
                             alias,
-                        } if module == &mod_name => {
-                            if let Some(var) = find_bound_actor_var(doc_src, character_id)
-                                && &var == symbol
-                            {
-                                return Some(alias.clone().unwrap_or(var));
+                            target_suffix,
+                        } if module_matches_suffix(path, target_suffix) => {
+                            for line in doc_src.lines() {
+                                if let Some(var) = match_char_binding_line(line, character_id, true)
+                                {
+                                    return Some(format!("{alias}.{var}"));
+                                }
                             }
                         }
                         _ => {}
@@ -3857,15 +3855,6 @@ pub fn find_bound_actor_var(script_source: &str, character_id: &str) -> Option<S
         }
     }
     None
-}
-
-/// Generates a clean HKS statement for showing a character with the selected pose stack.
-pub fn format_character_hks_snippet(
-    character_id: &str,
-    bound_var: Option<&str>,
-    poses: &[String],
-) -> String {
-    format_character_hks_chain(character_id, bound_var, poses, HksChainOptions::default())
 }
 
 /// Generates a full fluent HKS chain with optional `.at(...)`, `.scale(...)`, and `.show()`.
@@ -4102,14 +4091,15 @@ bg("bg/room").show()
         assert_eq!(find_bound_actor_var(script, "actor_b"), None);
 
         assert_eq!(
-            format_character_hks_snippet("actor_a", Some("speaker"), &[]),
+            format_character_hks_chain("actor_a", Some("speaker"), &[], HksChainOptions::default()),
             "speaker.show()"
         );
         assert_eq!(
-            format_character_hks_snippet(
+            format_character_hks_chain(
                 "actor_a",
                 Some("speaker"),
-                &["Smile".into(), "ArmR2".into()]
+                &["Smile".into(), "ArmR2".into()],
+                HksChainOptions::default(),
             ),
             r#"speaker.pose("Smile").pose("ArmR2").show()"#
         );
@@ -4127,7 +4117,12 @@ bg("bg/room").show()
             r#"speaker.pose("Smile").at(.left).scale(0.75)"#
         );
         assert_eq!(
-            format_character_hks_snippet("actor_b", None, &["Default".into()]),
+            format_character_hks_chain(
+                "actor_b",
+                None,
+                &["Default".into()],
+                HksChainOptions::default(),
+            ),
             r#"char("actor_b").pose("Default").show()"#
         );
         assert_eq!(
@@ -4141,29 +4136,28 @@ bg("bg/room").show()
     }
 
     #[test]
-    fn cross_module_actor_var_discovery_supports_imports_aliases_and_globals() {
+    fn cross_module_actor_var_discovery_supports_first_class_modules_and_globals() {
         let cast_module = r#"
-module cast
-
 global let protagonist = char("actor_a")
-let sidekick = char("actor_b")
+global let sidekick = char("actor_b")
+let private_helper = char("actor_d")
 "#;
         let unrelated_script = r#"
 let private_npc = char("actor_c")
 "#;
-        let active_wildcard = r#"
-import cast.*
+        let active_destructure = r#"
+let .{ protagonist, sidekick } = @cast
 
 bg("bg/room").show()
 "#;
         let active_alias = r#"
-import cast.sidekick as ally
+let cast = @scripts.cast
 "#;
         let active_local_override = r#"
-import cast.*
+let .{ protagonist } = @cast
 let custom_ref = char("actor_a")
 "#;
-        let active_no_import = r#"
+        let active_no_binding = r#"
 bg("bg/room").show()
 "#;
 
@@ -4173,19 +4167,19 @@ bg("bg/room").show()
         ];
 
         assert_eq!(
-            find_bound_actor_var_in_sources(Some(active_wildcard), project_docs, "actor_a")
+            find_bound_actor_var_in_sources(Some(active_destructure), project_docs, "actor_a")
                 .as_deref(),
             Some("protagonist")
         );
         assert_eq!(
-            find_bound_actor_var_in_sources(Some(active_wildcard), project_docs, "actor_b")
+            find_bound_actor_var_in_sources(Some(active_destructure), project_docs, "actor_b")
                 .as_deref(),
             Some("sidekick")
         );
         assert_eq!(
             find_bound_actor_var_in_sources(Some(active_alias), project_docs, "actor_b")
                 .as_deref(),
-            Some("ally")
+            Some("cast.sidekick")
         );
         assert_eq!(
             find_bound_actor_var_in_sources(Some(active_local_override), project_docs, "actor_a")
@@ -4193,12 +4187,16 @@ bg("bg/room").show()
             Some("custom_ref")
         );
         assert_eq!(
-            find_bound_actor_var_in_sources(Some(active_no_import), project_docs, "actor_a")
+            find_bound_actor_var_in_sources(Some(active_no_binding), project_docs, "actor_a")
                 .as_deref(),
             Some("protagonist")
         );
         assert_eq!(
-            find_bound_actor_var_in_sources(Some(active_no_import), project_docs, "actor_c"),
+            find_bound_actor_var_in_sources(Some(active_no_binding), project_docs, "actor_c"),
+            None
+        );
+        assert_eq!(
+            find_bound_actor_var_in_sources(Some(active_destructure), project_docs, "actor_d"),
             None
         );
     }

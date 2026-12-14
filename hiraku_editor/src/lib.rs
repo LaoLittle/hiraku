@@ -54,16 +54,6 @@ use crate::ui::{
 pub const HUB_WINDOW_SIZE: (u32, u32) = (980, 640);
 pub const WORKBENCH_WINDOW_SIZE: (u32, u32) = (1540, 920);
 
-/// Returns the default bundled demo project path when available in a source checkout.
-pub fn default_demo_project_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo_project")
-}
-
-/// Builds the configured Bevy `App` for `hiraku_editor` pointing directly at `project_root`.
-pub fn build_editor_app(project_root: PathBuf) -> App {
-    build_editor_app_with_script(Some(project_root), None)
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct EditorLaunchOptions {
     pub project_root: Option<PathBuf>,
@@ -77,18 +67,6 @@ pub struct EditorLaunchOptions {
 /// - When `project_root` is `None`, launches into the Unity Hub-style **Hiraku Hub** Start Screen.
 /// - When `project_root` is `Some(dir)`, opens that project directly in the Editor Workbench
 ///   and registers it in `hub.hson`.
-pub fn build_editor_app_with_script(
-    project_root: Option<PathBuf>,
-    initial_script: Option<String>,
-) -> App {
-    build_editor_app_with_options(EditorLaunchOptions {
-        project_root,
-        initial_script,
-        headless: false,
-        automation_socket: None,
-    })
-}
-
 pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
     #[cfg(target_arch = "wasm32")]
     console_error_panic_hook::set_once();
@@ -352,21 +330,6 @@ fn remap_generic_fonts_for_web(
             }
         }
     }
-}
-
-pub fn run_editor(project_root: PathBuf) -> AppExit {
-    build_editor_app(project_root).run()
-}
-
-pub fn run_editor_hub() -> AppExit {
-    build_editor_app_with_script(None, None).run()
-}
-
-pub fn run_editor_with_script(
-    project_root: Option<PathBuf>,
-    initial_script: Option<String>,
-) -> AppExit {
-    build_editor_app_with_script(project_root, initial_script).run()
 }
 
 pub fn run_editor_with_options(opts: EditorLaunchOptions) -> AppExit {

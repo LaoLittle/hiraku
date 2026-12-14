@@ -1,3 +1,4 @@
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 //! Native multi-window management built on Bevy 0.20's multi-`Window` + `UiTargetCamera` pipeline.
 //!
 //! Supports:
@@ -144,10 +145,6 @@ impl MultiWindowManager {
 
     pub fn window_entity(&self, panel: DetachablePanel) -> Option<Entity> {
         self.detached.get(&panel).map(|info| info.window)
-    }
-
-    pub fn camera_entity(&self, panel: DetachablePanel) -> Option<Entity> {
-        self.detached.get(&panel).map(|info| info.camera)
     }
 
     pub fn panel_for_window(&self, window: Entity) -> Option<DetachablePanel> {

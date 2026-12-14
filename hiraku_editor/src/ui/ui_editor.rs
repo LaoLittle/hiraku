@@ -1,7 +1,7 @@
 //! Visual UI Editor workspace tab (`WorkbenchWorkspaceTab::Ui`).
 //!
-//! Provides a 3-pane layout for authoring Hiraku `.ui.hks` screens:
-//! - Left pane: `.ui.hks` document list, quick template creators (Dialogue / Choice / Title /
+//! Provides a 3-pane layout for authoring Hiraku UI component screens (`ui/*.hks`):
+//! - Left pane: UI component document list, quick template creators (Dialogue / Choice / Title /
 //!   Overlay), widget tree hierarchy, and `+ Image` / `+ Text` / `+ Button` / `+ Col` / `+ Row` /
 //!   `Delete` actions.
 //! - Center pane: Interactive scaled logical canvas rendering real textures (including PSD-cached
@@ -784,7 +784,7 @@ fn sync_ui_editor_model(
         let ui_paths = collect_ui_doc_paths(&project);
         state.active_doc = ui_paths
             .iter()
-            .find(|p| p.ends_with("dialogue.hks") || p.ends_with("dialogue.ui.hks"))
+            .find(|p| p.ends_with("dialogue.hks"))
             .or_else(|| ui_paths.first())
             .cloned();
         state.selected_widget = None;
@@ -2389,7 +2389,7 @@ fn rebuild_ui_editor_views(
                     })
                     .id();
 
-                let active_ui_path = state.active_doc.as_deref().unwrap_or("ui/screen.ui.hks");
+                let active_ui_path = state.active_doc.as_deref().unwrap_or("ui/screen.hks");
                 let first_story = project
                     .documents
                     .keys()
@@ -2883,6 +2883,8 @@ fn mock_preview_text(literal: Option<&str>, raw: Option<&str>) -> String {
         "Speaker".to_string()
     } else if expr.contains("dialogue.text") || expr.contains("printerPage") {
         "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.".to_string()
+    } else if expr.contains("dialogue.secondaryText") {
+        "Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris.".to_string()
     } else if expr.contains("choice.prompt") {
         "Choice Prompt".to_string()
     } else if expr == "label" {

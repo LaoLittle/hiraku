@@ -499,7 +499,7 @@ impl UiComposition {
         {
             if !collect_nodes(initializer, &registry, &mut context)?.is_empty() {
                 return Err(UiVmError::Invalid(
-                    "an @ui document must emit nodes inside its entrypoint, not at module scope"
+                    "a UI document must emit nodes inside its entrypoint function, not at module scope"
                         .into(),
                 ));
             }

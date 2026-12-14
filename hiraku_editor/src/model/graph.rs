@@ -9,7 +9,7 @@
 //!   draw as solid light-grey curves.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::Arc;
 
 use bevy::math::Vec2;
@@ -261,8 +261,8 @@ pub fn flatten_at_module_ref(expr: &Expr) -> Option<(hiraku_script::ast::ModuleA
     }
 }
 
-/// Format an AST navigation argument (`@ch01.adv01`, `@super.entry`, `@root.entry`,
-/// or a legacy string literal) into its raw target spelling.
+/// Format an AST navigation argument (`@ch01.adv01`, `@super.entry`, `@root.entry`)
+/// into its raw target spelling.
 pub fn extract_nav_target(expr: &Expr) -> Option<String> {
     if let Some((anchor, segments)) = flatten_at_module_ref(expr) {
         let mut out = String::from("@");
@@ -286,25 +286,15 @@ pub fn extract_nav_target(expr: &Expr) -> Option<String> {
     }
     match &expr.kind {
         ExprKind::ModuleValue(canonical) => Some(format!("@root.{canonical}")),
-        ExprKind::String { value, .. } => Some(value.clone()),
+        ExprKind::String { value, .. } if value.trim().is_empty() => Some(String::new()),
         _ => None,
     }
 }
 
-/// Returns true when a `.hks` file is a legacy `module <name>` file or a pure
-/// declaration-only data/helper module (only `global`/`fn`/`struct`/`enum`/`type`
-/// declarations and static `@` bindings, with zero top-level imperative statements).
+/// Returns true when a `.hks` file is a pure declaration-only data/helper module
+/// (only `global`/`fn`/`struct`/`enum`/`type` declarations and static `@` bindings,
+/// with zero top-level imperative statements).
 pub fn is_library_module(source: &str) -> bool {
-    for line in source.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with("//") {
-            continue;
-        }
-        if t.starts_with("module ") {
-            return true;
-        }
-        break;
-    }
     let Ok(program) = hiraku_script::parse_program(source) else {
         return false;
     };
@@ -679,27 +669,6 @@ pub fn build_story_graph_cached<'a>(
 /// expanding all scripts inside that folder into standalone script cards with internal edges,
 /// sequential `story.call` playlist chains (`entry ⇢ adv01 ⇢ adv02 ⇢ ...`), and compact
 /// external target badges.
-pub fn build_folder_subgraph(
-    documents: &BTreeMap<String, String>,
-    folder: &str,
-    startup_script: &str,
-    may_return: &BTreeMap<String, bool>,
-) -> StoryGraph {
-    let cache: BTreeMap<String, CachedScriptAnalysis> = documents
-        .iter()
-        .filter(|(p, _)| nested_story_folder(p).as_deref() == Some(folder))
-        .map(|(p, src)| (p.clone(), CachedScriptAnalysis::from_source(p, src)))
-        .collect();
-    build_folder_subgraph_cached(
-        |p| documents.get(p).map(String::as_str),
-        &cache,
-        folder,
-        startup_script,
-        may_return,
-        None,
-    )
-}
-
 /// Incremental Level-2 drill-down Story Graph builder using pre-parsed `CachedScriptAnalysis`.
 pub fn build_folder_subgraph_cached<'a>(
     source_for: impl Fn(&str) -> Option<&'a str>,
@@ -1902,7 +1871,6 @@ fn stmt_byte_span(stmt: &Stmt) -> (usize, usize) {
         | Stmt::Property { span, .. }
         | Stmt::Extend { span, .. }
         | Stmt::Protocol { span, .. }
-        | Stmt::Import { span, .. }
         | Stmt::Enum { span, .. }
         | Stmt::Struct { span, .. }
         | Stmt::TypeAlias { span, .. }
@@ -2065,14 +2033,6 @@ impl BlockOutcome {
 /// `StoryRuntime` and its call stack — it NEVER returns to any caller on the call stack.
 /// Therefore a script has `may_return == false` iff EVERY static control-flow path through
 /// that script diverges via `story.goto(...)` (or via calling another non-returning script).
-pub fn compute_script_may_return(documents: &BTreeMap<String, String>) -> BTreeMap<String, bool> {
-    let cache: BTreeMap<String, CachedScriptAnalysis> = documents
-        .iter()
-        .map(|(p, src)| (p.clone(), CachedScriptAnalysis::from_source(p, src)))
-        .collect();
-    compute_script_may_return_cached(&cache)
-}
-
 pub fn compute_script_may_return_cached(
     cache: &BTreeMap<String, CachedScriptAnalysis>,
 ) -> BTreeMap<String, bool> {
@@ -2967,31 +2927,7 @@ pub fn resolve_relative_script(from_script: &str, target: &str) -> String {
         }
         return parts.join("/");
     }
-    if let Some(res) = trimmed.strip_prefix("res:/") {
-        return normalize_rel_path(Path::new(res.trim_start_matches('/')));
-    }
-    let target_clean = trimmed.trim_start_matches("./");
-    if target_clean.starts_with('/') {
-        return normalize_rel_path(Path::new(target_clean.trim_start_matches('/')));
-    }
-    let base = Path::new(from_script)
-        .parent()
-        .unwrap_or_else(|| Path::new(""));
-    normalize_rel_path(&base.join(target_clean))
-}
-
-fn normalize_rel_path(path: &Path) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::Normal(os) => parts.push(os.to_string_lossy().into_owned()),
-            Component::ParentDir => {
-                parts.pop();
-            }
-            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-    parts.join("/")
+    String::new()
 }
 
 pub fn nested_story_folder(path: &str) -> Option<String> {
@@ -3074,19 +3010,19 @@ mod tests {
         let mut docs = BTreeMap::new();
         docs.insert(
             "startup.hks".into(),
-            "// Boot\nstory.goto(\"scripts/entry.hks\")\n".into(),
+            "// Boot\nstory.goto(@scripts.entry)\n".into(),
         );
         docs.insert(
             "scripts/entry.hks".into(),
-            "choice {\n    option(\"A\") { story.goto(\"route_a/day1.hks\") }\n}\n".into(),
+            "choice {\n    option(\"A\") { story.goto(@route_a.day1) }\n}\n".into(),
         );
         docs.insert(
             "scripts/route_a/day1.hks".into(),
-            "story.goto(\"day2.hks\")\n".into(),
+            "story.goto(@day2)\n".into(),
         );
         docs.insert(
             "scripts/route_a/day2.hks".into(),
-            "story.goto(\"../entry.hks\")\n".into(),
+            "story.goto(@super.entry)\n".into(),
         );
 
         let graph = build_story_graph(&docs, "startup.hks", &BTreeMap::new());
@@ -3136,10 +3072,10 @@ mod tests {
 while true {
     let action = ui.open(.title, .{})
     if action == "start" {
-        story.goto("scripts/main.hks")
+        story.goto(@scripts.main)
     } else {
         if action == "extra" {
-            story.call("scripts/extra.hks")
+            story.call(@scripts.extra)
         }
     }
 }
@@ -3148,7 +3084,7 @@ while true {
         );
         docs.insert(
             "scripts/main.hks".into(),
-            "story.call(\"extra.hks\")\nstory.goto(\"ending.hks\")\n".into(),
+            "story.call(@extra)\nstory.goto(@ending)\n".into(),
         );
         docs.insert("scripts/extra.hks".into(), "log(\"extra\")\n".into());
         docs.insert("scripts/ending.hks".into(), "log(\"end\")\n".into());
@@ -3203,24 +3139,24 @@ while true {
     #[test]
     fn auto_layout_orders_fanout_and_untangles_bipartite_crossings() {
         let mut docs = BTreeMap::new();
-        docs.insert("startup.hks".into(), "story.goto(\"scripts/hub.hks\")\n".into());
+        docs.insert("startup.hks".into(), "story.goto(@scripts.hub)\n".into());
         // Hub branches to z_branch (port 0) and a_branch (port 1) — alphabetical order would cross!
         docs.insert(
             "scripts/hub.hks".into(),
             r#"choice {
     option("Top Branch") {
-        story.goto("z_branch.hks")
+        story.goto(@z_branch)
     }
     option("Bottom Branch") {
-        story.goto("a_branch.hks")
+        story.goto(@a_branch)
     }
 }
 "#
             .into(),
         );
         // z_branch goes to end_a, a_branch goes to end_z — also reversed alphabetically!
-        docs.insert("scripts/z_branch.hks".into(), "story.goto(\"end_a.hks\")\n".into());
-        docs.insert("scripts/a_branch.hks".into(), "story.goto(\"end_z.hks\")\n".into());
+        docs.insert("scripts/z_branch.hks".into(), "story.goto(@end_a)\n".into());
+        docs.insert("scripts/a_branch.hks".into(), "story.goto(@end_z)\n".into());
         docs.insert("scripts/end_a.hks".into(), "\"Narrator\": \"End A\"\n".into());
         docs.insert("scripts/end_z.hks".into(), "\"Narrator\": \"End Z\"\n".into());
 
@@ -3246,18 +3182,18 @@ while true {
     #[test]
     fn option_folds_multiple_calls_into_primary_goto_and_demotes_high_indegree_portal() {
         let mut docs = BTreeMap::new();
-        docs.insert("startup.hks".into(), "story.goto(\"scripts/hub.hks\")\n".into());
+        docs.insert("startup.hks".into(), "story.goto(@scripts.hub)\n".into());
         docs.insert(
             "scripts/hub.hks".into(),
             r#"choice {
     option("Complex Branch") {
-        story.call("fx.hks")
-        story.call("shop.hks")
-        story.goto("next.hks")
+        story.call(@fx)
+        story.call(@shop)
+        story.goto(@next)
     }
     option("Calls Only") {
-        story.call("fx.hks")
-        story.call("shop.hks")
+        story.call(@fx)
+        story.call(@shop)
     }
 }
 "#
@@ -3265,10 +3201,10 @@ while true {
         );
         docs.insert("scripts/fx.hks".into(), "\"N\": \"fx\"\n".into());
         docs.insert("scripts/shop.hks".into(), "\"N\": \"shop\"\n".into());
-        docs.insert("scripts/next.hks".into(), "story.call(\"common.hks\")\n".into());
-        docs.insert("scripts/s1.hks".into(), "story.call(\"common.hks\")\n".into());
-        docs.insert("scripts/s2.hks".into(), "story.call(\"common.hks\")\n".into());
-        docs.insert("scripts/s3.hks".into(), "story.call(\"common.hks\")\n".into());
+        docs.insert("scripts/next.hks".into(), "story.call(@common)\n".into());
+        docs.insert("scripts/s1.hks".into(), "story.call(@common)\n".into());
+        docs.insert("scripts/s2.hks".into(), "story.call(@common)\n".into());
+        docs.insert("scripts/s3.hks".into(), "story.call(@common)\n".into());
         docs.insert("scripts/common.hks".into(), "\"N\": \"shared utility\"\n".into());
 
         let graph = build_story_graph(&docs, "startup.hks", &BTreeMap::new());
@@ -3298,26 +3234,26 @@ while true {
     #[test]
     fn nested_chapter_entry_keeps_wire_and_folder_dedups_duplicate_cross_folder_ports() {
         let mut docs = BTreeMap::new();
-        docs.insert("startup.hks".into(), "story.goto(\"system.hks\")\n".into());
+        docs.insert("startup.hks".into(), "story.goto(@system)\n".into());
         docs.insert(
             "system.hks".into(),
-            "story.goto(\"scripts/chapter01/entry.hks\")\n".into(),
+            "story.goto(@scripts.chapter01.entry)\n".into(),
         );
         docs.insert(
             "scripts/chapter01/entry.hks".into(),
-            "story.call(\"adv01.hks\")\n".into(),
+            "story.call(@adv01)\n".into(),
         );
         docs.insert(
             "scripts/chapter01/adv01.hks".into(),
-            "story.goto(\"../chapter02/adv01.hks\")\n".into(),
+            "story.goto(@super.chapter02.adv01)\n".into(),
         );
         docs.insert(
             "scripts/chapter01/bad01.hks".into(),
-            "story.goto(\"../common/bad-end.hks\")\n".into(),
+            "story.goto(@super.common.bad_end)\n".into(),
         );
         docs.insert(
             "scripts/chapter01/bad02.hks".into(),
-            "story.goto(\"../common/bad-end.hks\")\n".into(),
+            "story.goto(@super.common.bad_end)\n".into(),
         );
         docs.insert("scripts/chapter02/adv01.hks".into(), "\"N\": \"ch2\"\n".into());
         docs.insert("scripts/common/bad-end.hks".into(), "\"N\": \"bad\"\n".into());
@@ -3358,7 +3294,7 @@ if score >= 10 {
 choice("Pick") {
     option("Go A") {
         "Guide": "Going A"
-        story.goto("route_a/day1.hks")
+        story.goto(@route_a.day1)
     }
     option("Stay") {
         "Guide": "Staying"
@@ -3438,33 +3374,44 @@ choice("Pick") {
 
     #[test]
     fn folds_sequential_call_playlist_and_stops_at_non_returning_callee() {
-        let mut docs = BTreeMap::new();
+        let mut docs: BTreeMap<String, String> = BTreeMap::new();
         docs.insert(
             "scripts/ch01/entry.hks".into(),
-            "story.call(\"adv01.hks\")\nstory.call(\"adv02.hks\")\nstory.call(\"diverge.hks\")\nstory.call(\"dead.hks\")\nstory.goto(\"../system.hks\")\n".into(),
+            "story.call(@adv01)\nstory.call(@adv02)\nstory.call(@diverge)\nstory.call(@dead)\nstory.goto(@super.system)\n".into(),
         );
         docs.insert("scripts/ch01/adv01.hks".into(), "\"A\": \"Scene 1\"\n".into());
         docs.insert(
             "scripts/ch01/adv02.hks".into(),
             // Partial goto (only inside `if` without `else`): still may return!
-            "if bad {\n    story.goto(\"bad_end.hks\")\n}\n\"A\": \"Scene 2\"\n".into(),
+            "if bad {\n    story.goto(@bad_end)\n}\n\"A\": \"Scene 2\"\n".into(),
         );
         docs.insert(
             "scripts/ch01/diverge.hks".into(),
             // Unconditional goto: NEVER returns to caller!
-            "\"A\": \"Point of no return\"\nstory.goto(\"next_chapter.hks\")\n".into(),
+            "\"A\": \"Point of no return\"\nstory.goto(@next_chapter)\n".into(),
         );
         docs.insert("scripts/ch01/dead.hks".into(), "\"A\": \"Unreachable\"\n".into());
         docs.insert("scripts/ch01/bad_end.hks".into(), "\"A\": \"Bad end\"\n".into());
         docs.insert("scripts/ch01/next_chapter.hks".into(), "\"A\": \"Ch2\"\n".into());
         docs.insert("scripts/system.hks".into(), "\"Sys\": \"Title\"\n".into());
 
-        let may_return = compute_script_may_return(&docs);
+        let cache: BTreeMap<String, CachedScriptAnalysis> = docs
+            .iter()
+            .map(|(p, src)| (p.clone(), CachedScriptAnalysis::from_source(p, src)))
+            .collect();
+        let may_return = compute_script_may_return_cached(&cache);
         assert_eq!(may_return.get("scripts/ch01/adv01.hks"), Some(&true));
         assert_eq!(may_return.get("scripts/ch01/adv02.hks"), Some(&true));
         assert_eq!(may_return.get("scripts/ch01/diverge.hks"), Some(&false));
 
-        let folder = build_folder_subgraph(&docs, "ch01", "startup.hks", &may_return);
+        let folder = build_folder_subgraph_cached(
+            |p| docs.get(p).map(String::as_str),
+            &cache,
+            "ch01",
+            "startup.hks",
+            &may_return,
+            None,
+        );
         let seq_edges: Vec<(&str, &str)> = folder
             .edges
             .iter()
@@ -3522,22 +3469,22 @@ choice("Pick") {
         let mut docs = BTreeMap::new();
         docs.insert(
             "startup.hks".into(),
-            "story.goto(\"scripts/ch01/z_intro.hks\")\n".into(),
+            "story.goto(@scripts.ch01.z_intro)\n".into(),
         );
         // Externally entered `z_intro` (alphabetically last!) must come FIRST, followed by
         // `branch_a` and `branch_b` before their diamond merge `a_merge`, while handling a
         // cycle `branch_b -> z_intro` cleanly without looping or dropping scripts.
         docs.insert(
             "scripts/ch01/z_intro.hks".into(),
-            "choice {\n    option(\"A\") { story.goto(\"branch_a.hks\") }\n    option(\"B\") { story.goto(\"branch_b.hks\") }\n}\n".into(),
+            "choice {\n    option(\"A\") { story.goto(@branch_a) }\n    option(\"B\") { story.goto(@branch_b) }\n}\n".into(),
         );
         docs.insert(
             "scripts/ch01/branch_a.hks".into(),
-            "story.goto(\"a_merge.hks\")\n".into(),
+            "story.goto(@a_merge)\n".into(),
         );
         docs.insert(
             "scripts/ch01/branch_b.hks".into(),
-            "if retry {\n    story.goto(\"z_intro.hks\")\n}\nstory.goto(\"a_merge.hks\")\n".into(),
+            "if retry {\n    story.goto(@z_intro)\n}\nstory.goto(@a_merge)\n".into(),
         );
         docs.insert(
             "scripts/ch01/a_merge.hks".into(),

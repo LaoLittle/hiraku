@@ -72,18 +72,6 @@ pub fn canonical_module_name(path: &str) -> Result<String, String> {
     Ok(segments.join("."))
 }
 
-/// HKS gives exact module names priority over a single imported member.
-pub fn import_owner<'a, 'm, T>(
-    modules: &'m BTreeMap<String, T>,
-    path: &'a str,
-    wildcard: bool,
-) -> Option<(&'m T, Option<&'a str>)> {
-    if let Some(module) = modules.get(path) {
-        return Some((module, None));
-    }
-    let (owner, member) = path.rsplit_once('.')?;
-    (!wildcard).then(|| modules.get(owner).map(|module| (module, Some(member)))).flatten()
-}
 pub(crate) use metadata::Budget;
 mod origins;
 pub use origins::TypeOrigins;

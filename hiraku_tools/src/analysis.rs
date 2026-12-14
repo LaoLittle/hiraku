@@ -2,10 +2,173 @@ use super::ToolError;
 mod window;
 use hiraku_hdp::dependencies::{DEPENDENCY_VERSION, DependencyManifest};
 use hiraku_script::{
-    Block, Expr, ExprKind, Stmt,
+    Block, Expr, ExprKind, Stmt, TypeExprKind,
+    ast::ModuleAnchor,
     hson::{self, HsonValue},
+    project::canonical_module_name,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+struct ModuleContext {
+    caller_mod: Option<String>,
+    all_modules: BTreeSet<String>,
+    mod_aliases: BTreeMap<String, String>,
+    sym_aliases: BTreeMap<String, String>,
+}
+
+impl ModuleContext {
+    fn from_program(
+        caller_mod: Option<String>,
+        all_modules: BTreeSet<String>,
+        program: &hiraku_script::Program,
+    ) -> Self {
+        let mut ctx = Self {
+            caller_mod,
+            all_modules,
+            mod_aliases: BTreeMap::new(),
+            sym_aliases: BTreeMap::new(),
+        };
+        ctx.collect_bindings(&program.statements);
+        ctx
+    }
+
+    fn collect_bindings(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { name, value, .. } => {
+                    if let Some(target_mod) = self.resolve_module_expr(value) {
+                        self.mod_aliases.insert(name.clone(), target_mod);
+                    }
+                }
+                Stmt::LetDestructure { names, value, .. } => {
+                    if let Some(target_mod) = self.resolve_module_expr(value) {
+                        for (item, _) in names {
+                            self.sym_aliases
+                                .insert(item.clone(), format!("{target_mod}::{item}"));
+                        }
+                    }
+                }
+                Stmt::Function { body, .. } | Stmt::While { body, .. } => {
+                    self.collect_bindings(&body.statements);
+                }
+                Stmt::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    self.collect_bindings(&then_block.statements);
+                    if let Some(b) = else_block {
+                        self.collect_bindings(&b.statements);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_anchor_segments(&self, anchor: ModuleAnchor, segments: &[&str]) -> Option<String> {
+        let joined = segments.join(".");
+        let caller_parent = self
+            .caller_mod
+            .as_deref()
+            .and_then(|m| m.rsplit_once('.').map(|(p, _)| p))
+            .unwrap_or("");
+        match anchor {
+            ModuleAnchor::Root => (!joined.is_empty()).then_some(joined),
+            ModuleAnchor::Super => {
+                let grand = caller_parent
+                    .rsplit_once('.')
+                    .map(|(p, _)| p)
+                    .unwrap_or("");
+                if grand.is_empty() {
+                    (!joined.is_empty()).then_some(joined)
+                } else if joined.is_empty() {
+                    Some(grand.to_owned())
+                } else {
+                    Some(format!("{grand}.{joined}"))
+                }
+            }
+            ModuleAnchor::Local => {
+                if joined.is_empty() {
+                    return None;
+                }
+                if !caller_parent.is_empty() {
+                    let local_candidate = format!("{caller_parent}.{joined}");
+                    let prefix = format!("{local_candidate}.");
+                    if self.all_modules.contains(&local_candidate)
+                        || self.all_modules.iter().any(|m| m.starts_with(&prefix))
+                    {
+                        return Some(local_candidate);
+                    }
+                }
+                Some(joined)
+            }
+        }
+    }
+
+    fn resolve_module_expr(&self, expr: &Expr) -> Option<String> {
+        let mut tail: Vec<&str> = Vec::new();
+        let mut cur = expr;
+        loop {
+            match &cur.kind {
+                ExprKind::ModuleRef { anchor, name } => {
+                    let mut segs = Vec::with_capacity(tail.len() + 1);
+                    if let Some(first) = name.as_deref() {
+                        segs.push(first);
+                    }
+                    segs.extend(tail.into_iter().rev());
+                    return self.resolve_anchor_segments(*anchor, &segs);
+                }
+                ExprKind::Ident(alias) => {
+                    let base = self.mod_aliases.get(alias)?;
+                    if tail.is_empty() {
+                        return Some(base.clone());
+                    }
+                    let mut out = base.clone();
+                    for seg in tail.into_iter().rev() {
+                        out.push('.');
+                        out.push_str(seg);
+                    }
+                    return Some(out);
+                }
+                ExprKind::Member { object, name } => {
+                    tail.push(name.as_str());
+                    cur = object;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn resolve_member_target(&self, expr: &Expr) -> Option<(String, String)> {
+        let ExprKind::Member { object, name } = &expr.kind else {
+            return None;
+        };
+        let target_mod = self.resolve_module_expr(object)?;
+        if self.all_modules.contains(&target_mod) {
+            Some((target_mod, name.clone()))
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) fn is_ui_function(stmt: &Stmt, is_ui_file: bool) -> bool {
+    match stmt {
+        Stmt::Function {
+            exported,
+            return_type,
+            ..
+        } => {
+            let returns_ui = return_type.as_ref().is_some_and(|ty| {
+                matches!(&ty.kind, TypeExprKind::Named(name) if name == "UiNode")
+            });
+            returns_ui || (*exported && is_ui_file && return_type.is_none())
+        }
+        _ => false,
+    }
+}
 
 #[derive(Clone, Default)]
 struct Facts {
@@ -134,49 +297,87 @@ pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifes
                 .map_err(|e| format!("{path}: {e:?}"))
         })
         .collect::<Result<_, _>>()?;
-    let ui_files: BTreeSet<_> = programs.iter().filter(|(path, program)| {
-        is_ui(path) || program.statements.iter().any(|stmt| matches!(stmt,
-            Stmt::Function { attributes, .. } if attributes.iter().any(|a| a.name == "ui" || a.name == "screen")))
-    }).map(|(path, _)| path.clone()).collect();
+    let mod_by_path: BTreeMap<String, String> = programs
+        .keys()
+        .filter_map(|path| canonical_module_name(path).ok().map(|m| (path.clone(), m)))
+        .collect();
+    let all_modules: BTreeSet<String> = mod_by_path.values().cloned().collect();
+    let contexts: BTreeMap<String, ModuleContext> = programs
+        .iter()
+        .map(|(path, prog)| {
+            (
+                path.clone(),
+                ModuleContext::from_program(
+                    mod_by_path.get(path).cloned(),
+                    all_modules.clone(),
+                    prog,
+                ),
+            )
+        })
+        .collect();
+    let ui_files: BTreeSet<_> = programs
+        .iter()
+        .filter(|(path, program)| {
+            is_ui(path)
+                || program
+                    .statements
+                    .iter()
+                    .any(|stmt| is_ui_function(stmt, false))
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
     for (path, program) in &programs {
+        let ctx = &contexts[path];
+        let mod_name = mod_by_path.get(path);
+        let is_ui_file = ui_files.contains(path);
         let mut facts = Facts::default();
         for stmt in &program.statements {
             match stmt {
                 Stmt::Function {
                     name,
-                    attributes,
                     exported,
                     ..
                 } => {
                     function_names.insert((path.clone(), name.clone()));
-                    if *exported && !ui_files.contains(path) {
-                        exports.insert(name.clone(), path.clone());
-                    }
                     let mut body = Facts::default();
-                    visit_stmt(stmt, &mut body);
+                    visit_stmt(stmt, ctx, &mut body);
                     local_definitions.insert((path.clone(), name.clone()), body.clone());
-                    if *exported && !ui_files.contains(path) {
-                        definitions.entry(name.clone()).or_default().merge(&body);
-                        definition_owners.insert(name.clone(), path.clone());
+                    if *exported {
+                        if let Some(m) = mod_name {
+                            let qual = format!("{m}::{name}");
+                            function_names.insert((path.clone(), qual.clone()));
+                            local_definitions.insert((path.clone(), qual.clone()), body.clone());
+                            exports.insert(qual.clone(), path.clone());
+                            definitions.entry(qual.clone()).or_default().merge(&body);
+                            definition_owners.insert(qual, path.clone());
+                        }
+                        if !is_ui_file {
+                            exports.insert(name.clone(), path.clone());
+                            definitions.entry(name.clone()).or_default().merge(&body);
+                            definition_owners.insert(name.clone(), path.clone());
+                        }
                     }
-                    if attributes
-                        .iter()
-                        .any(|a| a.name == "ui" || a.name == "screen" || a.name == "main")
-                    {
+                    if is_ui_function(stmt, is_ui_file) {
                         facts.merge(&body);
                     }
                 }
                 Stmt::Global { name, .. } => {
                     let mut body = Facts::default();
-                    visit_stmt(stmt, &mut body);
+                    visit_stmt(stmt, ctx, &mut body);
                     local_definitions.insert((path.clone(), name.clone()), body.clone());
-                    if !ui_files.contains(path) {
+                    if let Some(m) = mod_name {
+                        let qual = format!("{m}::{name}");
+                        local_definitions.insert((path.clone(), qual.clone()), body.clone());
+                        definitions.entry(qual.clone()).or_default().merge(&body);
+                        definition_owners.insert(qual, path.clone());
+                    }
+                    if !is_ui_file {
                         definitions.entry(name.clone()).or_default().merge(&body);
                         definition_owners.insert(name.clone(), path.clone());
                     }
                     facts.merge(&body);
                 }
-                _ => visit_stmt(stmt, &mut facts),
+                _ => visit_stmt(stmt, ctx, &mut facts),
             }
         }
         scripts.insert(path.clone(), facts);
@@ -206,7 +407,7 @@ pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifes
                 scope.insert(module.clone(), exports);
             }
         }
-        let values = value_flow(&scope);
+        let values = value_flow(&scope, &contexts, &mod_by_path);
         let resolve = |mut facts: Facts, follow_functions: bool| -> Result<_, ToolError> {
             let mut visited = BTreeSet::new();
             let mut pending: BTreeSet<_> = facts
@@ -278,13 +479,19 @@ pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifes
             }
             Ok((images, unresolved))
         };
-        let graph = window::build(&programs[&path].statements, |stmt| {
-            let mut facts = Facts::default();
-            visit_stmt(stmt, &mut facts);
-            let calls = facts.calls.iter().map(|(name, _)| name.clone()).collect();
-            let (images, _) = resolve(facts, false)?;
-            Ok((images, calls))
-        })?;
+        let ctx = &contexts[&path];
+        let graph = window::build(
+            &programs[&path].statements,
+            mod_by_path.get(&path).map(String::as_str),
+            ui_files.contains(&path),
+            |stmt| {
+                let mut facts = Facts::default();
+                visit_stmt(stmt, ctx, &mut facts);
+                let calls = facts.calls.iter().map(|(name, _)| name.clone()).collect();
+                let (images, _) = resolve(facts, false)?;
+                Ok((images, calls))
+            },
+        )?;
         result.windows.insert(path.clone(), graph);
         let (images, unresolved) = resolve(facts, true)?;
         if !unresolved.is_empty() {
@@ -313,7 +520,7 @@ fn is_image(path: &str) -> bool {
         .any(|e| path.ends_with(e))
 }
 fn is_ui(path: &str) -> bool {
-    path.ends_with(".ui.hks") || path.split('/').any(|p| p == "ui")
+    path.split('/').any(|p| p == "ui")
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -329,27 +536,38 @@ impl ValueSet {
         self.unknown |= other.unknown;
     }
 }
-fn value_set(value: &Expr) -> ValueSet {
+fn value_set(value: &Expr, ctx: &ModuleContext) -> ValueSet {
     let mut set = ValueSet::default();
     match &value.kind {
         ExprKind::String { value: s, .. } if !s.contains("${") => {
             set.strings.insert(s.clone());
         }
         ExprKind::Ident(s) => {
-            set.refs.insert(s.clone());
+            if let Some(qual) = ctx.sym_aliases.get(s) {
+                set.refs.insert(qual.clone());
+            } else {
+                set.refs.insert(s.clone());
+            }
         }
-        ExprKind::Call { callee, .. } if callable(callee) == "storage.thumbnail" => {
+        ExprKind::Member { .. } => {
+            if let Some((m, member)) = ctx.resolve_member_target(value) {
+                set.refs.insert(format!("{m}::{member}"));
+            } else {
+                set.unknown = true;
+            }
+        }
+        ExprKind::Call { callee, .. } if callable(callee, ctx) == "storage.thumbnail" => {
             // Runtime-generated images belong to storage, not the package.
             set.strings.insert("save-thumbnail://*".into());
         }
         ExprKind::Call { callee, .. } => {
-            set.refs.insert(format!("return:{}", callable(callee)));
+            set.refs.insert(format!("return:{}", callable(callee, ctx)));
         }
         ExprKind::Elvis { value, fallback } => {
-            set.merge(&value_set(value));
-            set.merge(&value_set(fallback));
+            set.merge(&value_set(value, ctx));
+            set.merge(&value_set(fallback, ctx));
         }
-        ExprKind::Cast { value, .. } | ExprKind::NonNull(value) => set.merge(&value_set(value)),
+        ExprKind::Cast { value, .. } | ExprKind::NonNull(value) => set.merge(&value_set(value, ctx)),
         ExprKind::Bool(_)
         | ExprKind::Number { .. }
         | ExprKind::Integer(_)
@@ -364,34 +582,56 @@ fn value_set(value: &Expr) -> ValueSet {
 /// Finite string-set propagation through assignments, function arguments and
 /// returns. Union at branches/loops deliberately over-approximates execution.
 /// Native/dynamic results remain unknown rather than guessing resource names.
-fn value_flow(programs: &BTreeMap<String, hiraku_script::Program>) -> BTreeMap<String, ValueSet> {
+fn value_flow(
+    programs: &BTreeMap<String, hiraku_script::Program>,
+    contexts: &BTreeMap<String, ModuleContext>,
+    mod_by_path: &BTreeMap<String, String>,
+) -> BTreeMap<String, ValueSet> {
     let mut values = BTreeMap::<String, ValueSet>::new();
     let mut functions = BTreeMap::<String, Vec<String>>::new();
     let mut calls = Vec::new();
-    for program in programs.values() {
+    let empty_ctx = ModuleContext::default();
+    for (path, program) in programs {
+        let ctx = contexts.get(path).unwrap_or(&empty_ctx);
+        let mod_name = mod_by_path.get(path);
         for stmt in &program.statements {
             let mut facts = Facts::default();
-            visit_stmt(stmt, &mut facts);
+            visit_stmt(stmt, ctx, &mut facts);
             if let Stmt::Function {
                 name,
+                exported,
                 parameters,
                 body,
                 ..
             } = stmt
             {
-                functions.insert(
-                    name.clone(),
-                    parameters.iter().map(|p| p.name.clone()).collect(),
-                );
+                let param_names: Vec<String> = parameters.iter().map(|p| p.name.clone()).collect();
+                functions.insert(name.clone(), param_names.clone());
                 if let Some(Stmt::Expr(tail)) = body.statements.last() {
-                    facts.returns.merge(&value_set(tail));
+                    facts.returns.merge(&value_set(tail, ctx));
                 }
                 values
                     .entry(format!("return:{name}"))
                     .or_default()
                     .merge(&facts.returns);
+                if *exported
+                    && let Some(m) = mod_name
+                {
+                    let qual = format!("{m}::{name}");
+                    functions.insert(qual.clone(), param_names);
+                    values
+                        .entry(format!("return:{qual}"))
+                        .or_default()
+                        .merge(&facts.returns);
+                }
             }
             for (name, value) in facts.values {
+                if let Some(m) = mod_name {
+                    values
+                        .entry(format!("{m}::{name}"))
+                        .or_default()
+                        .merge(&value);
+                }
                 values.entry(name).or_default().merge(&value);
             }
             calls.extend(facts.calls);
@@ -445,18 +685,18 @@ fn resolve(base: &str, path: &str) -> Result<String, ToolError> {
     }
     Ok(parts.join("/"))
 }
-fn block(block: &Block, out: &mut Facts) {
+fn block(block: &Block, ctx: &ModuleContext, out: &mut Facts) {
     for stmt in &block.statements {
-        visit_stmt(stmt, out);
+        visit_stmt(stmt, ctx, out);
     }
 }
-fn visit_stmt(stmt: &Stmt, out: &mut Facts) {
+fn visit_stmt(stmt: &Stmt, ctx: &ModuleContext, out: &mut Facts) {
     match stmt {
         Stmt::Let { name, value, .. } => {
             out.values
                 .entry(name.clone())
                 .or_default()
-                .merge(&value_set(value));
+                .merge(&value_set(value, ctx));
         }
         Stmt::Global {
             name,
@@ -466,7 +706,7 @@ fn visit_stmt(stmt: &Stmt, out: &mut Facts) {
             out.values
                 .entry(name.clone())
                 .or_default()
-                .merge(&value_set(value));
+                .merge(&value_set(value, ctx));
         }
         Stmt::Assign {
             target:
@@ -480,100 +720,112 @@ fn visit_stmt(stmt: &Stmt, out: &mut Facts) {
             out.values
                 .entry(name.clone())
                 .or_default()
-                .merge(&value_set(value));
+                .merge(&value_set(value, ctx));
         }
         Stmt::Return {
             value: Some(value), ..
-        } => out.returns.merge(&value_set(value)),
+        } => out.returns.merge(&value_set(value, ctx)),
         _ => (),
     }
     match stmt {
         Stmt::Return { value, .. } | Stmt::Global { value, .. } => {
             if let Some(v) = value {
-                expr(v, out);
+                expr(v, ctx, out);
             }
         }
         Stmt::Let { value, .. } | Stmt::LetDestructure { value, .. } | Stmt::Expr(value) => {
-            expr(value, out)
+            expr(value, ctx, out)
         }
         Stmt::Assign { target, value, .. } => {
-            expr(target, out);
-            expr(value, out);
+            expr(target, ctx, out);
+            expr(value, ctx, out);
         }
         Stmt::Property { getter, setter, .. } => {
-            block(getter, out);
+            block(getter, ctx, out);
             if let Some((_, b)) = setter {
-                block(b, out);
+                block(b, ctx, out);
             }
         }
         Stmt::Extend { methods, .. } | Stmt::Protocol { methods, .. } => {
             for s in methods {
-                visit_stmt(s, out);
+                visit_stmt(s, ctx, out);
             }
         }
-        Stmt::Function { body, .. } => block(body, out),
+        Stmt::Function { body, .. } => block(body, ctx, out),
         Stmt::If {
             condition,
             then_block,
             else_block,
             ..
         } => {
-            expr(condition, out);
-            block(then_block, out);
+            expr(condition, ctx, out);
+            block(then_block, ctx, out);
             if let Some(b) = else_block {
-                block(b, out);
+                block(b, ctx, out);
             }
         }
         Stmt::While {
             condition, body, ..
         } => {
-            expr(condition, out);
-            block(body, out);
+            expr(condition, ctx, out);
+            block(body, ctx, out);
         }
-        Stmt::Import { .. } | Stmt::TypeAlias { .. } | Stmt::Struct { .. } | Stmt::Enum { .. } => {
+        Stmt::TypeAlias { .. } | Stmt::Struct { .. } | Stmt::Enum { .. } => {
             ()
         }
     }
 }
-fn callable(expr: &Expr) -> String {
+fn callable(expr: &Expr, ctx: &ModuleContext) -> String {
+    if let Some((target_mod, member)) = ctx.resolve_member_target(expr) {
+        return format!("{target_mod}::{member}");
+    }
     match &expr.kind {
-        ExprKind::Ident(n) => n.clone(),
-        ExprKind::Member { object, name } => format!("{}.{name}", callable(object)),
+        ExprKind::Ident(n) => ctx.sym_aliases.get(n).cloned().unwrap_or_else(|| n.clone()),
+        ExprKind::Member { object, name } => format!("{}.{name}", callable(object, ctx)),
         _ => String::new(),
     }
 }
-fn expr(value: &Expr, out: &mut Facts) {
-    expr_with_receiver(value, out, false);
+fn expr(value: &Expr, ctx: &ModuleContext, out: &mut Facts) {
+    expr_with_receiver(value, ctx, out, false);
 }
 
 /// Carry the modifier only down its receiver chain, not into arguments or
 /// sibling expressions. `image(a).stretch().placeholder(b)` prewarms b, not a.
-fn expr_with_receiver(value: &Expr, out: &mut Facts, deferred: bool) {
+fn expr_with_receiver(value: &Expr, ctx: &ModuleContext, out: &mut Facts, deferred: bool) {
     match &value.kind {
         ExprKind::When { value, arms } => {
-            expr(value, out);
+            expr(value, ctx, out);
             for arm in arms {
-                block(&arm.body, out);
+                block(&arm.body, ctx, out);
             }
         }
         ExprKind::String { value: s, .. } => {
             out.strings.insert(s.clone());
         }
         ExprKind::Ident(s) => {
-            out.symbols.insert(s.clone());
+            if let Some(qual) = ctx.sym_aliases.get(s) {
+                out.symbols.insert(qual.clone());
+            } else {
+                out.symbols.insert(s.clone());
+            }
         }
-        ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => expr_with_receiver(object, out, deferred),
+        ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => {
+            if let Some((target_mod, member)) = ctx.resolve_member_target(value) {
+                out.symbols.insert(format!("{target_mod}::{member}"));
+            }
+            expr_with_receiver(object, ctx, out, deferred);
+        }
         ExprKind::UnaryMinus(v)
         | ExprKind::Not(v)
         | ExprKind::NonNull(v)
-        | ExprKind::Cast { value: v, .. } => expr(v, out),
+        | ExprKind::Cast { value: v, .. } => expr(v, ctx, out),
         ExprKind::Elvis { value, fallback } => {
-            expr(value, out);
-            expr(fallback, out);
+            expr(value, ctx, out);
+            expr(fallback, ctx, out);
         }
         ExprKind::Binary { left, right, .. } => {
-            expr(left, out);
-            expr(right, out);
+            expr(left, ctx, out);
+            expr(right, ctx, out);
         }
         ExprKind::Call {
             callee,
@@ -581,7 +833,7 @@ fn expr_with_receiver(value: &Expr, out: &mut Facts, deferred: bool) {
             trailing_block,
             ..
         } => {
-            let name = callable(callee);
+            let name = callable(callee, ctx);
             if name == "char" {
                 if let Some(hiraku_script::Argument {
                     value:
@@ -597,7 +849,7 @@ fn expr_with_receiver(value: &Expr, out: &mut Facts, deferred: bool) {
             }
             out.calls.push((
                 name.clone(),
-                arguments.iter().map(|a| value_set(&a.value)).collect(),
+                arguments.iter().map(|a| value_set(&a.value, ctx)).collect(),
             ));
             let member = match &callee.kind {
                 ExprKind::Member { name, .. } | ExprKind::SafeMember { name, .. } => Some(name.as_str()),
@@ -608,51 +860,51 @@ fn expr_with_receiver(value: &Expr, out: &mut Facts, deferred: bool) {
                 || matches!(member, Some("background" | "buttonImage" | "hoveredButtonImage" | "underlineImage"));
             if first_art || name == "scene.picture" {
                 if let Some(arg) = arguments.get(usize::from(name == "scene.picture")) {
-                    image_argument(&arg.value, out, name == "char");
+                    image_argument(&arg.value, ctx, out, name == "char");
                 }
             }
-            if member == Some("placeholder") && image_receiver(callee) {
-                if let Some(arg) = arguments.first() { image_argument(&arg.value, out, false); }
+            if member == Some("placeholder") && image_receiver(callee, ctx) {
+                if let Some(arg) = arguments.first() { image_argument(&arg.value, ctx, out, false); }
             }
             if member == Some("skin") {
-                for arg in arguments { if !matches!(arg.value.kind, ExprKind::Null) { image_argument(&arg.value, out, false); } }
+                for arg in arguments { if !matches!(arg.value.kind, ExprKind::Null) { image_argument(&arg.value, ctx, out, false); } }
             } else if member == Some("shader") {
                 if let Some(ExprKind::List(items)) = arguments.get(1).map(|a| &a.value.kind) {
-                    for item in items { image_argument(item, out, false); }
+                    for item in items { image_argument(item, ctx, out, false); }
                 }
             }
-            expr_with_receiver(callee, out, deferred || member == Some("placeholder"));
+            expr_with_receiver(callee, ctx, out, deferred || member == Some("placeholder"));
             for a in arguments {
-                expr(&a.value, out);
+                expr(&a.value, ctx, out);
             }
             if let Some(b) = trailing_block {
-                block(b, out);
+                block(b, ctx, out);
             }
         }
         ExprKind::Tuple(v) | ExprKind::List(v) => {
             for v in v {
-                expr(v, out);
+                expr(v, ctx, out);
             }
         }
         ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => {
             for f in fields {
-                expr(&f.value, out);
+                expr(&f.value, ctx, out);
             }
         }
-        ExprKind::Lambda { body, .. } | ExprKind::Block(body) => block(body, out),
+        ExprKind::Lambda { body, .. } | ExprKind::Block(body) => block(body, ctx, out),
         _ => (),
     }
 }
 
-fn image_receiver(expr: &Expr) -> bool {
+fn image_receiver(expr: &Expr, ctx: &ModuleContext) -> bool {
     match &expr.kind {
-        ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => image_receiver(object),
-        ExprKind::Call { callee, .. } => matches!(callable(callee).as_str(), "image" | "__uiImage" | "ui.widgets.image") || image_receiver(callee),
+        ExprKind::Member { object, .. } | ExprKind::SafeMember { object, .. } => image_receiver(object, ctx),
+        ExprKind::Call { callee, .. } => matches!(callable(callee, ctx).as_str(), "image" | "__uiImage" | "ui.widgets.image") || image_receiver(callee, ctx),
         _ => false,
     }
 }
 
-fn image_argument(value: &Expr, out: &mut Facts, actor: bool) {
+fn image_argument(value: &Expr, ctx: &ModuleContext, out: &mut Facts, actor: bool) {
     match &value.kind {
         ExprKind::String { value: path, .. } if !path.contains("${") => {
             out.ui_art.insert(path.clone());
@@ -660,8 +912,8 @@ fn image_argument(value: &Expr, out: &mut Facts, actor: bool) {
         }
         _ => {
             let symbol = match &value.kind {
-                ExprKind::Ident(s) => s.clone(),
-                ExprKind::Call { callee, .. } => format!("return:{}", callable(callee)),
+                ExprKind::Ident(s) => ctx.sym_aliases.get(s).cloned().unwrap_or_else(|| s.clone()),
+                ExprKind::Call { callee, .. } => format!("return:{}", callable(callee, ctx)),
                 _ => "*".into(),
             };
             out.dynamic.insert(format!("{}:{symbol}", if actor { "char" } else { "texture" }));
@@ -671,34 +923,37 @@ fn image_argument(value: &Expr, out: &mut Facts, actor: bool) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn placeholder_images_do_not_enter_entry_windows_or_resident_art() {
         let mut docs = BTreeMap::new();
         for id in ["frame", "loading", "cold", "also-used", "profile-only"] {
             docs.insert(format!("{id}.texture.hson"), format!(".{{ name: \"{id}\", image: \"{id}.png\" }}"));
         }
-        docs.insert("ui/gallery.ui.hks".into(), r#"
-            fn preview(id: String) { image(id).stretch().placeholder("loading") }
-            @ui fn main() {
-                image("frame"); preview("cold"); image("also-used").placeholder("loading")
-                image("also-used"); text("profile-only")
+        docs.insert("ui/gallery.hks".into(), r#"
+            fn preview(id: String) -> UiNode { image(id).stretch().placeholder("loading") }
+            global fn view() -> UiNode {
+                column {
+                    image("frame"); preview("cold"); image("also-used").placeholder("loading")
+                    image("also-used"); text("profile-only")
+                }
             }
         "#.into());
         let manifest = analyze(&docs).expect("analyze deferred gallery");
         let expected = BTreeSet::from(["frame.png".into(), "loading.png".into(), "also-used.png".into()]);
         assert_eq!(manifest.resident, expected);
-        assert_eq!(manifest.scripts["ui/gallery.ui.hks"], expected);
-        assert!(manifest.windows["ui/gallery.ui.hks"].nodes.iter().all(|node| node.images.is_subset(&expected)));
+        assert_eq!(manifest.scripts["ui/gallery.hks"], expected);
+        assert!(manifest.windows["ui/gallery.hks"].nodes.iter().all(|node| node.images.is_subset(&expected)));
     }
 
-    use super::*;
     #[test]
     fn parameterized_ui_and_returned_images_do_not_pin_unrelated_textures() {
         let docs = BTreeMap::from([
             ("atlas.texture.hson".into(), ".{ name: \"ui/button\", image: \"ui.png\" }".into()),
             ("alice.texture.hson".into(), ".{ name: \"alice\", image: \"alice.png\" }".into()),
             ("bob.texture.hson".into(), ".{ name: \"bob\", image: \"bob.png\" }".into()),
-            ("ui/main.ui.hks".into(), "fn art(name: String) { image(name) }; fn selected() -> String { if true { return \"alice\" }; return \"ui/button\" }; @ui fn main() { art(selected()); art(storage.thumbnail(\"slot\")!); text(\"missing.png\") }".into()),
+            ("ui/main.hks".into(), "fn art(name: String) -> UiNode { image(name) }; fn selected() -> String { if true { return \"alice\" }; return \"ui/button\" }; global fn view() -> UiNode { column { art(selected()); art(storage.thumbnail(\"slot\")!); text(\"missing.png\") } }".into()),
         ]);
         let manifest = analyze(&docs).expect("analyze parameter flow");
         assert_eq!(
@@ -716,32 +971,41 @@ mod tests {
                 ".{ name: \"alice\", parts: .{ body: .{ path: \"alice.png\" } } }".into(),
             ),
             (
-                "ui/name.ui.hks".into(),
-                "if speaker == \"alice\" { text(\"Alice\") }".into(),
+                "ui/name.hks".into(),
+                "global fn view(speaker: String) -> UiNode { if speaker == \"alice\" { text(\"Alice\") } else { text(\"\") } }".into(),
             ),
         ]);
         assert!(analyze(&docs).expect("name UI").resident.is_empty());
     }
 
     #[test]
-    fn exported_function_resolves_helpers_in_its_own_module() {
+    fn exported_function_resolves_helpers_via_first_class_module_refs() {
         let docs = BTreeMap::from([
             (
                 "atlas.texture.hson".into(),
                 ".{ name: \"room\", image: \"room.png\" }".into(),
             ),
             (
-                "shared.hks".into(),
-                "fn helper() { bg(\"room\") }; global fn enter() { helper() }".into(),
+                "hall.texture.hson".into(),
+                ".{ name: \"hall\", image: \"hall.png\" }".into(),
             ),
             (
-                "scene.hks".into(),
-                "fn helper() { \"Not an image\" }; enter()".into(),
+                "shared.hks".into(),
+                "fn helper() { bg(\"room\") }; global fn enter() { helper() }; global fn hallWay() { bg(\"hall\") }".into(),
+            ),
+            (
+                "scene_direct.hks".into(),
+                "fn helper() { \"Not an image\" }; @shared.enter()".into(),
+            ),
+            (
+                "scene_destructured.hks".into(),
+                "let .{ hallWay } = @shared\nhallWay()".into(),
             ),
         ]);
-        assert!(
-            analyze(&docs).expect("module-local helper").scripts["scene.hks"].contains("room.png")
-        );
+        let manifest = analyze(&docs).expect("module-local helper");
+        assert!(manifest.scripts["scene_direct.hks"].contains("room.png"));
+        assert!(!manifest.scripts["scene_direct.hks"].contains("hall.png"));
+        assert!(manifest.scripts["scene_destructured.hks"].contains("hall.png"));
     }
 
     #[test]

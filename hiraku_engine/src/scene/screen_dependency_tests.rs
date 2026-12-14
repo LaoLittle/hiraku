@@ -189,8 +189,7 @@ fn fast_forward_button_applies_its_displayed_action_after_press_interrupts_playb
     for enabled in [true, false] {
         let screen = crate::script::ui::evaluate_ui_component_named_with_args(
             "memory://printer.hks",
-            r#"            type Result = Unit
-            @ui global fn main(args: .{}) -> UiNode {
+            r#"            global fn main(args: .{}) -> UiNode {
                 let start = dialogue.fastForwardEnabled == false
                 canvas { button {
                     if dialogue.fastForwardEnabled { text("stop") } else { text("start") }

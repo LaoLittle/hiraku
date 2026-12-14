@@ -4,9 +4,6 @@
 use std::ops::Range;
 use std::str::Chars;
 
-//#[cfg(test)]
-//mod tests;
-
 /// Errors and warnings that can occur during string unescaping.
 #[derive(Debug, PartialEq, Eq)]
 pub enum EscapeError {

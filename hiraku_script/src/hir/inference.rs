@@ -55,8 +55,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             enums: self.enums,
             type_parameters: self.type_parameters,
             type_expansions: self.type_expansions,
-            named_imports: self.named_imports,
-            wildcard_imports: self.wildcard_imports,
             current_function: self.current_function,
             return_context: self.return_context,
             refinements: self.refinements,
@@ -112,7 +110,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             !matches!(
                 s,
                 Stmt::Enum { .. }
-                    | Stmt::Import { .. }
                     | Stmt::TypeAlias { .. }
                     | Stmt::Struct { .. }
                     | Stmt::Function { .. }

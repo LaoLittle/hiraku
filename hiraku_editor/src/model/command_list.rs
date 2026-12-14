@@ -62,29 +62,6 @@ impl CommandKind {
             Self::Raw => "Script Statement",
         }
     }
-
-    pub fn badge(self) -> &'static str {
-        match self {
-            Self::Comment => "//",
-            Self::Dialogue => "TXT",
-            Self::Background => "BG",
-            Self::Character => "CHR",
-            Self::Audio => "AUD",
-            Self::Choice => "OPT",
-            Self::ChoiceOption => "->",
-            Self::Wait => "WAIT",
-            Self::Navigate => "GOTO",
-            Self::Variable => "VAR",
-            Self::Ui => "UI",
-            Self::ControlFlow => "IF",
-            Self::Parallel => "PAR",
-            Self::Sequence => "SEQ",
-            Self::AwaitTask => "AWAIT",
-            Self::Action => "ACT",
-            Self::Declaration => "DEF",
-            Self::Raw => "HKS",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2681,20 +2658,16 @@ fn format_action_summary(callee: &str, args: &[String], awaited: bool, handle: &
             format!("Bind UI · {role} → {}", args[1].trim())
         }
         "ui.open" if !args.is_empty() => format!("Open UI {}", args[0].trim()),
-        "ui.close" if !args.is_empty() => {
-            format!("Close UI · {}", args[0].trim().trim_start_matches('.'))
-        }
         "printer.hide" => "Hide Dialogue Box".to_string(),
         "printer.show" => "Show Dialogue Box".to_string(),
         "printer.clear" => "Clear Dialogue Box".to_string(),
+        "story.input" if !args.is_empty() => format!("Story Input {}", args[0].trim()),
         "profile.write" if args.len() >= 2 => {
             format!("Save Flag {} = {}", args[0].trim(), args[1].trim())
         }
         "storage.save" if !args.is_empty() => format!("Save Slot {}", args[0].trim()),
         "storage.load" if !args.is_empty() => format!("Load Slot {}", args[0].trim()),
         "stage.open" if !args.is_empty() => format!("Open Stage {}", args[0].trim()),
-        "input.disable" => "Disable Input".to_string(),
-        "input.enable" => "Enable Input".to_string(),
         _ => {
             if args.is_empty() {
                 format!("{callee}()")
@@ -2877,7 +2850,6 @@ fn stmt_span(stmt: &Stmt) -> Range<usize> {
         | Stmt::Property { span, .. }
         | Stmt::Extend { span, .. }
         | Stmt::Protocol { span, .. }
-        | Stmt::Import { span, .. }
         | Stmt::Enum { span, .. }
         | Stmt::Struct { span, .. }
         | Stmt::TypeAlias { span, .. }
@@ -2902,7 +2874,7 @@ mod tests {
 "Hero": "Hello world!"
 choice {
     option("Go A") {
-        story.goto("route_a/day1.hks")
+        story.goto(@route_a.day1)
     }
     option("Go B") {
         delay().time(500ms).await()
@@ -2947,7 +2919,7 @@ choice {
     fn choice_and_chained_option_roundtrip_and_insert_option() {
         let src = r#"choice("Pick a door") {
     option("Secret Door") {
-        story.call("secret_route.hks")
+        story.call(@secret_route)
     }.enable(g_clearedA && g_clearedB)
 }
 "#;
@@ -2984,7 +2956,7 @@ choice {
         .unwrap();
         assert!(edited.contains("option(\"True Door\") {"));
         assert!(edited.contains(".enable(g_unlocked).params({ slot: 1 })"));
-        assert!(edited.contains("story.call(\"secret_route.hks\")"));
+        assert!(edited.contains("story.call(@secret_route)"));
 
         let added = insert_option_into_choice(&edited, &parse_command_list(&edited).0, 0).unwrap();
         let (items_after, err_after) = parse_command_list(&added);

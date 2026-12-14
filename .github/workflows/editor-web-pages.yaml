@@ -6,9 +6,10 @@ on:
       - master
     paths:
       - "Cargo.toml"
-      - "Cargo.lock"
+      - "patches/**"
       - "hiraku_editor/**"
       - "hiraku_engine/**"
+      - "hiraku_worker/**"
       - "hiraku_hdp/**"
       - "hiraku_script/**"
       - "hiraku_script_derive/**"

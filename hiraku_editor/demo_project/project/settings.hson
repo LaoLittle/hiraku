@@ -4,7 +4,6 @@
     fonts: .{ path: "." },
     texturesDir: ".",
     charactersDir: ".",
-    backgroundsDir: ".",
     soundeffectsDir: ".",
     bgmDir: ".",
     voiceDir: ".",

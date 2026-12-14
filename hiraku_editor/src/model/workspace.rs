@@ -28,7 +28,7 @@ use std::time::UNIX_EPOCH;
 use bevy::math::Vec2;
 use hiraku_script::hson::{self, HsonMap, HsonValue};
 
-use super::project::{GraphScope, LayoutPreset};
+use super::project::GraphScope;
 
 pub const PROJECT_MANIFEST_FILE: &str = "project.hson";
 pub const WORKSPACE_SESSION_FILE: &str = "workspace.hson";
@@ -357,7 +357,6 @@ pub struct WorkspaceSession {
     pub show_call_wires: bool,
     pub expand_all_if_blocks: bool,
     pub show_line_numbers: bool,
-    pub layout_preset: LayoutPreset,
     pub left_width: f32,
     pub right_width: f32,
     pub viewport_ratio: f32,
@@ -372,7 +371,6 @@ impl Default for WorkspaceSession {
             show_call_wires: false,
             expand_all_if_blocks: false,
             show_line_numbers: true,
-            layout_preset: LayoutPreset::Wide,
             left_width: 340.0,
             right_width: 330.0,
             viewport_ratio: 0.50,
@@ -705,7 +703,7 @@ pub fn ensure_silent_standby_project() -> PathBuf {
     if !settings_path.is_file() {
         let _ = fs::write(
             &settings_path,
-            ".{\n    startup: \"startup.hks\",\n    canvasSize: (1280, 720),\n    fonts: .{ path: \"fonts\" },\n    texturesDir: \".\",\n    charactersDir: \".\",\n    backgroundsDir: \".\",\n    soundeffectsDir: \".\",\n    bgmDir: \".\",\n    voiceDir: \".\",\n}\n",
+            ".{\n    startup: \"startup.hks\",\n    canvasSize: (1280, 720),\n    fonts: .{ path: \"fonts\" },\n    texturesDir: \".\",\n    charactersDir: \".\",\n    soundeffectsDir: \".\",\n    bgmDir: \".\",\n    voiceDir: \".\",\n}\n",
         );
     }
     if !startup_path.is_file() {
@@ -962,13 +960,6 @@ pub fn load_workspace_session(path: &Path) -> Option<WorkspaceSession> {
     if let Some(HsonValue::Bool(b)) = map.get("showLineNumbers") {
         session.show_line_numbers = *b;
     }
-    if let Some(s) = map.get("layoutPreset").and_then(hson_as_nonempty_str) {
-        session.layout_preset = match s.as_str() {
-            "graph" => LayoutPreset::GraphFocus,
-            "focus" => LayoutPreset::ViewportFocus,
-            _ => LayoutPreset::Wide,
-        };
-    }
     if let Some(v) = map.get("leftWidth").and_then(hson_as_f32) {
         session.left_width = v.clamp(220.0, 620.0);
     }
@@ -986,11 +977,6 @@ pub fn save_workspace_session(path: &Path, session: &WorkspaceSession) -> Result
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
     }
-    let preset_str = match session.layout_preset {
-        LayoutPreset::Wide => "wide",
-        LayoutPreset::GraphFocus => "graph",
-        LayoutPreset::ViewportFocus => "focus",
-    };
     let tabs_str = session
         .open_tabs
         .iter()
@@ -1019,7 +1005,6 @@ pub fn save_workspace_session(path: &Path, session: &WorkspaceSession) -> Result
         "    showLineNumbers: {},\n",
         session.show_line_numbers
     ));
-    out.push_str(&format!("    layoutPreset: \"{preset_str}\",\n"));
     out.push_str(&format!("    leftWidth: {:.1},\n", session.left_width));
     out.push_str(&format!("    rightWidth: {:.1},\n", session.right_width));
     out.push_str(&format!(
@@ -1274,7 +1259,6 @@ mod tests {
             show_call_wires: true,
             expand_all_if_blocks: true,
             show_line_numbers: false,
-            layout_preset: LayoutPreset::GraphFocus,
             left_width: 380.0,
             right_width: 310.0,
             viewport_ratio: 0.42,
@@ -1288,7 +1272,6 @@ mod tests {
             GraphScope::Script("scripts/entry.hks".into())
         );
         assert!(sess_reloaded.show_call_wires);
-        assert_eq!(sess_reloaded.layout_preset, LayoutPreset::GraphFocus);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -8,9 +8,6 @@ pub mod unescape;
 #[cfg(test)]
 mod budget_tests;
 
-//#[cfg(test)]
-//mod tests;
-
 pub use cursor::Cursor;
 
 use self::LiteralKind::*;

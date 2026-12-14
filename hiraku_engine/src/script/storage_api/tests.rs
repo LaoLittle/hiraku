@@ -8,14 +8,19 @@ fn isolated(name: &str) -> bool {
     const CHILD: &str = "HIRAKU_STORAGE_CONTRACT_CHILD";
     let name = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
     if std::env::var(CHILD).ok().as_deref() != Some(name.as_str()) {
-        assert!(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
-                .env(CHILD, name)
-                .status()
-                .unwrap()
-                .success()
-        );
+        let scratch = std::env::temp_dir().join(format!(
+            "hiraku-storage-contract-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(&scratch)
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, name)
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert!(status.success());
         return false;
     }
     bevy::tasks::IoTaskPool::get_or_init(|| {
@@ -320,6 +325,9 @@ fn peek_slot_renders_while_io_and_validation_are_blocked() {
 
 #[test]
 fn concurrent_storage_publications_release_every_waiting_execution() {
+    if !isolated("concurrent_storage_publications_release_every_waiting_execution") {
+        return;
+    }
     let first = FixtureSlot::new();
     let second = FixtureSlot::new();
     let code = crate::script::story::compile_story_bytecode(

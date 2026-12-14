@@ -104,10 +104,6 @@ impl StoryHostContext {
                 crate::script::ui_contracts::resolve_ui_function_ref(self.program.as_ref(), value)
                     .map(Arc::new)
             }
-            Value::String(path) => Ok(Arc::new(crate::script::ui_contracts::component_path(
-                self.origin.as_deref().unwrap_or(""),
-                path,
-            ))),
             value => {
                 let role = self
                     .role_codec

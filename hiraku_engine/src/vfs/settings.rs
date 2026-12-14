@@ -29,8 +29,6 @@ pub(super) struct SettingsFile {
     pub(super) user_preferences: HsonMap,
     pub(super) startup: Option<String>,
     pub(super) fonts: FontsSettings,
-    #[cfg(test)]
-    pub(super) backgrounds_dir: Option<String>,
     pub(super) soundeffects_dir: Option<String>,
     pub(super) bgm_dir: Option<String>,
     pub(super) voice_dir: Option<String>,
@@ -164,7 +162,7 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
     let id = take_data_string(&mut data, "id", path)?;
     let user_preferences = take_data_map(&mut data, "userPreferences", path)?.unwrap_or_default();
     let startup = take_data_string(&mut data, "startup", path)?;
-    let _backgrounds_dir = take_data_string(&mut data, "backgroundsDir", path)?;
+    let _ = take_data_string(&mut data, "backgroundsDir", path)?;
     let soundeffects_dir = take_data_string(&mut data, "soundeffectsDir", path)?;
     let bgm_dir = take_data_string(&mut data, "bgmDir", path)?;
     let voice_dir = take_data_string(&mut data, "voiceDir", path)?;
@@ -236,8 +234,6 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
         user_preferences,
         startup,
         fonts,
-        #[cfg(test)]
-        backgrounds_dir: _backgrounds_dir,
         soundeffects_dir,
         bgm_dir,
         voice_dir,

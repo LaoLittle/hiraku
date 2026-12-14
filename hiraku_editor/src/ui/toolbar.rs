@@ -558,45 +558,38 @@ fn handle_preview_launch_requests(
     let target_script = req.script_path;
     let target_line = req.target_line.filter(|&l| l > 1);
 
-    let (rt_cmd, seek_label) = if project.has_dirty_documents() {
-        let overlay = project.build_vfs_overlay();
-        let cmd = RuntimeControl::RestartWithOverlayAtLine {
-            overlay,
-            entry_script: target_script.clone(),
-            target_line,
-        };
-        let label = match (&target_script, target_line) {
-            (Some(path), Some(line)) => {
+    let is_dirty = project.has_dirty_documents();
+    let overlay = project.build_vfs_overlay();
+    let rt_cmd = RuntimeControl::RestartWithOverlayAtLine {
+        overlay,
+        entry_script: target_script.clone(),
+        target_line,
+    };
+    let seek_label = match (&target_script, target_line) {
+        (Some(path), Some(line)) => {
+            if is_dirty {
                 project.log_info(format!("Previewing unsaved draft {path}:{line}..."));
-                Some(format!("{path}:{line}"))
+            } else {
+                project.log_info(format!("Running {path}:{line}..."));
             }
-            (Some(path), None) => {
-                project.log_info(format!("Previewing unsaved draft {path}..."));
-                None
-            }
-            (None, _) => {
-                project.log_info("Previewing unsaved project drafts...");
-                None
-            }
-        };
-        (cmd, label)
-    } else if let Some(path) = target_script {
-        if let Some(line) = target_line {
-            project.log_info(format!("Running {path}:{line}..."));
-            (
-                RuntimeControl::PlayScriptAtLine {
-                    path: path.clone(),
-                    line,
-                },
-                Some(format!("{path}:{line}")),
-            )
-        } else {
-            project.log_info(format!("Running {path}..."));
-            (RuntimeControl::PlayScript { path }, None)
+            Some(format!("{path}:{line}"))
         }
-    } else {
-        project.log_info("Restarting saved project...");
-        (RuntimeControl::RestartSavedProject, None)
+        (Some(path), None) => {
+            if is_dirty {
+                project.log_info(format!("Previewing unsaved draft {path}..."));
+            } else {
+                project.log_info(format!("Running {path}..."));
+            }
+            None
+        }
+        (None, _) => {
+            if is_dirty {
+                project.log_info("Previewing unsaved project drafts...");
+            } else {
+                project.log_info("Restarting saved project...");
+            }
+            None
+        }
     };
 
     // For command-level jumps (`target_line > 1`), freeze the Game Preview on the previous frame

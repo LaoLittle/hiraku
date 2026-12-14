@@ -8,18 +8,6 @@ mod tables;
 
 type SeekPoints = Vec<std::sync::Arc<crate::state::SaveGameData>>;
 
-#[cfg(test)]
-#[derive(Serialize, Deserialize)]
-struct SharedSnapshots {
-    heaps: Vec<ObjectHeap>,
-    references: Vec<u32>,
-    current: Option<StoryRuntimeSnapshot>,
-    history: Vec<crate::state::HistoryRecord>,
-    points: SeekPoints,
-    text_contexts: Vec<std::sync::Arc<hiraku_text::template::TextSnapshot>>,
-    text_references: Vec<u32>,
-}
-
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PreparedSnapshots {
     tables: tables::Tables,
@@ -30,23 +18,6 @@ impl PreparedSnapshots {
         bhson::to_vec_with_limits(&self.tables, crate::storage::payload::BHSON_LIMITS).map_err(|error| {
             StorageError::InvalidSave(format!("failed to encode execution snapshots: {error}"))
         })
-    }
-}
-
-#[cfg(test)]
-fn visit_heaps(
-    current: &mut Option<StoryRuntimeSnapshot>,
-    history: &mut [crate::state::HistoryRecord],
-    points: &mut [std::sync::Arc<crate::state::SaveGameData>],
-    visitor: &mut impl FnMut(&mut ObjectHeap),
-) {
-    if let Some(current) = current {
-        current.visit_heaps(visitor);
-    }
-    for checkpoint in history.iter_mut().filter_map(|r| r.checkpoint.as_mut()).chain(points) {
-        if let Some(snapshot) = &mut std::sync::Arc::make_mut(checkpoint).vm_snapshot {
-            snapshot.visit_heaps(visitor);
-        }
     }
 }
 
@@ -107,6 +78,22 @@ pub(super) fn decode(
 mod tests {
     use super::*;
 
+    fn visit_heaps(
+        current: &mut Option<StoryRuntimeSnapshot>,
+        history: &mut [crate::state::HistoryRecord],
+        points: &mut [std::sync::Arc<crate::state::SaveGameData>],
+        visitor: &mut impl FnMut(&mut ObjectHeap),
+    ) {
+        if let Some(current) = current {
+            current.visit_heaps(visitor);
+        }
+        for checkpoint in history.iter_mut().filter_map(|r| r.checkpoint.as_mut()).chain(points) {
+            if let Some(snapshot) = &mut std::sync::Arc::make_mut(checkpoint).vm_snapshot {
+                snapshot.visit_heaps(visitor);
+            }
+        }
+    }
+
     fn fixture() -> StoryRuntimeSnapshot {
         let code = crate::script::story::compile_story_bytecode(
             "alice.hks",
@@ -166,7 +153,7 @@ mod tests {
             text: Vec::new(),
         }).collect::<Vec<_>>();
         let bytes = encode(&Some(snapshot.clone()), &records, &[]).expect("encode snapshots");
-        let saved = tables::decode(&bytes).expect("shared snapshot encoding");
+        let saved: tables::Tables = bhson::from_slice(&bytes).expect("shared snapshot encoding");
         assert_eq!(
             saved
                 .heaps
@@ -225,7 +212,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let bytes = encode(&Some(snapshot.clone()), &records, &[]).expect("encode history");
-        let saved = tables::decode(&bytes).expect("wire format");
+        let saved: tables::Tables = bhson::from_slice(&bytes).expect("wire format");
         assert_eq!(saved.text_contexts.len(), 1);
         let (current, restored, _) = decode(&bytes).expect("history roundtrip");
         assert_eq!(current, Some(snapshot.clone()));
@@ -245,17 +232,17 @@ mod tests {
     fn corrupt_reference_tables_are_rejected() {
         let bytes = encode(&Some(fixture()), &[], &[]).expect("encode fixture");
         for corruption in 0..3 {
-            let mut saved = tables::decode(&bytes).expect("fixture");
+            let mut wire: tables::Tables = bhson::from_slice(&bytes).expect("fixture");
             match corruption {
                 0 => {
-                    saved.references.pop();
+                    wire.references.pop();
                 }
                 1 => {
-                    saved.references[0] = u32::MAX;
+                    wire.references[0] = u32::MAX;
                 }
-                _ => saved.references.push(0),
+                _ => wire.references.push(0),
             }
-            let prepared = PreparedSnapshots { tables: tables::prepare(saved).expect("corrupted tables") };
+            let prepared = PreparedSnapshots { tables: wire };
             assert!(decode(&prepared.encode().expect("corrupted fixture")).is_err());
         }
     }

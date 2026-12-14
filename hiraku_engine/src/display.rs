@@ -1,7 +1,9 @@
 //! Optional extended-height presentation: the stage retains its authored lens and pixels,
 //! while UI can place content in the extra space. The public canvas remains the final image.
 use crate::{HirakuCanvas, UserSettings, render::camera::WorldCamera, ui::ScreenUiNode};
-use bevy::{camera::{RenderTarget, ScalingMode, visibility::RenderLayers}, ecs::system::SystemParam, prelude::*, render::render_resource::TextureFormat};
+use bevy::{camera::{RenderTarget, ScalingMode, visibility::RenderLayers}, ecs::system::SystemParam, prelude::*};
+#[cfg(test)]
+use bevy::render::render_resource::TextureFormat;
 use std::time::Duration;
 
 /// Content which normally fills the authored screen. The outer modal pick surface

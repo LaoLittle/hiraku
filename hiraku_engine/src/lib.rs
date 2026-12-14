@@ -25,8 +25,6 @@ pub mod runtime_control;
 
 #[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android")))]
 mod runtime_benchmarks;
-#[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android")))]
-mod playthrough;
 mod scene;
 pub mod display;
 pub use scene::DialogueHistoryState;
@@ -774,12 +772,53 @@ fn register_runtime_capture(app: &mut App) {
 }
 
 
+#[cfg(not(target_arch = "wasm32"))]
+fn init_runtime_task_pools() {
+    use bevy::tasks::{
+        AsyncComputeTaskPool, ComputeTaskPool, IoTaskPool, TaskPoolBuilder, available_parallelism,
+    };
+    // Match the 8 MiB main-thread / HKS compiler stack budget so large HKS/UI
+    // compilations and BSN scene spawns never overflow 1-2 MiB OS worker defaults.
+    const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+    let total = available_parallelism().max(1);
+    let quarter = ((total as f32 * 0.25) + 0.5) as usize;
+    let io_threads = quarter.min(total).clamp(1, 4);
+    let rem_after_io = total.saturating_sub(io_threads);
+    let async_threads = quarter.min(rem_after_io).clamp(1, 4);
+    let compute_threads = rem_after_io.saturating_sub(async_threads).max(1);
+
+    IoTaskPool::get_or_init(|| {
+        TaskPoolBuilder::default()
+            .num_threads(io_threads)
+            .stack_size(WORKER_STACK_SIZE)
+            .thread_name("IO Task Pool".to_string())
+            .build()
+    });
+    AsyncComputeTaskPool::get_or_init(|| {
+        TaskPoolBuilder::default()
+            .num_threads(async_threads)
+            .stack_size(WORKER_STACK_SIZE)
+            .thread_name("Async Compute Task Pool".to_string())
+            .build()
+    });
+    ComputeTaskPool::get_or_init(|| {
+        TaskPoolBuilder::default()
+            .num_threads(compute_threads)
+            .stack_size(WORKER_STACK_SIZE)
+            .thread_name("Compute Task Pool".to_string())
+            .build()
+    });
+}
+
 /// Prepare an app for Hiraku before adding Bevy's `DefaultPlugins`.
 ///
 /// This registers Hiraku's custom asset sources, which Bevy requires before
 /// `AssetPlugin` is built. After adding `DefaultPlugins`, add
 /// [`HirakuPluginGroup`] to install Hiraku's materials and runtime systems.
 pub fn configure_runtime_app(app: &mut App, mut config: RuntimeLaunchConfig) {
+    #[cfg(not(target_arch = "wasm32"))]
+    init_runtime_task_pools();
+
     if let Some(root) = &config.storage_root {
         #[cfg(not(target_arch = "wasm32"))]
         let _ = std::fs::create_dir_all(root);

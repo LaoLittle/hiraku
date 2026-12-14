@@ -177,19 +177,6 @@ impl AssetCatalogIndex {
             hiraku_engine::authoring::project_asset_catalog_with_overlay(asset_root, overlay);
     }
 
-    pub fn refresh_engine_catalog(&mut self, asset_root: &Path) {
-        self.engine_catalog = hiraku_engine::authoring::project_asset_catalog(asset_root);
-    }
-
-    /// Returns `(movie_id, source_path)` pairs for all defined movies.
-    pub fn movie_candidates(&self) -> Vec<(String, String)> {
-        self.engine_catalog
-            .movies
-            .iter()
-            .map(|e| (e.id.clone(), e.source_path.clone()))
-            .collect()
-    }
-
     /// Returns `(engine_id, source_path)` pairs for all defined textures.
     pub fn texture_candidates(&self) -> Vec<(String, String)> {
         if !self.engine_catalog.textures.is_empty() {
@@ -340,32 +327,6 @@ pub enum ScriptViewMode {
     Code,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LayoutPreset {
-    #[default]
-    Wide,
-    GraphFocus,
-    ViewportFocus,
-}
-
-impl LayoutPreset {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Wide => "Wide",
-            Self::GraphFocus => "Graph",
-            Self::ViewportFocus => "Focus",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::Wide => Self::GraphFocus,
-            Self::GraphFocus => Self::ViewportFocus,
-            Self::ViewportFocus => Self::Wide,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLevel {
     Info,
@@ -419,7 +380,6 @@ pub struct EditorProject {
     pub show_line_numbers: bool,
     pub pending_scroll_to_command: Option<usize>,
     pub script_view_mode: ScriptViewMode,
-    pub layout_preset: LayoutPreset,
     pub search_query: String,
     pub graph: StoryGraph,
     pub graph_cache: BTreeMap<String, CachedScriptAnalysis>,
@@ -630,7 +590,6 @@ impl EditorProject {
             show_line_numbers: session.show_line_numbers,
             pending_scroll_to_command: None,
             script_view_mode: ScriptViewMode::Commands,
-            layout_preset: session.layout_preset,
             initial_session: session,
             search_query: String::new(),
             graph,
@@ -692,7 +651,7 @@ impl EditorProject {
         let mut assets = AssetCatalogIndex::default();
         for &(rel, src) in embedded_scripts {
             psd_overlay.insert_text(rel, src);
-            let is_ui = rel.starts_with("ui/") || rel.ends_with(".ui.hks");
+            let is_ui = rel.starts_with("ui/");
             if is_ui {
                 assets.ui_scripts.push(rel.to_string());
             }
@@ -773,7 +732,6 @@ impl EditorProject {
             show_line_numbers: true,
             pending_scroll_to_command: None,
             script_view_mode: ScriptViewMode::Commands,
-            layout_preset: LayoutPreset::default(),
             initial_session: WorkspaceSession::default(),
             search_query: String::new(),
             graph,
@@ -1078,7 +1036,7 @@ impl EditorProject {
     pub fn build_vfs_overlay(&self) -> hiraku_engine::VfsOverlay {
         let mut overlay = self.psd_overlay.clone();
         for (rel, doc) in &self.documents {
-            if doc.dirty || !self.root.join(rel).is_file() {
+            if cfg!(target_arch = "wasm32") || doc.dirty || !self.root.join(rel).is_file() {
                 overlay.insert_text(rel, doc.source.clone());
             }
         }
@@ -1254,17 +1212,9 @@ impl EditorProject {
         }
     }
 
-    pub fn update_selected_command_fields(&mut self, fields: CommandFields) -> bool {
-        self.apply_selected_command_fields(fields, false)
-    }
-
     /// Applies an Inspector edit directly to the active in-memory `.hks` document
     /// without blocking on disk I/O (debounced async write persists to `temp/drafts/`).
     pub fn apply_inspector_edit_and_save(&mut self, fields: CommandFields) -> bool {
-        self.apply_selected_command_fields(fields, true)
-    }
-
-    fn apply_selected_command_fields(&mut self, fields: CommandFields, quiet_log: bool) -> bool {
         let Some(path) = self.active_tab.clone() else {
             return false;
         };
@@ -1290,9 +1240,6 @@ impl EditorProject {
             doc.apply_new_source(next_source);
             let max_idx = doc.commands.len().saturating_sub(1);
             self.selected_command = (!doc.commands.is_empty()).then_some(cmd_idx.min(max_idx));
-        }
-        if !quiet_log {
-            self.log_info(format!("Updated {path}"));
         }
         self.refresh_script_cache(&path);
         self.mark_draft_dirty();
@@ -1869,7 +1816,7 @@ impl EditorProject {
         }
     }
 
-    /// Creates a new script (such as a `.ui.hks` screen) with explicit initial source in memory.
+    /// Creates a new script (such as a `ui/*.hks` screen) with explicit initial source in memory.
     pub fn create_script_with_source(&mut self, path: &str, source: String) -> Result<String, String> {
         let rel = path.trim().replace('\\', "/").trim_start_matches('/').to_string();
         if rel.is_empty() || rel.contains("..") {
@@ -2753,7 +2700,6 @@ impl EditorProject {
                 show_call_wires: self.show_call_wires,
                 expand_all_if_blocks: self.expand_all_if_blocks,
                 show_line_numbers: self.show_line_numbers,
-                layout_preset: self.layout_preset,
                 left_width,
                 right_width,
                 viewport_ratio,
@@ -2852,78 +2798,6 @@ impl EditorProject {
         }
         // Cross-tree jump: `@root.scripts.ch02.adv01`
         format!("@root.{}", target_parts.join("."))
-    }
-
-    /// Appends a `story.goto(...)` or `story.call(...)` transition from `source_script` to
-    /// `target_script` purely in memory (with full Undo/Redo support).
-    pub fn connect_scripts(
-        &mut self,
-        source_script: &str,
-        target_script: &str,
-        is_call: bool,
-    ) -> bool {
-        if source_script == target_script
-            || !self.documents.contains_key(source_script)
-            || !self.documents.contains_key(target_script)
-        {
-            return false;
-        }
-        let rel_target = Self::format_relative_script_target(source_script, target_script);
-        let stmt_line = if is_call {
-            format!("story.call({rel_target})")
-        } else {
-            format!("story.goto({rel_target})")
-        };
-
-        let next_source = {
-            let Some(doc) = self.documents.get_mut(source_script) else {
-                return false;
-            };
-            doc.ensure_parsed();
-            // Avoid inserting an exact duplicate top-level transition to the same target.
-            let already_connected = doc.commands.iter().any(|cmd| {
-                cmd.indent == 0
-                    && matches!(
-                        &cmd.fields,
-                        CommandFields::Navigate {
-                            is_call: cmd_is_call,
-                            target,
-                            ..
-                        } if *cmd_is_call == is_call
-                            && script_paths_match(&resolve_relative_script(source_script, target), target_script)
-                    )
-            });
-            if already_connected {
-                self.log_info(format!(
-                    "{} already connects to {}",
-                    display_script_name(source_script),
-                    display_script_name(target_script)
-                ));
-                return false;
-            }
-            let mut out = doc.source.clone();
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str(&stmt_line);
-            out.push('\n');
-            out
-        };
-
-        if let Some(doc) = self.documents.get_mut(source_script) {
-            doc.apply_new_source(next_source);
-        }
-        self.refresh_script_cache(source_script);
-        self.mark_draft_dirty();
-        self.rebuild_graph();
-        let kind_label = if is_call { "call" } else { "goto" };
-        self.log_info(format!(
-            "Connected {} -> {} ({kind_label})",
-            display_script_name(source_script),
-            display_script_name(target_script)
-        ));
-        self.bump_graph();
-        true
     }
 
     /// Removes a matching `story.goto(...)` or `story.call(...)` statement from `source_script`
@@ -4075,10 +3949,47 @@ fn unquote_hks_literal(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    struct TempDemoCopy(PathBuf);
+    impl TempDemoCopy {
+        fn new() -> Self {
+            let src_demo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo_project");
+            let dst = std::env::temp_dir().join(format!(
+                "hiraku_editor_demo_test_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fn copy_tree(src: &Path, dst: &Path) {
+                fs::create_dir_all(dst).unwrap();
+                for entry in fs::read_dir(src).unwrap().flatten() {
+                    let p = entry.path();
+                    let out = dst.join(entry.file_name());
+                    if p.is_dir() {
+                        copy_tree(&p, &out);
+                    } else if p.is_file() {
+                        fs::copy(&p, &out).unwrap();
+                    }
+                }
+            }
+            fs::create_dir_all(&dst).unwrap();
+            fs::copy(src_demo.join("project.hson"), dst.join("project.hson")).unwrap();
+            copy_tree(&src_demo.join("project"), &dst.join("project"));
+            Self(dst)
+        }
+    }
+    impl Drop for TempDemoCopy {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn loads_demo_project_and_passes_engine_diagnostics() {
-        let demo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo_project");
-        let mut project = EditorProject::load_directory(&demo_dir);
+        let demo = TempDemoCopy::new();
+        let demo_dir = &demo.0;
+        let mut project = EditorProject::load_directory(demo_dir);
         assert_eq!(project.root, canonicalize_clean(&demo_dir.join("project")));
         assert!(project.documents.contains_key("startup.hks"));
         assert!(project.documents.contains_key("scripts/entry.hks"));
@@ -4099,8 +4010,8 @@ mod tests {
 
     #[test]
     fn edit_command_updates_graph_and_supports_undo_redo() {
-        let demo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demo_project");
-        let mut project = EditorProject::load_directory(&demo_dir);
+        let demo = TempDemoCopy::new();
+        let mut project = EditorProject::load_directory(&demo.0);
         project.open_script("scripts/entry.hks");
         let orig = project.active_doc().unwrap().source.clone();
 
@@ -4230,10 +4141,13 @@ mod tests {
             .expect("scaffold should succeed");
         let mut project = EditorProject::load_directory(&ws_root);
 
-        // Create two in-memory scripts and connect them via Goto -> Switch to Call -> Rename -> Disconnect.
+        // Create two in-memory scripts and connect them via Navigate port -> Switch to Call -> Rename -> Disconnect.
         let s1 = project.create_new_script_at(None, Some(Vec2::new(300.0, 100.0)));
         let s2 = project.create_new_script_at(None, Some(Vec2::new(620.0, 100.0)));
-        assert!(project.connect_scripts(&s1, &s2, false));
+        project.open_script(&s1);
+        project.insert_command(NewCommandPreset::Navigate);
+        let nav_line = project.documents[&s1].commands[project.selected_command.unwrap()].line;
+        assert!(project.set_connection_target_at_line(&s1, nav_line, Some(&s2)));
         assert!(project.documents[&s1].source.contains("story.goto(@scene_2)"));
         assert!(project.graph.edges.iter().any(|e| {
             e.source_node_id == format!("script:{s1}")
@@ -4304,7 +4218,10 @@ mod tests {
         // Folder scope: create folder with 2 scripts, enter folder, snapshot positions, then add 3rd script.
         let f1 = project.create_new_script_at(Some("route_x"), None);
         let f2 = project.create_new_script_at(Some("route_x"), None);
-        assert!(project.connect_scripts(&f1, &f2, false));
+        project.open_script(&f1);
+        project.insert_command(NewCommandPreset::Navigate);
+        let f1_nav_line = project.documents[&f1].commands[project.selected_command.unwrap()].line;
+        assert!(project.set_connection_target_at_line(&f1, f1_nav_line, Some(&f2)));
         project.enter_folder_scope("route_x".to_string());
         // Clear any pre-existing folder positions to reproduce entering an untouched folder.
         project.scoped_positions.remove("folder:route_x");
@@ -4459,7 +4376,7 @@ mod tests {
 
         let req = project
             .detect_choice_param_requirement()
-            .expect("should detect danger: Bool from choice.ui.hks");
+            .expect("should detect danger: Bool from choice.hks");
         assert_eq!(req.name, "danger");
         assert_eq!(req.type_name, "Bool");
 
