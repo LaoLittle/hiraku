@@ -1152,7 +1152,7 @@ pub fn insert_widget_into_container(
         UiInsertWidgetKind::ImageButton => {
             let asset = default_texture.unwrap_or("ui/button");
             format!(
-                "{indent}button {{ }}.at(.abs({cx}, {cy})).size(.abs(260, 84)).buttonImage(\"{asset}\").hoveredButtonImage(\"{asset}\").onClick {{ () }}\n"
+                "{indent}button {{ spacer() }}.at(.abs({cx}, {cy})).size(.abs(260, 84)).buttonImage(\"{asset}\").hoveredButtonImage(\"{asset}\").onClick {{ () }}\n"
             )
         }
         UiInsertWidgetKind::Column => {

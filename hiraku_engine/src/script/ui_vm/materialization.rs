@@ -894,13 +894,20 @@ fn materialize_button(
         (draft.enabled, None)
     };
     let normal_handles = closure_children(draft.content, program, registry, context)?;
-    if normal_handles.len() != 1 {
+    let normal = if normal_handles.is_empty() && draft.button_background_texture.is_some() {
+        ScreenNode::Spacer(SpacerNode {
+            width: 0.0,
+            height: 0.0,
+            layout: Default::default(),
+        })
+    } else if normal_handles.len() != 1 {
         return Err(UiVmError::Invalid(format!(
             "button content must produce exactly one text, image, row, column, or spacer node, got {}",
             normal_handles.len()
         )));
-    }
-    let normal = materialize_node(normal_handles[0], program, registry, context, textures)?;
+    } else {
+        materialize_node(normal_handles[0], program, registry, context, textures)?
+    };
     let hovered = materialize_button_state(
         draft.hovered,
         "hovered",
