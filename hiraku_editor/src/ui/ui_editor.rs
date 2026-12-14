@@ -1118,10 +1118,26 @@ fn on_bind_ui_screen_to_startup(
         .strip_suffix(".hks")
         .unwrap_or("title")
         .to_ascii_lowercase();
-    let role = match stem.as_str() {
-        "title" | "dialogue" | "choice" | "history" | "save" | "load" | "settings" | "menu"
-        | "gallery" | "loading" => stem.as_str(),
-        _ => "title",
+    let role = if stem == "dialogue" || stem.starts_with("dialogue_") {
+        "dialogue"
+    } else if stem == "choice" || stem.starts_with("choice_") {
+        "choice"
+    } else if stem == "history" || stem.starts_with("history_") {
+        "history"
+    } else if stem == "save" || stem.starts_with("save_") {
+        "save"
+    } else if stem == "load" || stem.starts_with("load_") {
+        "load"
+    } else if stem == "settings" || stem.starts_with("settings_") {
+        "settings"
+    } else if stem == "menu" || stem.starts_with("menu_") {
+        "menu"
+    } else if stem == "gallery" || stem.starts_with("gallery_") {
+        "gallery"
+    } else if stem == "loading" || stem.starts_with("loading_") {
+        "loading"
+    } else {
+        "title"
     };
     project.bind_ui_screen_in_startup(&path, role);
 }
