@@ -933,7 +933,9 @@ pub fn update_widget_rect(
             }
         };
         edits.push((pos.arg_span.clone(), rep));
-    } else {
+    } else if (new_x - node.resolved_rect[0]).abs() > 0.5
+        || (new_y - node.resolved_rect[1]).abs() > 0.5
+    {
         append_suffix.push_str(&format!(
             ".at(.abs({}, {}))",
             format_coord_num(rel_x),
@@ -1637,6 +1639,15 @@ global fn view() -> UiNode {
         assert_eq!(btn.kind, UiWidgetKind::Button);
         let updated = update_widget_button_image(src, btn, "\"ui/select/normal\"");
         assert!(updated.contains(".buttonImage(\"ui/select/normal\")"));
+        // Resizing a flow-laid-out child inside ChoiceOptions must not pin it with `.at(.abs(0, 0))`.
+        let parent_rect = model.coord_reference_rect(btn.id, (1920, 1080));
+        let r = btn.resolved_rect;
+        let resized = update_widget_rect(src, btn, parent_rect, r[0], r[1], 1156.0, 134.0);
+        assert!(resized.contains(".size(.abs(1156, 134))"));
+        assert!(
+            !resized.contains(".at("),
+            "resizing a flow-layout choice button should not inject `.at(...)`: {resized}"
+        );
         let model2 = parse_ui_document(&updated, (1920, 1080));
         let btn2 = model2
             .nodes
