@@ -414,6 +414,7 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                     justify_content: JustifyContent::SpaceBetween,
                     padding: UiRect::horizontal(px(12)),
                     border: UiRect::bottom(px(1)),
+                    border_radius: BorderRadius::top(px(7)),
                 }
                 FileDialogHeader
                 BackgroundColor({colors::PANEL_HEADER_BG})
@@ -717,6 +718,7 @@ pub fn file_dialog_overlay_scene() -> impl Scene {
                     padding: UiRect::axes(px(12), px(8)),
                     column_gap: px(10),
                     border: UiRect::top(px(1)),
+                    border_radius: BorderRadius::bottom(px(7)),
                 }
                 BackgroundColor({colors::PANEL_HEADER_BG})
                 BorderColor::all(colors::PANEL_BORDER)

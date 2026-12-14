@@ -2969,7 +2969,7 @@ fn spawn_async_block_inspector(
                 BackgroundColor({colors::GRAPH_PORT_BG})
                 BorderColor::all(colors::PANEL_BORDER)
                 SplitDeferredAwaitBtn
-                Tooltip("Convert to named task handle + separate await row you can drag down")
+                Tooltip("Split to Deferred Await")
                 EntityCursor::System(SystemCursorIcon::Pointer)
                 on(on_split_deferred_await_press)
                 Children [
@@ -3642,7 +3642,7 @@ fn spawn_fluent_call_inspector(
                 BackgroundColor({colors::GRAPH_PORT_BG})
                 BorderColor::all(colors::PANEL_BORDER)
                 SplitDeferredAwaitBtn
-                Tooltip("Capture task handle + insert separate await row you can drag down")
+                Tooltip("Split to Deferred Await")
                 EntityCursor::System(SystemCursorIcon::Pointer)
                 on(on_split_deferred_await_press)
                 Children [
@@ -3781,7 +3781,7 @@ fn spawn_fluent_param_control(
                     BackgroundColor({colors::TAB_ACTIVE_BG})
                     BorderColor::all(colors::TAB_ACTIVE_BORDER)
                     FluentPointKindToggleBtn { mod_index: {binding.mod_index}, arg_index: {binding.arg_index} }
-                    Tooltip("Click to toggle .pos / .rel")
+                    Tooltip("Toggle .pos / .rel")
                     EntityCursor::System(SystemCursorIcon::Pointer)
                     on(on_fluent_point_kind_toggle)
                     Children [
@@ -3878,7 +3878,7 @@ fn spawn_fluent_param_control(
                 BackgroundColor({colors::TAB_ACTIVE_BG})
                 BorderColor::all(colors::TAB_ACTIVE_BORDER)
                 FluentDurationUnitToggleBtn { mod_index: {binding.mod_index}, arg_index: {binding.arg_index} }
-                Tooltip("Click to toggle seconds (s) / milliseconds (ms)")
+                Tooltip("Toggle s / ms")
                 EntityCursor::System(SystemCursorIcon::Pointer)
                 on(on_fluent_duration_unit_toggle)
                 Children [
@@ -5354,7 +5354,7 @@ fn spawn_condition_editor(
                 BackgroundColor({colors::TAB_ACTIVE_BG})
                 BorderColor::all(colors::TAB_ACTIVE_BORDER)
                 ConditionActionBtn::ToggleRootCombinator
-                Tooltip("Click to toggle All (AND) / Any (OR)")
+                Tooltip("Toggle AND / OR")
                 EntityCursor::System(SystemCursorIcon::Pointer)
                 on(on_condition_action_press)
                 Children [

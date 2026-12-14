@@ -4,21 +4,23 @@
 //! Blender-style workspace top bar:
 //! - Left: Hub Home, Project switcher, Workspace Tabs (`Story` | `Characters`), and Search filter
 //! - Right: Right-aligned Playback Transport (`Play/Pause`, `Step`, `Run File`, `Restart`),
-//!   followed by `Undo`, `Redo`, `Save`, `Check`, `Build`, `Log`, and OS window controls
+//!   followed by `Undo`, `Redo`, `Save`, `Check`, `Build`, and OS window controls
 
 use bevy::{
+    ecs::system::SystemParam,
     feathers::{
         constants::{fonts, size},
         controls::{
-            ButtonVariant, FeathersTextInput, FeathersTextInputContainer, FeathersToolButton,
+            ButtonVariant, FeathersButton, FeathersTextInput, FeathersTextInputContainer,
+            FeathersToolButton,
         },
         display::caption,
         font_styles::InheritableFont,
     },
     input_focus::InputFocus,
-    picking::cursor::EntityCursor,
+    picking::{cursor::EntityCursor, hover::HoverMap},
     prelude::*,
-    text::{EditableText, FontSourceTemplate, TextEditChange},
+    text::{EditableText, FontSourceTemplate, TextEdit, TextEditChange},
     ui::InteractionDisabled,
     ui_widgets::Activate,
     window::{RequestRedraw, SystemCursorIcon},
@@ -28,6 +30,8 @@ use hiraku_engine::{
     input::{HirakuAction, HirakuActionInput},
     runtime_control::{RestartState, RuntimeControl, RuntimeControlStatus},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use hiraku_hdp::{CompressionMethod, CompressionOptions, PackOptions};
 
 use crate::icons::{self, Icon};
 use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard, WorkbenchWorkspaceTab};
@@ -92,23 +96,627 @@ struct HdpBuildJob {
     rx: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Result<crate::model::HdpBuildReport, String>>>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BuildCompressionPreset {
+    #[default]
+    ZstdFast,
+    ZstdBest,
+    Store,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BuildUastcPreset {
+    #[default]
+    Off,
+    Cached,
+    NoCache,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BuildVolumePreset {
+    #[default]
+    Single,
+    MiB8,
+    MiB32,
+    MiB128,
+    MiB512,
+    GiB1,
+    GiB2,
+    Custom,
+}
+
+impl BuildVolumePreset {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Single => "Single",
+            Self::MiB8 => "8 MiB",
+            Self::MiB32 => "32 MiB",
+            Self::MiB128 => "128 MiB",
+            Self::MiB512 => "512 MiB",
+            Self::GiB1 => "1 GiB",
+            Self::GiB2 => "2 GiB",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BuildVideoPreset {
+    High,
+    #[default]
+    Balanced,
+    Compact,
+}
+
+#[derive(Resource)]
+struct BuildPopoverState {
+    open: bool,
+    just_opened: bool,
+    pending_seed_output: bool,
+    pending_seed_custom_vol: bool,
+    volume_dropdown_open: bool,
+    last_project_root: Option<std::path::PathBuf>,
+    output_filename: String,
+    compression: BuildCompressionPreset,
+    uastc: BuildUastcPreset,
+    volume_split: BuildVolumePreset,
+    custom_volume_mib: String,
+    video_quality: BuildVideoPreset,
+}
+
+impl Default for BuildPopoverState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            just_opened: false,
+            pending_seed_output: false,
+            pending_seed_custom_vol: false,
+            volume_dropdown_open: false,
+            last_project_root: None,
+            output_filename: String::new(),
+            compression: BuildCompressionPreset::default(),
+            uastc: BuildUastcPreset::default(),
+            volume_split: BuildVolumePreset::default(),
+            custom_volume_mib: "64".to_string(),
+            video_quality: BuildVideoPreset::default(),
+        }
+    }
+}
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct BuildPopoverOverlay;
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildToolbarButton;
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildOutputNameInput;
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildOutputDirLabel;
+
+#[derive(Component, Default, Clone, Copy, PartialEq, Eq)]
+struct BuildCompressionPill(BuildCompressionPreset);
+
+#[derive(Component, Default, Clone, Copy, PartialEq, Eq)]
+struct BuildUastcPill(BuildUastcPreset);
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildVolumeDropdownButton;
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildVolumeDropdownLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildVolumeDropdownMenu;
+
+#[derive(Component, Default, Clone, Copy, PartialEq, Eq)]
+struct BuildVolumeOption(BuildVolumePreset);
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildCustomVolumeWrapper;
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildCustomVolumeInput;
+
+#[derive(Component, Default, Clone, Copy, PartialEq, Eq)]
+struct BuildVideoPill(BuildVideoPreset);
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildConfirmButton;
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildConfirmLabel;
+
 impl Plugin for ToolbarPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<PreviewLaunchRequest>()
             .init_resource::<RuntimeFeedbackTracker>()
             .init_resource::<HdpBuildJob>()
+            .init_resource::<BuildPopoverState>()
             .add_systems(
                 Update,
                 (
                     handle_preview_launch_requests,
                     handle_toolbar_file_dialog_results,
                     poll_hdp_build_job,
+                    dismiss_build_popover,
+                    sync_build_popover_ui,
                     handle_editor_shortcuts,
                     sync_runtime_feedback,
                     sync_toolbar_labels,
                     sync_undo_redo_buttons,
                 ),
             );
+    }
+}
+
+/// Pop-up Build Package settings dialog anchored below the top-right Build button.
+pub fn build_popover_overlay_scene() -> impl Scene {
+    bsn! {
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(46),
+            right: px(10),
+            width: px(356),
+            display: Display::None,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Stretch,
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(8)),
+            overflow: Overflow::visible(),
+        }
+        ZIndex(85)
+        BuildPopoverOverlay
+        BackgroundColor({colors::PANEL_BG})
+        BorderColor::all(colors::ROW_SELECTED_BORDER.with_alpha(0.65))
+        Pickable::default()
+        on(on_build_popover_absorb_press)
+        Children [
+            // Header
+            Node {
+                width: percent(100),
+                height: px(34),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect::horizontal(px(10)),
+                column_gap: px(8),
+                border: UiRect::bottom(px(1)),
+                border_radius: BorderRadius::top(px(7)),
+            }
+            BackgroundColor({colors::PANEL_HEADER_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(6),
+                }
+                Pickable::IGNORE
+                Children [
+                    @{icons::icon(Icon::Package, 13.5, colors::GRAPH_NODE_SELECTED_BORDER)}
+                    --
+                    Text("Build Package")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: size::COMPACT_FONT,
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::X, 13.5)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Close (Esc)")
+                on(on_build_popover_close_clicked)
+            ]
+            --
+            // Options body
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(12)),
+                row_gap: px(11),
+            }
+            Children [
+                // Output file name
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(4),
+                }
+                Children [
+                    Text("Output File")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    @FeathersTextInputContainer
+                    Node {
+                        width: percent(100),
+                        min_height: px(26),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        @FeathersTextInput
+                        BuildOutputNameInput
+                        InheritableFont {
+                            font: fonts::MONO,
+                            font_size: size::COMPACT_FONT,
+                        }
+                        on(on_build_output_name_changed)
+                    ]
+                    --
+                    Text("build/")
+                    BuildOutputDirLabel
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    TextLayout::new(Justify::Left, LineBreak::AnyCharacter)
+                ]
+                --
+                // Compression preset
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(4),
+                }
+                Children [
+                    Text("Compression")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        column_gap: px(4),
+                    }
+                    Children [
+                        @build_option_pill("Zstd Fast")
+                        BuildCompressionPill(BuildCompressionPreset::ZstdFast)
+                        on(on_build_compression_press)
+                        --
+                        @build_option_pill("Zstd Best")
+                        BuildCompressionPill(BuildCompressionPreset::ZstdBest)
+                        on(on_build_compression_press)
+                        --
+                        @build_option_pill("Store")
+                        BuildCompressionPill(BuildCompressionPreset::Store)
+                        on(on_build_compression_press)
+                    ]
+                ]
+                --
+                // Textures (UASTC KTX2)
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(4),
+                }
+                Children [
+                    Text("Textures (UASTC)")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        column_gap: px(4),
+                    }
+                    Children [
+                        @build_option_pill("Off")
+                        BuildUastcPill(BuildUastcPreset::Off)
+                        on(on_build_uastc_press)
+                        --
+                        @build_option_pill("UASTC")
+                        BuildUastcPill(BuildUastcPreset::Cached)
+                        on(on_build_uastc_press)
+                        --
+                        @build_option_pill("No Cache")
+                        BuildUastcPill(BuildUastcPreset::NoCache)
+                        on(on_build_uastc_press)
+                    ]
+                ]
+                --
+                // Volume size dropdown (+ optional Custom MiB integer input)
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(4),
+                }
+                Children [
+                    Text("Volume Size")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(6),
+                    }
+                    Children [
+                        // Dropdown anchor wrapper
+                        Node {
+                            flex_grow: 1.0,
+                            flex_basis: px(0),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                        }
+                        Children [
+                            Node {
+                                width: percent(100),
+                                height: px(26),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                justify_content: JustifyContent::SpaceBetween,
+                                padding: UiRect::horizontal(px(8)),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(4)),
+                            }
+                            BuildVolumeDropdownButton
+                            BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.55)})
+                            BorderColor::all(colors::PANEL_BORDER)
+                            EntityCursor::System(SystemCursorIcon::Pointer)
+                            on(on_build_volume_dropdown_press)
+                            Children [
+                                Text("Single")
+                                BuildVolumeDropdownLabel
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                    font_size: FontSize::Px(11.5),
+                                }
+                                TextColor({colors::TEXT_PRIMARY})
+                                TextLayout { linebreak: LineBreak::NoWrap }
+                                Pickable::IGNORE
+                                --
+                                @{icons::icon(Icon::ChevronDown, 12.5, colors::TEXT_MUTED)}
+                            ]
+                            --
+                            // Dropdown menu list
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(0),
+                                top: px(28),
+                                width: percent(100),
+                                display: Display::None,
+                                flex_direction: FlexDirection::Column,
+                                padding: UiRect::all(px(4)),
+                                row_gap: px(2),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(6)),
+                            }
+                            GlobalZIndex(200)
+                            BuildVolumeDropdownMenu
+                            BackgroundColor({Color::srgb(0.105, 0.112, 0.128)})
+                            BorderColor::all(colors::ROW_SELECTED_BORDER.with_alpha(0.6))
+                            Pickable::default()
+                            on(on_build_popover_absorb_press)
+                            Children [
+                                @build_volume_dropdown_item(BuildVolumePreset::Single)
+                                --
+                                @build_volume_dropdown_item(BuildVolumePreset::MiB8)
+                                --
+                                @build_volume_dropdown_item(BuildVolumePreset::MiB32)
+                                --
+                                @build_volume_dropdown_item(BuildVolumePreset::MiB128)
+                                --
+                                @build_volume_dropdown_item(BuildVolumePreset::MiB512)
+                                --
+                                @build_volume_dropdown_item(BuildVolumePreset::GiB1)
+                                --
+                                @build_volume_dropdown_item(BuildVolumePreset::GiB2)
+                                --
+                                @build_volume_dropdown_item(BuildVolumePreset::Custom)
+                            ]
+                        ]
+                        --
+                        // Custom integer MiB input (visible only when Custom is selected)
+                        Node {
+                            width: px(116),
+                            flex_shrink: 0.0,
+                            display: Display::None,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(5),
+                        }
+                        BuildCustomVolumeWrapper
+                        Children [
+                            @FeathersTextInputContainer
+                            Node {
+                                flex_grow: 1.0,
+                                flex_basis: px(0),
+                                min_width: px(0),
+                                min_height: px(26),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(4)),
+                            }
+                            BorderColor::all(colors::PANEL_BORDER)
+                            Children [
+                                @FeathersTextInput
+                                BuildCustomVolumeInput
+                                InheritableFont {
+                                    font: fonts::MONO,
+                                    font_size: size::COMPACT_FONT,
+                                }
+                                on(on_build_custom_volume_changed)
+                            ]
+                            --
+                            Text("MiB")
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(11.0),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                            TextLayout { linebreak: LineBreak::NoWrap }
+                            Pickable::IGNORE
+                        ]
+                    ]
+                ]
+                --
+                // Video quality preset (used when converting non-AV1 videos)
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(4),
+                }
+                Children [
+                    Text("Video Quality")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        column_gap: px(4),
+                    }
+                    Children [
+                        @build_option_pill("High")
+                        BuildVideoPill(BuildVideoPreset::High)
+                        on(on_build_video_press)
+                        --
+                        @build_option_pill("Balanced")
+                        BuildVideoPill(BuildVideoPreset::Balanced)
+                        on(on_build_video_press)
+                        --
+                        @build_option_pill("Compact")
+                        BuildVideoPill(BuildVideoPreset::Compact)
+                        on(on_build_video_press)
+                    ]
+                ]
+            ]
+            --
+            // Footer actions
+            Node {
+                width: percent(100),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::FlexEnd,
+                padding: UiRect::axes(px(12), px(8)),
+                column_gap: px(6),
+                border: UiRect::top(px(1)),
+                border_radius: BorderRadius::bottom(px(7)),
+            }
+            BackgroundColor({colors::PANEL_HEADER_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                @FeathersButton {
+                    @caption: bsn! { @caption("Cancel") },
+                    @variant: ButtonVariant::Plain,
+                }
+                on(on_build_popover_close_clicked)
+                --
+                @FeathersButton {
+                    @caption: bsn! {
+                        Text("Build")
+                        BuildConfirmLabel
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                    },
+                    @variant: ButtonVariant::Primary,
+                }
+                BuildConfirmButton
+                on(on_build_confirm_clicked)
+            ]
+        ]
+    }
+}
+
+fn build_option_pill(label: &'static str) -> impl Scene {
+    bsn! {
+        Node {
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            height: px(25),
+            display: Display::Flex,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(4)),
+            padding: UiRect::horizontal(px(6)),
+        }
+        BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.55)})
+        BorderColor::all(colors::PANEL_BORDER)
+        EntityCursor::System(SystemCursorIcon::Pointer)
+        Children [
+            Text({label})
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                font_size: FontSize::Px(11.0),
+            }
+            TextColor({colors::TEXT_PRIMARY})
+            TextLayout { linebreak: LineBreak::NoWrap }
+            Pickable::IGNORE
+        ]
+    }
+}
+
+fn build_volume_dropdown_item(preset: BuildVolumePreset) -> impl Scene {
+    let label = preset.label();
+    bsn! {
+        Node {
+            width: percent(100),
+            height: px(24),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            padding: UiRect::horizontal(px(8)),
+            border_radius: BorderRadius::all(px(4)),
+        }
+        BuildVolumeOption(preset)
+        BackgroundColor({Color::NONE})
+        EntityCursor::System(SystemCursorIcon::Pointer)
+        on(on_build_volume_option_press)
+        Children [
+            Text({label})
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                font_size: FontSize::Px(11.5),
+            }
+            TextColor({colors::TEXT_PRIMARY})
+            TextLayout { linebreak: LineBreak::NoWrap }
+            Pickable::IGNORE
+        ]
     }
 }
 
@@ -425,6 +1033,7 @@ pub fn toolbar_scene() -> impl Scene {
                     @caption: bsn! { @{icons::button_icon(Icon::Package, 14.0)} },
                     @variant: ButtonVariant::Normal,
                 }
+                BuildToolbarButton
                 Tooltip("Build")
                 on(on_build_hdp_clicked)
                 --
@@ -670,54 +1279,614 @@ fn on_check_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
 
 fn on_build_hdp_clicked(
     _: On<Activate>,
+    project: Res<EditorProject>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if popover.open {
+        popover.open = false;
+        popover.volume_dropdown_open = false;
+        redraw.write(RequestRedraw);
+        return;
+    }
+    let switched_project = popover.last_project_root.as_ref() != Some(&project.root);
+    if switched_project || popover.output_filename.trim().is_empty() {
+        let slug = crate::model::asset_import::normalize_asset_slug(&project.name);
+        popover.output_filename = format!("{slug}.hdp");
+        popover.last_project_root = Some(project.root.clone());
+    }
+    popover.pending_seed_output = true;
+    popover.pending_seed_custom_vol = popover.volume_split == BuildVolumePreset::Custom;
+    popover.volume_dropdown_open = false;
+    popover.open = true;
+    popover.just_opened = true;
+    redraw.write(RequestRedraw);
+}
+
+fn on_build_popover_absorb_press(
+    mut press: On<PointerPress>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if popover.volume_dropdown_open {
+        popover.volume_dropdown_open = false;
+        redraw.write(RequestRedraw);
+    }
+    press.propagate(false);
+}
+
+fn on_build_popover_close_clicked(
+    _: On<Activate>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    popover.open = false;
+    popover.volume_dropdown_open = false;
+    redraw.write(RequestRedraw);
+}
+
+fn on_build_output_name_changed(
+    _: On<TextEditChange>,
+    q_input: Single<&EditableText, With<BuildOutputNameInput>>,
+    mut popover: ResMut<BuildPopoverState>,
+) {
+    popover.output_filename = q_input.value().to_string();
+}
+
+fn on_build_custom_volume_changed(
+    _: On<TextEditChange>,
+    mut q_input: Single<&mut EditableText, With<BuildCustomVolumeInput>>,
+    mut popover: ResMut<BuildPopoverState>,
+) {
+    let raw = q_input.value().to_string();
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if digits != raw {
+        q_input.queue_edit(TextEdit::SelectAll);
+        q_input.queue_edit(TextEdit::Insert(digits.clone().into()));
+    }
+    popover.custom_volume_mib = digits;
+}
+
+fn on_build_compression_press(
+    mut press: On<PointerPress>,
+    q_pills: Query<&BuildCompressionPill>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(pill) = q_pills.get(press.event_target()) {
+        popover.compression = pill.0;
+        popover.volume_dropdown_open = false;
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_build_uastc_press(
+    mut press: On<PointerPress>,
+    q_pills: Query<&BuildUastcPill>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(pill) = q_pills.get(press.event_target()) {
+        popover.uastc = pill.0;
+        popover.volume_dropdown_open = false;
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_build_volume_dropdown_press(
+    mut press: On<PointerPress>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    popover.volume_dropdown_open = !popover.volume_dropdown_open;
+    press.propagate(false);
+    redraw.write(RequestRedraw);
+}
+
+fn on_build_volume_option_press(
+    mut press: On<PointerPress>,
+    q_opts: Query<&BuildVolumeOption>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(opt) = q_opts.get(press.event_target()) {
+        popover.volume_split = opt.0;
+        popover.volume_dropdown_open = false;
+        if opt.0 == BuildVolumePreset::Custom {
+            if popover.custom_volume_mib.trim().is_empty() {
+                popover.custom_volume_mib = "64".to_string();
+            }
+            popover.pending_seed_custom_vol = true;
+        }
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_build_video_press(
+    mut press: On<PointerPress>,
+    q_pills: Query<&BuildVideoPill>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(pill) = q_pills.get(press.event_target()) {
+        popover.video_quality = pill.0;
+        popover.volume_dropdown_open = false;
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_build_confirm_clicked(
+    _: On<Activate>,
     mut project: ResMut<EditorProject>,
+    mut popover: ResMut<BuildPopoverState>,
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     mut build_job: ResMut<HdpBuildJob>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if build_job.rx.is_some() {
-        project.log_warn("HDP build is already running in background...");
+        project.log_warn("Build already in progress.");
         project.open_logs_drawer();
         return;
     }
     if project.has_unsaved_changes()
         && let Err(err) = project.save_all_dirty()
     {
-        project.log_error(format!("Save before HDP build failed: {err}"));
+        project.log_error(format!("Save before build failed: {err}"));
         project.open_logs_drawer();
         return;
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = build_job;
-        project.log_warn("HDP release packaging is only available in the desktop editor.");
+        popover.open = false;
+        project.log_warn("Packaging is only available on desktop.");
         project.open_logs_drawer();
+        redraw.write(RequestRedraw);
         return;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-    let project_root = project.root.clone();
-    let temp_dir = project.structure.temp_dir.clone();
-    let build_dir = project.structure.build_dir.clone();
-    let name = project.name.clone();
+        let project_root = project.root.clone();
+        let temp_dir = project.structure.temp_dir.clone();
+        let build_dir = project.structure.build_dir.clone();
+        let name = project.name.clone();
 
-    project.log_info(format!(
-        "Building release HDP package for \"{name}\" (excluding .psd, transcoding non-AV1 videos via ffmpeg)..."
-    ));
-    project.open_logs_drawer();
+        let raw_name = popover.output_filename.trim();
+        let filename = if raw_name.is_empty() {
+            format!("{}.hdp", crate::model::asset_import::normalize_asset_slug(&name))
+        } else if raw_name.ends_with(".hdp") {
+            raw_name.to_string()
+        } else {
+            format!("{raw_name}.hdp")
+        };
+        let output_path = build_dir.join(&filename);
 
-    let (tx, rx) = std::sync::mpsc::channel();
-    build_job.rx = Some(std::sync::Mutex::new(rx));
-    std::thread::spawn(move || {
-        let res = crate::model::build_hdp_package(
-            &project_root,
-            &temp_dir,
-            &build_dir,
-            &name,
-            &crate::model::HdpBuildOptions::default(),
-        );
-        let _ = tx.send(res);
-    });
+        let compression = match popover.compression {
+            BuildCompressionPreset::ZstdFast => CompressionOptions {
+                method: CompressionMethod::ZSTD,
+                level: 3,
+                ..Default::default()
+            },
+            BuildCompressionPreset::ZstdBest => CompressionOptions {
+                method: CompressionMethod::ZSTD,
+                level: 9,
+                ..Default::default()
+            },
+            BuildCompressionPreset::Store => CompressionOptions {
+                method: CompressionMethod::STORED,
+                level: 0,
+                ..Default::default()
+            },
+        };
+        let max_volume_size = match popover.volume_split {
+            BuildVolumePreset::Single => None,
+            BuildVolumePreset::MiB8 => Some(8 * 1024 * 1024),
+            BuildVolumePreset::MiB32 => Some(32 * 1024 * 1024),
+            BuildVolumePreset::MiB128 => Some(128 * 1024 * 1024),
+            BuildVolumePreset::MiB512 => Some(512 * 1024 * 1024),
+            BuildVolumePreset::GiB1 => Some(1024 * 1024 * 1024),
+            BuildVolumePreset::GiB2 => Some(2 * 1024 * 1024 * 1024),
+            BuildVolumePreset::Custom => {
+                let mib = popover
+                    .custom_volume_mib
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap_or(64)
+                    .max(1);
+                Some(mib.saturating_mul(1024 * 1024))
+            }
+        };
+        let (uastc, uastc_cache) = match popover.uastc {
+            BuildUastcPreset::Off => (false, true),
+            BuildUastcPreset::Cached => (true, true),
+            BuildUastcPreset::NoCache => (true, false),
+        };
+        let av1_crf = match popover.video_quality {
+            BuildVideoPreset::High => 26,
+            BuildVideoPreset::Balanced => 32,
+            BuildVideoPreset::Compact => 38,
+        };
+        let options = crate::model::HdpBuildOptions {
+            av1_crf,
+            output_path: Some(output_path),
+            pack: PackOptions {
+                compression,
+                max_volume_size,
+                ..Default::default()
+            },
+            uastc,
+            uastc_cache,
+            ..Default::default()
+        };
+
+        popover.open = false;
+        popover.volume_dropdown_open = false;
+        project.log_info(format!("Building {filename}..."));
+        project.open_logs_drawer();
+        redraw.write(RequestRedraw);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        build_job.rx = Some(std::sync::Mutex::new(rx));
+        std::thread::spawn(move || {
+            let res = crate::model::build_hdp_package(
+                &project_root,
+                &temp_dir,
+                &build_dir,
+                &name,
+                &options,
+            );
+            let _ = tx.send(res);
+        });
+    }
+}
+
+fn dismiss_build_popover(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    hover_map: Res<HoverMap>,
+    parents: Query<&ChildOf>,
+    q_overlay: Query<Entity, (With<BuildPopoverOverlay>, Without<BuildToolbarButton>)>,
+    q_trigger: Query<Entity, (With<BuildToolbarButton>, Without<BuildPopoverOverlay>)>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if !popover.open {
+        return;
+    }
+    if popover.just_opened {
+        popover.just_opened = false;
+        return;
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        if popover.volume_dropdown_open {
+            popover.volume_dropdown_open = false;
+        } else {
+            popover.open = false;
+        }
+        redraw.write(RequestRedraw);
+        return;
+    }
+    if mouse.just_pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Right) {
+        let Ok(overlay_ent) = q_overlay.single() else {
+            return;
+        };
+        let trigger_ent = q_trigger.single().ok();
+        let inside = hover_map.values().any(|map| {
+            map.keys().any(|&e| {
+                e == overlay_ent
+                    || trigger_ent == Some(e)
+                    || parents
+                        .iter_ancestors(e)
+                        .any(|a| a == overlay_ent || trigger_ent == Some(a))
+            })
+        });
+        if !inside {
+            popover.open = false;
+            popover.volume_dropdown_open = false;
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+struct BuildPopoverQueries<'w, 's> {
+    overlay: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<BuildPopoverOverlay>,
+            Without<BuildVolumeDropdownMenu>,
+            Without<BuildCustomVolumeWrapper>,
+        ),
+    >,
+    vol_menu: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<BuildVolumeDropdownMenu>,
+            Without<BuildPopoverOverlay>,
+            Without<BuildCustomVolumeWrapper>,
+        ),
+    >,
+    custom_wrap: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<BuildCustomVolumeWrapper>,
+            Without<BuildPopoverOverlay>,
+            Without<BuildVolumeDropdownMenu>,
+        ),
+    >,
+    output_input: Query<
+        'w,
+        's,
+        &'static mut EditableText,
+        (With<BuildOutputNameInput>, Without<BuildCustomVolumeInput>),
+    >,
+    custom_input: Query<
+        'w,
+        's,
+        &'static mut EditableText,
+        (With<BuildCustomVolumeInput>, Without<BuildOutputNameInput>),
+    >,
+    dir_label: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<BuildOutputDirLabel>,
+            Without<BuildConfirmLabel>,
+            Without<BuildVolumeDropdownLabel>,
+        ),
+    >,
+    vol_label: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<BuildVolumeDropdownLabel>,
+            Without<BuildOutputDirLabel>,
+            Without<BuildConfirmLabel>,
+        ),
+    >,
+    comp_pills: Query<
+        'w,
+        's,
+        (
+            &'static BuildCompressionPill,
+            &'static mut BackgroundColor,
+            &'static mut BorderColor,
+        ),
+        (
+            Without<BuildUastcPill>,
+            Without<BuildVideoPill>,
+            Without<BuildVolumeOption>,
+        ),
+    >,
+    uastc_pills: Query<
+        'w,
+        's,
+        (
+            &'static BuildUastcPill,
+            &'static mut BackgroundColor,
+            &'static mut BorderColor,
+        ),
+        (
+            Without<BuildCompressionPill>,
+            Without<BuildVideoPill>,
+            Without<BuildVolumeOption>,
+        ),
+    >,
+    vol_opts: Query<
+        'w,
+        's,
+        (&'static BuildVolumeOption, &'static mut BackgroundColor),
+        (
+            Without<BuildCompressionPill>,
+            Without<BuildUastcPill>,
+            Without<BuildVideoPill>,
+        ),
+    >,
+    vid_pills: Query<
+        'w,
+        's,
+        (
+            &'static BuildVideoPill,
+            &'static mut BackgroundColor,
+            &'static mut BorderColor,
+        ),
+        (
+            Without<BuildCompressionPill>,
+            Without<BuildUastcPill>,
+            Without<BuildVolumeOption>,
+        ),
+    >,
+    confirm_btn: Query<'w, 's, (Entity, Has<InteractionDisabled>), With<BuildConfirmButton>>,
+    confirm_lbl: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<BuildConfirmLabel>,
+            Without<BuildOutputDirLabel>,
+            Without<BuildVolumeDropdownLabel>,
+        ),
+    >,
+}
+
+fn sync_build_popover_ui(
+    project: Res<EditorProject>,
+    build_job: Res<HdpBuildJob>,
+    mut popover: ResMut<BuildPopoverState>,
+    mut ui: BuildPopoverQueries,
+    mut commands: Commands,
+) {
+    if let Ok(mut node) = ui.overlay.single_mut() {
+        let desired = if popover.open {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if node.display != desired {
+            node.display = desired;
+        }
+    }
+    if !popover.open {
+        return;
+    }
+
+    if popover.pending_seed_output
+        && let Ok(mut editable) = ui.output_input.single_mut()
+    {
+        editable.queue_edit(TextEdit::SelectAll);
+        editable.queue_edit(TextEdit::Insert(popover.output_filename.clone().into()));
+        popover.pending_seed_output = false;
+    }
+
+    if popover.pending_seed_custom_vol
+        && let Ok(mut editable) = ui.custom_input.single_mut()
+    {
+        editable.queue_edit(TextEdit::SelectAll);
+        editable.queue_edit(TextEdit::Insert(popover.custom_volume_mib.clone().into()));
+        popover.pending_seed_custom_vol = false;
+    }
+
+    if let Ok(mut dir_txt) = ui.dir_label.single_mut() {
+        let desired = format!("Output: {}", project.structure.build_dir.display());
+        if dir_txt.0 != desired {
+            dir_txt.0 = desired;
+        }
+    }
+
+    if let Ok(mut vol_lbl) = ui.vol_label.single_mut() {
+        let desired = popover.volume_split.label();
+        if vol_lbl.0 != desired {
+            vol_lbl.0 = desired.to_string();
+        }
+    }
+
+    if let Ok(mut menu_node) = ui.vol_menu.single_mut() {
+        let desired = if popover.volume_dropdown_open {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if menu_node.display != desired {
+            menu_node.display = desired;
+        }
+    }
+
+    if let Ok(mut custom_node) = ui.custom_wrap.single_mut() {
+        let desired = if popover.volume_split == BuildVolumePreset::Custom {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if custom_node.display != desired {
+            custom_node.display = desired;
+        }
+    }
+
+    let style_pill = |active: bool, bg: &mut BackgroundColor, border: &mut BorderColor| {
+        let next_bg = if active {
+            colors::TAB_ACTIVE_BG
+        } else {
+            colors::GRAPH_PORT_BG.with_alpha(0.45)
+        };
+        let next_border = BorderColor::all(if active {
+            colors::TAB_ACTIVE_BORDER
+        } else {
+            colors::PANEL_BORDER
+        });
+        if bg.0 != next_bg {
+            bg.0 = next_bg;
+        }
+        if *border != next_border {
+            *border = next_border;
+        }
+    };
+
+    for (pill, mut bg, mut border) in &mut ui.comp_pills {
+        style_pill(pill.0 == popover.compression, &mut bg, &mut border);
+    }
+    for (pill, mut bg, mut border) in &mut ui.uastc_pills {
+        style_pill(pill.0 == popover.uastc, &mut bg, &mut border);
+    }
+    for (opt, mut bg) in &mut ui.vol_opts {
+        let next_bg = if opt.0 == popover.volume_split {
+            colors::TAB_ACTIVE_BG
+        } else {
+            Color::NONE
+        };
+        if bg.0 != next_bg {
+            bg.0 = next_bg;
+        }
+    }
+    for (pill, mut bg, mut border) in &mut ui.vid_pills {
+        style_pill(pill.0 == popover.video_quality, &mut bg, &mut border);
+    }
+
+    let running = build_job.rx.is_some();
+    if let Ok((btn_ent, is_disabled)) = ui.confirm_btn.single() {
+        if running && !is_disabled {
+            commands.entity(btn_ent).insert(InteractionDisabled);
+        } else if !running && is_disabled {
+            commands.entity(btn_ent).remove::<InteractionDisabled>();
+        }
+    }
+    if let Ok(mut lbl) = ui.confirm_lbl.single_mut() {
+        let desired = if running { "Building..." } else { "Build" };
+        if lbl.0 != desired {
+            lbl.0 = desired.to_string();
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_duration_ms(ms: u128) -> String {
+    if ms >= 1000 {
+        format!("{:.1}s", (ms as f64) / 1000.0)
+    } else {
+        format!("{ms}ms")
     }
 }
 
@@ -737,7 +1906,7 @@ fn poll_hdp_build_job(
             Ok(res) => Some(res),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Some(Err("HDP build worker exited unexpectedly".to_string()))
+                Some(Err("Build worker exited unexpectedly".to_string()))
             }
         }
     };
@@ -747,23 +1916,31 @@ fn poll_hdp_build_job(
     build_job.rx = None;
     match res {
         Ok(report) => {
-            let kb = (report.archive_bytes as f64) / 1024.0;
+            let mut details = vec![
+                format!("{} files", report.total_files),
+                format_bytes(report.archive_bytes),
+                format_duration_ms(report.elapsed_ms),
+            ];
+            if report.uastc_enabled {
+                details.push("UASTC".to_string());
+            }
+            if report.volume_count > 1 {
+                details.push(format!("{} volumes", report.volume_count));
+            }
+            if !report.transcoded_videos.is_empty() {
+                details.push(format!("{} video(s) converted", report.transcoded_videos.len()));
+            }
             project.log_info(format!(
-                "HDP build complete: {} ({} files, {:.1} KB, {} PSD excluded, {} PSD outputs packed, {} video(s) transcoded to AV1+Opus, {}ms)",
+                "Build complete: {} ({})",
                 report.output_path.display(),
-                report.total_files,
-                kb,
-                report.excluded_psd_files.len(),
-                report.included_psd_outputs,
-                report.transcoded_videos.len(),
-                report.elapsed_ms,
+                details.join(", "),
             ));
             for warn in &report.warnings {
                 project.log_warn(warn.clone());
             }
         }
         Err(err) => {
-            project.log_error(format!("HDP build failed: {err}"));
+            project.log_error(format!("Build failed: {err}"));
         }
     }
     project.open_logs_drawer();

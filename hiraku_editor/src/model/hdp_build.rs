@@ -1,12 +1,7 @@
-//! HDP Release Package builder for Hiraku Editor.
+//! HDP package builder for Hiraku Editor.
 //!
-//! Builds standard `.hdp` archives under `<workspace>/build/` with:
-//! 1. Automatic exclusion of raw `.psd` source files (replacing them with `temp/psd_cache/`
-//!    exported PNGs and `.texture.hson` / `.char.hson` descriptors).
-//! 2. Automatic detection of non-standard video assets (`.mp4`, `.mov`, `.m4v`, or non-AV1/Opus
-//!    streams) and external CLI transcoding via the system `ffmpeg` binary (no GPL/LGPL linkage)
-//!    into standard Hiraku `webm` (AV1 + Opus), cached under `temp/video_cache/` and rewritten in
-//!    packaged `.movie.hson` descriptors.
+//! Packs project assets into `.hdp` archives under `<workspace>/build/`, automatically
+//! merging cached PSD exports and converting non-standard videos via `ffmpeg` when needed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use bevy::platform::time::Instant;
 
-use hiraku_hdp::{PackOptions, PackageBuilder};
+use hiraku_hdp::PackOptions;
+#[cfg(target_arch = "wasm32")]
+use hiraku_hdp::PackageBuilder;
 use hiraku_video::container::MediaBytes;
 
 use crate::model::asset_import::normalize_asset_slug;
@@ -30,6 +27,12 @@ pub struct HdpBuildOptions {
     pub av1_preset: u8,
     /// Optional explicit output `.hdp` path; defaults to `<build_dir>/<slug>.hdp`.
     pub output_path: Option<PathBuf>,
+    /// HDP archive packing options (compression method/level, volume split size, chunk size).
+    pub pack: PackOptions,
+    /// Encode referenced textures into UASTC KTX2 and rewrite packaged descriptors.
+    pub uastc: bool,
+    /// Reuse on-disk content-addressed UASTC cache under `<temp_dir>/uastc_cache/`.
+    pub uastc_cache: bool,
 }
 
 impl Default for HdpBuildOptions {
@@ -39,6 +42,9 @@ impl Default for HdpBuildOptions {
             av1_crf: 32,
             av1_preset: 8,
             output_path: None,
+            pack: PackOptions::default(),
+            uastc: false,
+            uastc_cache: true,
         }
     }
 }
@@ -48,6 +54,8 @@ pub struct HdpBuildReport {
     pub output_path: PathBuf,
     pub total_files: usize,
     pub archive_bytes: u64,
+    pub volume_count: usize,
+    pub uastc_enabled: bool,
     pub excluded_psd_files: Vec<String>,
     pub included_psd_outputs: usize,
     pub transcoded_videos: Vec<(String, String)>,
@@ -71,9 +79,9 @@ fn is_psd_path(rel: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("psd"))
 }
 
-/// Pack `project_root` into a standard `.hdp` archive while excluding `.psd` sources, merging
-/// `temp/psd_cache/` outputs, and transcoding any non-standard video files via the system `ffmpeg`
-/// binary into `webm` (AV1 + Opus).
+/// Pack `project_root` into a standard `.hdp` archive, merging cached PSD outputs,
+/// converting non-standard videos via `ffmpeg` when present, and optionally encoding
+/// textures to UASTC KTX2 via `hiraku-tools`.
 pub fn build_hdp_package(
     project_root: &Path,
     temp_dir: &Path,
@@ -94,18 +102,17 @@ pub fn build_hdp_package(
     let psd_sync = sync_project_psd_caches(project_root, temp_dir);
     let mut warnings = psd_sync.warnings.clone();
 
-    // 2. Walk `project_root` recursively.
+    // 2. Walk `project_root` recursively to detect PSDs & non-standard videos.
     let mut all_project_files = Vec::new();
     collect_files_recursive(project_root, project_root, &mut all_project_files);
     all_project_files.sort();
 
     let mut excluded_psd_files = Vec::new();
     let mut transcoded_videos: Vec<(String, String)> = Vec::new();
-    // Map original virtual video path -> replacement virtual `.webm` path for `.movie.hson` rewriting.
     let mut video_rewrites: BTreeMap<String, String> = BTreeMap::new();
-    // Final virtual path -> raw bytes to pack.
-    let mut staged_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut video_cache_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut deferred_movie_descs: Vec<(String, PathBuf)> = Vec::new();
+    let mut passthrough_files: Vec<(String, PathBuf)> = Vec::new();
 
     for rel in all_project_files {
         if is_psd_path(&rel) {
@@ -127,7 +134,7 @@ pub fn build_hdp_package(
                 .map(|info| info.is_standard_hiraku)
                 .unwrap_or(false);
             if is_standard {
-                staged_files.insert(rel, bytes);
+                passthrough_files.push((rel, abs));
             } else {
                 let target_rel = replace_extension_with_webm(&rel);
                 let cached = transcode_video_to_av1_opus_cached(
@@ -136,73 +143,13 @@ pub fn build_hdp_package(
                     temp_dir,
                     options,
                 )?;
-                let transcoded_bytes = fs::read(&cached)
-                    .map_err(|e| format!("failed to read transcoded video `{}`: {e}", cached.display()))?;
                 video_rewrites.insert(rel.clone(), target_rel.clone());
                 transcoded_videos.push((rel, target_rel.clone()));
-                staged_files.insert(target_rel, transcoded_bytes);
+                video_cache_paths.insert(target_rel, cached);
             }
             continue;
         }
-
-        let bytes = fs::read(&abs).map_err(|e| format!("failed to read `{rel}`: {e}"))?;
-        staged_files.insert(rel, bytes);
-    }
-
-    // 3. Rewrite any `.movie.hson` descriptors pointing to transcoded videos.
-    for (rel, abs) in deferred_movie_descs {
-        let mut text = fs::read_to_string(&abs)
-            .map_err(|e| format!("failed to read `{rel}`: {e}"))?;
-        let parent_dir = Path::new(&rel)
-            .parent()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        for (old_virt, new_virt) in &video_rewrites {
-            let old_name = Path::new(old_virt)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(old_virt);
-            let new_name = Path::new(new_virt)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(new_virt);
-            let same_dir = Path::new(old_virt)
-                .parent()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default()
-                == parent_dir;
-            if text.contains(old_virt) {
-                text = text.replace(old_virt, new_virt);
-            } else if same_dir && text.contains(old_name) {
-                text = text.replace(old_name, new_name);
-            }
-        }
-        staged_files.insert(rel, text.into_bytes());
-    }
-
-    // 4. Merge PSD-derived PNGs & `.hson` descriptors from `temp/psd_cache/` without overwriting explicit files.
-    let mut included_psd_outputs = 0usize;
-    let mut seen: BTreeSet<String> = staged_files.keys().cloned().collect();
-    for (virt, disk) in &psd_sync.virtual_files {
-        if !seen.insert(virt.clone()) {
-            warnings.push(format!(
-                "PSD cache output `{virt}` skipped because project already defines that path"
-            ));
-            continue;
-        }
-        let bytes = fs::read(disk)
-            .map_err(|e| format!("failed to read PSD cache output `{virt}`: {e}"))?;
-        staged_files.insert(virt.clone(), bytes);
-        included_psd_outputs += 1;
-    }
-
-    // 5. Pack into `.hdp` using `hiraku_hdp::PackageBuilder`.
-    let total_files = staged_files.len();
-    let mut builder = PackageBuilder::new();
-    for (virt, bytes) in staged_files {
-        builder
-            .add_file(virt, bytes)
-            .map_err(|e| format!("HDP add_file failed: {e}"))?;
+        passthrough_files.push((rel, abs));
     }
 
     let slug = normalize_asset_slug(project_name);
@@ -214,23 +161,211 @@ pub fn build_hdp_package(
         fs::create_dir_all(parent).map_err(|e| format!("failed to create output dir: {e}"))?;
     }
 
-    let pkg = builder
-        .build(PackOptions::default())
-        .map_err(|e| format!("HDP build failed: {e}"))?;
-    hiraku_hdp::write_package(&output_path, &pkg)
-        .map_err(|e| format!("HDP write failed: {e}"))?;
-    let archive_bytes = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
+    let needs_staging = !excluded_psd_files.is_empty()
+        || !psd_sync.virtual_files.is_empty()
+        || !transcoded_videos.is_empty();
 
-    Ok(HdpBuildReport {
-        output_path,
-        total_files,
-        archive_bytes,
-        excluded_psd_files,
-        included_psd_outputs,
-        transcoded_videos,
-        warnings,
-        elapsed_ms: start.elapsed().as_millis(),
-    })
+    let mut included_psd_outputs = 0usize;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        struct StageCleanup(Option<PathBuf>);
+        impl Drop for StageCleanup {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
+        }
+
+        let (pack_root, _stage_guard) = if needs_staging {
+            let stage_dir = temp_dir.join(format!(
+                "build_stage_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&stage_dir);
+            fs::create_dir_all(&stage_dir)
+                .map_err(|e| format!("failed to create build staging dir: {e}"))?;
+
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            for (rel, abs) in &passthrough_files {
+                seen.insert(rel.clone());
+                stage_link_or_copy(abs, &stage_dir.join(rel))?;
+            }
+            for (rel, abs) in &deferred_movie_descs {
+                seen.insert(rel.clone());
+                let dst = stage_dir.join(rel);
+                if video_rewrites.is_empty() {
+                    stage_link_or_copy(abs, &dst)?;
+                } else {
+                    let rewritten = rewrite_movie_descriptor(rel, abs, &video_rewrites)?;
+                    if let Some(parent) = dst.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create staging subdir: {e}"))?;
+                    }
+                    fs::write(&dst, rewritten)
+                        .map_err(|e| format!("failed to write staged `{rel}`: {e}"))?;
+                }
+            }
+            for (target_rel, cached) in &video_cache_paths {
+                seen.insert(target_rel.clone());
+                stage_link_or_copy(cached, &stage_dir.join(target_rel))?;
+            }
+            for (virt, disk) in &psd_sync.virtual_files {
+                if !seen.insert(virt.clone()) {
+                    warnings.push(format!(
+                        "PSD cache output `{virt}` skipped because project already defines that path"
+                    ));
+                    continue;
+                }
+                stage_link_or_copy(disk, &stage_dir.join(virt))?;
+                included_psd_outputs += 1;
+            }
+            (stage_dir.clone(), StageCleanup(Some(stage_dir)))
+        } else {
+            (project_root.to_path_buf(), StageCleanup(None))
+        };
+
+        let cache_mode = if options.uastc_cache {
+            hiraku_tools::pack::CacheMode::Dir(temp_dir.join("uastc_cache"))
+        } else {
+            hiraku_tools::pack::CacheMode::Disabled
+        };
+        let written = hiraku_tools::pack::directory_with_cache(
+            &pack_root,
+            &output_path,
+            hiraku_tools::pack::Options {
+                archive: options.pack,
+                uastc: options.uastc,
+            },
+            cache_mode,
+        )
+        .map_err(|e| format!("HDP build failed: {e}"))?;
+
+        return Ok(HdpBuildReport {
+            output_path,
+            total_files: written.index.files.len(),
+            archive_bytes: written.stored_size(),
+            volume_count: written.volume_count(),
+            uastc_enabled: options.uastc,
+            excluded_psd_files,
+            included_psd_outputs,
+            transcoded_videos,
+            warnings,
+            elapsed_ms: start.elapsed().as_millis(),
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = needs_staging;
+        let mut staged_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (rel, abs) in passthrough_files {
+            let bytes = fs::read(&abs).map_err(|e| format!("failed to read `{rel}`: {e}"))?;
+            staged_files.insert(rel, bytes);
+        }
+        for (rel, abs) in deferred_movie_descs {
+            let text = rewrite_movie_descriptor(&rel, &abs, &video_rewrites)?;
+            staged_files.insert(rel, text.into_bytes());
+        }
+        for (target_rel, cached) in video_cache_paths {
+            let bytes = fs::read(&cached)
+                .map_err(|e| format!("failed to read transcoded video `{}`: {e}", cached.display()))?;
+            staged_files.insert(target_rel, bytes);
+        }
+        let mut seen: BTreeSet<String> = staged_files.keys().cloned().collect();
+        for (virt, disk) in &psd_sync.virtual_files {
+            if !seen.insert(virt.clone()) {
+                warnings.push(format!(
+                    "PSD cache output `{virt}` skipped because project already defines that path"
+                ));
+                continue;
+            }
+            let bytes = fs::read(disk)
+                .map_err(|e| format!("failed to read PSD cache output `{virt}`: {e}"))?;
+            staged_files.insert(virt.clone(), bytes);
+            included_psd_outputs += 1;
+        }
+        let total_files = staged_files.len();
+        let mut builder = PackageBuilder::new();
+        for (virt, bytes) in staged_files {
+            builder
+                .add_file(virt, bytes)
+                .map_err(|e| format!("HDP add_file failed: {e}"))?;
+        }
+        let pkg = builder
+            .build(options.pack)
+            .map_err(|e| format!("HDP build failed: {e}"))?;
+        let volume_count = pkg.volumes.len();
+        let archive_bytes: u64 = pkg.volumes.iter().map(|v| v.len() as u64).sum();
+        hiraku_hdp::write_package(&output_path, &pkg)
+            .map_err(|e| format!("HDP write failed: {e}"))?;
+
+        Ok(HdpBuildReport {
+            output_path,
+            total_files,
+            archive_bytes,
+            volume_count,
+            uastc_enabled: false,
+            excluded_psd_files,
+            included_psd_outputs,
+            transcoded_videos,
+            warnings,
+            elapsed_ms: start.elapsed().as_millis(),
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stage_link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create staging subdir: {e}"))?;
+    }
+    if fs::hard_link(src, dst).is_err() {
+        fs::copy(src, dst).map_err(|e| {
+            format!(
+                "failed to stage `{}` -> `{}`: {e}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn rewrite_movie_descriptor(
+    rel: &str,
+    abs: &Path,
+    video_rewrites: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let mut text =
+        fs::read_to_string(abs).map_err(|e| format!("failed to read `{rel}`: {e}"))?;
+    let parent_dir = Path::new(rel)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    for (old_virt, new_virt) in video_rewrites {
+        let old_name = Path::new(old_virt)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(old_virt);
+        let new_name = Path::new(new_virt)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(new_virt);
+        let same_dir = Path::new(old_virt)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default()
+            == parent_dir;
+        if text.contains(old_virt) {
+            text = text.replace(old_virt, new_virt);
+        } else if same_dir && text.contains(old_name) {
+            text = text.replace(old_name, new_name);
+        }
+    }
+    Ok(text)
 }
 
 fn replace_extension_with_webm(rel: &str) -> String {

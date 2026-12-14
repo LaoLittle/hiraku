@@ -1338,6 +1338,73 @@ impl EditorProject {
         self.bump();
     }
 
+    fn apply_default_asset_placeholders(&self, mut src: String, preset: NewCommandPreset) -> String {
+        if preset == NewCommandPreset::Background
+            && let Some(bg_id) = self.assets.default_background_id()
+        {
+            let escaped = bg_id.replace('\\', "\\\\").replace('"', "\\\"");
+            src = src.replacen("bg(\"bg/default\")", &format!("bg(\"{escaped}\")"), 1);
+        }
+        if preset == NewCommandPreset::Character
+            && let Some((char_id, pose_opt)) = self
+                .assets
+                .engine_catalog
+                .characters
+                .first()
+                .map(|c| {
+                    let pose = c
+                        .poses
+                        .iter()
+                        .find(|p| p.eq_ignore_ascii_case("default"))
+                        .or_else(|| c.poses.iter().find(|p| !p.starts_with("clear/")))
+                        .cloned();
+                    (c.id.clone(), pose)
+                })
+        {
+            let c_esc = char_id.replace('\\', "\\\\").replace('"', "\\\"");
+            let replacement = if let Some(pose) = pose_opt {
+                let p_esc = pose.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("char(\"{c_esc}\").pose(\"{p_esc}\")")
+            } else {
+                format!("char(\"{c_esc}\")")
+            };
+            src = src.replacen("char(\"Hero\").pose(\"neutral\")", &replacement, 1);
+        }
+        if preset == NewCommandPreset::Audio
+            && let Some(bgm_id) = self.assets.engine_catalog.music.first().map(|m| m.id.clone())
+        {
+            let escaped = bgm_id.replace('\\', "\\\\").replace('"', "\\\"");
+            src = src.replacen("bgm(\"theme\")", &format!("bgm(\"{escaped}\")"), 1);
+        }
+        src
+    }
+
+    /// Appends a new command at the very bottom (top-level) of the active script
+    /// regardless of current selection, selects the newly appended command, and scrolls to it.
+    pub fn append_command(&mut self, preset: NewCommandPreset) {
+        let Some(path) = self.active_tab.clone() else {
+            return;
+        };
+        let (next_source, old_len) = {
+            let Some(doc) = self.documents.get(&path) else {
+                return;
+            };
+            let src = insert_command_after(&doc.source, None, preset);
+            (self.apply_default_asset_placeholders(src, preset), doc.commands.len())
+        };
+        if let Some(doc) = self.documents.get_mut(&path) {
+            doc.apply_new_source(next_source);
+            let next_sel = old_len.min(doc.commands.len().saturating_sub(1));
+            self.selected_command = (!doc.commands.is_empty()).then_some(next_sel);
+            self.pending_scroll_to_command = self.selected_command;
+        }
+        self.refresh_script_cache(&path);
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info(format!("Appended {} command", preset.label()));
+        self.bump();
+    }
+
     pub fn insert_command(&mut self, preset: NewCommandPreset) {
         let Some(path) = self.active_tab.clone() else {
             return;
@@ -1355,55 +1422,14 @@ impl EditorProject {
             self.insert_command_inside_selected_block(preset);
             return;
         }
-        let preferred_bg = (preset == NewCommandPreset::Background)
-            .then(|| self.assets.default_background_id())
-            .flatten();
-        let preferred_char: Option<(String, Option<String>)> = (preset == NewCommandPreset::Character)
-            .then(|| {
-                self.assets
-                    .engine_catalog
-                    .characters
-                    .first()
-                    .map(|c| {
-                        let pose = c
-                            .poses
-                            .iter()
-                            .find(|p| p.eq_ignore_ascii_case("default"))
-                            .or_else(|| c.poses.iter().find(|p| !p.starts_with("clear/")))
-                            .cloned();
-                        (c.id.clone(), pose)
-                    })
-            })
-            .flatten();
-        let preferred_bgm = (preset == NewCommandPreset::Audio)
-            .then(|| self.assets.engine_catalog.music.first().map(|m| m.id.clone()))
-            .flatten();
         let (next_source, target_sel_after_insert) = {
             let Some(doc) = self.documents.get(&path) else {
                 return;
             };
             let after = sel.and_then(|i| doc.commands.get(i));
             let target_sel = sel.map(|i| super::command_subtree_end(&doc.commands, i));
-            let mut src = insert_command_after(&doc.source, after, preset);
-            if let Some(bg_id) = preferred_bg {
-                let escaped = bg_id.replace('\\', "\\\\").replace('"', "\\\"");
-                src = src.replacen("bg(\"bg/default\")", &format!("bg(\"{escaped}\")"), 1);
-            }
-            if let Some((char_id, pose_opt)) = preferred_char {
-                let c_esc = char_id.replace('\\', "\\\\").replace('"', "\\\"");
-                let replacement = if let Some(pose) = pose_opt {
-                    let p_esc = pose.replace('\\', "\\\\").replace('"', "\\\"");
-                    format!("char(\"{c_esc}\").pose(\"{p_esc}\")")
-                } else {
-                    format!("char(\"{c_esc}\")")
-                };
-                src = src.replacen("char(\"Hero\").pose(\"neutral\")", &replacement, 1);
-            }
-            if let Some(bgm_id) = preferred_bgm {
-                let escaped = bgm_id.replace('\\', "\\\\").replace('"', "\\\"");
-                src = src.replacen("bgm(\"theme\")", &format!("bgm(\"{escaped}\")"), 1);
-            }
-            (src, target_sel)
+            let src = insert_command_after(&doc.source, after, preset);
+            (self.apply_default_asset_placeholders(src, preset), target_sel)
         };
         if let Some(doc) = self.documents.get_mut(&path) {
             doc.apply_new_source(next_source);
@@ -4618,5 +4644,37 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn append_command_always_appends_at_bottom_and_selects_new_command() {
+        let tmp = TempDemoCopy::new();
+        let mut project = EditorProject::load_directory(&tmp.0);
+        project.open_script("scripts/entry.hks");
+        project.select_command(Some(0));
+        let before_len = project.active_doc().unwrap().commands.len();
+        assert!(before_len >= 2);
+
+        // Even with command 0 selected (and regardless of trailing blocks), append_command
+        // must append at the very bottom of the script and select the newly appended command.
+        project.append_command(NewCommandPreset::Dialogue);
+        let doc = project.active_doc().unwrap();
+        assert_eq!(doc.commands.len(), before_len + 1);
+        assert_eq!(project.selected_command, Some(before_len));
+        assert_eq!(
+            doc.commands[before_len].kind,
+            crate::model::CommandKind::Dialogue
+        );
+
+        // Appending a multi-command block (Choice) selects the block root (`before_len + 1`).
+        project.select_command(Some(0));
+        let len_before_choice = project.active_doc().unwrap().commands.len();
+        project.append_command(NewCommandPreset::Choice);
+        let doc = project.active_doc().unwrap();
+        assert_eq!(project.selected_command, Some(len_before_choice));
+        assert_eq!(
+            doc.commands[len_before_choice].kind,
+            crate::model::CommandKind::Choice
+        );
     }
 }

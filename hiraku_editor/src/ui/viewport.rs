@@ -367,7 +367,7 @@ pub fn viewport_panel_scene() -> impl Scene {
                     }
                     BackgroundColor({Color::NONE})
                     EntityCursor::System(SystemCursorIcon::Pointer)
-                    Tooltip("Click to jump to currently playing script & line")
+                    Tooltip("Jump to Current Line")
                     on(on_viewport_location_press)
                     Children [
                         @label_dim("Booting...")

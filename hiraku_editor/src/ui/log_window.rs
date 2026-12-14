@@ -339,6 +339,7 @@ pub fn log_window_overlay_scene() -> impl Scene {
                 padding: UiRect::horizontal(px(10)),
                 column_gap: px(8),
                 border: UiRect::bottom(px(1)),
+                border_radius: BorderRadius::top(px(7)),
             }
             LogWindowHeader
             BackgroundColor({colors::PANEL_HEADER_BG})

@@ -11,6 +11,8 @@ use bevy::{
     prelude::*,
     window::{PrimaryWindow, RequestRedraw, SystemCursorIcon, WindowCloseRequested, WindowClosed},
 };
+#[cfg(target_os = "macos")]
+use bevy::{ecs::system::NonSendMarker, winit::WINIT_WINDOWS};
 
 use crate::icons::{self, Icon};
 use crate::theme::colors;
@@ -28,6 +30,8 @@ const RESIZE_EDGE_PX: f32 = 5.0;
 pub struct WindowChromeState {
     maximized: HashMap<Entity, bool>,
     last_titlebar_click: HashMap<Entity, f64>,
+    #[cfg(target_os = "macos")]
+    macos_drag: Option<(Entity, Vec2)>,
 }
 
 impl WindowChromeState {
@@ -74,6 +78,8 @@ impl Plugin for WindowChromePlugin {
                 sync_maximize_icon,
             ),
         );
+        #[cfg(target_os = "macos")]
+        app.add_systems(Update, handle_macos_titlebar_drag);
     }
 }
 
@@ -129,6 +135,10 @@ fn cleanup_closed_window_chrome_state(
     for ev in closed.read() {
         chrome.maximized.remove(&ev.window);
         chrome.last_titlebar_click.remove(&ev.window);
+        #[cfg(target_os = "macos")]
+        if chrome.macos_drag.is_some_and(|(w, _)| w == ev.window) {
+            chrome.macos_drag = None;
+        }
     }
 }
 
@@ -169,13 +179,74 @@ pub fn on_titlebar_drag_press(
 
     if is_double_click {
         chrome.last_titlebar_click.remove(&target_win);
+        #[cfg(target_os = "macos")]
+        {
+            chrome.macos_drag = None;
+        }
         let next = chrome.toggle_maximized(target_win);
         window.set_maximized(next);
     } else {
         chrome.last_titlebar_click.insert(target_win, now);
-        window.start_drag_move();
+        // On macOS, calling Bevy's deferred `window.start_drag_move()` invokes
+        // `NSWindow::performWindowDragWithEvent:` outside AppKit's `mouseDown:` callback,
+        // logging `Warning: Window move completed without beginning`. Track titlebar drag
+        // via `WindowPosition::At` on macOS instead.
+        #[cfg(target_os = "macos")]
+        {
+            chrome.macos_drag = window.cursor_position().map(|pos| (target_win, pos));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            window.start_drag_move();
+        }
     }
     press.propagate(false);
+}
+
+#[cfg(target_os = "macos")]
+fn handle_macos_titlebar_drag(
+    _main_thread: NonSendMarker,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut chrome: ResMut<WindowChromeState>,
+    mut windows: Query<&mut Window>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Some((win_entity, grab_local)) = chrome.macos_drag else {
+        return;
+    };
+    if !mouse.pressed(MouseButton::Left) {
+        chrome.macos_drag = None;
+        return;
+    }
+    let Ok(mut window) = windows.get_mut(win_entity) else {
+        chrome.macos_drag = None;
+        return;
+    };
+    let Some(cur_local) = window.cursor_position() else {
+        return;
+    };
+    let delta_logical = cur_local - grab_local;
+    let scale = window.scale_factor();
+    let delta_phys = IVec2::new(
+        (delta_logical.x * scale).round() as i32,
+        (delta_logical.y * scale).round() as i32,
+    );
+    if delta_phys == IVec2::ZERO {
+        return;
+    }
+    let cur_outer = WINIT_WINDOWS.with_borrow(|ww| {
+        ww.get_window(win_entity)
+            .and_then(|w| w.outer_position().ok())
+            .map(|p| IVec2::new(p.x, p.y))
+    });
+    let Some(cur_outer) = cur_outer.or(match window.position {
+        WindowPosition::At(pos) => Some(pos),
+        _ => None,
+    }) else {
+        return;
+    };
+    window.position = WindowPosition::At(cur_outer + delta_phys);
+    redraw.write(RequestRedraw);
 }
 
 /// Unified Windows / Linux top-right window controls (`Minimize`, `Maximize/Restore`, `Close`)

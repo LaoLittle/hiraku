@@ -550,6 +550,8 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                 --
                 @log_window::log_window_overlay_scene()
                 --
+                @toolbar::build_popover_overlay_scene()
+                --
                 @autocomplete::autocomplete_overlay_scene()
                 --
                 @inspector::inspector_dropdown_overlay_scene()

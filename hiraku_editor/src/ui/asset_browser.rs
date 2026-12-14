@@ -240,42 +240,42 @@ pub fn asset_browser_panel_scene() -> impl Scene {
                         @caption: bsn! { @{icons::button_icon(Icon::User, 12.5)} },
                         @variant: ButtonVariant::Plain,
                     }
-                    Tooltip("Import Character (.char.hson or .psd)")
+                    Tooltip("Import Character")
                     on(on_import_character_clicked)
                     --
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::Image, 12.5)} },
                         @variant: ButtonVariant::Plain,
                     }
-                    Tooltip("Import Texture (.texture.hson, Image, or .psd)")
+                    Tooltip("Import Texture")
                     on(on_import_texture_clicked)
                     --
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::Music, 12.5)} },
                         @variant: ButtonVariant::Plain,
                     }
-                    Tooltip("Import Music / BGM (.music.hson or Audio)")
+                    Tooltip("Import Music / BGM")
                     on(on_import_music_clicked)
                     --
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::Sparkles, 12.5)} },
                         @variant: ButtonVariant::Plain,
                     }
-                    Tooltip("Import SFX (.sfx.hson or Audio)")
+                    Tooltip("Import SFX")
                     on(on_import_sfx_clicked)
                     --
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::Film, 12.5)} },
                         @variant: ButtonVariant::Plain,
                     }
-                    Tooltip("Import Movie (.movie.hson, WebM, MKV, MP4, MOV)")
+                    Tooltip("Import Movie")
                     on(on_import_movie_clicked)
                     --
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::FileText, 12.5)} },
                         @variant: ButtonVariant::Plain,
                     }
-                    Tooltip("Import Font (.font.hson or .ttf/.otf)")
+                    Tooltip("Import Font")
                     on(on_import_font_clicked)
                     --
                     @FeathersToolButton {

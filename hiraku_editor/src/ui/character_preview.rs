@@ -926,7 +926,7 @@ pub fn characters_workspace_scene() -> impl Scene {
                             border_radius: BorderRadius::all(px(4)),
                         }
                         CharSnippetDrawerToggle
-                        Tooltip("Expand / collapse generated HKS snippet & modifier presets")
+                        Tooltip("Toggle HKS Snippet")
                         EntityCursor::System(SystemCursorIcon::Pointer)
                         on(on_toggle_char_snippet_drawer)
                         Children [
@@ -958,7 +958,7 @@ pub fn characters_workspace_scene() -> impl Scene {
                             },
                             @variant: ButtonVariant::Primary,
                         }
-                        Tooltip("Insert character command after the selected command in the active script")
+                        Tooltip("Insert into Script")
                         on(on_insert_char_snippet)
                     ]
                     --
@@ -1110,6 +1110,7 @@ pub fn texture_preview_lightbox_scene() -> impl Scene {
                     justify_content: JustifyContent::SpaceBetween,
                     padding: UiRect::horizontal(px(10)),
                     border: UiRect::bottom(px(1)),
+                    border_radius: BorderRadius::top(px(7)),
                 }
                 BackgroundColor({colors::PANEL_HEADER_BG})
                 BorderColor::all(colors::PANEL_BORDER)
