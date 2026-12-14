@@ -2283,6 +2283,48 @@ impl EditorProject {
         }
     }
 
+    /// Updates `canvasSize: (W, H)` in `project/settings.hson` and refreshes project state.
+    pub fn update_project_canvas_size(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let width = width.max(320);
+        let height = height.max(240);
+        let settings_path = self.root.join("settings.hson");
+        let existing = fs::read_to_string(&settings_path)
+            .map_err(|e| format!("failed to read settings.hson: {e}"))?;
+        let next = patch_hson_top_level_field(
+            &existing,
+            "canvasSize",
+            &format!("({width}, {height})"),
+        );
+        fs::write(&settings_path, next)
+            .map_err(|e| format!("failed to write settings.hson: {e}"))?;
+        self.canvas_size = (width, height);
+        self.mark_draft_dirty();
+        self.log_info(format!("Set canvas size to {width}×{height}"));
+        self.bump();
+        Ok(())
+    }
+
+    /// Updates `startup: "<script>"` in `project/settings.hson` and refreshes the story graph.
+    pub fn update_project_startup_script(&mut self, startup: &str) -> Result<(), String> {
+        let trimmed = startup.trim();
+        if trimmed.is_empty() {
+            return Err("startup script path cannot be empty".to_string());
+        }
+        let settings_path = self.root.join("settings.hson");
+        let existing = fs::read_to_string(&settings_path)
+            .map_err(|e| format!("failed to read settings.hson: {e}"))?;
+        let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
+        let next = patch_hson_top_level_field(&existing, "startup", &format!("\"{escaped}\""));
+        fs::write(&settings_path, next)
+            .map_err(|e| format!("failed to write settings.hson: {e}"))?;
+        self.startup_script = trimmed.to_string();
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        self.log_info(format!("Set startup script to {trimmed}"));
+        self.bump();
+        Ok(())
+    }
+
     /// Collects all `<var_name> -> <character_id>` bindings from `let`, `var`, `global let`, and
     /// `global var` declarations initialized with `char("<id>")` across all loaded non-UI scripts.
     ///
@@ -4045,6 +4087,48 @@ fn unquote_hks_literal(raw: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// Losslessly replaces or inserts a top-level `key: value,` entry inside an HSON map file
+/// (such as `settings.hson`), preserving all surrounding comments and nested blocks.
+fn patch_hson_top_level_field(source: &str, key: &str, value: &str) -> String {
+    let mut depth = 0i32;
+    let mut lines: Vec<String> = source.lines().map(ToString::to_string).collect();
+    let mut replaced = false;
+    let quoted_key = format!("\"{key}\"");
+    for line in &mut lines {
+        let trimmed = line.trim_start();
+        let before_depth = depth;
+        for ch in trimmed.chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        if before_depth == 1
+            && (trimmed.starts_with(&format!("{key}:"))
+                || trimmed.starts_with(&format!("{key} :"))
+                || trimmed.starts_with(&format!("{quoted_key}:"))
+                || trimmed.starts_with(&format!("{quoted_key} :")))
+        {
+            let indent_len = line.len() - trimmed.len();
+            let indent = &line[..indent_len];
+            *line = format!("{indent}{key}: {value},");
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        if let Some(close_idx) = lines.iter().rposition(|l| l.trim() == "}") {
+            lines.insert(close_idx, format!("    {key}: {value},"));
+        } else {
+            lines.push(format!("    {key}: {value},"));
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 #[cfg(test)]

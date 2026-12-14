@@ -2394,6 +2394,44 @@ fn spawn_bool_field(
     commands.entity(parent).add_child(row);
 }
 
+#[derive(Component, Clone, Copy, Default)]
+struct ProjectCanvasSizePresetBtn(u32, u32);
+
+#[derive(Component, Clone, Default)]
+struct ProjectStartupScriptBtn(String);
+
+fn on_project_canvas_size_press(
+    mut press: On<PointerPress>,
+    q: Query<&ProjectCanvasSizePresetBtn>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(preset) = q.get(press.event_target()) {
+        if let Err(err) = project.update_project_canvas_size(preset.0, preset.1) {
+            project.log_error(err);
+        }
+        press.propagate(false);
+    }
+}
+
+fn on_project_startup_script_press(
+    mut press: On<PointerPress>,
+    q: Query<&ProjectStartupScriptBtn>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(btn) = q.get(press.event_target()) {
+        if let Err(err) = project.update_project_startup_script(&btn.0) {
+            project.log_error(err);
+        }
+        press.propagate(false);
+    }
+}
+
 fn spawn_project_overview(commands: &mut Commands, parent: Entity, project: &EditorProject) {
     let mut header_info = format!(
         "Workspace: {}\nAssets: {}\nResolution: {}×{}  |  Startup: {}\nScripts: {}  |  Textures: {}  |  Audio: {}",
@@ -2439,6 +2477,147 @@ fn spawn_project_overview(commands: &mut Commands, parent: Entity, project: &Edi
         })
         .id();
     commands.entity(parent).add_child(summary);
+
+    // Interactive Project Settings (Canvas Size & Startup Script)
+    let settings_card = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(8)),
+                row_gap: px(7),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+            }
+            BackgroundColor({colors::TOOLBAR_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Text("Project Settings")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(11.5),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+            ]
+        })
+        .id();
+
+    let res_label = commands
+        .spawn_scene(bsn! {
+            Text("Canvas Resolution")
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::BOLD),
+                font_size: FontSize::Px(10.0),
+            }
+            TextColor({colors::TEXT_MUTED})
+        })
+        .id();
+    commands.entity(settings_card).add_child(res_label);
+
+    let res_row = commands
+        .spawn(Node {
+            width: percent(100),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            column_gap: px(4),
+            ..default()
+        })
+        .id();
+    for (w, h, lbl) in [
+        (1280u32, 720u32, "1280×720"),
+        (1920u32, 1080u32, "1920×1080"),
+        (1600u32, 900u32, "1600×900"),
+    ] {
+        let active = project.canvas_size == (w, h);
+        let pill = commands
+            .spawn_scene(bsn! {
+                Node {
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    height: px(24),
+                    display: Display::Flex,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                ProjectCanvasSizePresetBtn(w, h)
+                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG.with_alpha(0.45) }})
+                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_project_canvas_size_press)
+                Children [
+                    Text({lbl})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(res_row).add_child(pill);
+    }
+    commands.entity(settings_card).add_child(res_row);
+
+    let startup_label = commands
+        .spawn_scene(bsn! {
+            Text("Startup Script")
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::BOLD),
+                font_size: FontSize::Px(10.0),
+            }
+            TextColor({colors::TEXT_MUTED})
+        })
+        .id();
+    commands.entity(settings_card).add_child(startup_label);
+
+    let startup_row = commands
+        .spawn(Node {
+            width: percent(100),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            column_gap: px(4),
+            row_gap: px(4),
+            ..default()
+        })
+        .id();
+    for (path, doc) in &project.documents {
+        if doc.is_ui_script || path.contains('/') {
+            continue;
+        }
+        let active = project.startup_script == *path;
+        let lbl = path.clone();
+        let pill = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(7), px(3)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                ProjectStartupScriptBtn({path.clone()})
+                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG.with_alpha(0.45) }})
+                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_project_startup_script_press)
+                Children [
+                    Text({lbl})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(startup_row).add_child(pill);
+    }
+    commands.entity(settings_card).add_child(startup_row);
+    commands.entity(parent).add_child(settings_card);
 
     // Diagnostics section
     let diag_title = format!("Diagnostics ({})", project.diagnostics.len());

@@ -2396,13 +2396,25 @@ fn rebuild_ui_editor_views(
                     .find(|p| !project.is_ui_script(p))
                     .map(|p| EditorProject::format_relative_script_target(active_ui_path, p))
                     .unwrap_or_else(|| "@root.startup".to_string());
+                let ui_fn_ref = |target_path: &str| -> String {
+                    let mod_ref =
+                        EditorProject::format_relative_script_target(active_ui_path, target_path);
+                    let fn_name = project
+                        .documents
+                        .get(target_path)
+                        .and_then(|d| hiraku_script::parse_program(&d.source).ok())
+                        .and_then(|p| hiraku_ui::exported_ui_functions(&p).into_iter().next())
+                        .unwrap_or_else(|| "view".to_string());
+                    format!("{mod_ref}.{fn_name}")
+                };
                 let first_ui = project
                     .documents
                     .keys()
                     .find(|p| project.is_ui_script(p))
-                    .map(|p| EditorProject::format_relative_script_target(active_ui_path, p))
-                    .unwrap_or_else(|| "@root.ui.title".to_string());
+                    .map(|p| ui_fn_ref(p))
+                    .unwrap_or_else(|| "@root.ui.title.view".to_string());
 
+                let raw_on_click = node.on_click_raw.as_deref().unwrap_or("");
                 let action_presets = [
                     ("None", String::new(), matches!(parsed_action, ParsedUiClickAction::None)),
                     (
@@ -2421,14 +2433,45 @@ fn rebuild_ui_editor_views(
                         matches!(parsed_action, ParsedUiClickAction::Close),
                     ),
                     (
+                        "Start Game",
+                        "close(\"newGame\")".to_string(),
+                        raw_on_click.contains("close(\"newGame\")")
+                            || raw_on_click.contains("close(\"start\")"),
+                    ),
+                    (
                         "Save",
-                        "storage.save(1)".to_string(),
+                        "storage.save(\"slot_1\")".to_string(),
                         matches!(parsed_action, ParsedUiClickAction::Save(_)),
                     ),
                     (
                         "Load",
-                        "storage.load(1)".to_string(),
+                        "storage.load(\"slot_1\")".to_string(),
                         matches!(parsed_action, ParsedUiClickAction::Load(_)),
+                    ),
+                    (
+                        "Auto",
+                        "preferences.setAutoDialogue(!dialogue.autoEnabled)".to_string(),
+                        raw_on_click.contains("setAutoDialogue"),
+                    ),
+                    (
+                        "Skip",
+                        "preferences.setFastForward(!dialogue.fastForwardEnabled)".to_string(),
+                        raw_on_click.contains("setFastForward"),
+                    ),
+                    (
+                        "Hide UI",
+                        "story.hideInterface()".to_string(),
+                        raw_on_click.contains("hideInterface"),
+                    ),
+                    (
+                        "Voice",
+                        "audio.playVoice(dialogue.voice)".to_string(),
+                        raw_on_click.contains("playVoice"),
+                    ),
+                    (
+                        "Exit",
+                        "exit()".to_string(),
+                        raw_on_click.trim() == "exit()",
                     ),
                 ];
 
@@ -2537,7 +2580,7 @@ fn rebuild_ui_editor_views(
                                 .filter(|p| project.is_ui_script(p))
                                 .take(10)
                             {
-                                let rel = EditorProject::format_relative_script_target(active_ui_path, p);
+                                let rel = ui_fn_ref(p);
                                 let active = cur_target == &rel;
                                 let expr = format!("ui.open({rel})");
                                 let chip = commands
@@ -2577,7 +2620,7 @@ fn rebuild_ui_editor_views(
                                     }
                                 })
                                 .id();
-                            for s in ["1", "2", "3", "slot"] {
+                            for s in ["\"slot_1\"", "\"slot_2\"", "\"slot_3\"", "\"quick\""] {
                                 let active = slot == s;
                                 let expr = format!("{fn_name}({s})");
                                 let chip = commands

@@ -395,7 +395,7 @@ impl Default for CharacterPreviewState {
 }
 
 impl CharacterPreviewState {
-    fn invalidate_catalog(&mut self) {
+    pub(crate) fn invalidate_catalog(&mut self) {
         self.catalog = None;
         self.catalog_root = None;
         self.image_cache.clear();
@@ -404,6 +404,11 @@ impl CharacterPreviewState {
         if self.texture_lightbox_open {
             self.lightbox_dirty = true;
         }
+    }
+
+    pub(crate) fn mark_render_dirty(&mut self) {
+        self.ui_dirty = true;
+        self.render_dirty = true;
     }
 
     fn ensure_catalog(
@@ -460,7 +465,7 @@ struct CharBackdropLabel;
 struct CharZoomLabel;
 
 #[derive(Component, Default, Clone, Copy)]
-struct CharLayersScrollArea;
+pub(crate) struct CharLayersScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
 struct CharLayersBody;
@@ -545,6 +550,7 @@ impl Plugin for CharacterPreviewPlugin {
                 )
                     .chain(),
             );
+        crate::ui::character_composer::register_character_composer(app);
     }
 }
 
@@ -617,18 +623,30 @@ pub fn characters_workspace_scene() -> impl Scene {
                         Pickable::IGNORE
                     ]
                     --
-                    @FeathersToolButton {
-                        @caption: bsn_list! {
-                            @{icons::button_icon(Icon::Plus, 12.5)}
-                            --
-                            Node { margin: UiRect::left(px(4)) }
-                            @caption("Import")
-                        },
-                        @variant: ButtonVariant::Normal,
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
                     }
-                    Tooltip("Import .char.hson character bundle")
-                    on(on_import_character_clicked)
+                    Children [
+                        @crate::ui::character_composer::char_new_button_scene()
+                        --
+                        @FeathersToolButton {
+                            @caption: bsn_list! {
+                                @{icons::button_icon(Icon::Plus, 12.5)}
+                                --
+                                Node { margin: UiRect::left(px(4)) }
+                                @caption("Import")
+                            },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        Tooltip("Import .char.hson character bundle")
+                        on(on_import_character_clicked)
+                    ]
                 ]
+                --
+                @crate::ui::character_composer::char_new_bar_scene()
                 --
                 Node {
                     width: percent(100),
@@ -838,7 +856,7 @@ pub fn characters_workspace_scene() -> impl Scene {
             BackgroundColor({colors::PANEL_BG})
             BorderColor::all(colors::PANEL_BORDER)
             Children [
-                // Resolved Layers header
+                // Right pane header: Layers readout title + Layers | Compose mode switcher
                 Node {
                     width: percent(100),
                     height: px(34),
@@ -846,6 +864,7 @@ pub fn characters_workspace_scene() -> impl Scene {
                     display: Display::Flex,
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
                     padding: UiRect::horizontal(px(10)),
                     column_gap: px(6),
                     border: UiRect::bottom(px(1)),
@@ -853,17 +872,33 @@ pub fn characters_workspace_scene() -> impl Scene {
                 BackgroundColor({colors::PANEL_HEADER_BG})
                 BorderColor::all(colors::PANEL_BORDER)
                 Children [
-                    @{icons::icon(Icon::Layers, 13.5, colors::CALL_CYAN)}
-                    --
-                    Text("Resolved Active Layers (0)")
-                    CharLayersHeaderLabel
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::BOLD),
-                        font_size: size::COMPACT_FONT,
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(6),
+                        min_width: px(0),
+                        overflow: Overflow::clip(),
                     }
-                    TextColor({colors::TEXT_PRIMARY})
                     Pickable::IGNORE
+                    Children [
+                        @{icons::icon(Icon::Layers, 13.5, colors::CALL_CYAN)}
+                        --
+                        Text("Layers (0)")
+                        CharLayersHeaderLabel
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        TextLayout { linebreak: LineBreak::NoWrap }
+                        Pickable::IGNORE
+                    ]
+                    --
+                    @crate::ui::character_composer::char_right_mode_tabs_scene()
                 ]
+                --
+                @crate::ui::character_composer::char_composer_panel_scene()
                 --
                 // Scrollable resolved layer stack
                 Node {
