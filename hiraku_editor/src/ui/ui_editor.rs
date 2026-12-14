@@ -1078,6 +1078,8 @@ fn on_insert_widget_clicked(
                 .root_container_id()
                 .and_then(|id| state.model.node(id))
         });
+    let target_container_id = target_container.map(|n| n.id);
+    let old_node_count = state.model.nodes.len();
     let default_tex = project.assets.default_background_id();
     let updated = insert_widget_into_container(
         &source,
@@ -1088,6 +1090,16 @@ fn on_insert_widget_clicked(
     );
     if updated != source {
         apply_ui_source_edit(&mut project, &mut state, updated);
+        // Auto-select the newly inserted widget so the user can edit it immediately.
+        let new_id = target_container_id
+            .and_then(|cid| state.model.node(cid))
+            .and_then(|c| c.children.last().copied())
+            .or_else(|| {
+                (state.model.nodes.len() > old_node_count).then_some(old_node_count)
+            });
+        if let Some(id) = new_id {
+            state.selected_widget = Some(id);
+        }
     }
 }
 

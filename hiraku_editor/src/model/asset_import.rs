@@ -929,6 +929,11 @@ fn import_raw_texture_image(
         .target_subdir
         .as_deref()
         .map(clean_rel_subdir)
+        .or_else(|| {
+            detect_source_subdir(source_image, &["textures"])
+                .map(|s| clean_rel_subdir(&s))
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| options.category.default_subdir().to_string());
 
     let tex_root = join_asset_dir(target_assets_root, &target_dirs.textures);
@@ -1195,6 +1200,11 @@ fn import_raw_audio_file(
         .target_subdir
         .as_deref()
         .map(clean_rel_subdir)
+        .or_else(|| {
+            detect_source_audio_subdir(source_audio, category)
+                .map(|s| clean_rel_subdir(&s))
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_default();
 
     let channel_root = join_asset_dir(target_assets_root, category.target_dir(target_dirs));
@@ -1848,6 +1858,30 @@ mod tests {
             project.diagnostics
         );
         assert!(project.assets.has_texture_id("bg/hallway"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn raw_texture_import_preserves_textures_subdir_to_avoid_name_collisions() {
+        let tmp = unique_temp_dir("raw_tex_subdir");
+        let ws = scaffold_new_project(&tmp, "SubdirProj", (1920, 1080)).unwrap();
+        let assets = ws.join("project");
+
+        let panel_png = tmp.join("source_pack/textures/ui/panel/base.png");
+        let frame_png = tmp.join("source_pack/textures/ui/frame/base.png");
+        fs::create_dir_all(panel_png.parent().unwrap()).unwrap();
+        fs::create_dir_all(frame_png.parent().unwrap()).unwrap();
+        fs::write(&panel_png, TINY_PNG).unwrap();
+        fs::write(&frame_png, TINY_PNG).unwrap();
+
+        let r1 = import_texture(&assets, &panel_png, &TextureImportOptions::default()).unwrap();
+        let r2 = import_texture(&assets, &frame_png, &TextureImportOptions::default()).unwrap();
+
+        assert_eq!(r1.asset_ids, vec!["ui/panel/base"]);
+        assert_eq!(r2.asset_ids, vec!["ui/frame/base"]);
+        assert!(assets.join("textures/ui/panel/base.png").is_file());
+        assert!(assets.join("textures/ui/frame/base.png").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
     }

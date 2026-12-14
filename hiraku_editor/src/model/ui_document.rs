@@ -662,6 +662,21 @@ impl<'a> ParseCtx<'a> {
                     self.nodes[id].resolved_rect = [min_x, min_y, max_x - min_x, max_y - min_y];
                 }
             }
+        } else if kind == UiWidgetKind::ChoiceOptions {
+            for arg in chain.root_args {
+                if let ExprKind::Lambda { body, .. } = &arg.value.kind {
+                    self.walk_block(body, Some(id), depth + 1, child_parent_rect);
+                }
+            }
+            if !self.nodes[id].children.is_empty() {
+                let first_rect = self.nodes[self.nodes[id].children[0]].resolved_rect;
+                self.nodes[id].resolved_rect[2] =
+                    self.nodes[id].resolved_rect[2].max(first_rect[2]);
+                self.nodes[id].resolved_rect[3] =
+                    self.nodes[id].resolved_rect[3].max(first_rect[3]);
+            }
+        }
+        if chain.trailing_block.is_some() || kind == UiWidgetKind::ChoiceOptions {
             // Flow-stack direct children inside Column / Row / ChoiceOptions when they omit explicit `.at(...)`.
             if matches!(kind, UiWidgetKind::Column | UiWidgetKind::Row | UiWidgetKind::ChoiceOptions) {
                 let child_ids = self.nodes[id].children.clone();
@@ -1595,6 +1610,42 @@ global fn view() -> UiNode {
                 && (save_btn.resolved_rect[1] - save_img.resolved_rect[1]).abs() < 1.0,
             "unsized button wrapper should shrink-wrap child rect, got {:?}",
             save_btn.resolved_rect
+        );
+    }
+
+    #[test]
+    fn choice_options_exposes_lambda_button_for_visual_editing() {
+        let src = r#"
+global fn view() -> UiNode {
+    canvas {
+        choiceOptions { index: Int, label: String ->
+            button(index) { text(label).fontSize(30) }
+                .size(.abs(720, 72))
+        }.gap(18)
+    }
+}
+"#;
+        let model = parse_ui_document(src, (1920, 1080));
+        assert!(model.parse_error.is_none());
+        let co = model
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::ChoiceOptions)
+            .expect("ChoiceOptions node");
+        assert_eq!(co.children.len(), 1);
+        let btn = model.node(co.children[0]).unwrap();
+        assert_eq!(btn.kind, UiWidgetKind::Button);
+        let updated = update_widget_button_image(src, btn, "\"ui/select/normal\"");
+        assert!(updated.contains(".buttonImage(\"ui/select/normal\")"));
+        let model2 = parse_ui_document(&updated, (1920, 1080));
+        let btn2 = model2
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Button)
+            .unwrap();
+        assert_eq!(
+            btn2.button_image.as_ref().and_then(|p| p.literal.as_deref()),
+            Some("ui/select/normal")
         );
     }
 }

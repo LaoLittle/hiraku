@@ -827,7 +827,7 @@ pub fn characters_workspace_scene() -> impl Scene {
                     CharCanvasImage
                     Pickable::IGNORE
                     --
-                    Text("No characters in project. Click + Import to add a .char.hson bundle.")
+                    Text("No characters in project. Click + New to compose one or + Import for a .char.hson bundle.")
                     CharEmptyLabel
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::REGULAR),
@@ -2360,7 +2360,7 @@ fn sync_characters_workspace_ui(
         }
     } else {
         state.status_message =
-            Some("No characters found in project. Click + Import to add a .char.hson bundle.".into());
+            Some("No characters found in project. Click + New to compose a character or + Import to add a .char.hson bundle.".into());
         state.composite_handle = None;
     }
     state.render_dirty = false;
