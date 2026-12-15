@@ -59,6 +59,7 @@ pub struct DocumentSnapshot {
 
 struct OpenDocument {
     kind: DocumentKind,
+    canonical_module: Option<String>,
     tree: SyntaxTree,
     snapshot: DocumentSnapshot,
 }
@@ -229,10 +230,15 @@ impl LanguageService {
             }
         };
 
+        let prev_mod = self
+            .documents
+            .get(uri)
+            .and_then(|d| d.canonical_module.clone());
         self.documents.insert(
             uri.to_string(),
             OpenDocument {
                 kind,
+                canonical_module: prev_mod,
                 tree,
                 snapshot: snapshot.clone(),
             },
@@ -281,6 +287,7 @@ impl LanguageService {
             uri.to_string(),
             OpenDocument {
                 kind,
+                canonical_module: canonical_module.map(str::to_string),
                 tree,
                 snapshot,
             },
@@ -333,7 +340,12 @@ impl LanguageService {
         if doc.kind != DocumentKind::Hks {
             return Vec::new();
         }
-        let mut items = completion::complete_tree(&doc.tree, byte_offset, &self.merged_symbols);
+        let mut items = completion::complete_tree_in_module(
+            &doc.tree,
+            byte_offset,
+            &self.merged_symbols,
+            doc.canonical_module.as_deref(),
+        );
         items.retain(|item| item.label != "__module__");
         items
     }
@@ -559,5 +571,120 @@ mod tests {
             .unwrap();
         let items = svc.complete("scripts/large.hks", code_pos);
         assert!(items.iter().any(|i| i.label == "shared_helper"));
+    }
+
+    #[test]
+    fn destructuring_import_completion_resolves_relative_and_filters_existing() {
+        let mut svc = LanguageService::new();
+        svc.set_project_module_source(
+            "scripts/state.hks",
+            Some("scripts.state"),
+            "global let sylvie = char(\"sylvie\")\nglobal var book = false\nglobal fn resetState() {}\n",
+        );
+        svc.set_project_module_source(
+            "ui/load-grid.hks",
+            Some("ui.load_grid"),
+            "global fn renderLoadGrid() {}\n",
+        );
+
+        // 1. Empty destructuring braces relative to sibling `@state`
+        let src1 = "let .{  } = @state\n";
+        svc.update_for_editor("scripts/book.hks", DocumentKind::Hks, Some("scripts.book"), src1);
+        let cur1 = src1.find("{ ").unwrap() + 2;
+        let items1 = svc.complete("scripts/book.hks", cur1);
+        let labels1: Vec<&str> = items1.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels1, vec!["book", "resetState", "sylvie"]);
+
+        // 2. Comma after existing member filters out `sylvie`
+        let src2 = "let .{ sylvie,  } = @state\n";
+        svc.update_for_editor("scripts/book.hks", DocumentKind::Hks, Some("scripts.book"), src2);
+        let cur2 = src2.find(", ").unwrap() + 2;
+        let items2 = svc.complete("scripts/book.hks", cur2);
+        let labels2: Vec<&str> = items2.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels2, vec!["book", "resetState"]);
+
+        // 3. Destructuring from module alias (`let st = @state`)
+        let src3 = "let st = @state\nlet .{ r } = st\n";
+        svc.update_for_editor("scripts/book.hks", DocumentKind::Hks, Some("scripts.book"), src3);
+        let cur3 = src3.find("{ r").unwrap() + 3;
+        let items3 = svc.complete("scripts/book.hks", cur3);
+        let labels3: Vec<&str> = items3.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels3, vec!["resetState"]);
+
+        // 4. Cross-tree `@root.ui.load_grid`
+        let src4 = "let .{  } = @root.ui.load_grid\n";
+        svc.update_for_editor("scripts/book.hks", DocumentKind::Hks, Some("scripts.book"), src4);
+        let cur4 = src4.find("{ ").unwrap() + 2;
+        let items4 = svc.complete("scripts/book.hks", cur4);
+        let labels4: Vec<&str> = items4.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels4, vec!["renderLoadGrid"]);
+    }
+
+    #[test]
+    fn auto_import_inserts_new_import_and_merges_into_existing_destructuring() {
+        let mut svc = LanguageService::new();
+        svc.set_host_symbols(vec![CompletionSymbol {
+            name: "story.goto".into(),
+            detail: "fn goto(target: Module)".into(),
+            kind: CompletionKind::Function,
+        }]);
+        svc.set_project_module_source(
+            "scripts/state.hks",
+            Some("scripts.state"),
+            "global let sylvie = char(\"sylvie\")\nglobal var book = false\n",
+        );
+        svc.set_project_module_source(
+            "ui/load-grid.hks",
+            Some("ui.load_grid"),
+            "global fn renderLoadGrid() {}\n",
+        );
+
+        // 1. Fresh file with header comment: typing `syl` offers Auto-Import from `@state`,
+        //    and typing `goto` must NOT offer Auto-Import for host namespace `story.goto`.
+        let src1 = "// Chapter 1\nsyl";
+        svc.update_for_editor("scripts/book.hks", DocumentKind::Hks, Some("scripts.book"), src1);
+        let items1 = svc.complete("scripts/book.hks", src1.len());
+        let sylvie_item = items1
+            .iter()
+            .find(|i| i.label == "sylvie")
+            .expect("sylvie auto-import present");
+        assert_eq!(sylvie_item.additional_edits.len(), 1);
+        assert_eq!(sylvie_item.additional_edits[0].new_text, "let .{ sylvie } = @state\n");
+        assert_eq!(
+            sylvie_item.additional_edits[0].span.start,
+            "// Chapter 1\n".len()
+        );
+
+        // Cross-tree auto-import uses `@root.ui.load_grid`.
+        let src_ui = "renderL";
+        svc.update_for_editor("scripts/book.hks", DocumentKind::Hks, Some("scripts.book"), src_ui);
+        let ui_items = svc.complete("scripts/book.hks", src_ui.len());
+        let render_item = ui_items
+            .iter()
+            .find(|i| i.label == "renderLoadGrid")
+            .expect("renderLoadGrid auto-import present");
+        assert_eq!(
+            render_item.additional_edits[0].new_text,
+            "let .{ renderLoadGrid } = @root.ui.load_grid\n"
+        );
+
+        // Host builtin namespace `story.goto` must NEVER appear as an unqualified auto-import.
+        let src_host = "got";
+        svc.update_for_editor("scripts/book.hks", DocumentKind::Hks, Some("scripts.book"), src_host);
+        let host_items = svc.complete("scripts/book.hks", src_host.len());
+        assert!(!host_items.iter().any(|i| i.label == "goto"));
+
+        // 2. File already has `let .{ book } = @state`: typing `syl` merges `, sylvie` cleanly!
+        let src2 = "let .{ book } = @state\nsyl";
+        svc.update_for_editor("scripts/book.hks", DocumentKind::Hks, Some("scripts.book"), src2);
+        let items2 = svc.complete("scripts/book.hks", src2.len());
+        let merge_item = items2
+            .iter()
+            .find(|i| i.label == "sylvie")
+            .expect("sylvie merge auto-import present");
+        assert_eq!(merge_item.additional_edits.len(), 1);
+        assert_eq!(merge_item.additional_edits[0].new_text, ", sylvie");
+        let edit_pos = merge_item.additional_edits[0].span.start;
+        assert_eq!(&src2[..edit_pos], "let .{ book");
     }
 }

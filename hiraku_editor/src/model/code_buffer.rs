@@ -698,6 +698,62 @@ impl CodeBuffer {
         self.apply_splice(start..end, &normalized, next, next, CoalesceKind::None);
     }
 
+    /// Applies an LSP completion together with any auxiliary edits (such as Auto-Import)
+    /// as a SINGLE atomic undo step, leaving the cursor right after the primary `insert_text`.
+    pub fn apply_completion_edits(
+        &mut self,
+        primary: Range<usize>,
+        insert_text: &str,
+        additional: &[(Range<usize>, &str)],
+    ) {
+        if additional.is_empty() {
+            self.apply_replacement(primary, insert_text);
+            return;
+        }
+
+        let mut edits: Vec<(usize, usize, String, bool)> = Vec::with_capacity(additional.len() + 1);
+        let p_start = clamp_to_char_boundary(&self.text, primary.start);
+        let p_end = clamp_to_char_boundary(&self.text, primary.end).max(p_start);
+        edits.push((p_start, p_end, normalize_newlines(insert_text), true));
+        for (span, txt) in additional {
+            let s = clamp_to_char_boundary(&self.text, span.start);
+            let e = clamp_to_char_boundary(&self.text, span.end).max(s);
+            edits.push((s, e, normalize_newlines(txt), false));
+        }
+        edits.sort_by_key(|(s, e, _, is_p)| (*s, *e, *is_p));
+
+        let min_start = edits.first().unwrap().0;
+        let max_end = edits.iter().map(|(_, e, _, _)| *e).max().unwrap_or(min_start);
+
+        let mut combined = String::with_capacity(
+            max_end.saturating_sub(min_start)
+                + edits.iter().map(|(_, _, t, _)| t.len()).sum::<usize>(),
+        );
+        let mut cursor_pos = min_start;
+        let mut next_cursor = min_start;
+
+        for (s, e, replacement, is_primary) in edits {
+            // Guard against overlapping edits cleanly.
+            let s = s.max(cursor_pos);
+            let e = e.max(s);
+            combined.push_str(&self.text[cursor_pos..s]);
+            combined.push_str(&replacement);
+            if is_primary {
+                next_cursor = min_start + combined.len();
+            }
+            cursor_pos = e;
+        }
+        combined.push_str(&self.text[cursor_pos..max_end]);
+
+        self.apply_splice(
+            min_start..max_end,
+            &combined,
+            next_cursor,
+            next_cursor,
+            CoalesceKind::None,
+        );
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(op) = self.undo_stack.pop() else {
             return false;

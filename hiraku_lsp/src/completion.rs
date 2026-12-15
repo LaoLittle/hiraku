@@ -10,7 +10,7 @@ use hiraku_script::{
     lex::{LiteralKind, TokenKind},
     span::Span,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompletionKind {
@@ -20,6 +20,13 @@ pub enum CompletionKind {
     Module,
     Keyword,
     Field,
+}
+
+/// A single UTF-8 byte-span text edit attached to a completion item (e.g. Auto-Import).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextEdit {
+    pub span: Span,
+    pub new_text: String,
 }
 
 /// A public project or host symbol. Qualified names such as `ui.open` produce
@@ -41,6 +48,9 @@ pub struct CompletionItem {
     pub kind: CompletionKind,
     /// UTF-8 byte range in the exact source passed to [`complete`].
     pub replacement: Span,
+    /// Optional auxiliary edits applied atomically alongside `replacement` (e.g. inserting
+    /// or merging a `let .{ symbol } = @module` import at the top of the file).
+    pub additional_edits: Vec<TextEdit>,
 }
 
 /// Public declarations from a project module or script standard library. Only
@@ -136,6 +146,89 @@ pub fn complete_tree(
     byte_offset: usize,
     symbols: &[CompletionSymbol],
 ) -> Vec<CompletionItem> {
+    complete_tree_in_module(tree, byte_offset, symbols, None)
+}
+
+/// Resolves a `@path` module reference (without leading `@`) relative to `current_module`.
+///
+/// Examples:
+/// - `current_module = Some("scripts.book")`, `raw_ref = "state"` -> `"scripts.state"`
+/// - `current_module = Some("scripts.book")`, `raw_ref = "root.ui.menu"` -> `"ui.menu"`
+/// - `current_module = Some("scripts.ch01.adv01")`, `raw_ref = "super.state"` -> `"scripts.state"`
+pub fn resolve_module_ref(current_module: Option<&str>, raw_ref: &str) -> String {
+    if let Some(rest) = raw_ref.strip_prefix("root.") {
+        return rest.to_owned();
+    }
+    if raw_ref == "root" {
+        return String::new();
+    }
+    let mut base: Vec<&str> = current_module
+        .map(|m| {
+            let mut parts: Vec<&str> = m.split('.').filter(|s| !s.is_empty()).collect();
+            parts.pop(); // drop leaf module name to get enclosing directory
+            parts
+        })
+        .unwrap_or_default();
+
+    let mut rest = raw_ref;
+    loop {
+        if let Some(after) = rest.strip_prefix("super.") {
+            base.pop();
+            rest = after;
+        } else if rest == "super" {
+            base.pop();
+            rest = "";
+            break;
+        } else {
+            break;
+        }
+    }
+    for seg in rest.split('.').filter(|s| !s.is_empty()) {
+        base.push(seg);
+    }
+    base.join(".")
+}
+
+/// Formats the cleanest relative `@...` path (without leading `@`) from `current_module` to `target_module`.
+///
+/// Examples:
+/// - `scripts.book` -> `scripts.state` => `"state"`
+/// - `scripts.book` -> `scripts.ch01.adv01` => `"ch01.adv01"`
+/// - `scripts.book` -> `ui.menu` => `"root.ui.menu"`
+/// - `startup` -> `scripts.state` => `"scripts.state"`
+pub fn format_relative_module_ref(current_module: Option<&str>, target_module: &str) -> String {
+    let from_dir: Vec<&str> = current_module
+        .map(|m| {
+            let mut parts: Vec<&str> = m.split('.').filter(|s| !s.is_empty()).collect();
+            parts.pop();
+            parts
+        })
+        .unwrap_or_default();
+    let target_parts: Vec<&str> = target_module
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if target_parts.is_empty() {
+        return String::new();
+    }
+    if target_parts.len() > from_dir.len() && target_parts[..from_dir.len()] == from_dir[..] {
+        return target_parts[from_dir.len()..].join(".");
+    }
+    if from_dir.is_empty() {
+        target_parts.join(".")
+    } else {
+        format!("root.{}", target_parts.join("."))
+    }
+}
+
+/// Context-aware completion supporting relative `@module` resolution, `let .{ | } = @mod`
+/// destructuring member completion, and Auto-Import of exported project symbols.
+pub fn complete_tree_in_module(
+    tree: &SyntaxTree,
+    byte_offset: usize,
+    symbols: &[CompletionSymbol],
+    current_module: Option<&str>,
+) -> Vec<CompletionItem> {
     let source = tree.source.as_ref();
     if byte_offset > source.len() || !source.is_char_boundary(byte_offset) {
         return Vec::new();
@@ -151,6 +244,7 @@ pub fn complete_tree(
         .collect();
     let before = tokens.partition_point(|token| token.span.end <= replacement.start);
 
+    // 1. `@module.path` completion (relative to `current_module`, plus `@root.` / `@super.`).
     if let Some(at_path) = at_module_prefix(tree, &tokens, before) {
         let mut candidates = BTreeMap::new();
         if at_path.is_empty() {
@@ -164,28 +258,71 @@ pub fn complete_tree(
                     replacement,
                 );
             }
+            let base_prefix = resolve_module_ref(current_module, "");
+            let dot_prefix = (!base_prefix.is_empty()).then(|| format!("{base_prefix}."));
             for symbol in symbols {
-                if symbol.name.contains('.') {
-                    add_path(&mut candidates, &symbol.name, symbol, prefix, replacement);
+                if !symbol.name.contains('.') {
+                    continue;
                 }
-            }
-        } else if at_path == "root" || at_path == "super" {
-            for symbol in symbols {
-                if symbol.name.contains('.') {
+                if let Some(dp) = &dot_prefix {
+                    if let Some(rest) = symbol.name.strip_prefix(dp.as_str()) {
+                        add_path(&mut candidates, rest, symbol, prefix, replacement);
+                    }
+                } else {
                     add_path(&mut candidates, &symbol.name, symbol, prefix, replacement);
                 }
             }
         } else {
-            let normalized = at_path
-                .strip_prefix("root.")
-                .or_else(|| at_path.strip_prefix("super."))
-                .unwrap_or(&at_path);
-            let dot_prefix = format!("{normalized}.");
-            for symbol in symbols {
-                if let Some(rest) = symbol.name.strip_prefix(&dot_prefix) {
-                    add_path(&mut candidates, rest, symbol, prefix, replacement);
+            let resolved = resolve_module_ref(current_module, &at_path);
+            if resolved.is_empty() {
+                for symbol in symbols {
+                    if symbol.name.contains('.') {
+                        add_path(&mut candidates, &symbol.name, symbol, prefix, replacement);
+                    }
+                }
+            } else {
+                let dot_prefix = format!("{resolved}.");
+                for symbol in symbols {
+                    if let Some(rest) = symbol.name.strip_prefix(&dot_prefix) {
+                        add_path(&mut candidates, rest, symbol, prefix, replacement);
+                    }
                 }
             }
+        }
+        return candidates.into_values().collect();
+    }
+
+    let bindings = module_bindings(tree, &tokens, byte_offset, current_module);
+
+    // 2. Destructuring import completion: `let .{ | } = @mod`, `let .{ a, | } = @mod`, `let .{ | } = alias`
+    if let Some(ctx) = destructuring_import_context(
+        tree,
+        &tokens,
+        before,
+        replacement,
+        &bindings,
+        current_module,
+    ) {
+        let mut candidates = BTreeMap::new();
+        let mod_dot = format!("{}.", ctx.target_module);
+        for symbol in symbols {
+            let Some(member) = symbol.name.strip_prefix(&mod_dot) else {
+                continue;
+            };
+            if member.is_empty() || member == "__module__" || member.contains('.') {
+                continue;
+            }
+            if ctx.already_imported.contains(member) {
+                continue;
+            }
+            add(
+                &mut candidates,
+                member,
+                symbol.kind,
+                &symbol.detail,
+                prefix,
+                replacement,
+            );
         }
         return candidates.into_values().collect();
     }
@@ -204,7 +341,6 @@ pub fn complete_tree(
         return Vec::new();
     }
 
-    let bindings = module_bindings(tree, &tokens, byte_offset);
     let qualifier = raw_qualifier.map(|q| {
         if let Some((first, rest)) = q.split_once('.') {
             if let Some(target) = bindings.aliases.get(first) {
@@ -228,9 +364,16 @@ pub fn complete_tree(
         let destructured_lookup: Vec<(&str, String)> = bindings
             .destructured
             .iter()
-            .map(|(local_name, target_mod)| (local_name.as_str(), format!("{target_mod}.{local_name}")))
+            .map(|(local_name, target_mod)| {
+                (local_name.as_str(), format!("{target_mod}.{local_name}"))
+            })
             .collect();
         for symbol in symbols {
+            // Do not pollute unqualified completions with project module root segments
+            // (modules are referenced via `@mod` or imported via `let`).
+            if symbol.kind == CompletionKind::Module {
+                continue;
+            }
             add_path(&mut candidates, &symbol.name, symbol, prefix, replacement);
             for (local_name, qualified) in &destructured_lookup {
                 if symbol.name == *qualified {
@@ -246,6 +389,8 @@ pub fn complete_tree(
             }
         }
     }
+
+    let mut auto_imports: Vec<CompletionItem> = Vec::new();
     if qualifier.is_none() {
         for (local_name, target_mod) in &bindings.destructured {
             if !candidates.contains_key(local_name) {
@@ -289,8 +434,25 @@ pub fn complete_tree(
                 replacement,
             );
         }
+
+        // 3. Auto-Import candidates from other project modules when the user has typed a prefix.
+        if !prefix.is_empty() {
+            auto_imports = collect_auto_import_candidates(
+                tree,
+                &tokens,
+                symbols,
+                &bindings,
+                &candidates,
+                current_module,
+                prefix,
+                replacement,
+            );
+        }
     }
-    candidates.into_values().collect()
+
+    let mut out: Vec<CompletionItem> = candidates.into_values().collect();
+    out.extend(auto_imports);
+    out
 }
 
 const KEYWORDS: &[&str] = &[
@@ -514,6 +676,7 @@ fn add(
                 detail: detail.into(),
                 kind,
                 replacement,
+                additional_edits: Vec::new(),
             },
         );
     }
@@ -552,24 +715,43 @@ fn at_module_prefix(
     }
 }
 
+#[derive(Clone, Debug)]
+struct DestructuredImportSpan {
+    canonical_module: String,
+    open_brace_end: usize,
+    close_brace_start: usize,
+    has_members: bool,
+    last_member_end: usize,
+}
+
 #[derive(Default)]
 struct ModuleBindings {
     aliases: BTreeMap<String, String>,
     destructured: Vec<(String, String)>,
+    top_level_destructured_imports: Vec<DestructuredImportSpan>,
+    /// Byte end of the last top-level `let ... = @...` import statement in the file (if any).
+    last_top_level_import_end: Option<usize>,
 }
 
-fn parse_at_path_tokens(
+struct DestructuringContext<'a> {
+    target_module: String,
+    already_imported: BTreeSet<&'a str>,
+}
+
+fn parse_raw_at_path_tokens(
     tree: &SyntaxTree,
     tokens: &[&SyntaxToken],
     at_idx: usize,
-) -> Option<String> {
+) -> Option<(String, usize)> {
     if tokens.get(at_idx)?.kind != TokenKind::At {
         return None;
     }
     let mut segments = Vec::new();
     let mut i = at_idx + 1;
+    let mut last_end = tokens[at_idx].span.end;
     while i < tokens.len() && tokens[i].kind == TokenKind::Ident {
         segments.push(tree.token_text(tokens[i]));
+        last_end = tokens[i].span.end;
         if i + 1 < tokens.len()
             && tokens[i + 1].kind == TokenKind::Dot
             && !tree.source[tokens[i].span.end..tokens[i + 1].span.start].contains('\n')
@@ -582,16 +764,87 @@ fn parse_at_path_tokens(
     if segments.is_empty() {
         return None;
     }
-    let raw = segments.join(".");
-    Some(
-        raw.strip_prefix("root.")
-            .or_else(|| raw.strip_prefix("super."))
-            .unwrap_or(&raw)
-            .to_owned(),
-    )
+    Some((segments.join("."), last_end))
 }
 
-fn module_bindings(tree: &SyntaxTree, tokens: &[&SyntaxToken], cursor: usize) -> ModuleBindings {
+fn destructuring_import_context<'a>(
+    tree: &'a SyntaxTree,
+    tokens: &[&'a SyntaxToken],
+    before: usize,
+    replacement: Span,
+    bindings: &ModuleBindings,
+    current_module: Option<&str>,
+) -> Option<DestructuringContext<'a>> {
+    // Walk backwards from `before` across identifiers and commas to find `{` preceded by `let .`.
+    let mut i = before;
+    let open_idx = loop {
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+        match tokens[i].kind {
+            TokenKind::OpenBrace => break i,
+            TokenKind::Ident | TokenKind::Comma => continue,
+            _ => return None,
+        }
+    };
+    if open_idx < 2
+        || tokens[open_idx - 1].kind != TokenKind::Dot
+        || tokens[open_idx - 2].kind != TokenKind::Ident
+        || tree.token_text(tokens[open_idx - 2]) != "let"
+    {
+        return None;
+    }
+
+    // Walk forward from `open_idx + 1` to find the matching `}`.
+    let mut close_idx = open_idx + 1;
+    let mut already_imported: BTreeSet<&'a str> = BTreeSet::new();
+    while close_idx < tokens.len() && tokens[close_idx].kind != TokenKind::CloseBrace {
+        let tok = tokens[close_idx];
+        match tok.kind {
+            TokenKind::Ident => {
+                // Do not exclude the identifier currently being typed at `replacement`.
+                if tok.span != replacement {
+                    already_imported.insert(tree.token_text(tok));
+                }
+            }
+            TokenKind::Comma => {}
+            _ => return None,
+        }
+        close_idx += 1;
+    }
+    if close_idx + 2 >= tokens.len()
+        || tokens[close_idx].kind != TokenKind::CloseBrace
+        || tokens[close_idx + 1].kind != TokenKind::Eq
+    {
+        return None;
+    }
+
+    let target_module = if tokens[close_idx + 2].kind == TokenKind::At {
+        let (raw_path, _) = parse_raw_at_path_tokens(tree, tokens, close_idx + 2)?;
+        resolve_module_ref(current_module, &raw_path)
+    } else if tokens[close_idx + 2].kind == TokenKind::Ident {
+        let alias = tree.token_text(tokens[close_idx + 2]);
+        bindings.aliases.get(alias)?.clone()
+    } else {
+        return None;
+    };
+
+    if target_module.is_empty() {
+        return None;
+    }
+    Some(DestructuringContext {
+        target_module,
+        already_imported,
+    })
+}
+
+fn module_bindings(
+    tree: &SyntaxTree,
+    tokens: &[&SyntaxToken],
+    cursor: usize,
+    current_module: Option<&str>,
+) -> ModuleBindings {
     let mut out = ModuleBindings::default();
     let mut scopes = vec![(0usize, tree.source.len())];
     let mut stack = vec![0usize];
@@ -609,18 +862,28 @@ fn module_bindings(tree: &SyntaxTree, tokens: &[&SyntaxToken], cursor: usize) ->
     }
     let mut i = 0;
     while i < tokens.len() {
-        let (s_start, s_end) = scopes[token_scope[i]];
+        let scope_id = token_scope[i];
+        let (s_start, s_end) = scopes[scope_id];
+        let is_top_level = scope_id == 0;
         let in_scope = s_start <= cursor && cursor <= s_end && tokens[i].span.start < cursor;
-        if in_scope && tree.token_text(tokens[i]) == "let" {
+        if tree.token_text(tokens[i]) == "let" {
             // Pattern 1: `let alias = @mod.path`
             if i + 3 < tokens.len()
                 && tokens[i + 1].kind == TokenKind::Ident
                 && tokens[i + 2].kind == TokenKind::Eq
                 && tokens[i + 3].kind == TokenKind::At
+                && let Some((raw_path, stmt_end)) = parse_raw_at_path_tokens(tree, tokens, i + 3)
             {
-                let alias = tree.token_text(tokens[i + 1]).to_owned();
-                if let Some(mod_path) = parse_at_path_tokens(tree, tokens, i + 3) {
+                let mod_path = resolve_module_ref(current_module, &raw_path);
+                if in_scope {
+                    let alias = tree.token_text(tokens[i + 1]).to_owned();
                     out.aliases.insert(alias, mod_path);
+                }
+                if is_top_level && stmt_end <= cursor {
+                    out.last_top_level_import_end = Some(
+                        out.last_top_level_import_end
+                            .map_or(stmt_end, |prev| prev.max(stmt_end)),
+                    );
                 }
             }
             // Pattern 2: `let .{ a, b } = @mod.path`
@@ -628,11 +891,14 @@ fn module_bindings(tree: &SyntaxTree, tokens: &[&SyntaxToken], cursor: usize) ->
                 && tokens[i + 1].kind == TokenKind::Dot
                 && tokens[i + 2].kind == TokenKind::OpenBrace
             {
+                let open_brace_end = tokens[i + 2].span.end;
                 let mut names = Vec::new();
+                let mut last_member_end = open_brace_end;
                 let mut j = i + 3;
                 while j < tokens.len() && tokens[j].kind != TokenKind::CloseBrace {
                     if tokens[j].kind == TokenKind::Ident {
                         names.push(tree.token_text(tokens[j]).to_owned());
+                        last_member_end = tokens[j].span.end;
                     }
                     j += 1;
                 }
@@ -640,11 +906,27 @@ fn module_bindings(tree: &SyntaxTree, tokens: &[&SyntaxToken], cursor: usize) ->
                     && tokens[j].kind == TokenKind::CloseBrace
                     && tokens[j + 1].kind == TokenKind::Eq
                     && tokens[j + 2].kind == TokenKind::At
-                    && tokens[j + 2].span.start < cursor
-                    && let Some(mod_path) = parse_at_path_tokens(tree, tokens, j + 2)
+                    && let Some((raw_path, stmt_end)) =
+                        parse_raw_at_path_tokens(tree, tokens, j + 2)
                 {
-                    for n in names {
-                        out.destructured.push((n, mod_path.clone()));
+                    let mod_path = resolve_module_ref(current_module, &raw_path);
+                    if in_scope && tokens[j + 2].span.start < cursor {
+                        for n in &names {
+                            out.destructured.push((n.clone(), mod_path.clone()));
+                        }
+                    }
+                    if is_top_level && stmt_end <= cursor {
+                        out.top_level_destructured_imports.push(DestructuredImportSpan {
+                            canonical_module: mod_path,
+                            open_brace_end,
+                            close_brace_start: tokens[j].span.start,
+                            has_members: !names.is_empty(),
+                            last_member_end,
+                        });
+                        out.last_top_level_import_end = Some(
+                            out.last_top_level_import_end
+                                .map_or(stmt_end, |prev| prev.max(stmt_end)),
+                        );
                     }
                 }
             }
@@ -652,6 +934,144 @@ fn module_bindings(tree: &SyntaxTree, tokens: &[&SyntaxToken], cursor: usize) ->
         i += 1;
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_auto_import_candidates(
+    tree: &SyntaxTree,
+    _tokens: &[&SyntaxToken],
+    symbols: &[CompletionSymbol],
+    bindings: &ModuleBindings,
+    existing_candidates: &BTreeMap<String, CompletionItem>,
+    current_module: Option<&str>,
+    prefix: &str,
+    replacement: Span,
+) -> Vec<CompletionItem> {
+    // Identify real project modules via their sentinel `{mod}.__module__` entry so built-in
+    // host namespaces (`story.goto`, `char.pose`, `ui.open`) are never suggested as auto-imports.
+    let project_modules: BTreeSet<&str> = symbols
+        .iter()
+        .filter_map(|s| s.name.strip_suffix(".__module__"))
+        .collect();
+    if project_modules.is_empty() {
+        return Vec::new();
+    }
+
+    let source = tree.source.as_ref();
+    let default_insert_offset = top_level_import_insert_offset(source, bindings, replacement.start);
+    let mut results: BTreeMap<(String, String), CompletionItem> = BTreeMap::new();
+
+    for symbol in symbols {
+        if symbol.kind == CompletionKind::Module {
+            continue;
+        }
+        let Some((target_module, member_name)) = symbol.name.rsplit_once('.') else {
+            continue;
+        };
+        if member_name.is_empty()
+            || member_name == "__module__"
+            || !member_name.starts_with(prefix)
+        {
+            continue;
+        }
+        if !project_modules.contains(target_module) {
+            continue;
+        }
+        if current_module == Some(target_module) {
+            continue;
+        }
+        // Skip if already in scope (local declaration, host API, or already imported).
+        if existing_candidates.contains_key(member_name) {
+            continue;
+        }
+
+        let rel_ref = format_relative_module_ref(current_module, target_module);
+        let edit = if let Some(existing_import) = bindings
+            .top_level_destructured_imports
+            .iter()
+            .find(|imp| imp.canonical_module == target_module)
+        {
+            if existing_import.has_members {
+                TextEdit {
+                    span: Span::new_with_end(
+                        existing_import.last_member_end,
+                        existing_import.last_member_end,
+                    ),
+                    new_text: format!(", {member_name}"),
+                }
+            } else {
+                TextEdit {
+                    span: Span::new_with_end(
+                        existing_import.open_brace_end,
+                        existing_import.close_brace_start,
+                    ),
+                    new_text: format!(" {member_name} "),
+                }
+            }
+        } else {
+            let needs_leading_nl = default_insert_offset > 0
+                && !source[..default_insert_offset].ends_with('\n');
+            let new_text = if needs_leading_nl {
+                format!("\nlet .{{ {member_name} }} = @{rel_ref}\n")
+            } else {
+                format!("let .{{ {member_name} }} = @{rel_ref}\n")
+            };
+            TextEdit {
+                span: Span::new_with_end(default_insert_offset, default_insert_offset),
+                new_text,
+            }
+        };
+
+        let detail = if symbol.detail.is_empty() {
+            format!("auto-import from @{rel_ref}")
+        } else {
+            format!("auto-import @{rel_ref} · {}", symbol.detail)
+        };
+        results.insert(
+            (member_name.to_string(), target_module.to_string()),
+            CompletionItem {
+                label: member_name.to_string(),
+                insert_text: member_name.to_string(),
+                detail,
+                kind: symbol.kind,
+                replacement,
+                additional_edits: vec![edit],
+            },
+        );
+    }
+
+    results.into_values().collect()
+}
+
+/// Computes the byte offset where a new `let .{ ... } = @...` import should be inserted:
+/// right after the last existing top-level import line, or after leading `//` header comments.
+fn top_level_import_insert_offset(
+    source: &str,
+    bindings: &ModuleBindings,
+    cursor_limit: usize,
+) -> usize {
+    if let Some(last_end) = bindings.last_top_level_import_end {
+        let mut pos = last_end.min(source.len());
+        if let Some(rel_nl) = source[pos..].find('\n') {
+            pos += rel_nl + 1;
+        } else {
+            pos = source.len();
+        }
+        return pos.min(cursor_limit);
+    }
+    // Skip leading `//` comment lines and blank lines at the top of the file.
+    let mut offset = 0usize;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") || trimmed.is_empty() {
+            if offset + line.len() <= cursor_limit {
+                offset += line.len();
+                continue;
+            }
+        }
+        break;
+    }
+    offset.min(cursor_limit)
 }
 
 fn declaration_kind(keyword: &str) -> Option<CompletionKind> {

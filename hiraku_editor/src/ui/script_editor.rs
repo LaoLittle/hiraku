@@ -1290,10 +1290,7 @@ fn on_code_surface_focused_key(mut ev: On<FocusedInput<KeyboardInput>>) {
 
 fn canonical_module_name(rel_path: &str) -> Option<String> {
     let trimmed = rel_path.strip_suffix(".hks")?;
-    let stripped = trimmed
-        .strip_prefix("scripts/")
-        .unwrap_or(trimmed);
-    let segments: Vec<String> = stripped
+    let segments: Vec<String> = trimmed
         .split('/')
         .filter(|s| !s.is_empty())
         .map(|s| s.replace('-', "_"))
@@ -3333,8 +3330,11 @@ fn handle_code_editor_keyboard_and_ime(
                     if let Some((_, entry)) = state.active_entry_mut() {
                         entry.buffer.insert_text(&txt);
                         mutated_text = true;
+                        let in_destructure_line =
+                            cursor_in_destructuring_import_line(entry.buffer.text(), entry.buffer.cursor);
                         let trigger = txt == "."
                             || txt == "@"
+                            || (in_destructure_line && (txt == "," || txt == "{" || txt == " "))
                             || txt
                                 .chars()
                                 .last()
@@ -3504,7 +3504,7 @@ fn refresh_lsp_completions(state: &mut ScriptEditorState, allow_empty_prefix: bo
         state.completion_dirty = true;
         return;
     };
-    let Some((kind, cursor, text_len, prev_char, in_string_or_comment, lsp_synced)) =
+    let Some((kind, cursor, text_len, prev_char, in_string_or_comment, in_destructure, lsp_synced)) =
         state.buffers.get(&path).map(|e| {
             let text = e.buffer.text();
             let c = clamp_to_char_boundary(text, e.buffer.cursor);
@@ -3516,7 +3516,8 @@ fn refresh_lsp_completions(state: &mut ScriptEditorState, allow_empty_prefix: bo
                 let local_tokens = highlight_range(text, c.saturating_sub(256)..c.saturating_add(64));
                 cursor_in_string_or_comment(text, &local_tokens, c)
             };
-            (e.kind, c, text.len(), prev, in_lit, e.lsp_synced)
+            let in_destr = cursor_in_destructuring_import_line(text, c);
+            (e.kind, c, text.len(), prev, in_lit, in_destr, e.lsp_synced)
         })
     else {
         state.completion.close();
@@ -3534,10 +3535,10 @@ fn refresh_lsp_completions(state: &mut ScriptEditorState, allow_empty_prefix: bo
         return;
     }
 
-    let after_trigger = matches!(prev_char, Some('.') | Some('@'));
+    let after_trigger = matches!(prev_char, Some('.') | Some('@')) || in_destructure;
     // On very large files (> 8 KB) during rapid typing, only synchronously parse for completion
-    // on explicit `Ctrl+Space`, after `.` / `@`, or when popup is already open; ordinary identifier
-    // typing on huge files waits for the 160ms LSP debounce so keystroke latency stays < 0.5 ms!
+    // on explicit `Ctrl+Space`, after `.` / `@`, inside `let .{ ... } =`, or when popup is open;
+    // ordinary identifier typing on huge files waits for the 160ms LSP debounce!
     if !lsp_synced {
         if allow_empty_prefix || after_trigger || state.completion.open {
             state.ensure_active_lsp_synced();
@@ -3553,7 +3554,7 @@ fn refresh_lsp_completions(state: &mut ScriptEditorState, allow_empty_prefix: bo
         return;
     }
 
-    // Avoid popping up on empty whitespace unless explicitly requested or after `.` / `@`.
+    // Avoid popping up on empty whitespace unless explicitly requested or after a trigger.
     let has_typed_prefix = items
         .first()
         .is_some_and(|i| i.replacement.start < cursor);
@@ -3573,6 +3574,15 @@ fn refresh_lsp_completions(state: &mut ScriptEditorState, allow_empty_prefix: bo
     state.completion_dirty = true;
 }
 
+fn cursor_in_destructuring_import_line(text: &str, cursor: usize) -> bool {
+    let c = clamp_to_char_boundary(text, cursor);
+    let line_start = text[..c].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[c..].find('\n').map_or(text.len(), |i| c + i);
+    let before = &text[line_start..c];
+    let after = &text[c..line_end];
+    before.contains("let .{") && !before.contains('}') && after.contains("} =")
+}
+
 fn accept_selected_completion(
     state: &mut ScriptEditorState,
     project: &mut EditorProject,
@@ -3587,9 +3597,16 @@ fn accept_selected_completion(
     let item = state.completion.items[idx].clone();
     state.completion.close();
     if let Some((_, entry)) = state.active_entry_mut() {
-        entry
-            .buffer
-            .apply_replacement(item.replacement.start..item.replacement.end, &item.insert_text);
+        let extra: Vec<(std::ops::Range<usize>, &str)> = item
+            .additional_edits
+            .iter()
+            .map(|e| (e.span.start..e.span.end, e.new_text.as_str()))
+            .collect();
+        entry.buffer.apply_completion_edits(
+            item.replacement.start..item.replacement.end,
+            &item.insert_text,
+            &extra,
+        );
     }
     after_buffer_mutated(state, project, false, false);
     true
@@ -4593,8 +4610,8 @@ fn rebuild_code_completion_popup(
             Color::NONE
         };
         let label = item.label.clone();
-        let detail = if item.detail.len() > 36 {
-            format!("{}…", &item.detail[..clamp_to_char_boundary(&item.detail, 35)])
+        let detail = if item.detail.len() > 46 {
+            format!("{}…", &item.detail[..clamp_to_char_boundary(&item.detail, 45)])
         } else {
             item.detail.clone()
         };
@@ -4813,14 +4830,18 @@ mod tests {
     }
 
     #[test]
-    fn canonical_module_name_normalizes_hyphens_and_scripts_prefix() {
+    fn canonical_module_name_normalizes_hyphens_and_preserves_directory_prefix() {
         assert_eq!(
             canonical_module_name("scripts/ch01/b101-end.hks").as_deref(),
-            Some("ch01.b101_end")
+            Some("scripts.ch01.b101_end")
         );
         assert_eq!(
             canonical_module_name("ui/load-grid.hks").as_deref(),
             Some("ui.load_grid")
+        );
+        assert_eq!(
+            canonical_module_name("startup.hks").as_deref(),
+            Some("startup")
         );
         assert_eq!(canonical_module_name("project.hson"), None);
     }
@@ -4975,5 +4996,69 @@ mod tests {
         assert!(entry.project_synced);
         assert!(entry.diagnostics.is_empty());
         assert_eq!(project.documents[&entry_path].source, entry.buffer.text());
+    }
+
+    #[test]
+    fn auto_import_and_destructuring_completion_work_end_to_end_with_single_atomic_undo() {
+        let mut project = EditorProject::load_embedded_demo();
+        let entry_path = project.documents.keys().next().cloned().unwrap();
+        let state_path = "scripts/shared_state.hks".to_string();
+
+        let mut state = ScriptEditorState::default();
+        state.service.set_host_symbols(build_host_completion_symbols());
+        state.host_symbols_loaded = true;
+        state.service.set_project_module_source(
+            &state_path,
+            canonical_module_name(&state_path).as_deref(),
+            "global let hero = char(\"hero\")\nglobal var flag = false\n",
+        );
+
+        state.open_file(&project, &entry_path, None);
+
+        // 1. Auto-import `hero` into a file with no imports yet.
+        let initial = "// Header\nher";
+        if let Some((_, entry)) = state.active_entry_mut() {
+            entry.buffer.replace_all_text(initial, false);
+            entry.buffer.set_cursor(initial.len(), false);
+        }
+        after_buffer_mutated(&mut state, &mut project, true, false);
+        assert!(state.completion.open);
+        let hero_idx = state
+            .completion
+            .items
+            .iter()
+            .position(|i| i.label == "hero" && !i.additional_edits.is_empty())
+            .expect("hero auto-import candidate present");
+        state.completion.selected = hero_idx;
+        assert!(accept_selected_completion(&mut state, &mut project));
+
+        let expected_after_first = "// Header\nlet .{ hero } = @shared_state\nhero";
+        let (_, entry) = state.active_entry().unwrap();
+        assert_eq!(entry.buffer.text(), expected_after_first);
+        assert_eq!(entry.buffer.cursor, expected_after_first.len());
+
+        // Single undo reverts BOTH `hero` and `let .{ hero } = @shared_state\n` atomically!
+        assert!(state.active_entry_mut().unwrap().1.buffer.undo());
+        assert_eq!(state.active_entry().unwrap().1.buffer.text(), initial);
+        assert!(state.active_entry_mut().unwrap().1.buffer.redo());
+        assert_eq!(state.active_entry().unwrap().1.buffer.text(), expected_after_first);
+
+        // 2. Auto-import `flag` from the same module merges into existing `let .{ hero, flag } = @shared_state`!
+        if let Some((_, entry)) = state.active_entry_mut() {
+            entry.buffer.insert_text("\nfla");
+        }
+        after_buffer_mutated(&mut state, &mut project, true, false);
+        let flag_idx = state
+            .completion
+            .items
+            .iter()
+            .position(|i| i.label == "flag" && !i.additional_edits.is_empty())
+            .expect("flag merge auto-import candidate present");
+        state.completion.selected = flag_idx;
+        assert!(accept_selected_completion(&mut state, &mut project));
+        assert_eq!(
+            state.active_entry().unwrap().1.buffer.text(),
+            "// Header\nlet .{ hero, flag } = @shared_state\nhero\nflag"
+        );
     }
 }

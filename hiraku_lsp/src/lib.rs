@@ -7,7 +7,7 @@ pub mod semantic;
 pub mod service;
 
 pub use analysis::{Analysis, Diagnostic, Severity};
-pub use completion::{CompletionItem, CompletionKind, CompletionSymbol};
+pub use completion::{CompletionItem, CompletionKind, CompletionSymbol, TextEdit};
 pub use highlight::{HighlightKind, HighlightToken, highlight_range};
 pub use service::{DocumentKind, DocumentSnapshot, DocumentSymbol, FoldingRange, LanguageService, SymbolKind};
 use hiraku_script::{
@@ -148,8 +148,27 @@ impl Server {
                             completion::CompletionKind::Keyword => 14,
                             completion::CompletionKind::Field => 5,
                         };
-                        json!({"label":item.label,"detail":item.detail,"kind":kind,"insertTextFormat":1,
-                            "textEdit":{"range":range(source,item.replacement),"newText":item.insert_text}})
+                        let mut entry = json!({
+                            "label": item.label,
+                            "detail": item.detail,
+                            "kind": kind,
+                            "insertTextFormat": 1,
+                            "textEdit": {"range": range(source, item.replacement), "newText": item.insert_text}
+                        });
+                        if !item.additional_edits.is_empty() {
+                            let additional: Vec<_> = item
+                                .additional_edits
+                                .iter()
+                                .map(|edit| {
+                                    json!({
+                                        "range": range(source, edit.span),
+                                        "newText": edit.new_text,
+                                    })
+                                })
+                                .collect();
+                            entry["additionalTextEdits"] = Value::Array(additional);
+                        }
+                        entry
                     }).collect::<Vec<_>>();
                 Ok(json!({"isIncomplete":false,"items":items}))
             }
