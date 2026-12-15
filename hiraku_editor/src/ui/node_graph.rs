@@ -1836,7 +1836,7 @@ fn handle_graph_shortcuts(
     view_mode: Option<Res<crate::ui::start_screen::AppViewMode>>,
     keys: Res<ButtonInput<KeyCode>>,
     focus: Res<InputFocus>,
-    editable: Query<(), With<EditableText>>,
+    editable: Query<(), Or<(With<EditableText>, With<crate::ui::script_editor::CodeEditorSurface>)>>,
     q_vp: Query<&ComputedNode, With<GraphViewport>>,
     mut project: ResMut<EditorProject>,
     mut view: ResMut<GraphCanvasView>,

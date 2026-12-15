@@ -52,6 +52,7 @@ use crate::theme::colors;
 use crate::ui::multi_window::{
     DetachPanelButton, DetachPanelIcon, DetachablePanel, on_toggle_detach_panel_clicked,
 };
+use crate::ui::script_editor::CodeEditorSurface;
 use crate::ui::start_screen::AppViewMode;
 
 #[derive(Resource, Default)]
@@ -842,7 +843,7 @@ fn forward_focused_keyboard_to_hiraku(
     view_mode: Option<Res<AppViewMode>>,
     keys: Res<ButtonInput<KeyCode>>,
     focus: Res<InputFocus>,
-    editable: Query<(), With<EditableText>>,
+    editable: Query<(), Or<(With<EditableText>, With<CodeEditorSurface>)>>,
     mut playback: ResMut<ViewportPlaybackState>,
     mut actions: MessageWriter<HirakuActionInput>,
     mut was_ff_held: Local<bool>,

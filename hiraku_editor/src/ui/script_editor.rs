@@ -1,0 +1,4336 @@
+//! Full-window Script Code Editor workspace (`WorkbenchWorkspaceTab::Script`).
+//!
+//! Layout:
+//! - Left pane: Hierarchical Project File Explorer (`.hks` scripts & `.hson` data files)
+//!   with search filter, dirty/diagnostic badges, and create/rename/delete actions.
+//! - Center pane: Virtualized, syntax-highlighted Code Editor powered directly in-process
+//!   by `hiraku_lsp::LanguageService` (zero JSON-RPC overhead) with live autocomplete,
+//!   mouse drag/word/line selection, IME preedit/commit, clipboard copy/cut/paste,
+//!   auto-indent, comment toggle, undo/redo, diagnostics, and formatting.
+//! - Right pane: Intentionally empty per workspace design.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use bevy::{
+    clipboard::{Clipboard, ClipboardRead},
+    feathers::{
+        constants::{fonts, size},
+        controls::{
+            FeathersButton, FeathersTextInput, FeathersTextInputContainer, FeathersToolButton,
+        },
+        display::caption,
+    },
+    input::{
+        ButtonState,
+        keyboard::{Key, KeyboardInput},
+        mouse::{MouseScrollUnit, MouseWheel},
+    },
+    input_focus::{FocusCause, FocusedInput, InputFocus, tab_navigation::TabIndex},
+    picking::{cursor::EntityCursor, hover::HoverMap},
+    prelude::*,
+    text::{EditableText, FontSource, FontSourceTemplate, TextEditChange, TextLayoutInfo},
+    ui_widgets::Activate,
+    window::{Ime, PrimaryWindow, RequestRedraw, SystemCursorIcon},
+};
+use hiraku_lsp::{
+    CompletionItem, CompletionKind, CompletionSymbol, Diagnostic, DocumentKind, DocumentSnapshot,
+    HighlightKind, LanguageService, Severity,
+};
+use hiraku_script::format::FormatOptions;
+
+use crate::icons::{self, Icon};
+use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
+use crate::model::{
+    EditorProject,
+    code_buffer::{
+        CodeBuffer, clamp_to_char_boundary, slice_highlights_for_line, visual_width_of,
+    },
+};
+use crate::theme::colors;
+use crate::ui::{
+    quick_jump::{
+        CreateModalState, RenameModalState, suggest_next_folder_path, suggest_next_script_path,
+    },
+    start_screen::AppViewMode,
+};
+
+const CODE_FONT_SIZE: f32 = 13.0;
+const CODE_LINE_HEIGHT: f32 = 20.0;
+const CODE_GUTTER_WIDTH: f32 = 54.0;
+const CODE_PAD_X: f32 = 10.0;
+const CODE_PAD_Y: f32 = 8.0;
+const DEFAULT_CELL_WIDTH: f32 = 7.8;
+const VISIBLE_OVERSCAN_LINES: usize = 6;
+const MAX_AUTOCOMPLETE_VISIBLE: usize = 10;
+const EXPLORER_MIN_WIDTH: f32 = 180.0;
+const EXPLORER_MAX_WIDTH: f32 = 440.0;
+const EXPLORER_DEFAULT_WIDTH: f32 = 248.0;
+
+// ---------------------------------------------------------------------------
+// Marker components
+// ---------------------------------------------------------------------------
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct ScriptWorkspaceRoot;
+
+/// Marker on the focusable center code editor surface; checked by global shortcut guards
+/// alongside `EditableText` so typing in the code editor never triggers workbench hotkeys.
+#[derive(Component, Default, Clone, Copy)]
+pub struct CodeEditorSurface;
+
+#[derive(Component, Default, Clone, Copy)]
+struct FileExplorerPane;
+
+#[derive(Component, Default, Clone, Copy)]
+struct FileExplorerSplitter;
+
+#[derive(Component, Default, Clone, Copy)]
+struct FileExplorerSearchInput;
+
+#[derive(Component, Default, Clone, Copy)]
+struct FileExplorerScrollArea;
+
+#[derive(Component, Default, Clone, Copy)]
+struct FileExplorerTreeList;
+
+#[derive(Component, Default, Clone, Copy)]
+struct FileExplorerNewFileBtn;
+
+#[derive(Component, Default, Clone, Copy)]
+struct FileExplorerNewFolderBtn;
+
+#[derive(Component, Default, Clone, Copy)]
+struct FileExplorerRefreshBtn;
+
+#[derive(Component, Clone, Default)]
+struct FileTreeFolderRow {
+    folder_path: String,
+}
+
+#[derive(Component, Clone, Default)]
+struct FileTreeFolderNewFileBtn {
+    folder_path: String,
+}
+
+#[derive(Component, Clone, Default)]
+struct FileTreeFileRow {
+    file_path: String,
+}
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorTabsRow;
+
+#[derive(Component, Clone, Default)]
+struct CodeEditorTabBtn {
+    file_path: String,
+}
+
+#[derive(Component, Clone, Default)]
+struct CodeEditorTabCloseBtn {
+    file_path: String,
+}
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorFormatBtn;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorDiagPillBtn;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorDiagPillText;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorGutterLayer;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorTextViewport;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorContentLayer;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorOverlayLayer;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorCaretNode;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorScrollbarTrack;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorScrollbarThumb;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorMetricProbe;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorStatusLeft;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorStatusRight;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorCompletionPopup;
+
+#[derive(Component, Clone, Copy, Default)]
+struct CodeEditorCompletionRow(usize);
+
+#[derive(Component, Default, Clone, Copy)]
+struct FileContextMenuPopup;
+
+#[derive(Component, Clone)]
+enum FileContextAction {
+    OpenFile(String),
+    OpenInStory(String),
+    RenameFile(String),
+    DeleteFile(String),
+    NewFileInFolder(String),
+    NewFolderInFolder(String),
+    RenameFolder(String),
+    DeleteFolder(String),
+}
+
+// ---------------------------------------------------------------------------
+// State & Plugin
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct OpenCodeBuffer {
+    kind: DocumentKind,
+    buffer: CodeBuffer,
+    snapshot: DocumentSnapshot,
+    dirty: bool,
+    scroll_x: f32,
+    scroll_y: f32,
+    /// Last revision pushed into `EditorProject` (for `.hks` files).
+    synced_project_revision: u64,
+    /// Source saved to disk (for standalone `.hson` buffers).
+    disk_source: String,
+}
+
+#[derive(Clone, Debug)]
+struct FileContextMenuState {
+    target_path: String,
+    is_folder: bool,
+    pos_logical: Vec2,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CodeCompletionState {
+    open: bool,
+    items: Vec<CompletionItem>,
+    selected: usize,
+    anchor_byte: usize,
+}
+
+impl CodeCompletionState {
+    fn close(&mut self) {
+        self.open = false;
+        self.items.clear();
+        self.selected = 0;
+    }
+}
+
+#[derive(Resource)]
+pub struct ScriptEditorState {
+    pub service: LanguageService,
+    host_symbols_loaded: bool,
+    indexed_project_root: Option<std::path::PathBuf>,
+    indexed_project_revision: u64,
+
+    pub open_tabs: Vec<String>,
+    pub active_file: Option<String>,
+    buffers: HashMap<String, OpenCodeBuffer>,
+
+    /// Discovered project `.hson` relative paths (e.g. `project.hson`, `characters/.../*.hson`).
+    project_hson_files: Vec<String>,
+    hson_scan_revision: u64,
+
+    explorer_width: f32,
+    dragging_splitter: bool,
+    explorer_filter: String,
+    collapsed_folders: BTreeSet<String>,
+    selected_folder: Option<String>,
+    context_menu: Option<FileContextMenuState>,
+
+    /// Measured monospace character advance in logical px (calibrated from `TextLayoutInfo`).
+    cell_width: f32,
+    /// Mouse drag selection state inside `CodeEditorSurface`.
+    mouse_selecting: bool,
+    mouse_drag_pos: Vec2,
+    dragging_vscroll: bool,
+    last_click_secs: f64,
+    last_click_pos: Vec2,
+    click_streak: u8,
+
+    /// Caret blink timer (resets to 0 on movement/typing).
+    caret_blink_timer: f32,
+    caret_visible: bool,
+
+    /// Pending async clipboard paste (used on `wasm32`, resolves immediately on native).
+    pending_paste: Option<ClipboardRead>,
+
+    /// Debounce timer before triggering heavy project-wide graph/compiler diagnostics after typing.
+    pending_project_refresh: Option<f32>,
+
+    /// Live `hiraku_lsp` autocomplete state.
+    completion: CodeCompletionState,
+
+    // Dirty flags to avoid redundant UI rebuilds
+    tree_dirty: bool,
+    tabs_dirty: bool,
+    content_dirty: bool,
+    overlay_dirty: bool,
+    completion_dirty: bool,
+    context_menu_dirty: bool,
+    last_visible_range: (usize, usize),
+    last_scroll_snapshot: (f32, f32),
+    last_focus_active: bool,
+}
+
+impl Default for ScriptEditorState {
+    fn default() -> Self {
+        Self {
+            service: LanguageService::new(),
+            host_symbols_loaded: false,
+            indexed_project_root: None,
+            indexed_project_revision: u64::MAX,
+            open_tabs: Vec::new(),
+            active_file: None,
+            buffers: HashMap::new(),
+            project_hson_files: Vec::new(),
+            hson_scan_revision: u64::MAX,
+            explorer_width: EXPLORER_DEFAULT_WIDTH,
+            dragging_splitter: false,
+            explorer_filter: String::new(),
+            collapsed_folders: BTreeSet::new(),
+            selected_folder: None,
+            context_menu: None,
+            cell_width: DEFAULT_CELL_WIDTH,
+            mouse_selecting: false,
+            mouse_drag_pos: Vec2::ZERO,
+            dragging_vscroll: false,
+            last_click_secs: -10.0,
+            last_click_pos: Vec2::ZERO,
+            click_streak: 0,
+            caret_blink_timer: 0.0,
+            caret_visible: true,
+            pending_paste: None,
+            pending_project_refresh: None,
+            completion: CodeCompletionState::default(),
+            tree_dirty: true,
+            tabs_dirty: true,
+            content_dirty: true,
+            overlay_dirty: true,
+            completion_dirty: true,
+            context_menu_dirty: true,
+            last_visible_range: (usize::MAX, usize::MAX),
+            last_scroll_snapshot: (-1.0, -1.0),
+            last_focus_active: false,
+        }
+    }
+}
+
+impl ScriptEditorState {
+    /// Returns true if any open standalone `.hson` buffer has unsaved edits.
+    pub fn has_dirty_hson_buffers(&self) -> bool {
+        self.buffers
+            .values()
+            .any(|b| b.kind == DocumentKind::Hson && b.dirty)
+    }
+
+    /// Saves all dirty standalone `.hson` buffers to disk (or VFS overlay on wasm32).
+    pub fn save_dirty_hson_buffers(&mut self, project: &mut EditorProject) -> Result<usize, String> {
+        let dirty_paths: Vec<String> = self
+            .buffers
+            .iter()
+            .filter(|(_, b)| b.kind == DocumentKind::Hson && b.dirty)
+            .map(|(p, _)| p.clone())
+            .collect();
+        let mut saved = 0usize;
+        let mut saved_character_file = false;
+        for rel in dirty_paths {
+            let Some(buf) = self.buffers.get_mut(&rel) else {
+                continue;
+            };
+            let text = buf.buffer.text().to_string();
+            #[cfg(target_arch = "wasm32")]
+            {
+                project.psd_overlay.insert_text(&rel, text.clone());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let full = project.root.join(&rel);
+                if let Some(parent) = full.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+                }
+                std::fs::write(&full, &text)
+                    .map_err(|e| format!("Failed writing {}: {e}", full.display()))?;
+            }
+            buf.disk_source = text;
+            buf.dirty = false;
+            saved += 1;
+            if rel.starts_with("characters/") {
+                saved_character_file = true;
+            }
+        }
+        if saved > 0 {
+            self.tabs_dirty = true;
+            self.tree_dirty = true;
+            if saved_character_file {
+                project.refresh_assets();
+            }
+            project.log_info(format!("Saved {saved} data file(s)"));
+        }
+        Ok(saved)
+    }
+
+    /// Opens a file (`.hks` or `.hson`) in the code editor and optionally jumps to a 1-based line.
+    pub fn open_file(&mut self, project: &EditorProject, rel_path: &str, line_1based: Option<usize>) {
+        let rel = rel_path.trim().replace('\\', "/");
+        if rel.is_empty() {
+            return;
+        }
+        let kind = document_kind_for_path(&rel);
+        if !self.buffers.contains_key(&rel) {
+            let source = load_file_source(project, &rel, kind);
+            let snapshot = self.service.open_or_update(&rel, kind, &source);
+            let dirty = match kind {
+                DocumentKind::Hks => project
+                    .documents
+                    .get(&rel)
+                    .is_some_and(|d| d.dirty),
+                DocumentKind::Hson => false,
+            };
+            let buf = CodeBuffer::new(source.clone());
+            self.buffers.insert(
+                rel.clone(),
+                OpenCodeBuffer {
+                    kind,
+                    buffer: buf,
+                    snapshot,
+                    dirty,
+                    scroll_x: 0.0,
+                    scroll_y: 0.0,
+                    synced_project_revision: project.revision,
+                    disk_source: source,
+                },
+            );
+        }
+        if !self.open_tabs.contains(&rel) {
+            self.open_tabs.push(rel.clone());
+        }
+        self.active_file = Some(rel.clone());
+        if let Some(parent) = parent_folder(&rel) {
+            self.selected_folder = Some(parent);
+        }
+        if let Some(line) = line_1based
+            && let Some(entry) = self.buffers.get_mut(&rel)
+        {
+            entry.buffer.jump_to_line_col(line, 0);
+            let target_y = (line.saturating_sub(1) as f32 * CODE_LINE_HEIGHT - 120.0).max(0.0);
+            entry.scroll_y = target_y;
+        }
+        self.completion.close();
+        self.reset_caret_blink();
+        self.tree_dirty = true;
+        self.tabs_dirty = true;
+        self.content_dirty = true;
+        self.overlay_dirty = true;
+        self.completion_dirty = true;
+    }
+
+    pub fn close_tab(&mut self, rel_path: &str) {
+        self.open_tabs.retain(|p| p != rel_path);
+        // Keep dirty HSON buffers in memory so unsaved edits aren't lost; drop clean ones.
+        let remove_buf = self
+            .buffers
+            .get(rel_path)
+            .is_some_and(|b| !b.dirty);
+        if remove_buf {
+            self.buffers.remove(rel_path);
+            self.service.close(rel_path);
+        }
+        if self.active_file.as_deref() == Some(rel_path) {
+            self.active_file = self.open_tabs.last().cloned();
+        }
+        self.completion.close();
+        self.tabs_dirty = true;
+        self.tree_dirty = true;
+        self.content_dirty = true;
+        self.overlay_dirty = true;
+        self.completion_dirty = true;
+    }
+
+    fn reset_caret_blink(&mut self) {
+        self.caret_blink_timer = 0.0;
+        self.caret_visible = true;
+    }
+
+    fn active_entry(&self) -> Option<(&str, &OpenCodeBuffer)> {
+        let path = self.active_file.as_deref()?;
+        self.buffers.get(path).map(|b| (path, b))
+    }
+
+    fn active_entry_mut(&mut self) -> Option<(String, &mut OpenCodeBuffer)> {
+        let path = self.active_file.clone()?;
+        self.buffers.get_mut(&path).map(|b| (path, b))
+    }
+}
+
+pub struct ScriptEditorPlugin;
+
+impl Plugin for ScriptEditorPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<ScriptEditorState>()
+            .add_systems(
+                Update,
+                (
+                    sync_lsp_and_project_files,
+                    calibrate_code_cell_width,
+                    handle_code_editor_keyboard_and_ime,
+                    poll_pending_clipboard_paste,
+                    handle_code_editor_mouse_drag_and_scroll,
+                    handle_explorer_splitter_and_scroll,
+                    tick_caret_blink_and_debounce,
+                    rebuild_file_explorer_tree,
+                    rebuild_code_editor_tabs,
+                    rebuild_code_editor_viewport,
+                    update_code_editor_overlays,
+                    rebuild_code_completion_popup,
+                    rebuild_file_context_menu,
+                    sync_code_editor_status_bar,
+                )
+                    .chain(),
+            );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace Scene (`WorkbenchScriptBody` child)
+// ---------------------------------------------------------------------------
+
+pub fn script_workspace_scene() -> impl Scene {
+    bsn! {
+        Node {
+            width: percent(100),
+            height: percent(100),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Stretch,
+            overflow: Overflow::clip(),
+        }
+        ScriptWorkspaceRoot
+        Children [
+            // Left Pane: Project File Explorer
+            Node {
+                width: px(EXPLORER_DEFAULT_WIDTH),
+                min_width: px(EXPLORER_MIN_WIDTH),
+                max_width: px(EXPLORER_MAX_WIDTH),
+                height: percent(100),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(6)),
+                overflow: Overflow::clip(),
+            }
+            FileExplorerPane
+            BackgroundColor({colors::PANEL_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                // File Explorer Header
+                Node {
+                    width: percent(100),
+                    height: px(30),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect::horizontal(px(8)),
+                    border: UiRect::bottom(px(1)),
+                }
+                BackgroundColor({colors::PANEL_HEADER_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(6),
+                    }
+                    Children [
+                        @{icons::icon(Icon::FolderTree, 13.0, colors::TEXT_MUTED)}
+                        --
+                        Text("Files")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(2),
+                    }
+                    Children [
+                        @FeathersToolButton
+                        FileExplorerNewFileBtn
+                        Node { width: px(22), height: px(22), justify_content: JustifyContent::Center, align_items: AlignItems::Center }
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        Tooltip("New Script File")
+                        on(on_explorer_new_file_clicked)
+                        Children [ @{icons::button_icon(Icon::FilePlus, 13.0)} ]
+                        --
+                        @FeathersToolButton
+                        FileExplorerNewFolderBtn
+                        Node { width: px(22), height: px(22), justify_content: JustifyContent::Center, align_items: AlignItems::Center }
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        Tooltip("New Folder")
+                        on(on_explorer_new_folder_clicked)
+                        Children [ @{icons::button_icon(Icon::FolderPlus, 13.0)} ]
+                        --
+                        @FeathersToolButton
+                        FileExplorerRefreshBtn
+                        Node { width: px(22), height: px(22), justify_content: JustifyContent::Center, align_items: AlignItems::Center }
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        Tooltip("Refresh Files")
+                        on(on_explorer_refresh_clicked)
+                        Children [ @{icons::button_icon(Icon::RefreshCw, 12.5)} ]
+                    ]
+                ]
+                --
+                // Search / Filter input
+                Node {
+                    width: percent(100),
+                    padding: UiRect::all(px(6)),
+                    flex_shrink: 0.0,
+                    border: UiRect::bottom(px(1)),
+                }
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    @FeathersTextInputContainer
+                    Node {
+                        width: percent(100),
+                        height: px(24),
+                        align_items: AlignItems::Center,
+                        column_gap: px(5),
+                        padding: UiRect::horizontal(px(6)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        @{icons::icon(Icon::Search, 11.5, colors::TEXT_MUTED)}
+                        --
+                        @FeathersTextInput
+                        FileExplorerSearchInput
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(11.5),
+                        }
+                        on(on_explorer_search_changed)
+                    ]
+                ]
+                --
+                // Scrollable File Tree
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_height: px(0),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    overflow: Overflow::scroll_y(),
+                }
+                FileExplorerScrollArea
+                ScrollPosition::default()
+                Children [
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::axes(px(4), px(4)),
+                        row_gap: px(1),
+                    }
+                    FileExplorerTreeList
+                ]
+            ]
+            --
+            // Vertical Splitter between File Explorer and Code Editor
+            Node {
+                width: px(6),
+                height: percent(100),
+                flex_shrink: 0.0,
+            }
+            FileExplorerSplitter
+            BackgroundColor({Color::NONE})
+            EntityCursor::System(SystemCursorIcon::ColResize)
+            on(on_explorer_splitter_press)
+            --
+            // Center Pane: Syntax-Highlighted Code Editor (Right side intentionally empty)
+            Node {
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_width: px(0),
+                height: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(6)),
+                overflow: Overflow::clip(),
+            }
+            BackgroundColor({colors::CODE_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                // Top Tabs & Compact Actions Bar
+                Node {
+                    width: percent(100),
+                    height: px(30),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect::horizontal(px(6)),
+                    column_gap: px(6),
+                    border: UiRect::bottom(px(1)),
+                }
+                BackgroundColor({colors::PANEL_HEADER_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    Node {
+                        flex_grow: 1.0,
+                        flex_shrink: 1.0,
+                        min_width: px(0),
+                        height: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                        overflow: Overflow::clip(),
+                    }
+                    CodeEditorTabsRow
+                    --
+                    Node {
+                        flex_shrink: 0.0,
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(6),
+                    }
+                    Children [
+                        Node {
+                            height: px(20),
+                            padding: UiRect::horizontal(px(7)),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        CodeEditorDiagPillBtn
+                        BackgroundColor({colors::PANEL_BG})
+                        BorderColor::all(colors::PANEL_BORDER)
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        Tooltip("Jump to Next Diagnostic")
+                        on(on_diag_pill_press)
+                        Children [
+                            Text("OK")
+                            CodeEditorDiagPillText
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(10.5),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                            Pickable::IGNORE
+                        ]
+                        --
+                        @FeathersButton
+                        CodeEditorFormatBtn
+                        Node { height: px(21), padding: UiRect::horizontal(px(8)), column_gap: px(4) }
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        Tooltip("Format Document (Cmd+Shift+F)")
+                        on(on_format_document_clicked)
+                        Children [
+                            @{icons::button_icon(Icon::Sparkles, 11.5)}
+                            --
+                            @caption("Format")
+                        ]
+                    ]
+                ]
+                --
+                // Main Focusable Code Editor Surface (Gutter + Highlighted Text + Overlays + Autocomplete)
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_height: px(0),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Stretch,
+                    overflow: Overflow::clip(),
+                }
+                CodeEditorSurface
+                TabIndex(0)
+                BackgroundColor({colors::CODE_BG})
+                EntityCursor::System(SystemCursorIcon::Text)
+                on(on_code_surface_press)
+                on(on_code_surface_focused_key)
+                Children [
+                    // Hidden 20-char monospace metric probe for exact subpixel cell width calibration
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(-2000),
+                        top: px(-2000),
+                    }
+                    Pickable::IGNORE
+                    Children [
+                        Text("01234567890123456789")
+                        CodeEditorMetricProbe
+                        TextLayout::no_wrap()
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(CODE_FONT_SIZE),
+                        }
+                        TextColor({Color::NONE})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    // Line Numbers & Diagnostic Marker Gutter
+                    Node {
+                        width: px(CODE_GUTTER_WIDTH),
+                        height: percent(100),
+                        flex_shrink: 0.0,
+                        border: UiRect::right(px(1)),
+                        overflow: Overflow::clip(),
+                    }
+                    CodeEditorGutterLayer
+                    BackgroundColor({colors::CODE_GUTTER_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Pickable::IGNORE
+                    --
+                    // Text Viewport (Selection/Underline Overlays + Highlighted Lines + Blinking Caret)
+                    Node {
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        min_width: px(0),
+                        height: percent(100),
+                        overflow: Overflow::clip(),
+                    }
+                    CodeEditorTextViewport
+                    Pickable::IGNORE
+                    Children [
+                        // Layer 0: Active line bg, selection rects, diagnostic underlines
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(0),
+                            top: px(0),
+                            width: percent(100),
+                            height: percent(100),
+                        }
+                        CodeEditorOverlayLayer
+                        Pickable::IGNORE
+                        --
+                        // Layer 1: Virtualized syntax-highlighted text lines
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(0),
+                            top: px(0),
+                            width: percent(100),
+                            height: percent(100),
+                        }
+                        CodeEditorContentLayer
+                        Pickable::IGNORE
+                        --
+                        // Layer 2: Blinking Caret
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(CODE_PAD_X),
+                            top: px(CODE_PAD_Y),
+                            width: px(2),
+                            height: px(CODE_LINE_HEIGHT - 2.0),
+                            display: Display::None,
+                        }
+                        CodeEditorCaretNode
+                        BackgroundColor({colors::CODE_CARET})
+                        Pickable::IGNORE
+                        --
+                        // Layer 2b: Vertical Scrollbar Track & Thumb
+                        Node {
+                            position_type: PositionType::Absolute,
+                            right: px(2),
+                            top: px(2),
+                            bottom: px(2),
+                            width: px(10),
+                        }
+                        CodeEditorScrollbarTrack
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_code_vscroll_press)
+                        Children [
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(2),
+                                top: px(0),
+                                width: px(6),
+                                height: px(36),
+                                border_radius: BorderRadius::all(px(3)),
+                                display: Display::None,
+                            }
+                            CodeEditorScrollbarThumb
+                            BackgroundColor({Color::srgba(0.55, 0.60, 0.70, 0.38)})
+                            Pickable::IGNORE
+                        ]
+                    ]
+                    --
+                    // Layer 3: Floating LSP Autocomplete Popup (absolute inside CodeEditorSurface)
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(CODE_GUTTER_WIDTH + CODE_PAD_X),
+                        top: px(CODE_PAD_Y + CODE_LINE_HEIGHT),
+                        min_width: px(250),
+                        max_width: px(420),
+                        max_height: px(240),
+                        display: Display::None,
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::all(px(3)),
+                        row_gap: px(1),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(5)),
+                        overflow: Overflow::clip(),
+                    }
+                    CodeEditorCompletionPopup
+                    ZIndex(60)
+                    BackgroundColor({Color::srgba(0.115, 0.122, 0.136, 0.97)})
+                    BorderColor::all(colors::ROW_SELECTED_BORDER)
+                ]
+                --
+                // Bottom Code Editor Status Strip
+                Node {
+                    width: percent(100),
+                    height: px(22),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect::horizontal(px(10)),
+                    column_gap: px(12),
+                    border: UiRect::top(px(1)),
+                }
+                BackgroundColor({colors::PANEL_HEADER_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    Text("Select a file from the left explorer")
+                    CodeEditorStatusLeft
+                    TextLayout::no_wrap()
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    Pickable::IGNORE
+                    --
+                    Text("Ln 1, Col 1   Spaces: 4   UTF-8")
+                    CodeEditorStatusRight
+                    TextLayout::no_wrap()
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    Pickable::IGNORE
+                ]
+            ]
+            --
+            // Right-Click Context Menu Popup for File Explorer
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                min_width: px(164),
+                display: Display::None,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(4)),
+                row_gap: px(2),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+            }
+            FileContextMenuPopup
+            ZIndex(80)
+            BackgroundColor({Color::srgba(0.12, 0.128, 0.144, 0.97)})
+            BorderColor::all(colors::PANEL_BORDER)
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LSP Catalog & Project Sync
+// ---------------------------------------------------------------------------
+
+fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
+    let mut map: BTreeMap<String, CompletionSymbol> = BTreeMap::new();
+
+    // 1. Extract engine Story & UI stdlib script APIs and public native signatures.
+    for is_ui in [false, true] {
+        let api = hiraku_engine::authoring::script_api(is_ui);
+        for src in &api.sources {
+            for sym in hiraku_lsp::completion::exported_symbols_for_module(
+                src.namespace.as_deref(),
+                &src.source,
+            ) {
+                map.entry(sym.name.clone()).or_insert(sym);
+            }
+        }
+        for (name, _) in api.manifest.names() {
+            if name.starts_with("intrinsics") || name.contains('#') || name.contains("::") {
+                continue;
+            }
+            map.entry(name.to_string()).or_insert(CompletionSymbol {
+                name: name.to_string(),
+                detail: if is_ui {
+                    "UI engine API".into()
+                } else {
+                    "Story engine API".into()
+                },
+                kind: CompletionKind::Function,
+            });
+        }
+    }
+
+    // 2. Register fluent constructors and their builder methods (e.g. `char.pose`, `bg.fade`)
+    //    so dot-completion after `char("hero").` or `char("hero").pose("smile").` works out of the box!
+    let schema = hiraku_engine::authoring::fluent_api_schema();
+    for ctor in &schema.constructors {
+        let params: Vec<String> = ctor
+            .params
+            .iter()
+            .map(|p| format_fluent_param_type(&p.kind, p.optional))
+            .collect();
+        let detail = format!("fn {}({}) -> {}", ctor.callee, params.join(", "), ctor.builder_type);
+        map.insert(
+            ctor.callee.clone(),
+            CompletionSymbol {
+                name: ctor.callee.clone(),
+                detail,
+                kind: CompletionKind::Function,
+            },
+        );
+        if let Some(builder) = schema.builder(&ctor.builder_type) {
+            for m in &builder.methods {
+                let m_params: Vec<String> = m
+                    .params
+                    .iter()
+                    .map(|p| format_fluent_param_type(&p.kind, p.optional))
+                    .collect();
+                let m_detail = format!("fn {}({}) -> {}", m.name, m_params.join(", "), m.return_type);
+                let qualified = format!("{}.{}", ctor.callee, m.name);
+                map.entry(qualified.clone()).or_insert(CompletionSymbol {
+                    name: qualified,
+                    detail: m_detail,
+                    kind: CompletionKind::Function,
+                });
+            }
+        }
+    }
+
+    // 3. Common UI component builders & modifiers for declarative UI `.hks` files.
+    for (name, detail) in [
+        ("Column", "fn Column(children) -> UiNode"),
+        ("Row", "fn Row(children) -> UiNode"),
+        ("Stack", "fn Stack(children) -> UiNode"),
+        ("Panel", "fn Panel(children) -> UiNode"),
+        ("Scroll", "fn Scroll(children) -> UiNode"),
+        ("Text", "fn Text(text: String) -> UiNode"),
+        ("Image", "fn Image(asset: String) -> UiNode"),
+        ("Button", "fn Button(label: String) -> UiNode"),
+        ("Slider", "fn Slider(value: Float) -> UiNode"),
+        ("Checkbox", "fn Checkbox(checked: Bool) -> UiNode"),
+        ("TextInput", "fn TextInput(value: String) -> UiNode"),
+        ("Spacer", "fn Spacer() -> UiNode"),
+        ("par", "fn par(block) -> Task"),
+        ("seq", "fn seq(block) -> Task"),
+        ("await", "fn await(task: Task)"),
+        ("wait", "fn wait(duration: Duration)"),
+    ] {
+        map.entry(name.to_string()).or_insert(CompletionSymbol {
+            name: name.to_string(),
+            detail: detail.to_string(),
+            kind: CompletionKind::Function,
+        });
+    }
+
+    map.into_values().collect()
+}
+
+fn format_fluent_param_type(
+    kind: &hiraku_engine::authoring::FluentParamKind,
+    optional: bool,
+) -> String {
+    use hiraku_engine::authoring::FluentParamKind;
+    let base: String = match kind {
+        FluentParamKind::String { .. } => "String".into(),
+        FluentParamKind::Float => "Float".into(),
+        FluentParamKind::Int => "Int".into(),
+        FluentParamKind::Bool => "Bool".into(),
+        FluentParamKind::Duration => "Duration".into(),
+        FluentParamKind::Enum { enum_names } => {
+            if enum_names.is_empty() {
+                "Enum".into()
+            } else {
+                enum_names.join(" | ")
+            }
+        }
+        FluentParamKind::Handle { type_name } => type_name.clone(),
+        FluentParamKind::Any => "Any".into(),
+    };
+    if optional {
+        format!("{base}?")
+    } else {
+        base
+    }
+}
+
+/// Prevents `bevy_input_focus::tab_navigation::handle_tab_navigation` from stealing `Tab`
+/// away from the focused `CodeEditorSurface` so `Tab` always indents or accepts LSP completions.
+fn on_code_surface_focused_key(mut ev: On<FocusedInput<KeyboardInput>>) {
+    if matches!(
+        ev.input.key_code,
+        KeyCode::Tab | KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Escape
+    ) {
+        ev.propagate(false);
+    }
+}
+
+fn canonical_module_name(rel_path: &str) -> Option<String> {
+    let trimmed = rel_path.strip_suffix(".hks")?;
+    let stripped = trimmed
+        .strip_prefix("scripts/")
+        .unwrap_or(trimmed);
+    let segments: Vec<String> = stripped
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('-', "_"))
+        .collect();
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("."))
+    }
+}
+
+fn document_kind_for_path(rel_path: &str) -> DocumentKind {
+    if rel_path.ends_with(".hson") {
+        DocumentKind::Hson
+    } else {
+        DocumentKind::Hks
+    }
+}
+
+fn load_file_source(project: &EditorProject, rel_path: &str, kind: DocumentKind) -> String {
+    if kind == DocumentKind::Hks
+        && let Some(doc) = project.documents.get(rel_path)
+    {
+        return doc.source.clone();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let full = project.root.join(rel_path);
+        if let Ok(text) = std::fs::read_to_string(&full) {
+            return text;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(bytes) = project.psd_overlay.files.get(rel_path)
+            && let Ok(text) = std::str::from_utf8(bytes)
+        {
+            return text.to_string();
+        }
+    }
+    String::new()
+}
+
+fn scan_project_hson_files(project: &EditorProject) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let root = &project.root;
+        fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut BTreeSet<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with('.') || name_str == "temp" || name_str == "target" || name_str == "build" {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("hson")
+                    && let Ok(rel) = path.strip_prefix(root)
+                {
+                    out.insert(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        walk(root, root, &mut found);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = project;
+        found.insert("project.hson".to_string());
+    }
+    found.into_iter().collect()
+}
+
+fn sync_lsp_and_project_files(
+    view_mode: Res<AppViewMode>,
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    project: Res<EditorProject>,
+    mut state: ResMut<ScriptEditorState>,
+) {
+    if *view_mode != AppViewMode::Workbench {
+        return;
+    }
+
+    if !state.host_symbols_loaded {
+        state.service.set_host_symbols(build_host_completion_symbols());
+        state.host_symbols_loaded = true;
+    }
+
+    // Reset state if the user opened a different project.
+    if state.indexed_project_root.as_ref() != Some(&project.root) {
+        state.indexed_project_root = Some(project.root.clone());
+        state.indexed_project_revision = u64::MAX;
+        state.hson_scan_revision = u64::MAX;
+        state.open_tabs.clear();
+        state.active_file = None;
+        state.buffers.clear();
+        state.collapsed_folders.clear();
+        for folder in ["textures", "bgm", "sfx", "voices", "movies", "fonts"] {
+            state.collapsed_folders.insert(folder.to_string());
+        }
+        state.selected_folder = None;
+        state.completion.close();
+        state.context_menu = None;
+        state.service.clear_project_modules();
+        state.tree_dirty = true;
+        state.tabs_dirty = true;
+        state.content_dirty = true;
+        state.overlay_dirty = true;
+    }
+
+    // Re-index project modules and reconcile open `.hks` buffers when `EditorProject` changes.
+    if state.indexed_project_revision != project.revision {
+        state.indexed_project_revision = project.revision;
+
+        // Re-scan `.hson` files when assets or project structure changed.
+        if state.hson_scan_revision != project.assets_revision {
+            state.project_hson_files = scan_project_hson_files(&project);
+            state.hson_scan_revision = project.assets_revision;
+        }
+
+        state.service.clear_project_modules();
+        for (path, doc) in &project.documents {
+            let module = canonical_module_name(path);
+            state
+                .service
+                .set_project_module_source(path, module.as_deref(), &doc.source);
+        }
+
+        // Remove deleted `.hks` files from open tabs/buffers, and pull external edits
+        // (e.g. from Story Inspector, UI Editor, Save, or Undo).
+        let stale_tabs: Vec<String> = state
+            .open_tabs
+            .iter()
+            .filter(|p| {
+                document_kind_for_path(p) == DocumentKind::Hks && !project.documents.contains_key(*p)
+            })
+            .cloned()
+            .collect();
+        for stale in stale_tabs {
+            state.open_tabs.retain(|p| p != &stale);
+            state.buffers.remove(&stale);
+            state.service.close(&stale);
+            if state.active_file.as_deref() == Some(stale.as_str()) {
+                state.active_file = state.open_tabs.last().cloned();
+            }
+        }
+
+        let open_hks: Vec<String> = state
+            .buffers
+            .iter()
+            .filter(|(_, b)| b.kind == DocumentKind::Hks)
+            .map(|(p, _)| p.clone())
+            .collect();
+        let mut any_reloaded = false;
+        for path in open_hks {
+            let Some(doc) = project.documents.get(&path) else {
+                continue;
+            };
+            let need_reload = state.buffers.get(&path).is_some_and(|entry| {
+                entry.synced_project_revision != project.revision
+                    && entry.buffer.text() != doc.source
+            });
+            let dirty_changed = state
+                .buffers
+                .get(&path)
+                .is_some_and(|entry| entry.dirty != doc.dirty);
+            if need_reload {
+                let snap = state
+                    .service
+                    .open_or_update(&path, DocumentKind::Hks, &doc.source);
+                if let Some(entry) = state.buffers.get_mut(&path) {
+                    entry.buffer.replace_all_text(&doc.source, false);
+                    entry.snapshot = snap;
+                    entry.dirty = doc.dirty;
+                    entry.synced_project_revision = project.revision;
+                    any_reloaded = true;
+                }
+            } else if dirty_changed && let Some(entry) = state.buffers.get_mut(&path) {
+                entry.dirty = doc.dirty;
+                entry.synced_project_revision = project.revision;
+            }
+        }
+        state.tree_dirty = true;
+        state.tabs_dirty = true;
+        if any_reloaded {
+            state.content_dirty = true;
+            state.overlay_dirty = true;
+        }
+    }
+
+    // When entering the Script tab with nothing open yet, automatically open the project's
+    // currently active script (or the first script in the project).
+    if *workspace_tab == WorkbenchWorkspaceTab::Script && state.active_file.is_none() {
+        let candidate = project
+            .active_tab
+            .clone()
+            .filter(|p| project.documents.contains_key(p))
+            .or_else(|| project.documents.keys().next().cloned())
+            .or_else(|| state.project_hson_files.first().cloned());
+        if let Some(path) = candidate {
+            state.open_file(&project, &path, None);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Monospace Cell Width Calibration
+// ---------------------------------------------------------------------------
+
+fn calibrate_code_cell_width(
+    q_probe: Query<(&TextLayoutInfo, &ComputedNode), With<CodeEditorMetricProbe>>,
+    mut state: ResMut<ScriptEditorState>,
+) {
+    let Ok((info, computed)) = q_probe.single() else {
+        return;
+    };
+    if info.size.x <= 1.0 {
+        return;
+    }
+    let inv_scale = computed.inverse_scale_factor();
+    let measured = (info.size.x * inv_scale) / 20.0;
+    if (4.0..=16.0).contains(&measured) && (measured - state.cell_width).abs() > 0.02 {
+        state.cell_width = measured;
+        state.overlay_dirty = true;
+        state.completion_dirty = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File Explorer Interactions & Tree Rebuild
+// ---------------------------------------------------------------------------
+
+fn on_explorer_search_changed(
+    change: On<TextEditChange>,
+    focus: Res<InputFocus>,
+    q: Query<&EditableText, With<FileExplorerSearchInput>>,
+    mut state: ResMut<ScriptEditorState>,
+) {
+    if focus.get() != Some(change.event_target()) {
+        return;
+    }
+    if let Ok(editable) = q.get(change.event_target()) {
+        let next = editable.value().to_string();
+        if state.explorer_filter != next {
+            state.explorer_filter = next;
+            state.tree_dirty = true;
+        }
+    }
+}
+
+fn on_explorer_new_file_clicked(
+    _: On<Activate>,
+    project: Res<EditorProject>,
+    state: Res<ScriptEditorState>,
+    mut create_modal: ResMut<CreateModalState>,
+) {
+    let suggested = suggest_next_script_path(&project, state.selected_folder.as_deref());
+    create_modal.open_for_script(suggested, None);
+}
+
+fn on_explorer_new_folder_clicked(
+    _: On<Activate>,
+    project: Res<EditorProject>,
+    state: Res<ScriptEditorState>,
+    mut create_modal: ResMut<CreateModalState>,
+) {
+    let suggested = suggest_next_folder_path(&project, state.selected_folder.as_deref());
+    create_modal.open_for_folder(suggested, None);
+}
+
+fn on_explorer_refresh_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<ScriptEditorState>,
+) {
+    project.refresh_assets();
+    state.project_hson_files = scan_project_hson_files(&project);
+    state.hson_scan_revision = project.assets_revision;
+    state.tree_dirty = true;
+}
+
+fn on_explorer_splitter_press(
+    mut press: On<PointerPress>,
+    mut state: ResMut<ScriptEditorState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    state.dragging_splitter = true;
+    press.propagate(false);
+}
+
+fn on_folder_row_press(
+    mut press: On<PointerPress>,
+    q: Query<&FileTreeFolderRow>,
+    mut state: ResMut<ScriptEditorState>,
+) {
+    let Ok(row) = q.get(press.event_target()) else {
+        return;
+    };
+    if press.button == PointerButton::Primary {
+        let path = row.folder_path.clone();
+        if state.collapsed_folders.contains(&path) {
+            state.collapsed_folders.remove(&path);
+        } else {
+            state.collapsed_folders.insert(path.clone());
+        }
+        state.selected_folder = Some(path);
+        state.context_menu = None;
+        state.tree_dirty = true;
+        state.context_menu_dirty = true;
+        press.propagate(false);
+    } else if press.button == PointerButton::Secondary {
+        state.selected_folder = Some(row.folder_path.clone());
+        state.context_menu = Some(FileContextMenuState {
+            target_path: row.folder_path.clone(),
+            is_folder: true,
+            pos_logical: press.pointer.position,
+        });
+        state.context_menu_dirty = true;
+        press.propagate(false);
+    }
+}
+
+fn on_folder_new_file_press(
+    mut press: On<PointerPress>,
+    q: Query<&FileTreeFolderNewFileBtn>,
+    project: Res<EditorProject>,
+    mut create_modal: ResMut<CreateModalState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(btn) = q.get(press.event_target()) {
+        let suggested = suggest_next_script_path(&project, Some(&btn.folder_path));
+        create_modal.open_for_script(suggested, None);
+        press.propagate(false);
+    }
+}
+
+fn on_file_row_press(
+    mut press: On<PointerPress>,
+    q: Query<&FileTreeFileRow>,
+    q_surface: Query<Entity, With<CodeEditorSurface>>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<ScriptEditorState>,
+    mut focus: ResMut<InputFocus>,
+) {
+    let Ok(row) = q.get(press.event_target()) else {
+        return;
+    };
+    if press.button == PointerButton::Primary {
+        let path = row.file_path.clone();
+        state.open_file(&project, &path, None);
+        if project.documents.contains_key(&path) {
+            project.open_script(&path);
+        }
+        if let Ok(surface) = q_surface.single() {
+            focus.set(surface, FocusCause::Pressed);
+        }
+        state.context_menu = None;
+        state.context_menu_dirty = true;
+        press.propagate(false);
+    } else if press.button == PointerButton::Secondary {
+        state.context_menu = Some(FileContextMenuState {
+            target_path: row.file_path.clone(),
+            is_folder: false,
+            pos_logical: press.pointer.position,
+        });
+        state.context_menu_dirty = true;
+        press.propagate(false);
+    }
+}
+
+fn on_context_menu_action_press(
+    mut press: On<PointerPress>,
+    q: Query<&FileContextAction>,
+    mut project: ResMut<EditorProject>,
+    mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
+    mut state: ResMut<ScriptEditorState>,
+    mut create_modal: ResMut<CreateModalState>,
+    mut rename_modal: ResMut<RenameModalState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(action) = q.get(press.event_target()) else {
+        return;
+    };
+    match action.clone() {
+        FileContextAction::OpenFile(path) => {
+            state.open_file(&project, &path, None);
+            if project.documents.contains_key(&path) {
+                project.open_script(&path);
+            }
+        }
+        FileContextAction::OpenInStory(path) => {
+            if project.documents.contains_key(&path) {
+                project.open_script(&path);
+                *workspace_tab = WorkbenchWorkspaceTab::Story;
+            }
+        }
+        FileContextAction::RenameFile(path) => {
+            rename_modal.open_for_script(path);
+        }
+        FileContextAction::DeleteFile(path) => {
+            if project.delete_script(&path) {
+                state.close_tab(&path);
+                state.tree_dirty = true;
+            }
+        }
+        FileContextAction::NewFileInFolder(folder) => {
+            let suggested = suggest_next_script_path(&project, Some(&folder));
+            create_modal.open_for_script(suggested, None);
+        }
+        FileContextAction::NewFolderInFolder(folder) => {
+            let suggested = suggest_next_folder_path(&project, Some(&folder));
+            create_modal.open_for_folder(suggested, None);
+        }
+        FileContextAction::RenameFolder(folder) => {
+            let rel = folder.strip_prefix("scripts/").unwrap_or(&folder);
+            if !rel.is_empty() && rel != "scripts" && rel != "ui" {
+                rename_modal.open_for_folder(rel.to_string());
+            }
+        }
+        FileContextAction::DeleteFolder(folder) => {
+            let rel = folder.strip_prefix("scripts/").unwrap_or(&folder);
+            if !rel.is_empty() && rel != "scripts" && rel != "ui" {
+                let removed = project.delete_folder(rel);
+                if removed > 0 {
+                    state.tree_dirty = true;
+                    state.tabs_dirty = true;
+                }
+            }
+        }
+    }
+    state.context_menu = None;
+    state.context_menu_dirty = true;
+    press.propagate(false);
+}
+
+#[derive(Default)]
+struct FileTreeNode {
+    folders: BTreeMap<String, FileTreeNode>,
+    files: Vec<String>,
+}
+
+impl FileTreeNode {
+    fn insert_file(&mut self, full_path: &str) {
+        let parts: Vec<&str> = full_path.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return;
+        }
+        let mut cursor = self;
+        for dir in &parts[..parts.len() - 1] {
+            cursor = cursor.folders.entry((*dir).to_string()).or_default();
+        }
+        cursor.files.push(full_path.to_string());
+    }
+}
+
+fn rebuild_file_explorer_tree(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    project: Res<EditorProject>,
+    mut state: ResMut<ScriptEditorState>,
+    q_list: Query<Entity, With<FileExplorerTreeList>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
+) {
+    if *workspace_tab != WorkbenchWorkspaceTab::Script || !state.tree_dirty {
+        return;
+    }
+    let Ok(list_ent) = q_list.single() else {
+        return;
+    };
+    state.tree_dirty = false;
+    commands.entity(list_ent).despawn_children();
+
+    let filter = state.explorer_filter.trim().to_ascii_lowercase();
+
+    // Count diagnostics per file path from both project diagnostics/warnings and open buffers.
+    let mut diag_counts: HashMap<String, (usize, usize)> = HashMap::new();
+    for d in &project.diagnostics {
+        let entry = diag_counts.entry(d.path.clone()).or_default();
+        entry.0 += 1;
+    }
+    for w in &project.warnings {
+        let entry = diag_counts.entry(w.path.clone()).or_default();
+        entry.1 += 1;
+    }
+    for (path, buf) in &state.buffers {
+        if !buf.snapshot.diagnostics.is_empty() {
+            let errs = buf
+                .snapshot
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == Severity::Error)
+                .count();
+            let warns = buf
+                .snapshot
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == Severity::Warning)
+                .count();
+            let entry = diag_counts.entry(path.clone()).or_default();
+            entry.0 = entry.0.max(errs);
+            entry.1 = entry.1.max(warns);
+        }
+    }
+
+    let mut root = FileTreeNode::default();
+    for path in project.documents.keys() {
+        if filter.is_empty() || path.to_ascii_lowercase().contains(&filter) {
+            root.insert_file(path);
+        }
+    }
+    for path in &state.project_hson_files {
+        if filter.is_empty() || path.to_ascii_lowercase().contains(&filter) {
+            root.insert_file(path);
+        }
+    }
+
+    let mut row_count = 0usize;
+    spawn_tree_node(
+        &mut commands,
+        list_ent,
+        &root,
+        "",
+        0,
+        !filter.is_empty(),
+        &project,
+        &state,
+        &diag_counts,
+        &mut row_count,
+    );
+
+    if row_count == 0 {
+        let empty = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    padding: UiRect::all(px(12)),
+                }
+                Children [
+                    Text("No matching project files")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.5),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                ]
+            })
+            .id();
+        commands.entity(list_ent).add_child(empty);
+    }
+    redraw.write(RequestRedraw);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tree_node(
+    commands: &mut Commands,
+    parent: Entity,
+    node: &FileTreeNode,
+    prefix: &str,
+    depth: usize,
+    force_expand: bool,
+    project: &EditorProject,
+    state: &ScriptEditorState,
+    diag_counts: &HashMap<String, (usize, usize)>,
+    row_count: &mut usize,
+) {
+    let indent_px = 6.0 + depth as f32 * 14.0;
+    for (folder_name, child) in &node.folders {
+        let full_folder = if prefix.is_empty() {
+            folder_name.clone()
+        } else {
+            format!("{prefix}/{folder_name}")
+        };
+        let collapsed = !force_expand && state.collapsed_folders.contains(&full_folder);
+        let chevron = if collapsed {
+            Icon::ChevronRight
+        } else {
+            Icon::ChevronDown
+        };
+        let folder_icon = if collapsed {
+            Icon::Folder
+        } else {
+            Icon::FolderOpen
+        };
+        let folder_color = if full_folder == "ui" || full_folder.starts_with("ui/") {
+            colors::CMD_SEQUENCE
+        } else if full_folder == "scripts" || full_folder.starts_with("scripts/") {
+            colors::CALL_CYAN
+        } else {
+            colors::PAUSE_AMBER
+        };
+        let is_selected = state.selected_folder.as_deref() == Some(full_folder.as_str());
+        let bg = if is_selected {
+            Color::srgba(0.20, 0.25, 0.34, 0.45)
+        } else {
+            Color::NONE
+        };
+        let folder_label = folder_name.clone();
+        let row_path = full_folder.clone();
+        let btn_path = full_folder.clone();
+        let row = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    height: px(24),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect {
+                        left: px(indent_px),
+                        right: px(6),
+                        top: px(0),
+                        bottom: px(0),
+                    },
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                FileTreeFolderRow { folder_path: {row_path} }
+                BackgroundColor({bg})
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_folder_row_press)
+                Children [
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(5),
+                        flex_grow: 1.0,
+                        min_width: px(0),
+                        overflow: Overflow::clip(),
+                    }
+                    Pickable::IGNORE
+                    Children [
+                        @{icons::icon(chevron, 11.5, colors::TEXT_MUTED)}
+                        --
+                        @{icons::icon(folder_icon, 13.0, folder_color)}
+                        --
+                        Text({folder_label})
+                        TextLayout::no_wrap()
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(11.5),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    Node {
+                        width: px(18),
+                        height: px(18),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    FileTreeFolderNewFileBtn { folder_path: {btn_path} }
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    Tooltip("New Script Here")
+                    on(on_folder_new_file_press)
+                    Children [
+                        @{icons::icon(Icon::Plus, 11.0, colors::TEXT_MUTED)}
+                    ]
+                ]
+            })
+            .id();
+        commands.entity(parent).add_child(row);
+        *row_count += 1;
+
+        if !collapsed {
+            spawn_tree_node(
+                commands,
+                parent,
+                child,
+                &full_folder,
+                depth + 1,
+                force_expand,
+                project,
+                state,
+                diag_counts,
+                row_count,
+            );
+        }
+    }
+
+    let mut files = node.files.clone();
+    files.sort();
+    for file_path in files {
+        let file_name = file_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&file_path)
+            .to_string();
+        let active = state.active_file.as_deref() == Some(file_path.as_str());
+        let dirty = state
+            .buffers
+            .get(&file_path)
+            .map(|b| b.dirty)
+            .unwrap_or_else(|| {
+                project
+                    .documents
+                    .get(&file_path)
+                    .is_some_and(|d| d.dirty)
+            });
+        let (errs, warns) = diag_counts.get(&file_path).copied().unwrap_or((0, 0));
+        let (file_icon, icon_color) = if file_path.ends_with(".hson") {
+            (Icon::Braces, colors::PAUSE_AMBER)
+        } else if project.is_ui_script(&file_path) {
+            (Icon::LayoutGrid, colors::CMD_SEQUENCE)
+        } else {
+            (Icon::FileCode, colors::SYN_FUNCTION)
+        };
+        let bg = if active {
+            colors::ROW_SELECTED_BG
+        } else {
+            Color::NONE
+        };
+        let border = if active {
+            colors::ROW_SELECTED_BORDER
+        } else {
+            Color::NONE
+        };
+        let text_color = if errs > 0 {
+            colors::ERROR_RED
+        } else if active {
+            colors::TEXT_PRIMARY
+        } else {
+            Color::srgb(0.82, 0.84, 0.88)
+        };
+        let badge_text = if errs > 0 {
+            format!("{errs}")
+        } else if warns > 0 {
+            format!("{warns}")
+        } else {
+            String::new()
+        };
+        let badge_color = if errs > 0 {
+            colors::ERROR_RED
+        } else {
+            colors::PAUSE_AMBER
+        };
+        let row_file = file_path.clone();
+        let file_indent = indent_px + 12.0;
+
+        let row = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    height: px(24),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect {
+                        left: px(file_indent),
+                        right: px(6),
+                        top: px(0),
+                        bottom: px(0),
+                    },
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                FileTreeFileRow { file_path: {row_file} }
+                BackgroundColor({bg})
+                BorderColor::all(border)
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_file_row_press)
+                Children [
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(5),
+                        flex_grow: 1.0,
+                        min_width: px(0),
+                        overflow: Overflow::clip(),
+                    }
+                    Pickable::IGNORE
+                    Children [
+                        @{icons::icon(file_icon, 12.5, icon_color)}
+                        --
+                        Text({file_name})
+                        TextLayout::no_wrap()
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(11.5),
+                        }
+                        TextColor({text_color})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                        flex_shrink: 0.0,
+                    }
+                    Pickable::IGNORE
+                    Children [
+                        Node {
+                            width: px(6),
+                            height: px(6),
+                            border_radius: BorderRadius::all(px(3)),
+                            display: {if dirty { Display::Flex } else { Display::None }},
+                        }
+                        BackgroundColor({colors::DIRTY_DOT})
+                        Pickable::IGNORE
+                        --
+                        Text({badge_text})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(10.0),
+                        }
+                        TextColor({badge_color})
+                        Pickable::IGNORE
+                    ]
+                ]
+            })
+            .id();
+        commands.entity(parent).add_child(row);
+        *row_count += 1;
+    }
+}
+
+fn rebuild_file_context_menu(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    project: Res<EditorProject>,
+    mut state: ResMut<ScriptEditorState>,
+    mut q_popup: Query<(Entity, &mut Node), With<FileContextMenuPopup>>,
+    mut commands: Commands,
+) {
+    if !state.context_menu_dirty {
+        return;
+    }
+    state.context_menu_dirty = false;
+    let Ok((popup_ent, mut node)) = q_popup.single_mut() else {
+        return;
+    };
+    commands.entity(popup_ent).despawn_children();
+    if *workspace_tab != WorkbenchWorkspaceTab::Script {
+        node.display = Display::None;
+        return;
+    }
+    let Some(menu) = state.context_menu.clone() else {
+        node.display = Display::None;
+        return;
+    };
+    node.display = Display::Flex;
+    node.left = px((menu.pos_logical.x - 4.0).max(8.0));
+    node.top = px((menu.pos_logical.y - 36.0).max(8.0));
+
+    let items: Vec<(Icon, &str, Color, FileContextAction)> = if menu.is_folder {
+        let mut v = vec![
+            (
+                Icon::FilePlus,
+                "New Script",
+                colors::TEXT_PRIMARY,
+                FileContextAction::NewFileInFolder(menu.target_path.clone()),
+            ),
+            (
+                Icon::FolderPlus,
+                "New Subfolder",
+                colors::TEXT_PRIMARY,
+                FileContextAction::NewFolderInFolder(menu.target_path.clone()),
+            ),
+        ];
+        if menu.target_path.starts_with("scripts/") && menu.target_path != "scripts" {
+            v.push((
+                Icon::Pencil,
+                "Rename Folder",
+                colors::TEXT_PRIMARY,
+                FileContextAction::RenameFolder(menu.target_path.clone()),
+            ));
+            v.push((
+                Icon::Trash2,
+                "Delete Folder",
+                colors::ERROR_RED,
+                FileContextAction::DeleteFolder(menu.target_path.clone()),
+            ));
+        }
+        v
+    } else {
+        let is_hks = project.documents.contains_key(&menu.target_path);
+        let mut v = vec![(
+            Icon::FileCode,
+            "Open",
+            colors::TEXT_PRIMARY,
+            FileContextAction::OpenFile(menu.target_path.clone()),
+        )];
+        if is_hks {
+            v.push((
+                Icon::Workflow,
+                "Open in Story Tab",
+                colors::TEXT_PRIMARY,
+                FileContextAction::OpenInStory(menu.target_path.clone()),
+            ));
+            v.push((
+                Icon::Pencil,
+                "Rename",
+                colors::TEXT_PRIMARY,
+                FileContextAction::RenameFile(menu.target_path.clone()),
+            ));
+            v.push((
+                Icon::Trash2,
+                "Delete",
+                colors::ERROR_RED,
+                FileContextAction::DeleteFile(menu.target_path.clone()),
+            ));
+        }
+        v
+    };
+
+    for (ic, label, col, action) in items {
+        let lbl = label.to_string();
+        let btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    height: px(24),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::horizontal(px(8)),
+                    column_gap: px(7),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                action
+                BackgroundColor({Color::NONE})
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_context_menu_action_press)
+                Children [
+                    @{icons::icon(ic, 12.0, col)}
+                    --
+                    Text({lbl})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.5),
+                    }
+                    TextColor({col})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(popup_ent).add_child(btn);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open Tabs Bar & Top Actions
+// ---------------------------------------------------------------------------
+
+fn on_code_tab_press(
+    mut press: On<PointerPress>,
+    q: Query<&CodeEditorTabBtn>,
+    q_surface: Query<Entity, With<CodeEditorSurface>>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<ScriptEditorState>,
+    mut focus: ResMut<InputFocus>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(tab) = q.get(press.event_target()) {
+        let path = tab.file_path.clone();
+        state.open_file(&project, &path, None);
+        if project.documents.contains_key(&path) {
+            project.open_script(&path);
+        }
+        if let Ok(surface) = q_surface.single() {
+            focus.set(surface, FocusCause::Pressed);
+        }
+        press.propagate(false);
+    }
+}
+
+fn on_code_tab_close_press(
+    mut press: On<PointerPress>,
+    q: Query<&CodeEditorTabCloseBtn>,
+    mut state: ResMut<ScriptEditorState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(btn) = q.get(press.event_target()) {
+        let path = btn.file_path.clone();
+        state.close_tab(&path);
+        press.propagate(false);
+    }
+}
+
+fn on_format_document_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<ScriptEditorState>,
+) {
+    format_active_code_buffer(&mut state, &mut project);
+}
+
+fn on_diag_pill_press(
+    mut press: On<PointerPress>,
+    q_surface: Query<Entity, With<CodeEditorSurface>>,
+    mut state: ResMut<ScriptEditorState>,
+    mut focus: ResMut<InputFocus>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Some((_, entry)) = state.active_entry_mut()
+        && !entry.snapshot.diagnostics.is_empty()
+    {
+        let cur = entry.buffer.cursor;
+        let next = entry
+            .snapshot
+            .diagnostics
+            .iter()
+            .find(|d| d.span.start > cur)
+            .or_else(|| entry.snapshot.diagnostics.first())
+            .map(|d| d.span.start);
+        if let Some(target) = next {
+            entry.buffer.set_cursor(target, false);
+            let (line, _) = entry.buffer.offset_to_line_col(target);
+            entry.scroll_y = (line as f32 * CODE_LINE_HEIGHT - 100.0).max(0.0);
+        }
+    }
+    if let Ok(surface) = q_surface.single() {
+        focus.set(surface, FocusCause::Pressed);
+    }
+    state.reset_caret_blink();
+    state.content_dirty = true;
+    state.overlay_dirty = true;
+    press.propagate(false);
+}
+
+fn format_active_code_buffer(state: &mut ScriptEditorState, project: &mut EditorProject) {
+    let Some(path) = state.active_file.clone() else {
+        return;
+    };
+    match state.service.format(&path, FormatOptions::default()) {
+        Ok(formatted) => {
+            if let Some(entry) = state.buffers.get_mut(&path)
+                && entry.buffer.text() != formatted
+            {
+                entry.buffer.replace_all_text(&formatted, true);
+                let kind = entry.kind;
+                let snap = state.service.open_or_update(&path, kind, entry.buffer.text());
+                entry.snapshot = snap;
+                entry.dirty = true;
+                let updated = entry.buffer.text().to_string();
+                if kind == DocumentKind::Hks {
+                    let mod_name = canonical_module_name(&path);
+                    state
+                        .service
+                        .set_project_module_source(&path, mod_name.as_deref(), &updated);
+                    sync_edit_to_project(project, &path, &updated);
+                    entry.synced_project_revision = project.revision;
+                }
+                state.completion.close();
+                state.reset_caret_blink();
+                state.tabs_dirty = true;
+                state.tree_dirty = true;
+                state.content_dirty = true;
+                state.overlay_dirty = true;
+                state.completion_dirty = true;
+            }
+        }
+        Err(err) => {
+            project.log_warn(format!("Format skipped ({path}): {err}"));
+        }
+    }
+}
+
+fn rebuild_code_editor_tabs(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    mut state: ResMut<ScriptEditorState>,
+    q_tabs: Query<Entity, With<CodeEditorTabsRow>>,
+    mut commands: Commands,
+) {
+    if *workspace_tab != WorkbenchWorkspaceTab::Script || !state.tabs_dirty {
+        return;
+    }
+    let Ok(row_ent) = q_tabs.single() else {
+        return;
+    };
+    state.tabs_dirty = false;
+    commands.entity(row_ent).despawn_children();
+
+    for path in state.open_tabs.clone() {
+        let active = state.active_file.as_deref() == Some(path.as_str());
+        let dirty = state.buffers.get(&path).is_some_and(|b| b.dirty);
+        let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let bg = if active {
+            colors::TAB_ACTIVE_BG
+        } else {
+            colors::TAB_INACTIVE_BG
+        };
+        let border = if active {
+            colors::TAB_ACTIVE_BORDER
+        } else {
+            colors::PANEL_BORDER
+        };
+        let text_col = if active {
+            colors::TEXT_PRIMARY
+        } else {
+            colors::TEXT_MUTED
+        };
+        let tab_path = path.clone();
+        let close_path = path.clone();
+
+        let tab = commands
+            .spawn_scene(bsn! {
+                Node {
+                    height: px(22),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    padding: UiRect::horizontal(px(7)),
+                    column_gap: px(5),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                    flex_shrink: 0.0,
+                }
+                CodeEditorTabBtn { file_path: {tab_path} }
+                BackgroundColor({bg})
+                BorderColor::all(border)
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_code_tab_press)
+                Children [
+                    Text({label})
+                    TextLayout::no_wrap()
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({text_col})
+                    Pickable::IGNORE
+                    --
+                    Node {
+                        width: px(6),
+                        height: px(6),
+                        border_radius: BorderRadius::all(px(3)),
+                        display: {if dirty { Display::Flex } else { Display::None }},
+                    }
+                    BackgroundColor({colors::DIRTY_DOT})
+                    Pickable::IGNORE
+                    --
+                    Node {
+                        width: px(14),
+                        height: px(14),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    CodeEditorTabCloseBtn { file_path: {close_path} }
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_code_tab_close_press)
+                    Children [
+                        @{icons::icon(Icon::X, 10.0, colors::TEXT_MUTED)}
+                    ]
+                ]
+            })
+            .id();
+        commands.entity(row_ent).add_child(tab);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mouse Press, Drag Selection, Double/Triple Click, Scroll & Splitter
+// ---------------------------------------------------------------------------
+
+fn pointer_to_code_offset(
+    pointer_logical: Vec2,
+    viewport_computed: &ComputedNode,
+    viewport_tf: &UiGlobalTransform,
+    entry: &OpenCodeBuffer,
+    cell_width: f32,
+) -> usize {
+    let inv = viewport_computed.inverse_scale_factor();
+    let (_, _, center_phys) = viewport_tf.to_scale_angle_translation();
+    let half_phys = viewport_computed.size() * 0.5;
+    let top_left = Vec2::new(
+        (center_phys.x - half_phys.x) * inv,
+        (center_phys.y - half_phys.y) * inv,
+    );
+    let local = pointer_logical - top_left;
+    let doc_x = local.x - CODE_PAD_X + entry.scroll_x;
+    let doc_y = local.y - CODE_PAD_Y + entry.scroll_y;
+    let line = if doc_y < 0.0 {
+        0
+    } else {
+        ((doc_y / CODE_LINE_HEIGHT).floor() as usize)
+            .min(entry.buffer.line_count().saturating_sub(1))
+    };
+    let target_vcol = (doc_x / cell_width.max(1.0)).max(0.0);
+    entry.buffer.line_visual_col_to_offset(line, target_vcol)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_code_surface_press(
+    mut press: On<PointerPress>,
+    time: Res<Time<Real>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    q_surface: Query<Entity, With<CodeEditorSurface>>,
+    q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
+    mut focus: ResMut<InputFocus>,
+    mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if state.context_menu.is_some() {
+        state.context_menu = None;
+        state.context_menu_dirty = true;
+    }
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(surface_ent) = q_surface.single() else {
+        return;
+    };
+    focus.set(surface_ent, FocusCause::Pressed);
+
+    let Ok((vp_computed, vp_tf)) = q_vp.single() else {
+        return;
+    };
+    let pos = press.pointer.position;
+    let now = time.elapsed_secs_f64();
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+
+    // Proper multi-click detection: require both time <= 380ms AND distance <= 6px!
+    if now - state.last_click_secs <= 0.38 && pos.distance(state.last_click_pos) <= 6.0 {
+        state.click_streak = (state.click_streak + 1).min(3);
+    } else {
+        state.click_streak = 1;
+    }
+    state.last_click_secs = now;
+    state.last_click_pos = pos;
+    let streak = state.click_streak;
+    let cell_w = state.cell_width;
+
+    if let Some((_, entry)) = state.active_entry_mut() {
+        let offset = pointer_to_code_offset(pos, vp_computed, vp_tf, entry, cell_w);
+        match streak {
+            1 => {
+                entry.buffer.set_cursor(offset, shift);
+            }
+            2 => {
+                entry.buffer.select_word_at(offset);
+            }
+            _ => {
+                entry.buffer.select_line_at(offset);
+            }
+        }
+    }
+
+    state.mouse_selecting = true;
+    state.mouse_drag_pos = pos;
+    state.completion.close();
+    state.reset_caret_blink();
+    state.overlay_dirty = true;
+    state.completion_dirty = true;
+    redraw.write(RequestRedraw);
+    press.propagate(false);
+}
+
+fn on_code_vscroll_press(
+    mut press: On<PointerPress>,
+    q_track: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorScrollbarTrack>>,
+    q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
+    mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    state.dragging_vscroll = true;
+    if let Ok((track_c, track_tf)) = q_track.single() {
+        let vp_h = q_vp
+            .single()
+            .map(|c| c.size().y * c.inverse_scale_factor())
+            .unwrap_or(500.0);
+        apply_vscroll_pointer(press.pointer.position.y, track_c, track_tf, vp_h, &mut state);
+        redraw.write(RequestRedraw);
+    }
+    press.propagate(false);
+}
+
+fn apply_vscroll_pointer(
+    pointer_y: f32,
+    track_c: &ComputedNode,
+    track_tf: &UiGlobalTransform,
+    vp_h: f32,
+    state: &mut ScriptEditorState,
+) {
+    let inv = track_c.inverse_scale_factor();
+    let (_, _, center) = track_tf.to_scale_angle_translation();
+    let track_h = (track_c.size().y * inv).max(1.0);
+    let track_top = (center.y - track_c.size().y * 0.5) * inv;
+    let frac = ((pointer_y - track_top) / track_h).clamp(0.0, 1.0);
+    let mut changed = false;
+    if let Some((_, entry)) = state.active_entry_mut() {
+        let total_h = entry.buffer.line_count() as f32 * CODE_LINE_HEIGHT + CODE_PAD_Y * 2.0;
+        let max_scroll = (total_h - vp_h).max(0.0);
+        let next = frac * max_scroll;
+        if (next - entry.scroll_y).abs() > 0.5 {
+            entry.scroll_y = next;
+            changed = true;
+        }
+    }
+    if changed {
+        state.content_dirty = true;
+        state.overlay_dirty = true;
+        state.completion_dirty = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_code_editor_mouse_drag_and_scroll(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut wheel: MessageReader<MouseWheel>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    hover_map: Res<HoverMap>,
+    parents: Query<&ChildOf>,
+    q_surface: Query<Entity, With<CodeEditorSurface>>,
+    q_track: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorScrollbarTrack>>,
+    q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
+    mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if *workspace_tab != WorkbenchWorkspaceTab::Script {
+        state.mouse_selecting = false;
+        state.dragging_vscroll = false;
+        return;
+    }
+
+    if state.dragging_vscroll {
+        if !buttons.pressed(MouseButton::Left) {
+            state.dragging_vscroll = false;
+        } else if let Ok(win) = windows.single()
+            && let Some(pos) = win.cursor_position()
+            && let Ok((track_c, track_tf)) = q_track.single()
+        {
+            let vp_h = q_vp
+                .single()
+                .map(|(c, _)| c.size().y * c.inverse_scale_factor())
+                .unwrap_or(500.0);
+            apply_vscroll_pointer(pos.y, track_c, track_tf, vp_h, &mut state);
+            redraw.write(RequestRedraw);
+        }
+        return;
+    }
+
+    if state.mouse_selecting {
+        if !buttons.pressed(MouseButton::Left) {
+            state.mouse_selecting = false;
+        } else if let Ok(win) = windows.single()
+            && let Some(cursor_pos) = win.cursor_position()
+            && let Ok((vp_computed, vp_tf)) = q_vp.single()
+        {
+            let inv = vp_computed.inverse_scale_factor();
+            let (_, _, center_phys) = vp_tf.to_scale_angle_translation();
+            let half_phys = vp_computed.size() * 0.5;
+            let vp_top = (center_phys.y - half_phys.y) * inv;
+            let vp_bottom = (center_phys.y + half_phys.y) * inv;
+            let vp_left = (center_phys.x - half_phys.x) * inv;
+            let vp_right = (center_phys.x + half_phys.x) * inv;
+            let vp_h = (vp_bottom - vp_top).max(1.0);
+            let cell_w = state.cell_width;
+            let prev_drag_pos = state.mouse_drag_pos;
+            let mut scrolled = false;
+            let mut selection_changed = false;
+
+            if let Some((_, entry)) = state.active_entry_mut() {
+                // Smooth edge auto-scroll when dragging outside the text viewport.
+                let max_scroll_y =
+                    (entry.buffer.line_count() as f32 * CODE_LINE_HEIGHT + CODE_PAD_Y * 2.0 - vp_h)
+                        .max(0.0);
+                if cursor_pos.y < vp_top {
+                    let speed = ((vp_top - cursor_pos.y) * 0.25).clamp(4.0, 28.0);
+                    entry.scroll_y = (entry.scroll_y - speed).clamp(0.0, max_scroll_y);
+                    scrolled = true;
+                } else if cursor_pos.y > vp_bottom {
+                    let speed = ((cursor_pos.y - vp_bottom) * 0.25).clamp(4.0, 28.0);
+                    entry.scroll_y = (entry.scroll_y + speed).clamp(0.0, max_scroll_y);
+                    scrolled = true;
+                }
+                if cursor_pos.x < vp_left {
+                    let speed = ((vp_left - cursor_pos.x) * 0.25).clamp(4.0, 28.0);
+                    entry.scroll_x = (entry.scroll_x - speed).max(0.0);
+                    scrolled = true;
+                } else if cursor_pos.x > vp_right {
+                    let speed = ((cursor_pos.x - vp_right) * 0.25).clamp(4.0, 28.0);
+                    entry.scroll_x = (entry.scroll_x + speed).max(0.0);
+                    scrolled = true;
+                }
+
+                let offset = pointer_to_code_offset(cursor_pos, vp_computed, vp_tf, entry, cell_w);
+                if offset != entry.buffer.cursor || cursor_pos != prev_drag_pos {
+                    entry.buffer.set_cursor(offset, true);
+                    selection_changed = true;
+                }
+            }
+            if scrolled {
+                state.content_dirty = true;
+                redraw.write(RequestRedraw);
+            }
+            if selection_changed {
+                state.mouse_drag_pos = cursor_pos;
+                state.reset_caret_blink();
+                state.overlay_dirty = true;
+                redraw.write(RequestRedraw);
+            }
+        }
+    }
+
+    let events: Vec<MouseWheel> = wheel.read().copied().collect();
+    if events.is_empty() {
+        return;
+    }
+    let Ok(surface_ent) = q_surface.single() else {
+        return;
+    };
+    let hovered_code = hover_map.values().any(|hits| {
+        hits.keys()
+            .any(|&e| e == surface_ent || parents.iter_ancestors(e).any(|a| a == surface_ent))
+    });
+    if !hovered_code {
+        return;
+    }
+    let vp_h = q_vp
+        .single()
+        .map(|(c, _)| c.size().y * c.inverse_scale_factor())
+        .unwrap_or(500.0);
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+
+    let mut scrolled = false;
+    if let Some((_, entry)) = state.active_entry_mut() {
+        let mut dy = 0.0f32;
+        let mut dx = 0.0f32;
+        for ev in events {
+            let (sx, sy) = match ev.unit {
+                MouseScrollUnit::Line => (ev.x * 32.0, ev.y * CODE_LINE_HEIGHT * 3.0),
+                MouseScrollUnit::Pixel => (ev.x, ev.y),
+            };
+            if shift && sx.abs() < 0.01 {
+                dx += sy;
+            } else {
+                dx += sx;
+                dy += sy;
+            }
+        }
+        let max_scroll_y =
+            (entry.buffer.line_count() as f32 * CODE_LINE_HEIGHT + CODE_PAD_Y * 2.0 - vp_h)
+                .max(0.0);
+        let next_y = (entry.scroll_y - dy).clamp(0.0, max_scroll_y);
+        let next_x = (entry.scroll_x - dx).max(0.0);
+        if (next_y - entry.scroll_y).abs() > 0.01 || (next_x - entry.scroll_x).abs() > 0.01 {
+            entry.scroll_y = next_y;
+            entry.scroll_x = next_x;
+            scrolled = true;
+        }
+    }
+    if scrolled {
+        state.content_dirty = true;
+        state.overlay_dirty = true;
+        state.completion_dirty = true;
+        redraw.write(RequestRedraw);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_explorer_splitter_and_scroll(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    mut wheel: MessageReader<MouseWheel>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    hover_map: Res<HoverMap>,
+    parents: Query<&ChildOf>,
+    q_ctx: Query<Entity, With<FileContextMenuPopup>>,
+    mut q_pane: Query<&mut Node, With<FileExplorerPane>>,
+    mut q_scroll: Query<(Entity, &ComputedNode, &mut ScrollPosition), With<FileExplorerScrollArea>>,
+    mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if *workspace_tab != WorkbenchWorkspaceTab::Script {
+        state.dragging_splitter = false;
+        return;
+    }
+
+    // Dismiss context menu when left-clicking anywhere outside the popup.
+    if state.context_menu.is_some() && buttons.just_pressed(MouseButton::Left) {
+        let over_ctx = q_ctx.single().ok().is_some_and(|ctx_ent| {
+            hover_map.values().any(|hits| {
+                hits.keys()
+                    .any(|&e| e == ctx_ent || parents.iter_ancestors(e).any(|a| a == ctx_ent))
+            })
+        });
+        if !over_ctx {
+            state.context_menu = None;
+            state.context_menu_dirty = true;
+            redraw.write(RequestRedraw);
+        }
+    }
+
+    if state.dragging_splitter {
+        if !buttons.pressed(MouseButton::Left) {
+            state.dragging_splitter = false;
+        } else if let Ok(win) = windows.single()
+            && let Some(pos) = win.cursor_position()
+        {
+            let next_w = (pos.x - 6.0).clamp(EXPLORER_MIN_WIDTH, EXPLORER_MAX_WIDTH);
+            if (next_w - state.explorer_width).abs() > 0.5 {
+                state.explorer_width = next_w;
+                if let Ok(mut node) = q_pane.single_mut() {
+                    node.width = px(next_w);
+                }
+                redraw.write(RequestRedraw);
+            }
+        }
+    }
+
+    let events: Vec<MouseWheel> = wheel.read().copied().collect();
+    if events.is_empty() {
+        return;
+    }
+    let Ok((scroll_ent, computed, mut scroll_pos)) = q_scroll.single_mut() else {
+        return;
+    };
+    let hovered = hover_map.values().any(|hits| {
+        hits.keys()
+            .any(|&e| e == scroll_ent || parents.iter_ancestors(e).any(|a| a == scroll_ent))
+    });
+    if !hovered {
+        return;
+    }
+    let mut dy = 0.0f32;
+    for ev in events {
+        dy += match ev.unit {
+            MouseScrollUnit::Line => ev.y * 34.0,
+            MouseScrollUnit::Pixel => ev.y,
+        };
+    }
+    let inv = computed.inverse_scale_factor();
+    let max_y = ((computed.content_size().y - computed.size().y) * inv).max(0.0);
+    let next_y = (scroll_pos.y - dy).clamp(0.0, max_y);
+    if (next_y - scroll_pos.y).abs() > 0.01 {
+        scroll_pos.y = next_y;
+        redraw.write(RequestRedraw);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard, Clipboard, IME & LSP Autocomplete
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn handle_code_editor_keyboard_and_ime(
+    view_mode: Res<AppViewMode>,
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    focus: Res<InputFocus>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut keyboard_events: MessageReader<KeyboardInput>,
+    mut ime_events: MessageReader<Ime>,
+    q_surface: Query<Entity, With<CodeEditorSurface>>,
+    q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut clipboard: ResMut<Clipboard>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let surface_ent = q_surface.single().ok();
+    let editor_focused = *view_mode == AppViewMode::Workbench
+        && *workspace_tab == WorkbenchWorkspaceTab::Script
+        && surface_ent.is_some()
+        && focus.get() == surface_ent;
+
+    if editor_focused != state.last_focus_active {
+        state.last_focus_active = editor_focused;
+        state.overlay_dirty = true;
+        if let Ok(mut win) = windows.single_mut()
+            && editor_focused
+        {
+            win.ime_enabled = true;
+        }
+        if !editor_focused {
+            state.completion.close();
+            state.completion_dirty = true;
+        }
+        redraw.write(RequestRedraw);
+    }
+
+    if !editor_focused {
+        keyboard_events.read().for_each(drop);
+        ime_events.read().for_each(drop);
+        return;
+    }
+
+    // Keep OS IME enabled and positioned near the live caret for CJK input methods.
+    if let Ok(mut win) = windows.single_mut() {
+        win.ime_enabled = true;
+        if let Ok((vp_computed, vp_tf)) = q_vp.single()
+            && let Some((_, entry)) = state.active_entry()
+        {
+            let inv = vp_computed.inverse_scale_factor();
+            let (_, _, center) = vp_tf.to_scale_angle_translation();
+            let half = vp_computed.size() * 0.5;
+            let (line, vcol) = entry.buffer.offset_to_line_visual_col(entry.buffer.cursor);
+            let x = (center.x - half.x) * inv + CODE_PAD_X + vcol * state.cell_width - entry.scroll_x;
+            let y = (center.y - half.y) * inv + CODE_PAD_Y + (line as f32 + 1.0) * CODE_LINE_HEIGHT - entry.scroll_y;
+            win.ime_position = Vec2::new(x.max(0.0), y.max(0.0));
+        }
+    }
+
+    let mut mutated_text = false;
+    let mut moved_cursor = false;
+    let mut auto_trigger_completion = false;
+    let mut explicit_trigger_completion = false;
+
+    // 1. Process IME preedit / commit events.
+    for ime in ime_events.read() {
+        match ime {
+            Ime::Preedit { value, .. } => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    entry.buffer.preedit = if value.is_empty() {
+                        None
+                    } else {
+                        Some(value.clone())
+                    };
+                    state.content_dirty = true;
+                    state.overlay_dirty = true;
+                    redraw.write(RequestRedraw);
+                }
+            }
+            Ime::Commit { value, .. } => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    entry.buffer.preedit = None;
+                    if !value.is_empty() {
+                        entry.buffer.insert_text(value);
+                        mutated_text = true;
+                    }
+                }
+            }
+            Ime::Disabled { .. } | Ime::Enabled { .. } => {
+                if let Some((_, entry)) = state.active_entry_mut()
+                    && entry.buffer.preedit.take().is_some()
+                {
+                    state.content_dirty = true;
+                    redraw.write(RequestRedraw);
+                }
+            }
+        }
+    }
+
+    let is_composing = state
+        .active_entry()
+        .is_some_and(|(_, e)| e.buffer.preedit.is_some());
+
+    let cmd = keys.any_pressed([
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+    ]);
+    let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let is_mac = cfg!(target_os = "macos");
+    let word_mod = if is_mac { alt } else { ctrl };
+
+    // 2. Process keyboard events.
+    let key_events: Vec<KeyboardInput> = keyboard_events.read().cloned().collect();
+    for ev in key_events {
+        if ev.state != ButtonState::Pressed || is_composing {
+            continue;
+        }
+
+        // Handle active completion popup keys first.
+        if state.completion.open {
+            match ev.key_code {
+                KeyCode::ArrowDown if !cmd && !alt => {
+                    let len = state.completion.items.len();
+                    if len > 0 {
+                        state.completion.selected = (state.completion.selected + 1) % len;
+                        state.completion_dirty = true;
+                        redraw.write(RequestRedraw);
+                    }
+                    continue;
+                }
+                KeyCode::ArrowUp if !cmd && !alt => {
+                    let len = state.completion.items.len();
+                    if len > 0 {
+                        state.completion.selected = if state.completion.selected == 0 {
+                            len - 1
+                        } else {
+                            state.completion.selected - 1
+                        };
+                        state.completion_dirty = true;
+                        redraw.write(RequestRedraw);
+                    }
+                    continue;
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Tab if !cmd && !shift => {
+                    if accept_selected_completion(&mut state, &mut project) {
+                        redraw.write(RequestRedraw);
+                        continue;
+                    }
+                }
+                KeyCode::Escape => {
+                    state.completion.close();
+                    state.completion_dirty = true;
+                    redraw.write(RequestRedraw);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        // Manual autocomplete trigger: Ctrl+Space
+        if ctrl && ev.key_code == KeyCode::Space {
+            explicit_trigger_completion = true;
+            continue;
+        }
+
+        // Format shortcut: Cmd/Ctrl + Shift + F
+        if cmd && shift && ev.key_code == KeyCode::KeyF {
+            format_active_code_buffer(&mut state, &mut project);
+            redraw.write(RequestRedraw);
+            continue;
+        }
+
+        // Save shortcut: Cmd/Ctrl + S (handled here too so standalone `.hson` saves cleanly!)
+        if cmd && ev.key_code == KeyCode::KeyS {
+            let _ = state.save_dirty_hson_buffers(&mut project);
+            continue;
+        }
+
+        // Switch workspace tabs even while editor has focus (Cmd+1..4)
+        if cmd && !shift && !alt {
+            match ev.key_code {
+                KeyCode::Digit1
+                | KeyCode::Digit2
+                | KeyCode::Digit3
+                | KeyCode::Digit4 => continue,
+                _ => {}
+            }
+        }
+
+        match ev.key_code {
+            KeyCode::KeyA if cmd && !alt => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    entry.buffer.select_all();
+                    moved_cursor = true;
+                    state.completion.close();
+                }
+            }
+            KeyCode::KeyC if cmd && !alt => {
+                if let Some((_, entry)) = state.active_entry() {
+                    let text_to_copy = entry
+                        .buffer
+                        .selected_text()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            let (line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+                            format!("{}\n", entry.buffer.line_str(line))
+                        });
+                    let _ = clipboard.set_text(text_to_copy);
+                }
+            }
+            KeyCode::KeyX if cmd && !alt => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    if let Some(sel) = entry.buffer.selected_text() {
+                        let _ = clipboard.set_text(sel.to_string());
+                        entry.buffer.backspace();
+                        mutated_text = true;
+                    } else {
+                        let (line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+                        let line_text = format!("{}\n", entry.buffer.line_str(line));
+                        let _ = clipboard.set_text(line_text);
+                        entry.buffer.select_line_at(entry.buffer.cursor);
+                        entry.buffer.backspace();
+                        mutated_text = true;
+                    }
+                }
+            }
+            KeyCode::KeyV if cmd && !alt => {
+                let mut read = clipboard.fetch_text();
+                match read.poll_result() {
+                    Some(Ok(text)) => {
+                        if let Some((_, entry)) = state.active_entry_mut() {
+                            entry.buffer.insert_text(&text);
+                            mutated_text = true;
+                        }
+                    }
+                    None => {
+                        state.pending_paste = Some(read);
+                    }
+                    Some(Err(_)) => {}
+                }
+            }
+            KeyCode::KeyZ if cmd && !alt => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    let ok = if shift {
+                        entry.buffer.redo()
+                    } else {
+                        entry.buffer.undo()
+                    };
+                    if ok {
+                        mutated_text = true;
+                    }
+                }
+            }
+            KeyCode::KeyY if cmd && !alt => {
+                if let Some((_, entry)) = state.active_entry_mut()
+                    && entry.buffer.redo()
+                {
+                    mutated_text = true;
+                }
+            }
+            KeyCode::Slash if cmd && !alt => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    entry.buffer.toggle_line_comment();
+                    mutated_text = true;
+                }
+            }
+            KeyCode::ArrowLeft => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    if is_mac && cmd {
+                        entry.buffer.move_line_start(shift);
+                    } else if word_mod {
+                        entry.buffer.move_word_left(shift);
+                    } else {
+                        entry.buffer.move_left(shift);
+                    }
+                    moved_cursor = true;
+                    state.completion.close();
+                }
+            }
+            KeyCode::ArrowRight => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    if is_mac && cmd {
+                        entry.buffer.move_line_end(shift);
+                    } else if word_mod {
+                        entry.buffer.move_word_right(shift);
+                    } else {
+                        entry.buffer.move_right(shift);
+                    }
+                    moved_cursor = true;
+                    state.completion.close();
+                }
+            }
+            KeyCode::ArrowUp => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    if is_mac && cmd {
+                        entry.buffer.move_doc_start(shift);
+                    } else {
+                        entry.buffer.move_up(shift);
+                    }
+                    moved_cursor = true;
+                }
+            }
+            KeyCode::ArrowDown => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    if is_mac && cmd {
+                        entry.buffer.move_doc_end(shift);
+                    } else {
+                        entry.buffer.move_down(shift);
+                    }
+                    moved_cursor = true;
+                }
+            }
+            KeyCode::Home => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    if cmd {
+                        entry.buffer.move_doc_start(shift);
+                    } else {
+                        entry.buffer.move_line_start(shift);
+                    }
+                    moved_cursor = true;
+                    state.completion.close();
+                }
+            }
+            KeyCode::End => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    if cmd {
+                        entry.buffer.move_doc_end(shift);
+                    } else {
+                        entry.buffer.move_line_end(shift);
+                    }
+                    moved_cursor = true;
+                    state.completion.close();
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    entry.buffer.page_move(-20, shift);
+                    moved_cursor = true;
+                    state.completion.close();
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    entry.buffer.page_move(20, shift);
+                    moved_cursor = true;
+                    state.completion.close();
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    if word_mod {
+                        entry.buffer.backspace_word();
+                    } else {
+                        entry.buffer.backspace();
+                    }
+                    mutated_text = true;
+                }
+            }
+            KeyCode::Delete => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    if word_mod {
+                        entry.buffer.delete_word();
+                    } else {
+                        entry.buffer.delete();
+                    }
+                    mutated_text = true;
+                }
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter if !cmd => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    entry.buffer.insert_newline_auto_indent();
+                    mutated_text = true;
+                    state.completion.close();
+                }
+            }
+            KeyCode::Tab if !cmd => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    if shift {
+                        entry.buffer.unindent();
+                    } else {
+                        entry.buffer.indent_or_tab();
+                    }
+                    mutated_text = true;
+                    state.completion.close();
+                }
+            }
+            KeyCode::Escape => {
+                if let Some((_, entry)) = state.active_entry_mut() {
+                    if !entry.buffer.is_collapsed() {
+                        let cur = entry.buffer.cursor;
+                        entry.buffer.set_cursor(cur, false);
+                        moved_cursor = true;
+                    }
+                }
+                state.completion.close();
+                state.completion_dirty = true;
+            }
+            _ if !cmd && !alt => {
+                let inserted = match &ev.logical_key {
+                    Key::Space => Some(" ".to_string()),
+                    Key::Character(c) => ev
+                        .text
+                        .as_deref()
+                        .or(Some(c.as_str()))
+                        .filter(|t| !t.is_empty() && !t.chars().all(char::is_control))
+                        .map(str::to_string),
+                    Key::Unidentified(_) => ev
+                        .text
+                        .as_deref()
+                        .filter(|t| !t.is_empty() && !t.chars().all(char::is_control))
+                        .map(str::to_string),
+                    _ => None,
+                };
+                if let Some(txt) = inserted {
+                    if let Some((_, entry)) = state.active_entry_mut() {
+                        entry.buffer.insert_text(&txt);
+                        mutated_text = true;
+                        let trigger = txt == "."
+                            || txt == "@"
+                            || txt
+                                .chars()
+                                .last()
+                                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                        if trigger {
+                            auto_trigger_completion = true;
+                        } else {
+                            auto_trigger_completion = false;
+                            explicit_trigger_completion = false;
+                            state.completion.close();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if mutated_text {
+        after_buffer_mutated(
+            &mut state,
+            &mut project,
+            auto_trigger_completion,
+            explicit_trigger_completion,
+        );
+        ensure_caret_in_view(&mut state, &q_vp);
+        redraw.write(RequestRedraw);
+    } else if moved_cursor {
+        state.reset_caret_blink();
+        ensure_caret_in_view(&mut state, &q_vp);
+        state.overlay_dirty = true;
+        state.completion_dirty = true;
+        redraw.write(RequestRedraw);
+    } else if explicit_trigger_completion {
+        refresh_lsp_completions(&mut state, true);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn poll_pending_clipboard_paste(
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<ScriptEditorState>,
+    q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Some(mut read) = state.pending_paste.take() else {
+        return;
+    };
+    match read.poll_result() {
+        Some(Ok(text)) => {
+            if let Some((_, entry)) = state.active_entry_mut() {
+                entry.buffer.insert_text(&text);
+            }
+            after_buffer_mutated(&mut state, &mut project, false, false);
+            ensure_caret_in_view(&mut state, &q_vp);
+            redraw.write(RequestRedraw);
+        }
+        Some(Err(_)) => {}
+        None => {
+            state.pending_paste = Some(read);
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+fn after_buffer_mutated(
+    state: &mut ScriptEditorState,
+    project: &mut EditorProject,
+    auto_trigger_completion: bool,
+    explicit_trigger_completion: bool,
+) {
+    let Some(path) = state.active_file.clone() else {
+        return;
+    };
+    let (kind, text) = {
+        let Some(entry) = state.buffers.get_mut(&path) else {
+            return;
+        };
+        entry.dirty = true;
+        (entry.kind, entry.buffer.text().to_string())
+    };
+    let snap = state.service.open_or_update(&path, kind, &text);
+    if kind == DocumentKind::Hks {
+        let mod_name = canonical_module_name(&path);
+        state
+            .service
+            .set_project_module_source(&path, mod_name.as_deref(), &text);
+        sync_edit_to_project(project, &path, &text);
+    }
+    if let Some(entry) = state.buffers.get_mut(&path) {
+        entry.snapshot = snap;
+        if kind == DocumentKind::Hks {
+            entry.synced_project_revision = project.revision;
+        }
+    }
+    state.pending_project_refresh = Some(0.35);
+    state.reset_caret_blink();
+    state.content_dirty = true;
+    state.overlay_dirty = true;
+    state.tabs_dirty = true;
+    state.tree_dirty = true;
+
+    if explicit_trigger_completion {
+        refresh_lsp_completions(state, true);
+    } else if auto_trigger_completion || state.completion.open {
+        refresh_lsp_completions(state, false);
+    } else {
+        state.completion_dirty = true;
+    }
+}
+
+/// Fast lightweight write-back to `EditorProject::documents` without rebuilding the story graph
+/// on every keystroke; debounced graph/compiler diagnostics run after typing pauses.
+fn sync_edit_to_project(project: &mut EditorProject, path: &str, text: &str) {
+    if let Some(doc) = project.documents.get_mut(path) {
+        if doc.source != text {
+            doc.source = text.to_string();
+            doc.dirty = true;
+            doc.parsed = false;
+            project.mark_draft_dirty();
+            project.revision = project.revision.wrapping_add(1);
+            project.content_revision = project.content_revision.wrapping_add(1);
+        }
+    }
+}
+
+fn refresh_lsp_completions(state: &mut ScriptEditorState, allow_empty_prefix: bool) {
+    let Some(path) = state.active_file.clone() else {
+        state.completion.close();
+        state.completion_dirty = true;
+        return;
+    };
+    let Some((kind, cursor, text_len, prev_char, in_string_or_comment)) =
+        state.buffers.get(&path).map(|e| {
+            let text = e.buffer.text();
+            let c = clamp_to_char_boundary(text, e.buffer.cursor);
+            let prev = text[..c].chars().next_back();
+            let in_lit = cursor_in_string_or_comment(text, &e.snapshot.highlights, c);
+            (e.kind, c, text.len(), prev, in_lit)
+        })
+    else {
+        state.completion.close();
+        state.completion_dirty = true;
+        return;
+    };
+    if kind != DocumentKind::Hks || cursor > text_len {
+        state.completion.close();
+        state.completion_dirty = true;
+        return;
+    }
+    if !allow_empty_prefix && in_string_or_comment {
+        state.completion.close();
+        state.completion_dirty = true;
+        return;
+    }
+
+    let items = state.service.complete(&path, cursor);
+    if items.is_empty() {
+        state.completion.close();
+        state.completion_dirty = true;
+        return;
+    }
+
+    // Avoid popping up on empty whitespace unless explicitly requested or after `.` / `@`.
+    let has_typed_prefix = items
+        .first()
+        .is_some_and(|i| i.replacement.start < cursor);
+    let after_trigger = matches!(prev_char, Some('.') | Some('@'));
+    if !allow_empty_prefix && !has_typed_prefix && !after_trigger {
+        state.completion.close();
+        state.completion_dirty = true;
+        return;
+    }
+
+    state.completion.open = true;
+    state.completion.selected = state
+        .completion
+        .selected
+        .min(items.len().saturating_sub(1));
+    state.completion.items = items;
+    state.completion.anchor_byte = cursor;
+    state.completion_dirty = true;
+}
+
+fn accept_selected_completion(
+    state: &mut ScriptEditorState,
+    project: &mut EditorProject,
+) -> bool {
+    if !state.completion.open || state.completion.items.is_empty() {
+        return false;
+    }
+    let idx = state
+        .completion
+        .selected
+        .min(state.completion.items.len() - 1);
+    let item = state.completion.items[idx].clone();
+    state.completion.close();
+    if let Some((_, entry)) = state.active_entry_mut() {
+        entry
+            .buffer
+            .apply_replacement(item.replacement.start..item.replacement.end, &item.insert_text);
+    }
+    after_buffer_mutated(state, project, false, false);
+    true
+}
+
+fn cursor_in_string_or_comment(
+    text: &str,
+    highlights: &[hiraku_lsp::HighlightToken],
+    cursor: usize,
+) -> bool {
+    for tok in highlights {
+        if tok.span.start >= cursor {
+            break;
+        }
+        match tok.kind {
+            HighlightKind::Comment => {
+                if cursor <= tok.span.end {
+                    return true;
+                }
+            }
+            HighlightKind::String => {
+                if cursor < tok.span.end {
+                    return true;
+                }
+                // Unclosed string literal (still being typed) ends at cursor without closing `"`.
+                if cursor == tok.span.end {
+                    let slice = &text[tok.span.start..tok.span.end];
+                    let closed = slice.len() >= 2 && slice.ends_with('"') && !slice.ends_with("\\\"");
+                    if !closed {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn on_completion_row_press(
+    mut press: On<PointerPress>,
+    q: Query<&CodeEditorCompletionRow>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(row) = q.get(press.event_target()) {
+        state.completion.selected = row.0;
+        accept_selected_completion(&mut state, &mut project);
+        redraw.write(RequestRedraw);
+        press.propagate(false);
+    }
+}
+
+fn ensure_caret_in_view(
+    state: &mut ScriptEditorState,
+    q_vp: &Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
+) {
+    let Ok((vp_computed, _)) = q_vp.single() else {
+        return;
+    };
+    let inv = vp_computed.inverse_scale_factor();
+    let vp_w = (vp_computed.size().x * inv).max(120.0);
+    let vp_h = (vp_computed.size().y * inv).max(80.0);
+    let cell_w = state.cell_width;
+
+    let mut scrolled = false;
+    if let Some((_, entry)) = state.active_entry_mut() {
+        let (line, vcol) = entry.buffer.offset_to_line_visual_col(entry.buffer.cursor);
+        let caret_y = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT;
+        let caret_x = CODE_PAD_X + vcol * cell_w;
+
+        let margin_y = CODE_LINE_HEIGHT * 2.0;
+        if caret_y - entry.scroll_y < CODE_PAD_Y {
+            entry.scroll_y = (caret_y - CODE_PAD_Y).max(0.0);
+            scrolled = true;
+        } else if caret_y + CODE_LINE_HEIGHT - entry.scroll_y > vp_h - margin_y {
+            entry.scroll_y = (caret_y + CODE_LINE_HEIGHT - vp_h + margin_y).max(0.0);
+            scrolled = true;
+        }
+
+        let margin_x = 40.0;
+        if caret_x - entry.scroll_x < CODE_PAD_X {
+            entry.scroll_x = (caret_x - CODE_PAD_X).max(0.0);
+            scrolled = true;
+        } else if caret_x - entry.scroll_x > vp_w - margin_x {
+            entry.scroll_x = (caret_x - vp_w + margin_x).max(0.0);
+            scrolled = true;
+        }
+    }
+    if scrolled {
+        state.content_dirty = true;
+    }
+}
+
+fn tick_caret_blink_and_debounce(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    time: Res<Time<Real>>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<ScriptEditorState>,
+    mut q_caret: Query<&mut Node, With<CodeEditorCaretNode>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if *workspace_tab != WorkbenchWorkspaceTab::Script {
+        return;
+    }
+    let dt = time.delta_secs().min(0.1);
+
+    // Debounced full graph rebuild after editing pauses.
+    if let Some(remaining) = state.pending_project_refresh {
+        let next = remaining - dt;
+        if next <= 0.0 {
+            state.pending_project_refresh = None;
+            project.rebuild_graph();
+            if let Some(path) = state.active_file.clone()
+                && let Some(entry) = state.buffers.get_mut(&path)
+                && entry.kind == DocumentKind::Hks
+            {
+                entry.synced_project_revision = project.revision;
+            }
+            state.indexed_project_revision = project.revision;
+        } else {
+            state.pending_project_refresh = Some(next);
+        }
+    }
+
+    if state.last_focus_active && state.active_file.is_some() {
+        state.caret_blink_timer += dt;
+        if state.caret_blink_timer >= 0.55 {
+            state.caret_blink_timer = 0.0;
+            state.caret_visible = !state.caret_visible;
+            if let Ok(mut caret) = q_caret.single_mut() {
+                caret.display = if state.caret_visible {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+            }
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Virtualized Syntax-Highlighted Code & Gutter Renderer
+// ---------------------------------------------------------------------------
+
+fn highlight_color(kind: HighlightKind) -> Color {
+    match kind {
+        HighlightKind::Plain => colors::SYN_PLAIN,
+        HighlightKind::Keyword => colors::SYN_KEYWORD,
+        HighlightKind::Type => colors::SYN_TYPE,
+        HighlightKind::Function => colors::SYN_FUNCTION,
+        HighlightKind::Method => colors::SYN_METHOD,
+        HighlightKind::Variable => colors::SYN_VARIABLE,
+        HighlightKind::Property => colors::SYN_PROPERTY,
+        HighlightKind::Module => colors::SYN_MODULE,
+        HighlightKind::String => colors::SYN_STRING,
+        HighlightKind::StringInterpolation => colors::SYN_INTERPOLATION,
+        HighlightKind::Number => colors::SYN_NUMBER,
+        HighlightKind::Duration => colors::SYN_DURATION,
+        HighlightKind::Boolean => colors::SYN_BOOLEAN,
+        HighlightKind::Comment => colors::SYN_COMMENT,
+        HighlightKind::Operator => colors::SYN_OPERATOR,
+        HighlightKind::Punctuation => colors::SYN_PUNCTUATION,
+        HighlightKind::Error => colors::SYN_ERROR,
+    }
+}
+
+fn visible_line_window(entry: &OpenCodeBuffer, vp_height: f32) -> (usize, usize) {
+    let total = entry.buffer.line_count();
+    if total == 0 {
+        return (0, 0);
+    }
+    let first = ((entry.scroll_y - CODE_PAD_Y).max(0.0) / CODE_LINE_HEIGHT).floor() as usize;
+    let first = first.saturating_sub(VISIBLE_OVERSCAN_LINES);
+    let visible_count = (vp_height / CODE_LINE_HEIGHT).ceil() as usize + VISIBLE_OVERSCAN_LINES * 2 + 2;
+    let end = (first + visible_count).min(total);
+    (first, end)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_code_editor_viewport(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    asset_server: Res<AssetServer>,
+    mut state: ResMut<ScriptEditorState>,
+    q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
+    q_gutter: Query<Entity, With<CodeEditorGutterLayer>>,
+    q_content: Query<Entity, With<CodeEditorContentLayer>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
+) {
+    if *workspace_tab != WorkbenchWorkspaceTab::Script {
+        return;
+    }
+    let Ok(gutter_ent) = q_gutter.single() else {
+        return;
+    };
+    let Ok(content_ent) = q_content.single() else {
+        return;
+    };
+    let vp_h = q_vp
+        .single()
+        .map(|c| c.size().y * c.inverse_scale_factor())
+        .unwrap_or(600.0);
+
+    let Some((_, entry)) = state.active_entry() else {
+        if state.content_dirty {
+            state.content_dirty = false;
+            commands.entity(gutter_ent).despawn_children();
+            commands.entity(content_ent).despawn_children();
+            let placeholder = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(24),
+                        top: px(24),
+                    }
+                    Pickable::IGNORE
+                    Children [
+                        Text("Select a script or .hson file on the left to start editing.")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(13.0),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(content_ent).add_child(placeholder);
+        }
+        return;
+    };
+
+    let range = visible_line_window(entry, vp_h);
+    let scroll_snap = (entry.scroll_x, entry.scroll_y);
+    if !state.content_dirty
+        && state.last_visible_range == range
+        && (state.last_scroll_snapshot.0 - scroll_snap.0).abs() < 0.25
+        && (state.last_scroll_snapshot.1 - scroll_snap.1).abs() < 0.25
+    {
+        return;
+    }
+
+    state.content_dirty = false;
+    state.last_visible_range = range;
+    state.last_scroll_snapshot = scroll_snap;
+    state.overlay_dirty = true;
+
+    let Some((_, entry)) = state.active_entry() else {
+        return;
+    };
+
+    commands.entity(gutter_ent).despawn_children();
+    commands.entity(content_ent).despawn_children();
+
+    let (first_line, end_line) = range;
+    let scroll_x = entry.scroll_x;
+    let scroll_y = entry.scroll_y;
+    let (active_line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+
+    // Map per-line worst diagnostic severity for gutter dots.
+    let mut line_diag_severity: HashMap<usize, Severity> = HashMap::new();
+    for diag in &entry.snapshot.diagnostics {
+        let (d_line, _) = entry.buffer.offset_to_line_col(diag.span.start);
+        line_diag_severity
+            .entry(d_line)
+            .and_modify(|s| {
+                if diag.severity == Severity::Error {
+                    *s = Severity::Error;
+                }
+            })
+            .or_insert(diag.severity);
+    }
+
+    let tokens = &entry.snapshot.highlights;
+    let preedit_str = entry.buffer.preedit.as_deref();
+    let cursor_byte = entry.buffer.cursor;
+    let mono_font_handle: Handle<Font> = asset_server.load(fonts::MONO);
+    #[cfg(not(target_arch = "wasm32"))]
+    let code_font_source = FontSource::List(vec![
+        FontSource::Handle(mono_font_handle.clone()),
+        FontSource::system_ui(),
+    ]);
+    #[cfg(target_arch = "wasm32")]
+    let code_font_source = FontSource::Handle(mono_font_handle.clone());
+
+    for line_idx in first_line..end_line {
+        let top_px = CODE_PAD_Y + line_idx as f32 * CODE_LINE_HEIGHT - scroll_y;
+        let is_active = line_idx == active_line;
+
+        // 1. Gutter row (line number + diagnostic dot)
+        let line_num_str = format!("{}", line_idx + 1);
+        let num_color = if is_active {
+            colors::TEXT_PRIMARY
+        } else {
+            colors::TEXT_MUTED
+        };
+        let diag_dot = line_diag_severity.get(&line_idx).copied();
+        let dot_color = match diag_dot {
+            Some(Severity::Error) => colors::ERROR_RED,
+            Some(Severity::Warning) => colors::PAUSE_AMBER,
+            None => Color::NONE,
+        };
+        let gutter_row = commands
+            .spawn_scene(bsn! {
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(top_px),
+                    width: px(CODE_GUTTER_WIDTH - 1.0),
+                    height: px(CODE_LINE_HEIGHT),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect::horizontal(px(6)),
+                }
+                Pickable::IGNORE
+                Children [
+                    Node {
+                        width: px(6),
+                        height: px(6),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    BackgroundColor({dot_color})
+                    Pickable::IGNORE
+                    --
+                    Text({line_num_str})
+                    TextLayout::no_wrap()
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(11.5),
+                    }
+                    TextColor({num_color})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(gutter_ent).add_child(gutter_row);
+
+        // 2. Syntax-highlighted code line (`Text` + colored `TextSpan`s)
+        let line_range = entry.buffer.line_range(line_idx);
+        let line_text = &entry.buffer.text()[line_range.clone()];
+        let segments = slice_highlights_for_line(line_range.start, line_range.end, tokens);
+
+        let line_root = commands
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(CODE_PAD_X - scroll_x),
+                    top: px(top_px + 2.0),
+                    height: px(CODE_LINE_HEIGHT),
+                    ..default()
+                },
+                Text::new(""),
+                TextLayout::no_wrap(),
+                TextFont {
+                    font: code_font_source.clone(),
+                    font_size: FontSize::Px(CODE_FONT_SIZE),
+                    ..default()
+                },
+                TextColor(colors::SYN_PLAIN),
+                Pickable::IGNORE,
+            ))
+            .id();
+
+        let preedit_rel = preedit_str.and_then(|p| {
+            (is_active && cursor_byte >= line_range.start && cursor_byte <= line_range.end)
+                .then_some((cursor_byte - line_range.start, p))
+        });
+
+        let mut spans: Vec<(String, Color)> = Vec::with_capacity(segments.len() + 2);
+        if segments.is_empty() {
+            if let Some((_, pre)) = preedit_rel {
+                spans.push((pre.to_string(), colors::SYN_INTERPOLATION));
+            }
+        } else {
+            let mut inserted_preedit = false;
+            for seg in segments {
+                let raw = &line_text[seg.start..seg.end];
+                let color = highlight_color(seg.kind);
+                if let Some((pre_off, pre)) = preedit_rel
+                    && !inserted_preedit
+                    && pre_off >= seg.start
+                    && pre_off <= seg.end
+                {
+                    let split = clamp_to_char_boundary(raw, pre_off - seg.start);
+                    if split > 0 {
+                        spans.push((expand_tabs(&raw[..split]), color));
+                    }
+                    spans.push((pre.to_string(), colors::SYN_INTERPOLATION));
+                    if split < raw.len() {
+                        spans.push((expand_tabs(&raw[split..]), color));
+                    }
+                    inserted_preedit = true;
+                } else {
+                    spans.push((expand_tabs(raw), color));
+                }
+            }
+            if let Some((_, pre)) = preedit_rel
+                && !inserted_preedit
+            {
+                spans.push((pre.to_string(), colors::SYN_INTERPOLATION));
+            }
+        }
+
+        for (chunk, col) in spans {
+            let span_ent = commands
+                .spawn((
+                    TextSpan::new(chunk),
+                    TextFont {
+                        font: code_font_source.clone(),
+                        font_size: FontSize::Px(CODE_FONT_SIZE),
+                        ..default()
+                    },
+                    TextColor(col),
+                    Pickable::IGNORE,
+                ))
+                .id();
+            commands.entity(line_root).add_child(span_ent);
+        }
+        commands.entity(content_ent).add_child(line_root);
+    }
+
+    redraw.write(RequestRedraw);
+}
+
+fn expand_tabs(s: &str) -> String {
+    if !s.contains('\t') {
+        s.to_string()
+    } else {
+        s.replace('\t', "    ")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active Line, Selection Rects, Diagnostic Underlines & Caret Positioning
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn update_code_editor_overlays(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    mut state: ResMut<ScriptEditorState>,
+    q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
+    q_overlay: Query<Entity, With<CodeEditorOverlayLayer>>,
+    mut q_caret: Query<&mut Node, (With<CodeEditorCaretNode>, Without<CodeEditorScrollbarThumb>)>,
+    mut q_thumb: Query<&mut Node, (With<CodeEditorScrollbarThumb>, Without<CodeEditorCaretNode>)>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
+) {
+    if *workspace_tab != WorkbenchWorkspaceTab::Script || !state.overlay_dirty {
+        return;
+    }
+    state.overlay_dirty = false;
+
+    let Ok(overlay_ent) = q_overlay.single() else {
+        return;
+    };
+    commands.entity(overlay_ent).despawn_children();
+
+    let Some((_, entry)) = state.active_entry() else {
+        if let Ok(mut caret) = q_caret.single_mut() {
+            caret.display = Display::None;
+        }
+        if let Ok(mut thumb) = q_thumb.single_mut() {
+            thumb.display = Display::None;
+        }
+        return;
+    };
+
+    let vp_h = q_vp
+        .single()
+        .map(|c| c.size().y * c.inverse_scale_factor())
+        .unwrap_or(600.0);
+    let (first_line, end_line) = visible_line_window(entry, vp_h);
+    let cell_w = state.cell_width;
+    let scroll_x = entry.scroll_x;
+    let scroll_y = entry.scroll_y;
+
+    let (cursor_line, cursor_vcol) = entry.buffer.offset_to_line_visual_col(entry.buffer.cursor);
+    let preedit_vcol = entry
+        .buffer
+        .preedit
+        .as_deref()
+        .map(visual_width_of)
+        .unwrap_or(0.0);
+
+    // 1. Active line background highlight
+    if cursor_line >= first_line && cursor_line < end_line {
+        let top_px = CODE_PAD_Y + cursor_line as f32 * CODE_LINE_HEIGHT - scroll_y;
+        let active_bar = commands
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(top_px),
+                    width: percent(100),
+                    height: px(CODE_LINE_HEIGHT),
+                    ..default()
+                },
+                BackgroundColor(colors::CODE_ACTIVE_LINE_BG),
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands.entity(overlay_ent).add_child(active_bar);
+    }
+
+    // 2. Selection range rectangles across all visible lines
+    if let Some(sel) = entry.buffer.selection_range() {
+        let (sel_start_line, _) = entry.buffer.offset_to_line_col(sel.start);
+        let (sel_end_line, _) = entry.buffer.offset_to_line_col(sel.end);
+        let draw_start = sel_start_line.max(first_line);
+        let draw_end = (sel_end_line + 1).min(end_line);
+        for line in draw_start..draw_end {
+            let line_r = entry.buffer.line_range(line);
+            let s_byte = sel.start.max(line_r.start).min(line_r.end);
+            let e_byte = sel.end.max(line_r.start).min(line_r.end);
+            let s_vcol = visual_width_of(&entry.buffer.text()[line_r.start..s_byte]);
+            let mut e_vcol = visual_width_of(&entry.buffer.text()[line_r.start..e_byte]);
+            // Show a small width on trailing newline when selection spans past line end.
+            if sel.end > line_r.end {
+                e_vcol += 0.7;
+            }
+            let w = ((e_vcol - s_vcol) * cell_w).max(2.0);
+            let left_px = CODE_PAD_X + s_vcol * cell_w - scroll_x;
+            let top_px = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT - scroll_y;
+            let sel_rect = commands
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(left_px),
+                        top: px(top_px),
+                        width: px(w),
+                        height: px(CODE_LINE_HEIGHT),
+                        border_radius: BorderRadius::all(px(2)),
+                        ..default()
+                    },
+                    BackgroundColor(colors::CODE_SELECTION_BG),
+                    Pickable::IGNORE,
+                ))
+                .id();
+            commands.entity(overlay_ent).add_child(sel_rect);
+        }
+    }
+
+    // 3. Diagnostic underlines on visible lines
+    for diag in &entry.snapshot.diagnostics {
+        let (d_line, _) = entry.buffer.offset_to_line_col(diag.span.start);
+        if d_line < first_line || d_line >= end_line {
+            continue;
+        }
+        let line_r = entry.buffer.line_range(d_line);
+        let s_byte = clamp_to_char_boundary(
+            entry.buffer.text(),
+            diag.span.start.max(line_r.start).min(line_r.end),
+        );
+        let e_byte = clamp_to_char_boundary(
+            entry.buffer.text(),
+            diag.span.end.max(s_byte).min(line_r.end),
+        );
+        let s_vcol = visual_width_of(&entry.buffer.text()[line_r.start..s_byte]);
+        let e_vcol = visual_width_of(&entry.buffer.text()[line_r.start..e_byte]);
+        let w = ((e_vcol - s_vcol) * cell_w).max(cell_w);
+        let left_px = CODE_PAD_X + s_vcol * cell_w - scroll_x;
+        let top_px = CODE_PAD_Y + (d_line as f32 + 1.0) * CODE_LINE_HEIGHT - 2.5 - scroll_y;
+        let col = match diag.severity {
+            Severity::Error => colors::ERROR_RED,
+            Severity::Warning => colors::PAUSE_AMBER,
+        };
+        let underline = commands
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(left_px),
+                    top: px(top_px),
+                    width: px(w),
+                    height: px(2.0),
+                    ..default()
+                },
+                BackgroundColor(col),
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands.entity(overlay_ent).add_child(underline);
+    }
+
+    // 4. IME Preedit underline
+    if preedit_vcol > 0.0 {
+        let left_px = CODE_PAD_X + cursor_vcol * cell_w - scroll_x;
+        let top_px = CODE_PAD_Y + (cursor_line as f32 + 1.0) * CODE_LINE_HEIGHT - 2.0 - scroll_y;
+        let pre_line = commands
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(left_px),
+                    top: px(top_px),
+                    width: px(preedit_vcol * cell_w),
+                    height: px(1.5),
+                    ..default()
+                },
+                BackgroundColor(colors::SYN_INTERPOLATION),
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands.entity(overlay_ent).add_child(pre_line);
+    }
+
+    // 5. Caret position
+    if let Ok(mut caret) = q_caret.single_mut() {
+        if state.last_focus_active && state.caret_visible {
+            let caret_x = CODE_PAD_X + (cursor_vcol + preedit_vcol) * cell_w - scroll_x;
+            let caret_y = CODE_PAD_Y + cursor_line as f32 * CODE_LINE_HEIGHT + 1.0 - scroll_y;
+            caret.left = px(caret_x);
+            caret.top = px(caret_y);
+            caret.display = if caret_y + CODE_LINE_HEIGHT >= 0.0 && caret_y <= vp_h {
+                Display::Flex
+            } else {
+                Display::None
+            };
+        } else {
+            caret.display = Display::None;
+        }
+    }
+
+    // 6. Vertical scrollbar thumb geometry
+    if let Ok(mut thumb) = q_thumb.single_mut() {
+        let total_h = entry.buffer.line_count() as f32 * CODE_LINE_HEIGHT + CODE_PAD_Y * 2.0;
+        let track_h = (vp_h - 4.0).max(24.0);
+        if total_h > vp_h + 4.0 {
+            let ratio = (vp_h / total_h).clamp(0.06, 1.0);
+            let thumb_h = (track_h * ratio).max(24.0);
+            let max_scroll = (total_h - vp_h).max(1.0);
+            let scroll_frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+            thumb.height = px(thumb_h);
+            thumb.top = px(scroll_frac * (track_h - thumb_h));
+            thumb.display = Display::Flex;
+        } else {
+            thumb.display = Display::None;
+        }
+    }
+    redraw.write(RequestRedraw);
+}
+
+// ---------------------------------------------------------------------------
+// LSP Autocomplete Popup Renderer
+// ---------------------------------------------------------------------------
+
+fn completion_kind_badge(kind: CompletionKind) -> (&'static str, Color) {
+    match kind {
+        CompletionKind::Function => ("fn", colors::SYN_FUNCTION),
+        CompletionKind::Variable => ("var", colors::SYN_VARIABLE),
+        CompletionKind::Type => ("typ", colors::SYN_TYPE),
+        CompletionKind::Module => ("mod", colors::SYN_MODULE),
+        CompletionKind::Keyword => ("kw", colors::SYN_KEYWORD),
+        CompletionKind::Field => ("fld", colors::SYN_PROPERTY),
+    }
+}
+
+fn rebuild_code_completion_popup(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    mut state: ResMut<ScriptEditorState>,
+    q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
+    mut q_popup: Query<(Entity, &mut Node), With<CodeEditorCompletionPopup>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
+) {
+    if !state.completion_dirty {
+        return;
+    }
+    state.completion_dirty = false;
+
+    let Ok((popup_ent, mut popup_node)) = q_popup.single_mut() else {
+        return;
+    };
+    commands.entity(popup_ent).despawn_children();
+
+    if *workspace_tab != WorkbenchWorkspaceTab::Script
+        || !state.completion.open
+        || state.completion.items.is_empty()
+    {
+        popup_node.display = Display::None;
+        return;
+    }
+
+    let Some((_, entry)) = state.active_entry() else {
+        popup_node.display = Display::None;
+        return;
+    };
+
+    let (vp_w, vp_h) = q_vp
+        .single()
+        .map(|c| {
+            let inv = c.inverse_scale_factor();
+            (c.size().x * inv, c.size().y * inv)
+        })
+        .unwrap_or((800.0, 500.0));
+
+    let (line, vcol) = entry.buffer.offset_to_line_visual_col(entry.buffer.cursor);
+    let caret_x = CODE_GUTTER_WIDTH + CODE_PAD_X + vcol * state.cell_width - entry.scroll_x;
+    let caret_y = CODE_PAD_Y + (line as f32 + 1.0) * CODE_LINE_HEIGHT - entry.scroll_y;
+    let visible_count = state.completion.items.len().min(MAX_AUTOCOMPLETE_VISIBLE);
+    let est_h = visible_count as f32 * 23.0 + 8.0;
+
+    let left_px = caret_x.clamp(CODE_GUTTER_WIDTH + 4.0, (CODE_GUTTER_WIDTH + vp_w - 300.0).max(CODE_GUTTER_WIDTH + 4.0));
+    let top_px = if caret_y + est_h > vp_h && caret_y - CODE_LINE_HEIGHT - est_h > 4.0 {
+        caret_y - CODE_LINE_HEIGHT - est_h
+    } else {
+        caret_y.clamp(4.0, (vp_h - est_h).max(4.0))
+    };
+
+    popup_node.left = px(left_px);
+    popup_node.top = px(top_px);
+    popup_node.display = Display::Flex;
+
+    let total = state.completion.items.len();
+    let sel = state.completion.selected.min(total.saturating_sub(1));
+    let start = if sel >= MAX_AUTOCOMPLETE_VISIBLE {
+        sel + 1 - MAX_AUTOCOMPLETE_VISIBLE
+    } else {
+        0
+    };
+    let end = (start + MAX_AUTOCOMPLETE_VISIBLE).min(total);
+
+    for idx in start..end {
+        let item = &state.completion.items[idx];
+        let is_selected = idx == sel;
+        let (badge, badge_col) = completion_kind_badge(item.kind);
+        let bg = if is_selected {
+            colors::ROW_SELECTED_BG
+        } else {
+            Color::NONE
+        };
+        let label = item.label.clone();
+        let detail = if item.detail.len() > 36 {
+            format!("{}…", &item.detail[..clamp_to_char_boundary(&item.detail, 35)])
+        } else {
+            item.detail.clone()
+        };
+        let row = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    height: px(22),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect::horizontal(px(6)),
+                    column_gap: px(8),
+                    border_radius: BorderRadius::all(px(3)),
+                }
+                CodeEditorCompletionRow(idx)
+                BackgroundColor({bg})
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_completion_row_press)
+                Children [
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(6),
+                    }
+                    Pickable::IGNORE
+                    Children [
+                        Text({badge.to_string()})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(10.0),
+                        }
+                        TextColor({badge_col})
+                        Pickable::IGNORE
+                        --
+                        Text({label})
+                        TextLayout::no_wrap()
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(11.5),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    Text({detail})
+                    TextLayout::no_wrap()
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(popup_ent).add_child(row);
+    }
+    redraw.write(RequestRedraw);
+}
+
+// ---------------------------------------------------------------------------
+// Status Bar & Diagnostic Pill Sync
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::type_complexity)]
+fn sync_code_editor_status_bar(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    state: Res<ScriptEditorState>,
+    mut q_left: Query<
+        (&mut Text, &mut TextColor),
+        (
+            With<CodeEditorStatusLeft>,
+            Without<CodeEditorStatusRight>,
+            Without<CodeEditorDiagPillText>,
+        ),
+    >,
+    mut q_right: Query<
+        &mut Text,
+        (
+            With<CodeEditorStatusRight>,
+            Without<CodeEditorStatusLeft>,
+            Without<CodeEditorDiagPillText>,
+        ),
+    >,
+    mut q_pill: Query<
+        (&mut Text, &mut TextColor),
+        (
+            With<CodeEditorDiagPillText>,
+            Without<CodeEditorStatusLeft>,
+            Without<CodeEditorStatusRight>,
+        ),
+    >,
+) {
+    if *workspace_tab != WorkbenchWorkspaceTab::Script {
+        return;
+    }
+
+    let Some((path, entry)) = state.active_entry() else {
+        if let Ok((mut t, mut c)) = q_left.single_mut() {
+            let msg = "Select a file from the left explorer";
+            if t.0 != msg {
+                t.0 = msg.to_string();
+                c.0 = colors::TEXT_MUTED;
+            }
+        }
+        return;
+    };
+
+    let (line, col) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+    let line_diag: Option<&Diagnostic> = entry.snapshot.diagnostics.iter().find(|d| {
+        let (dl, _) = entry.buffer.offset_to_line_col(d.span.start);
+        dl == line
+    });
+
+    if let Ok((mut left_text, mut left_col)) = q_left.single_mut() {
+        let (desired, desired_col) = if let Some(diag) = line_diag {
+            let prefix = match diag.severity {
+                Severity::Error => "Error",
+                Severity::Warning => "Warn",
+            };
+            let col = match diag.severity {
+                Severity::Error => colors::ERROR_RED,
+                Severity::Warning => colors::PAUSE_AMBER,
+            };
+            (format!("{prefix}: {}", diag.message), col)
+        } else {
+            let lang = match entry.kind {
+                DocumentKind::Hks => "HKS",
+                DocumentKind::Hson => "HSON",
+            };
+            (format!("{path}   [{lang}]"), colors::TEXT_MUTED)
+        };
+        if left_text.0 != desired {
+            left_text.0 = desired;
+        }
+        if left_col.0 != desired_col {
+            left_col.0 = desired_col;
+        }
+    }
+
+    if let Ok(mut right_text) = q_right.single_mut() {
+        let sel_info = entry
+            .buffer
+            .selected_text()
+            .map(|s| format!(" ({} selected)", s.chars().count()))
+            .unwrap_or_default();
+        let desired = format!("Ln {}, Col {}{}   Spaces: 4   UTF-8", line + 1, col + 1, sel_info);
+        if right_text.0 != desired {
+            right_text.0 = desired;
+        }
+    }
+
+    if let Ok((mut pill_text, mut pill_col)) = q_pill.single_mut() {
+        let errs = entry
+            .snapshot
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count();
+        let warns = entry
+            .snapshot
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .count();
+        let (desired, col) = if errs > 0 && warns > 0 {
+            (format!("{errs} err · {warns} warn"), colors::ERROR_RED)
+        } else if errs > 0 {
+            (format!("{errs} err"), colors::ERROR_RED)
+        } else if warns > 0 {
+            (format!("{warns} warn"), colors::PAUSE_AMBER)
+        } else {
+            ("OK".to_string(), colors::PLAY_GREEN)
+        };
+        if pill_text.0 != desired {
+            pill_text.0 = desired;
+        }
+        if pill_col.0 != col {
+            pill_col.0 = col;
+        }
+    }
+}
+
+fn parent_folder(rel_path: &str) -> Option<String> {
+    let idx = rel_path.rfind('/')?;
+    (idx > 0).then(|| rel_path[..idx].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_completion_catalog_includes_story_ui_and_fluent_methods() {
+        let symbols = build_host_completion_symbols();
+        let names: BTreeSet<&str> = symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains("char"), "missing char constructor");
+        assert!(names.contains("char.pose"), "missing char.pose fluent method");
+        assert!(names.contains("char.at"), "missing char.at fluent method");
+        assert!(names.contains("bg"), "missing bg constructor");
+        assert!(names.contains("Column"), "missing UI Column");
+        assert!(names.contains("story.goto"), "missing story.goto");
+    }
+
+    #[test]
+    fn canonical_module_name_normalizes_hyphens_and_scripts_prefix() {
+        assert_eq!(
+            canonical_module_name("scripts/ch01/b101-end.hks").as_deref(),
+            Some("ch01.b101_end")
+        );
+        assert_eq!(
+            canonical_module_name("ui/load-grid.hks").as_deref(),
+            Some("ui.load_grid")
+        );
+        assert_eq!(canonical_module_name("project.hson"), None);
+    }
+
+    #[test]
+    fn lsp_service_completes_fluent_methods_using_editor_host_catalog() {
+        let mut svc = LanguageService::new();
+        svc.set_host_symbols(build_host_completion_symbols());
+        let src = "char(\"hero\").po";
+        svc.open_or_update("scripts/entry.hks", DocumentKind::Hks, src);
+        let items = svc.complete("scripts/entry.hks", src.len());
+        assert!(items.iter().any(|i| i.label == "pose"));
+    }
+
+    #[test]
+    fn end_to_end_edit_completion_accept_highlight_and_format_syncs_to_project() {
+        let mut project = EditorProject::load_embedded_demo();
+        let entry_path = project
+            .documents
+            .keys()
+            .next()
+            .cloned()
+            .expect("demo has at least one script");
+
+        let mut state = ScriptEditorState::default();
+        state.service.set_host_symbols(build_host_completion_symbols());
+        state.host_symbols_loaded = true;
+        state.open_file(&project, &entry_path, None);
+
+        // Replace buffer with an incomplete fluent chain, trigger LSP completion, and accept `pose`.
+        if let Some((_, entry)) = state.active_entry_mut() {
+            entry.buffer.replace_all_text("fn demo() {\nchar(\"hero\").po", false);
+            let end = entry.buffer.text().len();
+            entry.buffer.set_cursor(end, false);
+        }
+        after_buffer_mutated(&mut state, &mut project, true, false);
+        assert!(state.completion.open, "completion popup should open on `po`");
+        let pose_idx = state
+            .completion
+            .items
+            .iter()
+            .position(|i| i.label == "pose")
+            .expect("`pose` candidate present");
+        state.completion.selected = pose_idx;
+        assert!(accept_selected_completion(&mut state, &mut project));
+
+        let text_after = state.active_entry().unwrap().1.buffer.text().to_string();
+        assert_eq!(text_after, "fn demo() {\nchar(\"hero\").pose");
+        assert_eq!(project.documents[&entry_path].source, text_after);
+        assert!(project.documents[&entry_path].dirty);
+
+        // Typing inside a string literal should NOT auto-open code completion.
+        if let Some((_, entry)) = state.active_entry_mut() {
+            entry.buffer.insert_text("(\"smile");
+        }
+        after_buffer_mutated(&mut state, &mut project, true, false);
+        assert!(
+            !state.completion.open,
+            "typing inside a string literal should not auto-trigger code completion"
+        );
+
+        // Closing the string + paren should also keep completion closed.
+        if let Some((_, entry)) = state.active_entry_mut() {
+            entry.buffer.insert_text("\")\n}");
+        }
+        after_buffer_mutated(&mut state, &mut project, false, false);
+        assert!(!state.completion.open);
+        format_active_code_buffer(&mut state, &mut project);
+
+        let (_, entry) = state.active_entry().unwrap();
+        assert!(entry.snapshot.diagnostics.is_empty());
+        assert!(entry.buffer.text().contains("    char(\"hero\").pose(\"smile\")"));
+        assert!(entry.snapshot.highlights.iter().any(|t| t.kind == HighlightKind::Keyword));
+        assert!(entry.snapshot.highlights.iter().any(|t| t.kind == HighlightKind::Method));
+        assert!(entry.snapshot.highlights.iter().any(|t| t.kind == HighlightKind::String));
+    }
+}

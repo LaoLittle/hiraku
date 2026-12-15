@@ -71,6 +71,30 @@ pub mod colors {
     pub const CMD_AWAIT: Color = Color::srgb(0.36, 0.84, 0.76);
     pub const CMD_ACTION: Color = Color::srgb(0.56, 0.78, 0.96);
     pub const CMD_DECLARATION: Color = Color::srgb(0.56, 0.60, 0.68);
+
+    // Code Editor syntax highlighting palette (refined dark IDE colors)
+    pub const CODE_BG: Color = Color::srgb(0.098, 0.103, 0.114);
+    pub const CODE_GUTTER_BG: Color = Color::srgb(0.088, 0.092, 0.102);
+    pub const CODE_ACTIVE_LINE_BG: Color = Color::srgba(0.24, 0.30, 0.42, 0.22);
+    pub const CODE_SELECTION_BG: Color = Color::srgba(0.24, 0.49, 0.84, 0.42);
+    pub const CODE_CARET: Color = Color::srgb(0.86, 0.92, 1.0);
+    pub const SYN_PLAIN: Color = Color::srgb(0.86, 0.88, 0.92);
+    pub const SYN_KEYWORD: Color = Color::srgb(0.78, 0.56, 0.92);
+    pub const SYN_TYPE: Color = Color::srgb(0.36, 0.80, 0.74);
+    pub const SYN_FUNCTION: Color = Color::srgb(0.45, 0.74, 0.98);
+    pub const SYN_METHOD: Color = Color::srgb(0.50, 0.82, 0.98);
+    pub const SYN_VARIABLE: Color = Color::srgb(0.88, 0.90, 0.94);
+    pub const SYN_PROPERTY: Color = Color::srgb(0.64, 0.84, 0.96);
+    pub const SYN_MODULE: Color = Color::srgb(0.44, 0.84, 0.66);
+    pub const SYN_STRING: Color = Color::srgb(0.85, 0.64, 0.48);
+    pub const SYN_INTERPOLATION: Color = Color::srgb(0.95, 0.78, 0.44);
+    pub const SYN_NUMBER: Color = Color::srgb(0.72, 0.84, 0.60);
+    pub const SYN_DURATION: Color = Color::srgb(0.84, 0.76, 0.48);
+    pub const SYN_BOOLEAN: Color = Color::srgb(0.86, 0.58, 0.44);
+    pub const SYN_COMMENT: Color = Color::srgb(0.46, 0.50, 0.56);
+    pub const SYN_OPERATOR: Color = Color::srgb(0.74, 0.78, 0.84);
+    pub const SYN_PUNCTUATION: Color = Color::srgb(0.62, 0.66, 0.72);
+    pub const SYN_ERROR: Color = Color::srgb(0.96, 0.42, 0.42);
 }
 
 pub fn command_accent(kind: CommandKind) -> Color {

@@ -2,7 +2,14 @@
 //! Open document buffers are authoritative; the server never writes project files.
 pub mod analysis;
 pub mod completion;
+pub mod highlight;
 pub mod semantic;
+pub mod service;
+
+pub use analysis::{Analysis, Diagnostic, Severity};
+pub use completion::{CompletionItem, CompletionKind, CompletionSymbol};
+pub use highlight::{HighlightKind, HighlightToken};
+pub use service::{DocumentKind, DocumentSnapshot, DocumentSymbol, FoldingRange, LanguageService, SymbolKind};
 use hiraku_script::{
     Stmt,
     cst::{SyntaxKind, SyntaxTree, statement_span},
@@ -11,7 +18,9 @@ use hiraku_script::{
     span::Span,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io};
+use std::collections::BTreeMap;
+#[cfg(feature = "stdio")]
+use std::io;
 
 struct Document {
     version: i64,
@@ -291,6 +300,7 @@ impl Server {
 
 /// The transport owns framing and IO threads; the document service owns state.
 /// Responses to server-initiated requests can be handled here when added.
+#[cfg(feature = "stdio")]
 pub fn serve_connection(connection: lsp_server::Connection) -> io::Result<()> {
     let mut server = Server::default();
     for message in &connection.receiver {
@@ -319,6 +329,7 @@ pub fn serve_connection(connection: lsp_server::Connection) -> io::Result<()> {
 }
 
 /// Stdio is provided by lsp-server, not a second framing implementation.
+#[cfg(feature = "stdio")]
 pub fn serve_stdio() -> io::Result<()> {
     let (connection, threads) = lsp_server::Connection::stdio();
     let result = serve_connection(connection);

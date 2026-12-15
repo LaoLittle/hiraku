@@ -38,6 +38,7 @@ use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard, WorkbenchWork
 use crate::model::EditorProject;
 use crate::theme::colors;
 use crate::ui::file_dialog::{FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest};
+use crate::ui::script_editor::{CodeEditorSurface, ScriptEditorState};
 use crate::ui::start_screen::{AppViewMode, OpenProjectRequest, ReturnToHubRequest};
 use crate::ui::viewport::{ViewportPlaybackState, ViewportSeekFreezeState};
 use crate::ui::window_chrome::{
@@ -886,6 +887,35 @@ pub fn toolbar_scene() -> impl Scene {
                         TextColor({colors::TEXT_MUTED})
                         Pickable::IGNORE
                     ]
+                    --
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        padding: UiRect::axes(px(10), px(3)),
+                        column_gap: px(5),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    WorkspaceTabButton(WorkbenchWorkspaceTab::Script)
+                    BackgroundColor({Color::NONE})
+                    BorderColor::all(Color::NONE)
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    Tooltip("Script Code Editor (Cmd+4)")
+                    on(on_workspace_tab_pressed)
+                    Children [
+                        @{icons::icon(Icon::Code, 12.5, colors::TEXT_MUTED)}
+                        WorkspaceTabLabel(WorkbenchWorkspaceTab::Script)
+                        --
+                        Text("Script")
+                        WorkspaceTabLabel(WorkbenchWorkspaceTab::Script)
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        Pickable::IGNORE
+                    ]
                 ]
                 --
                 @FeathersTextInputContainer
@@ -1247,8 +1277,15 @@ fn on_save_clicked(
     _: On<Activate>,
     layout: Res<EditorLayoutState>,
     mut project: ResMut<EditorProject>,
+    mut script_editor: Option<ResMut<ScriptEditorState>>,
 ) {
     if let Err(err) = project.save_all_dirty() {
+        project.log_error(err);
+        project.bump();
+    }
+    if let Some(se) = script_editor.as_deref_mut()
+        && let Err(err) = se.save_dirty_hson_buffers(&mut project)
+    {
         project.log_error(err);
         project.bump();
     }
@@ -1953,10 +1990,12 @@ fn handle_editor_shortcuts(
     keys: Res<ButtonInput<KeyCode>>,
     focus: Res<InputFocus>,
     editable: Query<(), With<EditableText>>,
+    code_surface: Query<(), With<CodeEditorSurface>>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     layout: Res<EditorLayoutState>,
     mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
     mut project: ResMut<EditorProject>,
+    mut script_editor: Option<ResMut<ScriptEditorState>>,
     mut preview_req: MessageWriter<PreviewLaunchRequest>,
 ) {
     if *view_mode != AppViewMode::Workbench {
@@ -1972,6 +2011,12 @@ fn handle_editor_shortcuts(
 
     if cmd && keys.just_pressed(KeyCode::KeyS) {
         if let Err(err) = project.save_all_dirty() {
+            project.log_error(err);
+            project.bump();
+        }
+        if let Some(se) = script_editor.as_deref_mut()
+            && let Err(err) = se.save_dirty_hson_buffers(&mut project)
+        {
             project.log_error(err);
             project.bump();
         }
@@ -2006,21 +2051,30 @@ fn handle_editor_shortcuts(
         return;
     }
 
-    // Don't hijack editing shortcuts while typing inside a FeathersTextInput.
-    if focus.get().is_some_and(|e| editable.contains(e)) {
-        return;
+    let in_feathers_input = focus.get().is_some_and(|e| editable.contains(e));
+    let in_code_editor = focus.get().is_some_and(|e| code_surface.contains(e));
+
+    if !in_feathers_input && cmd && !shift {
+        if keys.just_pressed(KeyCode::Digit1) {
+            *workspace_tab = WorkbenchWorkspaceTab::Story;
+            return;
+        }
+        if keys.just_pressed(KeyCode::Digit2) {
+            *workspace_tab = WorkbenchWorkspaceTab::Characters;
+            return;
+        }
+        if keys.just_pressed(KeyCode::Digit3) {
+            *workspace_tab = WorkbenchWorkspaceTab::Ui;
+            return;
+        }
+        if keys.just_pressed(KeyCode::Digit4) {
+            *workspace_tab = WorkbenchWorkspaceTab::Script;
+            return;
+        }
     }
 
-    if cmd && keys.just_pressed(KeyCode::Digit1) {
-        *workspace_tab = WorkbenchWorkspaceTab::Story;
-        return;
-    }
-    if cmd && keys.just_pressed(KeyCode::Digit2) {
-        *workspace_tab = WorkbenchWorkspaceTab::Characters;
-        return;
-    }
-    if cmd && keys.just_pressed(KeyCode::Digit3) {
-        *workspace_tab = WorkbenchWorkspaceTab::Ui;
+    // Don't hijack editing shortcuts while typing inside a FeathersTextInput or CodeEditorSurface.
+    if in_feathers_input || in_code_editor {
         return;
     }
 
@@ -2112,6 +2166,7 @@ fn sync_runtime_feedback(
 
 fn sync_toolbar_labels(
     project: Res<EditorProject>,
+    script_editor: Option<Res<ScriptEditorState>>,
     playback: Res<ViewportPlaybackState>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     mut q_title: Query<
@@ -2143,7 +2198,10 @@ fn sync_toolbar_labels(
     >,
     mut q_tab_labels: Query<(&WorkspaceTabLabel, &mut TextColor)>,
 ) {
-    let dirty = project.has_unsaved_changes();
+    let dirty = project.has_unsaved_changes()
+        || script_editor
+            .as_deref()
+            .is_some_and(ScriptEditorState::has_dirty_hson_buffers);
     if let Ok(mut text) = q_title.single_mut() {
         let suffix = if dirty { " *" } else { "" };
         let desired = format!("{}{suffix}", project.name);

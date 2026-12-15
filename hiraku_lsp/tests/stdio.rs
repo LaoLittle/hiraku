@@ -1,3 +1,4 @@
+#![cfg(feature = "stdio")]
 use serde_json::json;
 use std::{
     io::Cursor,

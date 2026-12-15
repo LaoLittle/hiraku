@@ -50,6 +50,10 @@ version = "0.2.0"
 path = "hiraku_hdp"
 version = "0.2.0"
 
+[workspace.dependencies.hiraku-lsp]
+path = "hiraku_lsp"
+version = "0.2.0"
+
 [workspace.dependencies.hiraku-codec]
 package = "wcodecs"
 git = "https://github.com/LaoLittle/wcodecs"

@@ -20,6 +20,7 @@ bevy = { version = "0.20", features = [
 ] }
 hiraku-engine.workspace = true
 hiraku-hdp.workspace = true
+hiraku-lsp = { workspace = true, default-features = false }
 hiraku-script.workspace = true
 hiraku-ui.workspace = true
 hiraku-video.workspace = true

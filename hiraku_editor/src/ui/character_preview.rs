@@ -1894,9 +1894,9 @@ fn consume_preview_requests(
             PreviewRequest::Toggle => {
                 *workspace_tab = match *workspace_tab {
                     WorkbenchWorkspaceTab::Characters => WorkbenchWorkspaceTab::Story,
-                    WorkbenchWorkspaceTab::Story | WorkbenchWorkspaceTab::Ui => {
-                        WorkbenchWorkspaceTab::Characters
-                    }
+                    WorkbenchWorkspaceTab::Story
+                    | WorkbenchWorkspaceTab::Ui
+                    | WorkbenchWorkspaceTab::Script => WorkbenchWorkspaceTab::Characters,
                 };
                 if *workspace_tab == WorkbenchWorkspaceTab::Characters {
                     state.ui_dirty = true;
@@ -1937,7 +1937,7 @@ fn consume_preview_requests(
 fn handle_preview_shortcuts(
     keys: Res<ButtonInput<KeyCode>>,
     focus: Res<InputFocus>,
-    editable: Query<(), With<EditableText>>,
+    editable: Query<(), Or<(With<EditableText>, With<crate::ui::script_editor::CodeEditorSurface>)>>,
     mut state: ResMut<CharacterPreviewState>,
 ) {
     if !state.texture_lightbox_open {

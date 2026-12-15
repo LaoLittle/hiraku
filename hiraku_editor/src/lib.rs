@@ -46,6 +46,7 @@ use crate::ui::{
     node_graph::StoryGraphPlugin,
     project_settings_panel::ProjectSettingsPanelPlugin,
     quick_jump::QuickJumpPlugin,
+    script_editor::ScriptEditorPlugin,
     start_screen::{AppViewMode, HubState, StartScreenPlugin},
     toolbar::ToolbarPlugin,
     viewport::{ViewportPlaybackState, ViewportPlugin},
@@ -244,7 +245,7 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
         StoryGraphPlugin,
         InspectorPlugin,
     ))
-    .add_plugins((MultiWindowPlugin, ProjectSettingsPanelPlugin))
+    .add_plugins((ScriptEditorPlugin, MultiWindowPlugin, ProjectSettingsPanelPlugin))
     .insert_resource(initial_layout)
     .insert_resource(ViewportPlaybackState {
         paused: initial_paused,

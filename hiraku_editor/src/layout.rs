@@ -47,7 +47,7 @@ use crate::ui::{
         DetachPanelButton, DetachablePanel, DetachedTabPlaceholder, MultiWindowManager,
         PanelWindowQuery, on_dock_panel_clicked,
     },
-    node_graph, project_settings_panel, quick_jump,
+    node_graph, project_settings_panel, quick_jump, script_editor,
     start_screen::{self, AppViewMode, HubRootNode, ReturnToHubRequest},
     toolbar, ui_editor, viewport,
 };
@@ -65,6 +65,7 @@ pub enum WorkbenchWorkspaceTab {
     Story,
     Characters,
     Ui,
+    Script,
 }
 
 /// Resizable split pane geometry and layout presets.
@@ -113,6 +114,9 @@ pub struct WorkbenchCharactersBody;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct WorkbenchUiBody;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct WorkbenchScriptBody;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct LeftColumnPane;
@@ -732,6 +736,24 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                     )
                 ]
                 --
+                // Full-window Script Code Editor workspace tab (visible when WorkbenchWorkspaceTab::Script)
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_height: px(0),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Stretch,
+                    padding: UiRect::all(px(6)),
+                    overflow: Overflow::clip(),
+                }
+                WorkbenchScriptBody
+                BackgroundColor({colors::WORKSPACE_BG})
+                Children [
+                    @script_editor::script_workspace_scene()
+                ]
+                --
                 @log_window::status_bar_scene()
                 --
                 @character_preview::texture_preview_lightbox_scene()
@@ -1146,6 +1168,7 @@ fn apply_layout_dimensions(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn sync_workspace_tab_visibility(
     view_mode: Res<AppViewMode>,
     mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
@@ -1155,6 +1178,7 @@ fn sync_workspace_tab_visibility(
             With<WorkbenchStoryBody>,
             Without<WorkbenchCharactersBody>,
             Without<WorkbenchUiBody>,
+            Without<WorkbenchScriptBody>,
         ),
     >,
     mut q_chars: Query<
@@ -1163,6 +1187,7 @@ fn sync_workspace_tab_visibility(
             With<WorkbenchCharactersBody>,
             Without<WorkbenchStoryBody>,
             Without<WorkbenchUiBody>,
+            Without<WorkbenchScriptBody>,
         ),
     >,
     mut q_ui: Query<
@@ -1171,6 +1196,16 @@ fn sync_workspace_tab_visibility(
             With<WorkbenchUiBody>,
             Without<WorkbenchStoryBody>,
             Without<WorkbenchCharactersBody>,
+            Without<WorkbenchScriptBody>,
+        ),
+    >,
+    mut q_script: Query<
+        &mut Node,
+        (
+            With<WorkbenchScriptBody>,
+            Without<WorkbenchStoryBody>,
+            Without<WorkbenchCharactersBody>,
+            Without<WorkbenchUiBody>,
         ),
     >,
 ) {
@@ -1192,6 +1227,11 @@ fn sync_workspace_tab_visibility(
     } else {
         Display::None
     };
+    let script_disp = if *workspace_tab == WorkbenchWorkspaceTab::Script {
+        Display::Flex
+    } else {
+        Display::None
+    };
     if let Ok(mut node) = q_story.single_mut()
         && node.display != story_disp
     {
@@ -1206,6 +1246,11 @@ fn sync_workspace_tab_visibility(
         && node.display != ui_disp
     {
         node.display = ui_disp;
+    }
+    if let Ok(mut node) = q_script.single_mut()
+        && node.display != script_disp
+    {
+        node.display = script_disp;
     }
 }
 

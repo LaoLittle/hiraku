@@ -459,17 +459,36 @@ fn drive_automation_beats(world: &mut World) {
                 select_all,
                 backspace,
             } => {
-                if let Some(focused) = world.resource::<InputFocus>().get()
-                    && let Some(mut editable) = world.get_mut::<EditableText>(focused)
-                {
-                    if clear || select_all {
-                        editable.queue_edit(TextEdit::SelectAll);
-                    }
-                    if backspace {
-                        editable.queue_edit(TextEdit::Backspace);
-                    }
-                    if let Some(s) = text {
-                        editable.queue_edit(TextEdit::Insert(s.into()));
+                if let Some(focused) = world.resource::<InputFocus>().get() {
+                    if let Some(mut editable) = world.get_mut::<EditableText>(focused) {
+                        if clear || select_all {
+                            editable.queue_edit(TextEdit::SelectAll);
+                        }
+                        if backspace {
+                            editable.queue_edit(TextEdit::Backspace);
+                        }
+                        if let Some(s) = text {
+                            editable.queue_edit(TextEdit::Insert(s.into()));
+                        }
+                    } else if world
+                        .get::<crate::ui::script_editor::CodeEditorSurface>(focused)
+                        .is_some()
+                    {
+                        if let Some(s) = text {
+                            for ch in s.chars() {
+                                let ch_s = ch.to_string();
+                                world.write_message(KeyboardInput {
+                                    key_code: KeyCode::Unidentified(
+                                        bevy::input::keyboard::NativeKeyCode::Unidentified,
+                                    ),
+                                    logical_key: Key::Character(ch_s.clone().into()),
+                                    state: ButtonState::Pressed,
+                                    text: Some(ch_s.into()),
+                                    repeat: false,
+                                    window: win_ent,
+                                });
+                            }
+                        }
                     }
                 }
             }

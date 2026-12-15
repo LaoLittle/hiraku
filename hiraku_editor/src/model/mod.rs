@@ -1,6 +1,7 @@
 pub mod asset_import;
 pub mod async_tasks;
 pub mod character_doc;
+pub mod code_buffer;
 pub mod command_list;
 pub mod condition_expr;
 pub mod graph;

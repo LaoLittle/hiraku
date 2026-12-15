@@ -355,6 +355,14 @@ fn qualifier(tree: &SyntaxTree, tokens: &[&SyntaxToken], before: usize) -> Optio
     if i == 0 || tokens[i - 1].kind != TokenKind::Dot {
         return None;
     }
+    // Check for fluent call chain ending right before the dot:
+    // e.g. `char("hero").` or `char("hero").pose("smile").` or `audio.playBgm("x").`
+    if i >= 2 && tokens[i - 2].kind == TokenKind::CloseParen {
+        if let Some(root_call) = fluent_chain_root(tree, tokens, i - 2) {
+            return Some(root_call);
+        }
+        return Some(String::new());
+    }
     let mut segments = Vec::new();
     loop {
         i -= 1; // dot
@@ -369,6 +377,65 @@ fn qualifier(tree: &SyntaxTree, tokens: &[&SyntaxToken], before: usize) -> Optio
     }
     segments.reverse();
     Some(segments.join("."))
+}
+
+/// Walks backwards from a closing `)` across any fluent `.method(...)` chain to find the
+/// originating constructor/function path (e.g. `char`, `bg`, `Column`, `audio.bgm`).
+fn fluent_chain_root(
+    tree: &SyntaxTree,
+    tokens: &[&SyntaxToken],
+    mut close_paren_idx: usize,
+) -> Option<String> {
+    let mut last_call_path: Option<String> = None;
+    loop {
+        if tokens.get(close_paren_idx)?.kind != TokenKind::CloseParen {
+            return last_call_path;
+        }
+        // Match balanced `(...)` backwards.
+        let mut depth = 1usize;
+        let mut idx = close_paren_idx;
+        while depth > 0 {
+            if idx == 0 {
+                return last_call_path;
+            }
+            idx -= 1;
+            match tokens[idx].kind {
+                TokenKind::CloseParen => depth += 1,
+                TokenKind::OpenParen => depth -= 1,
+                _ => {}
+            }
+        }
+        // Expect an identifier immediately before `(`.
+        if idx == 0 || tokens[idx - 1].kind != TokenKind::Ident {
+            return last_call_path;
+        }
+        let mut name_idx = idx - 1;
+        let mut segments = vec![tree.token_text(tokens[name_idx])];
+        // Collect preceding `.ident` path segments (e.g. `ui.button` or `audio.bgm`),
+        // or if preceded by `).`, continue walking to the root constructor of the chain!
+        while name_idx >= 2 && tokens[name_idx - 1].kind == TokenKind::Dot {
+            if tokens[name_idx - 2].kind == TokenKind::CloseParen {
+                // Chain continues before `.method(...)`!
+                close_paren_idx = name_idx - 2;
+                segments.reverse();
+                last_call_path = Some(segments.join("."));
+                break;
+            } else if tokens[name_idx - 2].kind == TokenKind::Ident {
+                name_idx -= 2;
+                segments.push(tree.token_text(tokens[name_idx]));
+            } else {
+                break;
+            }
+        }
+        if name_idx >= 2
+            && tokens[name_idx - 1].kind == TokenKind::Dot
+            && tokens[name_idx - 2].kind == TokenKind::CloseParen
+        {
+            continue;
+        }
+        segments.reverse();
+        return Some(segments.join("."));
+    }
 }
 
 fn add_path(
@@ -951,5 +1018,40 @@ mod tests {
             complete(&src.replacen('|', "", 1), cur, &symbols)
         };
         assert!(names(&via_destructure).contains(&"answer"));
+    }
+
+    #[test]
+    fn completes_fluent_call_chains() {
+        let symbols = vec![
+            CompletionSymbol {
+                name: "char.pose".into(),
+                detail: "fn pose(name: String)".into(),
+                kind: CompletionKind::Function,
+            },
+            CompletionSymbol {
+                name: "char.at".into(),
+                detail: "fn at(x: Float, y: Float)".into(),
+                kind: CompletionKind::Function,
+            },
+            CompletionSymbol {
+                name: "char.scale".into(),
+                detail: "fn scale(factor: Float)".into(),
+                kind: CompletionKind::Function,
+            },
+        ];
+
+        let direct = {
+            let src = "char(\"hero\").|";
+            let cur = src.find('|').unwrap();
+            complete(&src.replacen('|', "", 1), cur, &symbols)
+        };
+        assert_eq!(names(&direct), ["at", "pose", "scale"]);
+
+        let chained = {
+            let src = "char(\"hero\").pose(\"smile\").sc|";
+            let cur = src.find('|').unwrap();
+            complete(&src.replacen('|', "", 1), cur, &symbols)
+        };
+        assert_eq!(names(&chained), ["scale"]);
     }
 }

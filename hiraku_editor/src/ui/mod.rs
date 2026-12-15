@@ -10,6 +10,7 @@ pub mod multi_window;
 pub mod node_graph;
 pub mod project_settings_panel;
 pub mod quick_jump;
+pub mod script_editor;
 pub mod start_screen;
 pub mod toolbar;
 pub mod ui_editor;

@@ -593,12 +593,19 @@ fn on_close_log_window(_: On<Activate>, mut project: ResMut<EditorProject>) {
 fn on_log_entry_press(
     mut press: On<PointerPress>,
     links: Query<&LogEntryLink>,
+    workspace_tab: Option<Res<crate::layout::WorkbenchWorkspaceTab>>,
     mut project: ResMut<EditorProject>,
+    mut script_editor: Option<ResMut<crate::ui::script_editor::ScriptEditorState>>,
 ) {
     if press.button != PointerButton::Primary {
         return;
     }
     if let Ok(link) = links.get(press.event_target()) {
+        if workspace_tab.as_deref() == Some(&crate::layout::WorkbenchWorkspaceTab::Script)
+            && let Some(se) = script_editor.as_deref_mut()
+        {
+            se.open_file(&project, &link.path, link.line);
+        }
         project.focus_playing(&link.path, link.line);
         press.propagate(false);
     }
@@ -607,7 +614,7 @@ fn on_log_entry_press(
 fn handle_log_window_shortcuts(
     keys: Res<ButtonInput<KeyCode>>,
     focus: Res<InputFocus>,
-    editable: Query<(), With<EditableText>>,
+    editable: Query<(), Or<(With<EditableText>, With<crate::ui::script_editor::CodeEditorSurface>)>>,
     mut project: ResMut<EditorProject>,
 ) {
     if !project.log_window_open {
