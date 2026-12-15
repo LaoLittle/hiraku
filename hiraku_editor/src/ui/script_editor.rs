@@ -368,6 +368,7 @@ pub struct ScriptEditorState {
     last_visible_range: (usize, usize),
     last_scroll_snapshot: (f32, f32),
     last_active_line: usize,
+    last_selected_line_range: (usize, usize),
     last_focus_active: bool,
 }
 
@@ -418,6 +419,7 @@ impl Default for ScriptEditorState {
             last_visible_range: (usize::MAX, usize::MAX),
             last_scroll_snapshot: (-1.0, -1.0),
             last_active_line: usize::MAX,
+            last_selected_line_range: (usize::MAX, usize::MAX),
             last_focus_active: false,
         }
     }
@@ -4351,12 +4353,14 @@ fn rebuild_code_editor_viewport(
     let range = visible_line_window(entry, vp_h);
     let scroll_snap = (entry.scroll_x, entry.scroll_y);
     let (active_line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+    let sel_line_range = selection_gutter_line_range(&entry.buffer, active_line);
     let file_switched = state.viewport_pool.last_active_file.as_deref() != Some(active_path.as_str());
 
     if !state.content_dirty
         && !file_switched
         && state.last_visible_range == range
         && state.last_active_line == active_line
+        && state.last_selected_line_range == sel_line_range
         && (state.last_scroll_snapshot.0 - scroll_snap.0).abs() < 0.25
         && (state.last_scroll_snapshot.1 - scroll_snap.1).abs() < 0.25
     {
@@ -4369,6 +4373,7 @@ fn rebuild_code_editor_viewport(
     state.last_visible_range = range;
     state.last_scroll_snapshot = scroll_snap;
     state.last_active_line = active_line;
+    state.last_selected_line_range = sel_line_range;
     state.viewport_pool.last_active_file = Some(active_path.clone());
     if scroll_changed || file_switched {
         state.overlay_dirty = true;
@@ -4465,7 +4470,8 @@ fn rebuild_code_editor_viewport(
 
     for line_idx in first_line..end_line {
         let top_px = CODE_PAD_Y + line_idx as f32 * CODE_LINE_HEIGHT - scroll_y;
-        let is_active = line_idx == active_line;
+        let is_cursor_line = line_idx == active_line;
+        let is_active = line_idx >= sel_line_range.0 && line_idx <= sel_line_range.1;
         let diag_sev = line_diag_severity.get(&line_idx).copied();
         let dot_color = match diag_sev {
             Some(Severity::Error) => colors::ERROR_RED,
@@ -4482,7 +4488,7 @@ fn rebuild_code_editor_viewport(
         let line_text = &entry.buffer.text()[line_range.clone()];
         let segments = slice_highlights_for_line(line_range.start, line_range.end, tokens);
         let preedit_rel = preedit_str.and_then(|p| {
-            (is_active && cursor_byte >= line_range.start && cursor_byte <= line_range.end)
+            (is_cursor_line && cursor_byte >= line_range.start && cursor_byte <= line_range.end)
                 .then_some((cursor_byte - line_range.start, p))
         });
         let content_hash = hash_line_content(line_text, &segments, preedit_rel);
@@ -4682,24 +4688,24 @@ fn expand_tabs(s: &str) -> String {
 // Active Line, Selection Rects, Diagnostic Underlines & Caret Positioning
 // ---------------------------------------------------------------------------
 
-fn document_highlight_colors(kind: DocumentHighlightKind) -> (Color, Color) {
+fn selection_gutter_line_range(buffer: &CodeBuffer, active_line: usize) -> (usize, usize) {
+    if let Some(sel) = buffer.selection_range() {
+        let (s_line, _) = buffer.offset_to_line_col(sel.start);
+        // If selection ends at column 0 right after a trailing newline (e.g. triple-click),
+        // don't highlight the following untouched line.
+        let (e_line, _) = buffer.offset_to_line_col(sel.end.saturating_sub(1).max(sel.start));
+        (s_line, e_line)
+    } else {
+        (active_line, active_line)
+    }
+}
+
+fn document_highlight_bg(kind: DocumentHighlightKind) -> Color {
     match kind {
-        DocumentHighlightKind::Module => (
-            colors::CODE_HIGHLIGHT_MODULE_BG,
-            colors::CODE_HIGHLIGHT_MODULE_BORDER,
-        ),
-        DocumentHighlightKind::Function => (
-            colors::CODE_HIGHLIGHT_FN_BG,
-            colors::CODE_HIGHLIGHT_FN_BORDER,
-        ),
-        DocumentHighlightKind::Write => (
-            colors::CODE_HIGHLIGHT_WRITE_BG,
-            colors::CODE_HIGHLIGHT_WRITE_BORDER,
-        ),
-        DocumentHighlightKind::Read => (
-            colors::CODE_HIGHLIGHT_READ_BG,
-            colors::CODE_HIGHLIGHT_READ_BORDER,
-        ),
+        DocumentHighlightKind::Module => colors::CODE_HIGHLIGHT_MODULE_BG,
+        DocumentHighlightKind::Function => colors::CODE_HIGHLIGHT_FN_BG,
+        DocumentHighlightKind::Write => colors::CODE_HIGHLIGHT_WRITE_BG,
+        DocumentHighlightKind::Read => colors::CODE_HIGHLIGHT_READ_BG,
     }
 }
 
@@ -4798,11 +4804,14 @@ fn update_code_editor_overlays(
     let mut spawned_dynamic = false;
     let selection = entry.buffer.selection_range();
 
-    // 1b. Semantic occurrence highlights (borderless soft span tint + left line-edge indicator)
-    let mut indicated_lines: BTreeMap<usize, Color> = BTreeMap::new();
+    // 1b. Semantic occurrence highlights (borderless soft span background tint)
     for hl in &doc_highlights {
         let hl_range = hl.span.start..hl.span.end;
         if hl_range.start >= hl_range.end {
+            continue;
+        }
+        // Avoid double-tinting the exact active selection; other occurrences stay highlighted.
+        if selection.as_ref() == Some(&hl_range) {
             continue;
         }
         let (hl_start_line, _) = entry.buffer.offset_to_line_col(hl_range.start);
@@ -4812,15 +4821,10 @@ fn update_code_editor_overlays(
         if hl_end_line < first_line || hl_start_line >= end_line {
             continue;
         }
-        let (bg, indicator) = document_highlight_colors(hl.kind);
+        let bg = document_highlight_bg(hl.kind);
         let draw_start = hl_start_line.max(first_line);
         let draw_end = (hl_end_line + 1).min(end_line);
         for line in draw_start..draw_end {
-            indicated_lines.entry(line).or_insert(indicator);
-            // Avoid double-tinting the exact active selection; other occurrences stay highlighted.
-            if selection.as_ref() == Some(&hl_range) {
-                continue;
-            }
             let line_r = entry.buffer.line_range(line);
             let s_byte = clamp_to_char_boundary(
                 entry.buffer.text(),
@@ -4872,27 +4876,6 @@ fn update_code_editor_overlays(
             commands.entity(overlay_ent).add_child(hl_rect);
             spawned_dynamic = true;
         }
-    }
-
-    // Subtle vertical line indicator along the gutter boundary for each highlighted line.
-    for (line, indicator_col) in indicated_lines {
-        let top_px = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT - scroll_y;
-        let strip = commands
-            .spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(0.0),
-                    top: px(top_px),
-                    width: px(2.5),
-                    height: px(CODE_LINE_HEIGHT),
-                    ..default()
-                },
-                BackgroundColor(indicator_col),
-                Pickable::IGNORE,
-            ))
-            .id();
-        commands.entity(overlay_ent).add_child(strip);
-        spawned_dynamic = true;
     }
 
     // 2. Selection range rectangles across all visible lines (exact Parley coordinates)
@@ -5670,6 +5653,7 @@ mod tests {
         let line0 = buf.line_range_with_newline_at(greet_mid);
         buf.set_selection_range(line0.start, line0.end);
         assert_eq!(buf.selected_text(), Some("let greeting = \"你好，世界\"\n"));
+        assert_eq!(selection_gutter_line_range(&buf, 1), (0, 0));
         let line1_mid = buf.text().find("scene").unwrap();
         assert!(apply_drag_selection(
             &mut buf,
@@ -5680,6 +5664,7 @@ mod tests {
             buf.selected_text(),
             Some("let greeting = \"你好，世界\"\nstory.goto(@ch01.scene)\n")
         );
+        assert_eq!(selection_gutter_line_range(&buf, 2), (0, 1));
 
         // Raw <-> rendered byte round-trip with tabs, CJK, and active IME preedit.
         let line = "\t\"你好\"";
