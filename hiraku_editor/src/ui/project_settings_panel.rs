@@ -605,9 +605,8 @@ fn consume_open_project_settings_requests(
         return;
     }
 
-    let toggle_count = requests.read().count();
-    if toggle_count % 2 == 1 {
-        project.show_project_settings = !project.show_project_settings;
+    if requests.read().count() > 0 {
+        project.show_project_settings = true;
     }
 
     if project.show_project_settings && !state.open {
@@ -2642,4 +2641,51 @@ fn parse_opt_f32(raw: &str, field: &str) -> Result<Option<f32>, String> {
 fn toggle_opt_bool(slot: &mut Option<bool>, default_val: bool) {
     let current = slot.unwrap_or(default_val);
     *slot = Some(!current);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app() -> App {
+        let mut app = App::new();
+        app.insert_resource(AppViewMode::Workbench)
+            .insert_resource(EditorProject::load_embedded_demo())
+            .init_resource::<ProjectSettingsPanelState>()
+            .add_message::<OpenProjectSettingsRequest>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, consume_open_project_settings_requests);
+        app
+    }
+
+    #[test]
+    fn open_project_settings_request_opens_idempotently() {
+        let mut app = test_app();
+
+        // Single request opens the modal.
+        app.world_mut().write_message(OpenProjectSettingsRequest);
+        app.update();
+        assert!(app.world().resource::<EditorProject>().show_project_settings);
+        assert!(app.world().resource::<ProjectSettingsPanelState>().open);
+
+        // Sending another request while already open (or alongside show_project_settings = true)
+        // must keep the modal open rather than toggling it closed.
+        app.world_mut().write_message(OpenProjectSettingsRequest);
+        app.update();
+        assert!(app.world().resource::<EditorProject>().show_project_settings);
+        assert!(app.world().resource::<ProjectSettingsPanelState>().open);
+
+        // Multiple requests in the same frame also open cleanly when starting closed.
+        app.world_mut()
+            .resource_mut::<EditorProject>()
+            .show_project_settings = false;
+        app.update();
+        assert!(!app.world().resource::<ProjectSettingsPanelState>().open);
+
+        app.world_mut().write_message(OpenProjectSettingsRequest);
+        app.world_mut().write_message(OpenProjectSettingsRequest);
+        app.update();
+        assert!(app.world().resource::<EditorProject>().show_project_settings);
+        assert!(app.world().resource::<ProjectSettingsPanelState>().open);
+    }
 }

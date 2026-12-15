@@ -2514,14 +2514,12 @@ fn on_project_startup_script_press(
 
 fn on_open_full_project_settings_press(
     mut press: On<PointerPress>,
-    mut project: ResMut<EditorProject>,
     mut open_settings: MessageWriter<OpenProjectSettingsRequest>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if press.button != PointerButton::Primary {
         return;
     }
-    project.show_project_settings = true;
     open_settings.write(OpenProjectSettingsRequest);
     redraw.write(RequestRedraw);
     press.propagate(false);
