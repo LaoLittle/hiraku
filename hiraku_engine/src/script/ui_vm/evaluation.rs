@@ -672,25 +672,50 @@ pub(crate) fn ui_project_sources(
         namespace: None,
         source: source.into(),
     });
+    let selected = crate::script::project::index::StoryIndex::new(&sources)
+        .and_then(|idx| idx.ui_sources_for(&sources, path));
     let mut ui_sources = vec![
         ui_stdlib_source(),
         crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
     ];
     let mut namespaces = std::collections::BTreeSet::new();
-    for src in &sources {
-        if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
-            namespaces.insert(std::sync::Arc::<str>::from(mod_name));
+    match selected {
+        Ok(selected) => {
+            for (id, stub_only) in selected {
+                let src = &sources[id];
+                if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
+                    namespaces.insert(std::sync::Arc::<str>::from(mod_name));
+                }
+                if stub_only {
+                    if crate::script::ui_contracts::is_ui_module_source(&src.source) {
+                        ui_sources.push(crate::script::ui_contracts::story_stub_for_ui_module(src));
+                    } else {
+                        ui_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
+                    }
+                } else if src.path == path
+                    || crate::script::ui_contracts::is_ui_module_source(&src.source)
+                    || crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source)
+                {
+                    ui_sources.push(src.clone());
+                } else {
+                    ui_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
+                }
+            }
         }
-        if src.path == path {
-            ui_sources.push(src.clone());
-        } else if crate::script::ui_contracts::is_modal_ui_screen_source(&src.source) {
-            ui_sources.push(crate::script::ui_contracts::story_stub_for_ui_module(src));
-        } else if crate::script::ui_contracts::is_ui_module_source(&src.source)
-            || crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source)
-        {
-            ui_sources.push(src.clone());
-        } else {
-            ui_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
+        Err(_) => {
+            for src in &sources {
+                if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
+                    namespaces.insert(std::sync::Arc::<str>::from(mod_name));
+                }
+                if src.path == path
+                    || crate::script::ui_contracts::is_ui_module_source(&src.source)
+                    || crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source)
+                {
+                    ui_sources.push(src.clone());
+                } else {
+                    ui_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
+                }
+            }
         }
     }
     let entry_function = hiraku_script::parse_program(source)
@@ -760,7 +785,7 @@ pub(crate) fn check_ui_project_sources(
         crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
     ];
     let mut namespaces = std::collections::BTreeSet::new();
-    let mut modal_screen_paths = std::collections::BTreeSet::new();
+    let mut ui_module_paths = std::collections::BTreeSet::new();
     for src in &sources {
         if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
             namespaces.insert(std::sync::Arc::<str>::from(mod_name));
@@ -768,9 +793,7 @@ pub(crate) fn check_ui_project_sources(
         if let Ok(parsed) = hiraku_script::parse_program(&src.source) {
             let ui_fns = hiraku_ui::exported_ui_functions(&parsed);
             if !ui_fns.is_empty() {
-                if crate::script::ui_contracts::is_modal_ui_screen_source(&src.source) {
-                    modal_screen_paths.insert(src.path.clone());
-                }
+                ui_module_paths.insert(src.path.clone());
                 compiled_sources.push(src.clone());
                 for func in ui_fns {
                     ui_entries.push((src.path.clone(), func));
@@ -807,9 +830,9 @@ pub(crate) fn check_ui_project_sources(
         .skip(2)
         .map(|src| (src.path.clone(), src.clone()))
         .collect();
-    let modal_stubs: BTreeMap<String, hiraku_script::ScriptSource> = compiled_sources
+    let ui_stubs: BTreeMap<String, hiraku_script::ScriptSource> = compiled_sources
         .iter()
-        .filter(|src| modal_screen_paths.contains(&src.path))
+        .filter(|src| ui_module_paths.contains(&src.path))
         .map(|src| {
             (
                 src.path.clone(),
@@ -826,30 +849,23 @@ pub(crate) fn check_ui_project_sources(
                 ui_stdlib_source(),
                 crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
             ];
-            for id in selected {
+            for (id, stub_only) in selected {
                 let src = &sources[id];
-                if src.path == entry_path {
+                if stub_only {
+                    if let Some(stub) = ui_stubs.get(&src.path) {
+                        list.push(stub.clone());
+                    } else {
+                        list.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
+                    }
+                } else if src.path == entry_path {
                     list.push(src.clone());
-                } else if let Some(stub) = modal_stubs.get(&src.path) {
-                    list.push(stub.clone());
                 } else if let Some(prepared) = prepared_by_path.get(&src.path) {
                     list.push(prepared.clone());
                 }
             }
             list
         } else {
-            compiled_sources
-                .iter()
-                .map(|src| {
-                    if src.path != entry_path
-                        && let Some(stub) = modal_stubs.get(&src.path)
-                    {
-                        stub.clone()
-                    } else {
-                        src.clone()
-                    }
-                })
-                .collect()
+            compiled_sources.clone()
         };
         let policy = ui_project_policy(&entry_path, &entry_sources);
         if let Err(errors) = hiraku_ui::UiDocument::compile_function_checked_with_policy(
@@ -898,16 +914,19 @@ pub(crate) fn check_ui_entry_project_source(
         crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
     ];
     let mut namespaces = std::collections::BTreeSet::new();
-    for id in selected {
+    for (id, stub_only) in selected {
         let src = &sources[id];
         if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
             namespaces.insert(std::sync::Arc::<str>::from(mod_name));
         }
-        if src.path == entry_path {
-            entry_sources.push(src.clone());
-        } else if crate::script::ui_contracts::is_modal_ui_screen_source(&src.source) {
-            entry_sources.push(crate::script::ui_contracts::story_stub_for_ui_module(src));
-        } else if crate::script::ui_contracts::is_ui_module_source(&src.source)
+        if stub_only {
+            if crate::script::ui_contracts::is_ui_module_source(&src.source) {
+                entry_sources.push(crate::script::ui_contracts::story_stub_for_ui_module(src));
+            } else {
+                entry_sources.push(crate::script::ui_contracts::ui_stub_for_story_module(src));
+            }
+        } else if src.path == entry_path
+            || crate::script::ui_contracts::is_ui_module_source(&src.source)
             || crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source)
         {
             entry_sources.push(src.clone());

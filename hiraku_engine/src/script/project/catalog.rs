@@ -284,16 +284,19 @@ impl ProjectCatalog {
             crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui),
         ];
         let mut namespaces = BTreeSet::new();
-        for id in selected {
+        for (id, stub_only) in selected {
             let src = &self.sources[id];
             if let Ok(mod_name) = hiraku_script::project::canonical_module_name(&src.path) {
                 namespaces.insert(Arc::<str>::from(mod_name));
             }
-            if src.path == entry_path {
-                sources.push(src.clone());
-            } else if crate::script::ui_contracts::is_modal_ui_screen_source(&src.source) {
-                sources.push(crate::script::ui_contracts::story_stub_for_ui_module(src));
-            } else if is_ui_module_source(&src.source)
+            if stub_only {
+                if is_ui_module_source(&src.source) {
+                    sources.push(crate::script::ui_contracts::story_stub_for_ui_module(src));
+                } else {
+                    sources.push(ui_stub_for_story_module(src));
+                }
+            } else if src.path == entry_path
+                || is_ui_module_source(&src.source)
                 || crate::script::ui_contracts::is_ui_compatible_declaration_module(&src.source)
             {
                 sources.push(src.clone());

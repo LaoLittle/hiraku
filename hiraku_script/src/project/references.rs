@@ -40,6 +40,12 @@ pub struct SourceReferences {
     /// `.onExpire(@target)`) that only need `@target` to exist as a `Module` value without
     /// compiling `@target`'s body or transitive story graph into the caller.
     pub shallow_module_refs: Vec<(crate::ast::ModuleAnchor, Vec<String>)>,
+    /// Static `@` UI component function references passed to UI screen lifecycle calls
+    /// (`ui.open(@target.fn, ...)`, `ui.mount(@target.fn, ...)`, `ui.set(role, @target.fn)`,
+    /// `ui.withRole(role, @target.fn)`, `.allowOverlay(@target.fn)`). The target executes in
+    /// its own isolated `UiComposition` rather than being invoked directly inside the caller,
+    /// so UI callers only need its declaration stub unless they also import it directly.
+    pub shallow_ui_refs: Vec<(crate::ast::ModuleAnchor, Vec<String>)>,
     /// Unbound root names and qualified paths (not strings, labels, or locals).
     pub names: BTreeSet<String>,
     /// Receivers need not have a syntactically apparent type before inference.
@@ -241,14 +247,32 @@ impl Walker<'_> {
             ExprKind::Call { callee, type_arguments, arguments, trailing_block } => {
                 self.use_expr(callee, Some(arguments));
                 for ty in type_arguments { self.ty(ty); }
-                let is_shallow_target_call = crate::named::expression_path(callee)
-                    .is_some_and(|path| path == "story.goto" || path.ends_with(".onExpire"));
+                let callee_path = crate::named::expression_path(callee);
+                let is_shallow_target_call = callee_path
+                    .as_deref()
+                    .is_some_and(|path| path == "story.goto" || path.ends_with(".onExpire"))
+                    || matches!(&callee.kind, ExprKind::Member { name, .. } if name == "onExpire");
+                let shallow_ui_arg_idx: Option<usize> = if matches!(
+                    callee_path.as_deref(),
+                    Some("ui.open" | "ui.mount")
+                ) || matches!(&callee.kind, ExprKind::Member { name, .. } if name == "allowOverlay")
+                {
+                    Some(0)
+                } else if matches!(callee_path.as_deref(), Some("ui.set" | "ui.withRole")) {
+                    Some(1)
+                } else {
+                    None
+                };
                 for (idx, arg) in arguments.iter().enumerate() {
                     if idx == 0
                         && is_shallow_target_call
                         && let Some(parsed) = module_ref_chain(&arg.value)
                     {
                         self.facts.shallow_module_refs.push(parsed);
+                    } else if shallow_ui_arg_idx == Some(idx)
+                        && let Some(parsed) = module_ref_chain(&arg.value)
+                    {
+                        self.facts.shallow_ui_refs.push(parsed);
                     } else {
                         self.expr(&arg.value);
                     }

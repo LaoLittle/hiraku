@@ -429,37 +429,6 @@ pub(crate) fn component_path(origin: &str, component: &str) -> String {
     crate::vfs::join_virtual_root(parent, component)
 }
 
-/// Returns true if a `.hks` source exports a modal UI screen (`global fn ... -> UiNode`
-/// taking a `Fn(...) -> Unit` close callback parameter). Modal screens execute in their
-/// own isolated `UiComposition` when opened via `ui.open(...)`, so other UI entries that
-/// merely reference them (`ui.open(@settings.main)`) link against their declaration stub
-/// rather than executing their screen-local `global var` initializers.
-pub(crate) fn is_modal_ui_screen_source(source: &str) -> bool {
-    if !source.contains("UiNode") {
-        return false;
-    }
-    let Ok(program) = hiraku_script::parse_program(source) else {
-        return false;
-    };
-    program.statements.iter().any(|stmt| {
-        matches!(
-            stmt,
-            Stmt::Function {
-                exported: true,
-                return_type: Some(ret),
-                parameters,
-                ..
-            } if hiraku_ui::is_ui_node_type(ret)
-                && parameters.last().is_some_and(|param| {
-                    matches!(
-                        param.ty.as_ref().map(|t| &t.kind),
-                        Some(hiraku_script::TypeExprKind::Function { .. })
-                    )
-                })
-        )
-    })
-}
-
 fn collect_type_expr_roots(ty: &hiraku_script::TypeExpr, out: &mut std::collections::BTreeSet<String>) {
     use hiraku_script::TypeExprKind;
     match &ty.kind {

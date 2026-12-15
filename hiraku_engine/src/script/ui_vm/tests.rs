@@ -202,3 +202,102 @@ fn story_text_templates_cross_the_ui_boundary_and_render_in_the_ui_language() {
     let ScreenNode::Text(text) = &screen.children[0] else { panic!("{:?}", screen.children) };
     assert_eq!(hiraku_text::parse(&text.text).unwrap().text, "妳好，爱丽丝！");
 }
+
+#[test]
+fn direct_ui_helper_with_close_callback_executes_body_while_ui_open_targets_stay_stubbed() {
+    let shared_grid = r#"
+global var page: Int = 3
+
+global fn renderGrid(initialPage: Int, close: Fn(Unit) -> Unit) -> UiNode {
+    var shown = initialPage
+    if shown == 0 { shown = page }
+    screen {
+        text("Page #env.shown")
+        button { text("Delete") }.onClick {
+            ui.open(@confirm.ask, .{ label: "Delete?" })
+            ()
+        }
+        button { text("Back") }.onClick { close(()) }
+    }
+}
+"#;
+    let load_screen = r#"
+let .{ renderGrid } = @shared_grid
+
+global fn main(close: Fn(Unit) -> Unit) -> UiNode {
+    renderGrid(0, close)
+}
+"#;
+    // Referenced ONLY via `ui.open(@confirm.ask, ...)` from `shared-grid.hks`:
+    // its screen-local initializer must NOT run when `ui/load.hks::main` mounts.
+    let confirm_screen = r#"
+global var must_not_init: Int = panic("ui.open target initializer must stay stubbed")
+
+global fn ask(args: .{ label: String }, close: Fn(Bool) -> Unit) -> UiNode {
+    screen {
+        text(args.label)
+        button { text("Yes") }.onClick { close(true) }
+        button { text("No") }.onClick { close(false) }
+    }
+}
+"#;
+    let title_screen = r#"
+global fn main(close: Fn() -> Unit) -> UiNode {
+    screen {
+        button { text("Load") }.onClick { ui.open(@load.main) }
+        button { text("Close") }.onClick { close() }
+    }
+}
+"#;
+
+    let project_sources = vec![
+        hiraku_script::ScriptSource {
+            path: "ui/shared-grid.hks".into(),
+            namespace: None,
+            source: shared_grid.into(),
+        },
+        hiraku_script::ScriptSource {
+            path: "ui/load.hks".into(),
+            namespace: None,
+            source: load_screen.into(),
+        },
+        hiraku_script::ScriptSource {
+            path: "ui/confirm.hks".into(),
+            namespace: None,
+            source: confirm_screen.into(),
+        },
+        hiraku_script::ScriptSource {
+            path: "ui/title.hks".into(),
+            namespace: None,
+            source: title_screen.into(),
+        },
+    ];
+
+    // 1. Both full-project and single-entry UI checks must pass cleanly.
+    let all_diags = check_ui_project_sources(project_sources.clone());
+    assert!(all_diags.is_empty(), "expected 0 project UI diagnostics, got: {all_diags:?}");
+    let load_diags = check_ui_entry_project_source("ui/load.hks", &project_sources);
+    assert!(load_diags.is_empty(), "expected 0 load UI diagnostics, got: {load_diags:?}");
+    let title_diags = check_ui_entry_project_source("ui/title.hks", &project_sources);
+    assert!(title_diags.is_empty(), "expected 0 title UI diagnostics, got: {title_diags:?}");
+
+    // 2. Runtime evaluation of `ui/load.hks::main` must execute `renderGrid` (never an
+    //    `unreachable()` stub), read `shared-grid`'s `global var page = 3`, and NOT run
+    //    `confirm.hks`'s screen-local initializer.
+    let compiled = ui_project_sources("ui/load.hks", load_screen, project_sources).unwrap();
+    let manifest = ui_registry(&UiContext::default()).manifest();
+    let screen = evaluate_ui_sources_with_args(
+        "ui/load.hks",
+        &compiled.sources,
+        UiContext::default(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[],
+        &manifest,
+    )
+    .expect("ui/load.hks::main must execute imported renderGrid without hitting unreachable()");
+    let ScreenNode::Text(text) = &screen.children[0] else {
+        panic!("expected rendered text node from renderGrid, got {:?}", screen.children);
+    };
+    assert_eq!(hiraku_text::parse(&text.text).unwrap().text, "Page 3");
+}
