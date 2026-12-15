@@ -1848,7 +1848,7 @@ fn rebuild_inspector_on_change(
                         spawn_multiline_readonly_notice(
                             &mut commands,
                             body_entity,
-                            "Multi-line block expression — switch to Code view to edit directly.",
+                            "Multi-line block expression — edit in the Script tab.",
                         );
                     } else {
                         spawn_bool_field(
@@ -1923,7 +1923,7 @@ fn rebuild_inspector_on_change(
                         spawn_multiline_readonly_notice(
                             &mut commands,
                             body_entity,
-                            "Multi-line assignment — switch to Code view to edit directly.",
+                            "Multi-line assignment — edit in the Script tab.",
                         );
                     } else {
                         spawn_text_field(
@@ -2048,7 +2048,7 @@ fn rebuild_inspector_on_change(
                         spawn_multiline_readonly_notice(
                             &mut commands,
                             body_entity,
-                            "Multi-line HKS block — edit its nested statements below or switch to Code view.",
+                            "Multi-line HKS block — edit its nested statements below or open in the Script tab.",
                         );
                     } else {
                         spawn_text_field(

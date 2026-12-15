@@ -1064,7 +1064,7 @@ pub fn build_script_cfg_graph(
             }
         }
         Err(_) => {
-            builder.push_empty_placeholder("Parse error — switch to Code view to inspect");
+            builder.push_empty_placeholder("Parse error — open in Script tab to inspect");
         }
     }
 

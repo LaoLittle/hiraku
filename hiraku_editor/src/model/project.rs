@@ -576,13 +576,6 @@ impl EditorDiagnostic {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ScriptViewMode {
-    #[default]
-    Commands,
-    Code,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BottomDrawerTab {
     #[default]
     Problems,
@@ -647,7 +640,6 @@ pub struct EditorProject {
     pub show_call_wires: bool,
     pub show_line_numbers: bool,
     pub pending_scroll_to_command: Option<usize>,
-    pub script_view_mode: ScriptViewMode,
     pub search_query: String,
     pub graph: StoryGraph,
     pub graph_cache: BTreeMap<String, CachedScriptAnalysis>,
@@ -877,7 +869,6 @@ impl EditorProject {
             show_call_wires: session.show_call_wires,
             show_line_numbers: session.show_line_numbers,
             pending_scroll_to_command: None,
-            script_view_mode: ScriptViewMode::Commands,
             initial_session: session,
             search_query: String::new(),
             graph,
@@ -1025,7 +1016,6 @@ impl EditorProject {
             show_call_wires: true,
             show_line_numbers: true,
             pending_scroll_to_command: None,
-            script_view_mode: ScriptViewMode::Commands,
             initial_session: WorkspaceSession::default(),
             search_query: String::new(),
             graph,

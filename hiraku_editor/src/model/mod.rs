@@ -47,7 +47,7 @@ pub use graph::{
 };
 pub use project::{
     AssetCatalogIndex, BottomDrawerTab, ChoiceParamRequirement, EditorDiagnostic, EditorProject,
-    GraphScope, LogEntry, LogLevel, ScriptDocument, ScriptViewMode,
+    GraphScope, LogEntry, LogLevel, ScriptDocument,
 };
 pub use workspace::{
     AsyncDraftWorker, DraftSnapshot, HubConfig, HubProjectEntry, HubProjectSummary,

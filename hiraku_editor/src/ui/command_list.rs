@@ -1,4 +1,4 @@
-//! Left column: Multi-tab Script Editor with Naninovel-style Visual Command List + Code view.
+//! Left column: Multi-tab Script Editor with Visual Command List.
 //!
 //! Built with Bevy 0.20 `bsn!` and official `bevy_feathers` controls.
 
@@ -25,7 +25,7 @@ use crate::icons::{self, Icon};
 use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
 use crate::model::{
     AsyncExecMode, CommandFields, CommandItem, CommandKind, EditorProject, NewCommandPreset,
-    ScriptBlockSpan, ScriptViewMode, TaskBindingAnalysis, command_list::CommandCategory,
+    ScriptBlockSpan, TaskBindingAnalysis, command_list::CommandCategory,
     command_subtree_end, extract_script_block_spans, graph::display_script_name,
     movable_sibling_indices, task_color,
 };
@@ -50,18 +50,6 @@ pub struct CommandListScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct CommandListBody;
-
-#[derive(Component, Default, Clone, Copy)]
-pub struct StoryCodePane;
-
-#[derive(Component, Default, Clone, Copy)]
-pub struct StoryCodeEditorInput;
-
-#[derive(Component, Default, Clone, Copy)]
-struct StoryCodeErrorBanner;
-
-#[derive(Component, Default, Clone, Copy)]
-struct StoryCodeErrorText;
 
 #[derive(Component, Default, Clone, Copy)]
 struct CommandDropIndicator;
@@ -177,12 +165,6 @@ struct CommandSeamAddState {
 }
 
 #[derive(Component, Default, Clone, Copy)]
-pub struct ViewModeToggleIcon;
-
-#[derive(Component, Default, Clone, Copy)]
-struct CodeFormatButton;
-
-#[derive(Component, Default, Clone, Copy)]
 struct BottomAppendBar;
 
 #[derive(Component, Clone, Default)]
@@ -258,8 +240,6 @@ struct SearchResultRow {
 const CMD_ROW_HEIGHT: f32 = 26.0;
 const CMD_ROW_GAP: f32 = 2.0;
 const CMD_ROW_PITCH: f32 = CMD_ROW_HEIGHT + CMD_ROW_GAP;
-const CODE_ROW_HEIGHT: f32 = 18.0;
-const CODE_ROW_PITCH: f32 = CODE_ROW_HEIGHT + CMD_ROW_GAP;
 /// Scripts with `<= VIRTUALIZE_THRESHOLD` rows render all rows once so scrolling never
 /// despawns/respawns entities; larger scripts (e.g. 2,000+ lines) switch to windowed rendering.
 const VIRTUALIZE_THRESHOLD: usize = 400;
@@ -283,11 +263,6 @@ struct CommandListSyncState {
     last_effective_decl_expanded: bool,
     last_expand_all_ifs: bool,
     last_selected_graph_node: Option<String>,
-    last_view_mode: ScriptViewMode,
-    pending_code_seed: bool,
-    last_code_view_mode: ScriptViewMode,
-    last_code_seeded_tab: Option<String>,
-    last_code_content_revision: u64,
     cached_metrics_valid: bool,
     cached_metrics_revision: u64,
     cached_metrics_decl_expanded: bool,
@@ -336,7 +311,6 @@ impl Plugin for CommandListPlugin {
                     handle_command_picker_scroll,
                     update_command_list_drag,
                     rebuild_command_list_on_change,
-                    sync_story_code_editor,
                     sync_active_tab_scroll,
                     cull_offscreen_command_rows,
                     update_command_seam_add_overlay,
@@ -429,33 +403,9 @@ pub fn command_list_panel_scene() -> impl Scene {
                 }
                 Tooltip("New Script")
                 on(on_new_script_clicked)
-                --
-                Node {
-                    display: Display::None,
-                    flex_shrink: 0.0,
-                }
-                CodeFormatButton
-                Children [
-                    @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::Sparkles, 13.0)} },
-                        @variant: ButtonVariant::Plain,
-                    }
-                    Tooltip("Format Script")
-                    on(on_format_clicked)
-                ]
-                --
-                @FeathersToolButton {
-                    @caption: bsn! {
-                        @{icons::button_icon(Icon::Code, 13.5)}
-                        ViewModeToggleIcon
-                    },
-                    @variant: ButtonVariant::Normal,
-                }
-                Tooltip("Toggle Command List / Raw Code")
-                on(on_toggle_view_mode)
             ]
             --
-            // Scrollable Command List / Code body + drag-and-drop overlay viewport
+            // Scrollable Command List body + drag-and-drop overlay viewport
             Node {
                 width: percent(100),
                 flex_grow: 1.0,
@@ -495,74 +445,6 @@ pub fn command_list_panel_scene() -> impl Scene {
                         row_gap: px(2),
                     }
                     CommandListBody
-                ]
-                --
-                // Persistent Raw `.hks` Code Editor View (hidden unless `ScriptViewMode::Code`)
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(0),
-                    right: px(0),
-                    top: px(0),
-                    bottom: px(0),
-                    min_width: px(0),
-                    min_height: px(0),
-                    display: Display::None,
-                    flex_direction: FlexDirection::Column,
-                    padding: UiRect::all(px(6)),
-                    row_gap: px(6),
-                    overflow: Overflow::clip(),
-                }
-                StoryCodePane
-                BackgroundColor({colors::WORKSPACE_BG})
-                Children [
-                    Node {
-                        width: percent(100),
-                        flex_shrink: 0.0,
-                        display: Display::None,
-                        padding: UiRect::all(px(6)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                    }
-                    StoryCodeErrorBanner
-                    BackgroundColor({Color::srgba(0.45, 0.12, 0.12, 0.5)})
-                    BorderColor::all(colors::ERROR_RED)
-                    Children [
-                        Text("")
-                        StoryCodeErrorText
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(11.5),
-                        }
-                        TextColor({colors::ERROR_RED})
-                    ]
-                    --
-                    @FeathersTextInputContainer
-                    Node {
-                        width: percent(100),
-                        flex_grow: 1.0,
-                        flex_basis: px(0),
-                        min_height: px(0),
-                        align_items: AlignItems::FlexStart,
-                        padding: UiRect::all(px(8)),
-                    }
-                    Children [
-                        @FeathersTextInput
-                        Node {
-                            width: percent(100),
-                            height: percent(100),
-                        }
-                        EditableText {
-                            cursor_width: 0.3,
-                            visible_lines: None,
-                            allow_newlines: true,
-                        }
-                        StoryCodeEditorInput
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(12.0),
-                        }
-                        on(on_story_code_changed)
-                    ]
                 ]
                 --
                 // Live horizontal drop insertion indicator line (visible during row drag)
@@ -729,76 +611,6 @@ fn on_new_script_clicked(
         .and_then(crate::model::graph::nested_story_folder);
     let suggested = suggest_next_script_path(&project, target_folder.as_deref());
     create_modal.open_for_script(suggested, None);
-}
-
-fn on_toggle_view_mode(
-    _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut sync: ResMut<CommandListSyncState>,
-) {
-    project.script_view_mode = match project.script_view_mode {
-        ScriptViewMode::Commands => ScriptViewMode::Code,
-        ScriptViewMode::Code => ScriptViewMode::Commands,
-    };
-    if project.script_view_mode == ScriptViewMode::Code {
-        sync.pending_code_seed = true;
-    } else if let Some(path) = project.active_tab.clone()
-        && let Some(doc) = project.documents.get_mut(&path)
-    {
-        doc.ensure_parsed();
-    }
-    project.bump();
-}
-
-fn on_format_clicked(
-    _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut sync: ResMut<CommandListSyncState>,
-) {
-    project.format_active_script();
-    if project.script_view_mode == ScriptViewMode::Code {
-        sync.pending_code_seed = true;
-    }
-}
-
-fn apply_story_code_edit(
-    project: &mut EditorProject,
-    sync: &mut CommandListSyncState,
-    new_src: String,
-) -> bool {
-    let Some(path) = project.active_tab.clone() else {
-        return false;
-    };
-    if project
-        .documents
-        .get(&path)
-        .is_some_and(|d| d.source != new_src)
-    {
-        project.replace_active_source(new_src);
-        sync.last_code_seeded_tab = Some(path);
-        sync.last_code_content_revision = project.content_revision;
-        return true;
-    }
-    false
-}
-
-fn on_story_code_changed(
-    change: On<TextEditChange>,
-    focus: Res<InputFocus>,
-    q_input: Query<&EditableText, With<StoryCodeEditorInput>>,
-    mut project: ResMut<EditorProject>,
-    mut sync: ResMut<CommandListSyncState>,
-) {
-    if project.script_view_mode != ScriptViewMode::Code
-        || sync.pending_code_seed
-        || focus.get() != Some(change.event_target())
-    {
-        return;
-    }
-    let Ok(editable) = q_input.get(change.event_target()) else {
-        return;
-    };
-    apply_story_code_edit(&mut project, &mut sync, editable.value().to_string());
 }
 
 fn on_tab_press(
@@ -1089,8 +901,7 @@ fn on_command_row_press(
             }
         } else {
             sync.last_row_click = Some((row.command_index, now));
-            if project.script_view_mode == ScriptViewMode::Commands
-                && project.search_query.trim().is_empty()
+            if project.search_query.trim().is_empty()
                 && let Some(cursor_pos) = windows.single().ok().and_then(Window::cursor_position)
                 && let Some(doc) = project.active_doc()
                 && doc.parse_error.is_none()
@@ -1251,7 +1062,6 @@ fn update_command_list_drag(
 
     let cancelled = keys.just_pressed(KeyCode::Escape)
         || mouse.just_pressed(MouseButton::Right)
-        || project.script_view_mode != ScriptViewMode::Commands
         || !project.search_query.trim().is_empty()
         || project.active_tab.as_deref() != Some(active.source_tab.as_str());
     if cancelled {
@@ -1656,8 +1466,7 @@ fn update_command_seam_add_overlay(
     let Ok(mut overlay_node) = q_overlay.single_mut() else {
         return;
     };
-    let can_show = project.script_view_mode == ScriptViewMode::Commands
-        && project.search_query.trim().is_empty()
+    let can_show = project.search_query.trim().is_empty()
         && drag.active.is_none()
         && ctx_menu.open.is_none();
 
@@ -2768,21 +2577,16 @@ fn active_list_metrics(
     let Some(doc) = project.active_doc() else {
         return (0, CMD_ROW_PITCH, 0.0);
     };
-    match project.script_view_mode {
-        ScriptViewMode::Commands => {
-            let analysis = &doc.task_analysis;
-            let visible_count = count_visible_rows(
-                &doc.commands,
-                analysis,
-                blocks,
-                declarations_expanded,
-                project.selected_command,
-            );
-            // Bottom `+` bar: 26px height + 6px top margin + 8px bottom margin = 40px.
-            (visible_count, CMD_ROW_PITCH, 40.0)
-        }
-        ScriptViewMode::Code => (doc.source.lines().count(), CODE_ROW_PITCH, 24.0),
-    }
+    let analysis = &doc.task_analysis;
+    let visible_count = count_visible_rows(
+        &doc.commands,
+        analysis,
+        blocks,
+        declarations_expanded,
+        project.selected_command,
+    );
+    // Bottom `+` bar: 26px height + 6px top margin + 8px bottom margin = 40px.
+    (visible_count, CMD_ROW_PITCH, 40.0)
 }
 
 fn effective_declarations_expanded(project: &EditorProject, declarations_expanded: bool) -> bool {
@@ -3003,9 +2807,6 @@ fn handle_command_list_scroll(
     q_body: Query<&ComputedNode, (With<CommandListBody>, Without<CommandListScrollArea>)>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if project.script_view_mode == ScriptViewMode::Code {
-        return;
-    }
     let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = scroll_areas.single_mut() else {
         return;
     };
@@ -3114,33 +2915,21 @@ fn rebuild_command_list_on_change(
     q_tabs: Query<Entity, With<ScriptTabBarContainer>>,
     mut q_scroll: Query<(&ComputedNode, &mut ScrollPosition), With<CommandListScrollArea>>,
     q_body: Query<Entity, With<CommandListBody>>,
-    mut q_mode_icon: Query<
-        &mut Text,
-        (
-            With<ViewModeToggleIcon>,
-            Without<CommandRowLineLabel>,
-            Without<CommandRowSummaryLabel>,
-        ),
-    >,
-    mut q_format_btn: Query<
-        &mut Node,
-        (With<CodeFormatButton>, Without<CommandRowIndentGuide>),
-    >,
     mut q_row_buttons: Query<
         (&mut CommandRowButton, &mut BackgroundColor, &mut BorderColor),
-        (Without<CommandRowIndentGuide>, Without<CodeFormatButton>),
+        Without<CommandRowIndentGuide>,
     >,
     mut q_line_labels: Query<
         (&CommandRowLineLabel, &mut Text, &mut TextColor),
-        (Without<ViewModeToggleIcon>, Without<CommandRowSummaryLabel>),
+        Without<CommandRowSummaryLabel>,
     >,
     mut q_summary_labels: Query<
         (&CommandRowSummaryLabel, &mut Text),
-        (Without<ViewModeToggleIcon>, Without<CommandRowLineLabel>),
+        Without<CommandRowLineLabel>,
     >,
     mut q_indent_guides: Query<
         (&CommandRowIndentGuide, &mut BackgroundColor, &mut Node),
-        (Without<CommandRowButton>, Without<CodeFormatButton>),
+        Without<CommandRowButton>,
     >,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
@@ -3201,28 +2990,23 @@ fn rebuild_command_list_on_change(
             let cached_blocks = ensure_cached_blocks(&project, &mut sync).to_vec();
             let target_row = project
                 .active_doc()
-                .and_then(|doc| match project.script_view_mode {
-                    ScriptViewMode::Commands => {
-                        let analysis = &doc.task_analysis;
-                        let visible = build_visible_rows(
-                            &doc.commands,
-                            analysis,
-                            &cached_blocks,
-                            sync.declarations_expanded,
-                            Some(target_cmd_id),
-                        );
-                        let effective_id = analysis
-                            .folded_consumer_cmds
-                            .get(&target_cmd_id)
-                            .copied()
-                            .unwrap_or(target_cmd_id);
-                        visible.iter().position(|r| matches!(r, VisibleRow::Command(id) if *id == effective_id))
-                    }
-                    ScriptViewMode::Code => doc
-                        .commands
+                .and_then(|doc| {
+                    let analysis = &doc.task_analysis;
+                    let visible = build_visible_rows(
+                        &doc.commands,
+                        analysis,
+                        &cached_blocks,
+                        sync.declarations_expanded,
+                        Some(target_cmd_id),
+                    );
+                    let effective_id = analysis
+                        .folded_consumer_cmds
+                        .get(&target_cmd_id)
+                        .copied()
+                        .unwrap_or(target_cmd_id);
+                    visible
                         .iter()
-                        .find(|c| c.id == target_cmd_id)
-                        .map(|c| c.line.saturating_sub(1)),
+                        .position(|r| matches!(r, VisibleRow::Command(id) if *id == effective_id))
                 })
                 .unwrap_or(0);
             let target_y = ((target_row as f32) * pitch - vp_h * 0.25).clamp(0.0, max_scroll);
@@ -3249,7 +3033,6 @@ fn rebuild_command_list_on_change(
         && sync.last_declarations_expanded == sync.declarations_expanded
         && sync.last_expand_all_ifs == project.expand_all_if_blocks
         && sync.last_selected_graph_node == project.selected_graph_node
-        && sync.last_view_mode == project.script_view_mode
     {
         return;
     }
@@ -3267,8 +3050,6 @@ fn rebuild_command_list_on_change(
         && sync.last_effective_decl_expanded == eff_decl_expanded
         && sync.last_expand_all_ifs == project.expand_all_if_blocks
         && sync.last_selected_graph_node == project.selected_graph_node
-        && sync.last_view_mode == ScriptViewMode::Commands
-        && project.script_view_mode == ScriptViewMode::Commands
         && project.search_query.trim().is_empty()
         && project.active_doc().is_some();
 
@@ -3282,7 +3063,6 @@ fn rebuild_command_list_on_change(
     sync.last_effective_decl_expanded = eff_decl_expanded;
     sync.last_expand_all_ifs = project.expand_all_if_blocks;
     sync.last_selected_graph_node = project.selected_graph_node.clone();
-    sync.last_view_mode = project.script_view_mode;
     redraw.write(RequestRedraw);
 
     // Fast path: when only command selection or the active playing line changed, update
@@ -3405,19 +3185,6 @@ fn rebuild_command_list_on_change(
 
     sync.last_cull_row_count = usize::MAX;
 
-    if let Ok(mut icon_text) = q_mode_icon.single_mut() {
-        icon_text.0 = String::from(match project.script_view_mode {
-            ScriptViewMode::Commands => Icon::Code.unicode(),
-            ScriptViewMode::Code => Icon::List.unicode(),
-        });
-    }
-    if let Ok(mut fmt_node) = q_format_btn.single_mut() {
-        fmt_node.display = match project.script_view_mode {
-            ScriptViewMode::Commands => Display::None,
-            ScriptViewMode::Code => Display::Flex,
-        };
-    }
-
     // 1. Rebuild script tabs strip only when project state actually changed.
     // All open tabs are rendered inside the horizontally scrollable tab bar.
     if need_tabs_rebuild {
@@ -3513,11 +3280,7 @@ fn rebuild_command_list_on_change(
         }
     }
 
-    // 2. Rebuild Command List body (Raw Code mode uses the persistent `StoryCodePane`
-    //    managed by `sync_story_code_editor`, so editing never despawns or blurs the input).
-    if project.script_view_mode == ScriptViewMode::Code {
-        return;
-    }
+    // 2. Rebuild Command List body
     commands.entity(body_entity).despawn_children();
     let Some(doc) = project.active_doc() else {
         let empty = commands
@@ -3559,8 +3322,7 @@ fn rebuild_command_list_on_change(
         commands.entity(body_entity).add_child(banner);
     }
 
-    match project.script_view_mode {
-        ScriptViewMode::Commands => {
+    {
             let filter = project.search_query.trim();
             if !filter.is_empty() {
                 // Global cross-script search results (mirrors Naninovel Spotlight search).
@@ -3874,133 +3636,7 @@ fn rebuild_command_list_on_change(
                 })
                 .id();
             commands.entity(body_entity).add_child(add_bar);
-        }
-        ScriptViewMode::Code => {
-            // Handled by persistent `StoryCodePane` / `sync_story_code_editor`.
-        }
     }
-}
-
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn sync_story_code_editor(
-    workspace_tab: Option<Res<WorkbenchWorkspaceTab>>,
-    project: Res<EditorProject>,
-    mut sync: ResMut<CommandListSyncState>,
-    mut focus: ResMut<InputFocus>,
-    mut q_scroll_area: Query<
-        &mut Node,
-        (
-            With<CommandListScrollArea>,
-            Without<StoryCodePane>,
-            Without<StoryCodeErrorBanner>,
-        ),
-    >,
-    mut q_code_pane: Query<
-        &mut Node,
-        (
-            With<StoryCodePane>,
-            Without<CommandListScrollArea>,
-            Without<StoryCodeErrorBanner>,
-        ),
-    >,
-    mut q_err_banner: Query<
-        &mut Node,
-        (
-            With<StoryCodeErrorBanner>,
-            Without<CommandListScrollArea>,
-            Without<StoryCodePane>,
-        ),
-    >,
-    mut q_err_text: Query<&mut Text, With<StoryCodeErrorText>>,
-    mut q_code_input: Query<(Entity, &mut EditableText), With<StoryCodeEditorInput>>,
-    mut redraw: MessageWriter<RequestRedraw>,
-) {
-    if workspace_tab.as_deref().copied().unwrap_or(WorkbenchWorkspaceTab::Story)
-        != WorkbenchWorkspaceTab::Story
-    {
-        return;
-    }
-    let is_code_mode = project.script_view_mode == ScriptViewMode::Code;
-
-    if let Ok(mut scroll_node) = q_scroll_area.single_mut() {
-        let desired = if is_code_mode {
-            Display::None
-        } else {
-            Display::Flex
-        };
-        if scroll_node.display != desired {
-            scroll_node.display = desired;
-            redraw.write(RequestRedraw);
-        }
-    }
-    if let Ok(mut code_node) = q_code_pane.single_mut() {
-        let desired = if is_code_mode {
-            Display::Flex
-        } else {
-            Display::None
-        };
-        if code_node.display != desired {
-            code_node.display = desired;
-            redraw.write(RequestRedraw);
-        }
-    }
-
-    if !is_code_mode {
-        if sync.last_code_view_mode == ScriptViewMode::Code
-            && let Ok((input_entity, _)) = q_code_input.single_mut()
-            && focus.get() == Some(input_entity)
-        {
-            focus.clear();
-        }
-        sync.last_code_view_mode = project.script_view_mode;
-        return;
-    }
-
-    if let Ok(mut err_node) = q_err_banner.single_mut() {
-        let parse_err = project.active_doc().and_then(|d| d.parse_error.as_deref());
-        if let Some(err) = parse_err {
-            if err_node.display != Display::Flex {
-                err_node.display = Display::Flex;
-                redraw.write(RequestRedraw);
-            }
-            if let Ok(mut err_text) = q_err_text.single_mut() {
-                let desired = format!("Parse error: {err}");
-                if err_text.0 != desired {
-                    err_text.0 = desired;
-                    redraw.write(RequestRedraw);
-                }
-            }
-        } else if err_node.display != Display::None {
-            err_node.display = Display::None;
-            redraw.write(RequestRedraw);
-        }
-    }
-
-    let need_seed = sync.pending_code_seed
-        || sync.last_code_view_mode != ScriptViewMode::Code
-        || sync.last_code_seeded_tab != project.active_tab
-        || sync.last_code_content_revision != project.content_revision;
-
-    if need_seed && let Ok((_, mut editable)) = q_code_input.single_mut() {
-        let src = project
-            .active_doc()
-            .map(|d| d.source.as_str())
-            .unwrap_or("");
-        if sync.pending_code_seed || editable.value() != src {
-            editable.queue_edit(TextEdit::SelectAll);
-            editable.queue_edit(TextEdit::Backspace);
-            if !src.is_empty() {
-                editable.queue_edit(TextEdit::Insert(src.to_string().into()));
-            }
-            editable.queue_edit(TextEdit::LineStart(false));
-            redraw.write(RequestRedraw);
-        }
-        sync.pending_code_seed = false;
-        sync.last_code_seeded_tab = project.active_tab.clone();
-        sync.last_code_content_revision = project.content_revision;
-    }
-
-    sync.last_code_view_mode = ScriptViewMode::Code;
 }
 
 fn spawn_block_divider_row(
@@ -4508,109 +4144,5 @@ mod tests {
         assert!(last == total);
         assert!(first < last, "bottom of large script must remain visible");
         assert!(last - first >= 20);
-    }
-
-    #[test]
-    fn story_code_view_toggles_visibility_seeds_and_syncs_edits() {
-        let mut app = App::new();
-        app.insert_resource(EditorProject::load_embedded_demo())
-            .init_resource::<CommandListSyncState>()
-            .init_resource::<InputFocus>()
-            .add_message::<RequestRedraw>()
-            .add_systems(Update, sync_story_code_editor);
-
-        let scroll_ent = app
-            .world_mut()
-            .spawn((Node::default(), CommandListScrollArea))
-            .id();
-        let pane_ent = app
-            .world_mut()
-            .spawn((
-                Node {
-                    display: Display::None,
-                    ..default()
-                },
-                StoryCodePane,
-            ))
-            .id();
-        let err_banner_ent = app
-            .world_mut()
-            .spawn((
-                Node {
-                    display: Display::None,
-                    ..default()
-                },
-                StoryCodeErrorBanner,
-            ))
-            .id();
-        let _err_text_ent = app
-            .world_mut()
-            .spawn((Text::default(), StoryCodeErrorText))
-            .id();
-        let input_ent = app
-            .world_mut()
-            .spawn((EditableText::default(), StoryCodeEditorInput))
-            .observe(on_story_code_changed)
-            .id();
-
-        // Initially in Commands mode: scroll area visible, code pane hidden.
-        app.update();
-        assert_eq!(app.world().get::<Node>(scroll_ent).unwrap().display, Display::Flex);
-        assert_eq!(app.world().get::<Node>(pane_ent).unwrap().display, Display::None);
-
-        // Switch to Code mode: pane becomes visible and queues initial seed edits.
-        app.world_mut().resource_mut::<EditorProject>().script_view_mode = ScriptViewMode::Code;
-        app.world_mut().resource_mut::<CommandListSyncState>().pending_code_seed = true;
-        app.update();
-        assert_eq!(app.world().get::<Node>(scroll_ent).unwrap().display, Display::None);
-        assert_eq!(app.world().get::<Node>(pane_ent).unwrap().display, Display::Flex);
-        assert!(!app.world().resource::<CommandListSyncState>().pending_code_seed);
-        assert_eq!(
-            app.world().resource::<CommandListSyncState>().last_code_seeded_tab,
-            app.world().resource::<EditorProject>().active_tab
-        );
-
-        // Simulate user editing the focused code input.
-        let edited = "\"Alice\": \"Edited from raw code.\"\n".to_string();
-        app.world_mut()
-            .resource_mut::<InputFocus>()
-            .set(input_ent, FocusCause::Navigated);
-        app.world_mut()
-            .get_mut::<EditableText>(input_ent)
-            .unwrap()
-            .editor_mut()
-            .set_text(&edited);
-        app.world_mut().resource_scope(|world, mut project: Mut<EditorProject>| {
-            let mut sync = world.resource_mut::<CommandListSyncState>();
-            assert!(apply_story_code_edit(&mut project, &mut sync, edited.clone()));
-        });
-        // Subsequent sync must NOT clobber focus or re-seed after self-edit.
-        app.update();
-        assert_eq!(app.world().resource::<InputFocus>().get(), Some(input_ent));
-
-        // Active doc is immediately updated, marked dirty, and parsed for Command List.
-        {
-            let project = app.world().resource::<EditorProject>();
-            let doc = project.active_doc().unwrap();
-            assert_eq!(doc.source, edited);
-            assert!(doc.dirty);
-            assert!(doc.parsed);
-            assert!(doc.parse_error.is_none());
-            assert_eq!(doc.commands.len(), 1);
-        }
-
-        // Format Script marks pending_code_seed so Code view re-seeds cleanly.
-        app.world_mut().resource_mut::<EditorProject>().format_active_script();
-        app.world_mut().resource_mut::<CommandListSyncState>().pending_code_seed = true;
-        app.update();
-        assert!(!app.world().resource::<CommandListSyncState>().pending_code_seed);
-        assert_eq!(app.world().get::<Node>(err_banner_ent).unwrap().display, Display::None);
-
-        // Switching back to Commands mode restores scroll area, hides code pane, and clears focus.
-        app.world_mut().resource_mut::<EditorProject>().script_view_mode = ScriptViewMode::Commands;
-        app.update();
-        assert_eq!(app.world().get::<Node>(scroll_ent).unwrap().display, Display::Flex);
-        assert_eq!(app.world().get::<Node>(pane_ent).unwrap().display, Display::None);
-        assert_eq!(app.world().resource::<InputFocus>().get(), None);
     }
 }
