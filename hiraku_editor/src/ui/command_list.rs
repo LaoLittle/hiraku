@@ -112,6 +112,7 @@ enum CommandContextMenuItem {
     PlayFromHere { cmd_id: usize },
     OpenInsertAfter { cmd_id: usize },
     OpenInsertInside { cmd_id: usize },
+    AddElseBranch { cmd_id: usize },
     InsertAfterPreset { cmd_id: usize, preset: NewCommandPreset },
     InsertInsidePreset { cmd_id: usize, preset: NewCommandPreset },
     AppendPreset { preset: NewCommandPreset },
@@ -1857,6 +1858,11 @@ fn on_command_ctx_menu_item_press(
                 menu.just_opened = true;
             }
         }
+        CommandContextMenuItem::AddElseBranch { cmd_id } => {
+            project.selected_command = Some(cmd_id);
+            project.add_else_to_selected_if();
+            ctx_menu.open = None;
+        }
         CommandContextMenuItem::InsertAfterPreset { cmd_id, preset } => {
             project.selected_command = Some(cmd_id);
             project.insert_command(preset);
@@ -2076,6 +2082,17 @@ fn sync_command_context_menu_ui(
                     "Insert Inside".into(),
                     colors::TEXT_PRIMARY,
                     CommandContextMenuItem::OpenInsertInside { cmd_id },
+                );
+            }
+            if matches!(item.fields, CommandFields::If { has_else: false, .. }) {
+                spawn_cmd_ctx_row(
+                    &mut commands,
+                    overlay_ent,
+                    Icon::GitFork,
+                    colors::ROW_SELECTED_BORDER,
+                    "Add Else Branch".into(),
+                    colors::TEXT_PRIMARY,
+                    CommandContextMenuItem::AddElseBranch { cmd_id },
                 );
             }
 
@@ -2337,7 +2354,7 @@ fn preset_icon(preset: NewCommandPreset) -> Icon {
         NewCommandPreset::BindUi => Icon::LayoutPanelTop,
         NewCommandPreset::OpenUi => Icon::ExternalLink,
         NewCommandPreset::PrinterHide | NewCommandPreset::PrinterClear => Icon::LayoutPanelTop,
-        NewCommandPreset::Variable => Icon::SlidersHorizontal,
+        NewCommandPreset::Variable | NewCommandPreset::Assign => Icon::SlidersHorizontal,
         NewCommandPreset::ProfileWrite => Icon::Save,
         NewCommandPreset::StorageSuspend => Icon::Package,
         NewCommandPreset::ActionCall => Icon::Sparkles,

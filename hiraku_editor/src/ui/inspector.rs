@@ -10,8 +10,8 @@ use bevy::{
     feathers::{
         constants::{fonts, size},
         controls::{
-            ButtonVariant, FeathersCheckbox, FeathersTextInput, FeathersTextInputContainer,
-            FeathersToolButton,
+            ButtonVariant, FeathersButton, FeathersCheckbox, FeathersTextInput,
+            FeathersTextInputContainer, FeathersToolButton,
         },
         display::caption,
         font_styles::InheritableFont,
@@ -1495,8 +1495,8 @@ fn rebuild_inspector_on_change(
                     if !*has_else {
                         let else_btn = commands
                             .spawn_scene(bsn! {
-                                @FeathersToolButton {
-                                    @caption: bsn! { @{icons::button_icon(Icon::GitFork, 13.0)} },
+                                @FeathersButton {
+                                    @caption: bsn! { @caption("+ Add Else Branch") },
                                     @variant: ButtonVariant::Primary,
                                 }
                                 Tooltip("Add Else Branch")

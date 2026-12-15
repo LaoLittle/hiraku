@@ -305,6 +305,7 @@ pub enum NewCommandPreset {
     PrinterHide,
     PrinterClear,
     Variable,
+    Assign,
     ProfileWrite,
     StorageSuspend,
     CastActor,
@@ -315,7 +316,7 @@ pub enum NewCommandPreset {
 }
 
 impl NewCommandPreset {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 48] = [
         // Story
         Self::Dialogue,
         Self::Narration,
@@ -363,6 +364,7 @@ impl NewCommandPreset {
         Self::PrinterClear,
         // Data & State
         Self::Variable,
+        Self::Assign,
         Self::ProfileWrite,
         Self::StorageSuspend,
         Self::ActionCall,
@@ -407,6 +409,7 @@ impl NewCommandPreset {
                 CommandCategory::UiAndPrinter
             }
             Self::Variable
+            | Self::Assign
             | Self::ProfileWrite
             | Self::StorageSuspend
             | Self::ActionCall
@@ -457,6 +460,7 @@ impl NewCommandPreset {
             Self::PrinterHide => "Printer Hide",
             Self::PrinterClear => "Printer Clear",
             Self::Variable => "Variable",
+            Self::Assign => "Set Variable",
             Self::ProfileWrite => "Profile Write",
             Self::StorageSuspend => "Storage Suspend",
             Self::CastActor => "Cast Actor",
@@ -511,6 +515,7 @@ impl NewCommandPreset {
             Self::PrinterHide => "printer.hide().await()",
             Self::PrinterClear => "printer.clear()",
             Self::Variable => "let flag = true",
+            Self::Assign => "flag = true",
             Self::ProfileWrite => "profile.write(\"flag\", true)",
             Self::StorageSuspend => "storage.setSuspendSlot(\"continue\")",
             Self::CastActor => "let hero = char(\"Hero\")",
@@ -551,7 +556,7 @@ impl NewCommandPreset {
             Self::If | Self::While | Self::ClickSkip => CommandKind::ControlFlow,
             Self::Navigate | Self::Call | Self::SceneTitles => CommandKind::Navigate,
             Self::BindUi | Self::OpenUi | Self::PrinterHide | Self::PrinterClear => CommandKind::Ui,
-            Self::Variable => CommandKind::Variable,
+            Self::Variable | Self::Assign => CommandKind::Variable,
             Self::ProfileWrite | Self::StorageSuspend | Self::ActionCall => CommandKind::Action,
             Self::CastActor | Self::ModuleImport | Self::Function => CommandKind::Declaration,
             Self::RawCode => CommandKind::Raw,
@@ -4274,5 +4279,53 @@ seq {
             assert!(!preset.label().is_empty());
             assert!(!preset.category().label().is_empty());
         }
+    }
+
+    #[test]
+    fn assign_preset_and_if_else_branch_roundtrip() {
+        let src = "var flag = false\nchoice {\n    option(\"Pick\") {\n        \"Narrator\": \"Picked.\"\n    }\n}\nif flag {\n    \"Narrator\": \"True.\"\n}\n";
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none());
+
+        // Insert `Set Variable` inside the choice option block.
+        let opt_item = items
+            .iter()
+            .find(|c| matches!(c.fields, CommandFields::ChoiceOption { .. }))
+            .expect("choice option");
+        let with_assign =
+            insert_command_into_block(src, opt_item, NewCommandPreset::Assign).expect("insert assign");
+        let (items2, err2) = parse_command_list(&with_assign);
+        assert!(err2.is_none());
+        let assign_item = items2
+            .iter()
+            .find(|c| matches!(c.fields, CommandFields::Assign { .. }))
+            .expect("assign command");
+        let edited = apply_command_edit(
+            &with_assign,
+            assign_item,
+            &CommandFields::Assign {
+                target: "flag".into(),
+                expr: "true".into(),
+            },
+        )
+        .expect("edit assign");
+        assert!(edited.contains("flag = true"));
+
+        // Add `else` branch to `if flag { ... }` and insert a command inside `else`.
+        let (items3, err3) = parse_command_list(&edited);
+        assert!(err3.is_none());
+        let if_item = items3
+            .iter()
+            .find(|c| matches!(c.fields, CommandFields::If { has_else: false, .. }))
+            .expect("if item without else");
+        let with_else = insert_else_into_if(&edited, if_item).expect("insert else");
+        let (items4, err4) = parse_command_list(&with_else);
+        assert!(err4.is_none());
+        assert!(items4.iter().any(|c| matches!(c.fields, CommandFields::Else)));
+        assert!(
+            items4
+                .iter()
+                .any(|c| matches!(c.fields, CommandFields::If { has_else: true, .. }))
+        );
     }
 }
