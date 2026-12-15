@@ -151,6 +151,9 @@ struct InspectorDropdownState {
     just_opened: bool,
     revision: u64,
     last_built_revision: u64,
+    list_revision: u64,
+    last_built_list_revision: u64,
+    filter: String,
     anchor_below: Vec2,
     anchor_above_y: f32,
     anchor_width: f32,
@@ -164,6 +167,18 @@ struct InspectorDropdownState {
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct InspectorDropdownRoot;
+
+#[derive(Component, Default, Clone, Copy)]
+struct InspectorDropdownFilterRow;
+
+#[derive(Component, Default, Clone, Copy)]
+struct InspectorDropdownFilterInput;
+
+#[derive(Component, Default, Clone, Copy)]
+struct InspectorDropdownScrollArea;
+
+#[derive(Component, Default, Clone, Copy)]
+struct InspectorDropdownListBody;
 
 #[derive(Component, Clone, Default)]
 struct DropdownTrigger {
@@ -322,24 +337,77 @@ pub fn inspector_dropdown_overlay_scene() -> impl Scene {
             top: px(0),
             min_width: px(210),
             max_width: px(320),
-            max_height: px(260),
+            max_height: px(300),
             display: Display::None,
             flex_direction: FlexDirection::Column,
             padding: UiRect::all(px(4)),
-            row_gap: px(2),
+            row_gap: px(4),
             border: UiRect::all(px(1)),
             border_radius: BorderRadius::all(px(6)),
-            overflow: Overflow {
-                x: OverflowAxis::Clip,
-                y: OverflowAxis::Scroll,
-            },
+            overflow: Overflow::clip(),
         }
         ZIndex(135)
         InspectorDropdownRoot
-        ScrollPosition::default()
         BackgroundColor({Color::srgb(0.105, 0.118, 0.138)})
         BorderColor::all(colors::GRAPH_NODE_SELECTED_BORDER.with_alpha(0.65))
         Pickable::default()
+        Children [
+            Node {
+                width: percent(100),
+                flex_shrink: 0.0,
+                display: Display::None,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+            }
+            InspectorDropdownFilterRow
+            Children [
+                @FeathersTextInputContainer
+                Node {
+                    width: percent(100),
+                    min_height: px(24),
+                    padding: UiRect::axes(px(6), px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    @FeathersTextInput
+                    InspectorDropdownFilterInput
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    on(on_dropdown_filter_changed)
+                ]
+            ]
+            --
+            Node {
+                width: percent(100),
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                min_height: px(0),
+                max_height: px(256),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                overflow: Overflow {
+                    x: OverflowAxis::Clip,
+                    y: OverflowAxis::Scroll,
+                },
+            }
+            InspectorDropdownScrollArea
+            ScrollPosition::default()
+            Pickable::default()
+            Children [
+                Node {
+                    width: percent(100),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(2),
+                }
+                InspectorDropdownListBody
+            ]
+        ]
     }
 }
 
@@ -829,20 +897,51 @@ fn on_quick_pick_chip_press(
     press.propagate(false);
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn handle_inspector_scroll(
     hover_map: Res<HoverMap>,
+    dropdown: Res<InspectorDropdownState>,
     mut wheel: MessageReader<MouseWheel>,
     parents: Query<&ChildOf>,
+    q_dropdown_root: Query<Entity, With<InspectorDropdownRoot>>,
+    mut q_dropdown_scroll: Query<
+        (&ComputedNode, &mut ScrollPosition),
+        (
+            With<InspectorDropdownScrollArea>,
+            Without<InspectorScrollArea>,
+            Without<InspectorDropdownListBody>,
+            Without<InspectorBody>,
+        ),
+    >,
+    q_dropdown_body: Query<
+        &ComputedNode,
+        (
+            With<InspectorDropdownListBody>,
+            Without<InspectorDropdownScrollArea>,
+            Without<InspectorScrollArea>,
+            Without<InspectorBody>,
+        ),
+    >,
     mut scroll_areas: Query<
         (Entity, &ComputedNode, &mut ScrollPosition),
-        With<InspectorScrollArea>,
+        (
+            With<InspectorScrollArea>,
+            Without<InspectorDropdownScrollArea>,
+            Without<InspectorDropdownListBody>,
+            Without<InspectorBody>,
+        ),
     >,
-    q_body: Query<&ComputedNode, (With<InspectorBody>, Without<InspectorScrollArea>)>,
+    q_body: Query<
+        &ComputedNode,
+        (
+            With<InspectorBody>,
+            Without<InspectorScrollArea>,
+            Without<InspectorDropdownScrollArea>,
+            Without<InspectorDropdownListBody>,
+        ),
+    >,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = scroll_areas.single_mut() else {
-        return;
-    };
     let mut delta_y = 0.0f32;
     for ev in wheel.read() {
         delta_y += match ev.unit {
@@ -853,6 +952,39 @@ fn handle_inspector_scroll(
     if delta_y.abs() < f32::EPSILON {
         return;
     }
+
+    // Prioritize scrolling the floating Inspector dropdown overlay when open and hovered.
+    if dropdown.open
+        && let Ok(root_ent) = q_dropdown_root.single()
+    {
+        let dropdown_hovered = hover_map.values().any(|map| {
+            map.keys().any(|&ent| {
+                ent == root_ent || parents.iter_ancestors(ent).any(|anc| anc == root_ent)
+            })
+        });
+        if dropdown_hovered {
+            if let Ok((dd_computed, mut dd_scroll)) = q_dropdown_scroll.single_mut() {
+                let viewport_h =
+                    (dd_computed.size().y * dd_computed.inverse_scale_factor()).max(1.0);
+                let content_h = q_dropdown_body
+                    .single()
+                    .ok()
+                    .map(|b| b.size().y * b.inverse_scale_factor())
+                    .unwrap_or(0.0);
+                let max_scroll = (content_h - viewport_h).max(0.0);
+                let next_y = (dd_scroll.y - delta_y).clamp(0.0, max_scroll);
+                if (next_y - dd_scroll.y).abs() > 0.01 {
+                    dd_scroll.y = next_y;
+                    redraw.write(RequestRedraw);
+                }
+            }
+            return;
+        }
+    }
+
+    let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = scroll_areas.single_mut() else {
+        return;
+    };
     let hovered = hover_map.values().any(|map| {
         map.keys().any(|&ent| {
             ent == scroll_entity
@@ -4821,6 +4953,7 @@ fn on_dropdown_trigger_press(
     dropdown.just_opened = true;
     dropdown.target = trigger.target.clone();
     dropdown.items = options;
+    dropdown.filter.clear();
     dropdown.anchor_below = Vec2::new((center.x - half.x) * inv, (center.y + half.y) * inv + 4.0);
     dropdown.anchor_above_y = (center.y - half.y) * inv - 4.0;
     dropdown.anchor_width = (computed.size().x * inv).max(210.0);
@@ -4829,6 +4962,7 @@ fn on_dropdown_trigger_press(
     dropdown.last_active_script = project.active_tab.clone();
     dropdown.last_tab = state.tab;
     dropdown.revision = dropdown.revision.wrapping_add(1);
+    dropdown.list_revision = dropdown.list_revision.wrapping_add(1);
 }
 
 fn build_dropdown_options(
@@ -5535,46 +5669,173 @@ fn dismiss_dropdown_on_context_or_input(
     }
 }
 
+const DROPDOWN_FILTER_THRESHOLD: usize = 8;
+
+fn filter_dropdown_indices(items: &[DropdownOption], filter: &str) -> Vec<usize> {
+    let q = filter.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return (0..items.len()).collect();
+    }
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            item.label.to_ascii_lowercase().contains(&q)
+                || item.detail.to_ascii_lowercase().contains(&q)
+                || item.insert_value.to_ascii_lowercase().contains(&q)
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+fn compute_dropdown_popup_rect(
+    item_count: usize,
+    anchor_below: Vec2,
+    anchor_above_y: f32,
+    anchor_width: f32,
+    win_size: Vec2,
+) -> (f32, f32, f32, bool) {
+    let has_filter = item_count > DROPDOWN_FILTER_THRESHOLD;
+    let list_h = ((item_count.min(9) as f32) * 26.0 + 4.0).min(256.0);
+    let est_h = list_h + if has_filter { 34.0 } else { 0.0 } + 10.0;
+    let width = anchor_width.clamp(210.0, 320.0);
+    let x = anchor_below.x.clamp(8.0, (win_size.x - width - 8.0).max(8.0));
+    let y = if anchor_below.y + est_h > win_size.y - 12.0 {
+        (anchor_above_y - est_h).max(8.0)
+    } else {
+        anchor_below.y.max(8.0)
+    };
+    let y = y.clamp(8.0, (win_size.y - est_h - 8.0).max(8.0));
+    (x, y, width, has_filter)
+}
+
+fn on_dropdown_filter_changed(
+    change: On<TextEditChange>,
+    focus: Res<InputFocus>,
+    q_input: Query<&EditableText, With<InspectorDropdownFilterInput>>,
+    mut dropdown: ResMut<InspectorDropdownState>,
+) {
+    if !dropdown.open || focus.get() != Some(change.event_target()) {
+        return;
+    }
+    let Ok(editable) = q_input.get(change.event_target()) else {
+        return;
+    };
+    let next = editable.value().to_string();
+    if dropdown.filter != next {
+        dropdown.filter = next;
+        dropdown.list_revision = dropdown.list_revision.wrapping_add(1);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn rebuild_dropdown_overlay_on_change(
     mut commands: Commands,
     windows: Query<&Window, With<PrimaryWindow>>,
+    mut focus: ResMut<InputFocus>,
     mut dropdown: ResMut<InspectorDropdownState>,
-    mut q_root: Query<(Entity, &mut Node, &mut ScrollPosition), With<InspectorDropdownRoot>>,
+    mut q_root: Query<&mut Node, (With<InspectorDropdownRoot>, Without<InspectorDropdownFilterRow>)>,
+    mut q_filter_row: Query<
+        &mut Node,
+        (With<InspectorDropdownFilterRow>, Without<InspectorDropdownRoot>),
+    >,
+    mut q_filter_input: Query<(Entity, &mut EditableText), With<InspectorDropdownFilterInput>>,
+    mut q_scroll: Query<&mut ScrollPosition, With<InspectorDropdownScrollArea>>,
+    q_list_body: Query<Entity, With<InspectorDropdownListBody>>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if dropdown.last_built_revision == dropdown.revision {
+    let rev_changed = dropdown.last_built_revision != dropdown.revision;
+    let list_changed = dropdown.last_built_list_revision != dropdown.list_revision;
+    if !rev_changed && !list_changed {
         return;
     }
     dropdown.last_built_revision = dropdown.revision;
+    dropdown.last_built_list_revision = dropdown.list_revision;
 
-    let Ok((root_entity, mut style, mut scroll)) = q_root.single_mut() else {
+    let Ok(mut style) = q_root.single_mut() else {
         return;
     };
-    commands.entity(root_entity).despawn_children();
-    scroll.y = 0.0;
+    let Ok(list_body) = q_list_body.single() else {
+        return;
+    };
 
     if !dropdown.open || dropdown.items.is_empty() {
+        commands.entity(list_body).despawn_children();
+        if let Ok(mut scroll) = q_scroll.single_mut() {
+            scroll.y = 0.0;
+        }
+        if let Ok((input_ent, _)) = q_filter_input.single_mut()
+            && focus.get() == Some(input_ent)
+        {
+            focus.clear();
+        }
         style.display = Display::None;
+        redraw.write(RequestRedraw);
         return;
     }
 
-    let win_size = windows
-        .single()
-        .map(|w| Vec2::new(w.width(), w.height()))
-        .unwrap_or(Vec2::new(1540.0, 920.0));
-    let est_h = (dropdown.items.len().min(10) as f32) * 26.0 + 10.0;
-    let width = dropdown.anchor_width.clamp(210.0, 320.0);
-    let x = dropdown.anchor_below.x.clamp(8.0, (win_size.x - width - 8.0).max(8.0));
-    let y = if dropdown.anchor_below.y + est_h > win_size.y - 12.0 {
-        (dropdown.anchor_above_y - est_h).max(8.0)
-    } else {
-        dropdown.anchor_below.y.max(8.0)
-    };
-    style.left = px(x);
-    style.top = px(y);
-    style.width = px(width);
-    style.display = Display::Flex;
+    if rev_changed {
+        let win_size = windows
+            .single()
+            .map(|w| Vec2::new(w.width(), w.height()))
+            .unwrap_or(Vec2::new(1540.0, 920.0));
+        let (x, y, width, has_filter) = compute_dropdown_popup_rect(
+            dropdown.items.len(),
+            dropdown.anchor_below,
+            dropdown.anchor_above_y,
+            dropdown.anchor_width,
+            win_size,
+        );
+        style.left = px(x);
+        style.top = px(y);
+        style.width = px(width);
+        style.display = Display::Flex;
 
-    for (idx, item) in dropdown.items.iter().enumerate() {
+        if let Ok(mut filter_style) = q_filter_row.single_mut() {
+            filter_style.display = if has_filter {
+                Display::Flex
+            } else {
+                Display::None
+            };
+        }
+        if let Ok((_, mut editable)) = q_filter_input.single_mut()
+            && editable.value() != ""
+        {
+            editable.queue_edit(TextEdit::SelectAll);
+            editable.queue_edit(TextEdit::Backspace);
+        }
+    }
+
+    commands.entity(list_body).despawn_children();
+    if let Ok(mut scroll) = q_scroll.single_mut() {
+        scroll.y = 0.0;
+    }
+    redraw.write(RequestRedraw);
+
+    let visible_indices = filter_dropdown_indices(&dropdown.items, &dropdown.filter);
+    if visible_indices.is_empty() {
+        let empty = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    padding: UiRect::axes(px(8), px(6)),
+                }
+                Children [
+                    Text("No matching items")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                ]
+            })
+            .id();
+        commands.entity(list_body).add_child(empty);
+        return;
+    }
+
+    for idx in visible_indices {
+        let item = &dropdown.items[idx];
         let bg = if item.selected {
             colors::ROW_SELECTED_BG
         } else {
@@ -5620,7 +5881,7 @@ fn rebuild_dropdown_overlay_on_change(
                 ]
             })
             .id();
-        commands.entity(root_entity).add_child(row);
+        commands.entity(list_body).add_child(row);
     }
 }
 
@@ -6660,4 +6921,52 @@ fn spawn_condition_atom_row(
     }
 
     commands.entity(parent).add_child(row);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropdown_popup_flips_upward_and_filters_methods_preserving_indices() {
+        let items: Vec<DropdownOption> = [
+            ".at(Position)",
+            ".layer(Int)",
+            ".size(Float, Float)",
+            ".tint(Int, Int, Int, Int)",
+            ".time(Duration)",
+            ".looped(Bool)",
+            ".transition(String)",
+            ".alpha(Float)",
+            ".scale(Float)",
+            ".anchor(Float, Float)",
+        ]
+        .iter()
+        .map(|lbl| DropdownOption {
+            label: (*lbl).to_string(),
+            insert_value: (*lbl).to_string(),
+            detail: "method".to_string(),
+            selected: false,
+        })
+        .collect();
+
+        // Near bottom of a 920px window -> must flip upward and stay inside viewport.
+        let (x, y, w, has_filter) = compute_dropdown_popup_rect(
+            items.len(),
+            Vec2::new(1240.0, 820.0),
+            790.0,
+            240.0,
+            Vec2::new(1540.0, 920.0),
+        );
+        assert!(has_filter);
+        assert!(x + w <= 1540.0 - 8.0);
+        assert!(y < 790.0, "expected popup to flip above trigger, got y={y}");
+        assert!(y >= 8.0);
+
+        // Filtering preserves original option indices so selection picks the exact method.
+        assert_eq!(filter_dropdown_indices(&items, "size"), vec![2]);
+        assert_eq!(filter_dropdown_indices(&items, "looped"), vec![5]);
+        assert_eq!(filter_dropdown_indices(&items, "tint"), vec![3]);
+        assert_eq!(filter_dropdown_indices(&items, ""), (0..items.len()).collect::<Vec<_>>());
+    }
 }
