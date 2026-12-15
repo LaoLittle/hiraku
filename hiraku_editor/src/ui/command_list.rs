@@ -22,7 +22,7 @@ use bevy::{
 use hiraku_engine::runtime_control::RuntimeControlStatus;
 
 use crate::icons::{self, Icon};
-use crate::layout::Tooltip;
+use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
 use crate::model::{
     AsyncExecMode, CommandFields, CommandItem, CommandKind, EditorProject, NewCommandPreset,
     ScriptBlockSpan, ScriptViewMode, TaskBindingAnalysis, command_list::CommandCategory,
@@ -208,6 +208,11 @@ struct CommandRowButton {
 struct CommandRowLineLabel {
     command_index: usize,
     line: usize,
+}
+
+#[derive(Component, Clone, Copy, Default)]
+struct CommandRowSummaryLabel {
+    command_index: usize,
 }
 
 #[derive(Component, Clone, Copy)]
@@ -3102,13 +3107,21 @@ fn cull_offscreen_command_rows(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn rebuild_command_list_on_change(
+    workspace_tab: Option<Res<WorkbenchWorkspaceTab>>,
     mut project: ResMut<EditorProject>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     mut sync: ResMut<CommandListSyncState>,
     q_tabs: Query<Entity, With<ScriptTabBarContainer>>,
     mut q_scroll: Query<(&ComputedNode, &mut ScrollPosition), With<CommandListScrollArea>>,
     q_body: Query<Entity, With<CommandListBody>>,
-    mut q_mode_icon: Query<&mut Text, (With<ViewModeToggleIcon>, Without<CommandRowLineLabel>)>,
+    mut q_mode_icon: Query<
+        &mut Text,
+        (
+            With<ViewModeToggleIcon>,
+            Without<CommandRowLineLabel>,
+            Without<CommandRowSummaryLabel>,
+        ),
+    >,
     mut q_format_btn: Query<
         &mut Node,
         (With<CodeFormatButton>, Without<CommandRowIndentGuide>),
@@ -3119,7 +3132,11 @@ fn rebuild_command_list_on_change(
     >,
     mut q_line_labels: Query<
         (&CommandRowLineLabel, &mut Text, &mut TextColor),
-        Without<ViewModeToggleIcon>,
+        (Without<ViewModeToggleIcon>, Without<CommandRowSummaryLabel>),
+    >,
+    mut q_summary_labels: Query<
+        (&CommandRowSummaryLabel, &mut Text),
+        (Without<ViewModeToggleIcon>, Without<CommandRowLineLabel>),
     >,
     mut q_indent_guides: Query<
         (&CommandRowIndentGuide, &mut BackgroundColor, &mut Node),
@@ -3128,6 +3145,17 @@ fn rebuild_command_list_on_change(
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
+    if workspace_tab.as_deref().copied().unwrap_or(WorkbenchWorkspaceTab::Story)
+        != WorkbenchWorkspaceTab::Story
+    {
+        return;
+    }
+    if let Some(active_path) = project.active_tab.clone()
+        && let Some(doc) = project.documents.get_mut(&active_path)
+        && !doc.parsed
+    {
+        doc.ensure_parsed();
+    }
     let rt_seeking = runtime_status.as_deref().is_some_and(|s| s.seeking);
     let rt_script = runtime_status
         .as_deref()
@@ -3166,11 +3194,11 @@ fn rebuild_command_list_on_change(
         sync.declarations_expanded = false;
     }
     let (total_rows, pitch, extra_h) = cached_active_list_metrics(&project, &mut sync);
-    let cached_blocks = ensure_cached_blocks(&project, &mut sync).to_vec();
     let (scroll_y, viewport_h) = if let Ok((computed, mut scroll_pos)) = q_scroll.single_mut() {
         let vp_h = (computed.size().y * computed.inverse_scale_factor() - 12.0).max(120.0);
         let max_scroll = compute_max_scroll_y(total_rows, pitch, vp_h, extra_h);
         if let Some(target_cmd_id) = pending_scroll_cmd {
+            let cached_blocks = ensure_cached_blocks(&project, &mut sync).to_vec();
             let target_row = project
                 .active_doc()
                 .and_then(|doc| match project.script_view_mode {
@@ -3359,8 +3387,21 @@ fn rebuild_command_list_on_change(
                 }
             }
         }
+        // Patch inline-edited command summary text in-place (zero despawns/respawns while typing!).
+        if let Some(doc) = project.active_doc() {
+            for (summary_lbl, mut text) in &mut q_summary_labels {
+                if let Some(item) = doc.commands.get(summary_lbl.command_index) {
+                    let desired = truncate_display(&item.summary, 58);
+                    if text.0 != desired {
+                        text.0 = desired;
+                    }
+                }
+            }
+        }
         return;
     }
+
+    let cached_blocks = ensure_cached_blocks(&project, &mut sync).to_vec();
 
     sync.last_cull_row_count = usize::MAX;
 
@@ -3842,6 +3883,7 @@ fn rebuild_command_list_on_change(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_story_code_editor(
+    workspace_tab: Option<Res<WorkbenchWorkspaceTab>>,
     project: Res<EditorProject>,
     mut sync: ResMut<CommandListSyncState>,
     mut focus: ResMut<InputFocus>,
@@ -3873,6 +3915,11 @@ fn sync_story_code_editor(
     mut q_code_input: Query<(Entity, &mut EditableText), With<StoryCodeEditorInput>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    if workspace_tab.as_deref().copied().unwrap_or(WorkbenchWorkspaceTab::Story)
+        != WorkbenchWorkspaceTab::Story
+    {
+        return;
+    }
     let is_code_mode = project.script_view_mode == ScriptViewMode::Code;
 
     if let Ok(mut scroll_node) = q_scroll_area.single_mut() {
@@ -4185,6 +4232,9 @@ fn spawn_command_row(
                 }
                 Children [
                     Text({summary})
+                    CommandRowSummaryLabel {
+                        command_index: {item.id},
+                    }
                     TextFont {
                         font: {FontSourceTemplate::Handle((if is_comment { fonts::REGULAR } else { fonts::MONO }).into())},
                         font_size: FontSize::Px(12.0),

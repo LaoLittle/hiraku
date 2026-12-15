@@ -2,9 +2,11 @@
 //! lossless `SyntaxTree` tokens. Shares the exact lexer used by the compiler so
 //! highlighting never diverges from language semantics.
 
+use std::ops::Range;
+
 use hiraku_script::{
     cst::{SyntaxToken, SyntaxTree},
-    lex::{LiteralKind, TokenKind},
+    lex::{self, LiteralKind, TokenKind},
     span::Span,
 };
 
@@ -82,23 +84,207 @@ pub fn highlight_hson(source: &str) -> Vec<HighlightToken> {
 /// Returned tokens are sorted by `span.start`, non-overlapping, and guaranteed
 /// to lie on valid UTF-8 boundaries within `0..tree.source.len()`.
 pub fn highlight_tree(tree: &SyntaxTree) -> Vec<HighlightToken> {
-    let source = tree.source.as_ref();
-    let non_trivia: Vec<(usize, &SyntaxToken)> = tree
-        .tokens
-        .iter()
-        .enumerate()
-        .filter(|(_, token)| !is_trivia(token.kind))
-        .collect();
+    highlight_slice_tokens(tree.source.as_ref(), &tree.tokens)
+}
 
-    // Map raw token index -> position in `non_trivia` for fast prev/next lookahead.
-    let mut nt_index = vec![None::<usize>; tree.tokens.len()];
-    for (pos, (raw_idx, _)) in non_trivia.iter().enumerate() {
-        nt_index[*raw_idx] = Some(pos);
+/// Fast, lexer-only syntax highlighting restricted to `byte_range` (e.g. visible viewport lines).
+///
+/// Avoids running the full AST parser or allocating tokens outside the requested range,
+/// while still accurately tracking multi-line `/* ... */` block comment state before `byte_range`.
+/// Returned tokens have absolute byte spans inside `0..source.len()` and cover at least `byte_range`.
+pub fn highlight_range(source: &str, byte_range: Range<usize>) -> Vec<HighlightToken> {
+    if source.is_empty() || byte_range.start >= source.len() || byte_range.start >= byte_range.end {
+        return Vec::new();
+    }
+    let req_start = clamp_floor_char_boundary(source, byte_range.start);
+    let req_end = clamp_ceil_char_boundary(source, byte_range.end.min(source.len()));
+
+    // Expand to full enclosing lines (+1 line before/after) so lookbehind/lookahead
+    // classification (`@a.b`, `fn foo`, `.method(`) matches full-file highlighting.
+    let mut win_start = line_start_at(source, req_start);
+    if win_start > 0 {
+        win_start = line_start_at(source, win_start - 1);
+    }
+    let mut win_end = line_end_at(source, req_end);
+    if win_end < source.len() {
+        win_end = line_end_at(source, (win_end + 1).min(source.len()));
     }
 
-    let mut out = Vec::with_capacity(tree.tokens.len());
+    let mut out = Vec::new();
+    let mut lex_start = win_start;
 
-    for (raw_idx, token) in tree.tokens.iter().enumerate() {
+    // Fast-path block comment nesting check before `win_start`.
+    let depth = block_comment_depth_before(source, win_start);
+    if depth > 0 {
+        let close_pos = find_block_comment_close(source, win_start, win_end, depth);
+        if close_pos > win_start {
+            out.push(HighlightToken {
+                span: Span::new_with_end(win_start, close_pos),
+                kind: HighlightKind::Comment,
+            });
+        }
+        if close_pos >= win_end {
+            return out;
+        }
+        lex_start = close_pos;
+    }
+
+    let slice = &source[lex_start..win_end];
+    let mut tokens = Vec::with_capacity(slice.len() / 4 + 8);
+    let mut offset = lex_start;
+    for raw in lex::tokenize(slice) {
+        let span = Span::new(offset, raw.len);
+        offset = span.end;
+        tokens.push(SyntaxToken {
+            kind: raw.kind,
+            span,
+        });
+    }
+
+    let slice_highlights = highlight_slice_tokens(source, &tokens);
+    out.extend(slice_highlights);
+    out
+}
+
+fn clamp_floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn clamp_ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn line_start_at(s: &str, pos: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = pos.min(bytes.len());
+    while i > 0 {
+        if bytes[i - 1] == b'\n' {
+            return i;
+        }
+        i -= 1;
+    }
+    0
+}
+
+fn line_end_at(s: &str, pos: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = pos.min(bytes.len());
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Computes `/* ... */` block-comment nesting depth at `pos` without full tokenization.
+/// Skips line comments and string literals accurately; fast-exits when no `/*` precedes `pos`.
+fn block_comment_depth_before(source: &str, pos: usize) -> usize {
+    let prefix = &source.as_bytes()[..pos.min(source.len())];
+    if !prefix.windows(2).any(|w| w == b"/*") {
+        return 0;
+    }
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let len = prefix.len();
+    while i < len {
+        let b = prefix[i];
+        if depth > 0 {
+            if b == b'/' && i + 1 < len && prefix[i + 1] == b'*' {
+                depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < len && prefix[i + 1] == b'/' {
+                depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len {
+            if prefix[i + 1] == b'/' {
+                i += 2;
+                while i < len && prefix[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if prefix[i + 1] == b'*' {
+                depth = 1;
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                if prefix[i] == b'\\' {
+                    i += 2;
+                } else if prefix[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    depth
+}
+
+fn find_block_comment_close(source: &str, start: usize, limit: usize, mut depth: usize) -> usize {
+    let bytes = source.as_bytes();
+    let end = limit.min(bytes.len());
+    let mut i = start;
+    while i + 1 < end && depth > 0 {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    end
+}
+
+fn highlight_slice_tokens(source: &str, tokens: &[SyntaxToken]) -> Vec<HighlightToken> {
+    // Collect non-trivia tokens once for O(1) lookbehind / lookahead without an `Option` map.
+    let mut non_trivia: Vec<&SyntaxToken> = Vec::with_capacity(tokens.len() / 2 + 4);
+    for token in tokens {
+        if !is_trivia(token.kind) {
+            non_trivia.push(token);
+        }
+    }
+
+    let mut out = Vec::with_capacity(non_trivia.len() + 8);
+    let mut nt_pos = 0usize;
+
+    for token in tokens {
+        let trivia_tok = is_trivia(token.kind);
+        let cur_nt_pos = if trivia_tok {
+            None
+        } else {
+            let p = nt_pos;
+            nt_pos += 1;
+            Some(p)
+        };
         if token.span.start >= token.span.end || token.span.end > source.len() {
             continue;
         }
@@ -136,19 +322,18 @@ pub fn highlight_tree(tree: &SyntaxTree) -> Vec<HighlightToken> {
                 }
             },
             TokenKind::Ident => {
-                let text = tree.token_text(token);
-                let pos = nt_index[raw_idx];
-                let prev = pos
+                let text = &source[token.span.start..token.span.end];
+                let prev = cur_nt_pos
                     .and_then(|p| p.checked_sub(1))
-                    .map(|p| non_trivia[p].1);
-                let prev2 = pos
+                    .map(|p| non_trivia[p]);
+                let prev2 = cur_nt_pos
                     .and_then(|p| p.checked_sub(2))
-                    .map(|p| non_trivia[p].1);
-                let next = pos
+                    .map(|p| non_trivia[p]);
+                let next = cur_nt_pos
                     .and_then(|p| non_trivia.get(p + 1))
-                    .map(|(_, t)| *t);
+                    .copied();
 
-                let kind = classify_ident(tree, text, prev, prev2, next, pos, &non_trivia);
+                let kind = classify_ident(source, text, prev, prev2, next, cur_nt_pos, &non_trivia);
                 out.push(HighlightToken {
                     span: token.span,
                     kind,
@@ -219,8 +404,8 @@ fn is_trivia(kind: TokenKind) -> bool {
 }
 
 fn is_in_at_module_chain(
-    tree: &SyntaxTree,
-    non_trivia: &[(usize, &SyntaxToken)],
+    source: &str,
+    non_trivia: &[&SyntaxToken],
     pos: usize,
 ) -> bool {
     let mut i = pos;
@@ -228,13 +413,13 @@ fn is_in_at_module_chain(
         if i == 0 {
             return false;
         }
-        let prev = non_trivia[i - 1].1;
+        let prev = non_trivia[i - 1];
         if prev.kind == TokenKind::At {
             return true;
         }
-        if prev.kind == TokenKind::Dot && i >= 2 && non_trivia[i - 2].1.kind == TokenKind::Ident {
+        if prev.kind == TokenKind::Dot && i >= 2 && non_trivia[i - 2].kind == TokenKind::Ident {
             // Do not cross newlines when tracing `@a.b.c`.
-            if tree.source[non_trivia[i - 2].1.span.end..prev.span.start].contains('\n') {
+            if source[non_trivia[i - 2].span.end..prev.span.start].contains('\n') {
                 return false;
             }
             i -= 2;
@@ -245,16 +430,16 @@ fn is_in_at_module_chain(
 }
 
 fn classify_ident(
-    tree: &SyntaxTree,
+    source: &str,
     text: &str,
     prev: Option<&SyntaxToken>,
     prev2: Option<&SyntaxToken>,
     next: Option<&SyntaxToken>,
     pos: Option<usize>,
-    non_trivia: &[(usize, &SyntaxToken)],
+    non_trivia: &[&SyntaxToken],
 ) -> HighlightKind {
     if let Some(p) = pos
-        && is_in_at_module_chain(tree, non_trivia, p)
+        && is_in_at_module_chain(source, non_trivia, p)
     {
         if matches!(text, "root" | "super") {
             return HighlightKind::Keyword;
@@ -278,7 +463,7 @@ fn classify_ident(
 
     if let Some(prev_tok) = prev {
         if prev_tok.kind == TokenKind::Ident {
-            let prev_text = tree.token_text(prev_tok);
+            let prev_text = &source[prev_tok.span.start..prev_tok.span.end];
             match prev_text {
                 "fn" => return HighlightKind::Function,
                 "struct" | "enum" | "type" | "protocol" | "extend" | "as" => {
@@ -435,5 +620,51 @@ mod tests {
         assert!(tokens.iter().any(|t| {
             &src[t.span.start..t.span.end] == "true" && t.kind == HighlightKind::Boolean
         }));
+    }
+
+    #[test]
+    fn highlight_range_matches_full_highlight_including_multiline_block_comments() {
+        let mut src = String::new();
+        src.push_str("/* outer block comment\n");
+        src.push_str("   still inside block comment\n");
+        src.push_str("*/\n");
+        for i in 0..200 {
+            src.push_str(&format!(
+                "char(\"hero_{i}\").pose(\"smile\").at(0.5, 1.0)\n\"Line {i} ${{val}}\"\n"
+            ));
+        }
+        let full = highlight(&src);
+
+        // Slice covering lines inside & exiting the block comment.
+        let win1_start = src.find("still inside").unwrap();
+        let win1_end = src.find("hero_2").unwrap() + 12;
+        let range1 = highlight_range(&src, win1_start..win1_end);
+        assert!(
+            range1.iter().any(|t| t.kind == HighlightKind::Comment
+                && t.span.start <= win1_start
+                && t.span.end > win1_start),
+            "should detect surrounding block comment"
+        );
+        assert!(
+            range1.iter().any(|t| t.kind == HighlightKind::Method
+                && &src[t.span.start..t.span.end] == "pose"),
+            "should highlight code after closing */"
+        );
+
+        // Slice deep inside the file should match `highlight(&src)` token-for-token on that slice.
+        let win2_start = src.find("char(\"hero_150\")").unwrap();
+        let win2_end = src.find("char(\"hero_155\")").unwrap();
+        let range2 = highlight_range(&src, win2_start..win2_end);
+        let full_in_win: Vec<HighlightToken> = full
+            .iter()
+            .copied()
+            .filter(|t| t.span.start >= win2_start && t.span.end <= win2_end)
+            .collect();
+        let range_in_win: Vec<HighlightToken> = range2
+            .iter()
+            .copied()
+            .filter(|t| t.span.start >= win2_start && t.span.end <= win2_end)
+            .collect();
+        assert_eq!(range_in_win, full_in_win);
     }
 }

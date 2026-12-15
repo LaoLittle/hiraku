@@ -28,7 +28,7 @@ use bevy::{
 use hiraku_engine::runtime_control::RuntimeControlStatus;
 
 use crate::icons::{self, Icon};
-use crate::layout::Tooltip;
+use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
 use crate::model::{
     BasicBlockKind, EditorProject, GraphGroupKind, GraphNodeData, GraphNodeKind, GraphScope,
     ScriptDocument, StoryGraph,
@@ -39,7 +39,7 @@ use crate::model::{
 };
 use crate::theme::{color_to_linear_vec4, colors, command_accent};
 use crate::ui::multi_window::{
-    DetachPanelButton, DetachPanelIcon, DetachablePanel, PanelWindowQuery,
+    DetachPanelButton, DetachPanelIcon, DetachablePanel, MultiWindowManager, PanelWindowQuery,
     on_toggle_detach_panel_clicked,
 };
 use crate::ui::quick_jump::{
@@ -2694,6 +2694,8 @@ struct GraphLayerEntities<'w, 's> {
 }
 
 fn rebuild_graph_ui_on_change(
+    workspace_tab: Option<Res<WorkbenchWorkspaceTab>>,
+    multi_window: Option<Res<MultiWindowManager>>,
     project: Res<EditorProject>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     mut sync: ResMut<GraphSyncState>,
@@ -2713,6 +2715,17 @@ fn rebuild_graph_ui_on_change(
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
+    let graph_visible = workspace_tab
+        .as_deref()
+        .copied()
+        .unwrap_or(WorkbenchWorkspaceTab::Story)
+        == WorkbenchWorkspaceTab::Story
+        || multi_window
+            .as_deref()
+            .is_some_and(|mw| mw.is_detached(DetachablePanel::NodeGraph));
+    if !graph_visible {
+        return;
+    }
     if sync.last_graph_revision == project.graph_revision {
         return;
     }

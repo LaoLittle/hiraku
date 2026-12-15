@@ -31,7 +31,7 @@ use hiraku_engine::authoring::{
 };
 
 use crate::icons::{self, Icon};
-use crate::layout::Tooltip;
+use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
 use crate::model::{
     AsyncExecMode, CommandFields, ConditionAtom, ConditionCombinator, ConditionNode, ConditionOp,
     DurationUnit, EditorProject, FluentModifierCall, NewCommandPreset, PointKind, ValueSourceMode,
@@ -1065,6 +1065,7 @@ fn seed_initial_text_inputs(
 }
 
 fn rebuild_inspector_on_change(
+    workspace_tab: Option<Res<WorkbenchWorkspaceTab>>,
     project: Res<EditorProject>,
     mut state: ResMut<InspectorState>,
     mut q_scroll: Query<&mut ScrollPosition, With<InspectorScrollArea>>,
@@ -1072,6 +1073,14 @@ fn rebuild_inspector_on_change(
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
+    if workspace_tab
+        .as_deref()
+        .copied()
+        .unwrap_or(WorkbenchWorkspaceTab::Story)
+        != WorkbenchWorkspaceTab::Story
+    {
+        return;
+    }
     if state.last_revision == project.revision
         && state.last_tab == state.tab
         && state.last_source_preview_expanded == state.source_preview_expanded

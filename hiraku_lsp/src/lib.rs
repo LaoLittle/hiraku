@@ -8,7 +8,7 @@ pub mod service;
 
 pub use analysis::{Analysis, Diagnostic, Severity};
 pub use completion::{CompletionItem, CompletionKind, CompletionSymbol};
-pub use highlight::{HighlightKind, HighlightToken};
+pub use highlight::{HighlightKind, HighlightToken, highlight_range};
 pub use service::{DocumentKind, DocumentSnapshot, DocumentSymbol, FoldingRange, LanguageService, SymbolKind};
 use hiraku_script::{
     Stmt,

@@ -1889,9 +1889,13 @@ fn collect_expr_stmt(
     }
 }
 
-/// Generates updated `.hks` code for a single command and splices it into `source`
-/// at `item.span`.
-pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFields) -> Option<String> {
+/// Renders the updated `.hks` statement text for `item` with `fields`, without splicing it
+/// into the full document buffer.
+pub fn render_command_replacement(
+    source: &str,
+    item: &CommandItem,
+    fields: &CommandFields,
+) -> Option<String> {
     if item.span.start > item.span.end || item.span.end > source.len() {
         return None;
     }
@@ -2244,7 +2248,13 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
         }
         CommandFields::Raw { code } => code.clone(),
     };
+    Some(replacement)
+}
 
+/// Generates updated `.hks` code for a single command and splices it into `source`
+/// at `item.span`.
+pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFields) -> Option<String> {
+    let replacement = render_command_replacement(source, item, fields)?;
     let mut out = String::with_capacity(source.len() + replacement.len());
     out.push_str(&source[..item.span.start]);
     out.push_str(&replacement);

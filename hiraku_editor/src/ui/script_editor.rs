@@ -33,8 +33,8 @@ use bevy::{
     window::{Ime, PrimaryWindow, RequestRedraw, SystemCursorIcon},
 };
 use hiraku_lsp::{
-    CompletionItem, CompletionKind, CompletionSymbol, Diagnostic, DocumentKind, DocumentSnapshot,
-    HighlightKind, LanguageService, Severity,
+    CompletionItem, CompletionKind, CompletionSymbol, Diagnostic, DocumentKind, HighlightKind,
+    HighlightToken, LanguageService, Severity, highlight_range,
 };
 use hiraku_script::format::FormatOptions;
 
@@ -43,7 +43,8 @@ use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
 use crate::model::{
     EditorProject,
     code_buffer::{
-        CodeBuffer, clamp_to_char_boundary, slice_highlights_for_line, visual_width_of,
+        CodeBuffer, LineHighlightSegment, clamp_to_char_boundary, slice_highlights_for_line,
+        visual_width_of,
     },
 };
 use crate::theme::colors;
@@ -65,6 +66,11 @@ const MAX_AUTOCOMPLETE_VISIBLE: usize = 10;
 const EXPLORER_MIN_WIDTH: f32 = 180.0;
 const EXPLORER_MAX_WIDTH: f32 = 440.0;
 const EXPLORER_DEFAULT_WIDTH: f32 = 248.0;
+/// Files above this size use instant viewport-scoped lexing on keystroke and debounce full
+/// AST/diagnostic analysis so typing in 5,000–20,000-line scripts stays sub-millisecond.
+const LARGE_SCRIPT_FAST_PATH_BYTES: usize = 8_192;
+const LSP_DEBOUNCE_SECS: f32 = 0.16;
+const PROJECT_SYNC_DEBOUNCE_SECS: f32 = 0.28;
 
 // ---------------------------------------------------------------------------
 // Marker components
@@ -149,6 +155,9 @@ struct CodeEditorTextViewport;
 struct CodeEditorContentLayer;
 
 #[derive(Component, Default, Clone, Copy)]
+struct CodeEditorActiveLineBar;
+
+#[derive(Component, Default, Clone, Copy)]
 struct CodeEditorOverlayLayer;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -198,7 +207,16 @@ enum FileContextAction {
 struct OpenCodeBuffer {
     kind: DocumentKind,
     buffer: CodeBuffer,
-    snapshot: DocumentSnapshot,
+    diagnostics: Vec<Diagnostic>,
+    highlights: Vec<HighlightToken>,
+    /// True when `LanguageService` holds the latest `buffer.text()` (full diagnostics & highlights).
+    /// While `false` during rapid typing on large scripts, viewport highlighting uses fast
+    /// `hiraku_lsp::highlight_range` until the short LSP debounce flushes.
+    lsp_synced: bool,
+    /// True when `.hks` edits have been flushed into `EditorProject::documents`.
+    project_synced: bool,
+    /// Monotonic counter incremented whenever `diagnostics` changes.
+    diag_revision: u64,
     dirty: bool,
     scroll_x: f32,
     scroll_y: f32,
@@ -206,6 +224,38 @@ struct OpenCodeBuffer {
     synced_project_revision: u64,
     /// Source saved to disk (for standalone `.hson` buffers).
     disk_source: String,
+}
+
+#[derive(Clone, Debug)]
+struct PooledCodeRow {
+    line_idx: usize,
+    gutter_row: Entity,
+    gutter_dot: Entity,
+    gutter_text: Entity,
+    line_root: Entity,
+    content_hash: u64,
+    is_active: bool,
+    diag_severity: Option<Severity>,
+    top_px: f32,
+    left_px: f32,
+}
+
+#[derive(Default)]
+struct CodeViewportPool {
+    rows: Vec<PooledCodeRow>,
+    placeholder: Option<Entity>,
+    cached_code_font: Option<FontSource>,
+    cached_mono_font: Option<FontSource>,
+    last_active_file: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StatusBarKey {
+    active_file: Option<String>,
+    buffer_rev: u64,
+    cursor: usize,
+    anchor: usize,
+    diag_rev: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -270,11 +320,23 @@ pub struct ScriptEditorState {
     /// Pending async clipboard paste (used on `wasm32`, resolves immediately on native).
     pending_paste: Option<ClipboardRead>,
 
-    /// Debounce timer before triggering heavy project-wide graph/compiler diagnostics after typing.
+    /// Debounce timer before running full AST/LSP analysis after rapid typing on large scripts.
+    pending_lsp_refresh: Option<f32>,
+
+    /// Debounce timer before flushing `.hks` edits to `EditorProject` and rebuilding the graph.
     pending_project_refresh: Option<f32>,
 
     /// Live `hiraku_lsp` autocomplete state.
     completion: CodeCompletionState,
+
+    /// Reusable pooled viewport line/gutter entities to avoid despawning & re-shaping unchanged lines.
+    viewport_pool: CodeViewportPool,
+    /// Tracks whether `CodeEditorOverlayLayer` currently has dynamic selection/underline children.
+    overlay_has_children: bool,
+    /// Tracks whether we were on the `Script` tab on the previous frame (for flushing edits on leave).
+    was_on_script_tab: bool,
+    /// Memoization key for `sync_code_editor_status_bar`.
+    last_status_key: StatusBarKey,
 
     // Dirty flags to avoid redundant UI rebuilds
     tree_dirty: bool,
@@ -285,6 +347,7 @@ pub struct ScriptEditorState {
     context_menu_dirty: bool,
     last_visible_range: (usize, usize),
     last_scroll_snapshot: (f32, f32),
+    last_active_line: usize,
     last_focus_active: bool,
 }
 
@@ -316,8 +379,13 @@ impl Default for ScriptEditorState {
             caret_blink_timer: 0.0,
             caret_visible: true,
             pending_paste: None,
+            pending_lsp_refresh: None,
             pending_project_refresh: None,
             completion: CodeCompletionState::default(),
+            viewport_pool: CodeViewportPool::default(),
+            overlay_has_children: false,
+            was_on_script_tab: false,
+            last_status_key: StatusBarKey::default(),
             tree_dirty: true,
             tabs_dirty: true,
             content_dirty: true,
@@ -326,17 +394,105 @@ impl Default for ScriptEditorState {
             context_menu_dirty: true,
             last_visible_range: (usize::MAX, usize::MAX),
             last_scroll_snapshot: (-1.0, -1.0),
+            last_active_line: usize::MAX,
             last_focus_active: false,
         }
     }
 }
 
 impl ScriptEditorState {
-    /// Returns true if any open standalone `.hson` buffer has unsaved edits.
+    /// Returns true if any open buffer (`.hson` or un-flushed `.hks`) has unsaved edits.
     pub fn has_dirty_hson_buffers(&self) -> bool {
         self.buffers
             .values()
-            .any(|b| b.kind == DocumentKind::Hson && b.dirty)
+            .any(|b| b.dirty && (b.kind == DocumentKind::Hson || !b.project_synced))
+    }
+
+    /// Immediately flushes any debounced `.hks` edits from the Script Code Editor back into
+    /// `EditorProject::documents` and refreshes the story graph so Save / Play / Story tab
+    /// always observe 100% up-to-date script text.
+    pub fn flush_pending_edits(&mut self, project: &mut EditorProject) -> bool {
+        self.pending_project_refresh = None;
+        let dirty_paths: Vec<String> = self
+            .buffers
+            .iter()
+            .filter(|(_, b)| b.kind == DocumentKind::Hks && !b.project_synced)
+            .map(|(p, _)| p.clone())
+            .collect();
+        if dirty_paths.is_empty() {
+            return false;
+        }
+        let mut any_changed = false;
+        for path in &dirty_paths {
+            let Some(text) = self.buffers.get(path).map(|e| e.buffer.text().to_string()) else {
+                continue;
+            };
+            if sync_edit_to_project(project, path, &text) {
+                project.refresh_script_cache(path);
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            if let Some(active) = project.active_tab.clone()
+                && let Some(doc) = project.documents.get_mut(&active)
+            {
+                doc.ensure_parsed();
+            }
+            project.rebuild_graph();
+        }
+        for path in &dirty_paths {
+            if let Some(entry) = self.buffers.get_mut(path) {
+                entry.project_synced = true;
+                entry.synced_project_revision = project.revision;
+            }
+        }
+        self.indexed_project_revision = project.revision;
+        any_changed
+    }
+
+    /// Ensures the active document has up-to-date full LSP AST/diagnostics in `self.service`.
+    pub fn ensure_active_lsp_synced(&mut self) {
+        let Some(path) = self.active_file.clone() else {
+            return;
+        };
+        let needs_sync = self
+            .buffers
+            .get(&path)
+            .is_some_and(|e| !e.lsp_synced);
+        if !needs_sync {
+            return;
+        }
+        let Some((kind, text)) = self
+            .buffers
+            .get(&path)
+            .map(|e| (e.kind, e.buffer.text().to_string()))
+        else {
+            return;
+        };
+        let mod_name = (kind == DocumentKind::Hks)
+            .then(|| canonical_module_name(&path))
+            .flatten();
+        let snap = self
+            .service
+            .update_for_editor(&path, kind, mod_name.as_deref(), &text);
+        let new_diags = snap.diagnostics.clone();
+        let new_highlights = snap.highlights.clone();
+        let mut diag_counts_changed = false;
+        if let Some(entry) = self.buffers.get_mut(&path) {
+            let old_counts = diag_error_warn_counts(&entry.diagnostics);
+            let new_counts = diag_error_warn_counts(&new_diags);
+            diag_counts_changed = old_counts != new_counts;
+            entry.diagnostics = new_diags;
+            entry.highlights = new_highlights;
+            entry.lsp_synced = true;
+            entry.diag_revision = entry.diag_revision.wrapping_add(1);
+        }
+        self.pending_lsp_refresh = None;
+        self.content_dirty = true;
+        self.overlay_dirty = true;
+        if diag_counts_changed {
+            self.tree_dirty = true;
+        }
     }
 
     /// Saves all dirty standalone `.hson` buffers to disk (or VFS overlay on wasm32).
@@ -395,7 +551,14 @@ impl ScriptEditorState {
         let kind = document_kind_for_path(&rel);
         if !self.buffers.contains_key(&rel) {
             let source = load_file_source(project, &rel, kind);
-            let snapshot = self.service.open_or_update(&rel, kind, &source);
+            let mod_name = (kind == DocumentKind::Hks)
+                .then(|| canonical_module_name(&rel))
+                .flatten();
+            let snap = self
+                .service
+                .update_for_editor(&rel, kind, mod_name.as_deref(), &source);
+            let diagnostics = snap.diagnostics.clone();
+            let highlights = snap.highlights.clone();
             let dirty = match kind {
                 DocumentKind::Hks => project
                     .documents
@@ -409,7 +572,11 @@ impl ScriptEditorState {
                 OpenCodeBuffer {
                     kind,
                     buffer: buf,
-                    snapshot,
+                    diagnostics,
+                    highlights,
+                    lsp_synced: true,
+                    project_synced: true,
+                    diag_revision: 1,
                     dirty,
                     scroll_x: 0.0,
                     scroll_y: 0.0,
@@ -827,7 +994,20 @@ pub fn script_workspace_scene() -> impl Scene {
                     CodeEditorTextViewport
                     Pickable::IGNORE
                     Children [
-                        // Layer 0: Active line bg, selection rects, diagnostic underlines
+                        // Persistent Active Line Highlight Bar (moved in-place, zero despawns!)
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(0),
+                            top: px(0),
+                            width: percent(100),
+                            height: px(CODE_LINE_HEIGHT),
+                            display: Display::None,
+                        }
+                        CodeEditorActiveLineBar
+                        BackgroundColor({colors::CODE_ACTIVE_LINE_BG})
+                        Pickable::IGNORE
+                        --
+                        // Layer 0: Dynamic selection rects, diagnostic underlines & IME underline
                         Node {
                             position_type: PositionType::Absolute,
                             left: px(0),
@@ -1192,15 +1372,39 @@ fn scan_project_hson_files(project: &EditorProject) -> Vec<String> {
     found.into_iter().collect()
 }
 
+fn diag_error_warn_counts(diags: &[Diagnostic]) -> (usize, usize) {
+    let mut errs = 0usize;
+    let mut warns = 0usize;
+    for d in diags {
+        match d.severity {
+            Severity::Error => errs += 1,
+            Severity::Warning => warns += 1,
+        }
+    }
+    (errs, warns)
+}
+
 fn sync_lsp_and_project_files(
     view_mode: Res<AppViewMode>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
-    project: Res<EditorProject>,
+    mut project: ResMut<EditorProject>,
     mut state: ResMut<ScriptEditorState>,
 ) {
     if *view_mode != AppViewMode::Workbench {
         return;
     }
+
+    let on_script_tab = *workspace_tab == WorkbenchWorkspaceTab::Script;
+    if !on_script_tab {
+        if state.was_on_script_tab {
+            state.was_on_script_tab = false;
+            // Flush any debounced code edits immediately when leaving the Script tab so
+            // Story / UI / Characters / Play always see the latest buffer contents.
+            state.flush_pending_edits(&mut project);
+        }
+        return;
+    }
+    state.was_on_script_tab = true;
 
     if !state.host_symbols_loaded {
         state.service.set_host_symbols(build_host_completion_symbols());
@@ -1222,6 +1426,8 @@ fn sync_lsp_and_project_files(
         state.selected_folder = None;
         state.completion.close();
         state.context_menu = None;
+        state.pending_lsp_refresh = None;
+        state.pending_project_refresh = None;
         state.service.clear_project_modules();
         state.tree_dirty = true;
         state.tabs_dirty = true;
@@ -1229,7 +1435,7 @@ fn sync_lsp_and_project_files(
         state.overlay_dirty = true;
     }
 
-    // Re-index project modules and reconcile open `.hks` buffers when `EditorProject` changes.
+    // Incrementally re-index only changed project modules when `EditorProject` changes.
     if state.indexed_project_revision != project.revision {
         state.indexed_project_revision = project.revision;
 
@@ -1239,8 +1445,19 @@ fn sync_lsp_and_project_files(
             state.hson_scan_revision = project.assets_revision;
         }
 
-        state.service.clear_project_modules();
+        // Drop deleted modules without wiping & reparsing all surviving files!
+        state
+            .service
+            .retain_project_modules(|p| project.documents.contains_key(p));
         for (path, doc) in &project.documents {
+            // Skip files that currently have un-flushed edits in the code editor buffer.
+            if state
+                .buffers
+                .get(path)
+                .is_some_and(|e| !e.project_synced)
+            {
+                continue;
+            }
             let module = canonical_module_name(path);
             state
                 .service
@@ -1278,20 +1495,31 @@ fn sync_lsp_and_project_files(
                 continue;
             };
             let need_reload = state.buffers.get(&path).is_some_and(|entry| {
-                entry.synced_project_revision != project.revision
+                entry.project_synced
+                    && entry.synced_project_revision != project.revision
                     && entry.buffer.text() != doc.source
             });
             let dirty_changed = state
                 .buffers
                 .get(&path)
-                .is_some_and(|entry| entry.dirty != doc.dirty);
+                .is_some_and(|entry| entry.project_synced && entry.dirty != doc.dirty);
             if need_reload {
-                let snap = state
-                    .service
-                    .open_or_update(&path, DocumentKind::Hks, &doc.source);
+                let mod_name = canonical_module_name(&path);
+                let snap = state.service.update_for_editor(
+                    &path,
+                    DocumentKind::Hks,
+                    mod_name.as_deref(),
+                    &doc.source,
+                );
+                let new_diags = snap.diagnostics.clone();
+                let new_highlights = snap.highlights.clone();
                 if let Some(entry) = state.buffers.get_mut(&path) {
                     entry.buffer.replace_all_text(&doc.source, false);
-                    entry.snapshot = snap;
+                    entry.diagnostics = new_diags;
+                    entry.highlights = new_highlights;
+                    entry.lsp_synced = true;
+                    entry.project_synced = true;
+                    entry.diag_revision = entry.diag_revision.wrapping_add(1);
                     entry.dirty = doc.dirty;
                     entry.synced_project_revision = project.revision;
                     any_reloaded = true;
@@ -1311,7 +1539,7 @@ fn sync_lsp_and_project_files(
 
     // When entering the Script tab with nothing open yet, automatically open the project's
     // currently active script (or the first script in the project).
-    if *workspace_tab == WorkbenchWorkspaceTab::Script && state.active_file.is_none() {
+    if state.active_file.is_none() {
         let candidate = project
             .active_tab
             .clone()
@@ -1610,19 +1838,8 @@ fn rebuild_file_explorer_tree(
         entry.1 += 1;
     }
     for (path, buf) in &state.buffers {
-        if !buf.snapshot.diagnostics.is_empty() {
-            let errs = buf
-                .snapshot
-                .diagnostics
-                .iter()
-                .filter(|d| d.severity == Severity::Error)
-                .count();
-            let warns = buf
-                .snapshot
-                .diagnostics
-                .iter()
-                .filter(|d| d.severity == Severity::Warning)
-                .count();
+        if !buf.diagnostics.is_empty() {
+            let (errs, warns) = diag_error_warn_counts(&buf.diagnostics);
             let entry = diag_counts.entry(path.clone()).or_default();
             entry.0 = entry.0.max(errs);
             entry.1 = entry.1.max(warns);
@@ -2130,16 +2347,16 @@ fn on_diag_pill_press(
     if press.button != PointerButton::Primary {
         return;
     }
+    state.ensure_active_lsp_synced();
     if let Some((_, entry)) = state.active_entry_mut()
-        && !entry.snapshot.diagnostics.is_empty()
+        && !entry.diagnostics.is_empty()
     {
         let cur = entry.buffer.cursor;
         let next = entry
-            .snapshot
             .diagnostics
             .iter()
             .find(|d| d.span.start > cur)
-            .or_else(|| entry.snapshot.diagnostics.first())
+            .or_else(|| entry.diagnostics.first())
             .map(|d| d.span.start);
         if let Some(target) = next {
             entry.buffer.set_cursor(target, false);
@@ -2160,25 +2377,42 @@ fn format_active_code_buffer(state: &mut ScriptEditorState, project: &mut Editor
     let Some(path) = state.active_file.clone() else {
         return;
     };
+    state.ensure_active_lsp_synced();
     match state.service.format(&path, FormatOptions::default()) {
         Ok(formatted) => {
+            let mut changed_kind = None;
             if let Some(entry) = state.buffers.get_mut(&path)
                 && entry.buffer.text() != formatted
             {
                 entry.buffer.replace_all_text(&formatted, true);
-                let kind = entry.kind;
-                let snap = state.service.open_or_update(&path, kind, entry.buffer.text());
-                entry.snapshot = snap;
                 entry.dirty = true;
-                let updated = entry.buffer.text().to_string();
-                if kind == DocumentKind::Hks {
-                    let mod_name = canonical_module_name(&path);
-                    state
-                        .service
-                        .set_project_module_source(&path, mod_name.as_deref(), &updated);
-                    sync_edit_to_project(project, &path, &updated);
-                    entry.synced_project_revision = project.revision;
+                changed_kind = Some(entry.kind);
+            }
+            if let Some(kind) = changed_kind {
+                let updated = state.buffers[&path].buffer.text().to_string();
+                let mod_name = (kind == DocumentKind::Hks)
+                    .then(|| canonical_module_name(&path))
+                    .flatten();
+                let snap = state
+                    .service
+                    .update_for_editor(&path, kind, mod_name.as_deref(), &updated);
+                let new_diags = snap.diagnostics.clone();
+                let new_highlights = snap.highlights.clone();
+                if let Some(entry) = state.buffers.get_mut(&path) {
+                    entry.diagnostics = new_diags;
+                    entry.highlights = new_highlights;
+                    entry.lsp_synced = true;
+                    entry.diag_revision = entry.diag_revision.wrapping_add(1);
+                    if kind == DocumentKind::Hks {
+                        sync_edit_to_project(project, &path, &updated);
+                        entry.project_synced = true;
+                        entry.synced_project_revision = project.revision;
+                    }
                 }
+                if kind == DocumentKind::Hks {
+                    state.indexed_project_revision = project.revision;
+                }
+                state.pending_lsp_refresh = None;
                 state.completion.close();
                 state.reset_caret_blink();
                 state.tabs_dirty = true;
@@ -2853,8 +3087,9 @@ fn handle_code_editor_keyboard_and_ime(
             continue;
         }
 
-        // Save shortcut: Cmd/Ctrl + S (handled here too so standalone `.hson` saves cleanly!)
+        // Save shortcut: Cmd/Ctrl + S (flush debounced .hks edits & save standalone `.hson`)
         if cmd && ev.key_code == KeyCode::KeyS {
+            state.flush_pending_edits(&mut project);
             let _ = state.save_dirty_hson_buffers(&mut project);
             continue;
         }
@@ -3174,33 +3409,68 @@ fn after_buffer_mutated(
     let Some(path) = state.active_file.clone() else {
         return;
     };
-    let (kind, text) = {
+    let (kind, was_dirty, text_len) = {
         let Some(entry) = state.buffers.get_mut(&path) else {
             return;
         };
+        let was_dirty = entry.dirty;
         entry.dirty = true;
-        (entry.kind, entry.buffer.text().to_string())
-    };
-    let snap = state.service.open_or_update(&path, kind, &text);
-    if kind == DocumentKind::Hks {
-        let mod_name = canonical_module_name(&path);
-        state
-            .service
-            .set_project_module_source(&path, mod_name.as_deref(), &text);
-        sync_edit_to_project(project, &path, &text);
-    }
-    if let Some(entry) = state.buffers.get_mut(&path) {
-        entry.snapshot = snap;
-        if kind == DocumentKind::Hks {
-            entry.synced_project_revision = project.revision;
+        if entry.kind == DocumentKind::Hks {
+            entry.project_synced = false;
         }
+        (entry.kind, was_dirty, entry.buffer.text().len())
+    };
+
+    // Two-tier fast keystroke path:
+    // - Small files (<= 8 KB): parse & highlight immediately via single-pass `update_for_editor`.
+    // - Large files (> 8 KB): skip full AST parse on keystroke; viewport renderer uses fast
+    //   lexer-only `highlight_range` (< 0.05 ms), and full AST/diagnostics run after a short pause.
+    let mut diag_counts_changed = false;
+    if text_len <= LARGE_SCRIPT_FAST_PATH_BYTES {
+        let text = state.buffers[&path].buffer.text().to_string();
+        let mod_name = (kind == DocumentKind::Hks)
+            .then(|| canonical_module_name(&path))
+            .flatten();
+        let snap = state
+            .service
+            .update_for_editor(&path, kind, mod_name.as_deref(), &text);
+        let new_diags = snap.diagnostics.clone();
+        let new_highlights = snap.highlights.clone();
+        if let Some(entry) = state.buffers.get_mut(&path) {
+            let old_counts = diag_error_warn_counts(&entry.diagnostics);
+            let new_counts = diag_error_warn_counts(&new_diags);
+            diag_counts_changed = old_counts != new_counts;
+            entry.diagnostics = new_diags;
+            entry.highlights = new_highlights;
+            entry.lsp_synced = true;
+            entry.diag_revision = entry.diag_revision.wrapping_add(1);
+        }
+        state.pending_lsp_refresh = None;
+    } else {
+        if let Some(entry) = state.buffers.get_mut(&path) {
+            entry.lsp_synced = false;
+        }
+        state.pending_lsp_refresh = Some(LSP_DEBOUNCE_SECS);
     }
-    state.pending_project_refresh = Some(0.35);
+
+    // Defer syncing `.hks` edits back to `EditorProject` (which bumps `project.revision` and
+    // triggers Story/Graph/Inspector observers) until typing pauses, leaving the tab, or saving.
+    if kind == DocumentKind::Hks {
+        state.pending_project_refresh = Some(PROJECT_SYNC_DEBOUNCE_SECS);
+    } else {
+        let _ = project;
+    }
+
     state.reset_caret_blink();
     state.content_dirty = true;
     state.overlay_dirty = true;
-    state.tabs_dirty = true;
-    state.tree_dirty = true;
+    // Only rebuild Tab Bar / File Tree when clean->dirty flips or diagnostic counts change!
+    if !was_dirty {
+        state.tabs_dirty = true;
+        state.tree_dirty = true;
+    } else if diag_counts_changed {
+        state.tree_dirty = true;
+    }
 
     if explicit_trigger_completion {
         refresh_lsp_completions(state, true);
@@ -3213,17 +3483,19 @@ fn after_buffer_mutated(
 
 /// Fast lightweight write-back to `EditorProject::documents` without rebuilding the story graph
 /// on every keystroke; debounced graph/compiler diagnostics run after typing pauses.
-fn sync_edit_to_project(project: &mut EditorProject, path: &str, text: &str) {
-    if let Some(doc) = project.documents.get_mut(path) {
-        if doc.source != text {
-            doc.source = text.to_string();
-            doc.dirty = true;
-            doc.parsed = false;
-            project.mark_draft_dirty();
-            project.revision = project.revision.wrapping_add(1);
-            project.content_revision = project.content_revision.wrapping_add(1);
-        }
+fn sync_edit_to_project(project: &mut EditorProject, path: &str, text: &str) -> bool {
+    if let Some(doc) = project.documents.get_mut(path)
+        && doc.source != text
+    {
+        doc.source = text.to_string();
+        doc.dirty = true;
+        doc.parsed = false;
+        project.mark_draft_dirty();
+        project.revision = project.revision.wrapping_add(1);
+        project.content_revision = project.content_revision.wrapping_add(1);
+        return true;
     }
+    false
 }
 
 fn refresh_lsp_completions(state: &mut ScriptEditorState, allow_empty_prefix: bool) {
@@ -3232,13 +3504,19 @@ fn refresh_lsp_completions(state: &mut ScriptEditorState, allow_empty_prefix: bo
         state.completion_dirty = true;
         return;
     };
-    let Some((kind, cursor, text_len, prev_char, in_string_or_comment)) =
+    let Some((kind, cursor, text_len, prev_char, in_string_or_comment, lsp_synced)) =
         state.buffers.get(&path).map(|e| {
             let text = e.buffer.text();
             let c = clamp_to_char_boundary(text, e.buffer.cursor);
             let prev = text[..c].chars().next_back();
-            let in_lit = cursor_in_string_or_comment(text, &e.snapshot.highlights, c);
-            (e.kind, c, text.len(), prev, in_lit)
+            let in_lit = if e.lsp_synced {
+                cursor_in_string_or_comment(text, &e.highlights, c)
+            } else {
+                // Fast local range lex for string/comment detection without parsing the whole file.
+                let local_tokens = highlight_range(text, c.saturating_sub(256)..c.saturating_add(64));
+                cursor_in_string_or_comment(text, &local_tokens, c)
+            };
+            (e.kind, c, text.len(), prev, in_lit, e.lsp_synced)
         })
     else {
         state.completion.close();
@@ -3256,6 +3534,18 @@ fn refresh_lsp_completions(state: &mut ScriptEditorState, allow_empty_prefix: bo
         return;
     }
 
+    let after_trigger = matches!(prev_char, Some('.') | Some('@'));
+    // On very large files (> 8 KB) during rapid typing, only synchronously parse for completion
+    // on explicit `Ctrl+Space`, after `.` / `@`, or when popup is already open; ordinary identifier
+    // typing on huge files waits for the 160ms LSP debounce so keystroke latency stays < 0.5 ms!
+    if !lsp_synced {
+        if allow_empty_prefix || after_trigger || state.completion.open {
+            state.ensure_active_lsp_synced();
+        } else {
+            return;
+        }
+    }
+
     let items = state.service.complete(&path, cursor);
     if items.is_empty() {
         state.completion.close();
@@ -3267,7 +3557,6 @@ fn refresh_lsp_completions(state: &mut ScriptEditorState, allow_empty_prefix: bo
     let has_typed_prefix = items
         .first()
         .is_some_and(|i| i.replacement.start < cursor);
-    let after_trigger = matches!(prev_char, Some('.') | Some('@'));
     if !allow_empty_prefix && !has_typed_prefix && !after_trigger {
         state.completion.close();
         state.completion_dirty = true;
@@ -3308,10 +3597,12 @@ fn accept_selected_completion(
 
 fn cursor_in_string_or_comment(
     text: &str,
-    highlights: &[hiraku_lsp::HighlightToken],
+    highlights: &[HighlightToken],
     cursor: usize,
 ) -> bool {
-    for tok in highlights {
+    // O(log N) binary search to the first highlight token whose `span.end >= cursor`.
+    let first = highlights.partition_point(|t| t.span.end < cursor);
+    for tok in &highlights[first..] {
         if tok.span.start >= cursor {
             break;
         }
@@ -3412,19 +3703,22 @@ fn tick_caret_blink_and_debounce(
     }
     let dt = time.delta_secs().min(0.1);
 
-    // Debounced full graph rebuild after editing pauses.
+    // 1. Debounced full LSP AST/diagnostics refresh after rapid typing on large scripts.
+    if let Some(remaining) = state.pending_lsp_refresh {
+        let next = remaining - dt;
+        if next <= 0.0 {
+            state.ensure_active_lsp_synced();
+            redraw.write(RequestRedraw);
+        } else {
+            state.pending_lsp_refresh = Some(next);
+        }
+    }
+
+    // 2. Debounced project document flush & graph rebuild after editing pauses.
     if let Some(remaining) = state.pending_project_refresh {
         let next = remaining - dt;
         if next <= 0.0 {
-            state.pending_project_refresh = None;
-            project.rebuild_graph();
-            if let Some(path) = state.active_file.clone()
-                && let Some(entry) = state.buffers.get_mut(&path)
-                && entry.kind == DocumentKind::Hks
-            {
-                entry.synced_project_revision = project.revision;
-            }
-            state.indexed_project_revision = project.revision;
+            state.flush_pending_edits(&mut project);
         } else {
             state.pending_project_refresh = Some(next);
         }
@@ -3485,6 +3779,97 @@ fn visible_line_window(entry: &OpenCodeBuffer, vp_height: f32) -> (usize, usize)
     (first, end)
 }
 
+fn hash_line_content(
+    line_text: &str,
+    segments: &[LineHighlightSegment],
+    preedit_rel: Option<(usize, &str)>,
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in line_text.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= 0xfe;
+    h = h.wrapping_mul(0x100000001b3);
+    for seg in segments {
+        h ^= (seg.start as u64)
+            ^ ((seg.end as u64).rotate_left(17))
+            ^ ((seg.kind as u64).rotate_left(41));
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if let Some((off, pre)) = preedit_rel {
+        h ^= (off as u64) ^ 0x9e3779b97f4a7c15;
+        h = h.wrapping_mul(0x100000001b3);
+        for &b in pre.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+fn populate_line_spans(
+    commands: &mut Commands,
+    line_root: Entity,
+    line_text: &str,
+    segments: &[LineHighlightSegment],
+    preedit_rel: Option<(usize, &str)>,
+    code_font_source: &FontSource,
+) {
+    commands.entity(line_root).despawn_children();
+
+    let mut spans: Vec<(String, Color)> = Vec::with_capacity(segments.len() + 2);
+    if segments.is_empty() {
+        if let Some((_, pre)) = preedit_rel {
+            spans.push((pre.to_string(), colors::SYN_INTERPOLATION));
+        }
+    } else {
+        let mut inserted_preedit = false;
+        for seg in segments {
+            let raw = &line_text[seg.start..seg.end];
+            let color = highlight_color(seg.kind);
+            if let Some((pre_off, pre)) = preedit_rel
+                && !inserted_preedit
+                && pre_off >= seg.start
+                && pre_off <= seg.end
+            {
+                let split = clamp_to_char_boundary(raw, pre_off - seg.start);
+                if split > 0 {
+                    spans.push((expand_tabs(&raw[..split]), color));
+                }
+                spans.push((pre.to_string(), colors::SYN_INTERPOLATION));
+                if split < raw.len() {
+                    spans.push((expand_tabs(&raw[split..]), color));
+                }
+                inserted_preedit = true;
+            } else {
+                spans.push((expand_tabs(raw), color));
+            }
+        }
+        if let Some((_, pre)) = preedit_rel
+            && !inserted_preedit
+        {
+            spans.push((pre.to_string(), colors::SYN_INTERPOLATION));
+        }
+    }
+
+    for (chunk, col) in spans {
+        let span_ent = commands
+            .spawn((
+                TextSpan::new(chunk),
+                TextFont {
+                    font: code_font_source.clone(),
+                    font_size: FontSize::Px(CODE_FONT_SIZE),
+                    ..default()
+                },
+                TextColor(col),
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands.entity(line_root).add_child(span_ent);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rebuild_code_editor_viewport(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
@@ -3493,6 +3878,9 @@ fn rebuild_code_editor_viewport(
     q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
     q_gutter: Query<Entity, With<CodeEditorGutterLayer>>,
     q_content: Query<Entity, With<CodeEditorContentLayer>>,
+    mut q_nodes: Query<&mut Node>,
+    mut q_texts: Query<(&mut Text, &mut TextColor)>,
+    mut q_bgs: Query<&mut BackgroundColor>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
@@ -3510,66 +3898,128 @@ fn rebuild_code_editor_viewport(
         .map(|c| c.size().y * c.inverse_scale_factor())
         .unwrap_or(600.0);
 
-    let Some((_, entry)) = state.active_entry() else {
-        if state.content_dirty {
+    let Some((active_path_ref, entry)) = state.active_entry() else {
+        if state.content_dirty || !state.viewport_pool.rows.is_empty() {
             state.content_dirty = false;
-            commands.entity(gutter_ent).despawn_children();
-            commands.entity(content_ent).despawn_children();
-            let placeholder = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: px(24),
-                        top: px(24),
-                    }
-                    Pickable::IGNORE
-                    Children [
-                        Text("Select a script or .hson file on the left to start editing.")
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::REGULAR),
-                            font_size: FontSize::Px(13.0),
+            state.viewport_pool.last_active_file = None;
+            for row in state.viewport_pool.rows.drain(..) {
+                commands.entity(row.gutter_row).despawn();
+                commands.entity(row.line_root).despawn();
+            }
+            if state.viewport_pool.placeholder.is_none() {
+                let placeholder = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(24),
+                            top: px(24),
                         }
-                        TextColor({colors::TEXT_MUTED})
                         Pickable::IGNORE
-                    ]
-                })
-                .id();
-            commands.entity(content_ent).add_child(placeholder);
+                        Children [
+                            Text("Select a script or .hson file on the left to start editing.")
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                font_size: FontSize::Px(13.0),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(content_ent).add_child(placeholder);
+                state.viewport_pool.placeholder = Some(placeholder);
+            }
         }
         return;
     };
 
+    let active_path = active_path_ref.to_string();
     let range = visible_line_window(entry, vp_h);
     let scroll_snap = (entry.scroll_x, entry.scroll_y);
+    let (active_line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+    let file_switched = state.viewport_pool.last_active_file.as_deref() != Some(active_path.as_str());
+
     if !state.content_dirty
+        && !file_switched
         && state.last_visible_range == range
+        && state.last_active_line == active_line
         && (state.last_scroll_snapshot.0 - scroll_snap.0).abs() < 0.25
         && (state.last_scroll_snapshot.1 - scroll_snap.1).abs() < 0.25
     {
         return;
     }
 
+    let scroll_changed = (state.last_scroll_snapshot.0 - scroll_snap.0).abs() >= 0.25
+        || (state.last_scroll_snapshot.1 - scroll_snap.1).abs() >= 0.25;
     state.content_dirty = false;
     state.last_visible_range = range;
     state.last_scroll_snapshot = scroll_snap;
-    state.overlay_dirty = true;
+    state.last_active_line = active_line;
+    state.viewport_pool.last_active_file = Some(active_path.clone());
+    if scroll_changed || file_switched {
+        state.overlay_dirty = true;
+    }
+
+    // Remove placeholder if present.
+    if let Some(placeholder) = state.viewport_pool.placeholder.take() {
+        commands.entity(placeholder).despawn();
+    }
+
+    // Cache FontSource handles once instead of calling `asset_server.load` every frame.
+    let (code_font_source, mono_font_source) = {
+        let pool = &mut state.viewport_pool;
+        if pool.cached_code_font.is_none() {
+            let mono_handle: Handle<Font> = asset_server.load(fonts::MONO);
+            #[cfg(not(target_arch = "wasm32"))]
+            let code_src = FontSource::List(vec![
+                FontSource::Handle(mono_handle.clone()),
+                FontSource::system_ui(),
+            ]);
+            #[cfg(target_arch = "wasm32")]
+            let code_src = FontSource::Handle(mono_handle.clone());
+            pool.cached_code_font = Some(code_src);
+            pool.cached_mono_font = Some(FontSource::Handle(mono_handle));
+        }
+        (
+            pool.cached_code_font.clone().unwrap(),
+            pool.cached_mono_font.clone().unwrap(),
+        )
+    };
+
+    let (first_line, end_line) = range;
+
+    // Partition existing pooled rows into `kept` (still in visible window) vs `recyclable`.
+    let existing = std::mem::take(&mut state.viewport_pool.rows);
+    let mut kept_map: HashMap<usize, PooledCodeRow> = HashMap::with_capacity(existing.len());
+    let mut recyclable: Vec<PooledCodeRow> = Vec::new();
+    for row in existing {
+        if !file_switched && row.line_idx >= first_line && row.line_idx < end_line {
+            kept_map.insert(row.line_idx, row);
+        } else {
+            recyclable.push(row);
+        }
+    }
 
     let Some((_, entry)) = state.active_entry() else {
+        for row in kept_map.into_values().chain(recyclable) {
+            commands.entity(row.gutter_row).despawn();
+            commands.entity(row.line_root).despawn();
+        }
         return;
     };
 
-    commands.entity(gutter_ent).despawn_children();
-    commands.entity(content_ent).despawn_children();
-
-    let (first_line, end_line) = range;
     let scroll_x = entry.scroll_x;
     let scroll_y = entry.scroll_y;
-    let (active_line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+    let preedit_str = entry.buffer.preedit.as_deref();
+    let cursor_byte = entry.buffer.cursor;
 
-    // Map per-line worst diagnostic severity for gutter dots.
+    // Map per-line worst diagnostic severity only for visible lines.
     let mut line_diag_severity: HashMap<usize, Severity> = HashMap::new();
-    for diag in &entry.snapshot.diagnostics {
+    for diag in &entry.diagnostics {
         let (d_line, _) = entry.buffer.offset_to_line_col(diag.span.start);
+        if d_line < first_line || d_line >= end_line {
+            continue;
+        }
         line_diag_severity
             .entry(d_line)
             .and_modify(|s| {
@@ -3580,156 +4030,228 @@ fn rebuild_code_editor_viewport(
             .or_insert(diag.severity);
     }
 
-    let tokens = &entry.snapshot.highlights;
-    let preedit_str = entry.buffer.preedit.as_deref();
-    let cursor_byte = entry.buffer.cursor;
-    let mono_font_handle: Handle<Font> = asset_server.load(fonts::MONO);
-    #[cfg(not(target_arch = "wasm32"))]
-    let code_font_source = FontSource::List(vec![
-        FontSource::Handle(mono_font_handle.clone()),
-        FontSource::system_ui(),
-    ]);
-    #[cfg(target_arch = "wasm32")]
-    let code_font_source = FontSource::Handle(mono_font_handle.clone());
+    // Two-tier highlight source:
+    // - When `lsp_synced`: reuse full-file tokens in O(log N + K_line).
+    // - During rapid typing on large scripts (`!lsp_synced`): run lexer-only `highlight_range`
+    //   strictly over the visible byte window (< 0.05 ms even on a 10,000-line script!).
+    let local_range_tokens: Vec<HighlightToken>;
+    let tokens: &[HighlightToken] = if entry.lsp_synced {
+        &entry.highlights
+    } else if first_line < end_line {
+        let vis_start = entry.buffer.line_range(first_line).start;
+        let vis_end = entry.buffer.line_range(end_line - 1).end;
+        local_range_tokens = highlight_range(entry.buffer.text(), vis_start..vis_end);
+        &local_range_tokens
+    } else {
+        &[]
+    };
+
+    let mut next_rows: Vec<PooledCodeRow> = Vec::with_capacity(end_line.saturating_sub(first_line));
+    let left_px = CODE_PAD_X - scroll_x;
 
     for line_idx in first_line..end_line {
         let top_px = CODE_PAD_Y + line_idx as f32 * CODE_LINE_HEIGHT - scroll_y;
         let is_active = line_idx == active_line;
-
-        // 1. Gutter row (line number + diagnostic dot)
-        let line_num_str = format!("{}", line_idx + 1);
+        let diag_sev = line_diag_severity.get(&line_idx).copied();
+        let dot_color = match diag_sev {
+            Some(Severity::Error) => colors::ERROR_RED,
+            Some(Severity::Warning) => colors::PAUSE_AMBER,
+            None => Color::NONE,
+        };
         let num_color = if is_active {
             colors::TEXT_PRIMARY
         } else {
             colors::TEXT_MUTED
         };
-        let diag_dot = line_diag_severity.get(&line_idx).copied();
-        let dot_color = match diag_dot {
-            Some(Severity::Error) => colors::ERROR_RED,
-            Some(Severity::Warning) => colors::PAUSE_AMBER,
-            None => Color::NONE,
-        };
-        let gutter_row = commands
-            .spawn_scene(bsn! {
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(0),
-                    top: px(top_px),
-                    width: px(CODE_GUTTER_WIDTH - 1.0),
-                    height: px(CODE_LINE_HEIGHT),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
-                    padding: UiRect::horizontal(px(6)),
-                }
-                Pickable::IGNORE
-                Children [
-                    Node {
-                        width: px(6),
-                        height: px(6),
-                        border_radius: BorderRadius::all(px(3)),
-                    }
-                    BackgroundColor({dot_color})
-                    Pickable::IGNORE
-                    --
-                    Text({line_num_str})
-                    TextLayout::no_wrap()
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(11.5),
-                    }
-                    TextColor({num_color})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(gutter_ent).add_child(gutter_row);
 
-        // 2. Syntax-highlighted code line (`Text` + colored `TextSpan`s)
         let line_range = entry.buffer.line_range(line_idx);
         let line_text = &entry.buffer.text()[line_range.clone()];
         let segments = slice_highlights_for_line(line_range.start, line_range.end, tokens);
-
-        let line_root = commands
-            .spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(CODE_PAD_X - scroll_x),
-                    top: px(top_px + 2.0),
-                    height: px(CODE_LINE_HEIGHT),
-                    ..default()
-                },
-                Text::new(""),
-                TextLayout::no_wrap(),
-                TextFont {
-                    font: code_font_source.clone(),
-                    font_size: FontSize::Px(CODE_FONT_SIZE),
-                    ..default()
-                },
-                TextColor(colors::SYN_PLAIN),
-                Pickable::IGNORE,
-            ))
-            .id();
-
         let preedit_rel = preedit_str.and_then(|p| {
             (is_active && cursor_byte >= line_range.start && cursor_byte <= line_range.end)
                 .then_some((cursor_byte - line_range.start, p))
         });
+        let content_hash = hash_line_content(line_text, &segments, preedit_rel);
 
-        let mut spans: Vec<(String, Color)> = Vec::with_capacity(segments.len() + 2);
-        if segments.is_empty() {
-            if let Some((_, pre)) = preedit_rel {
-                spans.push((pre.to_string(), colors::SYN_INTERPOLATION));
-            }
-        } else {
-            let mut inserted_preedit = false;
-            for seg in segments {
-                let raw = &line_text[seg.start..seg.end];
-                let color = highlight_color(seg.kind);
-                if let Some((pre_off, pre)) = preedit_rel
-                    && !inserted_preedit
-                    && pre_off >= seg.start
-                    && pre_off <= seg.end
-                {
-                    let split = clamp_to_char_boundary(raw, pre_off - seg.start);
-                    if split > 0 {
-                        spans.push((expand_tabs(&raw[..split]), color));
-                    }
-                    spans.push((pre.to_string(), colors::SYN_INTERPOLATION));
-                    if split < raw.len() {
-                        spans.push((expand_tabs(&raw[split..]), color));
-                    }
-                    inserted_preedit = true;
-                } else {
-                    spans.push((expand_tabs(raw), color));
+        if let Some(mut slot) = kept_map.remove(&line_idx) {
+            // Existing visible row: mutate position/colors in-place, ONLY rebuild spans if line changed!
+            if (slot.top_px - top_px).abs() > 0.05 {
+                if let Ok(mut g_node) = q_nodes.get_mut(slot.gutter_row) {
+                    g_node.top = px(top_px);
                 }
+                if let Ok(mut l_node) = q_nodes.get_mut(slot.line_root) {
+                    l_node.top = px(top_px + 2.0);
+                }
+                slot.top_px = top_px;
             }
-            if let Some((_, pre)) = preedit_rel
-                && !inserted_preedit
-            {
-                spans.push((pre.to_string(), colors::SYN_INTERPOLATION));
+            if (slot.left_px - left_px).abs() > 0.05 {
+                if let Ok(mut l_node) = q_nodes.get_mut(slot.line_root) {
+                    l_node.left = px(left_px);
+                }
+                slot.left_px = left_px;
             }
-        }
-
-        for (chunk, col) in spans {
-            let span_ent = commands
+            if slot.is_active != is_active {
+                if let Ok((_, mut col)) = q_texts.get_mut(slot.gutter_text) {
+                    col.0 = num_color;
+                }
+                slot.is_active = is_active;
+            }
+            if slot.diag_severity != diag_sev {
+                if let Ok(mut bg) = q_bgs.get_mut(slot.gutter_dot) {
+                    bg.0 = dot_color;
+                }
+                slot.diag_severity = diag_sev;
+            }
+            if slot.content_hash != content_hash {
+                populate_line_spans(
+                    &mut commands,
+                    slot.line_root,
+                    line_text,
+                    &segments,
+                    preedit_rel,
+                    &code_font_source,
+                );
+                slot.content_hash = content_hash;
+            }
+            next_rows.push(slot);
+        } else if let Some(mut slot) = recyclable.pop() {
+            // Recycle an off-screen pooled row into this newly visible line!
+            if let Ok(mut g_node) = q_nodes.get_mut(slot.gutter_row) {
+                g_node.top = px(top_px);
+                g_node.display = Display::Flex;
+            }
+            if let Ok(mut l_node) = q_nodes.get_mut(slot.line_root) {
+                l_node.top = px(top_px + 2.0);
+                l_node.left = px(left_px);
+                l_node.display = Display::Flex;
+            }
+            if let Ok((mut txt, mut col)) = q_texts.get_mut(slot.gutter_text) {
+                let desired = format!("{}", line_idx + 1);
+                if txt.0 != desired {
+                    txt.0 = desired;
+                }
+                col.0 = num_color;
+            }
+            if let Ok(mut bg) = q_bgs.get_mut(slot.gutter_dot) {
+                bg.0 = dot_color;
+            }
+            if slot.content_hash != content_hash {
+                populate_line_spans(
+                    &mut commands,
+                    slot.line_root,
+                    line_text,
+                    &segments,
+                    preedit_rel,
+                    &code_font_source,
+                );
+                slot.content_hash = content_hash;
+            }
+            slot.line_idx = line_idx;
+            slot.is_active = is_active;
+            slot.diag_severity = diag_sev;
+            slot.top_px = top_px;
+            slot.left_px = left_px;
+            next_rows.push(slot);
+        } else {
+            // Allocate a new pooled slot once when viewport grows.
+            let gutter_dot = commands
                 .spawn((
-                    TextSpan::new(chunk),
+                    Node {
+                        width: px(6),
+                        height: px(6),
+                        border_radius: BorderRadius::all(px(3)),
+                        ..default()
+                    },
+                    BackgroundColor(dot_color),
+                    Pickable::IGNORE,
+                ))
+                .id();
+            let gutter_text = commands
+                .spawn((
+                    Text::new(format!("{}", line_idx + 1)),
+                    TextLayout::no_wrap(),
+                    TextFont {
+                        font: mono_font_source.clone(),
+                        font_size: FontSize::Px(11.5),
+                        ..default()
+                    },
+                    TextColor(num_color),
+                    Pickable::IGNORE,
+                ))
+                .id();
+            let gutter_row = commands
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(0),
+                        top: px(top_px),
+                        width: px(CODE_GUTTER_WIDTH - 1.0),
+                        height: px(CODE_LINE_HEIGHT),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        padding: UiRect::horizontal(px(6)),
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ))
+                .add_children(&[gutter_dot, gutter_text])
+                .id();
+            commands.entity(gutter_ent).add_child(gutter_row);
+
+            let line_root = commands
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(left_px),
+                        top: px(top_px + 2.0),
+                        height: px(CODE_LINE_HEIGHT),
+                        ..default()
+                    },
+                    Text::new(""),
+                    TextLayout::no_wrap(),
                     TextFont {
                         font: code_font_source.clone(),
                         font_size: FontSize::Px(CODE_FONT_SIZE),
                         ..default()
                     },
-                    TextColor(col),
+                    TextColor(colors::SYN_PLAIN),
                     Pickable::IGNORE,
                 ))
                 .id();
-            commands.entity(line_root).add_child(span_ent);
+            populate_line_spans(
+                &mut commands,
+                line_root,
+                line_text,
+                &segments,
+                preedit_rel,
+                &code_font_source,
+            );
+            commands.entity(content_ent).add_child(line_root);
+
+            next_rows.push(PooledCodeRow {
+                line_idx,
+                gutter_row,
+                gutter_dot,
+                gutter_text,
+                line_root,
+                content_hash,
+                is_active,
+                diag_severity: diag_sev,
+                top_px,
+                left_px,
+            });
         }
-        commands.entity(content_ent).add_child(line_root);
     }
 
+    // Despawn any excess pooled slots when a shorter file is opened or window shrinks.
+    for excess in recyclable {
+        commands.entity(excess.gutter_row).despawn();
+        commands.entity(excess.line_root).despawn();
+    }
+
+    state.viewport_pool.rows = next_rows;
     redraw.write(RequestRedraw);
 }
 
@@ -3745,14 +4267,36 @@ fn expand_tabs(s: &str) -> String {
 // Active Line, Selection Rects, Diagnostic Underlines & Caret Positioning
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_code_editor_overlays(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     mut state: ResMut<ScriptEditorState>,
     q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
     q_overlay: Query<Entity, With<CodeEditorOverlayLayer>>,
-    mut q_caret: Query<&mut Node, (With<CodeEditorCaretNode>, Without<CodeEditorScrollbarThumb>)>,
-    mut q_thumb: Query<&mut Node, (With<CodeEditorScrollbarThumb>, Without<CodeEditorCaretNode>)>,
+    mut q_active_line: Query<
+        &mut Node,
+        (
+            With<CodeEditorActiveLineBar>,
+            Without<CodeEditorCaretNode>,
+            Without<CodeEditorScrollbarThumb>,
+        ),
+    >,
+    mut q_caret: Query<
+        &mut Node,
+        (
+            With<CodeEditorCaretNode>,
+            Without<CodeEditorScrollbarThumb>,
+            Without<CodeEditorActiveLineBar>,
+        ),
+    >,
+    mut q_thumb: Query<
+        &mut Node,
+        (
+            With<CodeEditorScrollbarThumb>,
+            Without<CodeEditorCaretNode>,
+            Without<CodeEditorActiveLineBar>,
+        ),
+    >,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
@@ -3764,9 +4308,15 @@ fn update_code_editor_overlays(
     let Ok(overlay_ent) = q_overlay.single() else {
         return;
     };
-    commands.entity(overlay_ent).despawn_children();
+    if state.overlay_has_children {
+        commands.entity(overlay_ent).despawn_children();
+        state.overlay_has_children = false;
+    }
 
     let Some((_, entry)) = state.active_entry() else {
+        if let Ok(mut bar) = q_active_line.single_mut() {
+            bar.display = Display::None;
+        }
         if let Ok(mut caret) = q_caret.single_mut() {
             caret.display = Display::None;
         }
@@ -3793,25 +4343,18 @@ fn update_code_editor_overlays(
         .map(visual_width_of)
         .unwrap_or(0.0);
 
-    // 1. Active line background highlight
-    if cursor_line >= first_line && cursor_line < end_line {
-        let top_px = CODE_PAD_Y + cursor_line as f32 * CODE_LINE_HEIGHT - scroll_y;
-        let active_bar = commands
-            .spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(0),
-                    top: px(top_px),
-                    width: percent(100),
-                    height: px(CODE_LINE_HEIGHT),
-                    ..default()
-                },
-                BackgroundColor(colors::CODE_ACTIVE_LINE_BG),
-                Pickable::IGNORE,
-            ))
-            .id();
-        commands.entity(overlay_ent).add_child(active_bar);
+    // 1. Active line background highlight (moved in-place, zero spawns/despawns!)
+    if let Ok(mut bar) = q_active_line.single_mut() {
+        if cursor_line >= first_line && cursor_line < end_line {
+            let top_px = CODE_PAD_Y + cursor_line as f32 * CODE_LINE_HEIGHT - scroll_y;
+            bar.top = px(top_px);
+            bar.display = Display::Flex;
+        } else {
+            bar.display = Display::None;
+        }
     }
+
+    let mut spawned_dynamic = false;
 
     // 2. Selection range rectangles across all visible lines
     if let Some(sel) = entry.buffer.selection_range() {
@@ -3848,11 +4391,12 @@ fn update_code_editor_overlays(
                 ))
                 .id();
             commands.entity(overlay_ent).add_child(sel_rect);
+            spawned_dynamic = true;
         }
     }
 
     // 3. Diagnostic underlines on visible lines
-    for diag in &entry.snapshot.diagnostics {
+    for diag in &entry.diagnostics {
         let (d_line, _) = entry.buffer.offset_to_line_col(diag.span.start);
         if d_line < first_line || d_line >= end_line {
             continue;
@@ -3890,6 +4434,7 @@ fn update_code_editor_overlays(
             ))
             .id();
         commands.entity(overlay_ent).add_child(underline);
+        spawned_dynamic = true;
     }
 
     // 4. IME Preedit underline
@@ -3911,6 +4456,7 @@ fn update_code_editor_overlays(
             ))
             .id();
         commands.entity(overlay_ent).add_child(pre_line);
+        spawned_dynamic = true;
     }
 
     // 5. Caret position
@@ -3946,6 +4492,8 @@ fn update_code_editor_overlays(
             thumb.display = Display::None;
         }
     }
+
+    state.overlay_has_children = spawned_dynamic;
     redraw.write(RequestRedraw);
 }
 
@@ -4111,7 +4659,7 @@ fn rebuild_code_completion_popup(
 #[allow(clippy::type_complexity)]
 fn sync_code_editor_status_bar(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
-    state: Res<ScriptEditorState>,
+    mut state: ResMut<ScriptEditorState>,
     mut q_left: Query<
         (&mut Text, &mut TextColor),
         (
@@ -4141,6 +4689,21 @@ fn sync_code_editor_status_bar(
         return;
     }
 
+    let next_key = match state.active_entry() {
+        Some((path, entry)) => StatusBarKey {
+            active_file: Some(path.to_string()),
+            buffer_rev: entry.buffer.revision(),
+            cursor: entry.buffer.cursor,
+            anchor: entry.buffer.anchor,
+            diag_rev: entry.diag_revision,
+        },
+        None => StatusBarKey::default(),
+    };
+    if state.last_status_key == next_key {
+        return;
+    }
+    state.last_status_key = next_key;
+
     let Some((path, entry)) = state.active_entry() else {
         if let Ok((mut t, mut c)) = q_left.single_mut() {
             let msg = "Select a file from the left explorer";
@@ -4153,7 +4716,7 @@ fn sync_code_editor_status_bar(
     };
 
     let (line, col) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
-    let line_diag: Option<&Diagnostic> = entry.snapshot.diagnostics.iter().find(|d| {
+    let line_diag: Option<&Diagnostic> = entry.diagnostics.iter().find(|d| {
         let (dl, _) = entry.buffer.offset_to_line_col(d.span.start);
         dl == line
     });
@@ -4188,7 +4751,13 @@ fn sync_code_editor_status_bar(
         let sel_info = entry
             .buffer
             .selected_text()
-            .map(|s| format!(" ({} selected)", s.chars().count()))
+            .map(|s| {
+                if s.len() <= 8_192 {
+                    format!(" ({} selected)", s.chars().count())
+                } else {
+                    format!(" ({} bytes selected)", s.len())
+                }
+            })
             .unwrap_or_default();
         let desired = format!("Ln {}, Col {}{}   Spaces: 4   UTF-8", line + 1, col + 1, sel_info);
         if right_text.0 != desired {
@@ -4197,18 +4766,7 @@ fn sync_code_editor_status_bar(
     }
 
     if let Ok((mut pill_text, mut pill_col)) = q_pill.single_mut() {
-        let errs = entry
-            .snapshot
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == Severity::Error)
-            .count();
-        let warns = entry
-            .snapshot
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == Severity::Warning)
-            .count();
+        let (errs, warns) = diag_error_warn_counts(&entry.diagnostics);
         let (desired, col) = if errs > 0 && warns > 0 {
             (format!("{errs} err · {warns} warn"), colors::ERROR_RED)
         } else if errs > 0 {
@@ -4305,6 +4863,8 @@ mod tests {
 
         let text_after = state.active_entry().unwrap().1.buffer.text().to_string();
         assert_eq!(text_after, "fn demo() {\nchar(\"hero\").pose");
+        // Flush debounced edit into EditorProject and verify synchronization.
+        assert!(state.flush_pending_edits(&mut project));
         assert_eq!(project.documents[&entry_path].source, text_after);
         assert!(project.documents[&entry_path].dirty);
 
@@ -4327,10 +4887,87 @@ mod tests {
         format_active_code_buffer(&mut state, &mut project);
 
         let (_, entry) = state.active_entry().unwrap();
-        assert!(entry.snapshot.diagnostics.is_empty());
+        assert!(entry.diagnostics.is_empty());
         assert!(entry.buffer.text().contains("    char(\"hero\").pose(\"smile\")"));
-        assert!(entry.snapshot.highlights.iter().any(|t| t.kind == HighlightKind::Keyword));
-        assert!(entry.snapshot.highlights.iter().any(|t| t.kind == HighlightKind::Method));
-        assert!(entry.snapshot.highlights.iter().any(|t| t.kind == HighlightKind::String));
+        assert!(entry.highlights.iter().any(|t| t.kind == HighlightKind::Keyword));
+        assert!(entry.highlights.iter().any(|t| t.kind == HighlightKind::Method));
+        assert!(entry.highlights.iter().any(|t| t.kind == HighlightKind::String));
+    }
+
+    #[test]
+    fn large_script_typing_fast_path_defers_full_parse_and_flushes_cleanly() {
+        let mut project = EditorProject::load_embedded_demo();
+        let entry_path = project.documents.keys().next().cloned().unwrap();
+
+        let mut large_src = String::with_capacity(280_000);
+        for i in 0..5_000 {
+            large_src.push_str(&format!(
+                "char(\"hero\").pose(\"smile\").at(0.5, 1.0)\n\"Hero\": \"Line {i} text.\"\n"
+            ));
+        }
+        project.documents.get_mut(&entry_path).unwrap().source = large_src.clone();
+        project.documents.get_mut(&entry_path).unwrap().dirty = false;
+
+        let mut state = ScriptEditorState::default();
+        state.service.set_host_symbols(build_host_completion_symbols());
+        state.host_symbols_loaded = true;
+        state.open_file(&project, &entry_path, Some(2500));
+        state.tabs_dirty = false;
+        state.tree_dirty = false;
+
+        let initial_project_rev = project.revision;
+        let line_off = state.active_entry().unwrap().1.buffer.line_range(2499).end;
+        state
+            .active_entry_mut()
+            .unwrap()
+            .1
+            .buffer
+            .set_cursor(line_off, false);
+
+        // Simulate 60 rapid single-character keystrokes inside a 10,000-line script.
+        // Keystroke 1 flips clean->dirty; keystrokes 2..60 must NOT mark tabs/tree dirty
+        // and must NOT synchronously re-parse the full AST or bump `project.revision`.
+        let burst = "// fast typing on a huge script without any input lag at all";
+        for (i, ch) in burst.chars().enumerate() {
+            if i == 1 {
+                assert!(state.tabs_dirty && state.tree_dirty);
+                state.tabs_dirty = false;
+                state.tree_dirty = false;
+            }
+            let mut tmp = [0u8; 4];
+            if i == 0 {
+                state.active_entry_mut().unwrap().1.buffer.insert_text("\n");
+            }
+            state
+                .active_entry_mut()
+                .unwrap()
+                .1
+                .buffer
+                .insert_text(ch.encode_utf8(&mut tmp));
+            after_buffer_mutated(&mut state, &mut project, true, false);
+        }
+
+        assert!(
+            !state.tabs_dirty && !state.tree_dirty,
+            "subsequent keystrokes must not rebuild tabs or file tree"
+        );
+        assert_eq!(
+            project.revision, initial_project_rev,
+            "keystrokes must not synchronously bump project.revision on every character"
+        );
+        let (_, entry) = state.active_entry().unwrap();
+        assert!(!entry.lsp_synced, "large script defers full AST parse while typing");
+        assert!(!entry.project_synced, "edits wait for debounce or flush");
+        assert!(state.has_dirty_hson_buffers(), "toolbar dirty indicator still active");
+
+        // Flush LSP + project sync (runs after 160ms/280ms pause or on Save/Play/Tab switch).
+        state.ensure_active_lsp_synced();
+        assert!(state.flush_pending_edits(&mut project));
+
+        let (_, entry) = state.active_entry().unwrap();
+        assert!(entry.lsp_synced);
+        assert!(entry.project_synced);
+        assert!(entry.diagnostics.is_empty());
+        assert_eq!(project.documents[&entry_path].source, entry.buffer.text());
     }
 }

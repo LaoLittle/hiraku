@@ -9,11 +9,23 @@ const MAX_UNDO_ENTRIES: usize = 160;
 const INDENT_STR: &str = "    ";
 const INDENT_WIDTH: usize = 4;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoalesceKind {
+    None,
+    InsertChar,
+    Backspace,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct UndoEntry {
-    text: String,
-    anchor: usize,
-    cursor: usize,
+struct UndoOp {
+    start: usize,
+    removed: String,
+    inserted: String,
+    before_anchor: usize,
+    before_cursor: usize,
+    after_anchor: usize,
+    after_cursor: usize,
+    coalesce: CoalesceKind,
 }
 
 /// One colored byte slice relative to a single line's start offset.
@@ -32,8 +44,8 @@ pub struct CodeBuffer {
     pub cursor: usize,
     preferred_visual_col: Option<f32>,
     pub preedit: Option<String>,
-    undo_stack: Vec<UndoEntry>,
-    redo_stack: Vec<UndoEntry>,
+    undo_stack: Vec<UndoOp>,
+    redo_stack: Vec<UndoOp>,
     revision: u64,
 }
 
@@ -84,18 +96,25 @@ impl CodeBuffer {
             return;
         }
         if record_undo {
-            self.push_undo();
+            let next_cursor = clamp_to_char_boundary(&normalized, self.cursor);
+            self.apply_splice(
+                0..self.text.len(),
+                &normalized,
+                next_cursor,
+                next_cursor,
+                CoalesceKind::None,
+            );
         } else {
             self.undo_stack.clear();
             self.redo_stack.clear();
+            self.text = normalized;
+            self.line_starts = compute_line_starts(&self.text);
+            self.cursor = clamp_to_char_boundary(&self.text, self.cursor);
+            self.anchor = self.cursor;
+            self.preferred_visual_col = None;
+            self.preedit = None;
+            self.revision = self.revision.wrapping_add(1);
         }
-        self.text = normalized;
-        self.line_starts = compute_line_starts(&self.text);
-        self.cursor = clamp_to_char_boundary(&self.text, self.cursor);
-        self.anchor = self.cursor;
-        self.preferred_visual_col = None;
-        self.preedit = None;
-        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn line_count(&self) -> usize {
@@ -392,22 +411,24 @@ impl CodeBuffer {
         if s.is_empty() {
             return;
         }
-        self.push_undo();
         let range = self.selection_range().unwrap_or(self.cursor..self.cursor);
-        self.text.replace_range(range.clone(), &s);
         let next_cursor = range.start + s.len();
-        self.finish_edit(next_cursor, next_cursor);
+        let coalesce = if range.is_empty()
+            && s.chars().count() == 1
+            && !s.chars().next().unwrap().is_whitespace()
+        {
+            CoalesceKind::InsertChar
+        } else {
+            CoalesceKind::None
+        };
+        self.apply_splice(range, &s, next_cursor, next_cursor, coalesce);
     }
 
     /// Inserts a newline preserving the current line's indentation, with smart extra indent
     /// after `{` and balanced closing line when pressing Enter between `{` and `}`.
     pub fn insert_newline_auto_indent(&mut self) {
-        self.push_undo();
         let range = self.selection_range().unwrap_or(self.cursor..self.cursor);
-        self.text.replace_range(range.clone(), "");
         let pos = range.start;
-        self.line_starts = compute_line_starts(&self.text);
-
         let (line, _) = self.offset_to_line_col(pos);
         let line_r = self.line_range(line);
         let base_indent: String = self.text[line_r.start..pos]
@@ -418,7 +439,9 @@ impl CodeBuffer {
             .chars()
             .rev()
             .find(|c| !c.is_whitespace());
-        let next_non_ws = self.text[pos..line_r.end]
+        let (end_line, _) = self.offset_to_line_col(range.end);
+        let end_line_r = self.line_range(end_line);
+        let next_non_ws = self.text[range.end..end_line_r.end]
             .chars()
             .find(|c| !c.is_whitespace());
 
@@ -436,37 +459,35 @@ impl CodeBuffer {
             (inner, len)
         };
 
-        self.text.insert_str(pos, &insertion);
         let next = pos + cursor_delta;
-        self.finish_edit(next, next);
+        self.apply_splice(range, &insertion, next, next, CoalesceKind::None);
     }
 
     pub fn backspace(&mut self) {
         if let Some(sel) = self.selection_range() {
-            self.push_undo();
-            self.text.replace_range(sel.clone(), "");
-            self.finish_edit(sel.start, sel.start);
+            let next = sel.start;
+            self.apply_splice(sel, "", next, next, CoalesceKind::None);
             return;
         }
-        if let Some((prev, _)) = self.text[..self.cursor].char_indices().next_back() {
-            self.push_undo();
-            self.text.replace_range(prev..self.cursor, "");
-            self.finish_edit(prev, prev);
+        if let Some((prev, ch)) = self.text[..self.cursor].char_indices().next_back() {
+            let coalesce = if ch != '\n' {
+                CoalesceKind::Backspace
+            } else {
+                CoalesceKind::None
+            };
+            self.apply_splice(prev..self.cursor, "", prev, prev, coalesce);
         }
     }
 
     pub fn delete(&mut self) {
         if let Some(sel) = self.selection_range() {
-            self.push_undo();
-            self.text.replace_range(sel.clone(), "");
-            self.finish_edit(sel.start, sel.start);
+            let next = sel.start;
+            self.apply_splice(sel, "", next, next, CoalesceKind::None);
             return;
         }
         if let Some(ch) = self.text[self.cursor..].chars().next() {
-            self.push_undo();
-            self.text
-                .replace_range(self.cursor..self.cursor + ch.len_utf8(), "");
-            self.finish_edit(self.cursor, self.cursor);
+            let cur = self.cursor;
+            self.apply_splice(cur..cur + ch.len_utf8(), "", cur, cur, CoalesceKind::None);
         }
     }
 
@@ -477,9 +498,7 @@ impl CodeBuffer {
         }
         let target = self.prev_word_boundary(self.cursor);
         if target < self.cursor {
-            self.push_undo();
-            self.text.replace_range(target..self.cursor, "");
-            self.finish_edit(target, target);
+            self.apply_splice(target..self.cursor, "", target, target, CoalesceKind::None);
         }
     }
 
@@ -490,9 +509,8 @@ impl CodeBuffer {
         }
         let target = self.next_word_boundary(self.cursor);
         if target > self.cursor {
-            self.push_undo();
-            self.text.replace_range(self.cursor..target, "");
-            self.finish_edit(self.cursor, self.cursor);
+            let cur = self.cursor;
+            self.apply_splice(cur..target, "", cur, cur, CoalesceKind::None);
         }
     }
 
@@ -509,12 +527,22 @@ impl CodeBuffer {
             self.insert_text(INDENT_STR);
             return;
         }
-        self.push_undo();
+        let block_start = self.line_starts[start_line];
+        let block_end = self.line_range(end_line).end;
+        let mut replacement =
+            String::with_capacity((block_end - block_start) + (end_line - start_line + 1) * INDENT_WIDTH);
         let mut new_anchor = self.anchor;
         let mut new_cursor = self.cursor;
+        for line in start_line..=end_line {
+            let lr = self.line_range(line);
+            if line > start_line {
+                replacement.push('\n');
+            }
+            replacement.push_str(INDENT_STR);
+            replacement.push_str(&self.text[lr]);
+        }
         for line in (start_line..=end_line).rev() {
             let line_start = self.line_starts[line];
-            self.text.insert_str(line_start, INDENT_STR);
             if new_anchor >= line_start {
                 new_anchor += INDENT_WIDTH;
             }
@@ -522,7 +550,13 @@ impl CodeBuffer {
                 new_cursor += INDENT_WIDTH;
             }
         }
-        self.finish_edit(new_anchor, new_cursor);
+        self.apply_splice(
+            block_start..block_end,
+            &replacement,
+            new_anchor,
+            new_cursor,
+            CoalesceKind::None,
+        );
     }
 
     /// Outdents the current line or all lines in the active selection by up to 4 leading spaces.
@@ -538,14 +572,23 @@ impl CodeBuffer {
         if !any {
             return;
         }
-        self.push_undo();
+        let block_start = self.line_starts[start_line];
+        let block_end = self.line_range(end_line).end;
+        let mut replacement = String::with_capacity(block_end - block_start);
         let mut new_anchor = self.anchor;
         let mut new_cursor = self.cursor;
+        for line in start_line..=end_line {
+            let lr = self.line_range(line);
+            let remove = leading_indent_bytes(&self.text[lr.clone()]);
+            if line > start_line {
+                replacement.push('\n');
+            }
+            replacement.push_str(&self.text[lr.start + remove..lr.end]);
+        }
         for line in (start_line..=end_line).rev() {
             let line_start = self.line_starts[line];
             let remove = leading_indent_bytes(self.line_str(line));
             if remove > 0 {
-                self.text.replace_range(line_start..line_start + remove, "");
                 if new_anchor > line_start {
                     new_anchor = new_anchor.saturating_sub(remove).max(line_start);
                 }
@@ -554,7 +597,13 @@ impl CodeBuffer {
                 }
             }
         }
-        self.finish_edit(new_anchor, new_cursor);
+        self.apply_splice(
+            block_start..block_end,
+            &replacement,
+            new_anchor,
+            new_cursor,
+            CoalesceKind::None,
+        );
     }
 
     /// Toggles `// ` line comments across the current line or all selected lines.
@@ -565,9 +614,39 @@ impl CodeBuffer {
             trimmed.is_empty() || trimmed.starts_with("//")
         });
 
-        self.push_undo();
+        let block_start = self.line_starts[start_line];
+        let block_end = self.line_range(end_line).end;
+        let mut replacement =
+            String::with_capacity((block_end - block_start) + (end_line - start_line + 1) * 3);
         let mut new_anchor = self.anchor;
         let mut new_cursor = self.cursor;
+
+        for line in start_line..=end_line {
+            let range = self.line_range(line);
+            let s = &self.text[range.clone()];
+            if line > start_line {
+                replacement.push('\n');
+            }
+            let ws = s.len() - s.trim_start().len();
+            if all_commented {
+                let rest = &s[ws..];
+                let remove = if rest.starts_with("// ") {
+                    3
+                } else if rest.starts_with("//") {
+                    2
+                } else {
+                    0
+                };
+                replacement.push_str(&s[..ws]);
+                replacement.push_str(&s[ws + remove..]);
+            } else if !s.trim().is_empty() {
+                replacement.push_str(&s[..ws]);
+                replacement.push_str("// ");
+                replacement.push_str(&s[ws..]);
+            } else {
+                replacement.push_str(s);
+            }
+        }
 
         for line in (start_line..=end_line).rev() {
             let range = self.line_range(line);
@@ -584,7 +663,6 @@ impl CodeBuffer {
                     0
                 };
                 if remove > 0 {
-                    self.text.replace_range(pos..pos + remove, "");
                     if new_anchor > pos {
                         new_anchor = new_anchor.saturating_sub(remove).max(pos);
                     }
@@ -593,7 +671,6 @@ impl CodeBuffer {
                     }
                 }
             } else if !s.trim().is_empty() {
-                self.text.insert_str(pos, "// ");
                 if new_anchor >= pos {
                     new_anchor += 3;
                 }
@@ -602,55 +679,54 @@ impl CodeBuffer {
                 }
             }
         }
-        self.finish_edit(new_anchor, new_cursor);
+
+        self.apply_splice(
+            block_start..block_end,
+            &replacement,
+            new_anchor,
+            new_cursor,
+            CoalesceKind::None,
+        );
     }
 
     /// Applies an LSP completion replacement span cleanly on UTF-8 boundaries.
     pub fn apply_replacement(&mut self, span: Range<usize>, insert_text: &str) {
         let start = clamp_to_char_boundary(&self.text, span.start);
         let end = clamp_to_char_boundary(&self.text, span.end).max(start);
-        self.push_undo();
         let normalized = normalize_newlines(insert_text);
-        self.text.replace_range(start..end, &normalized);
         let next = start + normalized.len();
-        self.finish_edit(next, next);
+        self.apply_splice(start..end, &normalized, next, next, CoalesceKind::None);
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(op) = self.undo_stack.pop() else {
             return false;
         };
-        self.redo_stack.push(UndoEntry {
-            text: self.text.clone(),
-            anchor: self.anchor,
-            cursor: self.cursor,
-        });
-        self.text = prev.text;
-        self.line_starts = compute_line_starts(&self.text);
-        self.anchor = clamp_to_char_boundary(&self.text, prev.anchor);
-        self.cursor = clamp_to_char_boundary(&self.text, prev.cursor);
+        let end = op.start + op.inserted.len();
+        self.patch_line_starts(op.start..end, &op.removed);
+        self.text.replace_range(op.start..end, &op.removed);
+        self.anchor = clamp_to_char_boundary(&self.text, op.before_anchor);
+        self.cursor = clamp_to_char_boundary(&self.text, op.before_cursor);
         self.preferred_visual_col = None;
         self.preedit = None;
         self.revision = self.revision.wrapping_add(1);
+        self.redo_stack.push(op);
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo_stack.pop() else {
+        let Some(op) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(UndoEntry {
-            text: self.text.clone(),
-            anchor: self.anchor,
-            cursor: self.cursor,
-        });
-        self.text = next.text;
-        self.line_starts = compute_line_starts(&self.text);
-        self.anchor = clamp_to_char_boundary(&self.text, next.anchor);
-        self.cursor = clamp_to_char_boundary(&self.text, next.cursor);
+        let end = op.start + op.removed.len();
+        self.patch_line_starts(op.start..end, &op.inserted);
+        self.text.replace_range(op.start..end, &op.inserted);
+        self.anchor = clamp_to_char_boundary(&self.text, op.after_anchor);
+        self.cursor = clamp_to_char_boundary(&self.text, op.after_cursor);
         self.preferred_visual_col = None;
         self.preedit = None;
         self.revision = self.revision.wrapping_add(1);
+        self.undo_stack.push(op);
         true
     }
 
@@ -670,25 +746,115 @@ impl CodeBuffer {
         }
     }
 
-    fn push_undo(&mut self) {
-        self.undo_stack.push(UndoEntry {
-            text: self.text.clone(),
-            anchor: self.anchor,
-            cursor: self.cursor,
+    fn apply_splice(
+        &mut self,
+        range: Range<usize>,
+        inserted: &str,
+        next_anchor: usize,
+        next_cursor: usize,
+        coalesce: CoalesceKind,
+    ) {
+        let before_anchor = self.anchor;
+        let before_cursor = self.cursor;
+        let removed = self.text[range.clone()].to_string();
+
+        self.patch_line_starts(range.clone(), inserted);
+        self.text.replace_range(range.clone(), inserted);
+
+        let after_anchor = clamp_to_char_boundary(&self.text, next_anchor);
+        let after_cursor = clamp_to_char_boundary(&self.text, next_cursor);
+        self.anchor = after_anchor;
+        self.cursor = after_cursor;
+        self.preferred_visual_col = None;
+        self.preedit = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.redo_stack.clear();
+
+        // Coalesce consecutive single-char typing or backspaces into a single compact delta op.
+        if coalesce == CoalesceKind::InsertChar
+            && removed.is_empty()
+            && let Some(last) = self.undo_stack.last_mut()
+            && last.coalesce == CoalesceKind::InsertChar
+            && last.removed.is_empty()
+            && last.start + last.inserted.len() == range.start
+            && last.inserted.len() < 128
+        {
+            last.inserted.push_str(inserted);
+            last.after_anchor = after_anchor;
+            last.after_cursor = after_cursor;
+            return;
+        }
+        if coalesce == CoalesceKind::Backspace
+            && inserted.is_empty()
+            && let Some(last) = self.undo_stack.last_mut()
+            && last.coalesce == CoalesceKind::Backspace
+            && last.inserted.is_empty()
+            && last.start == range.end
+            && last.removed.len() < 128
+        {
+            last.removed.insert_str(0, &removed);
+            last.start = range.start;
+            last.after_anchor = after_anchor;
+            last.after_cursor = after_cursor;
+            return;
+        }
+
+        self.undo_stack.push(UndoOp {
+            start: range.start,
+            removed,
+            inserted: inserted.to_string(),
+            before_anchor,
+            before_cursor,
+            after_anchor,
+            after_cursor,
+            coalesce,
         });
         if self.undo_stack.len() > MAX_UNDO_ENTRIES {
             self.undo_stack.remove(0);
         }
-        self.redo_stack.clear();
     }
 
-    fn finish_edit(&mut self, anchor: usize, cursor: usize) {
-        self.line_starts = compute_line_starts(&self.text);
-        self.anchor = clamp_to_char_boundary(&self.text, anchor);
-        self.cursor = clamp_to_char_boundary(&self.text, cursor);
-        self.preferred_visual_col = None;
-        self.preedit = None;
-        self.revision = self.revision.wrapping_add(1);
+    /// Incrementally updates `self.line_starts` for replacing `range` with `inserted`,
+    /// called immediately BEFORE `self.text.replace_range(range, inserted)`.
+    fn patch_line_starts(&mut self, range: Range<usize>, inserted: &str) {
+        let delta = inserted.len() as isize - (range.end - range.start) as isize;
+        let start_line = self
+            .line_starts
+            .partition_point(|&s| s <= range.start)
+            .saturating_sub(1);
+
+        let removed_has_nl = self.text.as_bytes()[range.clone()].contains(&b'\n');
+        let inserted_has_nl = inserted.as_bytes().contains(&b'\n');
+
+        // Ultra-fast single-line edit path: zero allocations, simple offset shift on tail.
+        if !removed_has_nl && !inserted_has_nl {
+            if delta != 0 {
+                for s in &mut self.line_starts[start_line + 1..] {
+                    *s = (*s as isize + delta) as usize;
+                }
+            }
+            return;
+        }
+
+        let end_line = self
+            .line_starts
+            .partition_point(|&s| s <= range.end)
+            .saturating_sub(1);
+
+        if delta != 0 {
+            for s in &mut self.line_starts[end_line + 1..] {
+                *s = (*s as isize + delta) as usize;
+            }
+        }
+
+        let mut new_starts = Vec::new();
+        for (rel, &b) in inserted.as_bytes().iter().enumerate() {
+            if b == b'\n' {
+                new_starts.push(range.start + rel + 1);
+            }
+        }
+        self.line_starts
+            .splice(start_line + 1..=end_line, new_starts);
     }
 
     fn prev_word_boundary(&self, offset: usize) -> usize {
@@ -987,5 +1153,46 @@ mod tests {
         // Full line coverage check
         assert_eq!(line2.first().unwrap().start, 0);
         assert_eq!(line2.last().unwrap().end, buf.line_str(2).len());
+    }
+
+    #[test]
+    fn incremental_line_index_and_delta_undo_coalescing_on_large_script() {
+        let mut src = String::with_capacity(500_000);
+        for i in 0..10_000 {
+            src.push_str(&format!("    \"Hero\": \"Line number {i} dialogue text.\"\n"));
+        }
+        let mut buf = CodeBuffer::new(src);
+        assert_eq!(buf.line_count(), 10_001);
+
+        // Jump to middle of 10,000-line file and type a burst of single characters.
+        buf.jump_to_line_col(5_000, 12);
+        let original = buf.text().to_string();
+        for ch in "hello_world".chars() {
+            let mut s = [0u8; 4];
+            buf.insert_text(ch.encode_utf8(&mut s));
+        }
+        // Incremental line_starts must match a full scan byte-for-byte.
+        assert_eq!(buf.line_starts, compute_line_starts(buf.text()));
+        // All 11 chars coalesced into a SINGLE compact delta undo op!
+        assert_eq!(buf.undo_stack.len(), 1);
+        assert!(buf.undo());
+        assert_eq!(buf.text(), original);
+        assert_eq!(buf.line_starts, compute_line_starts(buf.text()));
+        assert!(buf.redo());
+        assert!(buf.line_str(4_999).contains("hello_world"));
+
+        // Multi-line edit (auto-indent + paste + multi-line delete + undo/redo).
+        buf.insert_newline_auto_indent();
+        assert_eq!(buf.line_starts, compute_line_starts(buf.text()));
+        buf.insert_text("a\nb\nc");
+        assert_eq!(buf.line_starts, compute_line_starts(buf.text()));
+        let cur = buf.cursor;
+        buf.set_cursor(cur.saturating_sub(15), true);
+        buf.backspace();
+        assert_eq!(buf.line_starts, compute_line_starts(buf.text()));
+        while buf.undo() {
+            assert_eq!(buf.line_starts, compute_line_starts(buf.text()));
+        }
+        assert_eq!(buf.text(), original);
     }
 }

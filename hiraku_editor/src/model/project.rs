@@ -120,6 +120,87 @@ impl ScriptDocument {
         self.parsed = true;
     }
 
+    /// Surgical O(1)-parse in-place patch for a single non-structural command edit (e.g. typing
+    /// dialogue text or editing asset/duration fields in the Story Inspector on a 3,000+ line script).
+    ///
+    /// Parses ONLY the edited single-line snippet (~40 bytes) to guarantee 100% identical `summary`,
+    /// `fields`, and syntax validity, shifts subsequent command spans and enclosing ancestor spans
+    /// in-place, and avoids reparsing the entire document on every keystroke.
+    ///
+    /// Returns `Ok(true)` if patched in-place, `Ok(false)` if unchanged, or `Err(())` if the caller
+    /// should fall back to a full `apply_new_source`.
+    pub fn try_patch_single_command_in_place(
+        &mut self,
+        cmd_idx: usize,
+        replacement: &str,
+        coalesce_undo: bool,
+    ) -> Result<bool, ()> {
+        if !self.parsed || cmd_idx >= self.commands.len() {
+            return Err(());
+        }
+        let old_span = self.commands[cmd_idx].span.clone();
+        let old_kind = self.commands[cmd_idx].kind;
+        if old_span.start > old_span.end || old_span.end > self.source.len() {
+            return Err(());
+        }
+        let old_slice = &self.source[old_span.clone()];
+        if old_slice == replacement {
+            return Ok(false);
+        }
+        // Only handle single-line non-structural statements; multi-line or block edits fall back.
+        if old_slice.contains('\n') || replacement.contains('\n') {
+            return Err(());
+        }
+        let (mut parsed_items, parse_error) = parse_command_list(replacement);
+        if parse_error.is_some() || parsed_items.len() != 1 || parsed_items[0].kind != old_kind {
+            return Err(());
+        }
+        let single = parsed_items.remove(0);
+
+        if !coalesce_undo {
+            self.undo_stack.push(self.source.clone());
+            if self.undo_stack.len() > 200 {
+                self.undo_stack.remove(0);
+            }
+            self.redo_stack.clear();
+        }
+
+        let delta = replacement.len() as isize - (old_span.end - old_span.start) as isize;
+        self.source.replace_range(old_span.clone(), replacement);
+        self.dirty = self.source != self.disk_source;
+
+        // Update the edited command in-place.
+        let new_end = old_span.start + replacement.len();
+        {
+            let cmd = &mut self.commands[cmd_idx];
+            cmd.span = old_span.start..new_end;
+            cmd.raw_source = replacement.to_string();
+            cmd.summary = single.summary;
+            cmd.fields = single.fields;
+        }
+
+        if delta != 0 {
+            // Shift `span.end` on any enclosing ancestor block statements (`j < cmd_idx`).
+            for ancestor in &mut self.commands[..cmd_idx] {
+                if ancestor.span.end >= old_span.end {
+                    ancestor.span.end = (ancestor.span.end as isize + delta) as usize;
+                    if ancestor.span.start <= ancestor.span.end
+                        && ancestor.span.end <= self.source.len()
+                    {
+                        ancestor.raw_source = self.source[ancestor.span.clone()].to_string();
+                    }
+                }
+            }
+            // Shift `span.start` and `span.end` on all subsequent commands (`j > cmd_idx`).
+            for later in &mut self.commands[cmd_idx + 1..] {
+                later.span.start = (later.span.start as isize + delta) as usize;
+                later.span.end = (later.span.end as isize + delta) as usize;
+            }
+        }
+
+        Ok(true)
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
@@ -601,6 +682,9 @@ pub struct EditorProject {
     pub content_revision: u64,
     pub assets_revision: u64,
     pub graph_revision: u64,
+    /// Tracks `(script_path, command_index)` for coalescing rapid Inspector typing into a single
+    /// undo step and enabling O(1) in-place command row summary patching.
+    pub last_inline_edit_target: Option<(String, usize)>,
 }
 
 impl EditorProject {
@@ -823,6 +907,7 @@ impl EditorProject {
             content_revision: 1,
             assets_revision: 1,
             graph_revision: 1,
+            last_inline_edit_target: None,
         }
     }
 
@@ -970,17 +1055,20 @@ impl EditorProject {
             content_revision: 1,
             assets_revision: 1,
             graph_revision: 1,
+            last_inline_edit_target: None,
         };
         project.run_diagnostics();
         project
     }
 
     pub fn bump(&mut self) {
+        self.last_inline_edit_target = None;
         self.revision = self.revision.wrapping_add(1);
         self.content_revision = self.content_revision.wrapping_add(1);
     }
 
     pub fn bump_selection(&mut self) {
+        self.last_inline_edit_target = None;
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -1465,6 +1553,59 @@ impl EditorProject {
         let Some(cmd_idx) = self.selected_command else {
             return false;
         };
+        let replacement = {
+            let Some(doc) = self.documents.get(&path) else {
+                return false;
+            };
+            let Some(item) = doc.commands.get(cmd_idx) else {
+                return false;
+            };
+            super::command_list::render_command_replacement(&doc.source, item, &fields)
+        };
+        let Some(replacement) = replacement else {
+            return false;
+        };
+
+        let is_non_structural = matches!(
+            fields,
+            CommandFields::Dialogue { .. }
+                | CommandFields::Background { .. }
+                | CommandFields::Character { .. }
+                | CommandFields::Audio { .. }
+                | CommandFields::AudioStop { .. }
+                | CommandFields::Wait { .. }
+                | CommandFields::Assign { .. }
+        );
+
+        // Fast surgical path for non-structural single-command Inspector edits:
+        // avoids reparsing the entire script, coalesces rapid typing into one undo step,
+        // and lets CommandList update ONLY the single edited row's summary text in-place!
+        if is_non_structural {
+            let coalesce_undo = self
+                .last_inline_edit_target
+                .as_ref()
+                .is_some_and(|(p, idx)| p == &path && *idx == cmd_idx);
+            let was_dirty = self.documents.get(&path).is_some_and(|d| d.dirty);
+            if let Some(doc) = self.documents.get_mut(&path) {
+                match doc.try_patch_single_command_in_place(cmd_idx, &replacement, coalesce_undo) {
+                    Ok(false) => return false,
+                    Ok(true) => {
+                        let now_dirty = doc.dirty;
+                        self.last_inline_edit_target = Some((path.clone(), cmd_idx));
+                        self.mark_draft_dirty();
+                        self.revision = self.revision.wrapping_add(1);
+                        if was_dirty != now_dirty {
+                            self.content_revision = self.content_revision.wrapping_add(1);
+                        }
+                        return true;
+                    }
+                    Err(()) => {
+                        // Fall through to full reparse when multi-line or kind-changing.
+                    }
+                }
+            }
+        }
+
         let next_source = {
             let Some(doc) = self.documents.get(&path) else {
                 return false;
@@ -1472,10 +1613,11 @@ impl EditorProject {
             let Some(item) = doc.commands.get(cmd_idx) else {
                 return false;
             };
-            apply_command_edit(&doc.source, item, &fields)
-        };
-        let Some(next_source) = next_source else {
-            return false;
+            let mut out = String::with_capacity(doc.source.len() + replacement.len());
+            out.push_str(&doc.source[..item.span.start]);
+            out.push_str(&replacement);
+            out.push_str(&doc.source[item.span.end..]);
+            out
         };
         if let Some(doc) = self.documents.get_mut(&path) {
             if doc.source == next_source {
@@ -5720,5 +5862,75 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn surgical_inspector_patch_matches_full_parse_and_coalesces_undo_on_large_script() {
+        let mut project = EditorProject::load_embedded_demo();
+        let path = project
+            .active_tab
+            .clone()
+            .expect("embedded demo has active tab");
+
+        // Build a 3,000-line script containing both top-level commands and nested `if` blocks.
+        let mut src = String::with_capacity(180_000);
+        for i in 0..1_000 {
+            src.push_str(&format!("\"Hero\": \"Opening line {i}\"\n"));
+        }
+        src.push_str("if true {\n    \"Hero\": \"Nested dialogue\"\n    \"Hero\": \"After nested\"\n}\n");
+        for i in 0..1_996 {
+            src.push_str(&format!("\"Hero\": \"Trailing line {i}\"\n"));
+        }
+
+        project.documents.get_mut(&path).unwrap().disk_source = src.clone();
+        project.documents.get_mut(&path).unwrap().source = src.clone();
+        project.documents.get_mut(&path).unwrap().dirty = false;
+        project.documents.get_mut(&path).unwrap().parsed = false;
+        project.documents.get_mut(&path).unwrap().undo_stack.clear();
+        project.documents.get_mut(&path).unwrap().ensure_parsed();
+
+        let nested_idx = project.documents[&path]
+            .commands
+            .iter()
+            .position(|c| c.summary.contains("Nested dialogue"))
+            .expect("nested dialogue present");
+        project.selected_command = Some(nested_idx);
+
+        let initial_content_rev = project.content_revision;
+        let mut typed = String::from("Nested dialogue");
+        for ch in " — edited smoothly in real time without lag!".chars() {
+            typed.push(ch);
+            let applied = project.apply_inspector_edit_and_save(CommandFields::Dialogue {
+                speaker: "Hero".into(),
+                speaker_is_ident: false,
+                text: typed.clone(),
+            });
+            assert!(applied);
+        }
+
+        // Only the very first dirtying edit should bump `content_revision` (for the tab dirty dot);
+        // the remaining 43 keystrokes take the surgical in-place path!
+        assert_eq!(project.content_revision, initial_content_rev + 1);
+        // All 44 keystrokes coalesced into ONE undo snapshot!
+        assert_eq!(project.documents[&path].undo_stack.len(), 1);
+
+        // Verify byte-exact parity between incrementally patched commands and a full re-parse!
+        let doc = &project.documents[&path];
+        let (reparsed, err) = parse_command_list(&doc.source);
+        assert!(err.is_none());
+        assert_eq!(doc.commands.len(), reparsed.len());
+        for (patched, fresh) in doc.commands.iter().zip(reparsed.iter()) {
+            assert_eq!(patched.id, fresh.id);
+            assert_eq!(patched.kind, fresh.kind);
+            assert_eq!(patched.line, fresh.line);
+            assert_eq!(patched.span, fresh.span);
+            assert_eq!(patched.summary, fresh.summary);
+            assert_eq!(patched.fields, fresh.fields);
+            assert_eq!(patched.raw_source, fresh.raw_source);
+        }
+
+        // Single Undo restores the entire 3,000-line script cleanly.
+        assert!(project.documents.get_mut(&path).unwrap().undo());
+        assert_eq!(project.documents[&path].source, src);
     }
 }

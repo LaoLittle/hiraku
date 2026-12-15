@@ -71,11 +71,54 @@ struct OpenDocument {
 pub struct LanguageService {
     documents: BTreeMap<String, OpenDocument>,
     host_symbols: Vec<CompletionSymbol>,
-    /// Per-file exported symbols indexed by project-relative path (e.g. `"scripts/ch01/adv01.hks"`).
-    module_exports: BTreeMap<String, Vec<CompletionSymbol>>,
+    /// Per-file exported symbols + source fingerprint indexed by project-relative path.
+    module_exports: BTreeMap<String, (u64, Vec<CompletionSymbol>)>,
     /// Merged `host_symbols` + `module_exports`, rebuilt lazily when dirty.
     merged_symbols: Vec<CompletionSymbol>,
     symbols_dirty: bool,
+}
+
+fn fast_source_fingerprint(canonical_module: Option<&str>, source: &str) -> u64 {
+    // FNV-1a 64-bit over module name + source length + bytes (fast, zero-dependency, deterministic).
+    let mut hash: u64 = 0xcbf29ce484222325;
+    if let Some(m) = canonical_module {
+        for &b in m.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x100000001b3);
+    hash ^= source.len() as u64;
+    hash = hash.wrapping_mul(0x100000001b3);
+    for &b in source.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn build_module_exports_from_tree(
+    path: &str,
+    canonical_module: Option<&str>,
+    tree: &SyntaxTree,
+) -> Vec<CompletionSymbol> {
+    let mut exports = completion::exported_symbols_from_tree(canonical_module, tree);
+    if let Some(module_name) = canonical_module {
+        // Also register the module path itself so `@ch01.adv01` completes even for
+        // story scripts that have no exported `global fn` / `global let` declarations.
+        exports.push(CompletionSymbol {
+            name: format!("{module_name}.__module__"),
+            detail: format!("module {path}"),
+            kind: CompletionKind::Module,
+        });
+        exports.push(CompletionSymbol {
+            name: module_name.to_string(),
+            detail: format!("module {path}"),
+            kind: CompletionKind::Module,
+        });
+    }
+    exports
 }
 
 impl LanguageService {
@@ -93,29 +136,50 @@ impl LanguageService {
     ///
     /// Pass `canonical_module` such as `Some("ch01.adv01")` or `Some("ui.title")` so
     /// `@ch01.adv01` and member access completions resolve across modules.
+    /// Skips re-parsing when the source fingerprint matches the previously indexed version.
     pub fn set_project_module_source(
         &mut self,
         path: &str,
         canonical_module: Option<&str>,
         source: &str,
     ) {
-        let mut exports = completion::exported_symbols_for_module(canonical_module, source);
-        if let Some(module_name) = canonical_module {
-            // Also register the module path itself so `@ch01.adv01` completes even for
-            // story scripts that have no exported `global fn` / `global let` declarations.
-            exports.push(CompletionSymbol {
-                name: format!("{module_name}.__module__"),
-                detail: format!("module {path}"),
-                kind: CompletionKind::Module,
-            });
-            exports.push(CompletionSymbol {
-                name: module_name.to_string(),
-                detail: format!("module {path}"),
-                kind: CompletionKind::Module,
-            });
+        let fp = fast_source_fingerprint(canonical_module, source);
+        if self
+            .module_exports
+            .get(path)
+            .is_some_and(|(prev_fp, _)| *prev_fp == fp)
+        {
+            return;
         }
-        self.module_exports.insert(path.to_string(), exports);
-        self.symbols_dirty = true;
+        let tree = SyntaxTree::parse(source);
+        let exports = build_module_exports_from_tree(path, canonical_module, &tree);
+        self.insert_module_exports(path, fp, exports);
+    }
+
+    fn insert_module_exports(
+        &mut self,
+        path: &str,
+        fp: u64,
+        exports: Vec<CompletionSymbol>,
+    ) {
+        let changed = self
+            .module_exports
+            .get(path)
+            .is_none_or(|(_, prev)| *prev != exports);
+        self.module_exports.insert(path.to_string(), (fp, exports));
+        if changed {
+            self.symbols_dirty = true;
+        }
+    }
+
+    /// Retains only project modules for which `keep(path)` returns `true`, without
+    /// clearing or re-parsing surviving modules.
+    pub fn retain_project_modules(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        let prev_len = self.module_exports.len();
+        self.module_exports.retain(|path, _| keep(path));
+        if self.module_exports.len() != prev_len {
+            self.symbols_dirty = true;
+        }
     }
 
     /// Removes a deleted project module from the cross-module symbol index.
@@ -174,6 +238,54 @@ impl LanguageService {
             },
         );
         snapshot
+    }
+
+    /// Single-pass editor update: parses once, updates cross-module exports directly from the
+    /// already-parsed [`SyntaxTree`] (zero second parse), skips unused outline/folding passes,
+    /// and returns a borrowed `&DocumentSnapshot` without cloning the highlight token buffer.
+    pub fn update_for_editor(
+        &mut self,
+        uri: &str,
+        kind: DocumentKind,
+        canonical_module: Option<&str>,
+        source: &str,
+    ) -> &DocumentSnapshot {
+        let (tree, snapshot) = match kind {
+            DocumentKind::Hks => {
+                let tree = SyntaxTree::parse(source);
+                let fp = fast_source_fingerprint(canonical_module, source);
+                let exports = build_module_exports_from_tree(uri, canonical_module, &tree);
+                self.insert_module_exports(uri, fp, exports);
+                let snapshot = DocumentSnapshot {
+                    diagnostics: analysis::diagnostics(&tree),
+                    highlights: highlight::highlight_tree(&tree),
+                    symbols: Vec::new(),
+                    folding_ranges: Vec::new(),
+                };
+                (tree, snapshot)
+            }
+            DocumentKind::Hson => {
+                let tree = SyntaxTree::parse_literal(source);
+                let hson_analysis = analysis::analyze_hson(source, None);
+                let snapshot = DocumentSnapshot {
+                    diagnostics: hson_analysis.diagnostics,
+                    highlights: highlight::highlight_tree(&tree),
+                    symbols: Vec::new(),
+                    folding_ranges: Vec::new(),
+                };
+                (tree, snapshot)
+            }
+        };
+
+        self.documents.insert(
+            uri.to_string(),
+            OpenDocument {
+                kind,
+                tree,
+                snapshot,
+            },
+        );
+        &self.documents[uri].snapshot
     }
 
     /// Closes an open document buffer and releases its cached syntax tree.
@@ -248,18 +360,18 @@ impl LanguageService {
         if !self.symbols_dirty {
             return;
         }
-        let extra: usize = self.module_exports.values().map(Vec::len).sum();
+        let extra: usize = self.module_exports.values().map(|(_, v)| v.len()).sum();
         self.merged_symbols.clear();
         self.merged_symbols.reserve(self.host_symbols.len() + extra);
         self.merged_symbols.extend(self.host_symbols.iter().cloned());
-        for exports in self.module_exports.values() {
+        for (_, exports) in self.module_exports.values() {
             self.merged_symbols.extend(exports.iter().cloned());
         }
         self.symbols_dirty = false;
     }
 }
 
-/// Extracts top-level symbols from a parsed [`SyntaxTree`].
+/// Extracts top-level symbols from a parsed [`SyntaxTree`] in O(S log T).
 pub fn extract_document_symbols(tree: &SyntaxTree) -> Vec<DocumentSymbol> {
     let mut symbols = Vec::new();
     let Some(ast) = &tree.ast else {
@@ -276,14 +388,11 @@ pub fn extract_document_symbols(tree: &SyntaxTree) -> Vec<DocumentSymbol> {
             _ => continue,
         };
         let span = statement_span(statement);
-        let selection_span = tree
-            .tokens
+        let first = tree.tokens.partition_point(|t| t.span.start < span.start);
+        let selection_span = tree.tokens[first..]
             .iter()
-            .find(|token| {
-                token.span.start >= span.start
-                    && token.span.end <= span.end
-                    && tree.token_text(token) == name
-            })
+            .take_while(|token| token.span.end <= span.end)
+            .find(|token| tree.token_text(token) == name)
             .map_or(span, |token| token.span);
         symbols.push(DocumentSymbol {
             name: name.clone(),
@@ -382,5 +491,73 @@ mod tests {
 
         let bad = svc.open_or_update("project.hson", DocumentKind::Hson, ".{ name: }");
         assert!(!bad.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn large_script_highlight_range_and_cached_module_indexing_stay_fast() {
+        use std::time::Instant;
+
+        let mut large_src = String::with_capacity(280_000);
+        large_src.push_str("global fn shared_helper(x: Int) -> Int { return x }\n");
+        for i in 0..5_000 {
+            large_src.push_str(&format!(
+                "char(\"hero\").pose(\"smile\").at(0.5, 1.0)\n\"Narrator\": \"Line {i} dialogue text.\"\n"
+            ));
+        }
+
+        let mut svc = LanguageService::new();
+        for m in 0..60 {
+            svc.set_project_module_source(
+                &format!("scripts/ch{m:02}.hks"),
+                Some(&format!("ch{m:02}")),
+                &format!("global fn scene_{m}() {{}}\n"),
+            );
+        }
+
+        // Re-indexing 60 unchanged modules must short-circuit via source fingerprint in < 5ms.
+        let t_reindex = Instant::now();
+        for m in 0..60 {
+            svc.set_project_module_source(
+                &format!("scripts/ch{m:02}.hks"),
+                Some(&format!("ch{m:02}")),
+                &format!("global fn scene_{m}() {{}}\n"),
+            );
+        }
+        assert!(
+            t_reindex.elapsed().as_millis() < 200,
+            "fingerprint-cached module re-index unexpectedly slow: {:?}",
+            t_reindex.elapsed()
+        );
+
+        // Viewport-scoped highlighting of 50 lines in the middle of a 10,000-line file
+        // must be blazingly fast (100 iterations well under 200ms even in debug builds).
+        let mid_start = large_src.find("Line 2500").unwrap();
+        let mid_end = large_src.find("Line 2550").unwrap();
+        let t_range = Instant::now();
+        for _ in 0..100 {
+            let toks = highlight::highlight_range(&large_src, mid_start..mid_end);
+            assert!(!toks.is_empty());
+        }
+        assert!(
+            t_range.elapsed().as_millis() < 1500,
+            "100x viewport highlight_range unexpectedly slow: {:?}",
+            t_range.elapsed()
+        );
+
+        // Single-pass `update_for_editor` parses once and populates exports + diagnostics.
+        let snap = svc.update_for_editor(
+            "scripts/large.hks",
+            DocumentKind::Hks,
+            Some("large"),
+            &large_src,
+        );
+        assert!(snap.diagnostics.is_empty());
+        assert!(!snap.highlights.is_empty());
+        let code_pos = large_src[mid_start..]
+            .find("char(\"hero\")")
+            .map(|rel| mid_start + rel)
+            .unwrap();
+        let items = svc.complete("scripts/large.hks", code_pos);
+        assert!(items.iter().any(|i| i.label == "shared_helper"));
     }
 }

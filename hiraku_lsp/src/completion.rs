@@ -54,6 +54,12 @@ pub fn exported_symbols(source: &str) -> Vec<CompletionSymbol> {
 /// from its file path (e.g. `trial.helpers`).
 pub fn exported_symbols_for_module(module: Option<&str>, source: &str) -> Vec<CompletionSymbol> {
     let tree = SyntaxTree::parse(source);
+    exported_symbols_from_tree(module, &tree)
+}
+
+/// Public declarations extracted from an already-parsed [`SyntaxTree`] without re-parsing.
+pub fn exported_symbols_from_tree(module: Option<&str>, tree: &SyntaxTree) -> Vec<CompletionSymbol> {
+    let source = tree.source.as_ref();
     let Some(ast) = &tree.ast else {
         return Vec::new();
     };
@@ -144,7 +150,6 @@ pub fn complete_tree(
         .filter(|token| !trivia(token.kind))
         .collect();
     let before = tokens.partition_point(|token| token.span.end <= replacement.start);
-    let bindings = module_bindings(tree, &tokens, byte_offset);
 
     if let Some(at_path) = at_module_prefix(tree, &tokens, before) {
         let mut candidates = BTreeMap::new();
@@ -185,7 +190,22 @@ pub fn complete_tree(
         return candidates.into_values().collect();
     }
 
-    let qualifier = qualifier(tree, &tokens, before).map(|q| {
+    let raw_qualifier = qualifier(tree, &tokens, before);
+    // A leading-dot expression needs a contextual receiver type. Do not offer
+    // arbitrary root functions as enum variants or static methods.
+    if raw_qualifier.as_deref() == Some("") {
+        return Vec::new();
+    }
+    // A declaration's name is being written, not a reference to an existing one.
+    if raw_qualifier.is_none()
+        && before > 0
+        && declaration_kind(tree.token_text(tokens[before - 1])).is_some()
+    {
+        return Vec::new();
+    }
+
+    let bindings = module_bindings(tree, &tokens, byte_offset);
+    let qualifier = raw_qualifier.map(|q| {
         if let Some((first, rest)) = q.split_once('.') {
             if let Some(target) = bindings.aliases.get(first) {
                 return format!("{target}.{rest}");
@@ -195,28 +215,25 @@ pub fn complete_tree(
         }
         q
     });
-    // A leading-dot expression needs a contextual receiver type. Do not offer
-    // arbitrary root functions as enum variants or static methods.
-    if qualifier.as_deref() == Some("") {
-        return Vec::new();
-    }
-    // A declaration's name is being written, not a reference to an existing one.
-    if qualifier.is_none()
-        && before > 0
-        && declaration_kind(tree.token_text(tokens[before - 1])).is_some()
-    {
-        return Vec::new();
-    }
+
     let mut candidates = BTreeMap::new();
-    for symbol in symbols {
-        if let Some(qualifier) = &qualifier {
-            if let Some(name) = symbol.name.strip_prefix(&format!("{qualifier}.")) {
+    if let Some(qualifier) = &qualifier {
+        let qualifier_dot = format!("{qualifier}.");
+        for symbol in symbols {
+            if let Some(name) = symbol.name.strip_prefix(&qualifier_dot) {
                 add_path(&mut candidates, name, symbol, prefix, replacement);
             }
-        } else {
+        }
+    } else {
+        let destructured_lookup: Vec<(&str, String)> = bindings
+            .destructured
+            .iter()
+            .map(|(local_name, target_mod)| (local_name.as_str(), format!("{target_mod}.{local_name}")))
+            .collect();
+        for symbol in symbols {
             add_path(&mut candidates, &symbol.name, symbol, prefix, replacement);
-            for (local_name, target_mod) in &bindings.destructured {
-                if symbol.name == format!("{target_mod}.{local_name}") {
+            for (local_name, qualified) in &destructured_lookup {
+                if symbol.name == *qualified {
                     add(
                         &mut candidates,
                         local_name,
@@ -318,7 +335,9 @@ fn replacement(tree: &SyntaxTree, cursor: usize) -> Option<Span> {
         start: cursor,
         end: cursor,
     };
-    for token in &tree.tokens {
+    // Binary search to the first token whose `span.end >= cursor` (O(log T)).
+    let first = tree.tokens.partition_point(|token| token.span.end < cursor);
+    for token in &tree.tokens[first..] {
         if token.span.start > cursor {
             break;
         }

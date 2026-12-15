@@ -1155,6 +1155,7 @@ fn handle_preview_launch_requests(
     mut requests: MessageReader<PreviewLaunchRequest>,
     canvas: Option<Res<HirakuCanvas>>,
     mut project: ResMut<EditorProject>,
+    mut script_editor: Option<ResMut<ScriptEditorState>>,
     mut playback: ResMut<ViewportPlaybackState>,
     mut freeze: ResMut<ViewportSeekFreezeState>,
     mut images: ResMut<Assets<Image>>,
@@ -1170,6 +1171,9 @@ fn handle_preview_launch_requests(
         return;
     };
 
+    if let Some(se) = script_editor.as_deref_mut() {
+        se.flush_pending_edits(&mut project);
+    }
     playback.paused = false;
     project.mark_preview_synced();
     let target_script = req.script_path;
@@ -1279,6 +1283,9 @@ fn on_save_clicked(
     mut project: ResMut<EditorProject>,
     mut script_editor: Option<ResMut<ScriptEditorState>>,
 ) {
+    if let Some(se) = script_editor.as_deref_mut() {
+        se.flush_pending_edits(&mut project);
+    }
     if let Err(err) = project.save_all_dirty() {
         project.log_error(err);
         project.bump();
@@ -1310,7 +1317,14 @@ fn on_workspace_tab_pressed(
     }
 }
 
-fn on_check_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+fn on_check_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut script_editor: Option<ResMut<ScriptEditorState>>,
+) {
+    if let Some(se) = script_editor.as_deref_mut() {
+        se.flush_pending_edits(&mut project);
+    }
     project.run_diagnostics();
 }
 
@@ -1474,6 +1488,7 @@ fn on_build_video_press(
 fn on_build_confirm_clicked(
     _: On<Activate>,
     mut project: ResMut<EditorProject>,
+    mut script_editor: Option<ResMut<ScriptEditorState>>,
     mut popover: ResMut<BuildPopoverState>,
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     mut build_job: ResMut<HdpBuildJob>,
@@ -1483,6 +1498,10 @@ fn on_build_confirm_clicked(
         project.log_warn("Build already in progress.");
         project.open_logs_drawer();
         return;
+    }
+    if let Some(se) = script_editor.as_deref_mut() {
+        se.flush_pending_edits(&mut project);
+        let _ = se.save_dirty_hson_buffers(&mut project);
     }
     if project.has_unsaved_changes()
         && let Err(err) = project.save_all_dirty()
@@ -2010,6 +2029,9 @@ fn handle_editor_shortcuts(
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
 
     if cmd && keys.just_pressed(KeyCode::KeyS) {
+        if let Some(se) = script_editor.as_deref_mut() {
+            se.flush_pending_edits(&mut project);
+        }
         if let Err(err) = project.save_all_dirty() {
             project.log_error(err);
             project.bump();
@@ -2029,6 +2051,9 @@ fn handle_editor_shortcuts(
     }
 
     if keys.just_pressed(KeyCode::F5) {
+        if let Some(se) = script_editor.as_deref_mut() {
+            se.flush_pending_edits(&mut project);
+        }
         if shift
             && let Some(path) = project.active_tab.clone()
             && !project.is_ui_script(&path)
