@@ -431,6 +431,104 @@ impl CodeBuffer {
         self.apply_splice(range, &s, next_cursor, next_cursor, coalesce);
     }
 
+    /// Inserts a single typed character with IDE-style auto-closing pairs for `()`, `[]`, `{}`,
+    /// and `""`:
+    /// - When text is selected and `ch` is an opening delimiter, wraps the selection cleanly.
+    /// - When collapsed and typing a closing delimiter (`)`, `]`, `}`, `"`) that already sits
+    ///   immediately after the cursor, skips over it instead of duplicating it.
+    /// - When collapsed and typing an opening delimiter (`(`, `[`, `{`, `"`) before a
+    ///   non-identifier character (when `allow_auto_close` is true), inserts the matching pair
+    ///   and keeps the cursor inside it.
+    pub fn insert_char_with_auto_pairs(&mut self, ch: char, allow_auto_close: bool) {
+        let closing = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '"' => Some('"'),
+            _ => None,
+        };
+
+        // 1. Wrap non-empty selection when typing an opening delimiter.
+        if allow_auto_close
+            && let Some(close) = closing
+            && let Some(sel) = self.selection_range()
+        {
+            let selected = self.text[sel.clone()].to_string();
+            let mut wrapped = String::with_capacity(selected.len() + ch.len_utf8() + close.len_utf8());
+            wrapped.push(ch);
+            wrapped.push_str(&selected);
+            wrapped.push(close);
+            let inner_start = sel.start + ch.len_utf8();
+            let inner_end = inner_start + selected.len();
+            self.apply_splice(sel, &wrapped, inner_start, inner_end, CoalesceKind::None);
+            return;
+        }
+
+        // 2. Skip over an existing closing delimiter immediately after the cursor.
+        if self.is_collapsed() && matches!(ch, ')' | ']' | '}' | '"') {
+            let next_ch = self.text[self.cursor..].chars().next();
+            let prev_is_escape = ch == '"'
+                && self.text[..self.cursor]
+                    .chars()
+                    .rev()
+                    .take_while(|&c| c == '\\')
+                    .count()
+                    % 2
+                    == 1;
+            if next_ch == Some(ch) && !prev_is_escape {
+                self.set_cursor(self.cursor + ch.len_utf8(), false);
+                return;
+            }
+        }
+
+        // 3. Auto-close opening delimiter when collapsed and followed by a safe boundary.
+        if self.is_collapsed()
+            && allow_auto_close
+            && let Some(close) = closing
+        {
+            let prev_ch = self.text[..self.cursor].chars().next_back();
+            let next_ch = self.text[self.cursor..].chars().next();
+            let next_is_word = next_ch.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let should_pair = if ch == '"' {
+                let prev_blocks = prev_ch
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\\' || c == '"');
+                let next_blocks = next_is_word || next_ch == Some('"');
+                !prev_blocks && !next_blocks
+            } else {
+                !next_is_word
+            };
+            if should_pair {
+                let mut pair = String::with_capacity(ch.len_utf8() + close.len_utf8());
+                pair.push(ch);
+                pair.push(close);
+                let cur = self.cursor;
+                let inside = cur + ch.len_utf8();
+                self.apply_splice(cur..cur, &pair, inside, inside, CoalesceKind::None);
+                return;
+            }
+        }
+
+        let mut buf = [0u8; 4];
+        self.insert_text(ch.encode_utf8(&mut buf));
+    }
+
+    /// Backspace that also deletes an empty auto-closed delimiter pair (`()`, `[]`, `{}`, `""`)
+    /// in one atomic undo step when the cursor is directly between them.
+    pub fn backspace_with_auto_pairs(&mut self) {
+        if self.is_collapsed() {
+            let prev = self.text[..self.cursor].char_indices().next_back();
+            let next = self.text[self.cursor..].chars().next();
+            if let (Some((prev_idx, p)), Some(n)) = (prev, next)
+                && matches!((p, n), ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"'))
+            {
+                let end = self.cursor + n.len_utf8();
+                self.apply_splice(prev_idx..end, "", prev_idx, prev_idx, CoalesceKind::None);
+                return;
+            }
+        }
+        self.backspace();
+    }
+
     /// Inserts a newline preserving the current line's indentation, with smart extra indent
     /// after `{` and balanced closing line when pressing Enter between `{` and `}`.
     pub fn insert_newline_auto_indent(&mut self) {
@@ -1271,5 +1369,61 @@ mod tests {
             assert_eq!(buf.line_starts, compute_line_starts(buf.text()));
         }
         assert_eq!(buf.text(), original);
+    }
+
+    #[test]
+    fn auto_pairs_closes_brackets_skips_closers_wraps_selection_and_deletes_empty_pairs() {
+        let mut buf = CodeBuffer::new("foo");
+        buf.set_cursor(3, false);
+
+        // `(` auto-closes to `foo(|)` with cursor inside.
+        buf.insert_char_with_auto_pairs('(', true);
+        assert_eq!(buf.text(), "foo()");
+        assert_eq!(buf.cursor, 4);
+
+        // Nested `[` and `{` keep cursor inside each newly opened pair.
+        buf.insert_char_with_auto_pairs('[', true);
+        assert_eq!(buf.text(), "foo([])");
+        assert_eq!(buf.cursor, 5);
+
+        buf.insert_char_with_auto_pairs('{', true);
+        assert_eq!(buf.text(), "foo([{}])");
+        assert_eq!(buf.cursor, 6);
+
+        // Backspace inside empty `{|}` deletes both `{` and `}`.
+        buf.backspace_with_auto_pairs();
+        assert_eq!(buf.text(), "foo([])");
+        assert_eq!(buf.cursor, 5);
+
+        // Typing `]` skips over the auto-inserted `]` instead of inserting a duplicate.
+        buf.insert_char_with_auto_pairs(']', true);
+        assert_eq!(buf.text(), "foo([])");
+        assert_eq!(buf.cursor, 6);
+
+        // Typing `)` skips over the auto-inserted `)`.
+        buf.insert_char_with_auto_pairs(')', true);
+        assert_eq!(buf.text(), "foo([])");
+        assert_eq!(buf.cursor, 7);
+
+        // Wrapping a selection with `(` keeps the inner text selected.
+        buf.set_selection_range(0, 3); // "foo"
+        buf.insert_char_with_auto_pairs('(', true);
+        assert_eq!(buf.text(), "(foo)([])");
+        assert_eq!(buf.selected_text(), Some("foo"));
+
+        // Single undo restores unwrapped selection.
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "foo([])");
+
+        // Quotes auto-close and skip over, while `\"` does not skip over closing quote.
+        let mut qbuf = CodeBuffer::new("let s = ");
+        qbuf.set_cursor(qbuf.text().len(), false);
+        qbuf.insert_char_with_auto_pairs('"', true);
+        assert_eq!(qbuf.text(), "let s = \"\"");
+        assert_eq!(qbuf.cursor, 9);
+        qbuf.insert_text("hi");
+        qbuf.insert_char_with_auto_pairs('"', false); // closing quote skips over
+        assert_eq!(qbuf.text(), "let s = \"hi\"");
+        assert_eq!(qbuf.cursor, 12);
     }
 }

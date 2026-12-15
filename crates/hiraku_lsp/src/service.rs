@@ -16,6 +16,7 @@ use crate::{
     analysis::{self, Diagnostic},
     completion::{self, CompletionItem, CompletionKind, CompletionSymbol},
     highlight::{self, HighlightToken},
+    hover::{self, HoverInfo},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,17 +115,20 @@ fn build_module_exports_from_tree(
 ) -> Vec<CompletionSymbol> {
     let mut exports = completion::exported_symbols_from_tree(canonical_module, tree);
     if let Some(module_name) = canonical_module {
+        let module_doc = hover::extract_module_doc(tree.source.as_ref(), &tree.tokens);
         // Also register the module path itself so `@ch01.adv01` completes even for
         // story scripts that have no exported `global fn` / `global let` declarations.
         exports.push(CompletionSymbol {
             name: format!("{module_name}.__module__"),
             detail: format!("module {path}"),
             kind: CompletionKind::Module,
+            documentation: module_doc.clone(),
         });
         exports.push(CompletionSymbol {
             name: module_name.to_string(),
             detail: format!("module {path}"),
             kind: CompletionKind::Module,
+            documentation: module_doc,
         });
     }
     exports
@@ -349,6 +353,22 @@ impl LanguageService {
         document_highlights_in_tree(&doc.tree, byte_offset)
     }
 
+    /// Computes hover signature & documentation at `byte_offset` inside an open `.hks` document,
+    /// combining local declarations, cross-module project exports, and stdlib/host catalogs.
+    pub fn hover(&mut self, uri: &str, byte_offset: usize) -> Option<HoverInfo> {
+        self.ensure_merged_symbols();
+        let doc = self.documents.get(uri)?;
+        if doc.kind != DocumentKind::Hks {
+            return None;
+        }
+        hover::hover_in_tree(
+            &doc.tree,
+            byte_offset,
+            &self.merged_symbols,
+            doc.canonical_module.as_deref(),
+        )
+    }
+
     /// Computes completion candidates at a UTF-8 byte offset inside an open document.
     ///
     /// Reuses the cached [`SyntaxTree`] and merged symbol table without reparsing.
@@ -468,12 +488,18 @@ fn at_module_chain_at(
             && nt[end + 1].kind == TokenKind::Ident
             && !source[nt[end - 1].span.end..nt[end + 1].span.start].contains('\n')
         {
+            // `@common.function()` calls `function` on module `@common`; stop the module
+            // chain before the called member so `@common` highlights as Module and
+            // `function` highlights as Function.
+            if is_call_callee(source, nt, end + 1) {
+                break;
+            }
             end += 2;
         }
     }
 
-    // Must have at least `@ident`.
-    if end <= start + 1 {
+    // Must have at least `@ident`, and `pos` must lie inside the module path portion.
+    if end <= start + 1 || pos >= end {
         return None;
     }
     let span = Span {
@@ -553,9 +579,36 @@ fn is_fn_decl_name(source: &str, nt: &[&SyntaxToken], pos: usize) -> bool {
         .is_some_and(|p| p.kind == TokenKind::Ident && &source[p.span.start..p.span.end] == "fn")
 }
 
-fn is_call_callee(nt: &[&SyntaxToken], pos: usize) -> bool {
-    nt.get(pos + 1)
-        .is_some_and(|n| n.kind == TokenKind::OpenParen)
+fn is_call_callee(source: &str, nt: &[&SyntaxToken], pos: usize) -> bool {
+    let Some(next) = nt.get(pos + 1) else {
+        return false;
+    };
+    if next.kind == TokenKind::OpenParen {
+        return true;
+    }
+    if next.kind != TokenKind::Lt {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut i = pos + 1;
+    while i < nt.len() {
+        if i > pos + 1 && source[nt[i - 1].span.end..nt[i].span.start].contains('\n') {
+            return false;
+        }
+        match nt[i].kind {
+            TokenKind::Lt => depth += 1,
+            TokenKind::Gt => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return nt.get(i + 1).is_some_and(|t| t.kind == TokenKind::OpenParen);
+                }
+            }
+            TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_module_alias_binding(source: &str, nt: &[&SyntaxToken], pos: usize) -> bool {
@@ -648,7 +701,7 @@ pub fn document_highlights_in_tree(tree: &SyntaxTree, byte_offset: usize) -> Vec
 
     // 2. Member call (`.method(...)`, e.g., `ui.open`, `story.goto`, `.pose`, `.at`)
     if is_member {
-        let is_method_call = is_call_callee(&nt, pos);
+        let is_method_call = is_call_callee(source, &nt, pos);
         let receiver_ident = pos
             .checked_sub(2)
             .filter(|&p| nt[p].kind == TokenKind::Ident)
@@ -678,7 +731,7 @@ pub fn document_highlights_in_tree(tree: &SyntaxTree, byte_offset: usize) -> Vec
                     continue;
                 }
             }
-            if is_method_call && !is_call_callee(&nt, i) {
+            if is_method_call && !is_call_callee(source, &nt, i) {
                 continue;
             }
             out.push(DocumentHighlight {
@@ -698,7 +751,7 @@ pub fn document_highlights_in_tree(tree: &SyntaxTree, byte_offset: usize) -> Vec
 
     // 3. Standalone identifier: detect whether it's a module alias, a function, or a variable.
     let mut is_module_alias = is_module_alias_binding(source, &nt, pos);
-    let mut is_function = is_fn_decl_name(source, &nt, pos) || is_call_callee(&nt, pos);
+    let mut is_function = is_fn_decl_name(source, &nt, pos) || is_call_callee(source, &nt, pos);
 
     let mut occurrences: Vec<(usize, Span)> = Vec::new();
     for (i, t) in nt.iter().enumerate() {
@@ -718,7 +771,7 @@ pub fn document_highlights_in_tree(tree: &SyntaxTree, byte_offset: usize) -> Vec
         if is_module_alias_binding(source, &nt, i) {
             is_module_alias = true;
         }
-        if is_fn_decl_name(source, &nt, i) || is_call_callee(&nt, i) {
+        if is_fn_decl_name(source, &nt, i) || is_call_callee(source, &nt, i) {
             is_function = true;
         }
         occurrences.push((i, t.span));
@@ -816,11 +869,13 @@ mod tests {
                 name: "story.goto".into(),
                 detail: "fn goto(target: Module)".into(),
                 kind: CompletionKind::Function,
+                documentation: None,
             },
             CompletionSymbol {
                 name: "char.pose".into(),
                 detail: "fn pose(name: String)".into(),
                 kind: CompletionKind::Function,
+                documentation: None,
             },
         ]);
         svc.set_project_module_source(
@@ -993,6 +1048,7 @@ mod tests {
             name: "story.goto".into(),
             detail: "fn goto(target: Module)".into(),
             kind: CompletionKind::Function,
+            documentation: None,
         }]);
         svc.set_project_module_source(
             "scripts/state.hks",
@@ -1074,6 +1130,27 @@ helper()
         // 1. Cursor on `@common.menu` highlights all 3 module occurrences (ignoring comment & string).
         let mod_off = src.find("@common.menu").unwrap() + 4;
         let mod_hl = svc.document_highlights("scripts/a.hks", mod_off);
+        assert_eq!(mod_hl.len(), 3);
+        assert!(mod_hl.iter().all(|h| h.kind == DocumentHighlightKind::Module));
+
+        // 2. Cursor on `@common.func()` highlights `@common` as Module and `func` as Function separately.
+        let src_call = "@common.helper()\nlet c = @common\n@common.helper()\n";
+        svc.open_or_update("scripts/b.hks", DocumentKind::Hks, src_call);
+        let at_mod_off = src_call.find("@common.helper").unwrap() + 3;
+        let at_mod_hl = svc.document_highlights("scripts/b.hks", at_mod_off);
+        assert_eq!(at_mod_hl.len(), 3);
+        assert!(at_mod_hl.iter().all(|h| {
+            h.kind == DocumentHighlightKind::Module
+                && &src_call[h.span.start..h.span.end] == "@common"
+        }));
+
+        let at_fn_off = src_call.find("helper").unwrap() + 2;
+        let at_fn_hl = svc.document_highlights("scripts/b.hks", at_fn_off);
+        assert_eq!(at_fn_hl.len(), 2);
+        assert!(at_fn_hl.iter().all(|h| {
+            h.kind == DocumentHighlightKind::Function
+                && &src_call[h.span.start..h.span.end] == "helper"
+        }));
         assert_eq!(mod_hl.len(), 3);
         assert!(mod_hl.iter().all(|h| h.kind == DocumentHighlightKind::Module));
         for h in &mod_hl {

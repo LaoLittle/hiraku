@@ -429,6 +429,42 @@ fn is_in_at_module_chain(
     }
 }
 
+/// Returns true if `non_trivia[pos]` is immediately followed by `(` or generic type
+/// arguments `<...>` followed by `(` on the same line.
+fn is_call_after_ident(source: &str, non_trivia: &[&SyntaxToken], pos: usize) -> bool {
+    let Some(next) = non_trivia.get(pos + 1) else {
+        return false;
+    };
+    if next.kind == TokenKind::OpenParen {
+        return true;
+    }
+    if next.kind != TokenKind::Lt {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut i = pos + 1;
+    while i < non_trivia.len() {
+        if i > pos + 1 && source[non_trivia[i - 1].span.end..non_trivia[i].span.start].contains('\n') {
+            return false;
+        }
+        match non_trivia[i].kind {
+            TokenKind::Lt => depth += 1,
+            TokenKind::Gt => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return non_trivia
+                        .get(i + 1)
+                        .is_some_and(|t| t.kind == TokenKind::OpenParen);
+                }
+            }
+            TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 fn classify_ident(
     source: &str,
     text: &str,
@@ -441,6 +477,11 @@ fn classify_ident(
     if let Some(p) = pos
         && is_in_at_module_chain(source, non_trivia, p)
     {
+        if prev.is_some_and(|t| t.kind == TokenKind::Dot)
+            && is_call_after_ident(source, non_trivia, p)
+        {
+            return HighlightKind::Function;
+        }
         if matches!(text, "root" | "super") {
             return HighlightKind::Keyword;
         }
@@ -473,7 +514,11 @@ fn classify_ident(
             }
         }
         if prev_tok.kind == TokenKind::Dot {
-            return if next.is_some_and(|t| t.kind == TokenKind::OpenParen) {
+            let is_call = pos.map_or_else(
+                || next.is_some_and(|t| t.kind == TokenKind::OpenParen),
+                |p| is_call_after_ident(source, non_trivia, p),
+            );
+            return if is_call {
                 HighlightKind::Method
             } else {
                 HighlightKind::Property
@@ -491,7 +536,10 @@ fn classify_ident(
         return HighlightKind::Type;
     }
 
-    if next.is_some_and(|t| t.kind == TokenKind::OpenParen) {
+    if pos.map_or_else(
+        || next.is_some_and(|t| t.kind == TokenKind::OpenParen),
+        |p| is_call_after_ident(source, non_trivia, p),
+    ) {
         return HighlightKind::Function;
     }
 
@@ -602,6 +650,32 @@ mod tests {
             assert!(src.is_char_boundary(t.span.end));
             prev_end = t.span.end;
         }
+    }
+
+    #[test]
+    fn highlights_at_module_function_calls_separately_from_module_path() {
+        let src = "@common.helper()\n@root.story.sub.run<Int>(1)\nlet m = @common.sub\n";
+        let tokens = highlight(src);
+        let find = |needle: &str| {
+            let start = src.find(needle).unwrap();
+            let end = start + needle.len();
+            tokens
+                .iter()
+                .find(|t| t.span.start == start && t.span.end == end)
+                .map(|t| t.kind)
+        };
+
+        assert_eq!(find("common"), Some(HighlightKind::Module));
+        assert_eq!(find("helper"), Some(HighlightKind::Function));
+        assert_eq!(find("story"), Some(HighlightKind::Module));
+        assert_eq!(find("run"), Some(HighlightKind::Function));
+        // Non-call `@common.sub` still highlights `sub` as Module.
+        let sub_second = src.rfind("sub").unwrap();
+        let sub_kind = tokens
+            .iter()
+            .find(|t| t.span.start == sub_second && t.span.end == sub_second + 3)
+            .map(|t| t.kind);
+        assert_eq!(sub_kind, Some(HighlightKind::Module));
     }
 
     #[test]

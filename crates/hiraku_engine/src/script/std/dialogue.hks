@@ -1,67 +1,100 @@
-// Reusable identity; all per-operation fields live in native ActorPatch.
+/// Reusable handle identifying a character actor on the stage.
+///
+/// Use `char("id")` to obtain an `Actor`, chain builder methods such as `.pose(...)`
+/// and `.at(...)`, or use `actor: "dialogue"` to speak as that character.
 global struct Actor {
     identity: ActorIdentity
     name: String
 }
 fn makeActor(identity: ActorIdentity, name: String) -> Actor { Actor.{ identity: identity, name: name } }
+
+/// Returns a reusable `Actor` handle for the character asset or speaker named `name`.
 global fn char(name: String) -> Actor { makeActor(intrinsics.engine.actorIdentity(name), name) }
+
 extend Actor {
+    /// Positions the actor at a normalized `Point` or named `ActorSlot` (e.g. `.center`, `.left`, `.right`).
     global fn at(self, value: Point | ActorSlot) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).at(value) }
+    /// Sets the uniform scale multiplier of the actor sprite (`1.0` = default size).
     global fn scale(self, value: Float) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).scale(value) }
+    /// Rotates the actor sprite by `value` degrees.
     global fn rotation(self, value: Float) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).rotation(value) }
+    /// Sets the rendering depth order (higher values render in front of lower values).
     global fn depth(self, value: Float) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).depth(value) }
+    /// Sets the easing curve used when animating this actor transition.
     global fn easing(self, value: Easing) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).easing(value) }
+    /// Applies or clears a clipping mask asset (`null` removes the active clip).
     global fn clip(self, value: String?) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).clip(value) }
+    /// Selects a pose or expression variant defined in the character's descriptor.
     global fn pose(self, value: String) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).pose(value) }
+    /// Highlights (`true`), dims (`false`), or resets (`null`) actor focus emphasis.
     global fn focus(self, value: Bool?) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).focus(value) }
+    /// Applies a Gaussian blur with the given pixel `radius` (`0.0` disables blur).
     global fn blur(self, radius: Float) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).blur(radius) }
+    /// Multiplies the actor color by an RGBA tint (`0..=255` per channel).
     global fn tint(self, red: Int, green: Int, blue: Int, alpha: Int) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).tint(red, green, blue, alpha) }
+    /// Applies RGBA color tinting along with `brightness` and `contrast` adjustments.
     global fn colorGrade(self, red: Int, green: Int, blue: Int, alpha: Int, brightness: Float, contrast: Float) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).colorGrade(red, green, blue, alpha, brightness, contrast) }
+    /// Transitions the actor using a rule-image dissolve `mask` and edge `softness`.
     global fn dissolve(self, mask: String, softness: Float) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).dissolve(mask, softness) }
+    /// Shows the actor on stage using the configured pose, position, and transition timing.
     global fn show(self) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).show() }
-    // Positional fade time was removed: use .hide().time(200ms).
+    /// Hides the actor from stage. Chain `.time(200ms)` to control the fade-out duration.
     global fn hide(self) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).hide() }
-    // Numeric seconds were removed: use Duration, e.g. .time(0.3s).
+    /// Sets the transition duration for this actor command (e.g. `.time(0.3s)` or `.time(250ms)`).
     global fn time(self, value: Duration) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).time(value) }
+    /// Translates the actor by a relative pixel/stage `offset` vector.
     global fn offset(self, value: Point) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).offset(value) }
+    /// Starts continuous sinusoidal oscillation with amplitude `value` and X/Y periods.
     global fn oscillate(self, value: Point, periodX: Duration, periodY: Duration) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).oscillate(value, periodX, periodY) }
+    /// Applies a bounded random jitter motion with amplitude `value` and step `interval`.
     global fn jitter(self, value: Point, interval: Duration) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).jitter(value, interval) }
+    /// Starts a persistent actor jitter effect that continues until `.stopMotion()` is called.
     global fn startJitter(self, value: Point, interval: Duration) -> SceneEffectBuilder { intrinsics.engine.startActorJitter(self.identity, value, interval) }
+    /// Stops any active oscillation or jitter motion on this actor.
     global fn stopMotion(self) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).stopMotion() }
+    /// Creates an alias handle sharing the same stage identity under a different display `name`.
     global fn alias(self, name: String) -> Actor { makeActor(intrinsics.engine.aliasActor(self.identity, name), self.name) }
+    /// Clones this actor into an independent stage instance named `name`.
     global fn clone(self, name: String) -> Actor { makeActor(intrinsics.engine.cloneActor(self.identity, name), self.name) }
+    /// Plays a voice clip at `path` routed to this actor's voice channel.
     global fn voice(self, path: String) -> VoiceBuilder { voice(path).channel(self.name) }
 }
 
 extend Stage {
+    /// Places `actor` onto a named spatial stage `anchor`.
     global fn place(self, actor: Actor, anchor: String) {
         intrinsics.engine.placeActor(self, actor.identity, anchor)
     }
 }
 
-// Only this embedded module receives the dialogue.write capability.
-// Speakers are translatable text: `say("Alice", ...)`. A
-// String speaker (an actor's name) is shown as is.
+/// Displays a line of dialogue spoken by `speaker` and waits for the player to advance.
+///
+/// Both `speaker` and `text` support translatable text templates.
 global fn say(speaker: TextTemplate, text: TextTemplate) {
     intrinsics.engine.say(speaker, text)
 }
 
+/// Presents dialogue text for `speaker` without waiting for player advancement.
 global fn presentDialogue(speaker: TextTemplate, text: TextTemplate) {
     intrinsics.engine.presentDialogue(speaker, text)
 }
 
+/// Appends a new line of dialogue spoken by `speaker` and waits for player input.
 global fn sayLine(speaker: TextTemplate, text: TextTemplate) {
     intrinsics.engine.writeDialogue(speaker, text, "", "", true, true, null)
 }
 
+/// Displays dialogue with phonetic `reading`, `language` tag, and optional backlog `summary`.
 global fn sayWithReading(speaker: TextTemplate, text: TextTemplate, reading: String, language: String, summary: String?) {
     intrinsics.engine.writeDialogue(speaker, text, reading, language, false, true, summary)
 }
 
+/// Appends a new dialogue line with phonetic `reading`, `language` tag, and optional `summary`.
 global fn sayLineWithReading(speaker: TextTemplate, text: TextTemplate, reading: String, language: String, summary: String?) {
     intrinsics.engine.writeDialogue(speaker, text, reading, language, true, true, summary)
 }
 
+/// Presents dialogue with phonetic `reading` and `language` metadata without pausing for input.
 global fn presentDialogueWithReading(speaker: TextTemplate, text: TextTemplate, reading: String, language: String, summary: String?) {
     intrinsics.engine.writeDialogue(speaker, text, reading, language, false, false, summary)
 }

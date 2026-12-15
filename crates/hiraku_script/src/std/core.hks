@@ -1,10 +1,15 @@
+/// Transparent alias for the unit type `()`, representing no return value.
 type Unit = ()
 
 extend UInt {
+    /// Returns this unsigned integer unchanged.
     fn toUInt(self) -> UInt { self }
+    /// Formats this unsigned integer as a decimal `String`.
     @inline
     fn toString(self) -> String { intrinsics.toString(self) }
+    /// Converts this unsigned integer to a `Float`.
     fn toFloat(self) -> Float { self as Float }
+    /// Converts this unsigned integer to a signed `Int`, trapping if out of range.
     fn toInt(self) -> Int { self as! Int }
 }
 
@@ -68,27 +73,38 @@ extend UInt: GreaterEqual<UInt> {
     fn greaterEqual(self, rhs: UInt) -> Output { intrinsics.uint.greaterEqual(self, rhs) }
 }
 
+/// Operator protocol for `lhs: rhs` (e.g. speaker dialogue syntax `alice: "Hello"`).
 protocol Colon<Rhs> {
     type Output
     fn colon(self, rhs: Rhs) -> Self.Output
 }
 
+/// Unary negation operator protocol (`-x`).
 protocol Negate {
     type Output
     fn negate(self) -> Output
 }
 
+/// Logical negation operator protocol (`!x`).
 protocol Not {
     type Output
     fn not(self) -> Output
 }
 
+/// Structural auto-protocol satisfied by types that can be serialized to durable data.
 auto protocol Serialize {}
+/// Structural auto-protocol satisfied by types that can be validated and deserialized.
 auto protocol Deserialize {}
+/// Structural auto-protocol satisfied by types that provide a zero/empty default value.
 auto protocol Default {}
 
+/// Constructs the default value for a type `T` conforming to `Default`.
 fn default<T: Default>() -> T { intrinsics.default<T>() }
+
+/// Validates and converts a dynamic `value` into type `T` conforming to `Deserialize`.
 fn deserialize<T: Deserialize>(value: Any) -> T { intrinsics.deserialize<T>(value) }
+
+/// Converts a value of type `T: Serialize` into a serializable dynamic representation.
 fn serialize<T: Serialize>(value: T) -> Any { intrinsics.serialize<T>(value) }
 
 extend Int: Negate {
@@ -109,51 +125,69 @@ extend Bool: Not {
     fn not(self) -> Output { intrinsics.bool.not(self) }
 }
 
+/// Represents an optional value: either `.some(value)` or `.none` (`null`).
 enum Optional<T> {
     some(T),
     none,
 }
 
+/// Represents the outcome of a fallible operation: `.success(value)` or `.error(err)`.
 global enum Result<T, E> {
     success(T),
     error(E),
 }
 
+/// Aborts script execution immediately with the diagnostic `message`.
 @trackCaller
 fn panic(message: String) -> Never { intrinsics.panic(message) }
+
+/// Marks a code path as unreachable, aborting script execution if reached at runtime.
 @trackCaller
 fn unreachable() -> Never { panic("entered unreachable code") }
+
+/// Placeholder for unfinished code; aborts script execution with `"not yet implemented"`.
 @trackCaller
 fn todo() -> Never { panic("not yet implemented") }
 
 extend Float {
+    /// Converts this `Float` to an unsigned `UInt`, trapping if negative or out of range.
     fn toUInt(self) -> UInt { self as! UInt }
+    /// Formats this `Float` as a `String`.
     @inline
     fn toString(self) -> String { intrinsics.toString(self) }
+    /// Returns this `Float` unchanged.
     fn toFloat(self) -> Float { self }
+    /// Truncates this finite `Float` toward zero into a signed `Int`.
     @inline
     fn toInt(self) -> Int { intrinsics.floatToInt(self) }
 }
 
 extend Int {
+    /// Converts this signed `Int` to an unsigned `UInt`, trapping if negative.
     fn toUInt(self) -> UInt { self as! UInt }
+    /// Formats this `Int` as a decimal `String`.
     @inline
     fn toString(self) -> String { intrinsics.toString(self) }
+    /// Converts this `Int` to a `Float`.
     @inline
     fn toFloat(self) -> Float { intrinsics.intToFloat(self) }
+    /// Returns this `Int` unchanged.
     fn toInt(self) -> Int { self }
 }
 
 extend Bool {
+    /// Formats this boolean as `"true"` or `"false"`.
     @inline
     fn toString(self) -> String { intrinsics.toString(self) }
 }
 
 extend String {
+    /// Returns this `String` unchanged.
     fn toString(self) -> String { self }
 }
 
 extend Duration {
+    /// Formats this `Duration` as a human-readable `String`.
     @inline
     fn toString(self) -> String { intrinsics.toString(self) }
 }

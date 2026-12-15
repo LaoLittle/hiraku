@@ -37,10 +37,10 @@ use bevy::{
 };
 use hiraku_lsp::{
     CompletionItem, CompletionKind, CompletionSymbol, Diagnostic, DocumentHighlight,
-    DocumentHighlightKind, DocumentKind, HighlightKind, HighlightToken, LanguageService, Severity,
-    highlight_range,
+    DocumentHighlightKind, DocumentKind, HighlightKind, HighlightToken, HoverInfo, LanguageService,
+    Severity, highlight_range,
 };
-use hiraku_script::format::FormatOptions;
+use hiraku_script::{FunctionSignature, ScriptType, SymbolManifest, format::FormatOptions};
 
 use crate::icons::{self, Icon};
 use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
@@ -51,7 +51,7 @@ use crate::model::{
         visual_width_of,
     },
 };
-use crate::theme::colors;
+use crate::theme::{ThemeManager, colors};
 use crate::ui::{
     quick_jump::{
         CreateModalState, RenameModalState, suggest_next_folder_path, suggest_next_script_path,
@@ -188,6 +188,9 @@ struct CodeEditorStatusRight;
 #[derive(Component, Default, Clone, Copy)]
 struct CodeEditorCompletionPopup;
 
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorHoverPopup;
+
 #[derive(Component, Clone, Copy, Default)]
 struct CodeEditorCompletionRow(usize);
 
@@ -296,6 +299,39 @@ impl CodeCompletionState {
     }
 }
 
+const CODE_HOVER_DWELL_SECS: f64 = 0.28;
+
+#[derive(Clone, Debug, Default)]
+struct CodeHoverState {
+    /// Active file, buffer revision, and hovered word range being dwelled on.
+    pending_key: Option<(String, u64, std::ops::Range<usize>)>,
+    /// Elapsed real-time timestamp (seconds) when hovering `pending_key` began.
+    started_at_secs: f64,
+    /// True once `LanguageService::hover` has already been queried for `pending_key`.
+    queried: bool,
+    /// Currently visible hover signature & documentation.
+    active: Option<HoverInfo>,
+    /// File + buffer revision for which `active` was computed.
+    active_file_rev: Option<(String, u64)>,
+    /// Anchor position `(token_left_px, token_top_px)` relative to `CodeEditorSurface`.
+    anchor_px: Vec2,
+    /// True whenever the popup entity needs to be rebuilt or hidden.
+    dirty: bool,
+}
+
+impl CodeHoverState {
+    fn clear(&mut self) {
+        self.pending_key = None;
+        self.started_at_secs = 0.0;
+        self.queried = false;
+        if self.active.is_some() {
+            self.active = None;
+            self.active_file_rev = None;
+            self.dirty = true;
+        }
+    }
+}
+
 #[derive(Resource)]
 pub struct ScriptEditorState {
     pub service: LanguageService,
@@ -348,6 +384,9 @@ pub struct ScriptEditorState {
 
     /// Live `hiraku_lsp` autocomplete state.
     completion: CodeCompletionState,
+
+    /// Live `hiraku_lsp` hover signature & documentation popup state.
+    hover: CodeHoverState,
 
     /// Reusable pooled viewport line/gutter entities to avoid despawning & re-shaping unchanged lines.
     viewport_pool: CodeViewportPool,
@@ -406,6 +445,7 @@ impl Default for ScriptEditorState {
             pending_lsp_refresh: None,
             pending_project_refresh: None,
             completion: CodeCompletionState::default(),
+            hover: CodeHoverState::default(),
             viewport_pool: CodeViewportPool::default(),
             overlay_has_children: false,
             was_on_script_tab: false,
@@ -734,6 +774,8 @@ impl Plugin for ScriptEditorPlugin {
                     rebuild_code_editor_viewport,
                     update_code_editor_overlays,
                     rebuild_code_completion_popup,
+                    update_code_editor_hover,
+                    rebuild_code_hover_popup,
                     rebuild_file_context_menu,
                     sync_code_editor_status_bar,
                 )
@@ -1157,6 +1199,28 @@ pub fn script_workspace_scene() -> impl Scene {
                     ZIndex(60)
                     BackgroundColor({Color::srgba(0.115, 0.122, 0.136, 0.97)})
                     BorderColor::all(colors::ROW_SELECTED_BORDER)
+                    --
+                    // Layer 4: Floating LSP Hover Popup (signature + extracted documentation)
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(CODE_GUTTER_WIDTH + CODE_PAD_X),
+                        top: px(CODE_PAD_Y),
+                        min_width: px(180),
+                        max_width: px(500),
+                        max_height: px(280),
+                        display: Display::None,
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::axes(px(10), px(8)),
+                        row_gap: px(6),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(6)),
+                        overflow: Overflow::clip(),
+                    }
+                    CodeEditorHoverPopup
+                    ZIndex(65)
+                    BackgroundColor({colors::PANEL_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Pickable::IGNORE
                 ]
                 --
                 // Bottom Code Editor Status Strip
@@ -1222,10 +1286,104 @@ pub fn script_workspace_scene() -> impl Scene {
 // LSP Catalog & Project Sync
 // ---------------------------------------------------------------------------
 
+fn format_script_type(ty: &ScriptType, syms: &SymbolManifest) -> String {
+    match ty {
+        ScriptType::Never => "Never".into(),
+        ScriptType::Any => "Any".into(),
+        ScriptType::Unit => "()".into(),
+        ScriptType::Ellipsis => "...".into(),
+        ScriptType::Bool => "Bool".into(),
+        ScriptType::Int => "Int".into(),
+        ScriptType::UInt => "UInt".into(),
+        ScriptType::Float => "Float".into(),
+        ScriptType::Percent => "Percent".into(),
+        ScriptType::Duration => "Duration".into(),
+        ScriptType::String => "String".into(),
+        ScriptType::TextTemplate => "TextTemplate".into(),
+        ScriptType::Symbol => "Symbol".into(),
+        ScriptType::Selector => "Selector".into(),
+        ScriptType::Module => "Module".into(),
+        ScriptType::Function => "Fn".into(),
+        ScriptType::Task => "Task".into(),
+        ScriptType::Tuple => "Tuple".into(),
+        ScriptType::TypeParameter(id) | ScriptType::Named(id) => {
+            syms.resolve(*id).unwrap_or("Handle").to_string()
+        }
+        ScriptType::Optional(inner) => format!("{}?", format_script_type(inner, syms)),
+        ScriptType::List(inner) => format!("[{}]", format_script_type(inner, syms)),
+        ScriptType::TupleOf(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .map(|t| format_script_type(t, syms))
+                .collect();
+            format!("({})", parts.join(", "))
+        }
+        ScriptType::Union(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .map(|t| format_script_type(t, syms))
+                .collect();
+            parts.join(" | ")
+        }
+        ScriptType::Callable { parameters, result } => {
+            let params: Vec<String> = parameters
+                .iter()
+                .map(|t| format_script_type(t, syms))
+                .collect();
+            format!("({}) -> {}", params.join(", "), format_script_type(result, syms))
+        }
+        ScriptType::Enum { name, arguments, .. } | ScriptType::Struct { name, arguments, .. } => {
+            let base = syms.resolve(*name).unwrap_or("Type");
+            if arguments.is_empty() {
+                base.to_string()
+            } else {
+                let args: Vec<String> = arguments
+                    .iter()
+                    .map(|t| format_script_type(t, syms))
+                    .collect();
+                format!("{base}<{}>", args.join(", "))
+            }
+        }
+        ScriptType::Record(_) | ScriptType::PartialRecord(_) => "Record".into(),
+        ScriptType::Map(k, v) => format!(
+            "Map<{}, {}>",
+            format_script_type(k, syms),
+            format_script_type(v, syms)
+        ),
+    }
+}
+
+fn format_native_signature(
+    name: &str,
+    sig: &FunctionSignature,
+    syms: &SymbolManifest,
+) -> String {
+    let mut params: Vec<String> = sig
+        .parameters
+        .iter()
+        .map(|p| format_script_type(p, syms))
+        .collect();
+    if let Some(var) = &sig.variadic {
+        params.push(format!("...{}", format_script_type(var, syms)));
+    }
+    let ret = format_script_type(&sig.result, syms);
+    if ret == "()" {
+        format!("fn {name}({})", params.join(", "))
+    } else {
+        format!("fn {name}({}) -> {ret}", params.join(", "))
+    }
+}
+
 fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
     let mut map: BTreeMap<String, CompletionSymbol> = BTreeMap::new();
 
-    // 1. Extract engine Story & UI stdlib script APIs and public native signatures.
+    // 0. Extract HKS core standard library symbols & doc comments automatically from `core.hks`.
+    for sym in hiraku_lsp::completion::core_stdlib_symbols() {
+        map.entry(sym.name.clone()).or_insert(sym);
+    }
+
+    // 1. Extract engine Story & UI stdlib `.hks` symbols (with automatically extracted `///`
+    //    and `/** ... */` doc comments) and typed native signatures from the manifest.
     for is_ui in [false, true] {
         let api = hiraku_engine::authoring::script_api(is_ui);
         for src in &api.sources {
@@ -1233,27 +1391,37 @@ fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
                 src.namespace.as_deref(),
                 &src.source,
             ) {
-                map.entry(sym.name.clone()).or_insert(sym);
+                map.entry(sym.name.clone())
+                    .and_modify(|existing| {
+                        if existing.documentation.is_none() && sym.documentation.is_some() {
+                            *existing = sym.clone();
+                        }
+                    })
+                    .or_insert(sym);
             }
         }
-        for (name, _) in api.manifest.names() {
+        let syms = api.manifest.symbols();
+        for (name, id) in api.manifest.names() {
             if name.starts_with("intrinsics") || name.contains('#') || name.contains("::") {
                 continue;
             }
+            let detail = api
+                .manifest
+                .signature(id)
+                .map(|sig| format_native_signature(name, sig, syms))
+                .unwrap_or_else(|| format!("fn {name}(...)"));
             map.entry(name.to_string()).or_insert(CompletionSymbol {
                 name: name.to_string(),
-                detail: if is_ui {
-                    "UI engine API".into()
-                } else {
-                    "Story engine API".into()
-                },
+                detail,
                 kind: CompletionKind::Function,
+                documentation: None,
             });
         }
     }
 
     // 2. Register fluent constructors and their builder methods (e.g. `char.pose`, `bg.fade`)
     //    so dot-completion after `char("hero").` or `char("hero").pose("smile").` works out of the box!
+    //    Preserve any doc comments already extracted from `.hks` stdlib declarations (e.g. `Actor.*`).
     let schema = hiraku_engine::authoring::fluent_api_schema();
     for ctor in &schema.constructors {
         let params: Vec<String> = ctor
@@ -1261,13 +1429,26 @@ fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
             .iter()
             .map(|p| format_fluent_param_type(&p.kind, p.optional))
             .collect();
-        let detail = format!("fn {}({}) -> {}", ctor.callee, params.join(", "), ctor.builder_type);
+        let detail = format!(
+            "fn {}({}) -> {}",
+            ctor.callee,
+            params.join(", "),
+            ctor.builder_type
+        );
+        let existing_doc = map
+            .get(&ctor.callee)
+            .and_then(|s| s.documentation.clone());
+        let existing_detail = map
+            .get(&ctor.callee)
+            .filter(|s| s.documentation.is_some())
+            .map(|s| s.detail.clone());
         map.insert(
             ctor.callee.clone(),
             CompletionSymbol {
                 name: ctor.callee.clone(),
-                detail,
+                detail: existing_detail.unwrap_or(detail),
                 kind: CompletionKind::Function,
+                documentation: existing_doc,
             },
         );
         if let Some(builder) = schema.builder(&ctor.builder_type) {
@@ -1277,18 +1458,28 @@ fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
                     .iter()
                     .map(|p| format_fluent_param_type(&p.kind, p.optional))
                     .collect();
-                let m_detail = format!("fn {}({}) -> {}", m.name, m_params.join(", "), m.return_type);
+                let m_detail =
+                    format!("fn {}({}) -> {}", m.name, m_params.join(", "), m.return_type);
                 let qualified = format!("{}.{}", ctor.callee, m.name);
+                // Inherit extracted `.hks` docs from `Actor.<method>` when the constructor is `char`.
+                let inherited = if ctor.callee == "char" {
+                    map.get(&format!("Actor.{}", m.name)).cloned()
+                } else {
+                    None
+                };
                 map.entry(qualified.clone()).or_insert(CompletionSymbol {
                     name: qualified,
-                    detail: m_detail,
+                    detail: inherited
+                        .as_ref()
+                        .map_or(m_detail, |s| s.detail.clone()),
                     kind: CompletionKind::Function,
+                    documentation: inherited.and_then(|s| s.documentation),
                 });
             }
         }
     }
 
-    // 3. Common UI component builders & modifiers for declarative UI `.hks` files.
+    // 3. Common UI component builders & control flow helpers for `.hks` files.
     for (name, detail) in [
         ("Column", "fn Column(children) -> UiNode"),
         ("Row", "fn Row(children) -> UiNode"),
@@ -1311,6 +1502,7 @@ fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
             name: name.to_string(),
             detail: detail.to_string(),
             kind: CompletionKind::Function,
+            documentation: None,
         });
     }
 
@@ -2932,6 +3124,7 @@ fn on_code_surface_press(
     state.mouse_select_mode = select_mode;
     state.mouse_drag_pos = pos;
     state.completion.close();
+    state.hover.clear();
     state.reset_caret_blink();
     state.overlay_dirty = true;
     state.completion_dirty = true;
@@ -2984,6 +3177,7 @@ fn apply_vscroll_pointer(
         }
     }
     if changed {
+        state.hover.clear();
         state.content_dirty = true;
         state.overlay_dirty = true;
         state.completion_dirty = true;
@@ -3098,6 +3292,7 @@ fn handle_code_editor_mouse_drag_and_scroll(
                 }
             }
             if scrolled {
+        state.hover.clear();
                 state.content_dirty = true;
                 redraw.write(RequestRedraw);
             }
@@ -3158,6 +3353,7 @@ fn handle_code_editor_mouse_drag_and_scroll(
         }
     }
     if scrolled {
+        state.hover.clear();
         state.content_dirty = true;
         state.overlay_dirty = true;
         state.completion_dirty = true;
@@ -3661,7 +3857,7 @@ fn handle_code_editor_keyboard_and_ime(
                     if word_mod {
                         entry.buffer.backspace_word();
                     } else {
-                        entry.buffer.backspace();
+                        entry.buffer.backspace_with_auto_pairs();
                     }
                     mutated_text = true;
                 }
@@ -3703,6 +3899,7 @@ fn handle_code_editor_keyboard_and_ime(
                     }
                 }
                 state.completion.close();
+                state.hover.clear();
                 state.completion_dirty = true;
             }
             _ if !cmd && !alt => {
@@ -3723,7 +3920,20 @@ fn handle_code_editor_keyboard_and_ime(
                 };
                 if let Some(txt) = inserted {
                     if let Some((_, entry)) = state.active_entry_mut() {
-                        entry.buffer.insert_text(&txt);
+                        let mut chars = txt.chars();
+                        let single_char = chars.next().filter(|_| chars.next().is_none());
+                        if let Some(ch) = single_char
+                            && matches!(ch, '(' | '[' | '{' | '"' | ')' | ']' | '}')
+                        {
+                            let cursor = entry.buffer.cursor;
+                            let allow_auto_close =
+                                !offset_in_comment_or_string(&entry.highlights, cursor);
+                            entry
+                                .buffer
+                                .insert_char_with_auto_pairs(ch, allow_auto_close);
+                        } else {
+                            entry.buffer.insert_text(&txt);
+                        }
                         mutated_text = true;
                         let in_destructure_line =
                             cursor_in_destructuring_import_line(entry.buffer.text(), entry.buffer.cursor);
@@ -3749,6 +3959,7 @@ fn handle_code_editor_keyboard_and_ime(
     }
 
     if mutated_text {
+        state.hover.clear();
         after_buffer_mutated(
             &mut state,
             &mut project,
@@ -4107,6 +4318,7 @@ fn ensure_caret_in_view(
         }
     }
     if scrolled {
+        state.hover.clear();
         state.content_dirty = true;
     }
 }
@@ -5237,6 +5449,352 @@ fn rebuild_code_completion_popup(
 }
 
 // ---------------------------------------------------------------------------
+// Hover Signature & Documentation Popup
+// ---------------------------------------------------------------------------
+
+fn offset_in_comment_or_string(highlights: &[HighlightToken], offset: usize) -> bool {
+    let idx = highlights.partition_point(|t| t.span.end <= offset);
+    if let Some(tok) = highlights.get(idx)
+        && offset > tok.span.start
+        && offset < tok.span.end
+        && matches!(tok.kind, HighlightKind::Comment | HighlightKind::String)
+    {
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_code_editor_hover(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    time: Res<Time<Real>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
+    q_line_layouts: Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
+    mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if *workspace_tab != WorkbenchWorkspaceTab::Script
+        || state.completion.open
+        || state.context_menu.is_some()
+        || state.mouse_selecting
+        || state.dragging_vscroll
+        || state.dragging_splitter
+    {
+        if state.hover.active.is_some() || state.hover.pending_key.is_some() {
+            state.hover.clear();
+            redraw.write(RequestRedraw);
+        }
+        return;
+    }
+
+    let Some(active_path) = state.active_file.clone() else {
+        state.hover.clear();
+        return;
+    };
+    let Ok(win) = windows.single() else {
+        return;
+    };
+    let Some(cursor_pos) = win.cursor_position() else {
+        if state.hover.active.is_some() || state.hover.pending_key.is_some() {
+            state.hover.clear();
+            redraw.write(RequestRedraw);
+        }
+        return;
+    };
+    let Ok((vp_computed, vp_tf)) = q_vp.single() else {
+        return;
+    };
+
+    let inv = vp_computed.inverse_scale_factor();
+    let (_, _, center_phys) = vp_tf.to_scale_angle_translation();
+    let half_phys = vp_computed.size() * 0.5;
+    let vp_left = (center_phys.x - half_phys.x) * inv;
+    let vp_top = (center_phys.y - half_phys.y) * inv;
+    let vp_right = (center_phys.x + half_phys.x) * inv;
+    let vp_bottom = (center_phys.y + half_phys.y) * inv;
+
+    if cursor_pos.x < vp_left
+        || cursor_pos.x > vp_right
+        || cursor_pos.y < vp_top
+        || cursor_pos.y > vp_bottom
+    {
+        if state.hover.active.is_some() || state.hover.pending_key.is_some() {
+            state.hover.clear();
+            redraw.write(RequestRedraw);
+        }
+        return;
+    }
+
+    // Compute exact hovered byte offset (and reject blank margin past end-of-line).
+    let hit = {
+        let Some(entry) = state.buffers.get(&active_path) else {
+            return;
+        };
+        if entry.kind != DocumentKind::Hks {
+            None
+        } else {
+            let local = cursor_pos - Vec2::new(vp_left, vp_top);
+            let doc_x = local.x - CODE_PAD_X + entry.scroll_x;
+            let doc_y = local.y - CODE_PAD_Y + entry.scroll_y;
+            if doc_x < -2.0 || doc_y < 0.0 {
+                None
+            } else {
+                let line = (doc_y / CODE_LINE_HEIGHT).floor() as usize;
+                if line >= entry.buffer.line_count() {
+                    None
+                } else {
+                    let line_r = entry.buffer.line_range(line);
+                    let line_len = line_r.end.saturating_sub(line_r.start);
+                    let (line_end_x, _) = measure_line_byte_x(
+                        line,
+                        line_len,
+                        true,
+                        entry,
+                        &state.viewport_pool,
+                        &q_line_layouts,
+                        state.cell_width,
+                    );
+                    if line_len == 0 || doc_x > line_end_x + 6.0 {
+                        None
+                    } else {
+                        let offset = pointer_to_code_offset(
+                            cursor_pos,
+                            vp_computed,
+                            vp_tf,
+                            entry,
+                            &state.viewport_pool,
+                            &q_line_layouts,
+                            state.cell_width,
+                        );
+                        let word = entry.buffer.word_range_at(offset);
+                        Some((entry.buffer.revision(), offset, word))
+                    }
+                }
+            }
+        }
+    };
+
+    let Some((rev, offset, word_range)) = hit else {
+        if state.hover.active.is_some() || state.hover.pending_key.is_some() {
+            state.hover.clear();
+            redraw.write(RequestRedraw);
+        }
+        return;
+    };
+
+    // Keep current hover popup steady while pointer stays on the same resolved span.
+    if let (Some(active), Some((af, ar))) = (&state.hover.active, &state.hover.active_file_rev)
+        && *af == active_path
+        && *ar == rev
+        && offset >= active.span.start
+        && offset <= active.span.end
+    {
+        return;
+    }
+
+    let key = (active_path.clone(), rev, word_range);
+    let now_secs = time.elapsed_secs_f64();
+    if state.hover.pending_key.as_ref() != Some(&key) {
+        state.hover.pending_key = Some(key);
+        state.hover.started_at_secs = now_secs;
+        state.hover.queried = false;
+        if state.hover.active.is_some() {
+            state.hover.active = None;
+            state.hover.active_file_rev = None;
+            state.hover.dirty = true;
+        }
+        // Keep the reactive event loop waking during the short 280ms hover dwell.
+        redraw.write(RequestRedraw);
+        return;
+    }
+
+    if state.hover.queried {
+        return;
+    }
+
+    if now_secs - state.hover.started_at_secs < CODE_HOVER_DWELL_SECS {
+        redraw.write(RequestRedraw);
+        return;
+    }
+
+    state.hover.queried = true;
+
+    // Trigger LSP hover query (reusing cached SyntaxTree; zero re-parse when already synced).
+    state.ensure_active_lsp_synced();
+    let info = state.service.hover(&active_path, offset);
+    if let Some(info) = info {
+        let anchor_px = if let Some(entry) = state.buffers.get(&active_path) {
+            let (line, _) = entry.buffer.offset_to_line_col(info.span.start);
+            let line_r = entry.buffer.line_range(line);
+            let start_rel = info.span.start.saturating_sub(line_r.start);
+            let (tok_doc_x, _) = measure_line_byte_x(
+                line,
+                start_rel,
+                true,
+                entry,
+                &state.viewport_pool,
+                &q_line_layouts,
+                state.cell_width,
+            );
+            Vec2::new(
+                CODE_GUTTER_WIDTH + CODE_PAD_X + tok_doc_x - entry.scroll_x,
+                CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT - entry.scroll_y,
+            )
+        } else {
+            Vec2::new(CODE_GUTTER_WIDTH + CODE_PAD_X, CODE_PAD_Y)
+        };
+        state.hover.active = Some(info);
+        state.hover.active_file_rev = Some((active_path, rev));
+        state.hover.anchor_px = anchor_px;
+        state.hover.dirty = true;
+        redraw.write(RequestRedraw);
+    } else if state.hover.active.is_some() {
+        state.hover.active = None;
+        state.hover.active_file_rev = None;
+        state.hover.dirty = true;
+        redraw.write(RequestRedraw);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_code_hover_popup(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    theme_mgr: Option<Res<ThemeManager>>,
+    mut state: ResMut<ScriptEditorState>,
+    q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
+    mut q_popup: Query<
+        (Entity, &mut Node, &mut BackgroundColor, &mut BorderColor),
+        With<CodeEditorHoverPopup>,
+    >,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
+) {
+    if !state.hover.dirty {
+        return;
+    }
+    state.hover.dirty = false;
+
+    let Ok((popup_ent, mut popup_node, mut popup_bg, mut popup_border)) = q_popup.single_mut()
+    else {
+        return;
+    };
+    commands.entity(popup_ent).despawn_children();
+
+    let Some(info) = (*workspace_tab == WorkbenchWorkspaceTab::Script)
+        .then(|| state.hover.active.clone())
+        .flatten()
+    else {
+        popup_node.display = Display::None;
+        return;
+    };
+
+    let (bg_col, border_col, sig_col, doc_col, divider_col) = if let Some(tm) = theme_mgr.as_deref()
+    {
+        let p = &tm.active;
+        let bg = if p.is_dark {
+            Color::srgba(0.115, 0.124, 0.142, 0.98)
+        } else {
+            Color::srgba(0.985, 0.988, 0.995, 0.98)
+        };
+        (
+            bg,
+            p.row_selected_border,
+            p.syn_function,
+            p.text_primary,
+            p.panel_border,
+        )
+    } else {
+        (
+            Color::srgba(0.115, 0.124, 0.142, 0.98),
+            colors::ROW_SELECTED_BORDER,
+            colors::SYN_FUNCTION,
+            colors::TEXT_PRIMARY,
+            colors::PANEL_BORDER,
+        )
+    };
+    popup_bg.0 = bg_col;
+    *popup_border = BorderColor::all(border_col);
+
+    let (vp_w, vp_h) = q_vp
+        .single()
+        .map(|c| {
+            let inv = c.inverse_scale_factor();
+            (c.size().x * inv, c.size().y * inv)
+        })
+        .unwrap_or((800.0, 500.0));
+
+    let doc_lines = info
+        .documentation
+        .as_deref()
+        .map(|d| d.lines().map(|l| (l.len() / 56) + 1).sum::<usize>())
+        .unwrap_or(0);
+    let est_h = (36.0 + if doc_lines > 0 { 14.0 + doc_lines as f32 * 16.5 } else { 0.0 })
+        .min(260.0);
+    let est_w = 420.0f32.min(vp_w - 16.0).max(200.0);
+
+    let anchor = state.hover.anchor_px;
+    let left_px = anchor.x.clamp(
+        CODE_GUTTER_WIDTH + 4.0,
+        (CODE_GUTTER_WIDTH + vp_w - est_w - 8.0).max(CODE_GUTTER_WIDTH + 4.0),
+    );
+    // Prefer placing the hover card just above the token; flip below if near the top edge.
+    let top_px = if anchor.y - est_h - 6.0 >= 6.0 {
+        anchor.y - est_h - 6.0
+    } else {
+        (anchor.y + CODE_LINE_HEIGHT + 4.0).clamp(4.0, (vp_h - est_h).max(4.0))
+    };
+
+    popup_node.left = px(left_px);
+    popup_node.top = px(top_px);
+    popup_node.display = Display::Flex;
+
+    let sig_ent = commands
+        .spawn_scene(bsn! {
+            Text({info.signature})
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::MONO),
+                font_size: FontSize::Px(11.5),
+            }
+            TextColor({sig_col})
+            Pickable::IGNORE
+        })
+        .id();
+    commands.entity(popup_ent).add_child(sig_ent);
+
+    if let Some(doc) = info.documentation
+        && !doc.trim().is_empty()
+    {
+        let div_ent = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    height: px(1),
+                    flex_shrink: 0.0,
+                }
+                BackgroundColor({divider_col})
+                Pickable::IGNORE
+            })
+            .id();
+        let doc_ent = commands
+            .spawn_scene(bsn! {
+                Text({doc})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(11.5),
+                }
+                TextColor({doc_col})
+                Pickable::IGNORE
+            })
+            .id();
+        commands.entity(popup_ent).add_child(div_ent);
+        commands.entity(popup_ent).add_child(doc_ent);
+    }
+
+    redraw.write(RequestRedraw);
+}
+
+// ---------------------------------------------------------------------------
 // Status Bar & Diagnostic Pill Sync
 // ---------------------------------------------------------------------------
 
@@ -5739,5 +6297,46 @@ mod tests {
             .buffer
             .set_selection_range(0, src.len());
         assert!(state.active_document_highlights().is_empty());
+    }
+
+    #[test]
+    fn host_catalog_hover_automatically_extracts_docs_from_hks_stdlibs() {
+        let mut svc = LanguageService::new();
+        svc.set_host_symbols(build_host_completion_symbols());
+
+        let src = "\
+char(\"hero\").pose(\"smile\").at(.center)
+say(\"Hero\", \"Hello!\")
+let v = profile.read<Int>(\"cleared\")
+let ui = screen {}
+panic(\"fatal\")
+";
+        svc.update_for_editor("scripts/test.hks", DocumentKind::Hks, Some("scripts.test"), src);
+
+        let check = |svc: &mut LanguageService, needle: &str, sig_part: &str, doc_part: &str| {
+            let off = src.find(needle).unwrap() + 1;
+            let info = svc
+                .hover("scripts/test.hks", off)
+                .unwrap_or_else(|| panic!("expected hover for `{needle}`"));
+            assert!(
+                info.signature.contains(sig_part),
+                "signature `{}` did not contain `{sig_part}`",
+                info.signature
+            );
+            assert!(
+                info.documentation
+                    .as_deref()
+                    .is_some_and(|d| d.contains(doc_part)),
+                "doc `{:?}` did not contain `{doc_part}`",
+                info.documentation
+            );
+        };
+
+        check(&mut svc, "char", "fn char(name: String) -> Actor", "Actor");
+        check(&mut svc, "pose", "fn pose(self, value: String)", "pose or expression");
+        check(&mut svc, "say", "fn say(speaker: TextTemplate", "dialogue");
+        check(&mut svc, "read", "fn read<T: Deserialize>", "profile storage");
+        check(&mut svc, "screen", "fn screen(content: () -> Unit)", "UI root");
+        check(&mut svc, "panic", "fn panic(message: String)", "Aborts script execution");
     }
 }

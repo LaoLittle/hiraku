@@ -5,7 +5,7 @@
 //! to infer receiver types or to replace the compiler's type checker. Embedders
 //! supply their own public API catalogue; there is no engine dependency here.
 use hiraku_script::{
-    Stmt,
+    Stmt, TypeExprKind,
     cst::{SyntaxToken, SyntaxTree},
     lex::{LiteralKind, TokenKind},
     span::Span,
@@ -37,6 +37,8 @@ pub struct CompletionSymbol {
     pub name: String,
     pub detail: String,
     pub kind: CompletionKind,
+    /// Automatically extracted documentation from `///` or `/** ... */` comments.
+    pub documentation: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,66 +70,197 @@ pub fn exported_symbols_for_module(module: Option<&str>, source: &str) -> Vec<Co
 }
 
 /// Public declarations extracted from an already-parsed [`SyntaxTree`] without re-parsing.
+///
+/// Automatically extracts preceding `///` and `/** ... */` doc comments for functions, globals,
+/// types, and `extend` methods.
 pub fn exported_symbols_from_tree(module: Option<&str>, tree: &SyntaxTree) -> Vec<CompletionSymbol> {
+    extract_symbols_from_tree(module, tree, false)
+}
+
+/// All top-level and `extend` declarations from a standard library `.hks` source (including
+/// prelude items without a `global` keyword such as `panic`, `todo`, `Optional`, and primitive
+/// conversion methods), with automatically extracted doc comments.
+pub fn stdlib_symbols_from_tree(module: Option<&str>, tree: &SyntaxTree) -> Vec<CompletionSymbol> {
+    extract_symbols_from_tree(module, tree, true)
+}
+
+/// Symbols and automatically extracted documentation from the bundled HKS core standard library
+/// (`std/core.hks`).
+pub fn core_stdlib_symbols() -> Vec<CompletionSymbol> {
+    let tree = SyntaxTree::parse(hiraku_script::CORE_STDLIB_SOURCE);
+    stdlib_symbols_from_tree(None, &tree)
+}
+
+fn format_header_detail(source: &str, start: usize, end: usize) -> String {
+    let end = end.min(source.len()).max(start.min(source.len()));
+    let start = start.min(end);
+    source[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_symbols_from_tree(
+    module: Option<&str>,
+    tree: &SyntaxTree,
+    include_non_exported: bool,
+) -> Vec<CompletionSymbol> {
     let source = tree.source.as_ref();
     let Some(ast) = &tree.ast else {
         return Vec::new();
     };
-    ast.statements
-        .iter()
-        .filter_map(|statement| {
-            let (name, kind, span, end) = match statement {
-                Stmt::Function {
-                    exported: true,
-                    name,
-                    span,
-                    body,
-                    ..
-                } => (name, CompletionKind::Function, span, body.span.start),
-                Stmt::Global {
-                    name, span, value, ..
-                } => (
-                    name,
-                    CompletionKind::Variable,
-                    span,
-                    value.as_ref().map_or(span.end, |value| value.span.start),
-                ),
-                Stmt::Struct {
-                    exported: true,
-                    name,
-                    span,
-                    ty,
-                    ..
+    let mut out = Vec::new();
+    let qualify = |base: &str| {
+        module.map_or_else(|| base.to_string(), |prefix| format!("{prefix}.{base}"))
+    };
+
+    for statement in &ast.statements {
+        match statement {
+            Stmt::Function {
+                exported,
+                name,
+                span,
+                body,
+                ..
+            } if *exported || include_non_exported => {
+                out.push(CompletionSymbol {
+                    name: qualify(name),
+                    kind: CompletionKind::Function,
+                    detail: format_header_detail(source, span.start, body.span.start),
+                    documentation: crate::hover::extract_doc_comment(
+                        source,
+                        &tree.tokens,
+                        span.start,
+                    ),
+                });
+            }
+            Stmt::Global {
+                name, span, value, ..
+            } => {
+                let end = value.as_ref().map_or(span.end, |v| v.span.start);
+                out.push(CompletionSymbol {
+                    name: qualify(name),
+                    kind: CompletionKind::Variable,
+                    detail: format_header_detail(source, span.start, end),
+                    documentation: crate::hover::extract_doc_comment(
+                        source,
+                        &tree.tokens,
+                        span.start,
+                    ),
+                });
+            }
+            Stmt::Struct {
+                exported,
+                name,
+                span,
+                ty,
+                ..
+            } if *exported || include_non_exported => {
+                out.push(CompletionSymbol {
+                    name: qualify(name),
+                    kind: CompletionKind::Type,
+                    detail: format_header_detail(source, span.start, ty.span.end),
+                    documentation: crate::hover::extract_doc_comment(
+                        source,
+                        &tree.tokens,
+                        span.start,
+                    ),
+                });
+            }
+            Stmt::TypeAlias {
+                exported,
+                name,
+                span,
+                ty,
+                ..
+            } if *exported || include_non_exported => {
+                out.push(CompletionSymbol {
+                    name: qualify(name),
+                    kind: CompletionKind::Type,
+                    detail: format_header_detail(source, span.start, ty.span.end),
+                    documentation: crate::hover::extract_doc_comment(
+                        source,
+                        &tree.tokens,
+                        span.start,
+                    ),
+                });
+            }
+            Stmt::Enum {
+                exported,
+                name,
+                span,
+                ..
+            } if *exported || include_non_exported => {
+                let header_end = source[span.start..span.end]
+                    .find('{')
+                    .map_or(span.end, |rel| span.start + rel);
+                out.push(CompletionSymbol {
+                    name: qualify(name),
+                    kind: CompletionKind::Type,
+                    detail: format_header_detail(source, span.start, header_end),
+                    documentation: crate::hover::extract_doc_comment(
+                        source,
+                        &tree.tokens,
+                        span.start,
+                    ),
+                });
+            }
+            Stmt::Protocol { name, span, .. } if include_non_exported => {
+                let header_end = source[span.start..span.end]
+                    .find('{')
+                    .map_or(span.end, |rel| span.start + rel);
+                out.push(CompletionSymbol {
+                    name: qualify(name),
+                    kind: CompletionKind::Type,
+                    detail: format_header_detail(source, span.start, header_end),
+                    documentation: crate::hover::extract_doc_comment(
+                        source,
+                        &tree.tokens,
+                        span.start,
+                    ),
+                });
+            }
+            Stmt::Extend {
+                target,
+                protocol: None,
+                methods,
+                ..
+            } => {
+                let target_name = match &target.kind {
+                    TypeExprKind::Named(name) | TypeExprKind::Applied { name, .. } => name.as_str(),
+                    _ => continue,
+                };
+                for m in methods {
+                    let Stmt::Function {
+                        exported,
+                        name,
+                        span,
+                        body,
+                        ..
+                    } = m
+                    else {
+                        continue;
+                    };
+                    if !*exported && !include_non_exported {
+                        continue;
+                    }
+                    let member_name = format!("{target_name}.{name}");
+                    out.push(CompletionSymbol {
+                        name: qualify(&member_name),
+                        kind: CompletionKind::Function,
+                        detail: format_header_detail(source, span.start, body.span.start),
+                        documentation: crate::hover::extract_doc_comment(
+                            source,
+                            &tree.tokens,
+                            span.start,
+                        ),
+                    });
                 }
-                | Stmt::TypeAlias {
-                    exported: true,
-                    name,
-                    span,
-                    ty,
-                    ..
-                } => (name, CompletionKind::Type, span, ty.span.end),
-                Stmt::Enum {
-                    exported: true,
-                    name,
-                    span,
-                    ..
-                } => (name, CompletionKind::Type, span, span.end),
-                _ => return None,
-            };
-            let detail = source[span.start..end]
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            Some(CompletionSymbol {
-                name: module.map_or_else(
-                    || name.clone(),
-                    |prefix| format!("{prefix}.{name}"),
-                ),
-                kind,
-                detail,
-            })
-        })
-        .collect()
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Complete at a UTF-8 byte cursor. Invalid offsets and string/comment interiors
@@ -1191,6 +1324,7 @@ fn declarations(
                 name: text.into(),
                 kind,
                 detail,
+                documentation: None,
             },
         ));
 
@@ -1321,6 +1455,7 @@ fn parameters(
                             "parameter {}",
                             tree.source[tokens[segment].span.start..tokens[i - 1].span.end].trim()
                         ),
+                        documentation: None,
                     });
                 }
             }
@@ -1357,6 +1492,7 @@ mod tests {
                 name: name.into(),
                 kind: CompletionKind::Function,
                 detail: format!("fn {name}() -> Unit"),
+                documentation: None,
             })
             .into()
     }
@@ -1466,16 +1602,19 @@ mod tests {
                 name: "char.pose".into(),
                 detail: "fn pose(name: String)".into(),
                 kind: CompletionKind::Function,
+                documentation: None,
             },
             CompletionSymbol {
                 name: "char.at".into(),
                 detail: "fn at(x: Float, y: Float)".into(),
                 kind: CompletionKind::Function,
+                documentation: None,
             },
             CompletionSymbol {
                 name: "char.scale".into(),
                 detail: "fn scale(factor: Float)".into(),
                 kind: CompletionKind::Function,
+                documentation: None,
             },
         ];
 

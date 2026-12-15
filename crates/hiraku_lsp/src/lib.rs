@@ -3,12 +3,14 @@
 pub mod analysis;
 pub mod completion;
 pub mod highlight;
+pub mod hover;
 pub mod semantic;
 pub mod service;
 
 pub use analysis::{Analysis, Diagnostic, Severity};
 pub use completion::{CompletionItem, CompletionKind, CompletionSymbol, TextEdit};
 pub use highlight::{HighlightKind, HighlightToken, highlight_range};
+pub use hover::{HoverInfo, extract_doc_comment, extract_module_doc, hover_in_tree};
 pub use service::{
     DocumentHighlight, DocumentHighlightKind, DocumentKind, DocumentSnapshot, DocumentSymbol,
     FoldingRange, LanguageService, SymbolKind, document_highlights_in_tree,
@@ -107,6 +109,7 @@ impl Server {
                 json!({"serverInfo":{"name":"hiraku-lsp","version":env!("CARGO_PKG_VERSION")},"capabilities":{
                     "positionEncoding":"utf-16", "textDocumentSync":{"openClose":true,"change":2},
                     "documentFormattingProvider":true,"documentSymbolProvider":true,"foldingRangeProvider":true,
+                    "hoverProvider":true,
                     "completionProvider":{"triggerCharacters":[".", "@"],"resolveProvider":false}
                 }}),
             );
@@ -127,6 +130,7 @@ impl Server {
                 | "textDocument/documentSymbol"
                 | "textDocument/foldingRange"
                 | "textDocument/completion"
+                | "textDocument/hover"
         ) {
             return Err((-32601, format!("method not supported: {method}")));
         }
@@ -136,6 +140,26 @@ impl Server {
             .ok_or((-32602, "document is not open".into()))?;
         let source = &document.tree.source;
         match method {
+            "textDocument/hover" => {
+                let cursor = position(&params["position"])
+                    .and_then(|position| LineIndex::new(source).offset(position))
+                    .ok_or((-32602, "invalid UTF-16 hover position".into()))?;
+                let Some(info) =
+                    hover::hover_in_tree(&document.tree, cursor, &self.completion_symbols, None)
+                else {
+                    return Ok(Value::Null);
+                };
+                let markdown = match &info.documentation {
+                    Some(doc) if !doc.is_empty() => {
+                        format!("```hks\n{}\n```\n\n{}", info.signature, doc)
+                    }
+                    _ => format!("```hks\n{}\n```", info.signature),
+                };
+                Ok(json!({
+                    "contents": { "kind": "markdown", "value": markdown },
+                    "range": range(source, info.span),
+                }))
+            }
             "textDocument/completion" => {
                 let cursor = position(&params["position"])
                     .and_then(|position| LineIndex::new(source).offset(position))

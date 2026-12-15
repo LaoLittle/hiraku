@@ -160,4 +160,7 @@ pub use vm::{
     BYTECODE_VERSION, Bytecode, CompileError, Constant, Instruction, SymbolCall, Vm, VmError,
     VmEvent, VmSnapshot, VmStatus, compile_with_manifest,
 };
+/// Source code of the bundled HKS core standard library (`std/core.hks`).
+pub const CORE_STDLIB_SOURCE: &str = include_str!("std/core.hks");
+
 extern crate self as hiraku_script;
