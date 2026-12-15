@@ -736,25 +736,18 @@ fn sync_editor_theme_colors(
     mut tracker: ResMut<ThemeSyncTracker>,
     mut ui_theme: ResMut<UiTheme>,
     mut clear_color: ResMut<ClearColor>,
-    mut q_all_bg: Query<&mut BackgroundColor, Without<ThemeBackgroundColor>>,
-    mut q_all_border: Query<&mut BorderColor, Without<ThemeBorderColor>>,
-    mut q_all_text: Query<&mut TextColor, (Without<ThemeTextColor>, Without<ThemedText>)>,
-    mut q_changed_bg: Query<
-        &mut BackgroundColor,
-        (Changed<BackgroundColor>, Without<ThemeBackgroundColor>),
-    >,
-    mut q_changed_border: Query<
-        &mut BorderColor,
-        (Changed<BorderColor>, Without<ThemeBorderColor>),
-    >,
-    mut q_changed_text: Query<
-        &mut TextColor,
-        (
-            Changed<TextColor>,
-            Without<ThemeTextColor>,
-            Without<ThemedText>,
-        ),
-    >,
+    mut p_bg: ParamSet<(
+        Query<&mut BackgroundColor, Without<ThemeBackgroundColor>>,
+        Query<&mut BackgroundColor, (Changed<BackgroundColor>, Without<ThemeBackgroundColor>)>,
+    )>,
+    mut p_border: ParamSet<(
+        Query<&mut BorderColor, Without<ThemeBorderColor>>,
+        Query<&mut BorderColor, (Changed<BorderColor>, Without<ThemeBorderColor>)>,
+    )>,
+    mut p_text: ParamSet<(
+        Query<&mut TextColor, (Without<ThemeTextColor>, Without<ThemedText>)>,
+        Query<&mut TextColor, (Changed<TextColor>, Without<ThemeTextColor>, Without<ThemedText>)>,
+    )>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let switched = tracker.last_revision != theme.revision;
@@ -766,15 +759,15 @@ fn sync_editor_theme_colors(
         let from = &tracker.prev_palette;
         let to = &theme.active;
         if from.id != to.id {
-            for mut bg in &mut q_all_bg {
+            for mut bg in &mut p_bg.p0() {
                 if let Some(next) = remap_color(bg.0, from, to) {
                     bg.0 = next;
                 }
             }
-            for mut border in &mut q_all_border {
+            for mut border in &mut p_border.p0() {
                 remap_border(&mut border, from, to);
             }
-            for mut text in &mut q_all_text {
+            for mut text in &mut p_text.p0() {
                 if let Some(next) = remap_color(text.0, from, to) {
                     text.0 = next;
                 }
@@ -790,15 +783,15 @@ fn sync_editor_theme_colors(
     if theme.active_id != ThemeId::Dark {
         let from = &tracker.dark_canonical;
         let to = &theme.active;
-        for mut bg in &mut q_changed_bg {
+        for mut bg in &mut p_bg.p1() {
             if let Some(next) = remap_color(bg.0, from, to) {
                 bg.0 = next;
             }
         }
-        for mut border in &mut q_changed_border {
+        for mut border in &mut p_border.p1() {
             remap_border(&mut border, from, to);
         }
-        for mut text in &mut q_changed_text {
+        for mut text in &mut p_text.p1() {
             if let Some(next) = remap_color(text.0, from, to) {
                 text.0 = next;
             }
@@ -962,5 +955,53 @@ mod tests {
         custom.name = "Solarized".to_string();
         mgr.register_theme(custom);
         assert!(mgr.palette(&ThemeId::Custom("solarized".to_string())).is_some());
+    }
+
+    #[test]
+    fn editor_theme_plugin_runs_without_query_conflicts_and_remaps_live_ui() {
+        let mut app = App::new();
+        app.insert_resource(ThemeManager::new(ThemePreference::Dark))
+            .insert_resource(UiTheme(editor_theme_for(ThemePreference::Dark)))
+            .insert_resource(ClearColor(colors::WORKSPACE_BG))
+            .add_message::<WindowThemeChanged>()
+            .add_message::<RequestRedraw>()
+            .add_plugins(EditorThemePlugin);
+
+        let ent = app
+            .world_mut()
+            .spawn((
+                BackgroundColor(colors::PANEL_BG),
+                BorderColor::all(colors::PANEL_BORDER),
+                TextColor(colors::TEXT_PRIMARY),
+            ))
+            .id();
+
+        app.update();
+        assert_eq!(app.world().get::<BackgroundColor>(ent).unwrap().0, colors::PANEL_BG);
+
+        // Switch to Bright theme: existing UI nodes remap automatically.
+        app.world_mut()
+            .resource_mut::<ThemeManager>()
+            .set_preference(ThemePreference::Bright);
+        app.update();
+        let bright = EditorPalette::bright();
+        assert_eq!(app.world().get::<BackgroundColor>(ent).unwrap().0, bright.panel_bg);
+        assert_eq!(app.world().get::<TextColor>(ent).unwrap().0, bright.text_primary);
+
+        // Newly spawned dark-token node while Bright is active also remaps on the same frame.
+        let ent2 = app
+            .world_mut()
+            .spawn(BackgroundColor(colors::PANEL_BG))
+            .id();
+        app.update();
+        assert_eq!(app.world().get::<BackgroundColor>(ent2).unwrap().0, bright.panel_bg);
+
+        // Switch back to Dark: both nodes return to canonical dark colors.
+        app.world_mut()
+            .resource_mut::<ThemeManager>()
+            .set_preference(ThemePreference::Dark);
+        app.update();
+        assert_eq!(app.world().get::<BackgroundColor>(ent).unwrap().0, colors::PANEL_BG);
+        assert_eq!(app.world().get::<BackgroundColor>(ent2).unwrap().0, colors::PANEL_BG);
     }
 }
