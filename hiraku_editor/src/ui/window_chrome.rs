@@ -12,7 +12,71 @@ use bevy::{
     window::{PrimaryWindow, RequestRedraw, SystemCursorIcon, WindowCloseRequested, WindowClosed},
 };
 #[cfg(target_os = "macos")]
+use bevy::math::DVec2;
+#[cfg(target_os = "macos")]
 use bevy::{ecs::system::NonSendMarker, winit::WINIT_WINDOWS};
+
+#[cfg(target_os = "macos")]
+mod macos_cursor {
+    use bevy::math::DVec2;
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    // Matches `kCGEventSourceStateCombinedSessionState` and `kCGMouseButtonLeft` in CoreGraphics.
+    const CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
+    const CG_MOUSE_BUTTON_LEFT: u32 = 0;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreate(source: *const c_void) -> *const c_void;
+        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+        fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    /// Queries the live global cursor position in macOS display logical points
+    /// (top-left of primary display, Y downward — the exact coordinate space used by
+    /// winit's `outer_position` / `set_outer_position`).
+    pub fn global_cursor_logical() -> Option<DVec2> {
+        // SAFETY: `CGEventCreate(null)` allocates a synthetic event carrying the current
+        // pointer location without installing any tap or requiring Accessibility permissions.
+        unsafe {
+            let ev = CGEventCreate(std::ptr::null());
+            if ev.is_null() {
+                return None;
+            }
+            let pt = CGEventGetLocation(ev);
+            CFRelease(ev);
+            if pt.x.is_finite() && pt.y.is_finite() {
+                Some(DVec2::new(pt.x, pt.y))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Queries whether the primary mouse button is currently depressed in the combined session
+    /// (covers physical mouse, trackpad, and three-finger drag, even outside window bounds).
+    pub fn left_mouse_button_down() -> bool {
+        // SAFETY: Read-only query against CoreGraphics' combined session button table.
+        unsafe {
+            CGEventSourceButtonState(
+                CG_EVENT_SOURCE_STATE_COMBINED_SESSION,
+                CG_MOUSE_BUTTON_LEFT,
+            )
+        }
+    }
+}
 
 use crate::icons::{self, Icon};
 use crate::theme::colors;
@@ -26,12 +90,24 @@ pub const SHOW_CUSTOM_WINDOW_CONTROLS: bool =
 
 const RESIZE_EDGE_PX: f32 = 5.0;
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+struct MacosWindowDrag {
+    window: Entity,
+    /// Window top-left origin in global macOS display logical points when the drag started.
+    start_origin_logical: DVec2,
+    /// Global cursor position in macOS display logical points when the drag started.
+    start_cursor_logical: DVec2,
+    /// Last physical target passed to `set_outer_position` so stationary frames are no-ops.
+    last_target_phys: IVec2,
+}
+
 #[derive(Resource, Default)]
 pub struct WindowChromeState {
     maximized: HashMap<Entity, bool>,
     last_titlebar_click: HashMap<Entity, f64>,
     #[cfg(target_os = "macos")]
-    macos_drag: Option<(Entity, Vec2)>,
+    macos_drag: Option<MacosWindowDrag>,
 }
 
 impl WindowChromeState {
@@ -136,7 +212,7 @@ fn cleanup_closed_window_chrome_state(
         chrome.maximized.remove(&ev.window);
         chrome.last_titlebar_click.remove(&ev.window);
         #[cfg(target_os = "macos")]
-        if chrome.macos_drag.is_some_and(|(w, _)| w == ev.window) {
+        if chrome.macos_drag.is_some_and(|d| d.window == ev.window) {
             chrome.macos_drag = None;
         }
     }
@@ -147,17 +223,22 @@ fn cleanup_closed_window_chrome_state(
 /// double-clicking maximizes/restores that window.
 pub fn on_titlebar_drag_press(
     mut press: On<PointerPress>,
+    #[cfg(target_os = "macos")] _main_thread: NonSendMarker,
     time: Res<Time>,
     mut chrome: ResMut<WindowChromeState>,
+    q_drag_region: Query<(), With<WindowDragRegion>>,
     q_target: Query<&WindowChromeTarget>,
     primary: Query<Entity, With<PrimaryWindow>>,
     mut windows: Query<&mut Window>,
+    #[cfg(target_os = "macos")] mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if press.button != PointerButton::Primary {
         return;
     }
-    // Only act when clicking the bar background itself — never steal presses from child buttons/inputs.
-    if press.event_target() != press.original_event_target() {
+    // Act when clicking either the chrome bar itself or an empty transferred header container
+    // explicitly marked `WindowDragRegion` — never steal presses from child buttons/inputs.
+    let orig = press.original_event_target();
+    if orig != press.event_target() && !q_drag_region.contains(orig) {
         return;
     }
     let Some(target_win) = q_target
@@ -189,11 +270,15 @@ pub fn on_titlebar_drag_press(
         chrome.last_titlebar_click.insert(target_win, now);
         // On macOS, calling Bevy's deferred `window.start_drag_move()` invokes
         // `NSWindow::performWindowDragWithEvent:` outside AppKit's `mouseDown:` callback,
-        // logging `Warning: Window move completed without beginning`. Track titlebar drag
-        // via `WindowPosition::At` on macOS instead.
+        // logging `Warning: Window move completed without beginning`. Anchor the drag in
+        // global CoreGraphics display logical coordinates instead so fast drags never
+        // oscillate or drift against stale window-local cursor positions.
         #[cfg(target_os = "macos")]
         {
-            chrome.macos_drag = window.cursor_position().map(|pos| (target_win, pos));
+            chrome.macos_drag = start_macos_window_drag(target_win);
+            if chrome.macos_drag.is_some() {
+                redraw.write(RequestRedraw);
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -204,6 +289,43 @@ pub fn on_titlebar_drag_press(
 }
 
 #[cfg(target_os = "macos")]
+fn start_macos_window_drag(win_entity: Entity) -> Option<MacosWindowDrag> {
+    let start_cursor_logical = macos_cursor::global_cursor_logical()?;
+    let (start_origin_logical, start_phys) = WINIT_WINDOWS.with_borrow(|ww| {
+        let w = ww.get_window(win_entity)?;
+        let outer = w.outer_position().ok()?;
+        let scale = w.scale_factor().max(f64::EPSILON);
+        let origin = DVec2::new(outer.x as f64 / scale, outer.y as f64 / scale);
+        Some((origin, IVec2::new(outer.x, outer.y)))
+    })?;
+    Some(MacosWindowDrag {
+        window: win_entity,
+        start_origin_logical,
+        start_cursor_logical,
+        last_target_phys: start_phys,
+    })
+}
+
+/// Computes the deterministic physical outer position for a global-space titlebar drag:
+/// `target_logical = start_origin_logical + (current_cursor_logical - start_cursor_logical)`,
+/// converted into the window's current monitor scale factor. Because this never reads back
+/// window-local cursor coordinates or the moving window's current frame, repeated evaluations
+/// are strictly idempotent (zero feedback-loop oscillation or drift at any drag speed).
+#[cfg(any(target_os = "macos", test))]
+fn compute_global_drag_target_phys(
+    start_origin_logical: bevy::math::DVec2,
+    start_cursor_logical: bevy::math::DVec2,
+    current_cursor_logical: bevy::math::DVec2,
+    scale_factor: f64,
+) -> IVec2 {
+    let target_logical = start_origin_logical + (current_cursor_logical - start_cursor_logical);
+    IVec2::new(
+        (target_logical.x * scale_factor).round() as i32,
+        (target_logical.y * scale_factor).round() as i32,
+    )
+}
+
+#[cfg(target_os = "macos")]
 fn handle_macos_titlebar_drag(
     _main_thread: NonSendMarker,
     mouse: Res<ButtonInput<MouseButton>>,
@@ -211,42 +333,53 @@ fn handle_macos_titlebar_drag(
     mut windows: Query<&mut Window>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let Some((win_entity, grab_local)) = chrome.macos_drag else {
+    let Some(mut drag) = chrome.macos_drag else {
         return;
     };
-    if !mouse.pressed(MouseButton::Left) {
+    if !mouse.pressed(MouseButton::Left) || !macos_cursor::left_mouse_button_down() {
         chrome.macos_drag = None;
         return;
     }
-    let Ok(mut window) = windows.get_mut(win_entity) else {
+    let Ok(mut window) = windows.get_mut(drag.window) else {
         chrome.macos_drag = None;
         return;
     };
-    let Some(cur_local) = window.cursor_position() else {
-        return;
-    };
-    let delta_logical = cur_local - grab_local;
-    let scale = window.scale_factor();
-    let delta_phys = IVec2::new(
-        (delta_logical.x * scale).round() as i32,
-        (delta_logical.y * scale).round() as i32,
-    );
-    if delta_phys == IVec2::ZERO {
-        return;
-    }
-    let cur_outer = WINIT_WINDOWS.with_borrow(|ww| {
-        ww.get_window(win_entity)
-            .and_then(|w| w.outer_position().ok())
-            .map(|p| IVec2::new(p.x, p.y))
-    });
-    let Some(cur_outer) = cur_outer.or(match window.position {
-        WindowPosition::At(pos) => Some(pos),
-        _ => None,
-    }) else {
-        return;
-    };
-    window.position = WindowPosition::At(cur_outer + delta_phys);
+    // Keep reactive desktop_app mode ticking smoothly at VSync while dragging so fast pointer
+    // motion that temporarily outruns the window bounds is tracked without stalling.
     redraw.write(RequestRedraw);
+
+    let Some(cursor_logical) = macos_cursor::global_cursor_logical() else {
+        return;
+    };
+
+    let applied = WINIT_WINDOWS.with_borrow(|ww| {
+        let w = ww.get_window(drag.window)?;
+        let scale = w.scale_factor().max(f64::EPSILON);
+        let target_phys = compute_global_drag_target_phys(
+            drag.start_origin_logical,
+            drag.start_cursor_logical,
+            cursor_logical,
+            scale,
+        );
+        if target_phys == drag.last_target_phys {
+            return None;
+        }
+        let mut pos = w.outer_position().ok()?;
+        pos.x = target_phys.x;
+        pos.y = target_phys.y;
+        // Move the NSWindow synchronously now, then mirror AppKit's actual resulting
+        // `outer_position()` into `window.position` so `bevy_winit::changed_windows` sees
+        // `current_position == position` and never snaps the window backward by a frame.
+        w.set_outer_position(pos);
+        let actual = w.outer_position().ok().unwrap_or(pos);
+        Some((target_phys, IVec2::new(actual.x, actual.y)))
+    });
+
+    if let Some((target_phys, actual_phys)) = applied {
+        drag.last_target_phys = target_phys;
+        chrome.macos_drag = Some(drag);
+        window.position = WindowPosition::At(actual_phys);
+    }
 }
 
 /// Unified Windows / Linux top-right window controls (`Minimize`, `Maximize/Restore`, `Close`)
@@ -507,5 +640,31 @@ mod tests {
         assert_eq!(detect_resize_octant(Vec2::new(2.0, 400.0), size), Some(CompassOctant::West));
         assert_eq!(detect_resize_octant(Vec2::new(1198.0, 400.0), size), Some(CompassOctant::East));
         assert_eq!(detect_resize_octant(Vec2::new(600.0, 400.0), size), None);
+    }
+
+    #[test]
+    fn global_drag_target_is_idempotent_and_drift_free_across_fast_moves_and_dpi_changes() {
+        use bevy::math::DVec2;
+
+        let start_origin = DVec2::new(120.0, 80.0);
+        let start_cursor = DVec2::new(420.0, 96.0);
+
+        // Fast 1-frame flick (+1400pt right, +300pt down) on a 2x Retina display.
+        let fast_cursor = DVec2::new(1820.0, 396.0);
+        let first = compute_global_drag_target_phys(start_origin, start_cursor, fast_cursor, 2.0);
+        assert_eq!(first, IVec2::new(3040, 760));
+
+        // Repeated evaluation while stationary must produce the exact same pixel (no oscillation/drift).
+        let second = compute_global_drag_target_phys(start_origin, start_cursor, fast_cursor, 2.0);
+        assert_eq!(second, first);
+
+        // Crossing onto a 1x external monitor preserves the exact logical origin (1520, 380).
+        let external = compute_global_drag_target_phys(start_origin, start_cursor, fast_cursor, 1.0);
+        assert_eq!(external, IVec2::new(1520, 380));
+
+        // Returning cursor to the original press point restores the exact starting origin.
+        let returned =
+            compute_global_drag_target_phys(start_origin, start_cursor, start_cursor, 2.0);
+        assert_eq!(returned, IVec2::new(240, 160));
     }
 }

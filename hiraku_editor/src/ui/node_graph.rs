@@ -226,6 +226,9 @@ impl Default for GraphCanvasView {
 pub struct NodeGraphPanelRoot;
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct NodeGraphHeader;
+
+#[derive(Component, Default, Clone, Copy)]
 pub struct GraphViewport;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -649,6 +652,7 @@ pub fn node_graph_panel_scene() -> impl Scene {
                 column_gap: px(8),
                 border: UiRect::bottom(px(1)),
             }
+            NodeGraphHeader
             BackgroundColor({colors::PANEL_HEADER_BG})
             BorderColor::all(colors::PANEL_BORDER)
             Children [
@@ -658,6 +662,7 @@ pub fn node_graph_panel_scene() -> impl Scene {
                     align_items: AlignItems::Center,
                     column_gap: px(7),
                 }
+                Pickable::IGNORE
                 Children [
                     @{icons::icon(Icon::Workflow, 14.0, colors::GRAPH_NODE_SELECTED_BORDER)}
                     --
@@ -667,6 +672,7 @@ pub fn node_graph_panel_scene() -> impl Scene {
                         font_size: size::MEDIUM_FONT,
                     }
                     TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
                 ]
                 --
                 Node {
@@ -675,6 +681,7 @@ pub fn node_graph_panel_scene() -> impl Scene {
                     align_items: AlignItems::Center,
                     column_gap: px(6),
                 }
+                Pickable::IGNORE
                 Children [
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon_colored(Icon::Crosshair, 13.5, colors::PLAY_GREEN)} },

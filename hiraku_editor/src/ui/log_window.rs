@@ -76,7 +76,10 @@ impl Default for LogWindowState {
 pub struct FloatingLogWindow;
 
 #[derive(Component, Default, Clone, Copy)]
-struct LogWindowHeader;
+pub struct LogWindowHeader;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct LogWindowCloseButton;
 
 #[derive(Component, Default, Clone, Copy)]
 struct DrawerHeaderIcon;
@@ -393,6 +396,7 @@ pub fn log_window_overlay_scene() -> impl Scene {
                     align_items: AlignItems::Center,
                     column_gap: px(3),
                 }
+                Pickable::IGNORE
                 Children [
                     // Problems-tab actions
                     Node {
@@ -453,6 +457,7 @@ pub fn log_window_overlay_scene() -> impl Scene {
                         @caption: bsn! { @{icons::button_icon(Icon::X, 13.5)} },
                         @variant: ButtonVariant::Plain,
                     }
+                    LogWindowCloseButton
                     Tooltip("Close (Esc)")
                     on(on_close_log_window)
                 ]
@@ -553,8 +558,12 @@ fn on_window_absorb_press(mut press: On<PointerPress>) {
 
 fn on_header_press(
     mut press: On<PointerPress>,
+    multi_window: Res<MultiWindowManager>,
     mut state: ResMut<LogWindowState>,
 ) {
+    if multi_window.is_detached(DetachablePanel::EditorLog) {
+        return;
+    }
     press.propagate(false);
     if press.button != PointerButton::Primary {
         return;
@@ -643,7 +652,13 @@ fn handle_log_window_drag_and_scroll(
         if state.dragging {
             state.dragging = false;
             if let Ok(mut cursor) = q_header.single_mut() {
-                *cursor = EntityCursor::System(SystemCursorIcon::Grab);
+                *cursor = EntityCursor::System(
+                    if multi_window.is_detached(DetachablePanel::EditorLog) {
+                        SystemCursorIcon::Default
+                    } else {
+                        SystemCursorIcon::Grab
+                    },
+                );
             }
         }
     } else if state.dragging {

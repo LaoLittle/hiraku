@@ -179,6 +179,12 @@ impl ViewportSeekFreezeState {
 pub struct GameViewportPanelRoot;
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct GameViewportHeader;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct ViewportExpandButton;
+
+#[derive(Component, Default, Clone, Copy)]
 pub struct GameViewportFrame;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -342,6 +348,7 @@ pub fn viewport_panel_scene() -> impl Scene {
                 column_gap: px(8),
                 border: UiRect::bottom(px(1)),
             }
+            GameViewportHeader
             BackgroundColor({colors::PANEL_HEADER_BG})
             BorderColor::all(colors::PANEL_BORDER)
             Children [
@@ -351,6 +358,7 @@ pub fn viewport_panel_scene() -> impl Scene {
                     align_items: AlignItems::Center,
                     column_gap: px(8),
                 }
+                Pickable::IGNORE
                 Children [
                     @{icons::icon(Icon::MonitorPlay, 14.0, colors::PLAY_GREEN)}
                     --
@@ -360,12 +368,14 @@ pub fn viewport_panel_scene() -> impl Scene {
                         font_size: size::MEDIUM_FONT,
                     }
                     TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
                     --
                     Node {
                         padding: UiRect::axes(px(6), px(2)),
                         border_radius: BorderRadius::all(px(4)),
                     }
                     BackgroundColor({Color::NONE})
+                    Pickable::default()
                     EntityCursor::System(SystemCursorIcon::Pointer)
                     Tooltip("Jump to Current Line")
                     on(on_viewport_location_press)
@@ -381,6 +391,7 @@ pub fn viewport_panel_scene() -> impl Scene {
                     align_items: AlignItems::Center,
                     column_gap: px(4),
                 }
+                Pickable::IGNORE
                 Children [
                     @FeathersToolButton {
                         @caption: bsn! {
@@ -400,6 +411,7 @@ pub fn viewport_panel_scene() -> impl Scene {
                         },
                         @variant: ButtonVariant::Plain,
                     }
+                    ViewportExpandButton
                     Tooltip("Expand / Restore Viewport")
                     on(on_toggle_expand)
                 ]
