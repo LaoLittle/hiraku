@@ -3816,7 +3816,13 @@ fn populate_line_spans(
     preedit_rel: Option<(usize, &str)>,
     code_font_source: &FontSource,
 ) {
-    commands.entity(line_root).despawn_children();
+    // Re-insert `Text::new("")` alongside `despawn_children()` so `Changed<Text>` always fires
+    // in Bevy's `measure_text_system` — even when all `TextSpan` children are removed (which
+    // removes `Children` rather than marking it changed, leaving stale ghost glyphs otherwise!).
+    commands
+        .entity(line_root)
+        .despawn_children()
+        .insert(Text::new(""));
 
     let mut spans: Vec<(String, Color)> = Vec::with_capacity(segments.len() + 2);
     if segments.is_empty() {
