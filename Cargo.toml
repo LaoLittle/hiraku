@@ -1,25 +1,25 @@
 [workspace]
 resolver = "2"
 members = [
-    "hiraku_lsp",
-    "hiraku_engine", 
-    "hiraku_app", 
-    "hiraku_script", 
-    "hiraku_script_derive", 
-    "hiraku_cli", 
-    "hiraku_hdp", 
-    "hiraku_errors", 
-    "hiraku_video", 
-    "hiraku_storage",
-    "hiraku",
-    "hiraku_sprite3d",
-    "hiraku_ui",
-    "hiraku_uastc",
-    "hiraku_uastc/build", 
-    "hiraku_tools",
-    "hiraku_text",
-    "hiraku_worker",
-    "hiraku_editor"
+    "hiraku_app",
+    "hiraku_editor",
+    "crates/hiraku",
+    "crates/hiraku_cli",
+    "crates/hiraku_engine",
+    "crates/hiraku_errors",
+    "crates/hiraku_hdp",
+    "crates/hiraku_lsp",
+    "crates/hiraku_script",
+    "crates/hiraku_script_derive",
+    "crates/hiraku_sprite3d",
+    "crates/hiraku_storage",
+    "crates/hiraku_text",
+    "crates/hiraku_tools",
+    "crates/hiraku_uastc",
+    "crates/hiraku_uastc/build",
+    "crates/hiraku_ui",
+    "crates/hiraku_video",
+    "crates/hiraku_worker",
 ]
 exclude = ["patches/wgpu-hal"]
 
@@ -42,19 +42,19 @@ bumpalo = "3.20.3"
 uuid = "1.26.0"
 
 [workspace.dependencies.hiraku-engine]
-path = "hiraku_engine"
+path = "crates/hiraku_engine"
 version = "0.2.0"
 
 [workspace.dependencies.hiraku-errors]
-path = "hiraku_errors"
+path = "crates/hiraku_errors"
 version = "0.2.0"
 
 [workspace.dependencies.hiraku-hdp]
-path = "hiraku_hdp"
+path = "crates/hiraku_hdp"
 version = "0.2.0"
 
 [workspace.dependencies.hiraku-lsp]
-path = "hiraku_lsp"
+path = "crates/hiraku_lsp"
 version = "0.2.0"
 
 [workspace.dependencies.hiraku-codec]
@@ -62,35 +62,43 @@ package = "wcodecs"
 git = "https://github.com/LaoLittle/wcodecs"
 
 [workspace.dependencies.hiraku-script]
-path = "hiraku_script"
+path = "crates/hiraku_script"
 version = "0.2.0"
 
 [workspace.dependencies.hiraku-script-derive]
-path = "hiraku_script_derive"
+path = "crates/hiraku_script_derive"
 version = "0.2.0"
 
 [workspace.dependencies.hiraku-storage]
-path = "hiraku_storage"
+path = "crates/hiraku_storage"
 version = "0.2.0"
 
 [workspace.dependencies.hiraku-video]
-path = "hiraku_video"
+path = "crates/hiraku_video"
 version = "0.2.0"
 
 [workspace.dependencies.hiraku-sprite3d]
-path = "hiraku_sprite3d"
+path = "crates/hiraku_sprite3d"
 version = "0.2.0"
 
 [workspace.dependencies.hiraku-ui]
-path = "hiraku_ui"
+path = "crates/hiraku_ui"
 version = "0.2.0"
 
 [workspace.dependencies.hiraku-uastc]
-path = "hiraku_uastc"
+path = "crates/hiraku_uastc"
+version = "0.2.0"
+
+[workspace.dependencies.hiraku-uastc-build]
+path = "crates/hiraku_uastc/build"
+version = "0.2.0"
+
+[workspace.dependencies.hiraku-tools]
+path = "crates/hiraku_tools"
 version = "0.2.0"
 
 [workspace.dependencies.hiraku-text]
-path = "hiraku_text"
+path = "crates/hiraku_text"
 version = "0.2.0"
 
 [workspace.dependencies.bevy]
