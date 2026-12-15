@@ -4798,14 +4798,11 @@ fn update_code_editor_overlays(
     let mut spawned_dynamic = false;
     let selection = entry.buffer.selection_range();
 
-    // 1b. Semantic occurrence highlights (modules, functions/methods, repeated symbols)
+    // 1b. Semantic occurrence highlights (borderless soft span tint + left line-edge indicator)
+    let mut indicated_lines: BTreeMap<usize, Color> = BTreeMap::new();
     for hl in &doc_highlights {
         let hl_range = hl.span.start..hl.span.end;
         if hl_range.start >= hl_range.end {
-            continue;
-        }
-        // Avoid double-tinting the exact active selection; other occurrences stay highlighted.
-        if selection.as_ref() == Some(&hl_range) {
             continue;
         }
         let (hl_start_line, _) = entry.buffer.offset_to_line_col(hl_range.start);
@@ -4815,10 +4812,15 @@ fn update_code_editor_overlays(
         if hl_end_line < first_line || hl_start_line >= end_line {
             continue;
         }
-        let (bg, border) = document_highlight_colors(hl.kind);
+        let (bg, indicator) = document_highlight_colors(hl.kind);
         let draw_start = hl_start_line.max(first_line);
         let draw_end = (hl_end_line + 1).min(end_line);
         for line in draw_start..draw_end {
+            indicated_lines.entry(line).or_insert(indicator);
+            // Avoid double-tinting the exact active selection; other occurrences stay highlighted.
+            if selection.as_ref() == Some(&hl_range) {
+                continue;
+            }
             let line_r = entry.buffer.line_range(line);
             let s_byte = clamp_to_char_boundary(
                 entry.buffer.text(),
@@ -4849,9 +4851,9 @@ fn update_code_editor_overlays(
                 &q_line_layouts,
                 cell_w,
             );
-            let w = (x1 - x0).max(4.0) + 2.0;
-            let left_px = CODE_PAD_X + x0 - scroll_x - 1.0;
-            let top_px = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT - scroll_y + 1.0;
+            let w = (x1 - x0).max(2.0);
+            let left_px = CODE_PAD_X + x0 - scroll_x;
+            let top_px = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT - scroll_y;
             let hl_rect = commands
                 .spawn((
                     Node {
@@ -4859,19 +4861,38 @@ fn update_code_editor_overlays(
                         left: px(left_px),
                         top: px(top_px),
                         width: px(w),
-                        height: px(CODE_LINE_HEIGHT - 2.0),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(3)),
+                        height: px(CODE_LINE_HEIGHT),
+                        border_radius: BorderRadius::all(px(2)),
                         ..default()
                     },
                     BackgroundColor(bg),
-                    BorderColor::all(border),
                     Pickable::IGNORE,
                 ))
                 .id();
             commands.entity(overlay_ent).add_child(hl_rect);
             spawned_dynamic = true;
         }
+    }
+
+    // Subtle vertical line indicator along the gutter boundary for each highlighted line.
+    for (line, indicator_col) in indicated_lines {
+        let top_px = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT - scroll_y;
+        let strip = commands
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0.0),
+                    top: px(top_px),
+                    width: px(2.5),
+                    height: px(CODE_LINE_HEIGHT),
+                    ..default()
+                },
+                BackgroundColor(indicator_col),
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands.entity(overlay_ent).add_child(strip);
+        spawned_dynamic = true;
     }
 
     // 2. Selection range rectangles across all visible lines (exact Parley coordinates)
