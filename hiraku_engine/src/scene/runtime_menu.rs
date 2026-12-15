@@ -796,6 +796,33 @@ fn dispatch_ui_effects(
                     crate::script::story::AudioCommand::VoicePaused(*paused),
                 ));
             }
+            crate::ui::UiEffect::PlayBgm { name, volume } => {
+                let Some(music) = ctx.audio.as_deref().and_then(|audio| audio.resolve_music(name)) else {
+                    let message = format!("Music `{name}` is not defined");
+                    crate::script::emit_script_diagnostic("UI music playback failed", &message);
+                    ctx.frontend.notice = Some(message);
+                    continue;
+                };
+                ctx.pending_script_commands.enqueue(ScriptCommand::Audio(
+                    crate::script::story::AudioCommand::PlayBgm {
+                        channel: None,
+                        path: music.path.clone(),
+                        prelude: music.prelude.clone(),
+                        volume: *volume,
+                        looped: true,
+                        fade_in: None,
+                        animation_id: None,
+                    },
+                ));
+            }
+            crate::ui::UiEffect::StopBgm => {
+                ctx.pending_script_commands.enqueue(ScriptCommand::Audio(
+                    crate::script::story::AudioCommand::StopBgm {
+                        fade: std::time::Duration::ZERO,
+                        animation_id: None,
+                    },
+                ));
+            }
             crate::ui::UiEffect::SetPreference(change) => {
                 ctx.pending_script_commands.enqueue(ScriptCommand::Settings(
                     SettingsCommand::Preference(change.clone()),

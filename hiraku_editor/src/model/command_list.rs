@@ -159,8 +159,10 @@ pub enum CommandFields {
         reset: String,
     },
     Variable {
+        global: bool,
         mutable: bool,
         name: String,
+        type_annotation: String,
         expr: String,
     },
     Assign {
@@ -283,6 +285,7 @@ pub enum NewCommandPreset {
     Video,
     Movie,
     Camera,
+    PostProcess,
     Audio,
     Sfx,
     Voice,
@@ -305,6 +308,7 @@ pub enum NewCommandPreset {
     PrinterHide,
     PrinterClear,
     Variable,
+    GlobalVariable,
     Assign,
     ProfileWrite,
     StorageSuspend,
@@ -316,7 +320,7 @@ pub enum NewCommandPreset {
 }
 
 impl NewCommandPreset {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 50] = [
         // Story
         Self::Dialogue,
         Self::Narration,
@@ -339,6 +343,7 @@ impl NewCommandPreset {
         Self::Video,
         Self::Movie,
         Self::Camera,
+        Self::PostProcess,
         // Audio
         Self::Audio,
         Self::Sfx,
@@ -364,6 +369,7 @@ impl NewCommandPreset {
         Self::PrinterClear,
         // Data & State
         Self::Variable,
+        Self::GlobalVariable,
         Self::Assign,
         Self::ProfileWrite,
         Self::StorageSuspend,
@@ -395,7 +401,8 @@ impl NewCommandPreset {
             | Self::HideCharacters
             | Self::Video
             | Self::Movie
-            | Self::Camera => CommandCategory::StagingAndEffects,
+            | Self::Camera
+            | Self::PostProcess => CommandCategory::StagingAndEffects,
             Self::Audio | Self::Sfx | Self::Voice | Self::StopAudio | Self::AudioVolume => {
                 CommandCategory::Audio
             }
@@ -409,6 +416,7 @@ impl NewCommandPreset {
                 CommandCategory::UiAndPrinter
             }
             Self::Variable
+            | Self::GlobalVariable
             | Self::Assign
             | Self::ProfileWrite
             | Self::StorageSuspend
@@ -438,6 +446,7 @@ impl NewCommandPreset {
             Self::Video => "Video Picture",
             Self::Movie => "Movie",
             Self::Camera => "Camera",
+            Self::PostProcess => "Post-Process",
             Self::Audio => "BGM Audio",
             Self::Sfx => "SFX",
             Self::Voice => "Voice",
@@ -460,6 +469,7 @@ impl NewCommandPreset {
             Self::PrinterHide => "Printer Hide",
             Self::PrinterClear => "Printer Clear",
             Self::Variable => "Variable",
+            Self::GlobalVariable => "Global Variable",
             Self::Assign => "Set Variable",
             Self::ProfileWrite => "Profile Write",
             Self::StorageSuspend => "Storage Suspend",
@@ -491,6 +501,7 @@ impl NewCommandPreset {
             Self::Video => "scene.video(\"vid1\", \"movie/intro\").looped(false)",
             Self::Movie => "movie(\"movie/intro\").await()",
             Self::Camera => "camera(.canvas).zoom(1.05).time(500ms)",
+            Self::PostProcess => "scene.postProcess(.canvas, .identity.saturation(0.0))",
             Self::Audio => "bgm(\"theme\").time(500ms)",
             Self::Sfx => "sfx(\"sfx/click\")",
             Self::Voice => "voice(\"voice/01\")",
@@ -515,11 +526,12 @@ impl NewCommandPreset {
             Self::PrinterHide => "printer.hide().await()",
             Self::PrinterClear => "printer.clear()",
             Self::Variable => "let flag = true",
+            Self::GlobalVariable => "global var flag = false",
             Self::Assign => "flag = true",
             Self::ProfileWrite => "profile.write(\"flag\", true)",
             Self::StorageSuspend => "storage.setSuspendSlot(\"continue\")",
             Self::CastActor => "let hero = char(\"Hero\")",
-            Self::ModuleImport => "let .{ helper } = @root.common",
+            Self::ModuleImport => "let route = @root.route",
             Self::Function => "fn helper() {\n    delay().time(100ms).await()\n}",
             Self::RawCode => "printer.clear()",
             Self::Comment => "// Note",
@@ -544,7 +556,8 @@ impl NewCommandPreset {
             | Self::ClearPictures
             | Self::Video
             | Self::Movie
-            | Self::Camera => CommandKind::Background,
+            | Self::Camera
+            | Self::PostProcess => CommandKind::Background,
             Self::Character | Self::HideCharacters => CommandKind::Character,
             Self::Audio | Self::Sfx | Self::Voice | Self::StopAudio | Self::AudioVolume => {
                 CommandKind::Audio
@@ -556,7 +569,7 @@ impl NewCommandPreset {
             Self::If | Self::While | Self::ClickSkip => CommandKind::ControlFlow,
             Self::Navigate | Self::Call | Self::SceneTitles => CommandKind::Navigate,
             Self::BindUi | Self::OpenUi | Self::PrinterHide | Self::PrinterClear => CommandKind::Ui,
-            Self::Variable | Self::Assign => CommandKind::Variable,
+            Self::Variable | Self::GlobalVariable | Self::Assign => CommandKind::Variable,
             Self::ProfileWrite | Self::StorageSuspend | Self::ActionCall => CommandKind::Action,
             Self::CastActor | Self::ModuleImport | Self::Function => CommandKind::Declaration,
             Self::RawCode => CommandKind::Raw,
@@ -697,9 +710,9 @@ fn collect_stmt(
         Stmt::Let {
             mutable,
             name,
+            type_annotation,
             value,
             span,
-            ..
         } => {
             // 1. `let h = par { ... }` or `let h = seq { ... }` -> first-class AsyncBlock container!
             if !*mutable
@@ -797,6 +810,10 @@ fn collect_stmt(
             }
 
             let val_src = slice(source, value.span.start..value.span.end);
+            let ty_src = type_annotation
+                .as_ref()
+                .map(|t| slice(source, t.span.start..t.span.end))
+                .unwrap_or_default();
             let kw = if *mutable { "var" } else { "let" };
             let val_summary = collapse_single_line(&val_src);
             out.push(CommandItem {
@@ -816,8 +833,10 @@ fn collect_stmt(
                 },
                 raw_source: slice(source, span.start..span.end),
                 fields: CommandFields::Variable {
+                    global: false,
                     mutable: *mutable,
                     name: name.clone(),
+                    type_annotation: ty_src,
                     expr: val_src,
                 },
             });
@@ -830,6 +849,51 @@ fn collect_stmt(
                 for child in &block.statements {
                     collect_stmt(source, line_idx, child, indent + 1, out);
                 }
+            }
+        }
+        Stmt::Global {
+            mutable,
+            name,
+            type_annotation,
+            value,
+            span,
+        } => {
+            let raw = slice(source, span.start..span.end);
+            let ty_src = type_annotation
+                .as_ref()
+                .map(|t| slice(source, t.span.start..t.span.end))
+                .unwrap_or_default();
+            let kw = if *mutable { "var" } else { "let" };
+            if let Some(val) = value {
+                let val_src = slice(source, val.span.start..val.span.end);
+                let val_summary = collapse_single_line(&val_src);
+                out.push(CommandItem {
+                    id: 0,
+                    indent,
+                    kind: CommandKind::Variable,
+                    span: span.start..span.end,
+                    line: line_idx.line_at(span.start),
+                    summary: format!("global {kw} {name} = {val_summary}"),
+                    raw_source: raw,
+                    fields: CommandFields::Variable {
+                        global: true,
+                        mutable: *mutable,
+                        name: name.clone(),
+                        type_annotation: ty_src,
+                        expr: val_src,
+                    },
+                });
+            } else {
+                out.push(CommandItem {
+                    id: 0,
+                    indent,
+                    kind: CommandKind::Variable,
+                    span: span.start..span.end,
+                    line: line_idx.line_at(span.start),
+                    summary: format!("global {kw} {name}: {ty_src}"),
+                    raw_source: raw.clone(),
+                    fields: CommandFields::Raw { code: raw },
+                });
             }
         }
         Stmt::Assign {
@@ -2069,12 +2133,20 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
             }
         }
         CommandFields::Variable {
+            global,
             mutable,
             name,
+            type_annotation,
             expr,
         } => {
+            let prefix = if *global { "global " } else { "" };
             let kw = if *mutable { "var" } else { "let" };
-            format!("{kw} {} = {}", name.trim(), expr.trim())
+            let ty = type_annotation.trim();
+            if ty.is_empty() {
+                format!("{prefix}{kw} {} = {}", name.trim(), expr.trim())
+            } else {
+                format!("{prefix}{kw} {}: {ty} = {}", name.trim(), expr.trim())
+            }
         }
         CommandFields::Assign { target, expr } => {
             format!("{} = {}", target.trim(), expr.trim())
@@ -4327,5 +4399,99 @@ seq {
                 .iter()
                 .any(|c| matches!(c.fields, CommandFields::If { has_else: true, .. }))
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn global_var_module_import_post_process_and_ending_flow_validate_against_engine() {
+        // 1. Parse & edit GlobalVariable preset cleanly
+        let (g_items, g_err) = parse_command_list(NewCommandPreset::GlobalVariable.snippet());
+        assert!(g_err.is_none());
+        let g_item = &g_items[0];
+        assert!(matches!(
+            &g_item.fields,
+            CommandFields::Variable {
+                global: true,
+                mutable: true,
+                name,
+                ..
+            } if name == "flag"
+        ));
+        let edited_global = apply_command_edit(
+            NewCommandPreset::GlobalVariable.snippet(),
+            g_item,
+            &CommandFields::Variable {
+                global: true,
+                mutable: true,
+                name: "trust".into(),
+                type_annotation: String::new(),
+                expr: "0".into(),
+            },
+        )
+        .expect("edit global var");
+        assert_eq!(edited_global, "global var trust = 0");
+
+        // 2. ModuleImport preset parses as editable Variable/Declaration (not Raw)
+        let (m_items, m_err) = parse_command_list(NewCommandPreset::ModuleImport.snippet());
+        assert!(m_err.is_none());
+        assert!(matches!(
+            &m_items[0].fields,
+            CommandFields::Variable {
+                global: false,
+                mutable: false,
+                name,
+                expr,
+                ..
+            } if name == "route" && expr == "@root.route"
+        ));
+
+        // 3. PostProcess preset parses as structured FluentCall (not Raw)
+        let (pp_items, pp_err) = parse_command_list(NewCommandPreset::PostProcess.snippet());
+        assert!(pp_err.is_none());
+        assert!(
+            matches!(&pp_items[0].fields, CommandFields::FluentCall { root_callee, .. } if root_callee == "scene.postProcess"),
+            "expected FluentCall for PostProcess, got {:?}",
+            pp_items[0].fields
+        );
+
+        // 4. Validate end-to-end multi-script route state + profile unlock + post-process + reset against engine
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_editor_full_arc_story_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = crate::model::workspace::scaffold_new_project(&tmp, "FullArcStory", (1280, 720))
+            .expect("scaffold project");
+        let assets = ws.join("project");
+        std::fs::create_dir_all(assets.join("scripts")).unwrap();
+        std::fs::write(assets.join("route.hks"), "global var trust = 0\n").unwrap();
+        std::fs::write(
+            assets.join("startup.hks"),
+            "let route = @root.route\nroute.trust = 0\nstory.goto(@root.scripts.act2)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("scripts/act2.hks"),
+            format!(
+                "let route = @root.route\n\
+                 route.trust = route.trust + 1\n\
+                 {}\n\
+                 if route.trust >= 1 && (profile.read<Bool>(\"cleared\") ?: false) {{\n\
+                     \"Narrator\": \"Unlocked path.\"\n\
+                 }} else {{\n\
+                     \"Narrator\": \"First run.\"\n\
+                 }}\n\
+                 profile.write(\"end_true\", true)\n\
+                 audio.stop(.bgm).time(500ms)\n\
+                 story.goto(@root.startup, .{{ reset: .session }})\n",
+                NewCommandPreset::PostProcess.snippet()
+            ),
+        )
+        .unwrap();
+
+        hiraku_engine::validate_configured_story_project(&assets, "settings.hson", "startup.hks")
+            .expect("full-arc story scripts must pass engine validation");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

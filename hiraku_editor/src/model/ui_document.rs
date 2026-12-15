@@ -3014,6 +3014,25 @@ pub fn update_widget_visible(source: &str, node: &UiWidgetNode, new_expr: &str) 
     }
 }
 
+/// Losslessly update or append `.enabled(expr)` on a widget.
+pub fn update_widget_enabled(source: &str, node: &UiWidgetNode, new_expr: &str) -> String {
+    let trimmed = new_expr.trim();
+    if trimmed.is_empty() {
+        if let Some(e) = &node.enabled {
+            return apply_span_replacements(source, vec![(e.call_span.clone(), String::new())]);
+        }
+        return source.to_string();
+    }
+    if let Some(e) = &node.enabled {
+        apply_span_replacements(source, vec![(e.arg_span.clone(), trimmed.to_string())])
+    } else {
+        apply_span_replacements(
+            source,
+            vec![(node.expr_span.end..node.expr_span.end, format!(".enabled({trimmed})"))],
+        )
+    }
+}
+
 /// Losslessly update or append `.buttonImage(expr)` on a widget.
 pub fn update_widget_button_image(source: &str, node: &UiWidgetNode, new_expr: &str) -> String {
     let trimmed = new_expr.trim();

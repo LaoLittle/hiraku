@@ -234,5 +234,25 @@ canvas {}.onUpdate { delta: Duration ->
         assert!(matches!(effects.as_slice(),
             [UiEffect::PlaySfxChannel { looped: true, volume, .. }] if *volume == 0.5));
     }
+
+    #[test]
+    fn ui_bgm_controls_emit_play_and_stop_effects() {
+        let play_screen = component("audio.playBgm(\"bgm/theme\", 0.75)").unwrap();
+        let (play_effects, _) = crate::script::ui_vm::evaluate_ui_callback_with_args(
+            play_screen.on_update.as_ref().unwrap(), &BTreeMap::new(),
+            &crate::ui::UiModels::default(), vec![Value::Duration(ScriptDuration::ZERO)],
+        ).unwrap();
+        assert_eq!(
+            play_effects,
+            vec![UiEffect::PlayBgm { name: "bgm/theme".into(), volume: 0.75 }]
+        );
+
+        let stop_screen = component("audio.stopBgm()").unwrap();
+        let (stop_effects, _) = crate::script::ui_vm::evaluate_ui_callback_with_args(
+            stop_screen.on_update.as_ref().unwrap(), &BTreeMap::new(),
+            &crate::ui::UiModels::default(), vec![Value::Duration(ScriptDuration::ZERO)],
+        ).unwrap();
+        assert_eq!(stop_effects, vec![UiEffect::StopBgm]);
+    }
 }
 

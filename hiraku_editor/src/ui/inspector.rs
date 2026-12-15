@@ -271,6 +271,7 @@ enum ConditionActionBtn {
         group_atom_idx: Option<usize>,
     },
     AddRootAtom,
+    AddProfileFlag,
     AddRootGroup,
     AddGroupAtom(usize),
     RemoveNode {
@@ -705,6 +706,7 @@ fn on_field_text_changed(
             (CommandFields::Navigate { reset, .. }, FieldBinding::TextB) => reset,
             (CommandFields::Variable { name, .. }, FieldBinding::TextA) => name,
             (CommandFields::Variable { expr, .. }, FieldBinding::TextB) => expr,
+            (CommandFields::Variable { type_annotation, .. }, FieldBinding::TextC) => type_annotation,
             (CommandFields::Assign { target, .. }, FieldBinding::TextA) => target,
             (CommandFields::Assign { expr, .. }, FieldBinding::TextB) => expr,
             (CommandFields::AsyncBlock { handle_name, .. }, FieldBinding::TextA) => handle_name,
@@ -772,6 +774,7 @@ fn on_field_bool_changed(
         (CommandFields::Wait { awaited, .. }, FieldBinding::BoolFlagC) => awaited,
         (CommandFields::Navigate { is_call, .. }, FieldBinding::BoolFlag) => is_call,
         (CommandFields::Variable { mutable, .. }, FieldBinding::BoolFlag) => mutable,
+        (CommandFields::Variable { global, .. }, FieldBinding::BoolFlagB) => global,
         (CommandFields::ActionCall { awaited, .. }, FieldBinding::BoolFlag) => awaited,
         (CommandFields::AwaitTask { is_cancel, .. }, FieldBinding::BoolFlag) => is_cancel,
         _ => return,
@@ -863,6 +866,9 @@ fn on_quick_pick_chip_press(
         }
         (CommandFields::Navigate { target, .. }, FieldBinding::TextA) => *target = text,
         (CommandFields::Navigate { reset, .. }, FieldBinding::TextB) => *reset = text,
+        (CommandFields::Variable { expr, .. }, FieldBinding::TextB) => *expr = text,
+        (CommandFields::Assign { target, .. }, FieldBinding::TextA) => *target = text,
+        (CommandFields::Assign { expr, .. }, FieldBinding::TextB) => *expr = text,
         (
             CommandFields::AsyncBlock {
                 is_par,
@@ -1798,8 +1804,10 @@ fn rebuild_inspector_on_change(
                     }
                 }
                 CommandFields::Variable {
+                    global,
                     mutable,
                     name,
+                    type_annotation,
                     expr,
                 } => {
                     if expr.contains('\n') {
@@ -1812,11 +1820,27 @@ fn rebuild_inspector_on_change(
                         spawn_bool_field(
                             &mut commands,
                             body_entity,
+                            "Global (global)",
+                            FieldBinding::BoolFlagB,
+                            *global,
+                        );
+                        spawn_bool_field(
+                            &mut commands,
+                            body_entity,
                             "Mutable (var)",
                             FieldBinding::BoolFlag,
                             *mutable,
                         );
                         spawn_text_field(&mut commands, body_entity, "Identifier", FieldBinding::TextA, name);
+                        if !type_annotation.trim().is_empty() {
+                            spawn_text_field(
+                                &mut commands,
+                                body_entity,
+                                "Type",
+                                FieldBinding::TextC,
+                                type_annotation,
+                            );
+                        }
                         spawn_text_field(
                             &mut commands,
                             body_entity,
@@ -1824,6 +1848,40 @@ fn rebuild_inspector_on_change(
                             FieldBinding::TextB,
                             expr,
                         );
+                        if expr.trim().starts_with('@') {
+                            let active_script = project.active_tab.as_deref().unwrap_or("startup.hks");
+                            let module_targets: Vec<String> = project
+                                .documents
+                                .keys()
+                                .filter(|p| !project.is_ui_script(p) && p.as_str() != active_script)
+                                .map(|p| EditorProject::format_relative_script_target(active_script, p))
+                                .collect();
+                            spawn_quick_pick_chips(
+                                &mut commands,
+                                body_entity,
+                                FieldBinding::TextB,
+                                &module_targets,
+                                expr.trim(),
+                            );
+                        } else {
+                            spawn_bound_chips(
+                                &mut commands,
+                                body_entity,
+                                "Value",
+                                FieldBinding::TextB,
+                                &[
+                                    ("false", "false"),
+                                    ("true", "true"),
+                                    ("0", "0"),
+                                    ("\"\"", "\"\""),
+                                    (
+                                        "profile.read<Bool>(\"cleared\") ?: false",
+                                        "Profile Flag",
+                                    ),
+                                ],
+                                expr.trim(),
+                            );
+                        }
                     }
                 }
                 CommandFields::Assign { target, expr } => {
@@ -1841,12 +1899,38 @@ fn rebuild_inspector_on_change(
                             FieldBinding::TextA,
                             target,
                         );
+                        let assignable_vars: Vec<String> = collect_script_variables(&project)
+                            .into_iter()
+                            .filter(|(_, detail)| {
+                                detail.contains("var")
+                                    || detail.contains("global")
+                                    || detail == "assigned"
+                            })
+                            .map(|(n, _)| n)
+                            .collect();
+                        if !assignable_vars.is_empty() {
+                            spawn_quick_pick_chips(
+                                &mut commands,
+                                body_entity,
+                                FieldBinding::TextA,
+                                &assignable_vars,
+                                target.trim(),
+                            );
+                        }
                         spawn_text_field(
                             &mut commands,
                             body_entity,
                             "Value",
                             FieldBinding::TextB,
                             expr,
+                        );
+                        spawn_bound_chips(
+                            &mut commands,
+                            body_entity,
+                            "Quick",
+                            FieldBinding::TextB,
+                            &[("true", "true"), ("false", "false"), ("1", "1"), ("0", "0")],
+                            expr.trim(),
                         );
                     }
                 }
@@ -5207,20 +5291,27 @@ fn build_dropdown_options(
                 }
                 _ => "",
             };
+            let active_script = project.active_tab.as_deref().unwrap_or("startup.hks");
             project
                 .assets
                 .ui_scripts
                 .iter()
                 .map(|path| {
-                    let mod_path = path
-                        .trim_end_matches(".hks")
-                        .replace('/', ".");
-                    let expr = format!("@root.{mod_path}.view");
-                    let short = format!("@{mod_path}.view");
+                    let mod_ref = EditorProject::format_relative_script_target(active_script, path);
+                    let fn_name = project
+                        .documents
+                        .get(path)
+                        .and_then(|d| hiraku_script::parse_program(&d.source).ok())
+                        .and_then(|p| hiraku_ui::exported_ui_functions(&p).into_iter().next())
+                        .unwrap_or_else(|| "view".to_string());
+                    let expr = format!("{mod_ref}.{fn_name}");
+                    let root_mod = path.trim_end_matches(".hks").replace('/', ".");
+                    let alt_root = format!("@root.{root_mod}.{fn_name}");
+                    let alt_short = format!("@{root_mod}.{fn_name}");
                     DropdownOption {
-                        selected: current == expr || current == short,
-                        label: short.clone(),
-                        insert_value: short,
+                        selected: current == expr || current == alt_root || current == alt_short,
+                        label: expr.clone(),
+                        insert_value: expr,
                         detail: path.clone(),
                     }
                 })
@@ -6134,13 +6225,29 @@ fn parse_condition_tree_or_raw(condition: &str) -> crate::model::ConditionTree {
 fn collect_script_variables(project: &EditorProject) -> Vec<(String, String)> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
+    let mut module_aliases: Vec<(String, String)> = Vec::new();
     if let Some(doc) = project.active_doc() {
         for item in &doc.commands {
             match &item.fields {
-                CommandFields::Variable { name, mutable, .. } if !name.trim().is_empty() => {
+                CommandFields::Variable {
+                    global,
+                    name,
+                    mutable,
+                    expr,
+                    ..
+                } if !name.trim().is_empty() => {
                     let n = name.trim().to_string();
-                    if seen.insert(n.clone()) {
-                        out.push((n, if *mutable { "local var".into() } else { "local let".into() }));
+                    let trimmed_expr = expr.trim();
+                    if trimmed_expr.starts_with('@') {
+                        module_aliases.push((n.clone(), trimmed_expr.to_string()));
+                    } else if seen.insert(n.clone()) {
+                        let detail = match (*global, *mutable) {
+                            (true, true) => "global var",
+                            (true, false) => "global let",
+                            (false, true) => "local var",
+                            (false, false) => "local let",
+                        };
+                        out.push((n, detail.into()));
                     }
                 }
                 CommandFields::Assign { target, .. } if !target.trim().is_empty() => {
@@ -6153,13 +6260,37 @@ fn collect_script_variables(project: &EditorProject) -> Vec<(String, String)> {
             }
         }
     }
+    let active_script = project.active_tab.as_deref().unwrap_or("startup.hks");
     for (path, doc) in &project.documents {
-        if let Ok(prog) = hiraku_script::parse_program(&doc.source) {
-            for stmt in &prog.statements {
-                if let hiraku_script::ast::Stmt::Global { name, .. } = stmt
-                    && seen.insert(name.clone())
-                {
-                    out.push((name.clone(), format!("global ({path})")));
+        if project.is_ui_script(path) {
+            continue;
+        }
+        let Ok(prog) = hiraku_script::parse_program(&doc.source) else {
+            continue;
+        };
+        let mod_ref = EditorProject::format_relative_script_target(active_script, path);
+        let root_ref = format!("@root.{}", path.trim_end_matches(".hks").replace('/', "."));
+        let matching_aliases: Vec<&str> = module_aliases
+            .iter()
+            .filter(|(_, target)| target == &mod_ref || target == &root_ref)
+            .map(|(alias, _)| alias.as_str())
+            .collect();
+        for stmt in &prog.statements {
+            if let hiraku_script::ast::Stmt::Global { name, mutable, .. } = stmt {
+                let kind_lbl = if *mutable { "global var" } else { "global let" };
+                for alias in &matching_aliases {
+                    let qualified = format!("{alias}.{name}");
+                    if seen.insert(qualified.clone()) {
+                        out.push((qualified, format!("{kind_lbl} ({path})")));
+                    }
+                }
+                if path == active_script && seen.insert(name.clone()) {
+                    out.push((name.clone(), format!("{kind_lbl} ({path})")));
+                } else if matching_aliases.is_empty() {
+                    let direct = format!("{mod_ref}.{name}");
+                    if seen.insert(direct.clone()) {
+                        out.push((direct, format!("{kind_lbl} ({path})")));
+                    }
                 }
             }
         }
@@ -6231,6 +6362,14 @@ fn on_condition_action_press(
         }
         ConditionActionBtn::AddRootAtom => {
             tree.items.push(ConditionNode::Atom(ConditionAtom::default()));
+        }
+        ConditionActionBtn::AddProfileFlag => {
+            tree.items.push(ConditionNode::Atom(ConditionAtom {
+                negated: false,
+                lhs: "profile.read<Bool>(\"cleared\") ?: false".to_string(),
+                op: ConditionOp::Truthy,
+                rhs: String::new(),
+            }));
         }
         ConditionActionBtn::AddRootGroup => {
             let group_comb = match tree.combinator {
@@ -6716,6 +6855,23 @@ fn spawn_condition_editor(
                 on(on_condition_action_press)
                 Children [
                     Text("+ Condition")
+                    TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.5) }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+                --
+                Node {
+                    padding: UiRect::axes(px(7), px(3)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({colors::GRAPH_PORT_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                ConditionActionBtn::AddProfileFlag
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_condition_action_press)
+                Children [
+                    Text("+ Profile Flag")
                     TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.5) }
                     TextColor({colors::TEXT_PRIMARY})
                     Pickable::IGNORE

@@ -210,7 +210,7 @@ fn try_parse_atom(wrapper: &str, expr: &Expr) -> Option<ConditionAtom> {
         }
     }
 
-    // Simple identifier, member access, literal, or function call
+    // Simple identifier, member access, literal, function call, or null-coalescing (`profile.read<Bool>("k") ?: false`)
     if matches!(
         &expr.kind,
         ExprKind::Ident(_)
@@ -218,6 +218,7 @@ fn try_parse_atom(wrapper: &str, expr: &Expr) -> Option<ConditionAtom> {
             | ExprKind::Call { .. }
             | ExprKind::Bool(_)
             | ExprKind::ModuleRef { .. }
+            | ExprKind::Elvis { .. }
     ) {
         return Some(ConditionAtom {
             negated: false,
@@ -316,12 +317,13 @@ pub fn parse_condition_tree(expr_src: &str) -> Option<ConditionTree> {
     Some(ConditionTree { combinator, items })
 }
 
-fn serialize_atom(atom: &ConditionAtom) -> String {
+fn serialize_atom(atom: &ConditionAtom, in_compound: bool) -> String {
     let lhs = if atom.lhs.trim().is_empty() {
         "flag"
     } else {
         atom.lhs.trim()
     };
+    let lhs_has_elvis = lhs.contains("?:") && !(lhs.starts_with('(') && lhs.ends_with(')'));
     match atom.op {
         ConditionOp::Truthy => {
             if atom.negated {
@@ -330,6 +332,8 @@ fn serialize_atom(atom: &ConditionAtom) -> String {
                 } else {
                     format!("!{lhs}")
                 }
+            } else if in_compound && lhs_has_elvis {
+                format!("({lhs})")
             } else {
                 lhs.to_string()
             }
@@ -340,7 +344,12 @@ fn serialize_atom(atom: &ConditionAtom) -> String {
             } else {
                 atom.rhs.trim()
             };
-            let core = format!("{lhs} {} {rhs}", op.code());
+            let lhs_fmt = if lhs_has_elvis {
+                format!("({lhs})")
+            } else {
+                lhs.to_string()
+            };
+            let core = format!("{lhs_fmt} {} {rhs}", op.code());
             if atom.negated {
                 format!("!({core})")
             } else {
@@ -356,19 +365,21 @@ pub fn serialize_condition_tree(tree: &ConditionTree) -> String {
         return "true".to_string();
     }
     let joiner = format!(" {} ", tree.combinator.op_str());
+    let in_compound = tree.items.len() > 1;
     let parts: Vec<String> = tree
         .items
         .iter()
         .map(|node| match node {
-            ConditionNode::Atom(atom) => serialize_atom(atom),
+            ConditionNode::Atom(atom) => serialize_atom(atom, in_compound),
             ConditionNode::Group { combinator, atoms } => {
                 if atoms.is_empty() {
                     "true".to_string()
                 } else {
                     let sub_join = format!(" {} ", combinator.op_str());
+                    let sub_compound = atoms.len() > 1;
                     let inner = atoms
                         .iter()
-                        .map(serialize_atom)
+                        .map(|a| serialize_atom(a, sub_compound))
                         .collect::<Vec<_>>()
                         .join(&sub_join);
                     if tree.items.len() > 1 && atoms.len() > 1 {
@@ -674,6 +685,39 @@ mod tests {
         assert_eq!(
             parse_duration_expr("250ms"),
             Some(("250".into(), DurationUnit::Ms))
+        );
+    }
+
+    #[test]
+    fn condition_tree_roundtrips_profile_read_elvis_and_module_globals() {
+        let tree = parse_condition_tree(
+            "route.trust >= 2 && (profile.read<Bool>(\"end_true\") ?: false)",
+        )
+        .expect("parse profile elvis condition");
+        assert_eq!(tree.combinator, ConditionCombinator::All);
+        assert_eq!(tree.items.len(), 2);
+        assert!(matches!(
+            &tree.items[0],
+            ConditionNode::Atom(a) if a.lhs == "route.trust" && a.op == ConditionOp::Ge && a.rhs == "2"
+        ));
+        assert!(matches!(
+            &tree.items[1],
+            ConditionNode::Atom(a) if !a.negated && a.lhs == "profile.read<Bool>(\"end_true\") ?: false" && a.op == ConditionOp::Truthy
+        ));
+        assert_eq!(
+            serialize_condition_tree(&tree),
+            "route.trust >= 2 && (profile.read<Bool>(\"end_true\") ?: false)"
+        );
+
+        let neg = parse_condition_tree("!(profile.read<Bool>(\"cleared\") ?: false)")
+            .expect("parse negated elvis");
+        assert!(matches!(
+            &neg.items[0],
+            ConditionNode::Atom(a) if a.negated && a.lhs == "profile.read<Bool>(\"cleared\") ?: false"
+        ));
+        assert_eq!(
+            serialize_condition_tree(&neg),
+            "!(profile.read<Bool>(\"cleared\") ?: false)"
         );
     }
 }

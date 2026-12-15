@@ -107,6 +107,8 @@ pub(crate) enum UiEffect {
     PlayGuide { name: String },
     StopVoice,
     VoicePaused(bool),
+    PlayBgm { name: String, volume: f32 },
+    StopBgm,
     PlaySfx {
         name: String,
         #[serde(default = "default_ui_effect_volume")]

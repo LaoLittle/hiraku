@@ -51,8 +51,9 @@ use crate::model::{
         parse_ui_document_entry, remove_entry_param, remove_outline_span,
         remove_widget_modifier_at, set_entry_close_callback, ui_modifier_catalog,
         ui_modifier_spec, ui_screen_template, update_widget_button_image, update_widget_color,
-        update_widget_content, update_widget_font_size, update_widget_hovered_button_image,
-        update_widget_on_click, update_widget_rect, update_widget_visible, upsert_entry_param,
+        update_widget_content, update_widget_enabled, update_widget_font_size,
+        update_widget_hovered_button_image, update_widget_on_click, update_widget_rect,
+        update_widget_visible, upsert_entry_param,
         upsert_widget_modifier, upsert_widget_modifier_at,
     },
 };
@@ -388,6 +389,9 @@ struct QuickOnClickExprChip(String);
 #[derive(Component, Clone, Default)]
 struct QuickVisibleExprChip(String);
 
+#[derive(Component, Clone, Default)]
+struct QuickEnabledExprChip(String);
+
 #[derive(Component, Default, Clone, Copy)]
 struct ToggleOnClickCodeModeBtn;
 
@@ -465,9 +469,14 @@ enum UiFieldKind {
     FontSize,
     ColorRgba,
     Visible,
+    Enabled,
     ButtonImage,
     HoveredButtonImage,
     OnClick,
+    OnClickCloseVal,
+    OnClickBgmTrack,
+    OnClickStateVar,
+    OnClickStateVal,
 }
 
 #[derive(Component, Clone, Copy, Default)]
@@ -1962,6 +1971,37 @@ fn on_quick_visible_chip_press(
     }
 }
 
+fn on_quick_enabled_chip_press(
+    mut press: On<PointerPress>,
+    q_chips: Query<&QuickEnabledExprChip>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<UiEditorState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(chip) = q_chips.get(press.event_target()) else {
+        return;
+    };
+    press.propagate(false);
+    let Some(path) = state.active_doc.clone() else {
+        return;
+    };
+    let Some(sel_id) = state.selected_widget else {
+        return;
+    };
+    let Some(node) = state.model.node(sel_id).cloned() else {
+        return;
+    };
+    let Some(source) = project.documents.get(&path).map(|d| d.source.clone()) else {
+        return;
+    };
+    let updated = update_widget_enabled(&source, &node, &chip.0);
+    if updated != source {
+        apply_ui_source_edit(&mut project, &mut state, updated);
+    }
+}
+
 fn on_select_modifier_category_press(
     mut press: On<PointerPress>,
     q_btns: Query<&SelectModifierCategoryBtn>,
@@ -2361,14 +2401,34 @@ enum ParsedUiClickAction {
     None,
     Goto(String),
     OpenUi(String),
-    Close,
+    Close(String),
+    PlayBgm(String),
+    StopBgm,
+    SetState { var: String, value: String },
     Save(String),
     Load(String),
     Custom(String),
 }
 
-fn parse_ui_click_action(raw: &str) -> ParsedUiClickAction {
+fn strip_unit_tail(raw: &str) -> &str {
     let t = raw.trim();
+    t.strip_suffix("; ()")
+        .or_else(|| t.strip_suffix(";()"))
+        .map(str::trim)
+        .unwrap_or(t)
+}
+
+fn unquote_hks_literal(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn parse_ui_click_action(raw: &str) -> ParsedUiClickAction {
+    let t = strip_unit_tail(raw);
     if t.is_empty() {
         return ParsedUiClickAction::None;
     }
@@ -2378,8 +2438,21 @@ fn parse_ui_click_action(raw: &str) -> ParsedUiClickAction {
     if let Some(inner) = t.strip_prefix("ui.open(").and_then(|s| s.strip_suffix(')')) {
         return ParsedUiClickAction::OpenUi(inner.trim().to_string());
     }
-    if t == "close()" || t == "ui.close()" || t.starts_with("close(") {
-        return ParsedUiClickAction::Close;
+    if t == "close()" || t == "ui.close()" {
+        return ParsedUiClickAction::Close(String::new());
+    }
+    if let Some(inner) = t.strip_prefix("close(").and_then(|s| s.strip_suffix(')')) {
+        return ParsedUiClickAction::Close(inner.trim().to_string());
+    }
+    if let Some(inner) = t
+        .strip_prefix("audio.playBgm(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let first_arg = inner.split(',').next().unwrap_or("").trim();
+        return ParsedUiClickAction::PlayBgm(unquote_hks_literal(first_arg));
+    }
+    if t == "audio.stopBgm()" {
+        return ParsedUiClickAction::StopBgm;
     }
     if let Some(inner) = t.strip_prefix("storage.save(").and_then(|s| s.strip_suffix(')')) {
         return ParsedUiClickAction::Save(inner.trim().to_string());
@@ -2387,7 +2460,51 @@ fn parse_ui_click_action(raw: &str) -> ParsedUiClickAction {
     if let Some(inner) = t.strip_prefix("storage.load(").and_then(|s| s.strip_suffix(')')) {
         return ParsedUiClickAction::Load(inner.trim().to_string());
     }
+    // Simple state assignment: `var_name = expr` (no `;`, no `==`, `!=`, `<=`, `>=`)
+    if !t.contains(';')
+        && let Some(eq_pos) = t.find('=')
+        && t.as_bytes().get(eq_pos + 1) != Some(&b'=')
+        && eq_pos > 0
+        && !matches!(t.as_bytes().get(eq_pos - 1), Some(b'!' | b'<' | b'>' | b'='))
+    {
+        let lhs = t[..eq_pos].trim();
+        let rhs = t[eq_pos + 1..].trim();
+        if !lhs.is_empty()
+            && lhs
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            && !rhs.is_empty()
+        {
+            return ParsedUiClickAction::SetState {
+                var: lhs.to_string(),
+                value: rhs.to_string(),
+            };
+        }
+    }
     ParsedUiClickAction::Custom(t.to_string())
+}
+
+fn format_close_action(arg: &str) -> String {
+    let t = arg.trim();
+    if t.is_empty() {
+        "close()".to_string()
+    } else if (t.starts_with('"') && t.ends_with('"'))
+        || t.starts_with('.')
+        || t == "true"
+        || t == "false"
+        || t.parse::<i64>().is_ok()
+    {
+        format!("close({t})")
+    } else {
+        let esc = t.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("close(\"{esc}\")")
+    }
+}
+
+fn format_play_bgm_action(track: &str) -> String {
+    let clean = unquote_hks_literal(track);
+    let esc = clean.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("audio.playBgm(\"{esc}\"); ()")
 }
 
 fn on_ui_field_changed(
@@ -2455,9 +2572,40 @@ fn on_ui_field_changed(
             update_widget_color(&source, &node, parts[0], parts[1], parts[2], a)
         }
         UiFieldKind::Visible => update_widget_visible(&source, &node, val),
+        UiFieldKind::Enabled => update_widget_enabled(&source, &node, val),
         UiFieldKind::ButtonImage => update_widget_button_image(&source, &node, val),
         UiFieldKind::HoveredButtonImage => update_widget_hovered_button_image(&source, &node, val),
         UiFieldKind::OnClick => update_widget_on_click(&source, &node, val),
+        UiFieldKind::OnClickCloseVal => {
+            update_widget_on_click(&source, &node, &format_close_action(val))
+        }
+        UiFieldKind::OnClickBgmTrack => {
+            update_widget_on_click(&source, &node, &format_play_bgm_action(val))
+        }
+        UiFieldKind::OnClickStateVar => {
+            let cur_val = match parse_ui_click_action(node.on_click_raw.as_deref().unwrap_or("")) {
+                ParsedUiClickAction::SetState { value, .. } => value,
+                _ => "\"\"".to_string(),
+            };
+            if val.is_empty() {
+                return;
+            }
+            update_widget_on_click(&source, &node, &format!("{val} = {cur_val}"))
+        }
+        UiFieldKind::OnClickStateVal => {
+            let cur_var = match parse_ui_click_action(node.on_click_raw.as_deref().unwrap_or("")) {
+                ParsedUiClickAction::SetState { var, .. } => var,
+                _ => state
+                    .model
+                    .outline
+                    .state_vars
+                    .first()
+                    .map(|sv| sv.name.clone())
+                    .unwrap_or_else(|| "selected".to_string()),
+            };
+            let rhs = if val.is_empty() { "\"\"" } else { val };
+            update_widget_on_click(&source, &node, &format!("{cur_var} = {rhs}"))
+        }
     };
 
     if updated != source && hiraku_script::parse_program(&updated).is_ok() {
@@ -3785,12 +3933,28 @@ fn rebuild_right_inspector(
                         width: percent(100),
                         display: Display::Flex,
                         flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
                         align_items: AlignItems::Center,
                         column_gap: px(4),
+                        row_gap: px(3),
                     }
                 })
                 .id();
-            for (expr, lbl) in [("", "Always"), ("true", "True"), ("false", "Hidden")] {
+            let state_vis_expr = state
+                .model
+                .outline
+                .state_vars
+                .first()
+                .map(|sv| format!("{} != \"\"", sv.name))
+                .unwrap_or_else(|| "ui.state(\"preview\", \"\") != \"\"".to_string());
+            let vis_presets: [(&str, &str); 5] = [
+                ("", "Always"),
+                ("true", "True"),
+                ("false", "Hidden"),
+                ("profile.read<Bool>(\"cleared\") ?: false", "Profile Flag"),
+                (state_vis_expr.as_str(), "When State Set"),
+            ];
+            for (expr, lbl) in vis_presets {
                 let active = vis_val.trim() == expr;
                 let chip = commands
                     .spawn_scene(bsn! {
@@ -3815,6 +3979,62 @@ fn rebuild_right_inspector(
                 commands.entity(vis_chips).add_child(chip);
             }
             commands.entity(insp_ent).add_child(vis_chips);
+
+            let en_val = node
+                .enabled
+                .as_ref()
+                .map(|v| v.raw.clone())
+                .unwrap_or_default();
+            let en_row = spawn_single_field_row(
+                commands,
+                "Enabled",
+                UiFieldKind::Enabled,
+                en_val.clone(),
+            );
+            commands.entity(insp_ent).add_child(en_row);
+            let en_chips = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                        row_gap: px(3),
+                    }
+                })
+                .id();
+            for (expr, lbl) in [
+                ("", "Always"),
+                ("true", "True"),
+                ("false", "Disabled"),
+                ("profile.read<Bool>(\"cleared\") ?: false", "Profile Flag"),
+            ] {
+                let active = en_val.trim() == expr;
+                let chip = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            padding: UiRect::axes(px(6), px(2)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(3)),
+                        }
+                        BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                        BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                        QuickEnabledExprChip({expr.to_string()})
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_quick_enabled_chip_press)
+                        Children [
+                            Text({lbl})
+                            TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.0) }
+                            TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(en_chips).add_child(chip);
+            }
+            commands.entity(insp_ent).add_child(en_chips);
 
             if node.kind == UiWidgetKind::Button
                 || node.button_image.is_some()
@@ -4832,6 +5052,21 @@ fn spawn_button_action_section(
         .map(|p| ui_fn_ref(p))
         .unwrap_or_else(|| "@root.ui.title.view".to_string());
 
+    let first_bgm = project
+        .assets
+        .engine_catalog
+        .music
+        .first()
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| "theme".to_string());
+    let first_state_var = state
+        .model
+        .outline
+        .state_vars
+        .first()
+        .map(|sv| sv.name.clone())
+        .unwrap_or_else(|| "selected".to_string());
+
     let raw_on_click = node.on_click_raw.as_deref().unwrap_or("");
     let action_presets = [
         ("None", String::new(), matches!(parsed_action, ParsedUiClickAction::None)),
@@ -4848,7 +5083,7 @@ fn spawn_button_action_section(
         (
             "Close",
             "close()".to_string(),
-            matches!(parsed_action, ParsedUiClickAction::Close),
+            matches!(parsed_action, ParsedUiClickAction::Close(_)),
         ),
         (
             "Start Game",
@@ -4857,39 +5092,54 @@ fn spawn_button_action_section(
                 || raw_on_click.contains("close(\"start\")"),
         ),
         (
+            "Play BGM",
+            format_play_bgm_action(&first_bgm),
+            matches!(parsed_action, ParsedUiClickAction::PlayBgm(_)),
+        ),
+        (
+            "Stop BGM",
+            "audio.stopBgm(); ()".to_string(),
+            matches!(parsed_action, ParsedUiClickAction::StopBgm),
+        ),
+        (
+            "Set State",
+            format!("{first_state_var} = \"\""),
+            matches!(parsed_action, ParsedUiClickAction::SetState { .. }),
+        ),
+        (
             "Save",
-            "storage.save(\"slot_1\")".to_string(),
+            "storage.save(\"slot_1\"); ()".to_string(),
             matches!(parsed_action, ParsedUiClickAction::Save(_)),
         ),
         (
             "Load",
-            "storage.load(\"slot_1\")".to_string(),
+            "storage.load(\"slot_1\"); ()".to_string(),
             matches!(parsed_action, ParsedUiClickAction::Load(_)),
         ),
         (
             "Auto",
-            "preferences.setAutoDialogue(!dialogue.autoEnabled)".to_string(),
+            "preferences.setAutoDialogue(!dialogue.autoEnabled); ()".to_string(),
             raw_on_click.contains("setAutoDialogue"),
         ),
         (
             "Skip",
-            "preferences.setFastForward(!dialogue.fastForwardEnabled)".to_string(),
+            "preferences.setFastForward(!dialogue.fastForwardEnabled); ()".to_string(),
             raw_on_click.contains("setFastForward"),
         ),
         (
             "Hide UI",
-            "story.hideInterface()".to_string(),
+            "story.hideInterface(); ()".to_string(),
             raw_on_click.contains("hideInterface"),
         ),
         (
             "Voice",
-            "audio.playVoice(dialogue.voice)".to_string(),
+            "audio.playVoice(dialogue.voice); ()".to_string(),
             raw_on_click.contains("playVoice"),
         ),
         (
             "Exit",
-            "exit()".to_string(),
-            raw_on_click.trim() == "exit()",
+            "exit(); ()".to_string(),
+            raw_on_click.trim().starts_with("exit()"),
         ),
     ];
 
@@ -4949,7 +5199,6 @@ fn spawn_button_action_section(
                     .documents
                     .keys()
                     .filter(|p| !project.is_ui_script(p))
-                    .take(10)
                 {
                     let rel = EditorProject::format_relative_script_target(active_ui_path, p);
                     let active = cur_target == &rel;
@@ -4995,7 +5244,6 @@ fn spawn_button_action_section(
                     .documents
                     .keys()
                     .filter(|p| project.is_ui_script(p))
-                    .take(10)
                 {
                     let rel = ui_fn_ref(p);
                     let active = cur_target == &rel;
@@ -5022,7 +5270,233 @@ fn spawn_button_action_section(
                         .id();
                     commands.entity(target_wrap).add_child(chip);
                 }
+                for role in [".settings", ".save", ".load", ".history", ".menu"] {
+                    let active = cur_target == role;
+                    let expr = format!("ui.open({role})");
+                    let chip = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                padding: UiRect::axes(px(5), px(2)),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(3)),
+                            }
+                            BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                            BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                            QuickOnClickExprChip({expr})
+                            EntityCursor::System(SystemCursorIcon::Pointer)
+                            on(on_quick_on_click_chip_press)
+                            Children [
+                                Text({role})
+                                TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(9.5) }
+                                TextColor({colors::TEXT_MUTED})
+                                Pickable::IGNORE
+                            ]
+                        })
+                        .id();
+                    commands.entity(target_wrap).add_child(chip);
+                }
                 commands.entity(oc_card).add_child(target_wrap);
+            }
+            ParsedUiClickAction::Close(cur_val) => {
+                let val_row = spawn_single_field_row(
+                    commands,
+                    "Return Value",
+                    UiFieldKind::OnClickCloseVal,
+                    cur_val.clone(),
+                );
+                commands.entity(oc_card).add_child(val_row);
+                let val_wrap = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: px(4),
+                            row_gap: px(4),
+                        }
+                    })
+                    .id();
+                for (lbl, expr) in [
+                    ("close()", "close()"),
+                    ("\"newGame\"", "close(\"newGame\")"),
+                    ("\"continue\"", "close(\"continue\")"),
+                    ("\"load\"", "close(\"load\")"),
+                    ("\"settings\"", "close(\"settings\")"),
+                    ("\"extra\"", "close(\"extra\")"),
+                ] {
+                    let active = format_close_action(cur_val) == expr;
+                    let chip = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                padding: UiRect::axes(px(5), px(2)),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(3)),
+                            }
+                            BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                            BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                            QuickOnClickExprChip({expr.to_string()})
+                            EntityCursor::System(SystemCursorIcon::Pointer)
+                            on(on_quick_on_click_chip_press)
+                            Children [
+                                Text({lbl})
+                                TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(9.5) }
+                                TextColor({colors::TEXT_PRIMARY})
+                                Pickable::IGNORE
+                            ]
+                        })
+                        .id();
+                    commands.entity(val_wrap).add_child(chip);
+                }
+                commands.entity(oc_card).add_child(val_wrap);
+            }
+            ParsedUiClickAction::PlayBgm(cur_track) => {
+                let track_row = spawn_single_field_row(
+                    commands,
+                    "BGM Track",
+                    UiFieldKind::OnClickBgmTrack,
+                    cur_track.clone(),
+                );
+                commands.entity(oc_card).add_child(track_row);
+                let bgm_wrap = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: px(4),
+                            row_gap: px(4),
+                        }
+                    })
+                    .id();
+                for entry in &project.assets.engine_catalog.music {
+                    let active = cur_track == &entry.id;
+                    let expr = format_play_bgm_action(&entry.id);
+                    let lbl = entry.id.clone();
+                    let chip = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                padding: UiRect::axes(px(5), px(2)),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(3)),
+                            }
+                            BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                            BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                            QuickOnClickExprChip({expr})
+                            EntityCursor::System(SystemCursorIcon::Pointer)
+                            on(on_quick_on_click_chip_press)
+                            Children [
+                                Text({lbl})
+                                TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(9.5) }
+                                TextColor({colors::TEXT_PRIMARY})
+                                Pickable::IGNORE
+                            ]
+                        })
+                        .id();
+                    commands.entity(bgm_wrap).add_child(chip);
+                }
+                commands.entity(oc_card).add_child(bgm_wrap);
+            }
+            ParsedUiClickAction::SetState { var, value } => {
+                let var_row = spawn_single_field_row(
+                    commands,
+                    "State Var",
+                    UiFieldKind::OnClickStateVar,
+                    var.clone(),
+                );
+                let val_row = spawn_single_field_row(
+                    commands,
+                    "State Value",
+                    UiFieldKind::OnClickStateVal,
+                    value.clone(),
+                );
+                commands.entity(oc_card).add_children(&[var_row, val_row]);
+                if !state.model.outline.state_vars.is_empty() {
+                    let sv_wrap = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                flex_wrap: FlexWrap::Wrap,
+                                column_gap: px(4),
+                                row_gap: px(4),
+                            }
+                        })
+                        .id();
+                    for sv in &state.model.outline.state_vars {
+                        let active = var == &sv.name;
+                        let expr = format!("{} = {}", sv.name, value);
+                        let lbl = sv.name.clone();
+                        let chip = commands
+                            .spawn_scene(bsn! {
+                                Node {
+                                    padding: UiRect::axes(px(5), px(2)),
+                                    border: UiRect::all(px(1)),
+                                    border_radius: BorderRadius::all(px(3)),
+                                }
+                                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                                QuickOnClickExprChip({expr})
+                                EntityCursor::System(SystemCursorIcon::Pointer)
+                                on(on_quick_on_click_chip_press)
+                                Children [
+                                    Text({lbl})
+                                    TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(9.5) }
+                                    TextColor({colors::TEXT_PRIMARY})
+                                    Pickable::IGNORE
+                                ]
+                            })
+                            .id();
+                        commands.entity(sv_wrap).add_child(chip);
+                    }
+                    commands.entity(oc_card).add_child(sv_wrap);
+                }
+                let qv_wrap = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            flex_wrap: FlexWrap::Wrap,
+                            column_gap: px(4),
+                            row_gap: px(4),
+                        }
+                    })
+                    .id();
+                for (lbl, v_expr) in [
+                    ("Clear (\"\")", "\"\""),
+                    ("true", "true"),
+                    ("false", "false"),
+                    ("0", "0"),
+                    ("1", "1"),
+                ] {
+                    let active = value.trim() == v_expr;
+                    let expr = format!("{var} = {v_expr}");
+                    let chip = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                padding: UiRect::axes(px(5), px(2)),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(3)),
+                            }
+                            BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                            BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                            QuickOnClickExprChip({expr})
+                            EntityCursor::System(SystemCursorIcon::Pointer)
+                            on(on_quick_on_click_chip_press)
+                            Children [
+                                Text({lbl})
+                                TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(9.5) }
+                                TextColor({colors::TEXT_MUTED})
+                                Pickable::IGNORE
+                            ]
+                        })
+                        .id();
+                    commands.entity(qv_wrap).add_child(chip);
+                }
+                commands.entity(oc_card).add_child(qv_wrap);
             }
             ParsedUiClickAction::Save(slot) | ParsedUiClickAction::Load(slot) => {
                 let is_save = matches!(parsed_action, ParsedUiClickAction::Save(_));
@@ -5043,7 +5517,7 @@ fn spawn_button_action_section(
                     .id();
                 for s in ["\"slot_1\"", "\"slot_2\"", "\"slot_3\"", "\"quick\""] {
                     let active = slot == s;
-                    let expr = format!("{fn_name}({s})");
+                    let expr = format!("{fn_name}({s}); ()");
                     let chip = commands
                         .spawn_scene(bsn! {
                             Node {
@@ -5331,6 +5805,87 @@ mod tests {
 
         hiraku_engine::validate_configured_story_project(&assets, "settings.hson", "startup.hks")
             .expect("all ON_CHANGE_PRESETS must pass engine validation");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn on_click_presets_and_custom_extra_gallery_pass_engine_validation() {
+        // Verify structured parsing roundtrips for new action kinds
+        assert_eq!(
+            parse_ui_click_action("close(\"extra\")"),
+            ParsedUiClickAction::Close("\"extra\"".into())
+        );
+        assert_eq!(
+            parse_ui_click_action("audio.playBgm(\"bgm/theme\"); ()"),
+            ParsedUiClickAction::PlayBgm("bgm/theme".into())
+        );
+        assert_eq!(
+            parse_ui_click_action("audio.stopBgm(); ()"),
+            ParsedUiClickAction::StopBgm
+        );
+        assert_eq!(
+            parse_ui_click_action("viewing = \"cg/end_1\""),
+            ParsedUiClickAction::SetState {
+                var: "viewing".into(),
+                value: "\"cg/end_1\"".into()
+            }
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_ui_extra_gallery_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = crate::model::workspace::scaffold_new_project(&tmp, "ExtraGallery", (1280, 720))
+            .expect("scaffold project");
+        let assets = ws.join("project");
+        std::fs::create_dir_all(assets.join("ui")).unwrap();
+
+        // Custom ui/extra.hks exercising global var viewing, profile.read<Bool>, .visible, .enabled,
+        // Set State, Play BGM, Stop BGM, Save, Load, Auto, Skip, Hide UI, Voice, Exit, Close!
+        let extra_hks = r#"global var viewing: String = ""
+
+global fn view(close: Fn() -> Unit) -> UiNode {
+    canvas {
+        column {
+            button { text("CG 1") }.size(.abs(200, 60)).visible(profile.read<Bool>("cg_01") ?: false).enabled(profile.read<Bool>("cg_01") ?: false).onClick { viewing = "bg/default" }
+            button { text("Close CG") }.size(.abs(200, 60)).visible(viewing != "").onClick { viewing = "" }
+            button { text("Play BGM") }.size(.abs(200, 60)).onClick { audio.playBgm("theme"); () }
+            button { text("Stop BGM") }.size(.abs(200, 60)).onClick { audio.stopBgm(); () }
+            button { text("Save") }.size(.abs(200, 60)).onClick { storage.save("slot_1"); () }
+            button { text("Load") }.size(.abs(200, 60)).onClick { storage.load("slot_1"); () }
+            button { text("Auto") }.size(.abs(200, 60)).onClick { preferences.setAutoDialogue(!dialogue.autoEnabled); () }
+            button { text("Skip") }.size(.abs(200, 60)).onClick { preferences.setFastForward(!dialogue.fastForwardEnabled); () }
+            button { text("Hide") }.size(.abs(200, 60)).onClick { story.hideInterface(); () }
+            button { text("Voice") }.size(.abs(200, 60)).onClick { audio.playVoice(dialogue.voice); () }
+            button { text("Exit") }.size(.abs(200, 60)).onClick { exit(); () }
+            button { text("Back") }.size(.abs(200, 60)).onClick { close() }
+        }
+    }.onBack { close() }
+}
+"#;
+        let title_hks = r#"global fn view(close: Fn(String) -> Unit) -> UiNode {
+    canvas {
+        column {
+            text("CLEARED").visible(profile.read<Bool>("end_true") ?: false)
+            button { text("Start") }.size(.abs(200, 60)).onClick { close("newGame") }
+            button { text("Extra Direct") }.size(.abs(200, 60)).onClick { ui.open(@root.ui.extra.view) }
+            button { text("Extra Via Close") }.size(.abs(200, 60)).onClick { close("extra") }
+        }
+    }
+}
+"#;
+        std::fs::write(assets.join("ui/extra.hks"), extra_hks).unwrap();
+        std::fs::write(assets.join("ui/title.hks"), title_hks).unwrap();
+        std::fs::write(
+            assets.join("startup.hks"),
+            "let action = ui.open(@root.ui.title.view)\nif action == \"extra\" {\n    ui.open(@root.ui.extra.view)\n}\n\"Narrator\": \"ok\"\n",
+        )
+        .unwrap();
+
+        hiraku_engine::validate_configured_story_project(&assets, "settings.hson", "startup.hks")
+            .expect("custom Extra gallery + Title wiring + all onClick presets must pass engine validation");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

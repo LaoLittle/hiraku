@@ -2338,6 +2338,7 @@ fn preset_icon(preset: NewCommandPreset) -> Icon {
         NewCommandPreset::Video => Icon::Film,
         NewCommandPreset::Movie => Icon::MonitorPlay,
         NewCommandPreset::Camera => Icon::Crosshair,
+        NewCommandPreset::PostProcess => Icon::Sparkles,
         NewCommandPreset::Audio | NewCommandPreset::Sfx | NewCommandPreset::Voice => Icon::Music,
         NewCommandPreset::StopAudio => Icon::X,
         NewCommandPreset::AudioVolume => Icon::SlidersHorizontal,
@@ -2354,7 +2355,9 @@ fn preset_icon(preset: NewCommandPreset) -> Icon {
         NewCommandPreset::BindUi => Icon::LayoutPanelTop,
         NewCommandPreset::OpenUi => Icon::ExternalLink,
         NewCommandPreset::PrinterHide | NewCommandPreset::PrinterClear => Icon::LayoutPanelTop,
-        NewCommandPreset::Variable | NewCommandPreset::Assign => Icon::SlidersHorizontal,
+        NewCommandPreset::Variable
+        | NewCommandPreset::GlobalVariable
+        | NewCommandPreset::Assign => Icon::SlidersHorizontal,
         NewCommandPreset::ProfileWrite => Icon::Save,
         NewCommandPreset::StorageSuspend => Icon::Package,
         NewCommandPreset::ActionCall => Icon::Sparkles,

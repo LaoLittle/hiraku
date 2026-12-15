@@ -2066,6 +2066,20 @@ mod settings_actions {
         Ok(context.insert_effect(UiEffect::StopVoice))
     }
 
+    #[hks(name = "playBgm")]
+    fn play_bgm(context: &mut UiVmContext, name: String, volume: Option<f64>) -> Result<UiEffectHandle, NativeError> {
+        if name.trim().is_empty() {
+            return Err(NativeError::message("music track name must not be empty"));
+        }
+        let volume = crate::script::ui_vm::audio::gain(volume.unwrap_or(1.0))?;
+        Ok(context.insert_effect(UiEffect::PlayBgm { name, volume }))
+    }
+
+    #[hks(name = "stopBgm")]
+    fn stop_bgm(context: &mut UiVmContext) -> Result<UiEffectHandle, NativeError> {
+        Ok(context.insert_effect(UiEffect::StopBgm))
+    }
+
     #[hks(name = "stopSfx")]
     fn stop_sfx(context: &mut UiVmContext, channel: String) -> Result<UiEffectHandle, NativeError> {
         if channel.trim().is_empty() {
