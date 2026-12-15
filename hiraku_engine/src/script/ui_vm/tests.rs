@@ -301,3 +301,69 @@ global fn main(close: Fn() -> Unit) -> UiNode {
     };
     assert_eq!(hiraku_text::parse(&text.text).unwrap().text, "Page 3");
 }
+
+#[test]
+fn centered_column_propagates_horizontal_centering_to_unsized_choice_options() {
+    let mut choice_model = BTreeMap::new();
+    choice_model.insert("prompt".into(), crate::state::StoredValue::String("Pick one".into()));
+    choice_model.insert(
+        "options".into(),
+        crate::state::StoredValue::Array(vec![
+            crate::state::StoredValue::String("Option A".into()),
+            crate::state::StoredValue::String("Option B".into()),
+        ]),
+    );
+    let mut story = BTreeMap::new();
+    story.insert("choice".into(), crate::state::StoredValue::Map(choice_model));
+    let ctx = UiContext::new(story);
+
+    let centered_src = r#"
+canvas {
+    column {
+        choiceOptions { index: Int, label: String ->
+            button(index) { text(label) }.size(.abs(720, 72))
+        }.gap(18)
+    }.gap(28).size(.rel(100, 100)).centered()
+}
+"#;
+    let screen = evaluate_ui_component_named(
+        "memory://choice_centered.hks",
+        centered_src,
+        ctx.clone(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+    )
+    .expect("centered choice screen evaluates");
+    let ScreenNode::Column(outer) = &screen.children[0] else {
+        panic!("expected outer column");
+    };
+    let ScreenNode::Column(choice_col) = &outer.children[0] else {
+        panic!("expected choiceOptions column");
+    };
+    assert_eq!(choice_col.align_items.as_deref(), Some("center"));
+
+    let uncentered_src = r#"
+canvas {
+    column {
+        choiceOptions { index: Int, label: String ->
+            button(index) { text(label) }
+        }.gap(18)
+    }.size(.abs(960, 520))
+}
+"#;
+    let uncentered_screen = evaluate_ui_component_named(
+        "memory://choice_stretch.hks",
+        uncentered_src,
+        ctx,
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+    )
+    .expect("uncentered choice screen evaluates");
+    let ScreenNode::Column(outer2) = &uncentered_screen.children[0] else {
+        panic!("expected outer column");
+    };
+    let ScreenNode::Column(choice_col2) = &outer2.children[0] else {
+        panic!("expected choiceOptions column");
+    };
+    assert_eq!(choice_col2.align_items.as_deref(), Some("stretch"));
+}

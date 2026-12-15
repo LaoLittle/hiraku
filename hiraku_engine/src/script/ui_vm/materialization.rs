@@ -817,10 +817,30 @@ fn materialize_node(
         UiDraftKind::Column | UiDraftKind::Row => {
             let row = matches!(draft.kind, UiDraftKind::Row);
             let child_handles = closure_children(draft.content, program, registry, context)?;
-            let children = child_handles
+            let mut children = child_handles
                 .into_iter()
                 .map(|child| materialize_node(child, program, registry, context, textures))
                 .collect::<Result<Vec<_>, _>>()?;
+            if !row && draft.centered {
+                // `ScreenNode::Column` defaults to 100% width in Bevy UI, so an unpositioned,
+                // auto-width child column (such as `choiceOptions { ... }.gap(18)`) would span
+                // the full parent width and left-align fixed-width children under `stretch`.
+                // Propagate horizontal centering to bare flow-child columns inside `.centered()`.
+                for child in &mut children {
+                    if let ScreenNode::Column(inner) = child
+                        && inner.layout.width.is_none()
+                        && inner.layout.width_percent.is_none()
+                        && inner.layout.left.is_none()
+                        && inner.layout.left_percent.is_none()
+                        && inner.layout.right.is_none()
+                        && inner.layout.right_percent.is_none()
+                        && inner.background.is_none()
+                        && inner.border.is_none()
+                    {
+                        inner.align_items = Some("center".into());
+                    }
+                }
+            }
             let container = ContainerNode {
                 gap: draft.gap,
                 padding: draft.padding,

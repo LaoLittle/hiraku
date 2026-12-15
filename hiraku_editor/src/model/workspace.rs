@@ -1200,7 +1200,7 @@ fn default_choice_ui_hks(canvas_size: (u32, u32)) -> String {
                          button(index) {{ text(label).fontSize({option_size}).color(0.96, 0.97, 0.99, 1.0) }}\n\
                              .size(.abs({btn_w}, {btn_h}))\n\
                              .surface(0.14, 0.16, 0.21, 0.95)\n\
-                     }}.gap({gap})\n\
+                     }}.gap({gap}).centered()\n\
                  }}.gap({outer_gap}).size(.rel(100, 100)).centered()\n\
              }}.overlay(0, 0, 0, 0.48)\n\
          }}\n"
@@ -1329,5 +1329,22 @@ mod tests {
             "startup.hks",
         )
         .expect("silent standby project must pass hiraku_engine validation");
+    }
+
+    #[test]
+    fn choice_scaffolds_and_templates_explicitly_center_choice_options() {
+        let scaffold = default_choice_ui_hks((1920, 1080));
+        assert!(
+            scaffold.contains("}.gap(18).centered()"),
+            "default_choice_ui_hks should center choiceOptions:\n{scaffold}"
+        );
+        let template = crate::model::ui_document::ui_screen_template(
+            crate::model::ui_document::UiScreenTemplate::Choice,
+            (1920, 1080),
+        );
+        assert!(
+            template.contains("}.gap(20).centered()"),
+            "UiScreenTemplate::Choice should center choiceOptions:\n{template}"
+        );
     }
 }

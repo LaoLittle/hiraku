@@ -3198,7 +3198,7 @@ pub fn insert_widget_into_container(
         }
         UiInsertWidgetKind::ChoiceOptions => {
             format!(
-                "{indent}choiceOptions {{ index: Int, label: String ->\n{indent}    button(index) {{ text(label).fontSize(32).color(1, 1, 1, 1) }}.size(.abs(720, 80)).overlay(0.14, 0.16, 0.22, 0.90)\n{indent}}}.gap(16)\n"
+                "{indent}choiceOptions {{ index: Int, label: String ->\n{indent}    button(index) {{ text(label).fontSize(32).color(1, 1, 1, 1) }}.size(.abs(720, 80)).overlay(0.14, 0.16, 0.22, 0.90)\n{indent}}}.gap(16).centered()\n"
             )
         }
         UiInsertWidgetKind::IfBlock => {
@@ -3373,7 +3373,7 @@ pub fn ui_screen_template(template: UiScreenTemplate, canvas_size: (u32, u32)) -
              \x20               button(index) {{\n\
              \x20                   text(label).fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
              \x20               }}.size(.abs({}, {})).overlay(0.12, 0.14, 0.20, 0.90)\n\
-             \x20           }}.gap({})\n\
+             \x20           }}.gap({}).centered()\n\
              \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
              \x20   }}.overlay(0.0, 0.0, 0.0, 0.52)\n\
              }}\n",
