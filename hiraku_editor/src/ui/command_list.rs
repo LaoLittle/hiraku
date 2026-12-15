@@ -52,6 +52,18 @@ pub struct CommandListScrollArea;
 pub struct CommandListBody;
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct StoryCodePane;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct StoryCodeEditorInput;
+
+#[derive(Component, Default, Clone, Copy)]
+struct StoryCodeErrorBanner;
+
+#[derive(Component, Default, Clone, Copy)]
+struct StoryCodeErrorText;
+
+#[derive(Component, Default, Clone, Copy)]
 struct CommandDropIndicator;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -265,6 +277,11 @@ struct CommandListSyncState {
     last_effective_decl_expanded: bool,
     last_expand_all_ifs: bool,
     last_selected_graph_node: Option<String>,
+    last_view_mode: ScriptViewMode,
+    pending_code_seed: bool,
+    last_code_view_mode: ScriptViewMode,
+    last_code_seeded_tab: Option<String>,
+    last_code_content_revision: u64,
     cached_metrics_valid: bool,
     cached_metrics_revision: u64,
     cached_metrics_decl_expanded: bool,
@@ -313,6 +330,7 @@ impl Plugin for CommandListPlugin {
                     handle_command_picker_scroll,
                     update_command_list_drag,
                     rebuild_command_list_on_change,
+                    sync_story_code_editor,
                     sync_active_tab_scroll,
                     cull_offscreen_command_rows,
                     update_command_seam_add_overlay,
@@ -471,6 +489,74 @@ pub fn command_list_panel_scene() -> impl Scene {
                         row_gap: px(2),
                     }
                     CommandListBody
+                ]
+                --
+                // Persistent Raw `.hks` Code Editor View (hidden unless `ScriptViewMode::Code`)
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    right: px(0),
+                    top: px(0),
+                    bottom: px(0),
+                    min_width: px(0),
+                    min_height: px(0),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(px(6)),
+                    row_gap: px(6),
+                    overflow: Overflow::clip(),
+                }
+                StoryCodePane
+                BackgroundColor({colors::WORKSPACE_BG})
+                Children [
+                    Node {
+                        width: percent(100),
+                        flex_shrink: 0.0,
+                        display: Display::None,
+                        padding: UiRect::all(px(6)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    StoryCodeErrorBanner
+                    BackgroundColor({Color::srgba(0.45, 0.12, 0.12, 0.5)})
+                    BorderColor::all(colors::ERROR_RED)
+                    Children [
+                        Text("")
+                        StoryCodeErrorText
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(11.5),
+                        }
+                        TextColor({colors::ERROR_RED})
+                    ]
+                    --
+                    @FeathersTextInputContainer
+                    Node {
+                        width: percent(100),
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        min_height: px(0),
+                        align_items: AlignItems::FlexStart,
+                        padding: UiRect::all(px(8)),
+                    }
+                    Children [
+                        @FeathersTextInput
+                        Node {
+                            width: percent(100),
+                            height: percent(100),
+                        }
+                        EditableText {
+                            cursor_width: 0.3,
+                            visible_lines: None,
+                            allow_newlines: true,
+                        }
+                        StoryCodeEditorInput
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(12.0),
+                        }
+                        on(on_story_code_changed)
+                    ]
                 ]
                 --
                 // Live horizontal drop insertion indicator line (visible during row drag)
@@ -639,16 +725,74 @@ fn on_new_script_clicked(
     create_modal.open_for_script(suggested, None);
 }
 
-fn on_toggle_view_mode(_: On<Activate>, mut project: ResMut<EditorProject>) {
+fn on_toggle_view_mode(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut sync: ResMut<CommandListSyncState>,
+) {
     project.script_view_mode = match project.script_view_mode {
         ScriptViewMode::Commands => ScriptViewMode::Code,
         ScriptViewMode::Code => ScriptViewMode::Commands,
     };
+    if project.script_view_mode == ScriptViewMode::Code {
+        sync.pending_code_seed = true;
+    } else if let Some(path) = project.active_tab.clone()
+        && let Some(doc) = project.documents.get_mut(&path)
+    {
+        doc.ensure_parsed();
+    }
     project.bump();
 }
 
-fn on_format_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
+fn on_format_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut sync: ResMut<CommandListSyncState>,
+) {
     project.format_active_script();
+    if project.script_view_mode == ScriptViewMode::Code {
+        sync.pending_code_seed = true;
+    }
+}
+
+fn apply_story_code_edit(
+    project: &mut EditorProject,
+    sync: &mut CommandListSyncState,
+    new_src: String,
+) -> bool {
+    let Some(path) = project.active_tab.clone() else {
+        return false;
+    };
+    if project
+        .documents
+        .get(&path)
+        .is_some_and(|d| d.source != new_src)
+    {
+        project.replace_active_source(new_src);
+        sync.last_code_seeded_tab = Some(path);
+        sync.last_code_content_revision = project.content_revision;
+        return true;
+    }
+    false
+}
+
+fn on_story_code_changed(
+    change: On<TextEditChange>,
+    focus: Res<InputFocus>,
+    q_input: Query<&EditableText, With<StoryCodeEditorInput>>,
+    mut project: ResMut<EditorProject>,
+    mut sync: ResMut<CommandListSyncState>,
+) {
+    if project.script_view_mode != ScriptViewMode::Code
+        || sync.pending_code_seed
+        || focus.get() != Some(change.event_target())
+    {
+        return;
+    }
+    let Ok(editable) = q_input.get(change.event_target()) else {
+        return;
+    };
+    apply_story_code_edit(&mut project, &mut sync, editable.value().to_string());
 }
 
 fn on_tab_press(
@@ -2834,6 +2978,9 @@ fn handle_command_list_scroll(
     q_body: Query<&ComputedNode, (With<CommandListBody>, Without<CommandListScrollArea>)>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    if project.script_view_mode == ScriptViewMode::Code {
+        return;
+    }
     let Ok((scroll_entity, scroll_computed, mut scroll_pos)) = scroll_areas.single_mut() else {
         return;
     };
@@ -3054,6 +3201,7 @@ fn rebuild_command_list_on_change(
         && sync.last_declarations_expanded == sync.declarations_expanded
         && sync.last_expand_all_ifs == project.expand_all_if_blocks
         && sync.last_selected_graph_node == project.selected_graph_node
+        && sync.last_view_mode == project.script_view_mode
     {
         return;
     }
@@ -3071,6 +3219,7 @@ fn rebuild_command_list_on_change(
         && sync.last_effective_decl_expanded == eff_decl_expanded
         && sync.last_expand_all_ifs == project.expand_all_if_blocks
         && sync.last_selected_graph_node == project.selected_graph_node
+        && sync.last_view_mode == ScriptViewMode::Commands
         && project.script_view_mode == ScriptViewMode::Commands
         && project.search_query.trim().is_empty()
         && project.active_doc().is_some();
@@ -3085,6 +3234,7 @@ fn rebuild_command_list_on_change(
     sync.last_effective_decl_expanded = eff_decl_expanded;
     sync.last_expand_all_ifs = project.expand_all_if_blocks;
     sync.last_selected_graph_node = project.selected_graph_node.clone();
+    sync.last_view_mode = project.script_view_mode;
     redraw.write(RequestRedraw);
 
     // Fast path: when only command selection or the active playing line changed, update
@@ -3302,7 +3452,11 @@ fn rebuild_command_list_on_change(
         }
     }
 
-    // 2. Rebuild Command List or Raw Code body
+    // 2. Rebuild Command List body (Raw Code mode uses the persistent `StoryCodePane`
+    //    managed by `sync_story_code_editor`, so editing never despawns or blurs the input).
+    if project.script_view_mode == ScriptViewMode::Code {
+        return;
+    }
     commands.entity(body_entity).despawn_children();
     let Some(doc) = project.active_doc() else {
         let empty = commands
@@ -3661,81 +3815,125 @@ fn rebuild_command_list_on_change(
             commands.entity(body_entity).add_child(add_bar);
         }
         ScriptViewMode::Code => {
-            let all_lines: Vec<&str> = doc.source.lines().collect();
-            let total = all_lines.len();
-            let first_visible = first_visible.min(total);
-            let last_visible = last_visible.min(total);
-
-            if first_visible > 0 {
-                let spacer = commands
-                    .spawn((
-                        Node {
-                            width: percent(100),
-                            height: px(
-                                ((first_visible as f32) * CODE_ROW_PITCH - CMD_ROW_GAP).max(0.0),
-                            ),
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                        Pickable::IGNORE,
-                    ))
-                    .id();
-                commands.entity(body_entity).add_child(spacer);
-            }
-
-            for idx in first_visible..last_visible {
-                let line_num = format!("{:>4}", idx + 1);
-                let line_text = all_lines[idx].to_string();
-                let row = commands
-                    .spawn_scene(bsn! {
-                        Node {
-                            width: percent(100),
-                            height: px(CODE_ROW_HEIGHT),
-                            flex_shrink: 0.0,
-                            display: Display::Flex,
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            column_gap: px(8),
-                            padding: UiRect::horizontal(px(4)),
-                            overflow: Overflow::clip(),
-                        }
-                        Children [
-                            Text({line_num})
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::MONO),
-                                font_size: FontSize::Px(12.0),
-                            }
-                            TextColor({colors::TEXT_MUTED})
-                            --
-                            Text({line_text})
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::MONO),
-                                font_size: FontSize::Px(12.0),
-                            }
-                            TextColor({colors::TEXT_PRIMARY})
-                            TextLayout { linebreak: LineBreak::NoWrap }
-                        ]
-                    })
-                    .id();
-                commands.entity(body_entity).add_child(row);
-            }
-
-            if last_visible < total {
-                let spacer = commands
-                    .spawn((
-                        Node {
-                            width: percent(100),
-                            height: px(((total - last_visible) as f32) * CODE_ROW_PITCH),
-                            flex_shrink: 0.0,
-                            ..default()
-                        },
-                        Pickable::IGNORE,
-                    ))
-                    .id();
-                commands.entity(body_entity).add_child(spacer);
-            }
+            // Handled by persistent `StoryCodePane` / `sync_story_code_editor`.
         }
     }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_story_code_editor(
+    project: Res<EditorProject>,
+    mut sync: ResMut<CommandListSyncState>,
+    mut focus: ResMut<InputFocus>,
+    mut q_scroll_area: Query<
+        &mut Node,
+        (
+            With<CommandListScrollArea>,
+            Without<StoryCodePane>,
+            Without<StoryCodeErrorBanner>,
+        ),
+    >,
+    mut q_code_pane: Query<
+        &mut Node,
+        (
+            With<StoryCodePane>,
+            Without<CommandListScrollArea>,
+            Without<StoryCodeErrorBanner>,
+        ),
+    >,
+    mut q_err_banner: Query<
+        &mut Node,
+        (
+            With<StoryCodeErrorBanner>,
+            Without<CommandListScrollArea>,
+            Without<StoryCodePane>,
+        ),
+    >,
+    mut q_err_text: Query<&mut Text, With<StoryCodeErrorText>>,
+    mut q_code_input: Query<(Entity, &mut EditableText), With<StoryCodeEditorInput>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let is_code_mode = project.script_view_mode == ScriptViewMode::Code;
+
+    if let Ok(mut scroll_node) = q_scroll_area.single_mut() {
+        let desired = if is_code_mode {
+            Display::None
+        } else {
+            Display::Flex
+        };
+        if scroll_node.display != desired {
+            scroll_node.display = desired;
+            redraw.write(RequestRedraw);
+        }
+    }
+    if let Ok(mut code_node) = q_code_pane.single_mut() {
+        let desired = if is_code_mode {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if code_node.display != desired {
+            code_node.display = desired;
+            redraw.write(RequestRedraw);
+        }
+    }
+
+    if !is_code_mode {
+        if sync.last_code_view_mode == ScriptViewMode::Code
+            && let Ok((input_entity, _)) = q_code_input.single_mut()
+            && focus.get() == Some(input_entity)
+        {
+            focus.clear();
+        }
+        sync.last_code_view_mode = project.script_view_mode;
+        return;
+    }
+
+    if let Ok(mut err_node) = q_err_banner.single_mut() {
+        let parse_err = project.active_doc().and_then(|d| d.parse_error.as_deref());
+        if let Some(err) = parse_err {
+            if err_node.display != Display::Flex {
+                err_node.display = Display::Flex;
+                redraw.write(RequestRedraw);
+            }
+            if let Ok(mut err_text) = q_err_text.single_mut() {
+                let desired = format!("Parse error: {err}");
+                if err_text.0 != desired {
+                    err_text.0 = desired;
+                    redraw.write(RequestRedraw);
+                }
+            }
+        } else if err_node.display != Display::None {
+            err_node.display = Display::None;
+            redraw.write(RequestRedraw);
+        }
+    }
+
+    let need_seed = sync.pending_code_seed
+        || sync.last_code_view_mode != ScriptViewMode::Code
+        || sync.last_code_seeded_tab != project.active_tab
+        || sync.last_code_content_revision != project.content_revision;
+
+    if need_seed && let Ok((_, mut editable)) = q_code_input.single_mut() {
+        let src = project
+            .active_doc()
+            .map(|d| d.source.as_str())
+            .unwrap_or("");
+        if sync.pending_code_seed || editable.value() != src {
+            editable.queue_edit(TextEdit::SelectAll);
+            editable.queue_edit(TextEdit::Backspace);
+            if !src.is_empty() {
+                editable.queue_edit(TextEdit::Insert(src.to_string().into()));
+            }
+            editable.queue_edit(TextEdit::LineStart(false));
+            redraw.write(RequestRedraw);
+        }
+        sync.pending_code_seed = false;
+        sync.last_code_seeded_tab = project.active_tab.clone();
+        sync.last_code_content_revision = project.content_revision;
+    }
+
+    sync.last_code_view_mode = ScriptViewMode::Code;
 }
 
 fn spawn_block_divider_row(
@@ -4240,5 +4438,109 @@ mod tests {
         assert!(last == total);
         assert!(first < last, "bottom of large script must remain visible");
         assert!(last - first >= 20);
+    }
+
+    #[test]
+    fn story_code_view_toggles_visibility_seeds_and_syncs_edits() {
+        let mut app = App::new();
+        app.insert_resource(EditorProject::load_embedded_demo())
+            .init_resource::<CommandListSyncState>()
+            .init_resource::<InputFocus>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, sync_story_code_editor);
+
+        let scroll_ent = app
+            .world_mut()
+            .spawn((Node::default(), CommandListScrollArea))
+            .id();
+        let pane_ent = app
+            .world_mut()
+            .spawn((
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+                StoryCodePane,
+            ))
+            .id();
+        let err_banner_ent = app
+            .world_mut()
+            .spawn((
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+                StoryCodeErrorBanner,
+            ))
+            .id();
+        let _err_text_ent = app
+            .world_mut()
+            .spawn((Text::default(), StoryCodeErrorText))
+            .id();
+        let input_ent = app
+            .world_mut()
+            .spawn((EditableText::default(), StoryCodeEditorInput))
+            .observe(on_story_code_changed)
+            .id();
+
+        // Initially in Commands mode: scroll area visible, code pane hidden.
+        app.update();
+        assert_eq!(app.world().get::<Node>(scroll_ent).unwrap().display, Display::Flex);
+        assert_eq!(app.world().get::<Node>(pane_ent).unwrap().display, Display::None);
+
+        // Switch to Code mode: pane becomes visible and queues initial seed edits.
+        app.world_mut().resource_mut::<EditorProject>().script_view_mode = ScriptViewMode::Code;
+        app.world_mut().resource_mut::<CommandListSyncState>().pending_code_seed = true;
+        app.update();
+        assert_eq!(app.world().get::<Node>(scroll_ent).unwrap().display, Display::None);
+        assert_eq!(app.world().get::<Node>(pane_ent).unwrap().display, Display::Flex);
+        assert!(!app.world().resource::<CommandListSyncState>().pending_code_seed);
+        assert_eq!(
+            app.world().resource::<CommandListSyncState>().last_code_seeded_tab,
+            app.world().resource::<EditorProject>().active_tab
+        );
+
+        // Simulate user editing the focused code input.
+        let edited = "\"Alice\": \"Edited from raw code.\"\n".to_string();
+        app.world_mut()
+            .resource_mut::<InputFocus>()
+            .set(input_ent, FocusCause::Navigated);
+        app.world_mut()
+            .get_mut::<EditableText>(input_ent)
+            .unwrap()
+            .editor_mut()
+            .set_text(&edited);
+        app.world_mut().resource_scope(|world, mut project: Mut<EditorProject>| {
+            let mut sync = world.resource_mut::<CommandListSyncState>();
+            assert!(apply_story_code_edit(&mut project, &mut sync, edited.clone()));
+        });
+        // Subsequent sync must NOT clobber focus or re-seed after self-edit.
+        app.update();
+        assert_eq!(app.world().resource::<InputFocus>().get(), Some(input_ent));
+
+        // Active doc is immediately updated, marked dirty, and parsed for Command List.
+        {
+            let project = app.world().resource::<EditorProject>();
+            let doc = project.active_doc().unwrap();
+            assert_eq!(doc.source, edited);
+            assert!(doc.dirty);
+            assert!(doc.parsed);
+            assert!(doc.parse_error.is_none());
+            assert_eq!(doc.commands.len(), 1);
+        }
+
+        // Format Script marks pending_code_seed so Code view re-seeds cleanly.
+        app.world_mut().resource_mut::<EditorProject>().format_active_script();
+        app.world_mut().resource_mut::<CommandListSyncState>().pending_code_seed = true;
+        app.update();
+        assert!(!app.world().resource::<CommandListSyncState>().pending_code_seed);
+        assert_eq!(app.world().get::<Node>(err_banner_ent).unwrap().display, Display::None);
+
+        // Switching back to Commands mode restores scroll area, hides code pane, and clears focus.
+        app.world_mut().resource_mut::<EditorProject>().script_view_mode = ScriptViewMode::Commands;
+        app.update();
+        assert_eq!(app.world().get::<Node>(scroll_ent).unwrap().display, Display::Flex);
+        assert_eq!(app.world().get::<Node>(pane_ent).unwrap().display, Display::None);
+        assert_eq!(app.world().resource::<InputFocus>().get(), None);
     }
 }
