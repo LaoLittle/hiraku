@@ -4502,12 +4502,7 @@ fn spawn_modifiers_section(
                 ("H -> History", "(\"KeyH\") { ui.open(.history) }"),
             ],
             "onHoverChange" => &[("No-op", "{ h: Bool -> () }")],
-            "onChange" => &[
-                ("BGM Vol", "{ v: Float -> audio.setBgmVolume(v) }"),
-                ("SFX Vol", "{ v: Float -> audio.setSfxVolume(v) }"),
-                ("Bool", "{ v: Bool -> () }"),
-                ("String", "{ v: String -> () }"),
-            ],
+            "onChange" => ON_CHANGE_PRESETS,
             "onCommit" => &[
                 ("Float", "{ v: Float -> () }"),
                 ("String", "{ v: String -> () }"),
@@ -5269,5 +5264,74 @@ fn mock_preview_text(literal: Option<&str>, raw: Option<&str>) -> String {
         format!("{{{expr}}}")
     } else {
         "Text".to_string()
+    }
+}
+
+const ON_CHANGE_PRESETS: &[(&str, &str)] = &[
+    (
+        "Master Vol",
+        "{ v: Float -> preferences.setMasterVolume(v); () }",
+    ),
+    ("BGM Vol", "{ v: Float -> audio.setBgmVolume(v); () }"),
+    ("SFX Vol", "{ v: Float -> audio.setSfxVolume(v); () }"),
+    ("Voice Vol", "{ v: Float -> audio.setVoiceVolume(v); () }"),
+    (
+        "Auto Delay",
+        "{ v: Float -> preferences.setAutoDelay(v); () }",
+    ),
+    (
+        "Fullscreen",
+        "{ v: Bool -> preferences.setFullscreen(v); () }",
+    ),
+    ("Bool", "{ v: Bool -> () }"),
+    ("String", "{ v: String -> () }"),
+];
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_change_presets_pass_engine_ui_type_validation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_ui_onchange_presets_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ws = crate::model::workspace::scaffold_new_project(&tmp, "PresetTest", (1280, 720))
+            .expect("scaffold project");
+        let assets = ws.join("project");
+
+        let mut widgets = String::new();
+        for (_label, handler) in ON_CHANGE_PRESETS {
+            if handler.contains("v: Bool") {
+                widgets.push_str(&format!(
+                    "        checkbox(false).size(.abs(36, 36)).onChange {handler}\n"
+                ));
+            } else if handler.contains("v: String") {
+                widgets.push_str(&format!(
+                    "        textInput(\"\").size(.abs(240, 40)).onChange {handler}\n"
+                ));
+            } else {
+                widgets.push_str(&format!(
+                    "        slider(0.5, 0.0, 1.0).size(.abs(240, 32)).onChange {handler}\n"
+                ));
+            }
+        }
+        let settings_hks = format!(
+            "global fn view(close: Fn() -> Unit) -> UiNode {{\n    canvas {{\n{widgets}    }}.onBack {{ close() }}\n}}\n"
+        );
+        std::fs::create_dir_all(assets.join("ui")).unwrap();
+        std::fs::write(assets.join("ui/settings.hks"), settings_hks).unwrap();
+        std::fs::write(
+            assets.join("startup.hks"),
+            "ui.open(.settings)\n\"Narrator\": \"ok\"\n",
+        )
+        .unwrap();
+
+        hiraku_engine::validate_configured_story_project(&assets, "settings.hson", "startup.hks")
+            .expect("all ON_CHANGE_PRESETS must pass engine validation");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
