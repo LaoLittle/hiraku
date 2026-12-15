@@ -14,6 +14,10 @@ pub const MAGIC: [u8; 4] = *b"HDP\0";
 pub const FORMAT_VERSION: u16 = 2;
 pub const HEADER_SIZE: usize = size_of::<WireVolumeHeader>();
 pub const FILE_FLAG_BOOTSTRAP: u32 = 1 << 0;
+/// Marks a small file packed as a byte slice inside a shared solid chunk.
+/// When set: `chunk_start` is the shared chunk index in `PackageIndex.chunks`,
+/// and `chunk_count` stores the byte offset within that decoded chunk.
+pub const FILE_FLAG_SOLID: u32 = 1 << 1;
 pub const HEADER_FLAG_ENCRYPTED: u32 = 1 << 0;
 
 pub(crate) const WIRE_CHUNK_SIZE: usize = size_of::<WireChunkDescriptor>();
@@ -80,6 +84,16 @@ impl FileEntry {
     pub fn is_bootstrap(&self) -> bool {
         (self.flags & FILE_FLAG_BOOTSTRAP) != 0
     }
+
+    /// Returns `true` when this file is packed as a slice inside a shared solid chunk.
+    pub fn is_solid(&self) -> bool {
+        (self.flags & FILE_FLAG_SOLID) != 0
+    }
+
+    /// Returns the byte offset inside the shared solid chunk when `is_solid()` is `true`.
+    pub fn solid_offset(&self) -> Option<u32> {
+        self.is_solid().then_some(self.chunk_count)
+    }
 }
 
 /// Flat, memory-compact HDP v2 index: all chunk descriptors live in a single contiguous `Vec`
@@ -94,11 +108,15 @@ pub struct PackageIndex {
 }
 
 impl PackageIndex {
-    /// Returns the slice of chunks belonging to `entry`.
+    /// Returns the slice of chunks backing `entry` (1 shared chunk for solid-packed small files).
     pub fn file_chunks(&self, entry: &FileEntry) -> &[ChunkDescriptor] {
         let start = entry.chunk_start as usize;
-        let end = start + entry.chunk_count as usize;
-        &self.chunks[start..end]
+        let len = if entry.is_solid() {
+            1
+        } else {
+            entry.chunk_count as usize
+        };
+        &self.chunks[start..start + len]
     }
 }
 
@@ -278,13 +296,27 @@ pub(crate) fn decode_index(
         let chunk_start = cursor.u32()?;
         let chunk_count = cursor.u32()?;
         let flags = cursor.u32()?;
-        let end = (chunk_start as usize)
-            .checked_add(chunk_count as usize)
-            .ok_or_else(|| HdpError::InvalidFormat("file chunk range overflow".into()))?;
-        if end > total_chunks {
-            return Err(HdpError::InvalidFormat(format!(
-                "file `{path}` chunk range exceeds chunk table"
-            )));
+        let is_solid = (flags & FILE_FLAG_SOLID) != 0;
+        if is_solid {
+            if (chunk_start as usize) >= total_chunks {
+                return Err(HdpError::InvalidFormat(format!(
+                    "solid file `{path}` chunk index exceeds chunk table"
+                )));
+            }
+            if decoded_size == 0 {
+                return Err(HdpError::InvalidFormat(format!(
+                    "empty file `{path}` cannot be marked solid"
+                )));
+            }
+        } else {
+            let end = (chunk_start as usize)
+                .checked_add(chunk_count as usize)
+                .ok_or_else(|| HdpError::InvalidFormat("file chunk range overflow".into()))?;
+            if end > total_chunks {
+                return Err(HdpError::InvalidFormat(format!(
+                    "file `{path}` chunk range exceeds chunk table"
+                )));
+            }
         }
         let entry = FileEntry {
             decoded_size,

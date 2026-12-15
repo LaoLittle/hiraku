@@ -169,6 +169,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         ..Default::default()
                     },
                     encryption,
+                    ..Default::default()
                 },
                 |path| FileOptions {
                     bootstrap: bootstrap.iter().any(|prefix| path_matches(path, prefix))
@@ -215,12 +216,17 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .into_iter()
                     .collect::<Vec<_>>()
                     .join(",");
+                let kind = if file.is_solid() {
+                    format!("solid#{}@{}", file.chunk_start, file.chunk_count)
+                } else {
+                    format!("{} chunk(s)", chunks.len())
+                };
                 println!(
-                    "{}\t{}\t{}\t{} chunk(s)\tvolume(s) {}",
+                    "{}\t{}\t{}\t{}\tvolume(s) {}",
                     path,
                     file.decoded_size,
                     stored,
-                    chunks.len(),
+                    kind,
                     volumes
                 );
             }

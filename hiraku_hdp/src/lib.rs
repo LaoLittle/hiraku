@@ -21,11 +21,12 @@ pub use codec::{CompressionMethod, CompressionOptions, EncryptionMethod};
 pub use crypto::{AEAD_TAG_SIZE, CRYPTO_SALT_SIZE, EncryptionOptions, HdpKey, KdfId};
 pub use error::HdpError;
 pub use format::{
-    ChunkDescriptor, FILE_FLAG_BOOTSTRAP, FORMAT_VERSION, FileEntry, HEADER_FLAG_ENCRYPTED,
-    HEADER_SIZE, MAGIC, PackageIndex,
+    ChunkDescriptor, FILE_FLAG_BOOTSTRAP, FILE_FLAG_SOLID, FORMAT_VERSION, FileEntry,
+    HEADER_FLAG_ENCRYPTED, HEADER_SIZE, MAGIC, PackageIndex,
 };
 pub use reader::Archive;
 pub use writer::{
-    FileOptions, PackOptions, PackageBuilder, PackageOutput, StreamPackageBuilder, WrittenPackage,
-    pack_directory, pack_directory_to, pack_directory_to_with, pack_directory_with, write_package,
+    DEFAULT_SOLID_BLOCK_SIZE, DEFAULT_SOLID_FILE_THRESHOLD, FileOptions, PackOptions,
+    PackageBuilder, PackageOutput, StreamPackageBuilder, WrittenPackage, pack_directory,
+    pack_directory_to, pack_directory_to_with, pack_directory_with, write_package,
 };

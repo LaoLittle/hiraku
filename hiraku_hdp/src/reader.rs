@@ -3,7 +3,7 @@ use std::{
     io::Read,
     ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use crate::{
@@ -12,6 +12,48 @@ use crate::{
     crypto::{CRYPTO_SALT_SIZE, decrypt_chunk, decrypt_index, derive_master_key},
     format::{HEADER_SIZE, VolumeHeader, blake3_hash, decode_header, decode_index},
 };
+
+const SOLID_CACHE_CAPACITY: usize = 8;
+
+#[derive(Default)]
+struct SolidBlockCache {
+    /// Most-recently-used solid block at the back; bounded to `SOLID_CACHE_CAPACITY`.
+    entries: Vec<(u32, Arc<[u8]>)>,
+}
+
+impl SolidBlockCache {
+    fn get(&mut self, flat_chunk_index: u32) -> Option<Arc<[u8]>> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(idx, _)| *idx == flat_chunk_index)?;
+        let entry = self.entries.remove(pos);
+        let bytes = Arc::clone(&entry.1);
+        self.entries.push(entry);
+        Some(bytes)
+    }
+
+    fn insert(&mut self, flat_chunk_index: u32, bytes: Arc<[u8]>) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(idx, _)| *idx == flat_chunk_index)
+        {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= SOLID_CACHE_CAPACITY {
+            self.entries.remove(0);
+        }
+        self.entries.push((flat_chunk_index, bytes));
+    }
+}
+
+impl fmt::Debug for SolidBlockCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SolidBlockCache")
+            .field("cached_blocks", &self.entries.len())
+            .finish()
+    }
+}
 
 #[derive(Clone)]
 struct ArchiveCrypto {
@@ -39,6 +81,7 @@ pub struct Archive {
     volumes: Vec<OnceLock<Arc<[u8]>>>,
     handles: Option<Arc<Vec<fs::File>>>,
     crypto: Option<ArchiveCrypto>,
+    solid_cache: Arc<Mutex<SolidBlockCache>>,
 }
 
 impl Archive {
@@ -130,6 +173,7 @@ impl Archive {
             index,
             handles: Some(Arc::new(handles)),
             crypto,
+            solid_cache: Arc::new(Mutex::new(SolidBlockCache::default())),
         };
         archive.validate_index()?;
         for (position, file) in archive
@@ -201,6 +245,7 @@ impl Archive {
             volumes,
             handles: None,
             crypto,
+            solid_cache: Arc::new(Mutex::new(SolidBlockCache::default())),
         };
         archive.validate_index()?;
         archive.validate_volume(0)?;
@@ -360,29 +405,28 @@ impl Archive {
             length
         };
 
-        for (path, file) in &self.index.files {
-            for chunk in self
-                .index
-                .file_chunks(file)
-                .iter()
-                .filter(|chunk| chunk.volume == position as u32)
-            {
-                if chunk.offset < header.data_offset {
-                    return Err(HdpError::InvalidFormat(format!(
-                        "chunk offset overlaps header in volume {position} for `{path}`"
-                    )));
-                }
-                let end = chunk
-                    .offset
-                    .checked_add(u64::from(chunk.stored_size))
-                    .ok_or_else(|| {
-                        HdpError::InvalidFormat(format!("chunk offset overflows for `{path}`"))
-                    })?;
-                if end > data_end {
-                    return Err(HdpError::InvalidFormat(format!(
-                        "chunk range is outside volume {position} for `{path}`"
-                    )));
-                }
+        for (chunk_idx, chunk) in self
+            .index
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, chunk)| chunk.volume == position as u32)
+        {
+            if chunk.offset < header.data_offset {
+                return Err(HdpError::InvalidFormat(format!(
+                    "chunk {chunk_idx} offset overlaps header in volume {position}"
+                )));
+            }
+            let end = chunk
+                .offset
+                .checked_add(u64::from(chunk.stored_size))
+                .ok_or_else(|| {
+                    HdpError::InvalidFormat(format!("chunk {chunk_idx} offset overflows"))
+                })?;
+            if end > data_end {
+                return Err(HdpError::InvalidFormat(format!(
+                    "chunk {chunk_idx} range is outside volume {position}"
+                )));
             }
         }
         Ok(())
@@ -390,6 +434,51 @@ impl Archive {
 
     fn validate_index(&self) -> Result<(), HdpError> {
         for (path, file) in &self.index.files {
+            if file.is_solid() {
+                let chunk = self
+                    .index
+                    .chunks
+                    .get(file.chunk_start as usize)
+                    .ok_or_else(|| {
+                        HdpError::InvalidFormat(format!(
+                            "solid file `{path}` references out-of-range chunk {}",
+                            file.chunk_start
+                        ))
+                    })?;
+                if chunk.volume >= self.index.volume_count {
+                    return Err(HdpError::InvalidFormat(format!(
+                        "solid chunk references missing volume {} for `{path}`",
+                        chunk.volume
+                    )));
+                }
+                if file.is_bootstrap() && chunk.volume != 0 {
+                    return Err(HdpError::InvalidFormat(format!(
+                        "bootstrap file `{path}` chunk is outside volume 0"
+                    )));
+                }
+                if !chunk.compression.is_supported() {
+                    return Err(HdpError::UnsupportedCompression(chunk.compression.id()));
+                }
+                if !chunk.encryption.is_supported() {
+                    return Err(HdpError::UnsupportedEncryption(chunk.encryption.id()));
+                }
+                if chunk.encryption != EncryptionMethod::NONE && self.crypto.is_none() {
+                    return Err(HdpError::MissingEncryptionKey);
+                }
+                let slice_end = u64::from(file.chunk_count)
+                    .checked_add(file.decoded_size)
+                    .ok_or_else(|| {
+                        HdpError::InvalidFormat(format!("solid slice overflows for `{path}`"))
+                    })?;
+                if slice_end > u64::from(chunk.decoded_size) {
+                    return Err(HdpError::InvalidFormat(format!(
+                        "solid slice {}..{} exceeds solid chunk size {} for `{path}`",
+                        file.chunk_count, slice_end, chunk.decoded_size
+                    )));
+                }
+                continue;
+            }
+
             let mut decoded_size = 0_u64;
             for chunk in self.index.file_chunks(file) {
                 if chunk.volume >= self.index.volume_count {
@@ -566,6 +655,21 @@ impl Archive {
             .files
             .get(path)
             .ok_or_else(|| HdpError::MissingFile(path.to_string()))?;
+        if file.is_solid() {
+            let block = self.read_solid_block(file.chunk_start, path)?;
+            let start = file.chunk_count as usize;
+            let len = usize::try_from(file.decoded_size)
+                .map_err(|_| HdpError::InvalidFormat(format!("`{path}` is too large")))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| HdpError::InvalidFormat(format!("solid slice overflow for `{path}`")))?;
+            let slice = block.get(start..end).ok_or_else(|| HdpError::CorruptChunk {
+                path: path.to_string(),
+                chunk: 0,
+            })?;
+            return Ok(slice.to_vec());
+        }
+
         let capacity = usize::try_from(file.decoded_size)
             .map_err(|_| HdpError::InvalidFormat(format!("`{path}` is too large")))?;
         let mut output = Vec::with_capacity(capacity);
@@ -599,6 +703,18 @@ impl Archive {
         }
         if range.start == range.end {
             return Ok(Vec::new());
+        }
+
+        if file.is_solid() {
+            let block = self.read_solid_block(file.chunk_start, path)?;
+            let base = file.chunk_count as usize;
+            let start = base + range.start as usize;
+            let end = base + range.end as usize;
+            let slice = block.get(start..end).ok_or_else(|| HdpError::CorruptChunk {
+                path: path.to_string(),
+                chunk: 0,
+            })?;
+            return Ok(slice.to_vec());
         }
 
         let want_len = usize::try_from(range.end - range.start)
@@ -638,6 +754,35 @@ impl Archive {
             )));
         }
         Ok(output)
+    }
+
+    fn read_solid_block(&self, flat_chunk_index: u32, path: &str) -> Result<Arc<[u8]>, HdpError> {
+        {
+            let mut cache = self
+                .solid_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(hit) = cache.get(flat_chunk_index) {
+                return Ok(hit);
+            }
+        }
+        let chunk = self
+            .index
+            .chunks
+            .get(flat_chunk_index as usize)
+            .ok_or_else(|| HdpError::CorruptChunk {
+                path: path.to_string(),
+                chunk: 0,
+            })?;
+        let mut decoded = Vec::with_capacity(chunk.decoded_size as usize);
+        self.decode_chunk(0, flat_chunk_index, chunk, path, &mut decoded)?;
+        let shared: Arc<[u8]> = Arc::from(decoded);
+        let mut cache = self
+            .solid_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert(flat_chunk_index, Arc::clone(&shared));
+        Ok(shared)
     }
 
     fn decode_chunk(
