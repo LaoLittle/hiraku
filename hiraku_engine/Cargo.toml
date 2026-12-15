@@ -31,7 +31,8 @@ serde.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 time.workspace = true
-blake3 = "1"
+blake3.workspace = true
+foldhash.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bevy = { workspace = true, features = ["system_font_discovery"] }

@@ -4,7 +4,7 @@ use hiraku_tools::{
 };
 use std::path::PathBuf;
 
-const HELP: &str = "hiraku-tools pack SOURCE OUTPUT [--uastc|--no-uastc] [--cache-dir DIR|--no-cache] [--volume-size BYTES] [--chunk-size BYTES] [--compression zstd|none] [--compression-level N]\nUASTC support is enabled by default (pass --uastc to encode referenced textures). UASTC cache lives under target/hiraku_build/uastc (override with --cache-dir or HIRAKU_BUILD_DIR). Volume size 0 produces a single file. Source files are never modified.";
+const HELP: &str = "hiraku-tools pack SOURCE OUTPUT [--uastc|--no-uastc] [--cache-dir DIR|--no-cache] [--volume-size BYTES] [--chunk-size BYTES] [--compression zstd|none] [--compression-level N] [--passphrase PASS|--key HEX]\nUASTC support is enabled by default (pass --uastc to encode referenced textures). UASTC cache lives under target/hiraku_build/uastc (override with --cache-dir or HIRAKU_BUILD_DIR). Volume size 0 produces a single file. Source files are never modified.";
 
 fn main() {
     if let Err(error) = run() {
@@ -43,7 +43,13 @@ fn run() -> Result<(), ToolError> {
         }
         if !matches!(
             flag,
-            "--cache-dir" | "--volume-size" | "--chunk-size" | "--compression" | "--compression-level"
+            "--cache-dir"
+                | "--volume-size"
+                | "--chunk-size"
+                | "--compression"
+                | "--compression-level"
+                | "--passphrase"
+                | "--key"
         ) {
             return Err(format!("unknown option: {flag}\n{HELP}").into());
         }
@@ -68,6 +74,22 @@ fn run() -> Result<(), ToolError> {
                     "none" => hiraku_hdp::CompressionMethod::STORED,
                     _ => return Err("compression must be zstd or none".into()),
                 }
+            }
+            "--passphrase" => {
+                if options.archive.encryption.is_some() {
+                    return Err("specify only one of --passphrase or --key".into());
+                }
+                options.archive.encryption = Some(hiraku_hdp::EncryptionOptions::chacha20_poly1305(
+                    hiraku_hdp::HdpKey::passphrase(value),
+                ));
+            }
+            "--key" => {
+                if options.archive.encryption.is_some() {
+                    return Err("specify only one of --passphrase or --key".into());
+                }
+                let key = hiraku_hdp::HdpKey::from_hex(value)?;
+                options.archive.encryption =
+                    Some(hiraku_hdp::EncryptionOptions::chacha20_poly1305(key));
             }
             _ => unreachable!("validated option"),
         }

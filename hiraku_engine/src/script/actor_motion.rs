@@ -32,9 +32,8 @@ pub(crate) struct JitterState {
 
 impl JitterState {
     pub(crate) fn owner_seed(domain: u8, owner: &str) -> u64 {
-        std::iter::once(domain).chain(owner.bytes()).fold(
-            0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3),
-        )
+        use std::hash::BuildHasher;
+        foldhash::fast::FixedState::with_seed(0).hash_one((domain, owner))
     }
 
     pub(crate) fn install(slot: &mut Option<Self>, spec: JitterSpec, seed: u64) {

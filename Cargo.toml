@@ -30,6 +30,9 @@ authors = ["LaoLittle"]
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+blake3 = "1"
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+foldhash = "0.2"
 event-listener = "5.4.2"
 futures-lite = "2.6.1"
 prost = "0.14.4"

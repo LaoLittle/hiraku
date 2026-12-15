@@ -72,7 +72,7 @@ struct OpenDocument {
 pub struct LanguageService {
     documents: BTreeMap<String, OpenDocument>,
     host_symbols: Vec<CompletionSymbol>,
-    /// Per-file exported symbols + source fingerprint indexed by project-relative path.
+    /// Per-file exported symbols + foldhash source fingerprint indexed by project-relative path.
     module_exports: BTreeMap<String, (u64, Vec<CompletionSymbol>)>,
     /// Merged `host_symbols` + `module_exports`, rebuilt lazily when dirty.
     merged_symbols: Vec<CompletionSymbol>,
@@ -80,23 +80,12 @@ pub struct LanguageService {
 }
 
 fn fast_source_fingerprint(canonical_module: Option<&str>, source: &str) -> u64 {
-    // FNV-1a 64-bit over module name + source length + bytes (fast, zero-dependency, deterministic).
-    let mut hash: u64 = 0xcbf29ce484222325;
-    if let Some(m) = canonical_module {
-        for &b in m.as_bytes() {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-    }
-    hash ^= 0xff;
-    hash = hash.wrapping_mul(0x100000001b3);
-    hash ^= source.len() as u64;
-    hash = hash.wrapping_mul(0x100000001b3);
-    for &b in source.as_bytes() {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut hasher = foldhash::fast::FixedState::with_seed(0).build_hasher();
+    canonical_module.hash(&mut hasher);
+    source.len().hash(&mut hasher);
+    source.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn build_module_exports_from_tree(

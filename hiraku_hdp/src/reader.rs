@@ -1,29 +1,58 @@
 use std::{
-    fs,
-    io::{Read, Seek, SeekFrom},
+    fmt, fs,
+    io::Read,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
 use crate::{
-    ChunkDescriptor, HdpError, PackageIndex,
+    ChunkDescriptor, EncryptionMethod, HdpError, HdpKey, PackageIndex,
     codec::decode,
-    format::{HEADER_SIZE, checksum64, decode_header, decode_index},
+    crypto::{CRYPTO_SALT_SIZE, decrypt_chunk, decrypt_index, derive_master_key},
+    format::{HEADER_SIZE, VolumeHeader, blake3_hash, decode_header, decode_index},
 };
 
-/// An indexed HDP package. `open` range-reads local files; `from_*` retains
-/// supplied volume bytes for hosts without filesystem access.
+#[derive(Clone)]
+struct ArchiveCrypto {
+    master_key: [u8; 32],
+    salt: [u8; CRYPTO_SALT_SIZE],
+}
+
+impl fmt::Debug for ArchiveCrypto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ArchiveCrypto")
+            .field("master_key", &"[REDACTED]")
+            .field("salt", &self.salt)
+            .finish()
+    }
+}
+
+/// An indexed HDP v2 package.
+///
+/// `open*` caches opened volume handles and performs lock-free positioned reads (`pread`),
+/// avoiding per-chunk file opens; `from_*` retains supplied volume bytes for hosts without
+/// filesystem access.
 #[derive(Clone, Debug)]
 pub struct Archive {
     index: PackageIndex,
     volumes: Vec<OnceLock<Arc<[u8]>>>,
-    /// File-backed packages retain paths and the index, not compressed payloads.
-    files: Option<Vec<PathBuf>>,
     handles: Option<Arc<Vec<fs::File>>>,
+    crypto: Option<ArchiveCrypto>,
 }
 
 impl Archive {
+    /// Returns `true` if the HDP v2 volume header indicates an encrypted package.
+    pub fn is_encrypted(header_bytes: &[u8]) -> Result<bool, HdpError> {
+        let header = decode_header(header_bytes)?;
+        Ok(header.is_encrypted())
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, HdpError> {
+        Self::open_with_key(path, None)
+    }
+
+    pub fn open_with_key(path: impl AsRef<Path>, key: Option<&HdpKey>) -> Result<Self, HdpError> {
         let path = path.as_ref();
         let count = Self::read_volume_count(&mut fs::File::open(path)?)?;
         let mut files = vec![path.to_path_buf()];
@@ -32,7 +61,7 @@ impl Archive {
             name.push(format!(".{volume:03}"));
             files.push(PathBuf::from(name));
         }
-        Self::open_volume_paths(files)
+        Self::open_volume_paths_with_key(files, key)
     }
 
     pub fn read_volume_count(reader: &mut impl Read) -> Result<u32, HdpError> {
@@ -48,77 +77,59 @@ impl Archive {
     }
 
     pub fn open_volume_paths(files: Vec<PathBuf>) -> Result<Self, HdpError> {
-        let path = files.first().ok_or(HdpError::MissingVolume(0))?;
-        let mut first = fs::File::open(path)?;
-        let mut header_bytes = vec![0; HEADER_SIZE];
-        first.read_exact(&mut header_bytes)?;
-        let header = decode_header(&header_bytes)?;
-        let index_size = usize::try_from(header.index_size)
-            .map_err(|_| HdpError::InvalidFormat("index is too large".into()))?;
-        let prefix_size = HEADER_SIZE
-            .checked_add(index_size)
-            .ok_or_else(|| HdpError::InvalidFormat("index offset overflow".into()))?;
-        if prefix_size as u64 > first.metadata()?.len() {
-            return Err(HdpError::InvalidFormat("truncated package index".into()));
-        }
-        header_bytes.resize(prefix_size, 0);
-        first.read_exact(&mut header_bytes[HEADER_SIZE..])?;
-        let index = Self::read_index(&header_bytes)?;
+        Self::open_volume_paths_with_key(files, None)
+    }
+
+    pub fn open_volume_paths_with_key(
+        files: Vec<PathBuf>,
+        key: Option<&HdpKey>,
+    ) -> Result<Self, HdpError> {
+        let first_path = files.first().ok_or(HdpError::MissingVolume(0))?;
+        let first_file = fs::File::open(first_path)?;
+        let (index, crypto) = Self::read_index_from_file(&first_file, key)?;
         if files.len() != index.volume_count as usize {
             return Err(HdpError::InvalidFormat(
                 "provided volume count does not match HDP index".into(),
             ));
         }
-        let archive = Self {
-            volumes: (0..index.volume_count).map(|_| OnceLock::new()).collect(),
-            index,
-            files: Some(files),
-            handles: None,
-        };
-        archive.validate_index()?;
-        for (position, path) in archive
-            .files
-            .as_ref()
-            .expect("file-backed archive")
-            .iter()
-            .enumerate()
-        {
-            let mut file = fs::File::open(path)?;
-            let mut header = [0; HEADER_SIZE];
-            file.read_exact(&mut header)?;
-            archive.validate_volume_extent(position, &header, file.metadata()?.len())?;
+        let mut handles = Vec::with_capacity(files.len());
+        handles.push(first_file);
+        for path in &files[1..] {
+            handles.push(fs::File::open(path)?);
         }
-        Ok(archive)
+        Self::from_opened_handles(handles, index, crypto)
     }
 
     /// Retains already-authorized volume handles without reopening their paths.
     /// Reads use explicit offsets, so cloned archives do not share a seek cursor.
     pub fn open_volume_files(files: Vec<fs::File>) -> Result<Self, HdpError> {
+        Self::open_volume_files_with_key(files, None)
+    }
+
+    pub fn open_volume_files_with_key(
+        files: Vec<fs::File>,
+        key: Option<&HdpKey>,
+    ) -> Result<Self, HdpError> {
         let first = files.first().ok_or(HdpError::MissingVolume(0))?;
-        let mut prefix = vec![0; HEADER_SIZE];
-        crate::platform::read_exact_at(first, &mut prefix, 0)?;
-        let header = decode_header(&prefix)?;
-        let index_size = usize::try_from(header.index_size)
-            .map_err(|_| HdpError::InvalidFormat("index is too large".into()))?;
-        let prefix_size = HEADER_SIZE
-            .checked_add(index_size)
-            .ok_or_else(|| HdpError::InvalidFormat("index offset overflow".into()))?;
-        if prefix_size as u64 > first.metadata()?.len() {
-            return Err(HdpError::InvalidFormat("truncated package index".into()));
-        }
-        prefix.resize(prefix_size, 0);
-        crate::platform::read_exact_at(first, &mut prefix[HEADER_SIZE..], HEADER_SIZE as u64)?;
-        let index = Self::read_index(&prefix)?;
+        let (index, crypto) = Self::read_index_from_file(first, key)?;
         if files.len() != index.volume_count as usize {
             return Err(HdpError::InvalidFormat(
                 "provided volume count does not match HDP index".into(),
             ));
         }
+        Self::from_opened_handles(files, index, crypto)
+    }
+
+    fn from_opened_handles(
+        handles: Vec<fs::File>,
+        index: PackageIndex,
+        crypto: Option<ArchiveCrypto>,
+    ) -> Result<Self, HdpError> {
         let archive = Self {
             volumes: (0..index.volume_count).map(|_| OnceLock::new()).collect(),
             index,
-            files: None,
-            handles: Some(Arc::new(files)),
+            handles: Some(Arc::new(handles)),
+            crypto,
         };
         archive.validate_index()?;
         for (position, file) in archive
@@ -135,14 +146,50 @@ impl Archive {
         Ok(archive)
     }
 
+    fn read_index_from_file(
+        first: &fs::File,
+        key: Option<&HdpKey>,
+    ) -> Result<(PackageIndex, Option<ArchiveCrypto>), HdpError> {
+        let mut header_bytes = [0; HEADER_SIZE];
+        crate::platform::read_exact_at(first, &mut header_bytes, 0)?;
+        let header = decode_header(&header_bytes)?;
+        let file_len = first.metadata()?.len();
+        let index_end = header
+            .index_offset
+            .checked_add(header.index_stored_size)
+            .ok_or_else(|| HdpError::InvalidFormat("index offset overflow".into()))?;
+        if index_end > file_len {
+            return Err(HdpError::InvalidFormat("truncated package index".into()));
+        }
+        let stored_len = usize::try_from(header.index_stored_size)
+            .map_err(|_| HdpError::InvalidFormat("index is too large".into()))?;
+        let mut stored_index = vec![0; stored_len];
+        crate::platform::read_exact_at(first, &mut stored_index, header.index_offset)?;
+        Self::decode_index_payload(&header, &stored_index, key)
+    }
+
     pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self, HdpError> {
-        Self::from_volumes([bytes.into()])
+        Self::from_bytes_with_key(bytes, None)
+    }
+
+    pub fn from_bytes_with_key(
+        bytes: impl Into<Arc<[u8]>>,
+        key: Option<&HdpKey>,
+    ) -> Result<Self, HdpError> {
+        Self::from_volumes_with_key([bytes.into()], key)
     }
 
     /// Opens the package index and volume zero without requiring later volumes.
     pub fn from_first_volume(bytes: impl Into<Arc<[u8]>>) -> Result<Self, HdpError> {
+        Self::from_first_volume_with_key(bytes, None)
+    }
+
+    pub fn from_first_volume_with_key(
+        bytes: impl Into<Arc<[u8]>>,
+        key: Option<&HdpKey>,
+    ) -> Result<Self, HdpError> {
         let first = bytes.into();
-        let index = Self::read_index(&first)?;
+        let (index, crypto) = Self::read_index_and_crypto(&first, key)?;
         let volumes = (0..index.volume_count)
             .map(|_| OnceLock::new())
             .collect::<Vec<_>>();
@@ -152,8 +199,8 @@ impl Archive {
         let archive = Self {
             index,
             volumes,
-            files: None,
             handles: None,
+            crypto,
         };
         archive.validate_index()?;
         archive.validate_volume(0)?;
@@ -161,9 +208,16 @@ impl Archive {
     }
 
     pub fn from_volumes(volumes: impl IntoIterator<Item = Arc<[u8]>>) -> Result<Self, HdpError> {
+        Self::from_volumes_with_key(volumes, None)
+    }
+
+    pub fn from_volumes_with_key(
+        volumes: impl IntoIterator<Item = Arc<[u8]>>,
+        key: Option<&HdpKey>,
+    ) -> Result<Self, HdpError> {
         let mut volumes = volumes.into_iter();
         let first = volumes.next().ok_or(HdpError::MissingVolume(0))?;
-        let archive = Self::from_first_volume(first)?;
+        let archive = Self::from_first_volume_with_key(first, key)?;
         for (position, volume) in volumes.enumerate() {
             archive.provide_volume((position + 1) as u32, volume)?;
         }
@@ -177,7 +231,7 @@ impl Archive {
 
     /// Validates and publishes one physical volume. Each slot can be filled once.
     pub fn provide_volume(&self, position: u32, volume: Arc<[u8]>) -> Result<(), HdpError> {
-        if self.files.is_some() || self.handles.is_some() {
+        if self.handles.is_some() {
             return Err(HdpError::InvalidFormat(
                 "cannot publish bytes to a file-backed archive".into(),
             ));
@@ -202,18 +256,13 @@ impl Archive {
         if let Some(handles) = &self.handles {
             return (volume as usize) < handles.len();
         }
-        if let Some(files) = &self.files {
-            return (volume as usize) < files.len();
-        }
         self.volumes
             .get(volume as usize)
             .is_some_and(|slot| slot.get().is_some())
     }
 
     pub fn is_complete(&self) -> bool {
-        self.files.is_some()
-            || self.handles.is_some()
-            || self.volumes.iter().all(|volume| volume.get().is_some())
+        self.handles.is_some() || self.volumes.iter().all(|volume| volume.get().is_some())
     }
 
     fn first_missing_volume(&self) -> Option<u32> {
@@ -221,6 +270,12 @@ impl Archive {
             .iter()
             .position(|volume| volume.get().is_none())
             .map(|position| position as u32)
+    }
+
+    fn expected_salt(&self) -> [u8; CRYPTO_SALT_SIZE] {
+        self.crypto
+            .as_ref()
+            .map_or([0u8; CRYPTO_SALT_SIZE], |c| c.salt)
     }
 
     fn validate_volume(&self, position: usize) -> Result<(), HdpError> {
@@ -257,29 +312,75 @@ impl Archive {
                 "volume {position} has an inconsistent volume count"
             )));
         }
-        if position != 0 && (header.index_size != 0 || header.index_checksum != 0) {
+        if header.is_encrypted() != self.index.encrypted {
             return Err(HdpError::InvalidFormat(format!(
-                "volume {position} unexpectedly contains an index"
+                "volume {position} encryption flag does not match package"
             )));
         }
-        if header.data_offset < HEADER_SIZE as u64 || header.data_offset > length {
+        if header.crypto_salt != self.expected_salt() {
             return Err(HdpError::InvalidFormat(format!(
-                "volume {position} has an invalid data offset"
+                "volume {position} crypto salt does not match package"
             )));
         }
-        for file in self.index.files.values() {
-            for chunk in file
-                .chunks
+        let data_end = if position == 0 {
+            if header.data_offset != HEADER_SIZE as u64 {
+                return Err(HdpError::InvalidFormat(
+                    "volume 0 has an invalid data offset".into(),
+                ));
+            }
+            if header.index_offset < header.data_offset {
+                return Err(HdpError::InvalidFormat(
+                    "volume 0 index offset precedes data region".into(),
+                ));
+            }
+            let index_end = header
+                .index_offset
+                .checked_add(header.index_stored_size)
+                .ok_or_else(|| HdpError::InvalidFormat("index offset overflow".into()))?;
+            if index_end > length {
+                return Err(HdpError::InvalidFormat("truncated package index".into()));
+            }
+            header.index_offset
+        } else {
+            if header.index_offset != 0
+                || header.index_stored_size != 0
+                || header.index_decoded_size != 0
+                || header.index_checksum != [0u8; 32]
+                || header.index_encryption != EncryptionMethod::NONE
+            {
+                return Err(HdpError::InvalidFormat(format!(
+                    "volume {position} unexpectedly contains an index"
+                )));
+            }
+            if header.data_offset < HEADER_SIZE as u64 || header.data_offset > length {
+                return Err(HdpError::InvalidFormat(format!(
+                    "volume {position} has an invalid data offset"
+                )));
+            }
+            length
+        };
+
+        for (path, file) in &self.index.files {
+            for chunk in self
+                .index
+                .file_chunks(file)
                 .iter()
                 .filter(|chunk| chunk.volume == position as u32)
             {
-                let end = chunk.offset.checked_add(chunk.stored_size).ok_or_else(|| {
-                    HdpError::InvalidFormat(format!("chunk offset overflows for `{}`", file.path))
-                })?;
-                if end > length {
+                if chunk.offset < header.data_offset {
                     return Err(HdpError::InvalidFormat(format!(
-                        "chunk range is outside volume {position} for `{}`",
-                        file.path
+                        "chunk offset overlaps header in volume {position} for `{path}`"
+                    )));
+                }
+                let end = chunk
+                    .offset
+                    .checked_add(u64::from(chunk.stored_size))
+                    .ok_or_else(|| {
+                        HdpError::InvalidFormat(format!("chunk offset overflows for `{path}`"))
+                    })?;
+                if end > data_end {
+                    return Err(HdpError::InvalidFormat(format!(
+                        "chunk range is outside volume {position} for `{path}`"
                     )));
                 }
             }
@@ -288,13 +389,18 @@ impl Archive {
     }
 
     fn validate_index(&self) -> Result<(), HdpError> {
-        for file in self.index.files.values() {
+        for (path, file) in &self.index.files {
             let mut decoded_size = 0_u64;
-            for chunk in &file.chunks {
+            for chunk in self.index.file_chunks(file) {
                 if chunk.volume >= self.index.volume_count {
                     return Err(HdpError::InvalidFormat(format!(
-                        "chunk references missing volume {} for `{}`",
-                        chunk.volume, file.path
+                        "chunk references missing volume {} for `{path}`",
+                        chunk.volume
+                    )));
+                }
+                if file.is_bootstrap() && chunk.volume != 0 {
+                    return Err(HdpError::InvalidFormat(format!(
+                        "bootstrap file `{path}` chunk is outside volume 0"
                     )));
                 }
                 if !chunk.compression.is_supported() {
@@ -303,19 +409,18 @@ impl Archive {
                 if !chunk.encryption.is_supported() {
                     return Err(HdpError::UnsupportedEncryption(chunk.encryption.id()));
                 }
+                if chunk.encryption != EncryptionMethod::NONE && self.crypto.is_none() {
+                    return Err(HdpError::MissingEncryptionKey);
+                }
                 decoded_size = decoded_size
-                    .checked_add(chunk.decoded_size)
+                    .checked_add(u64::from(chunk.decoded_size))
                     .ok_or_else(|| {
-                        HdpError::InvalidFormat(format!(
-                            "decoded size overflows for `{}`",
-                            file.path
-                        ))
+                        HdpError::InvalidFormat(format!("decoded size overflows for `{path}`"))
                     })?;
             }
             if decoded_size != file.decoded_size {
                 return Err(HdpError::InvalidFormat(format!(
-                    "file size does not match its chunks for `{}`",
-                    file.path
+                    "file size does not match its chunks for `{path}`"
                 )));
             }
         }
@@ -323,7 +428,40 @@ impl Archive {
     }
 
     pub fn read_index(first_volume: &[u8]) -> Result<PackageIndex, HdpError> {
+        Self::read_index_with_key(first_volume, None)
+    }
+
+    pub fn read_index_with_key(
+        first_volume: &[u8],
+        key: Option<&HdpKey>,
+    ) -> Result<PackageIndex, HdpError> {
+        let (index, _) = Self::read_index_and_crypto(first_volume, key)?;
+        Ok(index)
+    }
+
+    fn read_index_and_crypto(
+        first_volume: &[u8],
+        key: Option<&HdpKey>,
+    ) -> Result<(PackageIndex, Option<ArchiveCrypto>), HdpError> {
         let header = decode_header(first_volume)?;
+        let index_start = usize::try_from(header.index_offset)
+            .map_err(|_| HdpError::InvalidFormat("index offset is too large".into()))?;
+        let index_len = usize::try_from(header.index_stored_size)
+            .map_err(|_| HdpError::InvalidFormat("index is too large".into()))?;
+        let index_end = index_start
+            .checked_add(index_len)
+            .ok_or_else(|| HdpError::InvalidFormat("index offset overflow".into()))?;
+        let stored_index = first_volume
+            .get(index_start..index_end)
+            .ok_or_else(|| HdpError::InvalidFormat("truncated package index".into()))?;
+        Self::decode_index_payload(&header, stored_index, key)
+    }
+
+    fn decode_index_payload(
+        header: &VolumeHeader,
+        stored_index: &[u8],
+        key: Option<&HdpKey>,
+    ) -> Result<(PackageIndex, Option<ArchiveCrypto>), HdpError> {
         if header.volume_index != 0 {
             return Err(HdpError::InvalidFormat(
                 "the first input is not volume zero".into(),
@@ -332,27 +470,73 @@ impl Archive {
         if header.volume_count == 0 {
             return Err(HdpError::InvalidFormat("volume count is zero".into()));
         }
-        let index_start = HEADER_SIZE;
-        let index_end = index_start
-            .checked_add(
-                usize::try_from(header.index_size)
-                    .map_err(|_| HdpError::InvalidFormat("index is too large".into()))?,
-            )
-            .ok_or_else(|| HdpError::InvalidFormat("index offset overflow".into()))?;
-        if header.data_offset != index_end as u64 {
+        if header.data_offset != HEADER_SIZE as u64 {
             return Err(HdpError::InvalidFormat(
-                "volume zero data offset does not follow its index".into(),
+                "volume zero data offset does not follow its header".into(),
             ));
         }
-        let bytes = first_volume
-            .get(index_start..index_end)
-            .ok_or_else(|| HdpError::InvalidFormat("truncated package index".into()))?;
-        if checksum64(bytes) != header.index_checksum {
+        if header.index_offset < header.data_offset {
+            return Err(HdpError::InvalidFormat(
+                "volume zero index offset precedes data region".into(),
+            ));
+        }
+        if !header.index_compression.is_supported() {
+            return Err(HdpError::UnsupportedCompression(
+                header.index_compression.id(),
+            ));
+        }
+        if !header.index_encryption.is_supported() {
+            return Err(HdpError::UnsupportedEncryption(
+                header.index_encryption.id(),
+            ));
+        }
+
+        let decrypted_buf;
+        let (compressed_index, crypto) = if header.is_encrypted() {
+            if header.index_encryption == EncryptionMethod::NONE {
+                return Err(HdpError::InvalidFormat(
+                    "encrypted package header specifies no index encryption cipher".into(),
+                ));
+            }
+            let Some(key) = key else {
+                return Err(HdpError::MissingEncryptionKey);
+            };
+            let master_key = derive_master_key(key, &header.crypto_salt, header.kdf_id)?;
+            decrypted_buf = decrypt_index(header.index_encryption, &master_key, header, stored_index)?;
+            (
+                decrypted_buf.as_slice(),
+                Some(ArchiveCrypto {
+                    master_key,
+                    salt: header.crypto_salt,
+                }),
+            )
+        } else {
+            (stored_index, None)
+        };
+
+        let reserve = usize::try_from(header.index_decoded_size)
+            .unwrap_or(0)
+            .min(64 * 1024 * 1024);
+        let mut raw_index = Vec::with_capacity(reserve);
+        decode(header.index_compression, compressed_index, &mut raw_index)
+            .map_err(|_| HdpError::InvalidFormat("failed to decompress package index".into()))?;
+        if raw_index.len() as u64 != header.index_decoded_size {
+            return Err(HdpError::InvalidFormat(
+                "package index decoded size does not match header".into(),
+            ));
+        }
+        if blake3_hash(&raw_index) != header.index_checksum {
             return Err(HdpError::InvalidFormat(
                 "package index checksum does not match".into(),
             ));
         }
-        decode_index(bytes, header.package_id, header.volume_count)
+        let index = decode_index(
+            &raw_index,
+            header.package_id,
+            header.volume_count,
+            header.is_encrypted(),
+        )?;
+        Ok((index, crypto))
     }
 
     pub fn index(&self) -> &PackageIndex {
@@ -387,8 +571,9 @@ impl Archive {
         let mut output = Vec::with_capacity(capacity);
 
         // Bound scratch memory to one chunk, not a second complete decoded file.
-        for (index, chunk) in file.chunks.iter().enumerate() {
-            self.decode_chunk(index, chunk, path, &mut output)?;
+        for (local_index, chunk) in self.index.file_chunks(file).iter().enumerate() {
+            let flat_index = file.chunk_start + local_index as u32;
+            self.decode_chunk(local_index, flat_index, chunk, path, &mut output)?;
         }
 
         if output.len() != capacity {
@@ -399,16 +584,70 @@ impl Archive {
         Ok(output)
     }
 
+    /// Reads an arbitrary byte sub-range of a file, decoding only the overlapping chunks.
+    pub fn read_file_range(&self, path: &str, range: Range<u64>) -> Result<Vec<u8>, HdpError> {
+        let file = self
+            .index
+            .files
+            .get(path)
+            .ok_or_else(|| HdpError::MissingFile(path.to_string()))?;
+        if range.start > range.end || range.end > file.decoded_size {
+            return Err(HdpError::InvalidFormat(format!(
+                "read range {}..{} out of bounds for `{path}` (len {})",
+                range.start, range.end, file.decoded_size
+            )));
+        }
+        if range.start == range.end {
+            return Ok(Vec::new());
+        }
+
+        let want_len = usize::try_from(range.end - range.start)
+            .map_err(|_| HdpError::InvalidFormat(format!("read range is too large for `{path}`")))?;
+        let mut output = Vec::with_capacity(want_len);
+        let mut scratch = Vec::new();
+        let mut file_cursor = 0_u64;
+
+        for (local_index, chunk) in self.index.file_chunks(file).iter().enumerate() {
+            let chunk_len = u64::from(chunk.decoded_size);
+            let chunk_start = file_cursor;
+            let chunk_end = file_cursor + chunk_len;
+            file_cursor = chunk_end;
+
+            if chunk_end <= range.start {
+                continue;
+            }
+            if chunk_start >= range.end {
+                break;
+            }
+
+            let flat_index = file.chunk_start + local_index as u32;
+            if chunk_start >= range.start && chunk_end <= range.end {
+                self.decode_chunk(local_index, flat_index, chunk, path, &mut output)?;
+            } else {
+                scratch.clear();
+                self.decode_chunk(local_index, flat_index, chunk, path, &mut scratch)?;
+                let slice_start = range.start.saturating_sub(chunk_start) as usize;
+                let slice_end = (range.end.min(chunk_end) - chunk_start) as usize;
+                output.extend_from_slice(&scratch[slice_start..slice_end]);
+            }
+        }
+
+        if output.len() != want_len {
+            return Err(HdpError::InvalidFormat(format!(
+                "range decoded size mismatch for `{path}`"
+            )));
+        }
+        Ok(output)
+    }
+
     fn decode_chunk(
         &self,
         chunk_index: usize,
+        flat_chunk_index: u32,
         chunk: &ChunkDescriptor,
         path: &str,
         buffer: &mut Vec<u8>,
     ) -> Result<(), HdpError> {
-        if chunk.encryption.id() != 0 {
-            return Err(HdpError::UnsupportedEncryption(chunk.encryption.id()));
-        }
         let disk_bytes;
         let stored = if let Some(handles) = &self.handles {
             let file = handles
@@ -423,21 +662,6 @@ impl Archive {
             crate::platform::read_exact_at(file, &mut bytes, chunk.offset)?;
             disk_bytes = bytes;
             disk_bytes.as_slice()
-        } else if let Some(files) = &self.files {
-            let file_path = files
-                .get(chunk.volume as usize)
-                .ok_or(HdpError::MissingVolume(chunk.volume))?;
-            let mut file = fs::File::open(file_path)?;
-            file.seek(SeekFrom::Start(chunk.offset))?;
-            let length =
-                usize::try_from(chunk.stored_size).map_err(|_| HdpError::CorruptChunk {
-                    path: path.into(),
-                    chunk: chunk_index,
-                })?;
-            let mut bytes = vec![0; length];
-            file.read_exact(&mut bytes)?;
-            disk_bytes = bytes;
-            disk_bytes.as_slice()
         } else {
             let volume = self
                 .volumes
@@ -448,11 +672,16 @@ impl Archive {
                 path: path.to_string(),
                 chunk: chunk_index,
             })?;
-            let end = usize::try_from(chunk.offset + chunk.stored_size).map_err(|_| {
-                HdpError::CorruptChunk {
+            let end_u64 = chunk
+                .offset
+                .checked_add(u64::from(chunk.stored_size))
+                .ok_or_else(|| HdpError::CorruptChunk {
                     path: path.to_string(),
                     chunk: chunk_index,
-                }
+                })?;
+            let end = usize::try_from(end_u64).map_err(|_| HdpError::CorruptChunk {
+                path: path.to_string(),
+                chunk: chunk_index,
             })?;
             volume
                 .get(start..end)
@@ -461,19 +690,39 @@ impl Archive {
                     chunk: chunk_index,
                 })?
         };
+
+        let decrypted_bytes;
+        let compressed = if chunk.encryption != EncryptionMethod::NONE {
+            let Some(crypto) = &self.crypto else {
+                return Err(HdpError::MissingEncryptionKey);
+            };
+            decrypted_bytes = decrypt_chunk(
+                chunk.encryption,
+                &crypto.master_key,
+                &crypto.salt,
+                &self.index.package_id,
+                chunk.volume,
+                flat_chunk_index,
+                chunk.compression,
+                chunk.decoded_size,
+                stored,
+            )?;
+            decrypted_bytes.as_slice()
+        } else {
+            stored
+        };
+
         let last = buffer.len();
         buffer.reserve(
-            chunk
-                .decoded_size
-                .try_into()
+            usize::try_from(chunk.decoded_size)
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::FileTooLarge))?,
         );
-        decode(chunk.compression, stored, buffer).map_err(|_| HdpError::CorruptChunk {
+        decode(chunk.compression, compressed, buffer).map_err(|_| HdpError::CorruptChunk {
             path: path.to_string(),
             chunk: chunk_index,
         })?;
         let decoded = &buffer[last..];
-        if decoded.len() as u64 != chunk.decoded_size || checksum64(decoded) != chunk.checksum {
+        if decoded.len() as u32 != chunk.decoded_size || blake3_hash(decoded) != chunk.checksum {
             return Err(HdpError::CorruptChunk {
                 path: path.to_string(),
                 chunk: chunk_index,

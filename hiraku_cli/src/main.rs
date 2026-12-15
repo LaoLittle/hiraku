@@ -2,8 +2,8 @@ use std::{error::Error, path::PathBuf};
 
 use clap::{Parser, Subcommand};
 use hiraku_hdp::{
-    Archive, CompressionMethod, CompressionOptions, FileOptions, PackOptions,
-    pack_directory_to_with,
+    Archive, CompressionMethod, CompressionOptions, EncryptionOptions, FileOptions, HdpKey,
+    PackOptions, pack_directory_to_with,
 };
 
 #[derive(Parser)]
@@ -42,11 +42,29 @@ enum Command {
         /// File extension (without a leading dot) to keep in volume zero.
         #[arg(long)]
         bootstrap_extension: Vec<String>,
+        /// Encrypt package index and chunks with ChaCha20-Poly1305 using a passphrase.
+        #[arg(long, conflicts_with = "key")]
+        passphrase: Option<String>,
+        /// Encrypt package index and chunks with ChaCha20-Poly1305 using a 64-hex-char 256-bit key.
+        #[arg(long, conflicts_with = "passphrase")]
+        key: Option<String>,
     },
     /// Print the index of an HDP package.
-    HdpList { package: PathBuf },
+    HdpList {
+        package: PathBuf,
+        #[arg(long, conflicts_with = "key")]
+        passphrase: Option<String>,
+        #[arg(long, conflicts_with = "passphrase")]
+        key: Option<String>,
+    },
     /// Decode and checksum every file in an HDP package.
-    HdpVerify { package: PathBuf },
+    HdpVerify {
+        package: PathBuf,
+        #[arg(long, conflicts_with = "key")]
+        passphrase: Option<String>,
+        #[arg(long, conflicts_with = "passphrase")]
+        key: Option<String>,
+    },
     /// Translation workflow for a loose project (directory with settings.hson).
     I18n {
         #[command(subcommand)]
@@ -134,7 +152,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             zstd_level,
             bootstrap,
             bootstrap_extension,
+            passphrase,
+            key,
         } => {
+            let encryption = parse_cli_hdp_key(passphrase, key)?
+                .map(EncryptionOptions::chacha20_poly1305);
             let package = pack_directory_to_with(
                 source,
                 &output,
@@ -146,6 +168,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                         level: zstd_level,
                         ..Default::default()
                     },
+                    encryption,
                 },
                 |path| FileOptions {
                     bootstrap: bootstrap.iter().any(|prefix| path_matches(path, prefix))
@@ -163,23 +186,29 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .map(|file| file.decoded_size)
                 .sum::<u64>();
             println!(
-                "packed {} files into {} volume(s): {} -> {} bytes",
+                "packed {} files into {} volume(s){}: {} -> {} bytes",
                 package.index.files.len(),
                 package.volume_count(),
+                if package.index.encrypted { " (encrypted)" } else { "" },
                 decoded,
                 stored
             );
         }
-        Command::HdpList { package } => {
-            let archive = Archive::open(package)?;
-            for file in archive.index().files.values() {
-                let stored = file
-                    .chunks
+        Command::HdpList {
+            package,
+            passphrase,
+            key,
+        } => {
+            let hdp_key = parse_cli_hdp_key(passphrase, key)?;
+            let archive = Archive::open_with_key(package, hdp_key.as_ref())?;
+            let index = archive.index();
+            for (path, file) in &index.files {
+                let chunks = index.file_chunks(file);
+                let stored = chunks
                     .iter()
-                    .map(|chunk| chunk.stored_size)
+                    .map(|chunk| u64::from(chunk.stored_size))
                     .sum::<u64>();
-                let volumes = file
-                    .chunks
+                let volumes = chunks
                     .iter()
                     .map(|chunk| chunk.volume.to_string())
                     .collect::<std::collections::BTreeSet<_>>()
@@ -188,23 +217,29 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .join(",");
                 println!(
                     "{}\t{}\t{}\t{} chunk(s)\tvolume(s) {}",
-                    file.path,
+                    path,
                     file.decoded_size,
                     stored,
-                    file.chunks.len(),
+                    chunks.len(),
                     volumes
                 );
             }
         }
-        Command::HdpVerify { package } => {
-            let archive = Archive::open(package)?;
+        Command::HdpVerify {
+            package,
+            passphrase,
+            key,
+        } => {
+            let hdp_key = parse_cli_hdp_key(passphrase, key)?;
+            let archive = Archive::open_with_key(package, hdp_key.as_ref())?;
             for path in archive.files() {
                 archive.read_file(path)?;
             }
             println!(
-                "verified {} files across {} volume(s)",
+                "verified {} files across {} volume(s){}",
                 archive.index().files.len(),
-                archive.index().volume_count
+                archive.index().volume_count,
+                if archive.index().encrypted { " (encrypted)" } else { "" }
             );
         }
         Command::I18n { command } => run_i18n(command)?,
@@ -294,6 +329,18 @@ fn run_i18n(command: I18nCommand) -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+fn parse_cli_hdp_key(
+    passphrase: Option<String>,
+    key_hex: Option<String>,
+) -> Result<Option<HdpKey>, Box<dyn Error>> {
+    match (passphrase, key_hex) {
+        (Some(pass), None) => Ok(Some(HdpKey::passphrase(pass))),
+        (None, Some(hex)) => Ok(Some(HdpKey::from_hex(&hex)?)),
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err("specify only one of --passphrase or --key".into()),
+    }
 }
 
 fn path_matches(path: &str, prefix: &str) -> bool {

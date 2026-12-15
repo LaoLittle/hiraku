@@ -3,7 +3,7 @@ use crate::ToolError;
 use hiraku_hdp::{PackOptions, WrittenPackage};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     pub archive: PackOptions,
     /// Encode referenced textures as level-3 UASTC and rewrite packaged descriptors.

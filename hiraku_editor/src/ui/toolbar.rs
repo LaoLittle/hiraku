@@ -31,7 +31,10 @@ use hiraku_engine::{
     runtime_control::{RestartState, RuntimeControl, RuntimeControlStatus},
 };
 #[cfg(not(target_arch = "wasm32"))]
-use hiraku_hdp::{CompressionMethod, CompressionOptions, PackOptions};
+#[cfg(not(target_arch = "wasm32"))]
+use hiraku_hdp::{
+    CompressionMethod, CompressionOptions, EncryptionOptions, HdpKey, PackOptions,
+};
 
 use crate::icons::{self, Icon};
 use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard, WorkbenchWorkspaceTab};
@@ -163,6 +166,7 @@ struct BuildPopoverState {
     volume_split: BuildVolumePreset,
     custom_volume_mib: String,
     video_quality: BuildVideoPreset,
+    encryption_passphrase: String,
 }
 
 impl Default for BuildPopoverState {
@@ -180,6 +184,7 @@ impl Default for BuildPopoverState {
             volume_split: BuildVolumePreset::default(),
             custom_volume_mib: "64".to_string(),
             video_quality: BuildVideoPreset::default(),
+            encryption_passphrase: String::new(),
         }
     }
 }
@@ -192,6 +197,9 @@ struct BuildToolbarButton;
 
 #[derive(Component, Default, Clone, Copy)]
 struct BuildOutputNameInput;
+
+#[derive(Component, Default, Clone, Copy)]
+struct BuildEncryptionPassphraseInput;
 
 #[derive(Component, Default, Clone, Copy)]
 struct BuildOutputDirLabel;
@@ -617,6 +625,40 @@ pub fn build_popover_overlay_scene() -> impl Scene {
                         @build_option_pill("Compact")
                         BuildVideoPill(BuildVideoPreset::Compact)
                         on(on_build_video_press)
+                    ]
+                ]
+                --
+                // Optional ChaCha20-Poly1305 encryption passphrase
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    row_gap: px(4),
+                }
+                Children [
+                    Text("Encryption Passphrase (Optional)")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    @FeathersTextInputContainer
+                    Node {
+                        width: percent(100),
+                        min_height: px(26),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        @FeathersTextInput
+                        BuildEncryptionPassphraseInput
+                        InheritableFont {
+                            font: fonts::MONO,
+                            font_size: size::COMPACT_FONT,
+                        }
+                        on(on_build_encryption_passphrase_changed)
                     ]
                 ]
             ]
@@ -1384,6 +1426,14 @@ fn on_build_output_name_changed(
     popover.output_filename = q_input.value().to_string();
 }
 
+fn on_build_encryption_passphrase_changed(
+    _: On<TextEditChange>,
+    q_input: Single<&EditableText, With<BuildEncryptionPassphraseInput>>,
+    mut popover: ResMut<BuildPopoverState>,
+) {
+    popover.encryption_passphrase = q_input.value().to_string();
+}
+
 fn on_build_custom_volume_changed(
     _: On<TextEditChange>,
     mut q_input: Single<&mut EditableText, With<BuildCustomVolumeInput>>,
@@ -1582,12 +1632,20 @@ fn on_build_confirm_clicked(
             BuildVideoPreset::Balanced => 32,
             BuildVideoPreset::Compact => 38,
         };
+        let encryption = if popover.encryption_passphrase.is_empty() {
+            None
+        } else {
+            Some(EncryptionOptions::chacha20_poly1305(HdpKey::passphrase(
+                popover.encryption_passphrase.clone(),
+            )))
+        };
         let options = crate::model::HdpBuildOptions {
             av1_crf,
             output_path: Some(output_path),
             pack: PackOptions {
                 compression,
                 max_volume_size,
+                encryption,
                 ..Default::default()
             },
             uastc,

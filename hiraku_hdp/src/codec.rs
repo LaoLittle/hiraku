@@ -26,11 +26,10 @@ impl CompressionMethod {
     }
 }
 
-/// Stable on-disk identifier for chunk encryption.
+/// Stable on-disk identifier for chunk and index encryption.
 ///
-/// Encryption is deliberately orthogonal to compression. Version 1 only
-/// accepts `NONE`; authenticated encryption can be added without rewriting the
-/// file table or codec API.
+/// Encryption is orthogonal to compression (Compress-then-Encrypt). Version 2
+/// supports `NONE` and authenticated `CHACHA20_POLY1305` (RFC 8439).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncryptionMethod(u8);
 
@@ -47,7 +46,7 @@ impl EncryptionMethod {
     }
 
     pub const fn is_supported(self) -> bool {
-        matches!(self, Self::NONE)
+        matches!(self, Self::NONE | Self::CHACHA20_POLY1305)
     }
 }
 

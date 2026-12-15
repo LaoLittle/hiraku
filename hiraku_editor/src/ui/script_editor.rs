@@ -3801,28 +3801,17 @@ fn hash_line_content(
     segments: &[LineHighlightSegment],
     preedit_rel: Option<(usize, &str)>,
 ) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in line_text.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h ^= 0xfe;
-    h = h.wrapping_mul(0x100000001b3);
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut hasher = foldhash::fast::FixedState::with_seed(0).build_hasher();
+    line_text.hash(&mut hasher);
+    segments.len().hash(&mut hasher);
     for seg in segments {
-        h ^= (seg.start as u64)
-            ^ ((seg.end as u64).rotate_left(17))
-            ^ ((seg.kind as u64).rotate_left(41));
-        h = h.wrapping_mul(0x100000001b3);
+        seg.start.hash(&mut hasher);
+        seg.end.hash(&mut hasher);
+        (seg.kind as u8).hash(&mut hasher);
     }
-    if let Some((off, pre)) = preedit_rel {
-        h ^= (off as u64) ^ 0x9e3779b97f4a7c15;
-        h = h.wrapping_mul(0x100000001b3);
-        for &b in pre.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    h
+    preedit_rel.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn populate_line_spans(

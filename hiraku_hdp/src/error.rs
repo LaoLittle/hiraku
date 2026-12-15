@@ -7,6 +7,9 @@ pub enum HdpError {
     UnsupportedVersion(u16),
     UnsupportedCompression(u8),
     UnsupportedEncryption(u8),
+    MissingEncryptionKey,
+    InvalidKey(String),
+    DecryptionFailed(String),
     DuplicatePath(String),
     InvalidPath(String),
     MissingFile(String),
@@ -28,6 +31,11 @@ impl fmt::Display for HdpError {
             Self::UnsupportedEncryption(method) => {
                 write!(formatter, "unsupported HDP encryption method {method}")
             }
+            Self::MissingEncryptionKey => {
+                write!(formatter, "HDP package is encrypted and requires a decryption key or passphrase")
+            }
+            Self::InvalidKey(message) => write!(formatter, "invalid HDP encryption key: {message}"),
+            Self::DecryptionFailed(message) => write!(formatter, "HDP decryption failed: {message}"),
             Self::DuplicatePath(path) => write!(formatter, "duplicate HDP path `{path}`"),
             Self::InvalidPath(path) => write!(formatter, "invalid HDP path `{path}`"),
             Self::MissingFile(path) => write!(formatter, "HDP file not found: `{path}`"),

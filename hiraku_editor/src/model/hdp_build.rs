@@ -235,7 +235,7 @@ pub fn build_hdp_package(
             &pack_root,
             &output_path,
             hiraku_tools::pack::Options {
-                archive: options.pack,
+                archive: options.pack.clone(),
                 uastc: options.uastc,
             },
             cache_mode,
@@ -294,7 +294,7 @@ pub fn build_hdp_package(
                 .map_err(|e| format!("HDP add_file failed: {e}"))?;
         }
         let pkg = builder
-            .build(options.pack)
+            .build(options.pack.clone())
             .map_err(|e| format!("HDP build failed: {e}"))?;
         let volume_count = pkg.volumes.len();
         let archive_bytes: u64 = pkg.volumes.iter().map(|v| v.len() as u64).sum();
@@ -382,16 +382,6 @@ fn replace_extension_with_webm(rel: &str) -> String {
     }
 }
 
-/// FNV-1a 64-bit content hash for deterministic `temp/video_cache/` keying.
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
 /// Transcode a non-standard video into Hiraku's standard `webm` (AV1 + Opus) format by invoking
 /// the system `ffmpeg` CLI executable as an external process (zero GPL/LGPL library linkage).
 pub fn transcode_video_to_av1_opus_cached(
@@ -404,10 +394,12 @@ pub fn transcode_video_to_av1_opus_cached(
     fs::create_dir_all(&cache_dir)
         .map_err(|e| format!("failed to create video_cache dir: {e}"))?;
 
-    let hash = fnv1a_64(src_bytes);
+    let hash_hex = blake3::hash(src_bytes).to_hex();
     let cached_out = cache_dir.join(format!(
-        "{hash:016x}_crf{}_p{}.webm",
-        options.av1_crf, options.av1_preset
+        "{}_crf{}_p{}.webm",
+        &hash_hex[..32],
+        options.av1_crf,
+        options.av1_preset
     ));
     if cached_out.is_file() && fs::metadata(&cached_out).is_ok_and(|m| m.len() > 0) {
         return Ok(cached_out);
@@ -418,7 +410,7 @@ pub fn transcode_video_to_av1_opus_cached(
         .as_deref()
         .unwrap_or_else(|| Path::new("ffmpeg"));
 
-    let tmp_out = cache_dir.join(format!("{hash:016x}.tmp.webm"));
+    let tmp_out = cache_dir.join(format!("{}.tmp.webm", &hash_hex[..32]));
     let _ = fs::remove_file(&tmp_out);
 
     // Try fast `libsvtav1` first, falling back to `libaom-av1` if unavailable.

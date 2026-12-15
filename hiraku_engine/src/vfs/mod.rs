@@ -1167,10 +1167,13 @@ mod tests {
                 },
             )
             .unwrap();
+        let voice_payload: Vec<u8> = (0..1500_usize)
+            .map(|i| ((i * 73 + (i / 300) * 19) & 0xff) as u8)
+            .collect();
         builder
             .add_file_with_options(
                 "voice/test.ogg",
-                vec![b'v'; 1500],
+                voice_payload.clone(),
                 FileOptions {
                     compression: Some(CompressionOptions {
                         method: CompressionMethod::STORED,
@@ -1187,6 +1190,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        assert!(package.volumes.len() > 1);
         let archive = Archive::from_first_volume(Arc::<[u8]>::from(package.volumes[0].clone()))
             .expect("first volume must open");
         let store = HdpArchiveStore::default();
@@ -1216,6 +1220,6 @@ mod tests {
             }
         };
         let (bytes, ()) = futures_lite::future::block_on(futures_lite::future::zip(read, provide));
-        assert_eq!(bytes.unwrap(), vec![b'v'; 1500]);
+        assert_eq!(bytes.unwrap(), voice_payload);
     }
 }

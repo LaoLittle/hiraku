@@ -1,17 +1,35 @@
-//! Unknown-length generated assets: spool compressed chunks, then publish headers.
-use super::*;
+//! Unknown-length generated assets: spool compressed chunks, then publish HDP v2 volumes
+//! with flat index, BLAKE3 dedup, and optional ChaCha20-Poly1305 AEAD encryption.
+
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::*;
+
+struct SpooledChunk {
+    spool_offset: u64,
+    compressed_size: u32,
+    decoded_size: u32,
+    checksum: [u8; 32],
+    compression: CompressionMethod,
+}
+
+struct SpooledFile {
+    path: String,
+    bootstrap: bool,
+    decoded_size: u64,
+    chunks: Vec<SpooledChunk>,
+}
 
 pub struct StreamPackageBuilder {
     spool: File,
     _scratch: Scratch,
-    files: BTreeMap<String, (bool, FileEntry)>,
+    files: BTreeMap<String, SpooledFile>,
     options: PackOptions,
 }
 
 impl StreamPackageBuilder {
     pub fn new(options: PackOptions) -> Result<Self, HdpError> {
-        validate_pack_options(options)?;
+        validate_pack_options(&options)?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let (scratch, spool) = loop {
             let path = std::env::temp_dir().join(format!(
@@ -51,7 +69,7 @@ impl StreamPackageBuilder {
         }
         let mut buffer = vec![0; self.options.chunk_size];
         let mut chunks = Vec::new();
-        let mut decoded_size = 0;
+        let mut decoded_size = 0_u64;
         loop {
             let mut count = 0;
             while count < buffer.len() {
@@ -70,102 +88,132 @@ impl StreamPackageBuilder {
                 bytes,
                 options.compression.unwrap_or(self.options.compression),
             )?;
-            let offset = self.spool.seek(SeekFrom::End(0))?;
+            let spool_offset = self.spool.seek(SeekFrom::End(0))?;
             self.spool.write_all(&encoded)?;
-            chunks.push(ChunkDescriptor {
-                volume: 0,
-                offset,
-                stored_size: encoded.len() as u64,
-                decoded_size: count as u64,
-                checksum: checksum64(bytes),
+            let compressed_size = u32::try_from(encoded.len())
+                .map_err(|_| HdpError::InvalidFormat("chunk exceeds 4 GiB limit".into()))?;
+            let decoded_chunk = u32::try_from(count)
+                .map_err(|_| HdpError::InvalidFormat("chunk exceeds 4 GiB limit".into()))?;
+            chunks.push(SpooledChunk {
+                spool_offset,
+                compressed_size,
+                decoded_size: decoded_chunk,
+                checksum: blake3_hash(bytes),
                 compression,
-                encryption: EncryptionMethod::NONE,
             });
             decoded_size += count as u64;
         }
         self.files.insert(
             path.into(),
-            (
-                options.bootstrap,
-                FileEntry {
-                    path: path.into(),
-                    decoded_size,
-                    chunks,
-                },
-            ),
+            SpooledFile {
+                path: path.into(),
+                bootstrap: options.bootstrap,
+                decoded_size,
+                chunks,
+            },
         );
         Ok(())
     }
 
     pub fn write_to(mut self, output: impl AsRef<Path>) -> Result<WrittenPackage, HdpError> {
         let output = output.as_ref();
+        let crypto = ResolvedCrypto::from_options(self.options.encryption.as_ref())?;
+        let tag_overhead = crypto.as_ref().map_or(0, ResolvedCrypto::tag_overhead);
+
         let mut files = std::mem::take(&mut self.files)
             .into_values()
             .collect::<Vec<_>>();
-        files.sort_by(|a, b| (!a.0, &a.1.path).cmp(&(!b.0, &b.1.path)));
-        let index_size = encoded_index_size(
+        files.sort_by(|a, b| (!a.bootstrap, &a.path).cmp(&(!b.bootstrap, &b.path)));
+
+        let total_chunks: usize = files.iter().map(|f| f.chunks.len()).sum();
+        let raw_index_size = encoded_index_size(
             &files
                 .iter()
-                .map(|(_, entry)| (entry.path.clone(), entry.chunks.len()))
+                .map(|f| (f.path.as_str(), f.chunks.len()))
                 .collect::<Vec<_>>(),
+            total_chunks,
         )?;
-        let first = HEADER_SIZE
-            .checked_add(index_size)
-            .ok_or_else(|| HdpError::InvalidFormat("index size overflow".into()))?;
-        if self
-            .options
-            .max_volume_size
-            .is_some_and(|limit| first > limit)
-        {
-            return Err(HdpError::InvalidFormat(
-                "volume zero is too small for the index".into(),
-            ));
-        }
+        let index_reserve =
+            estimate_vol0_index_reserve(raw_index_size, tag_overhead, self.options.max_volume_size);
+
         if let Some(limit) = self.options.max_volume_size {
-            let bootstrap_size = files
-                .iter()
-                .filter(|(bootstrap, _)| *bootstrap)
-                .flat_map(|(_, file)| &file.chunks)
-                .map(|chunk| chunk.stored_size)
-                .sum::<u64>();
-            if first as u64 + bootstrap_size > limit as u64 {
-                return Err(HdpError::InvalidFormat(
-                    "bootstrap data does not fit in volume zero".into(),
-                ));
-            }
             if files
                 .iter()
-                .flat_map(|(_, file)| &file.chunks)
-                .any(|chunk| chunk.stored_size + HEADER_SIZE as u64 > limit as u64)
+                .flat_map(|file| &file.chunks)
+                .any(|chunk| {
+                    chunk.compressed_size as u64 + tag_overhead as u64 + HEADER_SIZE as u64
+                        > limit as u64
+                })
             {
                 return Err(HdpError::InvalidFormat(
                     "encoded chunk exceeds volume capacity; reduce chunk_size".into(),
                 ));
             }
         }
-        // Stable content identity, independent of temporary offsets/insertion order.
-        let mut identity = Vec::new();
-        for (_, file) in &files {
-            identity.extend_from_slice(file.path.as_bytes());
-            identity.push(0);
-            identity.extend_from_slice(&file.decoded_size.to_le_bytes());
+
+        // Stable BLAKE3 content identity independent of temporary offsets or insertion order.
+        let mut id_hasher = blake3::Hasher::new();
+        id_hasher.update(b"hiraku-hdp-v2-stream-package-id");
+        for file in &files {
+            id_hasher.update(&(file.path.len() as u64).to_le_bytes());
+            id_hasher.update(file.path.as_bytes());
+            id_hasher.update(&file.decoded_size.to_le_bytes());
             for chunk in &file.chunks {
-                identity.extend_from_slice(&chunk.checksum.to_le_bytes());
+                id_hasher.update(&chunk.checksum);
             }
         }
-        let package_id = checksum64(&identity);
-        let mut volume_file = create_volume(output, 0, first as u64)?;
-        let mut sizes = vec![first as u64];
-        let mut buffer = vec![0; 64 * 1024];
-        for (bootstrap, file) in &mut files {
-            for chunk in &mut file.chunks {
-                let mut volume = sizes.len() - 1;
-                if self
-                    .options
-                    .max_volume_size
-                    .is_some_and(|limit| sizes[volume] + chunk.stored_size > limit as u64)
+        let package_id = *id_hasher.finalize().as_bytes();
+
+        let mut volume_file = create_volume(output, 0, HEADER_SIZE as u64)?;
+        let mut sizes = vec![HEADER_SIZE as u64];
+        let mut buffer = vec![0_u8; 64 * 1024];
+        let mut chunk_scratch = Vec::new();
+        let mut flat_chunks: Vec<ChunkDescriptor> = Vec::with_capacity(total_chunks);
+        let mut file_records: Vec<(String, FileEntry)> = Vec::with_capacity(files.len());
+        let mut dedup: HashMap<([u8; 32], u32), DedupLocation> = HashMap::new();
+
+        for file in files {
+            let chunk_start = u32::try_from(flat_chunks.len())
+                .map_err(|_| HdpError::InvalidFormat("too many chunks".into()))?;
+            let chunk_count = u32::try_from(file.chunks.len())
+                .map_err(|_| HdpError::InvalidFormat("too many chunks".into()))?;
+            let flags = if file.bootstrap {
+                FILE_FLAG_BOOTSTRAP
+            } else {
+                0
+            };
+
+            for chunk in file.chunks {
+                if crypto.is_none()
+                    && let Some(&existing) = dedup.get(&(chunk.checksum, chunk.decoded_size))
+                    && (!file.bootstrap || existing.volume == 0)
                 {
-                    if *bootstrap {
+                    flat_chunks.push(ChunkDescriptor {
+                        volume: existing.volume,
+                        offset: existing.offset,
+                        stored_size: existing.stored_size,
+                        decoded_size: chunk.decoded_size,
+                        checksum: chunk.checksum,
+                        compression: existing.compression,
+                        encryption: EncryptionMethod::NONE,
+                    });
+                    continue;
+                }
+
+                let final_len = chunk.compressed_size as u64 + tag_overhead as u64;
+                let mut volume = sizes.len() - 1;
+                let vol0_reserve = if volume == 0 && !file.bootstrap {
+                    index_reserve as u64
+                } else {
+                    0
+                };
+                if self.options.max_volume_size.is_some_and(|limit| {
+                    sizes[volume]
+                        .saturating_add(final_len)
+                        .saturating_add(vol0_reserve)
+                        > limit as u64
+                }) {
+                    if file.bootstrap {
                         return Err(HdpError::InvalidFormat(format!(
                             "bootstrap data does not fit in volume zero (`{}`)",
                             file.path
@@ -177,62 +225,133 @@ impl StreamPackageBuilder {
                     volume_file = create_volume(output, volume, HEADER_SIZE as u64)?;
                     sizes.push(HEADER_SIZE as u64);
                 }
-                self.spool.seek(SeekFrom::Start(chunk.offset))?;
-                volume_file.seek(SeekFrom::Start(sizes[volume]))?;
-                copy_exact(
-                    &mut self.spool,
-                    &mut volume_file,
-                    chunk.stored_size,
-                    &mut buffer,
-                    &file.path,
-                )?;
-                chunk.volume = u32::try_from(volume)
+
+                let volume_u32 = u32::try_from(volume)
                     .map_err(|_| HdpError::InvalidFormat("too many volumes".into()))?;
-                chunk.offset = sizes[volume];
-                sizes[volume] += chunk.stored_size;
+                let flat_idx = u32::try_from(flat_chunks.len())
+                    .map_err(|_| HdpError::InvalidFormat("too many chunks".into()))?;
+                let offset = sizes[volume];
+
+                self.spool.seek(SeekFrom::Start(chunk.spool_offset))?;
+                volume_file.seek(SeekFrom::Start(offset))?;
+
+                let (encryption, stored_size) = if let Some(c) = &crypto {
+                    chunk_scratch.resize(chunk.compressed_size as usize, 0);
+                    self.spool.read_exact(&mut chunk_scratch)?;
+                    let encrypted = encrypt_chunk(
+                        c.method,
+                        &c.master_key,
+                        &c.salt,
+                        &package_id,
+                        volume_u32,
+                        flat_idx,
+                        chunk.compression,
+                        chunk.decoded_size,
+                        &chunk_scratch,
+                    )?;
+                    volume_file.write_all(&encrypted)?;
+                    let sz = u32::try_from(encrypted.len())
+                        .map_err(|_| HdpError::InvalidFormat("chunk exceeds 4 GiB limit".into()))?;
+                    (c.method, sz)
+                } else {
+                    copy_exact(
+                        &mut self.spool,
+                        &mut volume_file,
+                        chunk.compressed_size as u64,
+                        &mut buffer,
+                        &file.path,
+                    )?;
+                    dedup
+                        .entry((chunk.checksum, chunk.decoded_size))
+                        .or_insert(DedupLocation {
+                            volume: volume_u32,
+                            offset,
+                            stored_size: chunk.compressed_size,
+                            compression: chunk.compression,
+                        });
+                    (EncryptionMethod::NONE, chunk.compressed_size)
+                };
+
+                sizes[volume] = offset
+                    .checked_add(stored_size as u64)
+                    .ok_or_else(|| HdpError::InvalidFormat("volume size overflow".into()))?;
+                flat_chunks.push(ChunkDescriptor {
+                    volume: volume_u32,
+                    offset,
+                    stored_size,
+                    decoded_size: chunk.decoded_size,
+                    checksum: chunk.checksum,
+                    compression: chunk.compression,
+                    encryption,
+                });
             }
+
+            file_records.push((
+                file.path,
+                FileEntry {
+                    decoded_size: file.decoded_size,
+                    chunk_start,
+                    chunk_count,
+                    flags,
+                },
+            ));
         }
-        let entries = files
-            .into_iter()
-            .map(|(_, entry)| entry)
-            .collect::<Vec<_>>();
-        let index = encode_index(&entries)?;
+
         volume_file.flush()?;
         drop(volume_file);
+
         let volume_count = u32::try_from(sizes.len())
             .map_err(|_| HdpError::InvalidFormat("too many volumes".into()))?;
+        let index_offset = sizes[0];
+        let (vol0_header, stored_index) = finalize_index_payload(
+            &file_records,
+            &flat_chunks,
+            package_id,
+            volume_count,
+            index_offset,
+            crypto.as_ref(),
+        )?;
+        let vol0_final_size = index_offset
+            .checked_add(stored_index.len() as u64)
+            .ok_or_else(|| HdpError::InvalidFormat("volume zero size overflow".into()))?;
+        if self
+            .options
+            .max_volume_size
+            .is_some_and(|limit| vol0_final_size > limit as u64)
+        {
+            return Err(HdpError::InvalidFormat(
+                "volume zero is too small for bootstrap data and HDP index".into(),
+            ));
+        }
+        sizes[0] = vol0_final_size;
+
         for (number, size) in sizes.iter().enumerate() {
             let mut volume = fs::OpenOptions::new()
                 .write(true)
                 .open(volume_path(output, number))?;
             volume.seek(SeekFrom::Start(0))?;
-            volume.write_all(&encode_header(VolumeHeader {
-                package_id,
-                volume_index: number as u32,
-                volume_count,
-                index_size: if number == 0 { index.len() as u64 } else { 0 },
-                data_offset: if number == 0 {
-                    first as u64
-                } else {
-                    HEADER_SIZE as u64
-                },
-                index_checksum: if number == 0 { checksum64(&index) } else { 0 },
-            }))?;
+            let header = if number == 0 {
+                vol0_header
+            } else {
+                continuation_header(number as u32, volume_count, package_id, crypto.as_ref())
+            };
+            volume.write_all(&encode_header(header))?;
             if number == 0 {
-                volume.write_all(&index)?;
+                volume.seek(SeekFrom::Start(index_offset))?;
+                volume.write_all(&stored_index)?;
             }
             volume.set_len(*size)?;
             volume.flush()?;
         }
         remove_stale_volumes(output, sizes.len())?;
+
         Ok(WrittenPackage {
             index: PackageIndex {
                 package_id,
                 volume_count,
-                files: entries
-                    .into_iter()
-                    .map(|entry| (entry.path.clone(), entry))
-                    .collect(),
+                encrypted: crypto.is_some(),
+                files: file_records.into_iter().collect(),
+                chunks: flat_chunks,
             },
             volume_sizes: sizes,
         })
@@ -250,6 +369,8 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Archive, EncryptionOptions, HdpKey};
+
     #[test]
     fn generated_readers_split_and_roundtrip_without_source_files() {
         let temp = super::super::tests::TestDirectory::new();
@@ -260,6 +381,7 @@ mod tests {
                 method: CompressionMethod::STORED,
                 ..Default::default()
             },
+            encryption: None,
         };
         let mut writer = StreamPackageBuilder::new(options).expect("spool");
         let scratch = writer._scratch.0.clone();
@@ -298,21 +420,53 @@ mod tests {
         let package = writer.write_to(&output).expect("publish volumes");
         assert!(package.volume_count() > 1);
         assert!(package.volume_sizes.iter().all(|size| *size <= 4096));
-        assert!(
-            !scratch.exists(),
-            "spool cleaned up after successful publication"
-        );
-        let archive = crate::Archive::open(&output).expect("archive");
+        assert!(!scratch.exists());
+
+        let archive = Archive::open(&output).expect("reopen streamed package");
+        assert_eq!(archive.read_file("startup.hks").unwrap(), b"alice");
+        assert_eq!(archive.read_file("empty").unwrap(), b"");
+        assert_eq!(archive.read_file("texture.uastc.ktx2").unwrap(), bytes);
+    }
+
+    #[test]
+    fn stream_builder_encrypts_and_splits_across_volumes() {
+        let temp = super::super::tests::TestDirectory::new();
+        let key = HdpKey::passphrase("stream-secret-2026");
+        let options = PackOptions {
+            chunk_size: 256,
+            max_volume_size: Some(1500),
+            compression: CompressionOptions::default(),
+            encryption: Some(EncryptionOptions::chacha20_poly1305(key.clone())),
+        };
+        let mut writer = StreamPackageBuilder::new(options).expect("spool");
+        let bytes = (0..4096).map(|i| ((i * 37) % 251) as u8).collect::<Vec<_>>();
+        writer
+            .add_reader(
+                "startup.hks",
+                &b"story.goto(@ch01)"[..],
+                FileOptions {
+                    bootstrap: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        writer
+            .add_reader("media/voice.ogg", bytes.as_slice(), FileOptions::default())
+            .unwrap();
+        let output = temp.path.join("encrypted.hdp");
+        let written = writer.write_to(&output).expect("write encrypted stream");
+        assert!(written.volume_count() > 1);
+
+        assert!(matches!(
+            Archive::open(&output),
+            Err(HdpError::MissingEncryptionKey)
+        ));
+        let archive = Archive::open_with_key(&output, Some(&key)).expect("open encrypted stream");
+        assert_eq!(archive.read_file("startup.hks").unwrap(), b"story.goto(@ch01)");
+        assert_eq!(archive.read_file("media/voice.ogg").unwrap(), bytes);
         assert_eq!(
-            archive
-                .read_file("texture.uastc.ktx2")
-                .expect("generated texture"),
-            bytes
+            archive.read_file_range("media/voice.ogg", 200..900).unwrap(),
+            &bytes[200..900]
         );
-        assert_eq!(
-            archive.read_file("startup.hks").expect("bootstrap"),
-            b"alice"
-        );
-        assert!(archive.read_file("empty").expect("empty").is_empty());
     }
 }
