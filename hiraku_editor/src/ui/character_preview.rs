@@ -67,8 +67,8 @@ use crate::theme::colors;
 const MAX_COMPOSITE_DIM: u32 = 1400;
 const MAX_TEXTURE_LIGHTBOX_DIM: u32 = 1024;
 const MAX_CACHED_SOURCE_IMAGES: usize = 6;
-const MAX_VISIBLE_ROSTER_CHIPS: usize = 48;
-const MAX_VISIBLE_POSE_CHIPS: usize = 48;
+const MAX_VISIBLE_ROSTER_CHIPS: usize = 120;
+const MAX_VISIBLE_POSE_CHIPS: usize = 96;
 const CHAR_MIN_ZOOM: f32 = 0.25;
 const CHAR_MAX_ZOOM: f32 = 6.0;
 const LIGHTBOX_W: f32 = 680.0;
@@ -313,6 +313,7 @@ pub struct CharacterPreviewState {
     pub selected_pose_category: String,
     pub roster_search: String,
     pub pose_search: String,
+    pub roster_scroll_y: f32,
     pub backdrop: PreviewBackdrop,
     pub fit_to_stage: bool,
     pub zoom: f32,
@@ -362,6 +363,7 @@ impl Default for CharacterPreviewState {
             selected_pose_category: "All".to_string(),
             roster_search: String::new(),
             pose_search: String::new(),
+            roster_scroll_y: 0.0,
             backdrop: PreviewBackdrop::Checker,
             fit_to_stage: true,
             zoom: 1.0,
@@ -1571,6 +1573,7 @@ fn on_roster_search_changed(
         let next = ed.value().to_string();
         if state.roster_search != next {
             state.roster_search = next;
+            state.roster_scroll_y = 0.0;
             state.ui_dirty = true;
         }
     }
@@ -2135,6 +2138,7 @@ fn handle_preview_pan_zoom_and_scroll(
             let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
             if (next_y - scroll_pos.y).abs() > 0.01 {
                 scroll_pos.y = next_y;
+                state.roster_scroll_y = next_y;
                 redraw.write(RequestRedraw);
             }
             return;
@@ -2954,7 +2958,7 @@ fn rebuild_character_selector_ui(
     // 1. Character Roster (filtered + bounded to keep 70+ character projects responsive)
     let roster_needle = state.roster_search.trim().to_ascii_lowercase();
     let total_chars = project.assets.engine_catalog.characters.len();
-    let mut matching_chars: Vec<&hiraku_engine::authoring::ProjectCharacterEntry> = project
+    let matching_chars: Vec<&hiraku_engine::authoring::ProjectCharacterEntry> = project
         .assets
         .engine_catalog
         .characters
@@ -2968,24 +2972,18 @@ fn rebuild_character_selector_ui(
                     .contains(&roster_needle)
         })
         .collect();
-    if let Some(sel) = state.selected_character.as_deref()
-        && let Some(pos) = matching_chars.iter().position(|e| e.id == sel)
-        && pos >= MAX_VISIBLE_ROSTER_CHIPS
-    {
-        let picked = matching_chars.remove(pos);
-        matching_chars.insert(0, picked);
-    }
     let roster_header = if matching_chars.len() == total_chars {
         format!("CHARACTER ROSTER ({total_chars})")
     } else {
         format!("CHARACTER ROSTER ({}/{total_chars})", matching_chars.len())
     };
     spawn_section_header(commands, body_entity, &roster_header);
+    let saved_roster_scroll = ScrollPosition(Vec2::new(0.0, state.roster_scroll_y));
     let roster_scroll = commands
         .spawn_scene(bsn! {
             Node {
                 width: percent(100),
-                max_height: px(152),
+                max_height: px(168),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
                 overflow: Overflow {
@@ -2998,7 +2996,7 @@ fn rebuild_character_selector_ui(
             }
             BackgroundColor({colors::WORKSPACE_BG})
             BorderColor::all(colors::PANEL_BORDER)
-            ScrollPosition::default()
+            saved_roster_scroll
         })
         .id();
     commands.entity(roster_scroll).insert(CharRosterScrollArea);
@@ -3009,10 +3007,9 @@ fn rebuild_character_selector_ui(
             Node {
                 width: percent(100),
                 display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(5),
-                row_gap: px(5),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Stretch,
+                row_gap: px(2),
             }
         })
         .id();
@@ -3048,19 +3045,20 @@ fn rebuild_character_selector_ui(
         for entry in matching_chars.into_iter().take(MAX_VISIBLE_ROSTER_CHIPS) {
             let selected = state.selected_character.as_deref() == Some(entry.id.as_str());
             let label = if entry.display_name.is_empty() || entry.display_name == entry.id {
-                format!("{} ({})", entry.id, entry.poses.len())
+                entry.id.clone()
             } else {
-                format!("{} · {} ({})", entry.display_name, entry.id, entry.poses.len())
+                format!("{} · {}", entry.display_name, entry.id)
             };
+            let pose_count = format!("{}", entry.poses.len());
             let bg = if selected {
                 colors::ROW_SELECTED_BG
             } else {
-                colors::PANEL_HEADER_BG
+                Color::NONE
             };
             let border = if selected {
                 colors::ROW_SELECTED_BORDER
             } else {
-                colors::PANEL_BORDER
+                Color::NONE
             };
             let txt_col = if selected {
                 colors::TEXT_PRIMARY
@@ -3069,21 +3067,54 @@ fn rebuild_character_selector_ui(
             };
             let mut chip = commands.spawn_scene(bsn! {
                 Node {
-                    padding: UiRect::axes(px(9), px(5)),
+                    width: percent(100),
+                    height: px(25),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: px(6),
+                    padding: UiRect::horizontal(px(8)),
                     border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(5)),
+                    border_radius: BorderRadius::all(px(4)),
                 }
                 BackgroundColor({bg})
                 BorderColor::all(border)
                 EntityCursor::System(SystemCursorIcon::Pointer)
                 Children [
-                    Text({label})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: size::COMPACT_FONT,
+                    Node {
+                        flex_grow: 1.0,
+                        min_width: px(0),
+                        overflow: Overflow::clip(),
                     }
-                    TextColor({txt_col})
                     Pickable::IGNORE
+                    Children [
+                        Text({label})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        TextColor({txt_col})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    Node {
+                        flex_shrink: 0.0,
+                        padding: UiRect::axes(px(5), px(1)),
+                        border_radius: BorderRadius::all(px(8)),
+                    }
+                    BackgroundColor({if selected { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG.with_alpha(0.65) }})
+                    Pickable::IGNORE
+                    Children [
+                        Text({pose_count})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(9.5),
+                        }
+                        TextColor({if selected { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                        Pickable::IGNORE
+                    ]
                 ]
             });
             chip.insert(SelectCharacterChip(entry.id.clone()));
@@ -3302,7 +3333,7 @@ fn rebuild_character_selector_ui(
             {
                 continue;
             }
-            let mut matching_poses: Vec<&String> = group
+            let matching_poses: Vec<&String> = group
                 .poses
                 .iter()
                 .filter(|pose_name| {
@@ -3313,13 +3344,8 @@ fn rebuild_character_selector_ui(
             if matching_poses.is_empty() {
                 continue;
             }
-            // Keep currently stacked poses at the front so they are always visible.
-            matching_poses.sort_by_key(|p| {
-                (
-                    state.selected_poses.iter().position(|s| s == *p).is_none(),
-                    p.as_str(),
-                )
-            });
+            // Keep pose buttons in strictly stable order — never re-sort on click so the
+            // button grid stays rock-steady under the cursor (active stack is shown above).
             total_matching_poses += matching_poses.len();
 
             if shown_pose_chips >= MAX_VISIBLE_POSE_CHIPS {
@@ -3346,7 +3372,7 @@ fn rebuild_character_selector_ui(
                         display: Display::Flex,
                         flex_direction: FlexDirection::Row,
                         flex_wrap: FlexWrap::Wrap,
-                        column_gap: px(4),
+                        justify_content: JustifyContent::SpaceBetween,
                         row_gap: px(4),
                     }
                 })
@@ -3357,10 +3383,7 @@ fn rebuild_character_selector_ui(
                 shown_pose_chips += 1;
                 let stack_pos = state.selected_poses.iter().position(|p| p == pose_name);
                 let active = stack_pos.is_some();
-                let label = match stack_pos {
-                    Some(idx) => format!("[{}] {}", idx + 1, pose_name),
-                    None => pose_name.clone(),
-                };
+                let badge_text = stack_pos.map(|idx| format!("{}", idx + 1)).unwrap_or_default();
                 let bg = if active {
                     colors::ROW_SELECTED_BG
                 } else {
@@ -3373,21 +3396,58 @@ fn rebuild_character_selector_ui(
                 };
                 let mut chip = commands.spawn_scene(bsn! {
                     Node {
-                        padding: UiRect::axes(px(7), px(4)),
+                        width: percent(48.8),
+                        height: px(25),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        column_gap: px(4),
+                        padding: UiRect::horizontal(px(7)),
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(4)),
+                        overflow: Overflow::clip(),
                     }
                     BackgroundColor({bg})
                     BorderColor::all(border)
                     EntityCursor::System(SystemCursorIcon::Pointer)
                     Children [
-                        Text({label})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(10.5),
+                        Node {
+                            flex_grow: 1.0,
+                            min_width: px(0),
+                            overflow: Overflow::clip(),
                         }
-                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
                         Pickable::IGNORE
+                        Children [
+                            Text({pose_name.clone()})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(10.5),
+                            }
+                            TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                            Pickable::IGNORE
+                        ]
+                        --
+                        Node {
+                            min_width: px(16),
+                            height: px(15),
+                            flex_shrink: 0.0,
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            border_radius: BorderRadius::all(px(7)),
+                            display: {if active { Display::Flex } else { Display::None }},
+                        }
+                        BackgroundColor({colors::TAB_ACTIVE_BG})
+                        Pickable::IGNORE
+                        Children [
+                            Text({badge_text})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(9.0),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                            Pickable::IGNORE
+                        ]
                     ]
                 });
                 chip.insert(TogglePoseChip(pose_name.clone()));

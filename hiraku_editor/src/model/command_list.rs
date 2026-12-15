@@ -1405,9 +1405,15 @@ fn collect_expr_stmt(
                     .skip(1)
                     .filter(|(m, _)| m == "pose")
                     .all(|(_, args)| args.len() == 1 && expr_as_string(&args[0].value).is_some());
+                let pose_count = chain
+                    .iter()
+                    .skip(1)
+                    .filter(|(m, _)| m == "pose")
+                    .count();
                 let has_advanced_chain = name_opt.is_none()
                     || (has_show && has_hide)
                     || !pose_is_literal
+                    || pose_count > 1
                     || chain.iter().skip(1).any(|(m, args)| {
                         !matches!(
                             (m.as_str(), args.len()),

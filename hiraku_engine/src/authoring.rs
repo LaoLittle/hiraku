@@ -646,6 +646,31 @@ pub struct FluentParamSchema {
     pub optional: bool,
 }
 
+/// How a fluent builder method maps onto Inspector property widgets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FluentCardinality {
+    /// Single overrideable property (e.g. `.at`, `.scale`, `.time`, `.volume`).
+    Singleton,
+    /// Ordered repeatable list collected into a unified list/chip widget (e.g. `.pose(...)`).
+    OrderedList,
+    /// Mutually exclusive mode within a named group (e.g. `"visibility"` for `.show`/`.hide`).
+    ExclusiveGroup(&'static str),
+    /// Sequential or imperative step whose relative order in the call chain must be preserved.
+    Sequential,
+}
+
+/// Presentation metadata describing how a fluent builder method should appear in an Inspector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FluentPropertyMeta {
+    pub label: &'static str,
+    pub group: &'static str,
+    /// When `true`, the Inspector shows this property by default (in unset/placeholder state)
+    /// and lazily inserts the fluent modifier into the script on first edit.
+    pub pinned: bool,
+    pub cardinality: FluentCardinality,
+    pub order: u16,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FluentMethodSchema {
     pub name: String,
@@ -653,6 +678,7 @@ pub struct FluentMethodSchema {
     pub return_type: String,
     pub is_terminal: bool,
     pub is_statement_commit: bool,
+    pub property: FluentPropertyMeta,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -707,6 +733,212 @@ fn infer_asset_hint(callee_or_selector: &str, method: Option<&str>, param_index:
         ("stage.open", None, 0) => AssetHint::Stage,
         ("movie", None, 0) | ("scene.video", None, 1) => AssetHint::Movie,
         _ => AssetHint::None,
+    }
+}
+
+fn infer_fluent_property_meta(
+    builder: &str,
+    method: &str,
+    is_terminal: bool,
+) -> FluentPropertyMeta {
+    use FluentCardinality::{ExclusiveGroup, OrderedList, Sequential, Singleton};
+    let meta = |label: &'static str,
+                group: &'static str,
+                pinned: bool,
+                cardinality: FluentCardinality,
+                order: u16| FluentPropertyMeta {
+        label,
+        group,
+        pinned,
+        cardinality,
+        order,
+    };
+
+    if method == "await" {
+        return meta("Await", "Execution", false, Sequential, 900);
+    }
+    if method == "commit" {
+        return meta("Commit", "Execution", false, Sequential, 901);
+    }
+
+    match (builder, method) {
+        // Character staging (`Actor` / `ActorBuilder`)
+        ("Actor" | "ActorBuilder", "pose") => meta("Poses", "Character", true, OrderedList, 10),
+        ("Actor" | "ActorBuilder", "show") => {
+            meta("Show", "Character", false, ExclusiveGroup("visibility"), 15)
+        }
+        ("Actor" | "ActorBuilder", "hide") => {
+            meta("Hide", "Character", false, ExclusiveGroup("visibility"), 16)
+        }
+        ("Actor" | "ActorBuilder", "at") => meta("Position", "Transform", true, Singleton, 20),
+        ("Actor" | "ActorBuilder", "scale") => meta("Scale", "Transform", true, Singleton, 22),
+        ("Actor" | "ActorBuilder", "offset") => meta("Offset", "Transform", false, Singleton, 24),
+        ("Actor" | "ActorBuilder", "rotation") => {
+            meta("Rotation", "Transform", false, Singleton, 26)
+        }
+        ("Actor" | "ActorBuilder", "depth") => meta("Depth", "Transform", false, Singleton, 28),
+        ("Actor" | "ActorBuilder", "tint") => meta("Tint", "Appearance", false, Singleton, 40),
+        ("Actor" | "ActorBuilder", "blur") => meta("Blur", "Appearance", false, Singleton, 42),
+        ("Actor" | "ActorBuilder", "clip") => meta("Clip", "Appearance", false, Singleton, 44),
+        ("Actor" | "ActorBuilder", "colorGrade") => {
+            meta("Color Grade", "Appearance", false, Singleton, 46)
+        }
+        ("Actor" | "ActorBuilder", "focus") => meta("Focus", "Appearance", false, Singleton, 48),
+        ("Actor" | "ActorBuilder", "time") => meta("Duration", "Timing", true, Singleton, 60),
+        ("Actor" | "ActorBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 62),
+        ("Actor" | "ActorBuilder", "dissolve") => {
+            meta("Dissolve Mask", "Timing", false, Singleton, 64)
+        }
+        ("Actor" | "ActorBuilder", "oscillate") => {
+            meta("Oscillate", "Motion", false, Sequential, 80)
+        }
+        ("Actor" | "ActorBuilder", "jitter") => meta("Jitter", "Motion", false, Sequential, 82),
+        ("Actor" | "ActorBuilder", "startJitter") => {
+            meta("Start Jitter", "Motion", false, Sequential, 84)
+        }
+        ("Actor" | "ActorBuilder", "stopMotion") => {
+            meta("Stop Motion", "Motion", false, Sequential, 86)
+        }
+
+        // Pictures & video layers (`PictureShowBuilder` / `PictureTransformBuilder` / `PictureHideBuilder`)
+        ("PictureShowBuilder", "at") => meta("Position", "Transform", true, Singleton, 10),
+        ("PictureShowBuilder", "size") => meta("Size", "Transform", true, Singleton, 12),
+        ("PictureShowBuilder", "scale") => meta("Scale", "Transform", true, Singleton, 14),
+        ("PictureShowBuilder", "scaleAxes") => {
+            meta("Scale Axes", "Transform", false, Singleton, 16)
+        }
+        ("PictureShowBuilder", "rotation") => meta("Rotation", "Transform", false, Singleton, 18),
+        ("PictureShowBuilder", "x") => meta("X", "Transform", false, Singleton, 20),
+        ("PictureShowBuilder", "y") => meta("Y", "Transform", false, Singleton, 22),
+        ("PictureShowBuilder", "screenSpace") => {
+            meta("Screen Space", "Transform", false, Singleton, 24)
+        }
+        ("PictureShowBuilder", "view") => meta("View Clip", "Transform", false, Singleton, 26),
+        ("PictureShowBuilder", "slice") => meta("Slice", "Transform", false, Singleton, 27),
+        ("PictureShowBuilder", "frame") => meta("Frame", "Transform", false, Singleton, 28),
+        ("PictureShowBuilder", "layer") => meta("Layer", "Appearance", true, Singleton, 30),
+        ("PictureShowBuilder", "tint") => meta("Tint", "Appearance", false, Singleton, 32),
+        ("PictureShowBuilder", "blur") => meta("Blur", "Appearance", false, Singleton, 34),
+        ("PictureShowBuilder", "grayscaleGamma") => {
+            meta("Grayscale Gamma", "Appearance", false, Singleton, 36)
+        }
+        ("PictureShowBuilder", "looped") => meta("Looped", "Playback", false, Singleton, 38),
+        ("PictureShowBuilder", "time") => meta("Duration", "Timing", true, Singleton, 50),
+        ("PictureShowBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 52),
+        ("PictureShowBuilder", "transition") => {
+            meta("Transition", "Timing", false, ExclusiveGroup("transition"), 54)
+        }
+        ("PictureShowBuilder", "dissolve") => meta(
+            "Dissolve Mask",
+            "Timing",
+            false,
+            ExclusiveGroup("transition"),
+            55,
+        ),
+
+        ("PictureTransformBuilder", "at") => meta("Position", "Transform", true, Singleton, 10),
+        ("PictureTransformBuilder", "scale") => meta("Scale", "Transform", true, Singleton, 12),
+        ("PictureTransformBuilder", "scaleAxes") => {
+            meta("Scale Axes", "Transform", false, Singleton, 14)
+        }
+        ("PictureTransformBuilder", "rotation") => {
+            meta("Rotation", "Transform", false, Singleton, 16)
+        }
+        ("PictureTransformBuilder", "x") => meta("X", "Transform", false, Singleton, 18),
+        ("PictureTransformBuilder", "y") => meta("Y", "Transform", false, Singleton, 20),
+        ("PictureTransformBuilder", "time") => meta("Duration", "Timing", true, Singleton, 50),
+        ("PictureTransformBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 52),
+        ("PictureHideBuilder", "to") => meta("Target", "Transform", true, Singleton, 10),
+
+        // Camera & post-process
+        ("CameraBuilder", "at") => meta("Position", "Transform", true, Singleton, 10),
+        ("CameraBuilder", "zoom") => meta("Zoom", "Transform", true, Singleton, 12),
+        ("CameraBuilder", "offset") => meta("Offset", "Transform", false, Singleton, 14),
+        ("CameraBuilder", "viewScale") => meta("View Scale", "Transform", false, Singleton, 16),
+        ("CameraBuilder", "rotation") => meta("Rotation", "Transform", false, Singleton, 18),
+        ("CameraBuilder", "roll") => meta("Roll", "Transform", false, Singleton, 20),
+        ("CameraBuilder", "projection") => meta("Projection", "Transform", false, Singleton, 22),
+        ("CameraBuilder", "reset") => meta("Reset", "Transform", false, Singleton, 24),
+        ("CameraBuilder", "blur") => meta("Blur", "Appearance", false, Singleton, 30),
+        ("CameraBuilder", "time") => meta("Duration", "Timing", true, Singleton, 50),
+        ("CameraBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 52),
+
+        ("PostProcess", "blur") => meta("Blur", "Appearance", true, Singleton, 10),
+        ("PostProcess", "exposure") => meta("Exposure", "Appearance", true, Singleton, 12),
+        ("PostProcess", "saturation") => meta("Saturation", "Appearance", true, Singleton, 14),
+        ("PostProcess", "grayscaleGamma") => {
+            meta("Grayscale Gamma", "Appearance", true, Singleton, 16)
+        }
+
+        // Composition / Curtain / Clip
+        ("CompositionRevealBuilder", "dissolve") => {
+            meta("Dissolve Mask", "Timing", true, Singleton, 10)
+        }
+        ("CompositionRevealBuilder", "time") => meta("Duration", "Timing", true, Singleton, 12),
+        ("CompositionRevealBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 14),
+
+        ("CurtainBuilder", "color") => meta("Color", "Appearance", true, Singleton, 10),
+        ("CurtainBuilder", "dissolve") => meta("Dissolve Mask", "Timing", false, Singleton, 20),
+        ("CurtainBuilder", "time") => meta("Duration", "Timing", true, Singleton, 22),
+
+        ("SceneClipBuilder", "mask") => meta("Mask Texture", "Appearance", true, Singleton, 10),
+        ("SceneClipBuilder", "at") => meta("Position", "Transform", true, Singleton, 12),
+        ("SceneClipBuilder", "rotation") => meta("Rotation", "Transform", false, Singleton, 14),
+
+        // Audio builders
+        ("MusicBuilder", "volume") => meta("Volume", "Audio", true, Singleton, 10),
+        ("MusicBuilder", "looped") => meta("Looped", "Audio", true, Singleton, 12),
+        ("MusicBuilder", "channel") => meta("Channel", "Audio", false, Singleton, 14),
+        ("MusicBuilder", "time") => meta("Fade Duration", "Timing", true, Singleton, 20),
+
+        ("SfxBuilder" | "NamedSfxBuilder", "volume") => meta("Volume", "Audio", true, Singleton, 10),
+        ("SfxBuilder" | "NamedSfxBuilder", "channel") => {
+            meta("Channel", "Audio", false, Singleton, 12)
+        }
+        ("NamedSfxBuilder", "looped") => meta("Looped", "Audio", true, Singleton, 14),
+        ("NamedSfxBuilder", "voices") => meta("Max Voices", "Audio", false, Singleton, 16),
+        ("SfxBuilder" | "NamedSfxBuilder", "time") => {
+            meta("Fade Duration", "Timing", false, Singleton, 20)
+        }
+
+        ("VoiceBuilder", "volume") => meta("Volume", "Audio", true, Singleton, 10),
+        ("VoiceBuilder", "channel") => meta("Channel", "Audio", false, Singleton, 12),
+        ("VoiceBuilder", "enabled") => meta("Enabled", "Audio", false, Singleton, 14),
+
+        ("AudioStopBuilder" | "AudioVolumeBuilder" | "MovieStopBuilder", "time") => {
+            meta("Fade Duration", "Timing", true, Singleton, 10)
+        }
+
+        // Delay / Printer / UI Mount
+        ("DelayBuilder", "time") => meta("Duration", "Timing", true, Singleton, 10),
+        ("DelayBuilder", "interruptible") => meta("Interruptible", "Timing", false, Singleton, 12),
+        ("DelayBuilder", "unscaled") => meta("Unscaled", "Timing", false, Singleton, 14),
+
+        ("PrinterHideBuilder", "keep") => meta("Keep Text", "Options", false, Singleton, 10),
+        ("PrinterHideBuilder" | "UiMountBuilder" | "SceneFadeBuilder" | "SceneTimedBuilder", "time") => {
+            meta("Duration", "Timing", true, Singleton, 20)
+        }
+
+        // Generic fallbacks for common method names across any other builder
+        (_, "at") => meta("Position", "Transform", false, Singleton, 20),
+        (_, "size") => meta("Size", "Transform", false, Singleton, 22),
+        (_, "scale") => meta("Scale", "Transform", false, Singleton, 24),
+        (_, "rotation") => meta("Rotation", "Transform", false, Singleton, 26),
+        (_, "layer") => meta("Layer", "Appearance", false, Singleton, 30),
+        (_, "tint") => meta("Tint", "Appearance", false, Singleton, 32),
+        (_, "blur") => meta("Blur", "Appearance", false, Singleton, 34),
+        (_, "volume") => meta("Volume", "Audio", false, Singleton, 40),
+        (_, "looped") => meta("Looped", "Playback", false, Singleton, 42),
+        (_, "time") => meta("Duration", "Timing", true, Singleton, 60),
+        (_, "easing") => meta("Easing", "Timing", false, Singleton, 62),
+        (_, "dissolve") => meta("Dissolve Mask", "Timing", false, Singleton, 64),
+        _ => meta(
+            "",
+            if is_terminal { "Actions" } else { "Properties" },
+            false,
+            if is_terminal { Sequential } else { Singleton },
+            500,
+        ),
     }
 }
 
@@ -1197,12 +1429,18 @@ pub fn fluent_api_schema() -> FluentApiSchema {
                         }
                         let is_terminal = return_type_name != *target_name
                             && !return_type_name.ends_with("Builder");
+                        let property = infer_fluent_property_meta(
+                            target_name,
+                            method_name.as_str(),
+                            is_terminal,
+                        );
                         method_schemas.push(FluentMethodSchema {
                             name: method_name.clone(),
                             params: converted_params,
                             return_type: return_type_name,
                             is_terminal,
                             is_statement_commit: false,
+                            property,
                         });
                     }
                     if !method_schemas.is_empty() {
@@ -1277,12 +1515,14 @@ pub fn fluent_api_schema() -> FluentApiSchema {
                 &selector,
                 Some(method_name),
             );
+            let property = infer_fluent_property_meta(&selector, method_name, is_terminal);
             method_schemas.push(FluentMethodSchema {
                 name: method_name.to_string(),
                 params,
                 return_type,
                 is_terminal,
                 is_statement_commit,
+                property,
             });
         }
         if !method_schemas.is_empty() {
@@ -1884,6 +2124,51 @@ mod tests {
         assert_eq!(pic_looped.params.len(), 1);
         assert_eq!(pic_looped.params[0].kind, FluentParamKind::Bool);
         assert!(!pic_looped.is_terminal);
+
+        // Verify property-centric Inspector metadata (pinned, cardinality, groups).
+        let actor_pose = schema
+            .builder("Actor")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "pose")
+            .unwrap();
+        assert_eq!(actor_pose.property.cardinality, FluentCardinality::OrderedList);
+        assert!(actor_pose.property.pinned);
+        assert_eq!(actor_pose.property.label, "Poses");
+
+        let actor_at = schema
+            .builder("ActorBuilder")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "at")
+            .unwrap();
+        assert_eq!(actor_at.property.cardinality, FluentCardinality::Singleton);
+        assert!(actor_at.property.pinned);
+        assert_eq!(actor_at.property.group, "Transform");
+
+        let actor_show = schema
+            .builder("ActorBuilder")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "show")
+            .unwrap();
+        assert_eq!(
+            actor_show.property.cardinality,
+            FluentCardinality::ExclusiveGroup("visibility")
+        );
+
+        let pic_at = schema
+            .builder("PictureShowBuilder")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "at")
+            .unwrap();
+        assert!(pic_at.property.pinned);
+        assert_eq!(pic_at.property.group, "Transform");
 
         // 3) Enum schemas and variants match runtime registrations.
         let assert_enum_variants = |enum_name: &str, expected_variants: &[(&str, usize)]| {

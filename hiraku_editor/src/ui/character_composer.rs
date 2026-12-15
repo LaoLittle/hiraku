@@ -38,7 +38,7 @@ use crate::theme::colors;
 use crate::ui::character_preview::{CharLayersScrollArea, CharacterPreviewState};
 use crate::ui::multi_window::{DetachablePanel, MultiWindowManager};
 
-const MAX_VISIBLE_COMPOSER_CHIPS: usize = 48;
+const MAX_VISIBLE_COMPOSER_CHIPS: usize = 96;
 const MAX_QUICK_TEXTURE_CHIPS: usize = 12;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3183,18 +3183,11 @@ fn rebuild_character_composer_ui(
     // 5. Expressions list chips (filtered + capped at 48, selected expression prioritized)
     if let Ok(exprs_ent) = ui.exprs_list.single() {
         let needle = composer.exprs_search.trim().to_ascii_lowercase();
-        let mut matching: Vec<&String> = doc
+        let matching: Vec<&String> = doc
             .expressions
             .keys()
             .filter(|name| needle.is_empty() || name.to_ascii_lowercase().contains(&needle))
             .collect();
-        if let Some(sel) = composer.selected_expr.as_deref()
-            && let Some(pos) = matching.iter().position(|n| n.as_str() == sel)
-            && pos >= MAX_VISIBLE_COMPOSER_CHIPS
-        {
-            let picked = matching.remove(pos);
-            matching.insert(0, picked);
-        }
         let total_expr_matches = matching.len();
 
         for expr_name in matching.into_iter().take(MAX_VISIBLE_COMPOSER_CHIPS) {
@@ -3537,8 +3530,8 @@ fn rebuild_character_composer_ui(
                 Some((pid, part, checked))
             })
             .collect();
-        // Prioritize already-active parts so they are always visible within the chip cap.
-        filtered_parts.sort_by_key(|(pid, _, checked)| (!*checked, (*pid).as_str()));
+        // Keep parts in strictly stable alphabetical order so toggling checkboxes never reorders buttons.
+        filtered_parts.sort_by(|a, b| a.0.cmp(b.0));
 
         let total_part_chips = filtered_parts.len();
         let parts_wrap = commands
@@ -3547,24 +3540,27 @@ fn rebuild_character_composer_ui(
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 flex_wrap: FlexWrap::Wrap,
-                column_gap: px(4),
+                justify_content: JustifyContent::SpaceBetween,
                 row_gap: px(4),
                 ..default()
             })
             .id();
         for (pid, part, checked) in filtered_parts.into_iter().take(MAX_VISIBLE_COMPOSER_CHIPS) {
-            let lbl = format!(
-                "{} {} [{}]",
-                if checked { "✓" } else { "+" },
-                pid,
-                part.slot.as_deref().unwrap_or("-")
-            );
+            let lbl = format!("{} [{}]", pid, part.slot.as_deref().unwrap_or("-"));
+            let mark = if checked { "✓" } else { "+" };
             let chip = commands
                 .spawn_scene(bsn! {
                     Node {
-                        padding: UiRect::axes(px(6), px(3)),
+                        width: percent(48.8),
+                        height: px(24),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(5),
+                        padding: UiRect::horizontal(px(6)),
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(4)),
+                        overflow: Overflow::clip(),
                     }
                     ToggleExprPartAction { expr: {sel_name.to_string()}, part: {pid.clone()} }
                     BackgroundColor({if checked { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG.with_alpha(0.4) }})
@@ -3572,13 +3568,37 @@ fn rebuild_character_composer_ui(
                     EntityCursor::System(SystemCursorIcon::Pointer)
                     on(on_toggle_expr_part_press)
                     Children [
-                        Text({lbl})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(10.0),
+                        Node {
+                            width: px(10),
+                            flex_shrink: 0.0,
+                            justify_content: JustifyContent::Center,
                         }
-                        TextColor({if checked { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
                         Pickable::IGNORE
+                        Children [
+                            Text({mark})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(10.0),
+                            }
+                            TextColor({if checked { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                            Pickable::IGNORE
+                        ]
+                        --
+                        Node {
+                            flex_grow: 1.0,
+                            min_width: px(0),
+                            overflow: Overflow::clip(),
+                        }
+                        Pickable::IGNORE
+                        Children [
+                            Text({lbl})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(10.0),
+                            }
+                            TextColor({if checked { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                            Pickable::IGNORE
+                        ]
                     ]
                 })
                 .id();
@@ -3628,7 +3648,8 @@ fn rebuild_character_composer_ui(
                     (other, checked)
                 })
                 .collect();
-            filtered_nested.sort_by_key(|(name, checked)| (!*checked, (*name).as_str()));
+            // Keep sub-expressions in strictly stable order so toggling never reorders chips.
+            filtered_nested.sort_by(|a, b| a.0.cmp(b.0));
 
             let total_nested = filtered_nested.len();
             let nested_wrap = commands
@@ -3637,19 +3658,26 @@ fn rebuild_character_composer_ui(
                     display: Display::Flex,
                     flex_direction: FlexDirection::Row,
                     flex_wrap: FlexWrap::Wrap,
-                    column_gap: px(4),
+                    justify_content: JustifyContent::SpaceBetween,
                     row_gap: px(4),
                     ..default()
                 })
                 .id();
             for (other, checked) in filtered_nested.into_iter().take(MAX_VISIBLE_COMPOSER_CHIPS) {
-                let lbl = format!("{} {}", if checked { "✓" } else { "+" }, other);
+                let mark = if checked { "✓" } else { "+" };
                 let chip = commands
                     .spawn_scene(bsn! {
                         Node {
-                            padding: UiRect::axes(px(6), px(3)),
+                            width: percent(48.8),
+                            height: px(24),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(5),
+                            padding: UiRect::horizontal(px(6)),
                             border: UiRect::all(px(1)),
                             border_radius: BorderRadius::all(px(4)),
+                            overflow: Overflow::clip(),
                         }
                         ToggleExprNestedAction { expr: {sel_name.to_string()}, nested: {other.clone()} }
                         BackgroundColor({if checked { colors::TAB_ACTIVE_BG } else { Color::NONE }})
@@ -3657,13 +3685,37 @@ fn rebuild_character_composer_ui(
                         EntityCursor::System(SystemCursorIcon::Pointer)
                         on(on_toggle_expr_nested_press)
                         Children [
-                            Text({lbl})
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::REGULAR),
-                                font_size: FontSize::Px(10.0),
+                            Node {
+                                width: px(10),
+                                flex_shrink: 0.0,
+                                justify_content: JustifyContent::Center,
                             }
-                            TextColor({if checked { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
                             Pickable::IGNORE
+                            Children [
+                                Text({mark})
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::MONO),
+                                    font_size: FontSize::Px(10.0),
+                                }
+                                TextColor({if checked { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                                Pickable::IGNORE
+                            ]
+                            --
+                            Node {
+                                flex_grow: 1.0,
+                                min_width: px(0),
+                                overflow: Overflow::clip(),
+                            }
+                            Pickable::IGNORE
+                            Children [
+                                Text({other.clone()})
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                    font_size: FontSize::Px(10.0),
+                                }
+                                TextColor({if checked { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                                Pickable::IGNORE
+                            ]
                         ]
                     })
                     .id();

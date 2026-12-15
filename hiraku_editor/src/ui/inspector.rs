@@ -26,7 +26,9 @@ use bevy::{
     window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
 };
 
-use hiraku_engine::authoring::{AssetHint, FluentParamKind, FluentParamSchema};
+use hiraku_engine::authoring::{
+    AssetHint, FluentCardinality, FluentMethodSchema, FluentParamKind, FluentParamSchema,
+};
 
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
@@ -116,6 +118,10 @@ enum DropdownTarget {
     AddFluentModifier {
         current_builder: String,
     },
+    AddFluentListItem {
+        builder_type: String,
+        method: String,
+    },
     AwaitTaskTarget,
     ActionCallee,
     ActionArgVar {
@@ -198,6 +204,25 @@ struct FluentFieldBinding {
 
 #[derive(Component, Clone, Copy, Default)]
 struct RemoveFluentModifierBtn(usize);
+
+#[derive(Component, Clone, Default)]
+struct ActivateFluentPropertyBtn {
+    builder_type: String,
+    method: String,
+}
+
+#[derive(Component, Clone, Copy, Default)]
+struct SwapFluentModifiersBtn {
+    a: usize,
+    b: usize,
+}
+
+#[derive(Component, Clone, Default)]
+struct SetFluentExclusiveGroupBtn {
+    builder_type: String,
+    group_methods: Vec<String>,
+    selected_method: Option<String>,
+}
 
 #[derive(Component, Default, Clone, Copy)]
 struct ToggleDialogueSpeakerModeBtn;
@@ -4434,6 +4459,796 @@ fn spawn_add_fluent_property_button(commands: &mut Commands, parent: Entity, cur
     commands.entity(parent).add_child(add_btn);
 }
 
+fn fluent_group_rank(group: &str) -> u16 {
+    match group {
+        "Character" => 10,
+        "Transform" => 20,
+        "Appearance" => 30,
+        "Audio" => 40,
+        "Playback" => 45,
+        "Timing" => 50,
+        "Motion" => 60,
+        "Options" => 70,
+        "Properties" => 80,
+        "Actions" => 90,
+        _ => 100,
+    }
+}
+
+fn fluent_property_display_label(ms: &FluentMethodSchema) -> String {
+    if !ms.property.label.is_empty() {
+        ms.property.label.to_string()
+    } else {
+        let mut chars = ms.name.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+            None => String::new(),
+        }
+    }
+}
+
+fn fluent_exclusive_group_label(group_key: &str) -> String {
+    match group_key {
+        "visibility" => "Visibility".to_string(),
+        "transition" => "Transition".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => "Mode".to_string(),
+            }
+        }
+    }
+}
+
+fn default_fluent_method_args(
+    ms: &FluentMethodSchema,
+    project: &EditorProject,
+    actor_hint: Option<&str>,
+) -> Vec<String> {
+    ms.params
+        .iter()
+        .filter(|p| !p.optional)
+        .map(|p| default_expr_for_kind(&p.kind, project, actor_hint))
+        .collect()
+}
+
+/// Inserts a new fluent modifier cleanly:
+/// - `OrderedList` methods (e.g. `.pose(...)`) are grouped right after the last existing call
+///   of the same method so consecutive poses stay contiguous in `.hks`.
+/// - Other non-terminal modifiers are inserted right before any trailing `.await()` / `.commit()`.
+fn insert_fluent_modifier_smart(
+    modifiers: &mut Vec<FluentModifierCall>,
+    new_mod: FluentModifierCall,
+    is_ordered_list: bool,
+) {
+    if is_ordered_list
+        && let Some(last_same) = modifiers.iter().rposition(|m| m.method == new_mod.method)
+    {
+        modifiers.insert(last_same + 1, new_mod);
+        return;
+    }
+    let insert_before_terminal = !matches!(new_mod.method.as_str(), "await" | "commit")
+        && modifiers
+            .last()
+            .is_some_and(|m| matches!(m.method.as_str(), "await" | "commit"));
+    if insert_before_terminal {
+        let pos = modifiers.len() - 1;
+        modifiers.insert(pos, new_mod);
+    } else {
+        modifiers.push(new_mod);
+    }
+}
+
+fn swap_fluent_modifiers(modifiers: &mut [FluentModifierCall], a: usize, b: usize) -> bool {
+    if a < modifiers.len() && b < modifiers.len() && a != b {
+        modifiers.swap(a, b);
+        true
+    } else {
+        false
+    }
+}
+
+fn set_fluent_exclusive_group_modifier(
+    modifiers: &mut Vec<FluentModifierCall>,
+    group_methods: &[String],
+    replacement: Option<FluentModifierCall>,
+) {
+    let first_pos = modifiers
+        .iter()
+        .position(|m| group_methods.iter().any(|g| g == &m.method));
+    modifiers.retain(|m| !group_methods.iter().any(|g| g == &m.method));
+    if let Some(new_mod) = replacement {
+        if let Some(pos) = first_pos {
+            let clamped = pos.min(modifiers.len());
+            modifiers.insert(clamped, new_mod);
+        } else {
+            insert_fluent_modifier_smart(modifiers, new_mod, false);
+        }
+    }
+}
+
+fn spawn_fluent_group_header(commands: &mut Commands, parent: Entity, title: &str) {
+    let hdr = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+                margin: UiRect::top(px(6)),
+                padding: UiRect::bottom(px(2)),
+                border: UiRect::bottom(px(1)),
+            }
+            BorderColor::all(colors::PANEL_BORDER.with_alpha(0.55))
+            Children [
+                Text({title.to_ascii_uppercase()})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(9.5),
+                }
+                TextColor({colors::TEXT_MUTED})
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(hdr);
+}
+
+fn spawn_fluent_reset_button(commands: &mut Commands, mod_idx: usize) -> Entity {
+    commands
+        .spawn_scene(bsn! {
+            Node {
+                height: px(25),
+                width: px(22),
+                flex_shrink: 0.0,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({Color::NONE})
+            RemoveFluentModifierBtn(mod_idx)
+            Tooltip("Reset to default")
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_remove_fluent_modifier)
+            Children [
+                @{icons::icon(Icon::RotateCcw, 11.0, colors::TEXT_MUTED)}
+                Pickable::IGNORE
+            ]
+        })
+        .id()
+}
+
+fn spawn_ghost_fluent_property_row(
+    commands: &mut Commands,
+    parent: Entity,
+    builder_type: &str,
+    ms: &FluentMethodSchema,
+) {
+    let label = fluent_property_display_label(ms);
+    let placeholder = if ms.params.is_empty() {
+        "off".to_string()
+    } else if ms.params.len() == 1 {
+        match &ms.params[0].kind {
+            FluentParamKind::Duration => "default (0s)".to_string(),
+            FluentParamKind::Bool => "default (false)".to_string(),
+            FluentParamKind::Float => "default".to_string(),
+            FluentParamKind::Int => "default (0)".to_string(),
+            _ => "default".to_string(),
+        }
+    } else {
+        "default".to_string()
+    };
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+            }
+            Children [
+                Node {
+                    width: px(92),
+                    flex_shrink: 0.0,
+                    overflow: Overflow::clip(),
+                }
+                Children [
+                    Text({label})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::FIELD_UNASSIGNED_TEXT})
+                ]
+                --
+                Node {
+                    flex_grow: 1.0,
+                    min_width: px(0),
+                    height: px(25),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    padding: UiRect::horizontal(px(8)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({colors::WORKSPACE_BG.with_alpha(0.55)})
+                BorderColor::all(colors::FIELD_UNASSIGNED_BORDER)
+                ActivateFluentPropertyBtn {
+                    builder_type: {builder_type.to_string()},
+                    method: {ms.name.clone()},
+                }
+                Tooltip("Set property override")
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_activate_fluent_property)
+                Children [
+                    Text({placeholder})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({colors::FIELD_UNASSIGNED_TEXT})
+                    Pickable::IGNORE
+                    --
+                    @{icons::icon(Icon::Plus, 11.0, colors::TEXT_MUTED)}
+                    Pickable::IGNORE
+                ]
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(row);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_fluent_ordered_list_widget(
+    commands: &mut Commands,
+    parent: Entity,
+    project: &EditorProject,
+    builder_type: &str,
+    ms: &FluentMethodSchema,
+    entries: &[(usize, &FluentModifierCall)],
+) {
+    let label = fluent_property_display_label(ms);
+    let is_empty = entries.is_empty();
+    let header_title = format!("{label} ({})", entries.len());
+    let add_target = DropdownTarget::AddFluentListItem {
+        builder_type: builder_type.to_string(),
+        method: ms.name.clone(),
+    };
+    let card_border = if is_empty {
+        colors::PANEL_BORDER.with_alpha(0.7)
+    } else {
+        colors::FIELD_ASSIGNED_BORDER
+    };
+    let title_color = if is_empty {
+        colors::TEXT_MUTED
+    } else {
+        colors::TEXT_PRIMARY
+    };
+
+    let card = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(4),
+                padding: UiRect::all(px(6)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+            }
+            BackgroundColor({colors::WORKSPACE_BG.with_alpha(0.6)})
+            BorderColor::all(card_border)
+            Children [
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                }
+                Children [
+                    Text({header_title})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({title_color})
+                    --
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(3),
+                        padding: UiRect::axes(px(7), px(3)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BackgroundColor({colors::GRAPH_PORT_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    DropdownTrigger { target: {add_target} }
+                    Tooltip("Add item to list")
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_dropdown_trigger_press)
+                    Children [
+                        @{icons::icon(Icon::Plus, 10.5, colors::TEXT_PRIMARY)}
+                        Pickable::IGNORE
+                        --
+                        Text("Add")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(10.5),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                    ]
+                ]
+            ]
+        })
+        .id();
+
+    if entries.is_empty() {
+        let hint = commands
+            .spawn_scene(bsn! {
+                Text("Default basis — click + Add to stack poses")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(10.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+            })
+            .id();
+        commands.entity(card).add_child(hint);
+    } else {
+        let param0 = ms.params.first().cloned().unwrap_or(FluentParamSchema {
+            kind: FluentParamKind::Any,
+            optional: false,
+        });
+        let has_dropdown = match &param0.kind {
+            FluentParamKind::Enum { .. } | FluentParamKind::Bool => true,
+            FluentParamKind::String { asset_hint } => !matches!(asset_hint, AssetHint::None),
+            _ => false,
+        };
+        for (list_idx, &(mod_idx, m)) in entries.iter().enumerate() {
+            let val = m.args.first().map(String::as_str).unwrap_or("");
+            let input_entity = commands
+                .spawn_scene(bsn! {
+                    @FeathersTextInput
+                    FluentFieldBinding { mod_index: {Some(mod_idx)}, arg_index: 0 }
+                    InitialFieldValue({val.to_string()})
+                    InheritableFont {
+                        font: fonts::MONO,
+                        font_size: size::COMPACT_FONT,
+                    }
+                    AutocompleteContext::HksCode
+                    on(on_field_text_changed)
+                })
+                .id();
+            let input_box = commands
+                .spawn_scene(bsn! {
+                    @FeathersTextInputContainer
+                    Node {
+                        flex_grow: 1.0,
+                        min_width: px(0),
+                        min_height: px(24),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BorderColor::all(colors::FIELD_ASSIGNED_BORDER)
+                })
+                .id();
+            commands.entity(input_box).add_child(input_entity);
+
+            let row = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                    }
+                    Children [
+                        Node {
+                            width: px(18),
+                            flex_shrink: 0.0,
+                            justify_content: JustifyContent::Center,
+                        }
+                        Children [
+                            Text({format!("{}.", list_idx + 1)})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(10.0),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                        ]
+                    ]
+                })
+                .id();
+            commands.entity(row).add_child(input_box);
+
+            if has_dropdown {
+                let drop_btn = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            height: px(24),
+                            padding: UiRect::horizontal(px(5)),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        BackgroundColor({colors::GRAPH_PORT_BG})
+                        BorderColor::all(colors::PANEL_BORDER)
+                        DropdownTrigger {
+                            target: {DropdownTarget::FluentModifierArg { mod_index: mod_idx, arg_index: 0 }},
+                        }
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_dropdown_trigger_press)
+                        Children [
+                            @{icons::icon(Icon::ChevronDown, 11.0, colors::TEXT_PRIMARY)}
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(row).add_child(drop_btn);
+            }
+
+            if entries.len() > 1 {
+                if list_idx > 0 {
+                    let prev_mod_idx = entries[list_idx - 1].0;
+                    let up_btn = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                height: px(24),
+                                width: px(20),
+                                flex_shrink: 0.0,
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                border_radius: BorderRadius::all(px(3)),
+                            }
+                            BackgroundColor({Color::NONE})
+                            SwapFluentModifiersBtn { a: {mod_idx}, b: {prev_mod_idx} }
+                            Tooltip("Move up")
+                            EntityCursor::System(SystemCursorIcon::Pointer)
+                            on(on_swap_fluent_modifiers)
+                            Children [
+                                @{icons::icon(Icon::ChevronUp, 11.0, colors::TEXT_MUTED)}
+                                Pickable::IGNORE
+                            ]
+                        })
+                        .id();
+                    commands.entity(row).add_child(up_btn);
+                }
+                if list_idx + 1 < entries.len() {
+                    let next_mod_idx = entries[list_idx + 1].0;
+                    let down_btn = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                height: px(24),
+                                width: px(20),
+                                flex_shrink: 0.0,
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                border_radius: BorderRadius::all(px(3)),
+                            }
+                            BackgroundColor({Color::NONE})
+                            SwapFluentModifiersBtn { a: {mod_idx}, b: {next_mod_idx} }
+                            Tooltip("Move down")
+                            EntityCursor::System(SystemCursorIcon::Pointer)
+                            on(on_swap_fluent_modifiers)
+                            Children [
+                                @{icons::icon(Icon::ChevronDown, 11.0, colors::TEXT_MUTED)}
+                                Pickable::IGNORE
+                            ]
+                        })
+                        .id();
+                    commands.entity(row).add_child(down_btn);
+                }
+            }
+
+            let del_btn = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        height: px(24),
+                        width: px(20),
+                        flex_shrink: 0.0,
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    BackgroundColor({Color::NONE})
+                    RemoveFluentModifierBtn(mod_idx)
+                    Tooltip("Remove")
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_remove_fluent_modifier)
+                    Children [
+                        @{icons::icon(Icon::X, 11.0, colors::TEXT_MUTED)}
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(row).add_child(del_btn);
+            commands.entity(card).add_child(row);
+
+            // If this list item ever has extra trailing arguments, still render them losslessly.
+            for (arg_idx, extra_val) in m.args.iter().enumerate().skip(1) {
+                let p_schema = ms.params.get(arg_idx).cloned().unwrap_or(FluentParamSchema {
+                    kind: FluentParamKind::Any,
+                    optional: false,
+                });
+                let arg_lbl = fluent_param_label(arg_idx, &p_schema, false);
+                spawn_fluent_param_control(
+                    commands,
+                    card,
+                    project,
+                    &arg_lbl,
+                    &p_schema,
+                    extra_val,
+                    FluentFieldBinding {
+                        mod_index: Some(mod_idx),
+                        arg_index: arg_idx,
+                    },
+                    DropdownTarget::FluentModifierArg {
+                        mod_index: mod_idx,
+                        arg_index: arg_idx,
+                    },
+                );
+            }
+        }
+    }
+
+    commands.entity(parent).add_child(card);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_fluent_exclusive_group_widget(
+    commands: &mut Commands,
+    parent: Entity,
+    project: &EditorProject,
+    builder_type: &str,
+    group_key: &str,
+    group_methods: &[&FluentMethodSchema],
+    active: Option<(usize, &FluentModifierCall, &FluentMethodSchema)>,
+) {
+    let all_names: Vec<String> = group_methods.iter().map(|m| m.name.clone()).collect();
+    let label = fluent_exclusive_group_label(group_key);
+
+    let pills_row = commands
+        .spawn_scene(bsn! {
+            Node {
+                flex_grow: 1.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                align_items: AlignItems::Center,
+                column_gap: px(4),
+                row_gap: px(4),
+            }
+        })
+        .id();
+
+    let is_none = active.is_none();
+    let none_pill = commands
+        .spawn_scene(bsn! {
+            Node {
+                padding: UiRect::axes(px(8), px(3)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({if is_none { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+            BorderColor::all(if is_none { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+            SetFluentExclusiveGroupBtn {
+                builder_type: {builder_type.to_string()},
+                group_methods: {all_names.clone()},
+                selected_method: None,
+            }
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_set_fluent_exclusive_group)
+            Children [
+                Text("Default")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(10.5),
+                }
+                TextColor({if is_none { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                Pickable::IGNORE
+            ]
+        })
+        .id();
+    commands.entity(pills_row).add_child(none_pill);
+
+    for ms in group_methods {
+        let is_selected = active.is_some_and(|(_, m, _)| m.method == ms.name);
+        let pill_label = fluent_property_display_label(ms);
+        let pill = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(8), px(3)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({if is_selected { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if is_selected { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                SetFluentExclusiveGroupBtn {
+                    builder_type: {builder_type.to_string()},
+                    group_methods: {all_names.clone()},
+                    selected_method: {Some(ms.name.clone())},
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_set_fluent_exclusive_group)
+                Children [
+                    Text({pill_label})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({if is_selected { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(pills_row).add_child(pill);
+    }
+
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+            }
+            Children [
+                Node {
+                    width: px(92),
+                    flex_shrink: 0.0,
+                    overflow: Overflow::clip(),
+                }
+                Children [
+                    Text({label})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({if is_none { colors::FIELD_UNASSIGNED_TEXT } else { colors::TEXT_PRIMARY }})
+                ]
+            ]
+        })
+        .id();
+    commands.entity(row).add_child(pills_row);
+    commands.entity(parent).add_child(row);
+
+    if let Some((mod_idx, m, ms)) = active {
+        for (arg_idx, val) in m.args.iter().enumerate() {
+            let p_schema = ms.params.get(arg_idx).cloned().unwrap_or(FluentParamSchema {
+                kind: FluentParamKind::Any,
+                optional: false,
+            });
+            let arg_lbl = fluent_param_label(arg_idx, &p_schema, m.args.len() == 1);
+            spawn_fluent_param_control(
+                commands,
+                parent,
+                project,
+                &arg_lbl,
+                &p_schema,
+                val,
+                FluentFieldBinding {
+                    mod_index: Some(mod_idx),
+                    arg_index: arg_idx,
+                },
+                DropdownTarget::FluentModifierArg {
+                    mod_index: mod_idx,
+                    arg_index: arg_idx,
+                },
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_active_fluent_modifier(
+    commands: &mut Commands,
+    parent: Entity,
+    project: &EditorProject,
+    mod_idx: usize,
+    m: &FluentModifierCall,
+    method_schema: Option<&FluentMethodSchema>,
+) {
+    let display_label = method_schema
+        .map(fluent_property_display_label)
+        .unwrap_or_else(|| format!(".{}", m.method));
+
+    // Compact single-row property for 1-arg methods: `Label [control] [↺]`
+    if m.args.len() == 1 {
+        let param_schema = method_schema
+            .and_then(|ms| ms.params.first())
+            .cloned()
+            .unwrap_or(FluentParamSchema {
+                kind: FluentParamKind::Any,
+                optional: false,
+            });
+        let row = spawn_fluent_param_control(
+            commands,
+            parent,
+            project,
+            &display_label,
+            &param_schema,
+            &m.args[0],
+            FluentFieldBinding {
+                mod_index: Some(mod_idx),
+                arg_index: 0,
+            },
+            DropdownTarget::FluentModifierArg {
+                mod_index: mod_idx,
+                arg_index: 0,
+            },
+        );
+        let reset_btn = spawn_fluent_reset_button(commands, mod_idx);
+        commands.entity(row).add_child(reset_btn);
+        return;
+    }
+
+    // Zero-arg flag or multi-arg property: clean header + indented argument controls.
+    let mod_header = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect::axes(px(6), px(3)),
+                margin: UiRect::top(px(2)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({colors::PANEL_HEADER_BG})
+            Children [
+                Text({if m.args.is_empty() { format!("{display_label} (active)") } else { display_label }})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(11.0),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+            ]
+        })
+        .id();
+    let reset_btn = spawn_fluent_reset_button(commands, mod_idx);
+    commands.entity(mod_header).add_child(reset_btn);
+    commands.entity(parent).add_child(mod_header);
+
+    for (arg_idx, val) in m.args.iter().enumerate() {
+        let param_schema = method_schema
+            .and_then(|ms| ms.params.get(arg_idx))
+            .cloned()
+            .unwrap_or(FluentParamSchema {
+                kind: FluentParamKind::Any,
+                optional: false,
+            });
+        let lbl = fluent_param_label(arg_idx, &param_schema, m.args.len() == 1);
+        spawn_fluent_param_control(
+            commands,
+            parent,
+            project,
+            &lbl,
+            &param_schema,
+            val,
+            FluentFieldBinding {
+                mod_index: Some(mod_idx),
+                arg_index: arg_idx,
+            },
+            DropdownTarget::FluentModifierArg {
+                mod_index: mod_idx,
+                arg_index: arg_idx,
+            },
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_fluent_call_inspector(
     commands: &mut Commands,
@@ -4510,94 +5325,269 @@ fn spawn_fluent_call_inspector(
         }
     }
 
+    // Partition modifiers into builder stages (most commands have 1 stage; e.g. `SfxBuilder -> NamedSfxBuilder`
+    // cleanly gets 2 stages so properties stay scoped to their owning builder).
+    struct BuilderStage<'a> {
+        builder_name: &'a str,
+        items: Vec<(usize, &'a FluentModifierCall, Option<&'a FluentMethodSchema>)>,
+    }
+    let mut stages: Vec<BuilderStage<'_>> = vec![BuilderStage {
+        builder_name: builder_type,
+        items: Vec::new(),
+    }];
     let mut cur_builder = builder_type;
     let mut pre_terminal_builder = builder_type;
+
     for (mod_idx, m) in modifiers.iter().enumerate() {
+        let is_trailing_terminal =
+            mod_idx + 1 == modifiers.len() && matches!(m.method.as_str(), "await" | "commit");
         let method_schema = schema
             .builder(cur_builder)
             .and_then(|b| b.methods.iter().find(|entry| entry.name == m.method));
-        let mod_header = commands
-            .spawn_scene(bsn! {
-                Node {
-                    width: percent(100),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
-                    padding: UiRect::axes(px(6), px(3)),
-                    margin: UiRect::top(px(4)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({colors::PANEL_HEADER_BG})
-                Children [
-                    Text({format!(".{}({})", m.method, m.args.join(", "))})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(11.0),
-                    }
-                    TextColor({colors::TEXT_PRIMARY})
-                ]
-            })
-            .id();
-        let remove_btn = commands
-            .spawn_scene(bsn! {
-                Node {
-                    padding: UiRect::axes(px(5), px(2)),
-                    border_radius: BorderRadius::all(px(3)),
-                }
-                BackgroundColor({Color::NONE})
-                RemoveFluentModifierBtn(mod_idx)
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_remove_fluent_modifier)
-                Children [
-                    @{icons::icon(Icon::X, 11.0, colors::TEXT_MUTED)}
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(mod_header).add_child(remove_btn);
-        commands.entity(parent).add_child(mod_header);
-
-        for (arg_idx, val) in m.args.iter().enumerate() {
-            let param_schema = method_schema
-                .and_then(|ms| ms.params.get(arg_idx))
-                .cloned()
-                .unwrap_or(FluentParamSchema {
-                    kind: FluentParamKind::Any,
-                    optional: false,
-                });
-            let lbl = fluent_param_label(
-                arg_idx,
-                &param_schema,
-                m.args.len() == 1,
-            );
-            spawn_fluent_param_control(
-                commands,
-                parent,
-                project,
-                &lbl,
-                &param_schema,
-                val,
-                FluentFieldBinding {
-                    mod_index: Some(mod_idx),
-                    arg_index: arg_idx,
-                },
-                DropdownTarget::FluentModifierArg {
-                    mod_index: mod_idx,
-                    arg_index: arg_idx,
-                },
-            );
-        }
-
-        let is_trailing_terminal =
-            mod_idx + 1 == modifiers.len() && matches!(m.method.as_str(), "await" | "commit");
         if is_trailing_terminal {
             pre_terminal_builder = cur_builder;
+            if let Some(ms) = method_schema {
+                cur_builder = ms.return_type.as_str();
+            }
+            // Trailing `.await()` / `.commit()` is already represented by execution mode controls.
+            continue;
         }
+        stages
+            .last_mut()
+            .expect("stages is non-empty")
+            .items
+            .push((mod_idx, m, method_schema));
+
         if let Some(ms) = method_schema {
-            cur_builder = ms.return_type.as_str();
-            if !is_trailing_terminal {
+            let next_builder = ms.return_type.as_str();
+            if next_builder != cur_builder && schema.builder(next_builder).is_some() {
+                cur_builder = next_builder;
                 pre_terminal_builder = cur_builder;
+                stages.push(BuilderStage {
+                    builder_name: cur_builder,
+                    items: Vec::new(),
+                });
+            } else {
+                cur_builder = next_builder;
+                pre_terminal_builder = cur_builder;
+            }
+        }
+    }
+
+    // Render each builder stage in clean grouped property-centric form.
+    for stage in &stages {
+        let Some(builder_schema) = schema.builder(stage.builder_name) else {
+            for &(mod_idx, m, ms) in &stage.items {
+                spawn_active_fluent_modifier(commands, parent, project, mod_idx, m, ms);
+            }
+            continue;
+        };
+
+        let mut singletons: std::collections::HashMap<&str, (usize, &FluentModifierCall, &FluentMethodSchema)> =
+            std::collections::HashMap::new();
+        let mut ordered_lists: std::collections::HashMap<&str, Vec<(usize, &FluentModifierCall)>> =
+            std::collections::HashMap::new();
+        let mut exclusive_active: std::collections::HashMap<&str, (usize, &FluentModifierCall, &FluentMethodSchema)> =
+            std::collections::HashMap::new();
+        let mut extra_sequential: Vec<(usize, &FluentModifierCall, Option<&FluentMethodSchema>)> =
+            Vec::new();
+
+        for &(mod_idx, m, ms_opt) in &stage.items {
+            let Some(ms) = ms_opt else {
+                extra_sequential.push((mod_idx, m, None));
+                continue;
+            };
+            match ms.property.cardinality {
+                FluentCardinality::Singleton => {
+                    if !singletons.contains_key(ms.name.as_str()) {
+                        singletons.insert(ms.name.as_str(), (mod_idx, m, ms));
+                    } else {
+                        // Preserve hand-written duplicate calls losslessly.
+                        extra_sequential.push((mod_idx, m, Some(ms)));
+                    }
+                }
+                FluentCardinality::OrderedList => {
+                    ordered_lists
+                        .entry(ms.name.as_str())
+                        .or_default()
+                        .push((mod_idx, m));
+                }
+                FluentCardinality::ExclusiveGroup(gk) => {
+                    if !exclusive_active.contains_key(gk) {
+                        exclusive_active.insert(gk, (mod_idx, m, ms));
+                    } else {
+                        extra_sequential.push((mod_idx, m, Some(ms)));
+                    }
+                }
+                FluentCardinality::Sequential => {
+                    extra_sequential.push((mod_idx, m, Some(ms)));
+                }
+            }
+        }
+
+        // Collect all renderable property slots for this stage (pinned + active).
+        enum StageEntry<'a> {
+            ActiveSingleton {
+                mod_idx: usize,
+                m: &'a FluentModifierCall,
+                ms: &'a FluentMethodSchema,
+            },
+            GhostSingleton {
+                ms: &'a FluentMethodSchema,
+            },
+            OrderedList {
+                ms: &'a FluentMethodSchema,
+                entries: Vec<(usize, &'a FluentModifierCall)>,
+            },
+            ExclusiveGroup {
+                group_key: &'static str,
+                methods: Vec<&'a FluentMethodSchema>,
+                active: Option<(usize, &'a FluentModifierCall, &'a FluentMethodSchema)>,
+            },
+            Sequential {
+                mod_idx: usize,
+                m: &'a FluentModifierCall,
+                ms: Option<&'a FluentMethodSchema>,
+            },
+        }
+
+        let mut planned: Vec<(&'static str, u16, String, StageEntry<'_>)> = Vec::new();
+        let mut seen_exclusive: std::collections::HashSet<&'static str> =
+            std::collections::HashSet::new();
+
+        for ms in &builder_schema.methods {
+            if matches!(ms.name.as_str(), "await" | "commit") {
+                continue;
+            }
+            match ms.property.cardinality {
+                FluentCardinality::Singleton => {
+                    if let Some(&(mod_idx, m, m_schema)) = singletons.get(ms.name.as_str()) {
+                        planned.push((
+                            ms.property.group,
+                            ms.property.order,
+                            ms.name.clone(),
+                            StageEntry::ActiveSingleton {
+                                mod_idx,
+                                m,
+                                ms: m_schema,
+                            },
+                        ));
+                    } else if ms.property.pinned {
+                        planned.push((
+                            ms.property.group,
+                            ms.property.order,
+                            ms.name.clone(),
+                            StageEntry::GhostSingleton { ms },
+                        ));
+                    }
+                }
+                FluentCardinality::OrderedList => {
+                    let entries = ordered_lists.remove(ms.name.as_str()).unwrap_or_default();
+                    if ms.property.pinned || !entries.is_empty() {
+                        planned.push((
+                            ms.property.group,
+                            ms.property.order,
+                            ms.name.clone(),
+                            StageEntry::OrderedList { ms, entries },
+                        ));
+                    }
+                }
+                FluentCardinality::ExclusiveGroup(gk) => {
+                    if !seen_exclusive.insert(gk) {
+                        continue;
+                    }
+                    let mut group_methods: Vec<&FluentMethodSchema> = builder_schema
+                        .methods
+                        .iter()
+                        .filter(|entry| {
+                            entry.property.cardinality == FluentCardinality::ExclusiveGroup(gk)
+                        })
+                        .collect();
+                    group_methods.sort_by_key(|m| (m.property.order, m.name.as_str()));
+                    let active = exclusive_active.get(gk).copied();
+                    let any_pinned = group_methods.iter().any(|m| m.property.pinned);
+                    if active.is_some() || any_pinned || gk == "visibility" {
+                        let first_order = group_methods
+                            .first()
+                            .map(|m| m.property.order)
+                            .unwrap_or(50);
+                        let first_group = group_methods
+                            .first()
+                            .map(|m| m.property.group)
+                            .unwrap_or("Properties");
+                        planned.push((
+                            first_group,
+                            first_order,
+                            gk.to_string(),
+                            StageEntry::ExclusiveGroup {
+                                group_key: gk,
+                                methods: group_methods,
+                                active,
+                            },
+                        ));
+                    }
+                }
+                FluentCardinality::Sequential => {}
+            }
+        }
+
+        for (mod_idx, m, ms) in extra_sequential {
+            let grp = ms.map(|s| s.property.group).unwrap_or("Properties");
+            let ord = ms.map(|s| s.property.order).unwrap_or(600);
+            planned.push((
+                grp,
+                ord,
+                format!("{:04}_{}", mod_idx, m.method),
+                StageEntry::Sequential { mod_idx, m, ms },
+            ));
+        }
+
+        planned.sort_by(|a, b| {
+            (fluent_group_rank(a.0), a.1, a.2.as_str())
+                .cmp(&(fluent_group_rank(b.0), b.1, b.2.as_str()))
+        });
+
+        let mut current_group: Option<&str> = None;
+        for (group, _, _, entry) in planned {
+            if current_group != Some(group) {
+                spawn_fluent_group_header(commands, parent, group);
+                current_group = Some(group);
+            }
+            match entry {
+                StageEntry::ActiveSingleton { mod_idx, m, ms } => {
+                    spawn_active_fluent_modifier(commands, parent, project, mod_idx, m, Some(ms));
+                }
+                StageEntry::GhostSingleton { ms } => {
+                    spawn_ghost_fluent_property_row(commands, parent, stage.builder_name, ms);
+                }
+                StageEntry::OrderedList { ms, entries } => {
+                    spawn_fluent_ordered_list_widget(
+                        commands,
+                        parent,
+                        project,
+                        stage.builder_name,
+                        ms,
+                        &entries,
+                    );
+                }
+                StageEntry::ExclusiveGroup {
+                    group_key,
+                    methods,
+                    active,
+                } => {
+                    spawn_fluent_exclusive_group_widget(
+                        commands,
+                        parent,
+                        project,
+                        stage.builder_name,
+                        group_key,
+                        &methods,
+                        active,
+                    );
+                }
+                StageEntry::Sequential { mod_idx, m, ms } => {
+                    spawn_active_fluent_modifier(commands, parent, project, mod_idx, m, ms);
+                }
             }
         }
     }
@@ -4688,7 +5678,7 @@ fn spawn_fluent_param_control(
     value: &str,
     binding: FluentFieldBinding,
     dropdown_target: DropdownTarget,
-) {
+) -> Entity {
     // Typed `.pos(x, y)` / `.rel(x, y)` dual-axis numeric editor
     if let Some((pt_kind, x_str, y_str)) = parse_point_expr(value) {
         let kind_label = pt_kind.prefix().to_string();
@@ -4799,7 +5789,7 @@ fn spawn_fluent_param_control(
         commands.entity(row).add_child(y_lbl);
         commands.entity(row).add_child(y_box);
         commands.entity(parent).add_child(row);
-        return;
+        return row;
     }
 
     // Typed Duration (`0.5s` / `500ms`) numeric + unit toggle editor
@@ -4882,7 +5872,7 @@ fn spawn_fluent_param_control(
             .id();
         commands.entity(row).add_child(unit_btn);
         commands.entity(parent).add_child(row);
-        return;
+        return row;
     }
 
     let input_entity = commands
@@ -4973,6 +5963,7 @@ fn spawn_fluent_param_control(
         commands.entity(row).add_child(drop_btn);
     }
     commands.entity(parent).add_child(row);
+    row
 }
 
 fn on_remove_fluent_modifier(
@@ -4995,6 +5986,115 @@ fn on_remove_fluent_modifier(
         if let Some(updated) = state.draft.clone() {
             project.apply_inspector_edit_and_save(updated);
         }
+    }
+    press.propagate(false);
+}
+
+fn on_activate_fluent_property(
+    mut press: On<PointerPress>,
+    q_btns: Query<&ActivateFluentPropertyBtn>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(btn) = q_btns.get(press.event_target()) else {
+        return;
+    };
+    let schema = story_fluent_schema();
+    let Some(builder) = schema.builder(&btn.builder_type) else {
+        return;
+    };
+    let Some(ms) = builder.methods.iter().find(|entry| entry.name == btn.method) else {
+        return;
+    };
+    let Some(CommandFields::FluentCall {
+        root_callee,
+        receiver_is_var,
+        root_args,
+        modifiers,
+        ..
+    }) = state.draft.as_mut()
+    else {
+        return;
+    };
+    let actor_hint = infer_actor_character_id(&project, root_callee, *receiver_is_var, root_args);
+    let default_args = default_fluent_method_args(ms, &project, actor_hint.as_deref());
+    let new_mod = FluentModifierCall {
+        method: ms.name.clone(),
+        args: default_args,
+    };
+    insert_fluent_modifier_smart(
+        modifiers,
+        new_mod,
+        ms.property.cardinality == FluentCardinality::OrderedList,
+    );
+    if let Some(updated) = state.draft.clone() {
+        project.apply_inspector_edit_and_save(updated);
+    }
+    press.propagate(false);
+}
+
+fn on_swap_fluent_modifiers(
+    mut press: On<PointerPress>,
+    q_btns: Query<&SwapFluentModifiersBtn>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(btn) = q_btns.get(press.event_target()) else {
+        return;
+    };
+    let Some(CommandFields::FluentCall { modifiers, .. }) = state.draft.as_mut() else {
+        return;
+    };
+    if swap_fluent_modifiers(modifiers, btn.a, btn.b)
+        && let Some(updated) = state.draft.clone()
+    {
+        project.apply_inspector_edit_and_save(updated);
+    }
+    press.propagate(false);
+}
+
+fn on_set_fluent_exclusive_group(
+    mut press: On<PointerPress>,
+    q_btns: Query<&SetFluentExclusiveGroupBtn>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(btn) = q_btns.get(press.event_target()) else {
+        return;
+    };
+    let schema = story_fluent_schema();
+    let Some(CommandFields::FluentCall {
+        root_callee,
+        receiver_is_var,
+        root_args,
+        modifiers,
+        ..
+    }) = state.draft.as_mut()
+    else {
+        return;
+    };
+    let replacement = btn.selected_method.as_deref().and_then(|sel| {
+        let builder = schema.builder(&btn.builder_type)?;
+        let ms = builder.methods.iter().find(|entry| entry.name == sel)?;
+        let actor_hint =
+            infer_actor_character_id(&project, root_callee, *receiver_is_var, root_args);
+        Some(FluentModifierCall {
+            method: ms.name.clone(),
+            args: default_fluent_method_args(ms, &project, actor_hint.as_deref()),
+        })
+    });
+    set_fluent_exclusive_group_modifier(modifiers, &btn.group_methods, replacement);
+    if let Some(updated) = state.draft.clone() {
+        project.apply_inspector_edit_and_save(updated);
     }
     press.propagate(false);
 }
@@ -5167,9 +6267,43 @@ fn build_dropdown_options(
             let Some(builder) = schema.builder(current_builder) else {
                 return Vec::new();
             };
-            builder
+            let existing_methods: std::collections::HashSet<&str> = match draft {
+                CommandFields::FluentCall { modifiers, .. } => {
+                    modifiers.iter().map(|m| m.method.as_str()).collect()
+                }
+                _ => std::collections::HashSet::new(),
+            };
+            let mut methods: Vec<&FluentMethodSchema> = builder
                 .methods
                 .iter()
+                .filter(|m| {
+                    if matches!(m.name.as_str(), "await" | "commit")
+                        && existing_methods.contains(m.name.as_str())
+                    {
+                        return false;
+                    }
+                    if m.property.cardinality == FluentCardinality::Singleton
+                        && existing_methods.contains(m.name.as_str())
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .collect();
+            methods.sort_by(|a, b| {
+                (
+                    fluent_group_rank(a.property.group),
+                    a.property.order,
+                    a.name.as_str(),
+                )
+                    .cmp(&(
+                        fluent_group_rank(b.property.group),
+                        b.property.order,
+                        b.name.as_str(),
+                    ))
+            });
+            methods
+                .into_iter()
                 .map(|m| {
                     let sig = if m.params.is_empty() {
                         "()".to_string()
@@ -5183,14 +6317,56 @@ fn build_dropdown_options(
                                 .join(", ")
                         )
                     };
+                    let nice = fluent_property_display_label(m);
                     DropdownOption {
-                        label: format!(".{}{sig}", m.name),
+                        label: if nice.eq_ignore_ascii_case(&m.name) {
+                            format!(".{}{sig}", m.name)
+                        } else {
+                            format!("{nice} · .{}{sig}", m.name)
+                        },
                         insert_value: m.name.clone(),
-                        detail: m.return_type.clone(),
+                        detail: m.property.group.to_string(),
                         selected: false,
                     }
                 })
                 .collect()
+        }
+        DropdownTarget::AddFluentListItem {
+            builder_type,
+            method,
+        } => {
+            let CommandFields::FluentCall {
+                root_callee,
+                receiver_is_var,
+                root_args,
+                ..
+            } = draft
+            else {
+                return Vec::new();
+            };
+            let Some(ms) = schema
+                .builder(builder_type)
+                .and_then(|b| b.methods.iter().find(|entry| entry.name == *method))
+            else {
+                return Vec::new();
+            };
+            let param0 = ms.params.first().cloned().unwrap_or(FluentParamSchema {
+                kind: FluentParamKind::Any,
+                optional: false,
+            });
+            let actor_hint =
+                infer_actor_character_id(project, root_callee, *receiver_is_var, root_args);
+            let mut opts = options_for_param(&param0, "", project, actor_hint.as_deref());
+            if opts.is_empty() {
+                let def = default_expr_for_kind(&param0.kind, project, actor_hint.as_deref());
+                opts.push(DropdownOption {
+                    label: def.clone(),
+                    insert_value: def,
+                    detail: format!(".{method}"),
+                    selected: false,
+                });
+            }
+            opts
         }
         DropdownTarget::AwaitTaskTarget => {
             let current = match draft {
@@ -6079,26 +7255,65 @@ fn on_dropdown_option_press(
                     *receiver_is_var,
                     root_args,
                 );
-                let default_args: Vec<String> = ms
-                    .params
-                    .iter()
-                    .filter(|p| !p.optional)
-                    .map(|p| default_expr_for_kind(&p.kind, &project, actor_hint.as_deref()))
-                    .collect();
+                let default_args = default_fluent_method_args(ms, &project, actor_hint.as_deref());
                 let new_mod = FluentModifierCall {
                     method: ms.name.clone(),
                     args: default_args,
                 };
-                let insert_before_terminal = !matches!(ms.name.as_str(), "await" | "commit")
-                    && modifiers
-                        .last()
-                        .is_some_and(|m| matches!(m.method.as_str(), "await" | "commit"));
-                if insert_before_terminal {
-                    let pos = modifiers.len() - 1;
-                    modifiers.insert(pos, new_mod);
-                } else {
-                    modifiers.push(new_mod);
+                match ms.property.cardinality {
+                    FluentCardinality::ExclusiveGroup(gk) => {
+                        let group_methods: Vec<String> = builder
+                            .methods
+                            .iter()
+                            .filter(|entry| {
+                                entry.property.cardinality == FluentCardinality::ExclusiveGroup(gk)
+                            })
+                            .map(|entry| entry.name.clone())
+                            .collect();
+                        set_fluent_exclusive_group_modifier(modifiers, &group_methods, Some(new_mod));
+                    }
+                    FluentCardinality::OrderedList => {
+                        insert_fluent_modifier_smart(modifiers, new_mod, true);
+                    }
+                    _ => {
+                        insert_fluent_modifier_smart(modifiers, new_mod, false);
+                    }
                 }
+            }
+        }
+        DropdownTarget::AddFluentListItem {
+            builder_type,
+            method,
+        } => {
+            if let CommandFields::FluentCall {
+                root_callee,
+                receiver_is_var,
+                root_args,
+                modifiers,
+                ..
+            } = draft
+            {
+                let mut args = vec![opt.insert_value];
+                if let Some(ms) = schema
+                    .builder(&builder_type)
+                    .and_then(|b| b.methods.iter().find(|entry| entry.name == method))
+                {
+                    let actor_hint = infer_actor_character_id(
+                        &project,
+                        root_callee,
+                        *receiver_is_var,
+                        root_args,
+                    );
+                    for p in ms.params.iter().skip(1).filter(|p| !p.optional) {
+                        args.push(default_expr_for_kind(
+                            &p.kind,
+                            &project,
+                            actor_hint.as_deref(),
+                        ));
+                    }
+                }
+                let new_mod = FluentModifierCall { method, args };
+                insert_fluent_modifier_smart(modifiers, new_mod, true);
             }
         }
         DropdownTarget::AwaitTaskTarget => {
@@ -7124,5 +8339,123 @@ mod tests {
         assert_eq!(filter_dropdown_indices(&items, "looped"), vec![5]);
         assert_eq!(filter_dropdown_indices(&items, "tint"), vec![3]);
         assert_eq!(filter_dropdown_indices(&items, ""), (0..items.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn fluent_ordered_list_insertion_swapping_and_exclusive_group_replacement() {
+        let mut mods = vec![
+            FluentModifierCall {
+                method: "pose".into(),
+                args: vec!["\"neutral\"".into()],
+            },
+            FluentModifierCall {
+                method: "at".into(),
+                args: vec![".center".into()],
+            },
+            FluentModifierCall {
+                method: "show".into(),
+                args: vec![],
+            },
+            FluentModifierCall {
+                method: "await".into(),
+                args: vec![],
+            },
+        ];
+
+        // Adding another `.pose` groups it right after the last `.pose` (index 1).
+        insert_fluent_modifier_smart(
+            &mut mods,
+            FluentModifierCall {
+                method: "pose".into(),
+                args: vec!["\"blush\"".into()],
+            },
+            true,
+        );
+        assert_eq!(mods[0].args, vec!["\"neutral\""]);
+        assert_eq!(mods[1].args, vec!["\"blush\""]);
+        assert_eq!(mods[2].method, "at");
+        assert_eq!(mods.last().unwrap().method, "await");
+
+        // Reordering `.pose` items swaps only those two slots without disturbing `.at` / `.show`.
+        assert!(swap_fluent_modifiers(&mut mods, 0, 1));
+        assert_eq!(mods[0].args, vec!["\"blush\""]);
+        assert_eq!(mods[1].args, vec!["\"neutral\""]);
+
+        // Inserting a singleton inserts right before trailing `.await()`.
+        insert_fluent_modifier_smart(
+            &mut mods,
+            FluentModifierCall {
+                method: "scale".into(),
+                args: vec!["0.9".into()],
+            },
+            false,
+        );
+        assert_eq!(mods[mods.len() - 2].method, "scale");
+        assert_eq!(mods.last().unwrap().method, "await");
+
+        // Exclusive group replaces `.show()` in-place with `.hide()` and clears cleanly to Default.
+        let vis_group = vec!["show".to_string(), "hide".to_string()];
+        set_fluent_exclusive_group_modifier(
+            &mut mods,
+            &vis_group,
+            Some(FluentModifierCall {
+                method: "hide".into(),
+                args: vec![],
+            }),
+        );
+        assert!(mods.iter().any(|m| m.method == "hide"));
+        assert!(!mods.iter().any(|m| m.method == "show"));
+
+        set_fluent_exclusive_group_modifier(&mut mods, &vis_group, None);
+        assert!(!mods.iter().any(|m| m.method == "hide" || m.method == "show"));
+    }
+
+    #[test]
+    fn add_fluent_modifier_dropdown_deduplicates_present_singletons_but_keeps_ordered_lists() {
+        let project = EditorProject::load_embedded_demo();
+        let draft = CommandFields::FluentCall {
+            root_callee: "char".into(),
+            receiver_is_var: false,
+            builder_type: "ActorBuilder".into(),
+            root_args: vec!["\"hero\"".into()],
+            modifiers: vec![
+                FluentModifierCall {
+                    method: "pose".into(),
+                    args: vec!["\"smile\"".into()],
+                },
+                FluentModifierCall {
+                    method: "scale".into(),
+                    args: vec!["1.0".into()],
+                },
+                FluentModifierCall {
+                    method: "await".into(),
+                    args: vec![],
+                },
+            ],
+            handle_name: String::new(),
+        };
+        let opts = build_dropdown_options(
+            &DropdownTarget::AddFluentModifier {
+                current_builder: "ActorBuilder".into(),
+            },
+            &draft,
+            &project,
+        );
+        assert!(
+            !opts.iter().any(|o| o.insert_value == "scale"),
+            "already-present singleton `.scale` should not be offered twice"
+        );
+        assert!(
+            !opts.iter().any(|o| o.insert_value == "await"),
+            "already-present `.await` should not be offered twice"
+        );
+        assert!(
+            opts.iter().any(|o| o.insert_value == "pose"),
+            "ordered list `.pose` must remain available to add another pose"
+        );
+        assert!(
+            opts.iter().any(|o| o.insert_value == "at"),
+            "unset singleton `.at` must remain available"
+        );
     }
 }
