@@ -127,6 +127,7 @@ struct ProjectSettingsPanelState {
     startup_chips_dirty: bool,
     pending_seed: bool,
     pending_scroll_top: bool,
+    last_synced_icon_revision: u64,
 }
 
 impl ProjectSettingsPanelState {
@@ -158,6 +159,7 @@ impl ProjectSettingsPanelState {
         self.new_char_voice_vol = "1.0".to_string();
         self.dirty = true;
         self.pending_scroll_top = true;
+        self.last_synced_icon_revision = project.settings_icon_revision;
     }
 
     fn sync_buffers_from_doc(&mut self) {
@@ -617,6 +619,13 @@ fn consume_open_project_settings_requests(
         state.open = false;
         state.dirty = true;
         redraw.write(RequestRedraw);
+    } else if state.open && project.settings_icon_revision != state.last_synced_icon_revision {
+        state.last_synced_icon_revision = project.settings_icon_revision;
+        if let Some(icon) = project.settings_icon.clone() {
+            state.doc.icon = Some(icon);
+            state.dirty = true;
+            redraw.write(RequestRedraw);
+        }
     }
 }
 

@@ -1053,11 +1053,20 @@ fn import_movie_with_dirs(
     };
     let desc_name = format!("{slug}.movie.hson");
     let dest_desc = dest_dir.join(&desc_name);
-    let desc_body = format!(
-        ".{{ name: \"{}\", video: \"{}\" }}\n",
-        escape_hson_str(&movie_id),
-        escape_hson_str(file_name)
-    );
+    let is_alpha_matte = has_extension_in(source_path, &["webma", "mkva"]);
+    let desc_body = if is_alpha_matte {
+        format!(
+            ".{{ name: \"{}\", video: \"{}\", layout: \"vertical\" }}\n",
+            escape_hson_str(&movie_id),
+            escape_hson_str(file_name)
+        )
+    } else {
+        format!(
+            ".{{ name: \"{}\", video: \"{}\" }}\n",
+            escape_hson_str(&movie_id),
+            escape_hson_str(file_name)
+        )
+    };
     write_text_checked(&dest_desc, &desc_body)?;
     written_files.insert(rel_to_root(target_assets_root, &dest_desc)?);
 
@@ -1069,6 +1078,73 @@ fn import_movie_with_dirs(
         written_files: written_files.into_iter().collect(),
         warnings,
     })
+}
+
+fn find_movie_descriptor_path(target_assets_root: &Path, movie_id: &str) -> Option<(PathBuf, HsonMap)> {
+    let dirs = resolve_project_asset_dirs(target_assets_root);
+    let movies_root = join_asset_dir(target_assets_root, &dirs.movies);
+    let mut files = Vec::new();
+    collect_files_recursive(&movies_root, &mut files);
+    files.sort();
+    for path in files {
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.to_ascii_lowercase().ends_with(".movie.hson") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(map) = hson::from_str::<HsonMap>(&raw) else {
+            continue;
+        };
+        if map_str(&map, "name").as_deref() == Some(movie_id) {
+            return Some((path, map));
+        }
+    }
+    None
+}
+
+/// Reads the alpha-matte `layout` (`"vertical"` or `"horizontal"`) of a `.movie.hson` descriptor,
+/// returning `None` if no descriptor is found or if `layout` is omitted.
+pub fn find_movie_alpha_layout(target_assets_root: &Path, movie_id: &str) -> Option<String> {
+    let (_, map) = find_movie_descriptor_path(target_assets_root, movie_id)?;
+    map_str(&map, "layout")
+}
+
+/// Toggles the packed alpha-matte `layout` field (`"vertical"` <-> `"horizontal"`) on a movie's
+/// `.movie.hson` descriptor while preserving all other fields.
+pub fn toggle_movie_alpha_layout(
+    target_assets_root: &Path,
+    movie_id: &str,
+) -> Result<String, String> {
+    let (desc_path, map) = find_movie_descriptor_path(target_assets_root, movie_id)
+        .ok_or_else(|| format!("Movie descriptor for `{movie_id}` not found"))?;
+    let current = map_str(&map, "layout").unwrap_or_else(|| "vertical".to_string());
+    let next = if current.eq_ignore_ascii_case("horizontal") {
+        "vertical"
+    } else {
+        "horizontal"
+    };
+
+    let name = map_str(&map, "name").unwrap_or_else(|| movie_id.to_string());
+    let video = map_str(&map, "video")
+        .ok_or_else(|| format!("Movie descriptor `{}` is missing `video`", desc_path.display()))?;
+    let mut fields = vec![
+        format!("name: \"{}\"", escape_hson_str(&name)),
+        format!("video: \"{}\"", escape_hson_str(&video)),
+        format!("layout: \"{next}\""),
+    ];
+    if let Some(variant_of) = map_str(&map, "variantOf") {
+        fields.push(format!("variantOf: \"{}\"", escape_hson_str(&variant_of)));
+    }
+    if let Some(language) = map_str(&map, "language") {
+        fields.push(format!("language: \"{}\"", escape_hson_str(&language)));
+    }
+    let body = format!(".{{ {} }}\n", fields.join(", "));
+    write_text_checked(&desc_path, &body)?;
+    Ok(next.to_string())
 }
 
 fn inspect_imported_video_warning(video_path: &Path, warnings: &mut Vec<String>) {
@@ -3085,6 +3161,46 @@ mod tests {
         assert_eq!(filtered.imported_files, 1);
         assert_eq!(filtered.counts_by_kind.get("voice"), Some(&1));
         assert!(!ws2.join("project/localization.csv").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_raw_alpha_matte_movie_emits_vertical_layout_and_toggles_cleanly() {
+        let tmp = unique_temp_dir("alpha_matte_movie_layout");
+        let ws = scaffold_new_project(&tmp, "AlphaMovieProj", (1920, 1080)).unwrap();
+        let assets = ws.join("project");
+
+        let src_dir = tmp.join("source/movies/fx");
+        fs::create_dir_all(&src_dir).unwrap();
+        let webma = src_dir.join("bubbles.webma");
+        let webm = src_dir.join("opening.webm");
+        fs::write(&webma, b"stub-webma").unwrap();
+        fs::write(&webm, b"stub-webm").unwrap();
+
+        let alpha_report = import_movie(&assets, &webma).expect("import webma");
+        let alpha_id = alpha_report.asset_ids[0].clone();
+        assert_eq!(alpha_id, "movie/fx/bubbles");
+        let alpha_desc = fs::read_to_string(assets.join("movies/fx/bubbles.movie.hson")).unwrap();
+        assert!(alpha_desc.contains("layout: \"vertical\""), "got: {alpha_desc}");
+        assert_eq!(
+            find_movie_alpha_layout(&assets, &alpha_id).as_deref(),
+            Some("vertical")
+        );
+
+        let toggled = toggle_movie_alpha_layout(&assets, &alpha_id).expect("toggle to horizontal");
+        assert_eq!(toggled, "horizontal");
+        assert_eq!(
+            find_movie_alpha_layout(&assets, &alpha_id).as_deref(),
+            Some("horizontal")
+        );
+        let toggled_back = toggle_movie_alpha_layout(&assets, &alpha_id).expect("toggle back");
+        assert_eq!(toggled_back, "vertical");
+
+        let plain_report = import_movie(&assets, &webm).expect("import webm");
+        assert_eq!(plain_report.asset_ids[0], "movie/fx/opening");
+        let plain_desc = fs::read_to_string(assets.join("movies/fx/opening.movie.hson")).unwrap();
+        assert!(!plain_desc.contains("layout:"), "plain webm should omit layout: {plain_desc}");
 
         let _ = fs::remove_dir_all(&tmp);
     }

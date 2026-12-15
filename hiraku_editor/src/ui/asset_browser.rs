@@ -37,10 +37,10 @@ use crate::model::{
     EditorProject,
     asset_import::{
         AssetImportKind, AudioCategory, AudioImportOptions, BatchImportContext,
-        FolderImportOptions, TextureCategory, TextureImportOptions, import_audio,
-        import_character_bundle_with_ctx, import_folder_recursive_with_progress, import_font,
-        import_localization_csv, import_movie, import_project_icon, import_psd,
-        import_texture_with_ctx,
+        FolderImportOptions, TextureCategory, TextureImportOptions, find_movie_alpha_layout,
+        import_audio, import_character_bundle_with_ctx, import_folder_recursive_with_progress,
+        import_font, import_localization_csv, import_movie, import_project_icon, import_psd,
+        import_texture_with_ctx, toggle_movie_alpha_layout,
     },
 };
 use crate::theme::colors;
@@ -201,6 +201,7 @@ struct RawTextureCategoryChip(TextureCategory);
 enum AssetPreviewAction {
     Character(String),
     Texture(String),
+    ToggleMovieLayout { movie_id: String, layout: String },
 }
 
 pub struct AssetBrowserPlugin;
@@ -592,6 +593,8 @@ fn on_asset_row_pressed(
     mut press: On<PointerPress>,
     actions: Query<&AssetPreviewAction>,
     mut preview: MessageWriter<PreviewRequest>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<AssetBrowserState>,
 ) {
     if press.button != PointerButton::Primary {
         return;
@@ -608,6 +611,27 @@ fn on_asset_row_pressed(
                 preview.write(PreviewRequest::Texture {
                     texture_id: id.clone(),
                 });
+            }
+            AssetPreviewAction::ToggleMovieLayout { movie_id, .. } => {
+                match toggle_movie_alpha_layout(&project.root, movie_id) {
+                    Ok(next_layout) => {
+                        project.refresh_assets();
+                        project.run_diagnostics();
+                        project.log_info(format!(
+                            "Set alpha layout of `{movie_id}` to \"{next_layout}\""
+                        ));
+                        project.bump();
+                        state.status_message = format!("Alpha layout: {next_layout}");
+                        state.status_is_error = false;
+                        state.dirty = true;
+                    }
+                    Err(err) => {
+                        project.log_error(err.clone());
+                        state.status_message = err;
+                        state.status_is_error = true;
+                        state.dirty = true;
+                    }
+                }
             }
         }
         press.propagate(false);
@@ -923,6 +947,7 @@ fn poll_async_asset_import(
 
         if let Some(icon) = updated_icon {
             project.settings_icon = Some(icon);
+            project.settings_icon_revision = project.settings_icon_revision.wrapping_add(1);
         }
 
         // Refresh catalog and diagnostics ONCE at the end of the entire batch.
@@ -1681,13 +1706,27 @@ fn sync_asset_browser_ui(
                     continue;
                 }
                 let lower = mov.source_path.to_ascii_lowercase();
-                let tag = if lower.ends_with(".mp4")
+                let is_alpha_matte = lower.ends_with(".webma") || lower.ends_with(".mkva");
+                let (tag, action) = if is_alpha_matte {
+                    let layout = find_movie_alpha_layout(&project.root, &mov.id)
+                        .unwrap_or_else(|| "vertical".to_string());
+                    (
+                        format!("{} · alpha: {layout} (click to toggle)", mov.source_path),
+                        Some(AssetPreviewAction::ToggleMovieLayout {
+                            movie_id: mov.id.clone(),
+                            layout,
+                        }),
+                    )
+                } else if lower.ends_with(".mp4")
                     || lower.ends_with(".mov")
                     || lower.ends_with(".m4v")
                 {
-                    format!("{} · HW preview (AV1 on Build)", mov.source_path)
+                    (
+                        format!("{} · HW preview (AV1 on Build)", mov.source_path),
+                        None,
+                    )
                 } else {
-                    mov.source_path.clone()
+                    (mov.source_path.clone(), None)
                 };
                 let row = spawn_asset_row(
                     &mut commands,
@@ -1695,7 +1734,7 @@ fn sync_asset_browser_ui(
                     Color::srgb(0.84, 0.56, 0.98),
                     mov.id.clone(),
                     tag,
-                    None,
+                    action,
                 );
                 commands.entity(body_entity).add_child(row);
                 rendered += 1;
@@ -1876,6 +1915,13 @@ fn spawn_asset_row(
     let trailing_text = match &preview_action {
         Some(AssetPreviewAction::Character(_)) => "Open",
         Some(AssetPreviewAction::Texture(_)) => "View",
+        Some(AssetPreviewAction::ToggleMovieLayout { layout, .. }) => {
+            if layout.eq_ignore_ascii_case("horizontal") {
+                "Alpha: H"
+            } else {
+                "Alpha: V"
+            }
+        }
         None => "",
     };
 

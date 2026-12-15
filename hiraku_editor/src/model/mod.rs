@@ -14,9 +14,10 @@ pub mod workspace;
 
 pub use asset_import::{
     AssetImportKind, AudioCategory, AudioImportOptions, ImportReport, ProjectAssetDirs,
-    TextureCategory, TextureImportOptions, build_audio_id, build_texture_id, import_asset_auto,
-    import_audio, import_character_bundle, import_font, import_movie, import_psd, import_texture,
-    normalize_asset_slug, refresh_project_after_import, resolve_project_asset_dirs,
+    TextureCategory, TextureImportOptions, build_audio_id, build_texture_id,
+    find_movie_alpha_layout, import_asset_auto, import_audio, import_character_bundle, import_font,
+    import_movie, import_psd, import_texture, normalize_asset_slug, refresh_project_after_import,
+    resolve_project_asset_dirs, toggle_movie_alpha_layout,
 };
 pub use hdp_build::{HdpBuildOptions, HdpBuildReport, build_hdp_package};
 pub use psd::{PsdCacheSyncResult, sync_project_psd_caches};
