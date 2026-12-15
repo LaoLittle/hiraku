@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 
 use hiraku_script::{
     Stmt,
-    cst::{SyntaxKind, SyntaxTree, statement_span},
+    cst::{SyntaxKind, SyntaxToken, SyntaxTree, statement_span},
     format::{FormatOptions, format_tree},
+    lex::TokenKind,
     source_text::LineIndex,
     span::Span,
 };
@@ -32,6 +33,24 @@ pub enum SymbolKind {
     Enum,
     TypeAlias,
     Protocol,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentHighlightKind {
+    /// Module reference (`@scripts.foo`, `@ui.title.main`, or module alias).
+    Module,
+    /// Function or method call / reference.
+    Function,
+    /// Variable, parameter, property, or type reference (read).
+    Read,
+    /// Declaration, import binding, or assignment target (write).
+    Write,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DocumentHighlight {
+    pub span: Span,
+    pub kind: DocumentHighlightKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,6 +337,18 @@ impl LanguageService {
             .unwrap_or(&[])
     }
 
+    /// Computes occurrence highlights for the module, function, method, or identifier at
+    /// `byte_offset` inside an open `.hks` document without reparsing.
+    pub fn document_highlights(&self, uri: &str, byte_offset: usize) -> Vec<DocumentHighlight> {
+        let Some(doc) = self.documents.get(uri) else {
+            return Vec::new();
+        };
+        if doc.kind != DocumentKind::Hks {
+            return Vec::new();
+        }
+        document_highlights_in_tree(&doc.tree, byte_offset)
+    }
+
     /// Computes completion candidates at a UTF-8 byte offset inside an open document.
     ///
     /// Reuses the cached [`SyntaxTree`] and merged symbol table without reparsing.
@@ -370,6 +401,352 @@ impl LanguageService {
         }
         self.symbols_dirty = false;
     }
+}
+
+const HIGHLIGHT_IGNORED_KEYWORDS: &[&str] = &[
+    "as", "else", "enum", "extend", "fn", "global", "if", "let", "protocol", "return", "self",
+    "struct", "type", "var", "when", "while", "true", "false", "null",
+];
+
+fn is_trivia_tok(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Whitespace
+            | TokenKind::NewLine
+            | TokenKind::LineComment { .. }
+            | TokenKind::BlockComment { .. }
+    )
+}
+
+/// If `nt[pos]` is `@` or an identifier inside a `@seg1.seg2...` module path chain,
+/// returns `(start_nt_idx, end_nt_idx_exclusive, full_span, normalized_chain_text)`.
+fn at_module_chain_at(
+    source: &str,
+    nt: &[&SyntaxToken],
+    pos: usize,
+) -> Option<(usize, usize, Span, String)> {
+    let cur = nt.get(pos)?;
+    if !matches!(cur.kind, TokenKind::At | TokenKind::Ident) {
+        return None;
+    }
+
+    // Walk backward to the leading `@` (without crossing newlines).
+    let mut start = pos;
+    if cur.kind == TokenKind::Ident {
+        loop {
+            if start == 0 {
+                return None;
+            }
+            let prev = nt[start - 1];
+            if source[prev.span.end..nt[start].span.start].contains('\n') {
+                return None;
+            }
+            if prev.kind == TokenKind::At {
+                start -= 1;
+                break;
+            }
+            if prev.kind == TokenKind::Dot && start >= 2 && nt[start - 2].kind == TokenKind::Ident {
+                if source[nt[start - 2].span.end..prev.span.start].contains('\n') {
+                    return None;
+                }
+                start -= 2;
+                continue;
+            }
+            return None;
+        }
+    }
+
+    // Walk forward from `@` over `Ident (. Ident)*` (without crossing newlines).
+    let mut end = start + 1;
+    if end < nt.len()
+        && nt[end].kind == TokenKind::Ident
+        && !source[nt[end - 1].span.end..nt[end].span.start].contains('\n')
+    {
+        end += 1;
+        while end + 1 < nt.len()
+            && nt[end].kind == TokenKind::Dot
+            && nt[end + 1].kind == TokenKind::Ident
+            && !source[nt[end - 1].span.end..nt[end + 1].span.start].contains('\n')
+        {
+            end += 2;
+        }
+    }
+
+    // Must have at least `@ident`.
+    if end <= start + 1 {
+        return None;
+    }
+    let span = Span {
+        start: nt[start].span.start,
+        end: nt[end - 1].span.end,
+    };
+    let mut norm = String::from("@");
+    let mut i = start + 1;
+    while i < end {
+        if i > start + 1 {
+            norm.push('.');
+        }
+        let t = nt[i];
+        norm.push_str(&source[t.span.start..t.span.end]);
+        i += 2;
+    }
+    Some((start, end, span, norm))
+}
+
+fn is_in_destructuring_let(source: &str, nt: &[&SyntaxToken], pos: usize) -> bool {
+    let mut i = pos;
+    while i > 0 {
+        i -= 1;
+        match nt[i].kind {
+            TokenKind::Ident | TokenKind::Comma => continue,
+            TokenKind::OpenBrace => {
+                // Expect `let .{`
+                return i >= 2
+                    && nt[i - 1].kind == TokenKind::Dot
+                    && nt[i - 2].kind == TokenKind::Ident
+                    && &source[nt[i - 2].span.start..nt[i - 2].span.end] == "let";
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_ident_write_site(source: &str, nt: &[&SyntaxToken], pos: usize) -> bool {
+    let prev = pos.checked_sub(1).map(|p| nt[p]);
+    if let Some(p) = prev
+        && p.kind == TokenKind::Ident
+    {
+        let ptxt = &source[p.span.start..p.span.end];
+        if matches!(ptxt, "fn" | "let" | "var" | "type" | "struct" | "enum") {
+            return true;
+        }
+    }
+    if is_in_destructuring_let(source, nt, pos) {
+        return true;
+    }
+    if let Some(next) = nt.get(pos + 1) {
+        if next.kind == TokenKind::Eq {
+            let is_eq_eq = nt
+                .get(pos + 2)
+                .is_some_and(|n2| n2.kind == TokenKind::Eq && n2.span.start == next.span.end);
+            if !is_eq_eq {
+                return true;
+            }
+        }
+        if matches!(
+            next.kind,
+            TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash
+        ) && nt
+            .get(pos + 2)
+            .is_some_and(|n2| n2.kind == TokenKind::Eq && n2.span.start == next.span.end)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_fn_decl_name(source: &str, nt: &[&SyntaxToken], pos: usize) -> bool {
+    pos.checked_sub(1)
+        .map(|p| nt[p])
+        .is_some_and(|p| p.kind == TokenKind::Ident && &source[p.span.start..p.span.end] == "fn")
+}
+
+fn is_call_callee(nt: &[&SyntaxToken], pos: usize) -> bool {
+    nt.get(pos + 1)
+        .is_some_and(|n| n.kind == TokenKind::OpenParen)
+}
+
+fn is_module_alias_binding(source: &str, nt: &[&SyntaxToken], pos: usize) -> bool {
+    let is_let = pos
+        .checked_sub(1)
+        .map(|p| nt[p])
+        .is_some_and(|p| p.kind == TokenKind::Ident && &source[p.span.start..p.span.end] == "let");
+    is_let
+        && nt.get(pos + 1).is_some_and(|n| n.kind == TokenKind::Eq)
+        && nt.get(pos + 2).is_some_and(|n| n.kind == TokenKind::At)
+}
+
+/// Computes syntax-aware occurrence highlights inside a parsed [`SyntaxTree`] for the token
+/// at `byte_offset`:
+/// - On `@module.path` (or a `let m = @module` alias): highlights all matching module references.
+/// - On a function/method declaration or call: highlights the definition and all matching calls.
+/// - On any other identifier (excluding keywords, comments, and strings): highlights all
+///   matching occurrences when there are 2 or more in the file.
+pub fn document_highlights_in_tree(tree: &SyntaxTree, byte_offset: usize) -> Vec<DocumentHighlight> {
+    let source = tree.source.as_ref();
+    let mut nt: Vec<&SyntaxToken> = Vec::with_capacity(tree.tokens.len() / 2 + 4);
+    for tok in &tree.tokens {
+        if !is_trivia_tok(tok.kind) && tok.span.start < tok.span.end && tok.span.end <= source.len()
+        {
+            nt.push(tok);
+        }
+    }
+    if nt.is_empty() {
+        return Vec::new();
+    }
+
+    // Find the token under `byte_offset`, preferring Ident/At over adjacent punctuation on boundaries.
+    let mut target_pos: Option<usize> = None;
+    let idx = nt.partition_point(|t| t.span.end < byte_offset);
+    for cand in [idx, idx.saturating_add(1)] {
+        let Some(tok) = nt.get(cand) else {
+            continue;
+        };
+        if byte_offset < tok.span.start || byte_offset > tok.span.end {
+            continue;
+        }
+        if matches!(tok.kind, TokenKind::Ident | TokenKind::At) {
+            target_pos = Some(cand);
+            break;
+        }
+        if target_pos.is_none() {
+            target_pos = Some(cand);
+        }
+    }
+    let Some(pos) = target_pos else {
+        return Vec::new();
+    };
+
+    // 1. Cursor on a `@module.path` chain -> highlight all identical `@module.path` chains.
+    if let Some((_, _, _, target_chain)) = at_module_chain_at(source, &nt, pos) {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < nt.len() {
+            if nt[i].kind == TokenKind::At
+                && let Some((_, end_i, span, chain)) = at_module_chain_at(source, &nt, i)
+            {
+                if chain == target_chain {
+                    out.push(DocumentHighlight {
+                        span,
+                        kind: DocumentHighlightKind::Module,
+                    });
+                }
+                i = end_i;
+                continue;
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    let tok = nt[pos];
+    if tok.kind != TokenKind::Ident {
+        return Vec::new();
+    }
+    let name = &source[tok.span.start..tok.span.end];
+    if HIGHLIGHT_IGNORED_KEYWORDS.contains(&name) {
+        return Vec::new();
+    }
+
+    // Check if cursor is on a member access (`.foo`) vs standalone identifier.
+    let is_member = pos
+        .checked_sub(1)
+        .is_some_and(|p| nt[p].kind == TokenKind::Dot)
+        && !is_in_destructuring_let(source, &nt, pos);
+
+    // 2. Member call (`.method(...)`, e.g., `ui.open`, `story.goto`, `.pose`, `.at`)
+    if is_member {
+        let is_method_call = is_call_callee(&nt, pos);
+        let receiver_ident = pos
+            .checked_sub(2)
+            .filter(|&p| nt[p].kind == TokenKind::Ident)
+            .map(|p| &source[nt[p].span.start..nt[p].span.end]);
+
+        let mut out = Vec::new();
+        for (i, t) in nt.iter().enumerate() {
+            if t.kind != TokenKind::Ident || &source[t.span.start..t.span.end] != name {
+                continue;
+            }
+            if at_module_chain_at(source, &nt, i).is_some() {
+                continue;
+            }
+            let cur_is_member = i
+                .checked_sub(1)
+                .is_some_and(|p| nt[p].kind == TokenKind::Dot)
+                && !is_in_destructuring_let(source, &nt, i);
+            if !cur_is_member {
+                continue;
+            }
+            if let Some(recv) = receiver_ident {
+                let cur_recv = i
+                    .checked_sub(2)
+                    .filter(|&p| nt[p].kind == TokenKind::Ident)
+                    .map(|p| &source[nt[p].span.start..nt[p].span.end]);
+                if cur_recv != Some(recv) {
+                    continue;
+                }
+            }
+            if is_method_call && !is_call_callee(&nt, i) {
+                continue;
+            }
+            out.push(DocumentHighlight {
+                span: t.span,
+                kind: if is_method_call {
+                    DocumentHighlightKind::Function
+                } else {
+                    DocumentHighlightKind::Read
+                },
+            });
+        }
+        if !is_method_call && out.len() < 2 {
+            return Vec::new();
+        }
+        return out;
+    }
+
+    // 3. Standalone identifier: detect whether it's a module alias, a function, or a variable.
+    let mut is_module_alias = is_module_alias_binding(source, &nt, pos);
+    let mut is_function = is_fn_decl_name(source, &nt, pos) || is_call_callee(&nt, pos);
+
+    let mut occurrences: Vec<(usize, Span)> = Vec::new();
+    for (i, t) in nt.iter().enumerate() {
+        if t.kind != TokenKind::Ident || &source[t.span.start..t.span.end] != name {
+            continue;
+        }
+        if at_module_chain_at(source, &nt, i).is_some() {
+            continue;
+        }
+        let cur_is_member = i
+            .checked_sub(1)
+            .is_some_and(|p| nt[p].kind == TokenKind::Dot)
+            && !is_in_destructuring_let(source, &nt, i);
+        if cur_is_member {
+            continue;
+        }
+        if is_module_alias_binding(source, &nt, i) {
+            is_module_alias = true;
+        }
+        if is_fn_decl_name(source, &nt, i) || is_call_callee(&nt, i) {
+            is_function = true;
+        }
+        occurrences.push((i, t.span));
+    }
+
+    if !is_module_alias && !is_function && occurrences.len() < 2 {
+        return Vec::new();
+    }
+
+    occurrences
+        .into_iter()
+        .map(|(i, span)| {
+            let kind = if is_module_alias {
+                DocumentHighlightKind::Module
+            } else if is_function {
+                if is_fn_decl_name(source, &nt, i) || is_in_destructuring_let(source, &nt, i) {
+                    DocumentHighlightKind::Write
+                } else {
+                    DocumentHighlightKind::Function
+                }
+            } else if is_ident_write_site(source, &nt, i) {
+                DocumentHighlightKind::Write
+            } else {
+                DocumentHighlightKind::Read
+            };
+            DocumentHighlight { span, kind }
+        })
+        .collect()
 }
 
 /// Extracts top-level symbols from a parsed [`SyntaxTree`] in O(S log T).
@@ -675,5 +1052,58 @@ mod tests {
         assert_eq!(merge_item.additional_edits[0].new_text, ", sylvie");
         let edit_pos = merge_item.additional_edits[0].span.start;
         assert_eq!(&src2[..edit_pos], "let .{ book");
+    }
+
+    #[test]
+    fn document_highlights_modules_functions_methods_and_ignores_comments_and_strings() {
+        let mut svc = LanguageService::new();
+        let src = "\
+let .{ showMenu } = @common.menu
+let m = @common.menu
+// showMenu @common.menu
+fn helper() {
+    \"showMenu @common.menu\"
+    showMenu()
+    story.goto(@common.menu)
+    story.goto(@other.scene)
+}
+helper()
+";
+        svc.open_or_update("scripts/a.hks", DocumentKind::Hks, src);
+
+        // 1. Cursor on `@common.menu` highlights all 3 module occurrences (ignoring comment & string).
+        let mod_off = src.find("@common.menu").unwrap() + 4;
+        let mod_hl = svc.document_highlights("scripts/a.hks", mod_off);
+        assert_eq!(mod_hl.len(), 3);
+        assert!(mod_hl.iter().all(|h| h.kind == DocumentHighlightKind::Module));
+        for h in &mod_hl {
+            assert_eq!(&src[h.span.start..h.span.end], "@common.menu");
+        }
+
+        // 2. Cursor on `helper` highlights declaration (Write) + call (Function).
+        let fn_off = src.find("helper()").unwrap() + 2;
+        let fn_hl = svc.document_highlights("scripts/a.hks", fn_off);
+        assert_eq!(fn_hl.len(), 2);
+        assert_eq!(fn_hl[0].kind, DocumentHighlightKind::Write);
+        assert_eq!(fn_hl[1].kind, DocumentHighlightKind::Function);
+
+        // 3. Cursor on `showMenu` highlights destructuring binding (Write) + call (Function).
+        let imp_off = src.find("showMenu()").unwrap() + 3;
+        let imp_hl = svc.document_highlights("scripts/a.hks", imp_off);
+        assert_eq!(imp_hl.len(), 2);
+        assert_eq!(imp_hl[0].kind, DocumentHighlightKind::Write);
+        assert_eq!(imp_hl[1].kind, DocumentHighlightKind::Function);
+
+        // 4. Cursor on `goto` in `story.goto(...)` highlights both `story.goto` calls.
+        let goto_off = src.find("goto").unwrap() + 1;
+        let goto_hl = svc.document_highlights("scripts/a.hks", goto_off);
+        assert_eq!(goto_hl.len(), 2);
+        assert!(goto_hl.iter().all(|h| h.kind == DocumentHighlightKind::Function));
+
+        // 5. Cursor inside comment or string produces 0 highlights.
+        let comment_off = src.find("// showMenu").unwrap() + 5;
+        assert!(svc.document_highlights("scripts/a.hks", comment_off).is_empty());
+        let string_off = src.find("\"showMenu").unwrap() + 4;
+        assert!(svc.document_highlights("scripts/a.hks", string_off).is_empty());
     }
 }

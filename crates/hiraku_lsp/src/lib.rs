@@ -9,7 +9,10 @@ pub mod service;
 pub use analysis::{Analysis, Diagnostic, Severity};
 pub use completion::{CompletionItem, CompletionKind, CompletionSymbol, TextEdit};
 pub use highlight::{HighlightKind, HighlightToken, highlight_range};
-pub use service::{DocumentKind, DocumentSnapshot, DocumentSymbol, FoldingRange, LanguageService, SymbolKind};
+pub use service::{
+    DocumentHighlight, DocumentHighlightKind, DocumentKind, DocumentSnapshot, DocumentSymbol,
+    FoldingRange, LanguageService, SymbolKind, document_highlights_in_tree,
+};
 use hiraku_script::{
     Stmt,
     cst::{SyntaxKind, SyntaxTree, statement_span},

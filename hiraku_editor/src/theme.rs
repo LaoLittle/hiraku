@@ -77,6 +77,14 @@ pub mod colors {
     pub const CODE_GUTTER_BG: Color = Color::srgb(0.088, 0.092, 0.102);
     pub const CODE_ACTIVE_LINE_BG: Color = Color::srgba(0.24, 0.30, 0.42, 0.22);
     pub const CODE_SELECTION_BG: Color = Color::srgba(0.24, 0.49, 0.84, 0.42);
+    pub const CODE_HIGHLIGHT_MODULE_BG: Color = Color::srgba(0.24, 0.72, 0.54, 0.22);
+    pub const CODE_HIGHLIGHT_MODULE_BORDER: Color = Color::srgba(0.44, 0.84, 0.66, 0.55);
+    pub const CODE_HIGHLIGHT_FN_BG: Color = Color::srgba(0.28, 0.58, 0.92, 0.22);
+    pub const CODE_HIGHLIGHT_FN_BORDER: Color = Color::srgba(0.45, 0.74, 0.98, 0.55);
+    pub const CODE_HIGHLIGHT_WRITE_BG: Color = Color::srgba(0.32, 0.56, 0.88, 0.24);
+    pub const CODE_HIGHLIGHT_WRITE_BORDER: Color = Color::srgba(0.54, 0.76, 0.98, 0.52);
+    pub const CODE_HIGHLIGHT_READ_BG: Color = Color::srgba(0.56, 0.64, 0.78, 0.16);
+    pub const CODE_HIGHLIGHT_READ_BORDER: Color = Color::srgba(0.68, 0.74, 0.86, 0.34);
     pub const CODE_CARET: Color = Color::srgb(0.86, 0.92, 1.0);
     pub const SYN_PLAIN: Color = Color::srgb(0.86, 0.88, 0.92);
     pub const SYN_KEYWORD: Color = Color::srgb(0.78, 0.56, 0.92);

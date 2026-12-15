@@ -232,16 +232,22 @@ impl CodeBuffer {
         self.preferred_visual_col = None;
     }
 
-    /// Selects the word (identifier, CJK run, whitespace run, or punctuation run) at `byte_offset`.
-    pub fn select_word_at(&mut self, byte_offset: usize) {
-        let range = self.word_range_at(byte_offset);
-        self.anchor = range.start;
-        self.cursor = range.end;
+    /// Sets an explicit `(anchor, cursor)` selection range (clamped to char boundaries).
+    pub fn set_selection_range(&mut self, anchor: usize, cursor: usize) {
+        self.anchor = clamp_to_char_boundary(&self.text, anchor);
+        self.cursor = clamp_to_char_boundary(&self.text, cursor);
         self.preferred_visual_col = None;
     }
 
-    /// Selects the entire line containing `byte_offset` (including its newline if present).
-    pub fn select_line_at(&mut self, byte_offset: usize) {
+    /// Selects the word (identifier, CJK run, whitespace run, or punctuation run) at `byte_offset`.
+    pub fn select_word_at(&mut self, byte_offset: usize) {
+        let range = self.word_range_at(byte_offset);
+        self.set_selection_range(range.start, range.end);
+    }
+
+    /// Returns the byte range of the line containing `byte_offset`, including its trailing `\n`
+    /// if present.
+    pub fn line_range_with_newline_at(&self, byte_offset: usize) -> Range<usize> {
         let (line, _) = self.offset_to_line_col(byte_offset);
         let range = self.line_range(line);
         let end_with_nl = if range.end < self.text.len() && self.text.as_bytes()[range.end] == b'\n'
@@ -250,9 +256,13 @@ impl CodeBuffer {
         } else {
             range.end
         };
-        self.anchor = range.start;
-        self.cursor = end_with_nl;
-        self.preferred_visual_col = None;
+        range.start..end_with_nl
+    }
+
+    /// Selects the entire line containing `byte_offset` (including its newline if present).
+    pub fn select_line_at(&mut self, byte_offset: usize) {
+        let range = self.line_range_with_newline_at(byte_offset);
+        self.set_selection_range(range.start, range.end);
     }
 
     pub fn word_range_at(&self, byte_offset: usize) -> Range<usize> {
@@ -260,13 +270,21 @@ impl CodeBuffer {
         if self.text.is_empty() {
             return 0..0;
         }
-        // Prefer character at `clamped` unless at line end / EOF, then step left one char.
-        let (pivot_start, pivot_ch) = match self.text[clamped..].chars().next() {
-            Some(ch) if ch != '\n' => (clamped, ch),
-            _ => match self.text[..clamped].char_indices().next_back() {
-                Some((i, ch)) if ch != '\n' => (i, ch),
-                _ => return clamped..clamped,
-            },
+        let right = self.text[clamped..].chars().next().filter(|&ch| ch != '\n');
+        let left = self.text[..clamped]
+            .char_indices()
+            .next_back()
+            .filter(|&(_, ch)| ch != '\n');
+
+        let is_word = |ch: char| matches!(char_word_class(ch), WordClass::Ident | WordClass::Cjk);
+        // Prefer an identifier/CJK word on the right, or immediately on the left if the click
+        // landed on the right edge of a word (e.g., between `foo` and `(`).
+        let (pivot_start, pivot_ch) = match (right, left) {
+            (Some(ch), _) if is_word(ch) => (clamped, ch),
+            (_, Some((i, ch))) if is_word(ch) => (i, ch),
+            (Some(ch), _) => (clamped, ch),
+            (_, Some((i, ch))) => (i, ch),
+            (None, None) => return clamped..clamped,
         };
         let cls = char_word_class(pivot_ch);
         let mut start = pivot_start;
@@ -277,17 +295,6 @@ impl CodeBuffer {
             start = i;
         }
         let mut end = pivot_start + pivot_ch.len_utf8();
-        for (rel, ch) in self.text[end..].char_indices() {
-            if ch == '\n' || char_word_class(ch) != cls {
-                break;
-            }
-            end = end + rel + ch.len_utf8();
-            // Note: because we advance `end`, recompute cleanly with a slice iterator below.
-            let _ = end;
-            break;
-        }
-        // Clean forward scan from `pivot_start`.
-        end = pivot_start + pivot_ch.len_utf8();
         for ch in self.text[end..].chars() {
             if ch == '\n' || char_word_class(ch) != cls {
                 break;
@@ -1151,6 +1158,20 @@ mod tests {
         buf.select_word_at(cjk_off);
         // Stops cleanly at fullwidth comma/quote boundaries, never selects the whole line!
         assert_eq!(buf.selected_text(), Some("你好"));
+
+        // Clicking on the right edge of a word (right before `)` or `，`) still selects the word.
+        let right_edge_ident = buf.text().find("adv01").unwrap() + "adv01".len();
+        buf.select_word_at(right_edge_ident);
+        assert_eq!(buf.selected_text(), Some("adv01"));
+
+        let right_edge_cjk = cjk_off + "你好".len();
+        buf.select_word_at(right_edge_cjk);
+        assert_eq!(buf.selected_text(), Some("你好"));
+
+        // Triple-click line selection includes trailing newline on non-last lines.
+        let line0 = buf.line_range_with_newline_at(off);
+        buf.set_selection_range(line0.start, line0.end);
+        assert_eq!(buf.selected_text(), Some("story.goto(@ch01.adv01)\n"));
     }
 
     #[test]

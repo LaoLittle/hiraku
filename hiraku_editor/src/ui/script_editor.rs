@@ -28,13 +28,17 @@ use bevy::{
     input_focus::{FocusCause, FocusedInput, InputFocus, tab_navigation::TabIndex},
     picking::{cursor::EntityCursor, hover::HoverMap},
     prelude::*,
-    text::{EditableText, FontSource, FontSourceTemplate, TextEditChange, TextLayoutInfo},
+    text::{
+        ComputedTextBlock, EditableText, FontSource, FontSourceTemplate, TextEditChange,
+        TextLayoutInfo,
+    },
     ui_widgets::Activate,
     window::{Ime, PrimaryWindow, RequestRedraw, SystemCursorIcon},
 };
 use hiraku_lsp::{
-    CompletionItem, CompletionKind, CompletionSymbol, Diagnostic, DocumentKind, HighlightKind,
-    HighlightToken, LanguageService, Severity, highlight_range,
+    CompletionItem, CompletionKind, CompletionSymbol, Diagnostic, DocumentHighlight,
+    DocumentHighlightKind, DocumentKind, HighlightKind, HighlightToken, LanguageService, Severity,
+    highlight_range,
 };
 use hiraku_script::format::FormatOptions;
 
@@ -173,6 +177,9 @@ struct CodeEditorScrollbarThumb;
 struct CodeEditorMetricProbe;
 
 #[derive(Component, Default, Clone, Copy)]
+struct CodeEditorLineText;
+
+#[derive(Component, Default, Clone, Copy)]
 struct CodeEditorStatusLeft;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -265,6 +272,14 @@ struct FileContextMenuState {
     pos_logical: Vec2,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum MouseSelectMode {
+    #[default]
+    Char,
+    Word(std::ops::Range<usize>),
+    Line(std::ops::Range<usize>),
+}
+
 #[derive(Clone, Debug, Default)]
 struct CodeCompletionState {
     open: bool,
@@ -307,11 +322,16 @@ pub struct ScriptEditorState {
     cell_width: f32,
     /// Mouse drag selection state inside `CodeEditorSurface`.
     mouse_selecting: bool,
+    mouse_select_mode: MouseSelectMode,
     mouse_drag_pos: Vec2,
     dragging_vscroll: bool,
     last_click_secs: f64,
     last_click_pos: Vec2,
     click_streak: u8,
+
+    /// Memoized semantic occurrence highlights (`@module`, functions, methods, identifiers).
+    cached_doc_highlights_key: Option<(String, u64, u64, usize)>,
+    cached_doc_highlights: Vec<DocumentHighlight>,
 
     /// Caret blink timer (resets to 0 on movement/typing).
     caret_blink_timer: f32,
@@ -371,11 +391,14 @@ impl Default for ScriptEditorState {
             context_menu: None,
             cell_width: DEFAULT_CELL_WIDTH,
             mouse_selecting: false,
+            mouse_select_mode: MouseSelectMode::Char,
             mouse_drag_pos: Vec2::ZERO,
             dragging_vscroll: false,
             last_click_secs: -10.0,
             last_click_pos: Vec2::ZERO,
             click_streak: 0,
+            cached_doc_highlights_key: None,
+            cached_doc_highlights: Vec::new(),
             caret_blink_timer: 0.0,
             caret_visible: true,
             pending_paste: None,
@@ -643,6 +666,49 @@ impl ScriptEditorState {
     fn active_entry_mut(&mut self) -> Option<(String, &mut OpenCodeBuffer)> {
         let path = self.active_file.clone()?;
         self.buffers.get_mut(&path).map(|b| (path, b))
+    }
+
+    /// Returns memoized occurrence highlights for the symbol/module/function under the cursor.
+    fn active_document_highlights(&mut self) -> &[DocumentHighlight] {
+        let Some(path) = self.active_file.clone() else {
+            self.cached_doc_highlights.clear();
+            self.cached_doc_highlights_key = None;
+            return &[];
+        };
+        let Some(entry) = self.buffers.get(&path) else {
+            self.cached_doc_highlights.clear();
+            self.cached_doc_highlights_key = None;
+            return &[];
+        };
+        if entry.kind != DocumentKind::Hks || !entry.lsp_synced {
+            self.cached_doc_highlights.clear();
+            self.cached_doc_highlights_key = None;
+            return &[];
+        }
+        // Highlight occurrences for a collapsed caret OR a single-line selection (e.g. double-click).
+        let query_offset = match entry.buffer.selection_range() {
+            None => entry.buffer.cursor,
+            Some(sel) => {
+                if sel.len() <= 128 && !entry.buffer.text()[sel.clone()].contains('\n') {
+                    sel.start
+                } else {
+                    self.cached_doc_highlights.clear();
+                    self.cached_doc_highlights_key = None;
+                    return &[];
+                }
+            }
+        };
+        let key = (
+            path.clone(),
+            entry.buffer.revision(),
+            entry.diag_revision,
+            query_offset,
+        );
+        if self.cached_doc_highlights_key.as_ref() != Some(&key) {
+            self.cached_doc_highlights = self.service.document_highlights(&path, query_offset);
+            self.cached_doc_highlights_key = Some(key);
+        }
+        &self.cached_doc_highlights
     }
 }
 
@@ -1555,20 +1621,31 @@ fn sync_lsp_and_project_files(
 
 fn calibrate_code_cell_width(
     q_probe: Query<(&TextLayoutInfo, &ComputedNode), With<CodeEditorMetricProbe>>,
+    q_changed_lines: Query<(), (With<CodeEditorLineText>, Changed<TextLayoutInfo>)>,
     mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let Ok((info, computed)) = q_probe.single() else {
-        return;
-    };
-    if info.size.x <= 1.0 {
-        return;
+    if let Ok((info, computed)) = q_probe.single()
+        && info.size.x > 1.0
+    {
+        let inv_scale = computed.inverse_scale_factor();
+        let measured = (info.size.x * inv_scale) / 20.0;
+        if (4.0..=16.0).contains(&measured) && (measured - state.cell_width).abs() > 0.02 {
+            state.cell_width = measured;
+            state.overlay_dirty = true;
+            state.completion_dirty = true;
+            redraw.write(RequestRedraw);
+        }
     }
-    let inv_scale = computed.inverse_scale_factor();
-    let measured = (info.size.x * inv_scale) / 20.0;
-    if (4.0..=16.0).contains(&measured) && (measured - state.cell_width).abs() > 0.02 {
-        state.cell_width = measured;
+    // Whenever Bevy's TextPipeline finishes shaping any visible code line (after typing,
+    // scrolling, font load, or DPI change), re-sync caret/selection/highlights to exact
+    // Parley glyph advances.
+    if !q_changed_lines.is_empty() {
         state.overlay_dirty = true;
-        state.completion_dirty = true;
+        if state.completion.open {
+            state.completion_dirty = true;
+        }
+        redraw.write(RequestRedraw);
     }
 }
 
@@ -2523,11 +2600,243 @@ fn rebuild_code_editor_tabs(
 // Mouse Press, Drag Selection, Double/Triple Click, Scroll & Splitter
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Exact Parley Glyph Layout Measurement & Hit-Testing
+// ---------------------------------------------------------------------------
+
+fn count_tabs(s: &str) -> usize {
+    s.bytes().filter(|&b| b == b'\t').count()
+}
+
+fn active_line_preedit(entry: &OpenCodeBuffer, line_idx: usize) -> Option<(usize, &str)> {
+    let pre = entry.buffer.preedit.as_deref()?;
+    let (active_line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+    if active_line != line_idx {
+        return None;
+    }
+    let line_r = entry.buffer.line_range(line_idx);
+    let cursor = entry.buffer.cursor;
+    (cursor >= line_r.start && cursor <= line_r.end).then_some((cursor - line_r.start, pre))
+}
+
+fn expected_rendered_line_len(line_text: &str, preedit_rel: Option<(usize, &str)>) -> usize {
+    line_text.len() + 3 * count_tabs(line_text) + preedit_rel.map_or(0, |(_, p)| p.len())
+}
+
+/// Maps a raw UTF-8 byte offset relative to `line_text` into the rendered byte offset
+/// (where `\t` is expanded to 4 spaces and optional IME `preedit` is spliced in at `pre_off`).
+fn raw_byte_to_rendered_byte(
+    line_text: &str,
+    raw_rel_byte: usize,
+    preedit_rel: Option<(usize, &str)>,
+    after_preedit: bool,
+) -> usize {
+    let clamped = clamp_to_char_boundary(line_text, raw_rel_byte);
+    let mut rendered = clamped + 3 * count_tabs(&line_text[..clamped]);
+    if let Some((pre_off, pre)) = preedit_rel {
+        let pre_clamped = clamp_to_char_boundary(line_text, pre_off);
+        if clamped > pre_clamped || (clamped == pre_clamped && after_preedit) {
+            rendered += pre.len();
+        }
+    }
+    rendered
+}
+
+/// Maps a rendered byte offset (after `\t` -> `"    "` expansion and optional IME preedit)
+/// back to a valid UTF-8 character boundary byte offset in `line_text`.
+fn rendered_byte_to_raw_byte(
+    line_text: &str,
+    mut rendered_byte: usize,
+    preedit_rel: Option<(usize, &str)>,
+) -> usize {
+    if let Some((pre_off, pre)) = preedit_rel {
+        let pre_clamped = clamp_to_char_boundary(line_text, pre_off);
+        let pre_start = pre_clamped + 3 * count_tabs(&line_text[..pre_clamped]);
+        let pre_end = pre_start + pre.len();
+        if rendered_byte > pre_start {
+            if rendered_byte < pre_end {
+                return pre_clamped;
+            }
+            rendered_byte -= pre.len();
+        }
+    }
+    let mut acc = 0usize;
+    for (raw_idx, ch) in line_text.char_indices() {
+        let adv = if ch == '\t' { 4 } else { ch.len_utf8() };
+        if rendered_byte < acc + adv {
+            if ch == '\t' {
+                return if rendered_byte < acc + 2 {
+                    raw_idx
+                } else {
+                    raw_idx + 1
+                };
+            }
+            return raw_idx;
+        }
+        acc += adv;
+    }
+    line_text.len()
+}
+
+fn find_pooled_line_root(pool: &CodeViewportPool, line_idx: usize) -> Option<Entity> {
+    pool.rows
+        .binary_search_by_key(&line_idx, |r| r.line_idx)
+        .ok()
+        .map(|i| pool.rows[i].line_root)
+}
+
+/// Measures the exact logical X offset (relative to `line_root`'s left edge) of `rendered_byte`
+/// from Bevy's shaped Parley `ComputedTextBlock`. Returns `None` if the layout is stale/unshaped.
+fn measure_rendered_byte_x(
+    computed: &ComputedTextBlock,
+    info: &TextLayoutInfo,
+    rendered_byte: usize,
+    expected_rendered_len: usize,
+) -> Option<f32> {
+    if expected_rendered_len == 0 {
+        return Some(0.0);
+    }
+    let scale = info.scale_factor;
+    if scale <= 0.001 {
+        return None;
+    }
+    let line = computed.buffer().lines().next()?;
+    // Guard against 1-frame staleness when `populate_line_spans` queued span changes this frame.
+    if line.text_range().end != expected_rendered_len {
+        return None;
+    }
+    let mut x = line.metrics().offset;
+    if rendered_byte == 0 {
+        return Some(x / scale);
+    }
+    for run in line.runs() {
+        for cluster in run.visual_clusters() {
+            let r = cluster.text_range();
+            let adv = cluster.advance();
+            if rendered_byte <= r.start {
+                return Some(x / scale);
+            }
+            if rendered_byte < r.end {
+                let frac = (rendered_byte - r.start) as f32 / (r.end - r.start).max(1) as f32;
+                return Some((x + adv * frac) / scale);
+            }
+            x += adv;
+        }
+    }
+    Some(x / scale)
+}
+
+/// Measures the logical X position of `raw_rel_byte` on `line_idx`, using Bevy's exact Parley
+/// shaped glyph advances when available and falling back to monospace visual-width estimation.
+/// Returns `(x_logical, used_exact_parley)`.
+#[allow(clippy::too_many_arguments)]
+fn measure_line_byte_x(
+    line_idx: usize,
+    raw_rel_byte: usize,
+    after_preedit: bool,
+    entry: &OpenCodeBuffer,
+    pool: &CodeViewportPool,
+    q_line_layouts: &Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
+    cell_width: f32,
+) -> (f32, bool) {
+    let line_r = entry.buffer.line_range(line_idx);
+    let line_text = &entry.buffer.text()[line_r.clone()];
+    let clamped = clamp_to_char_boundary(line_text, raw_rel_byte);
+    let preedit_rel = active_line_preedit(entry, line_idx);
+    let expected_len = expected_rendered_line_len(line_text, preedit_rel);
+    if expected_len == 0 {
+        return (0.0, true);
+    }
+    let rendered_byte = raw_byte_to_rendered_byte(line_text, clamped, preedit_rel, after_preedit);
+    if let Some(line_root) = find_pooled_line_root(pool, line_idx)
+        && let Ok((computed, info)) = q_line_layouts.get(line_root)
+        && let Some(x) = measure_rendered_byte_x(computed, info, rendered_byte, expected_len)
+    {
+        return (x, true);
+    }
+    // Fallback when line is off-screen or awaiting its first TextPipeline shaping pass.
+    let mut vcol = visual_width_of(&line_text[..clamped]);
+    if let Some((pre_off, pre)) = preedit_rel {
+        let pre_clamped = clamp_to_char_boundary(line_text, pre_off);
+        if clamped > pre_clamped || (clamped == pre_clamped && after_preedit) {
+            vcol += visual_width_of(pre);
+        }
+    }
+    (vcol * cell_width, false)
+}
+
+/// Hit-tests a logical X coordinate (`doc_x`, relative to `line_root`'s left edge) against the
+/// exact Parley cluster geometry of `line_idx`, returning a document byte offset.
+fn hit_test_line_x(
+    line_idx: usize,
+    doc_x: f32,
+    entry: &OpenCodeBuffer,
+    pool: &CodeViewportPool,
+    q_line_layouts: &Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
+    cell_width: f32,
+) -> usize {
+    let line_r = entry.buffer.line_range(line_idx);
+    let line_text = &entry.buffer.text()[line_r.clone()];
+    let preedit_rel = active_line_preedit(entry, line_idx);
+    let expected_len = expected_rendered_line_len(line_text, preedit_rel);
+    if expected_len == 0 || doc_x <= 0.0 {
+        return line_r.start;
+    }
+
+    if let Some(line_root) = find_pooled_line_root(pool, line_idx)
+        && let Ok((computed, info)) = q_line_layouts.get(line_root)
+        && info.scale_factor > 0.001
+        && let Some(line) = computed.buffer().lines().next()
+        && line.text_range().end == expected_len
+    {
+        let scale = info.scale_factor;
+        let target_phys = doc_x * scale;
+        let mut x = line.metrics().offset;
+        if target_phys <= x {
+            return line_r.start;
+        }
+        for run in line.runs() {
+            for cluster in run.visual_clusters() {
+                let r = cluster.text_range();
+                let adv = cluster.advance();
+                if target_phys < x + adv {
+                    let frac = ((target_phys - x) / adv.max(0.001)).clamp(0.0, 1.0);
+                    let raw_start = rendered_byte_to_raw_byte(line_text, r.start, preedit_rel);
+                    let raw_end = rendered_byte_to_raw_byte(line_text, r.end, preedit_rel);
+                    if raw_end <= raw_start {
+                        return line_r.start + raw_start;
+                    }
+                    let slice = &line_text[raw_start..raw_end];
+                    let char_count = slice.chars().count();
+                    if char_count <= 1 {
+                        let chosen = if frac < 0.5 { raw_start } else { raw_end };
+                        return line_r.start + chosen;
+                    }
+                    // Multi-character ligature cluster: snap to the closest char boundary.
+                    let target_char = (frac * char_count as f32).round() as usize;
+                    let rel = slice
+                        .char_indices()
+                        .nth(target_char)
+                        .map_or(slice.len(), |(i, _)| i);
+                    return line_r.start + raw_start + rel;
+                }
+                x += adv;
+            }
+        }
+        return line_r.end;
+    }
+
+    let target_vcol = (doc_x / cell_width.max(1.0)).max(0.0);
+    entry.buffer.line_visual_col_to_offset(line_idx, target_vcol)
+}
+
 fn pointer_to_code_offset(
     pointer_logical: Vec2,
     viewport_computed: &ComputedNode,
     viewport_tf: &UiGlobalTransform,
     entry: &OpenCodeBuffer,
+    pool: &CodeViewportPool,
+    q_line_layouts: &Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
     cell_width: f32,
 ) -> usize {
     let inv = viewport_computed.inverse_scale_factor();
@@ -2546,8 +2855,7 @@ fn pointer_to_code_offset(
         ((doc_y / CODE_LINE_HEIGHT).floor() as usize)
             .min(entry.buffer.line_count().saturating_sub(1))
     };
-    let target_vcol = (doc_x / cell_width.max(1.0)).max(0.0);
-    entry.buffer.line_visual_col_to_offset(line, target_vcol)
+    hit_test_line_x(line, doc_x, entry, pool, q_line_layouts, cell_width)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2557,6 +2865,7 @@ fn on_code_surface_press(
     keys: Res<ButtonInput<KeyCode>>,
     q_surface: Query<Entity, With<CodeEditorSurface>>,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
+    q_line_layouts: Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
     mut focus: ResMut<InputFocus>,
     mut state: ResMut<ScriptEditorState>,
     mut redraw: MessageWriter<RequestRedraw>,
@@ -2591,22 +2900,34 @@ fn on_code_surface_press(
     let streak = state.click_streak;
     let cell_w = state.cell_width;
 
-    if let Some((_, entry)) = state.active_entry_mut() {
-        let offset = pointer_to_code_offset(pos, vp_computed, vp_tf, entry, cell_w);
-        match streak {
-            1 => {
-                entry.buffer.set_cursor(offset, shift);
-            }
-            2 => {
-                entry.buffer.select_word_at(offset);
-            }
-            _ => {
-                entry.buffer.select_line_at(offset);
+    let mut select_mode = MouseSelectMode::Char;
+    if let Some(active_path) = state.active_file.clone() {
+        let state_ref = &mut *state;
+        let pool = &state_ref.viewport_pool;
+        if let Some(entry) = state_ref.buffers.get_mut(&active_path) {
+            let offset =
+                pointer_to_code_offset(pos, vp_computed, vp_tf, entry, pool, &q_line_layouts, cell_w);
+            match streak {
+                1 => {
+                    entry.buffer.set_cursor(offset, shift);
+                    select_mode = MouseSelectMode::Char;
+                }
+                2 => {
+                    let word = entry.buffer.word_range_at(offset);
+                    entry.buffer.set_selection_range(word.start, word.end);
+                    select_mode = MouseSelectMode::Word(word);
+                }
+                _ => {
+                    let line = entry.buffer.line_range_with_newline_at(offset);
+                    entry.buffer.set_selection_range(line.start, line.end);
+                    select_mode = MouseSelectMode::Line(line);
+                }
             }
         }
     }
 
     state.mouse_selecting = true;
+    state.mouse_select_mode = select_mode;
     state.mouse_drag_pos = pos;
     state.completion.close();
     state.reset_caret_blink();
@@ -2679,11 +3000,13 @@ fn handle_code_editor_mouse_drag_and_scroll(
     q_surface: Query<Entity, With<CodeEditorSurface>>,
     q_track: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorScrollbarTrack>>,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
+    q_line_layouts: Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
     mut state: ResMut<ScriptEditorState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if *workspace_tab != WorkbenchWorkspaceTab::Script {
         state.mouse_selecting = false;
+        state.mouse_select_mode = MouseSelectMode::Char;
         state.dragging_vscroll = false;
         return;
     }
@@ -2708,6 +3031,7 @@ fn handle_code_editor_mouse_drag_and_scroll(
     if state.mouse_selecting {
         if !buttons.pressed(MouseButton::Left) {
             state.mouse_selecting = false;
+            state.mouse_select_mode = MouseSelectMode::Char;
         } else if let Ok(win) = windows.single()
             && let Some(cursor_pos) = win.cursor_position()
             && let Ok((vp_computed, vp_tf)) = q_vp.single()
@@ -2722,37 +3046,53 @@ fn handle_code_editor_mouse_drag_and_scroll(
             let vp_h = (vp_bottom - vp_top).max(1.0);
             let cell_w = state.cell_width;
             let prev_drag_pos = state.mouse_drag_pos;
+            let select_mode = state.mouse_select_mode.clone();
+            let pointer_moved = cursor_pos.distance(prev_drag_pos) > 0.5;
             let mut scrolled = false;
             let mut selection_changed = false;
 
-            if let Some((_, entry)) = state.active_entry_mut() {
-                // Smooth edge auto-scroll when dragging outside the text viewport.
-                let max_scroll_y =
-                    (entry.buffer.line_count() as f32 * CODE_LINE_HEIGHT + CODE_PAD_Y * 2.0 - vp_h)
+            if let Some(active_path) = state.active_file.clone() {
+                let state_ref = &mut *state;
+                let pool = &state_ref.viewport_pool;
+                if let Some(entry) = state_ref.buffers.get_mut(&active_path) {
+                    // Smooth edge auto-scroll when dragging outside the text viewport.
+                    let max_scroll_y = (entry.buffer.line_count() as f32 * CODE_LINE_HEIGHT
+                        + CODE_PAD_Y * 2.0
+                        - vp_h)
                         .max(0.0);
-                if cursor_pos.y < vp_top {
-                    let speed = ((vp_top - cursor_pos.y) * 0.25).clamp(4.0, 28.0);
-                    entry.scroll_y = (entry.scroll_y - speed).clamp(0.0, max_scroll_y);
-                    scrolled = true;
-                } else if cursor_pos.y > vp_bottom {
-                    let speed = ((cursor_pos.y - vp_bottom) * 0.25).clamp(4.0, 28.0);
-                    entry.scroll_y = (entry.scroll_y + speed).clamp(0.0, max_scroll_y);
-                    scrolled = true;
-                }
-                if cursor_pos.x < vp_left {
-                    let speed = ((vp_left - cursor_pos.x) * 0.25).clamp(4.0, 28.0);
-                    entry.scroll_x = (entry.scroll_x - speed).max(0.0);
-                    scrolled = true;
-                } else if cursor_pos.x > vp_right {
-                    let speed = ((cursor_pos.x - vp_right) * 0.25).clamp(4.0, 28.0);
-                    entry.scroll_x = (entry.scroll_x + speed).max(0.0);
-                    scrolled = true;
-                }
+                    if cursor_pos.y < vp_top {
+                        let speed = ((vp_top - cursor_pos.y) * 0.25).clamp(4.0, 28.0);
+                        entry.scroll_y = (entry.scroll_y - speed).clamp(0.0, max_scroll_y);
+                        scrolled = true;
+                    } else if cursor_pos.y > vp_bottom {
+                        let speed = ((cursor_pos.y - vp_bottom) * 0.25).clamp(4.0, 28.0);
+                        entry.scroll_y = (entry.scroll_y + speed).clamp(0.0, max_scroll_y);
+                        scrolled = true;
+                    }
+                    if cursor_pos.x < vp_left {
+                        let speed = ((vp_left - cursor_pos.x) * 0.25).clamp(4.0, 28.0);
+                        entry.scroll_x = (entry.scroll_x - speed).max(0.0);
+                        scrolled = true;
+                    } else if cursor_pos.x > vp_right {
+                        let speed = ((cursor_pos.x - vp_right) * 0.25).clamp(4.0, 28.0);
+                        entry.scroll_x = (entry.scroll_x + speed).max(0.0);
+                        scrolled = true;
+                    }
 
-                let offset = pointer_to_code_offset(cursor_pos, vp_computed, vp_tf, entry, cell_w);
-                if offset != entry.buffer.cursor || cursor_pos != prev_drag_pos {
-                    entry.buffer.set_cursor(offset, true);
-                    selection_changed = true;
+                    // Only mutate selection on actual drag movement or edge auto-scroll;
+                    // holding still after a double/triple click must preserve the full word/line!
+                    if pointer_moved || scrolled {
+                        let offset = pointer_to_code_offset(
+                            cursor_pos,
+                            vp_computed,
+                            vp_tf,
+                            entry,
+                            pool,
+                            &q_line_layouts,
+                            cell_w,
+                        );
+                        selection_changed = apply_drag_selection(&mut entry.buffer, &select_mode, offset);
+                    }
                 }
             }
             if scrolled {
@@ -2820,6 +3160,47 @@ fn handle_code_editor_mouse_drag_and_scroll(
         state.overlay_dirty = true;
         state.completion_dirty = true;
         redraw.write(RequestRedraw);
+    }
+}
+
+fn apply_drag_selection(buffer: &mut CodeBuffer, mode: &MouseSelectMode, offset: usize) -> bool {
+    match mode {
+        MouseSelectMode::Char => {
+            if offset != buffer.cursor {
+                buffer.set_cursor(offset, true);
+                true
+            } else {
+                false
+            }
+        }
+        MouseSelectMode::Word(base) => {
+            let cur = buffer.word_range_at(offset);
+            let (anchor, cursor) = if cur.start < base.start {
+                (base.end, cur.start)
+            } else {
+                (base.start, cur.end)
+            };
+            if buffer.anchor != anchor || buffer.cursor != cursor {
+                buffer.set_selection_range(anchor, cursor);
+                true
+            } else {
+                false
+            }
+        }
+        MouseSelectMode::Line(base) => {
+            let cur = buffer.line_range_with_newline_at(offset);
+            let (anchor, cursor) = if cur.start < base.start {
+                (base.end, cur.start)
+            } else {
+                (base.start, cur.end)
+            };
+            if buffer.anchor != anchor || buffer.cursor != cursor {
+                buffer.set_selection_range(anchor, cursor);
+                true
+            } else {
+                false
+            }
+        }
     }
 }
 
@@ -2918,6 +3299,7 @@ fn handle_code_editor_keyboard_and_ime(
     mut ime_events: MessageReader<Ime>,
     q_surface: Query<Entity, With<CodeEditorSurface>>,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
+    q_line_layouts: Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     mut clipboard: ResMut<Clipboard>,
     mut project: ResMut<EditorProject>,
@@ -2960,8 +3342,19 @@ fn handle_code_editor_keyboard_and_ime(
             let inv = vp_computed.inverse_scale_factor();
             let (_, _, center) = vp_tf.to_scale_angle_translation();
             let half = vp_computed.size() * 0.5;
-            let (line, vcol) = entry.buffer.offset_to_line_visual_col(entry.buffer.cursor);
-            let x = (center.x - half.x) * inv + CODE_PAD_X + vcol * state.cell_width - entry.scroll_x;
+            let (line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+            let line_r = entry.buffer.line_range(line);
+            let cursor_rel = entry.buffer.cursor.saturating_sub(line_r.start);
+            let (caret_doc_x, _) = measure_line_byte_x(
+                line,
+                cursor_rel,
+                true,
+                entry,
+                &state.viewport_pool,
+                &q_line_layouts,
+                state.cell_width,
+            );
+            let x = (center.x - half.x) * inv + CODE_PAD_X + caret_doc_x - entry.scroll_x;
             let y = (center.y - half.y) * inv + CODE_PAD_Y + (line as f32 + 1.0) * CODE_LINE_HEIGHT - entry.scroll_y;
             win.ime_position = Vec2::new(x.max(0.0), y.max(0.0));
         }
@@ -3360,11 +3753,11 @@ fn handle_code_editor_keyboard_and_ime(
             auto_trigger_completion,
             explicit_trigger_completion,
         );
-        ensure_caret_in_view(&mut state, &q_vp);
+        ensure_caret_in_view(&mut state, &q_vp, &q_line_layouts);
         redraw.write(RequestRedraw);
     } else if moved_cursor {
         state.reset_caret_blink();
-        ensure_caret_in_view(&mut state, &q_vp);
+        ensure_caret_in_view(&mut state, &q_vp, &q_line_layouts);
         state.overlay_dirty = true;
         state.completion_dirty = true;
         redraw.write(RequestRedraw);
@@ -3378,6 +3771,7 @@ fn poll_pending_clipboard_paste(
     mut project: ResMut<EditorProject>,
     mut state: ResMut<ScriptEditorState>,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
+    q_line_layouts: Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     let Some(mut read) = state.pending_paste.take() else {
@@ -3389,7 +3783,7 @@ fn poll_pending_clipboard_paste(
                 entry.buffer.insert_text(&text);
             }
             after_buffer_mutated(&mut state, &mut project, false, false);
-            ensure_caret_in_view(&mut state, &q_vp);
+            ensure_caret_in_view(&mut state, &q_vp, &q_line_layouts);
             redraw.write(RequestRedraw);
         }
         Some(Err(_)) => {}
@@ -3669,6 +4063,7 @@ fn on_completion_row_press(
 fn ensure_caret_in_view(
     state: &mut ScriptEditorState,
     q_vp: &Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
+    q_line_layouts: &Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
 ) {
     let Ok((vp_computed, _)) = q_vp.single() else {
         return;
@@ -3679,27 +4074,34 @@ fn ensure_caret_in_view(
     let cell_w = state.cell_width;
 
     let mut scrolled = false;
-    if let Some((_, entry)) = state.active_entry_mut() {
-        let (line, vcol) = entry.buffer.offset_to_line_visual_col(entry.buffer.cursor);
-        let caret_y = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT;
-        let caret_x = CODE_PAD_X + vcol * cell_w;
+    if let Some(active_path) = state.active_file.clone() {
+        let pool = &state.viewport_pool;
+        if let Some(entry) = state.buffers.get_mut(&active_path) {
+            let (line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+            let line_r = entry.buffer.line_range(line);
+            let cursor_rel = entry.buffer.cursor.saturating_sub(line_r.start);
+            let (caret_doc_x, _) =
+                measure_line_byte_x(line, cursor_rel, true, entry, pool, q_line_layouts, cell_w);
+            let caret_y = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT;
+            let caret_x = CODE_PAD_X + caret_doc_x;
 
-        let margin_y = CODE_LINE_HEIGHT * 2.0;
-        if caret_y - entry.scroll_y < CODE_PAD_Y {
-            entry.scroll_y = (caret_y - CODE_PAD_Y).max(0.0);
-            scrolled = true;
-        } else if caret_y + CODE_LINE_HEIGHT - entry.scroll_y > vp_h - margin_y {
-            entry.scroll_y = (caret_y + CODE_LINE_HEIGHT - vp_h + margin_y).max(0.0);
-            scrolled = true;
-        }
+            let margin_y = CODE_LINE_HEIGHT * 2.0;
+            if caret_y - entry.scroll_y < CODE_PAD_Y {
+                entry.scroll_y = (caret_y - CODE_PAD_Y).max(0.0);
+                scrolled = true;
+            } else if caret_y + CODE_LINE_HEIGHT - entry.scroll_y > vp_h - margin_y {
+                entry.scroll_y = (caret_y + CODE_LINE_HEIGHT - vp_h + margin_y).max(0.0);
+                scrolled = true;
+            }
 
-        let margin_x = 40.0;
-        if caret_x - entry.scroll_x < CODE_PAD_X {
-            entry.scroll_x = (caret_x - CODE_PAD_X).max(0.0);
-            scrolled = true;
-        } else if caret_x - entry.scroll_x > vp_w - margin_x {
-            entry.scroll_x = (caret_x - vp_w + margin_x).max(0.0);
-            scrolled = true;
+            let margin_x = 40.0;
+            if caret_x - entry.scroll_x < CODE_PAD_X {
+                entry.scroll_x = (caret_x - CODE_PAD_X).max(0.0);
+                scrolled = true;
+            } else if caret_x - entry.scroll_x > vp_w - margin_x {
+                entry.scroll_x = (caret_x - vp_w + margin_x).max(0.0);
+                scrolled = true;
+            }
         }
     }
     if scrolled {
@@ -4221,6 +4623,7 @@ fn rebuild_code_editor_viewport(
                         height: px(CODE_LINE_HEIGHT),
                         ..default()
                     },
+                    CodeEditorLineText,
                     Text::new(""),
                     TextLayout::no_wrap(),
                     TextFont {
@@ -4279,12 +4682,34 @@ fn expand_tabs(s: &str) -> String {
 // Active Line, Selection Rects, Diagnostic Underlines & Caret Positioning
 // ---------------------------------------------------------------------------
 
+fn document_highlight_colors(kind: DocumentHighlightKind) -> (Color, Color) {
+    match kind {
+        DocumentHighlightKind::Module => (
+            colors::CODE_HIGHLIGHT_MODULE_BG,
+            colors::CODE_HIGHLIGHT_MODULE_BORDER,
+        ),
+        DocumentHighlightKind::Function => (
+            colors::CODE_HIGHLIGHT_FN_BG,
+            colors::CODE_HIGHLIGHT_FN_BORDER,
+        ),
+        DocumentHighlightKind::Write => (
+            colors::CODE_HIGHLIGHT_WRITE_BG,
+            colors::CODE_HIGHLIGHT_WRITE_BORDER,
+        ),
+        DocumentHighlightKind::Read => (
+            colors::CODE_HIGHLIGHT_READ_BG,
+            colors::CODE_HIGHLIGHT_READ_BORDER,
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_code_editor_overlays(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     mut state: ResMut<ScriptEditorState>,
     q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
     q_overlay: Query<Entity, With<CodeEditorOverlayLayer>>,
+    q_line_layouts: Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
     mut q_active_line: Query<
         &mut Node,
         (
@@ -4325,6 +4750,8 @@ fn update_code_editor_overlays(
         state.overlay_has_children = false;
     }
 
+    let doc_highlights = state.active_document_highlights().to_vec();
+
     let Some((_, entry)) = state.active_entry() else {
         if let Ok(mut bar) = q_active_line.single_mut() {
             bar.display = Display::None;
@@ -4344,16 +4771,18 @@ fn update_code_editor_overlays(
         .unwrap_or(600.0);
     let (first_line, end_line) = visible_line_window(entry, vp_h);
     let cell_w = state.cell_width;
+    let pool = &state.viewport_pool;
     let scroll_x = entry.scroll_x;
     let scroll_y = entry.scroll_y;
 
-    let (cursor_line, cursor_vcol) = entry.buffer.offset_to_line_visual_col(entry.buffer.cursor);
-    let preedit_vcol = entry
+    let (cursor_line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+    let cursor_line_r = entry.buffer.line_range(cursor_line);
+    let cursor_rel = entry.buffer.cursor.saturating_sub(cursor_line_r.start);
+    let has_preedit = entry
         .buffer
         .preedit
         .as_deref()
-        .map(visual_width_of)
-        .unwrap_or(0.0);
+        .is_some_and(|p| !p.is_empty());
 
     // 1. Active line background highlight (moved in-place, zero spawns/despawns!)
     if let Ok(mut bar) = q_active_line.single_mut() {
@@ -4367,9 +4796,86 @@ fn update_code_editor_overlays(
     }
 
     let mut spawned_dynamic = false;
+    let selection = entry.buffer.selection_range();
 
-    // 2. Selection range rectangles across all visible lines
-    if let Some(sel) = entry.buffer.selection_range() {
+    // 1b. Semantic occurrence highlights (modules, functions/methods, repeated symbols)
+    for hl in &doc_highlights {
+        let hl_range = hl.span.start..hl.span.end;
+        if hl_range.start >= hl_range.end {
+            continue;
+        }
+        // Avoid double-tinting the exact active selection; other occurrences stay highlighted.
+        if selection.as_ref() == Some(&hl_range) {
+            continue;
+        }
+        let (hl_start_line, _) = entry.buffer.offset_to_line_col(hl_range.start);
+        let (hl_end_line, _) = entry
+            .buffer
+            .offset_to_line_col(hl_range.end.saturating_sub(1).max(hl_range.start));
+        if hl_end_line < first_line || hl_start_line >= end_line {
+            continue;
+        }
+        let (bg, border) = document_highlight_colors(hl.kind);
+        let draw_start = hl_start_line.max(first_line);
+        let draw_end = (hl_end_line + 1).min(end_line);
+        for line in draw_start..draw_end {
+            let line_r = entry.buffer.line_range(line);
+            let s_byte = clamp_to_char_boundary(
+                entry.buffer.text(),
+                hl_range.start.max(line_r.start).min(line_r.end),
+            );
+            let e_byte = clamp_to_char_boundary(
+                entry.buffer.text(),
+                hl_range.end.max(s_byte).min(line_r.end),
+            );
+            if s_byte >= e_byte {
+                continue;
+            }
+            let (x0, _) = measure_line_byte_x(
+                line,
+                s_byte - line_r.start,
+                false,
+                entry,
+                pool,
+                &q_line_layouts,
+                cell_w,
+            );
+            let (x1, _) = measure_line_byte_x(
+                line,
+                e_byte - line_r.start,
+                false,
+                entry,
+                pool,
+                &q_line_layouts,
+                cell_w,
+            );
+            let w = (x1 - x0).max(4.0) + 2.0;
+            let left_px = CODE_PAD_X + x0 - scroll_x - 1.0;
+            let top_px = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT - scroll_y + 1.0;
+            let hl_rect = commands
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(left_px),
+                        top: px(top_px),
+                        width: px(w),
+                        height: px(CODE_LINE_HEIGHT - 2.0),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                        ..default()
+                    },
+                    BackgroundColor(bg),
+                    BorderColor::all(border),
+                    Pickable::IGNORE,
+                ))
+                .id();
+            commands.entity(overlay_ent).add_child(hl_rect);
+            spawned_dynamic = true;
+        }
+    }
+
+    // 2. Selection range rectangles across all visible lines (exact Parley coordinates)
+    if let Some(sel) = selection {
         let (sel_start_line, _) = entry.buffer.offset_to_line_col(sel.start);
         let (sel_end_line, _) = entry.buffer.offset_to_line_col(sel.end);
         let draw_start = sel_start_line.max(first_line);
@@ -4378,14 +4884,30 @@ fn update_code_editor_overlays(
             let line_r = entry.buffer.line_range(line);
             let s_byte = sel.start.max(line_r.start).min(line_r.end);
             let e_byte = sel.end.max(line_r.start).min(line_r.end);
-            let s_vcol = visual_width_of(&entry.buffer.text()[line_r.start..s_byte]);
-            let mut e_vcol = visual_width_of(&entry.buffer.text()[line_r.start..e_byte]);
+            let (x0, _) = measure_line_byte_x(
+                line,
+                s_byte - line_r.start,
+                false,
+                entry,
+                pool,
+                &q_line_layouts,
+                cell_w,
+            );
+            let (mut x1, _) = measure_line_byte_x(
+                line,
+                e_byte - line_r.start,
+                false,
+                entry,
+                pool,
+                &q_line_layouts,
+                cell_w,
+            );
             // Show a small width on trailing newline when selection spans past line end.
             if sel.end > line_r.end {
-                e_vcol += 0.7;
+                x1 += cell_w * 0.7;
             }
-            let w = ((e_vcol - s_vcol) * cell_w).max(2.0);
-            let left_px = CODE_PAD_X + s_vcol * cell_w - scroll_x;
+            let w = (x1 - x0).max(2.0);
+            let left_px = CODE_PAD_X + x0 - scroll_x;
             let top_px = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT - scroll_y;
             let sel_rect = commands
                 .spawn((
@@ -4407,7 +4929,7 @@ fn update_code_editor_overlays(
         }
     }
 
-    // 3. Diagnostic underlines on visible lines
+    // 3. Diagnostic underlines on visible lines (exact Parley coordinates)
     for diag in &entry.diagnostics {
         let (d_line, _) = entry.buffer.offset_to_line_col(diag.span.start);
         if d_line < first_line || d_line >= end_line {
@@ -4422,10 +4944,26 @@ fn update_code_editor_overlays(
             entry.buffer.text(),
             diag.span.end.max(s_byte).min(line_r.end),
         );
-        let s_vcol = visual_width_of(&entry.buffer.text()[line_r.start..s_byte]);
-        let e_vcol = visual_width_of(&entry.buffer.text()[line_r.start..e_byte]);
-        let w = ((e_vcol - s_vcol) * cell_w).max(cell_w);
-        let left_px = CODE_PAD_X + s_vcol * cell_w - scroll_x;
+        let (x0, _) = measure_line_byte_x(
+            d_line,
+            s_byte - line_r.start,
+            false,
+            entry,
+            pool,
+            &q_line_layouts,
+            cell_w,
+        );
+        let (x1, _) = measure_line_byte_x(
+            d_line,
+            e_byte - line_r.start,
+            false,
+            entry,
+            pool,
+            &q_line_layouts,
+            cell_w,
+        );
+        let w = (x1 - x0).max(cell_w);
+        let left_px = CODE_PAD_X + x0 - scroll_x;
         let top_px = CODE_PAD_Y + (d_line as f32 + 1.0) * CODE_LINE_HEIGHT - 2.5 - scroll_y;
         let col = match diag.severity {
             Severity::Error => colors::ERROR_RED,
@@ -4449,9 +4987,27 @@ fn update_code_editor_overlays(
         spawned_dynamic = true;
     }
 
-    // 4. IME Preedit underline
-    if preedit_vcol > 0.0 {
-        let left_px = CODE_PAD_X + cursor_vcol * cell_w - scroll_x;
+    // 4. IME Preedit underline (exact Parley span between preedit start & end)
+    let (caret_doc_x, _) = measure_line_byte_x(
+        cursor_line,
+        cursor_rel,
+        true,
+        entry,
+        pool,
+        &q_line_layouts,
+        cell_w,
+    );
+    if has_preedit {
+        let (pre_start_x, _) = measure_line_byte_x(
+            cursor_line,
+            cursor_rel,
+            false,
+            entry,
+            pool,
+            &q_line_layouts,
+            cell_w,
+        );
+        let left_px = CODE_PAD_X + pre_start_x - scroll_x;
         let top_px = CODE_PAD_Y + (cursor_line as f32 + 1.0) * CODE_LINE_HEIGHT - 2.0 - scroll_y;
         let pre_line = commands
             .spawn((
@@ -4459,7 +5015,7 @@ fn update_code_editor_overlays(
                     position_type: PositionType::Absolute,
                     left: px(left_px),
                     top: px(top_px),
-                    width: px(preedit_vcol * cell_w),
+                    width: px((caret_doc_x - pre_start_x).max(2.0)),
                     height: px(1.5),
                     ..default()
                 },
@@ -4471,10 +5027,10 @@ fn update_code_editor_overlays(
         spawned_dynamic = true;
     }
 
-    // 5. Caret position
+    // 5. Caret position (exact Parley glyph advance)
     if let Ok(mut caret) = q_caret.single_mut() {
         if state.last_focus_active && state.caret_visible {
-            let caret_x = CODE_PAD_X + (cursor_vcol + preedit_vcol) * cell_w - scroll_x;
+            let caret_x = CODE_PAD_X + caret_doc_x - scroll_x;
             let caret_y = CODE_PAD_Y + cursor_line as f32 * CODE_LINE_HEIGHT + 1.0 - scroll_y;
             caret.left = px(caret_x);
             caret.top = px(caret_y);
@@ -4528,6 +5084,7 @@ fn rebuild_code_completion_popup(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     mut state: ResMut<ScriptEditorState>,
     q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
+    q_line_layouts: Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
     mut q_popup: Query<(Entity, &mut Node), With<CodeEditorCompletionPopup>>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
@@ -4563,8 +5120,19 @@ fn rebuild_code_completion_popup(
         })
         .unwrap_or((800.0, 500.0));
 
-    let (line, vcol) = entry.buffer.offset_to_line_visual_col(entry.buffer.cursor);
-    let caret_x = CODE_GUTTER_WIDTH + CODE_PAD_X + vcol * state.cell_width - entry.scroll_x;
+    let (line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+    let line_r = entry.buffer.line_range(line);
+    let cursor_rel = entry.buffer.cursor.saturating_sub(line_r.start);
+    let (caret_doc_x, _) = measure_line_byte_x(
+        line,
+        cursor_rel,
+        true,
+        entry,
+        &state.viewport_pool,
+        &q_line_layouts,
+        state.cell_width,
+    );
+    let caret_x = CODE_GUTTER_WIDTH + CODE_PAD_X + caret_doc_x - entry.scroll_x;
     let caret_y = CODE_PAD_Y + (line as f32 + 1.0) * CODE_LINE_HEIGHT - entry.scroll_y;
     let visible_count = state.completion.items.len().min(MAX_AUTOCOMPLETE_VISIBLE);
     let est_h = visible_count as f32 * 23.0 + 8.0;
@@ -5049,5 +5617,121 @@ mod tests {
             state.active_entry().unwrap().1.buffer.text(),
             "// Header\nlet .{ hero, flag } = @shared_state\nhero\nflag"
         );
+    }
+
+    #[test]
+    fn word_and_line_drag_selection_and_rendered_byte_mapping_are_exact() {
+        let mut buf = CodeBuffer::new("let greeting = \"你好，世界\"\nstory.goto(@ch01.scene)\n");
+        let greet_mid = buf.text().find("greeting").unwrap() + 3;
+        let word_base = buf.word_range_at(greet_mid);
+        buf.set_selection_range(word_base.start, word_base.end);
+        assert_eq!(buf.selected_text(), Some("greeting"));
+
+        // Dragging forward in Word mode extends by whole words.
+        let world_off = buf.text().find("世界").unwrap() + 3;
+        assert!(apply_drag_selection(
+            &mut buf,
+            &MouseSelectMode::Word(word_base.clone()),
+            world_off
+        ));
+        assert_eq!(buf.selected_text(), Some("greeting = \"你好，世界"));
+
+        // Dragging backward in Word mode anchors at base.end and extends left by whole words.
+        let let_off = 1;
+        assert!(apply_drag_selection(
+            &mut buf,
+            &MouseSelectMode::Word(word_base),
+            let_off
+        ));
+        assert_eq!(buf.selected_text(), Some("let greeting"));
+
+        // Triple-click Line mode selects entire first line and drags by full lines.
+        let line0 = buf.line_range_with_newline_at(greet_mid);
+        buf.set_selection_range(line0.start, line0.end);
+        assert_eq!(buf.selected_text(), Some("let greeting = \"你好，世界\"\n"));
+        let line1_mid = buf.text().find("scene").unwrap();
+        assert!(apply_drag_selection(
+            &mut buf,
+            &MouseSelectMode::Line(line0),
+            line1_mid
+        ));
+        assert_eq!(
+            buf.selected_text(),
+            Some("let greeting = \"你好，世界\"\nstory.goto(@ch01.scene)\n")
+        );
+
+        // Raw <-> rendered byte round-trip with tabs, CJK, and active IME preedit.
+        let line = "\t\"你好\"";
+        let pre_off = line.find("好").unwrap();
+        let pre = Some((pre_off, "nihao"));
+        assert_eq!(expected_rendered_line_len(line, pre), line.len() + 3 + 5);
+        assert_eq!(raw_byte_to_rendered_byte(line, pre_off, pre, false), 4 + 1 + 3);
+        assert_eq!(raw_byte_to_rendered_byte(line, pre_off, pre, true), 4 + 1 + 3 + 5);
+        assert_eq!(
+            rendered_byte_to_raw_byte(line, 4 + 1 + 3 + 5, pre),
+            pre_off
+        );
+        // Clicking after the tab's 2nd space snaps past `\t`.
+        assert_eq!(rendered_byte_to_raw_byte(line, 1, None), 0);
+        assert_eq!(rendered_byte_to_raw_byte(line, 3, None), 1);
+    }
+
+    #[test]
+    fn active_document_highlights_tracks_modules_and_functions_with_cache() {
+        let mut project = EditorProject::load_embedded_demo();
+        let entry_path = project.documents.keys().next().cloned().unwrap();
+        let src = "let ch = @story.ch1\nfn fadeIn() {}\nfadeIn()\nch.start()\nstory.goto(@story.ch1)\n";
+        project.documents.get_mut(&entry_path).unwrap().source = src.to_string();
+
+        let mut state = ScriptEditorState::default();
+        state.service.set_host_symbols(build_host_completion_symbols());
+        state.host_symbols_loaded = true;
+        state.open_file(&project, &entry_path, None);
+
+        // Cursor on `@story.ch1` highlights both module path references.
+        let mod_off = src.find("@story.ch1").unwrap() + 2;
+        state
+            .active_entry_mut()
+            .unwrap()
+            .1
+            .buffer
+            .set_cursor(mod_off, false);
+        let mod_hls = state.active_document_highlights().to_vec();
+        assert_eq!(mod_hls.len(), 2);
+        assert!(mod_hls.iter().all(|h| h.kind == DocumentHighlightKind::Module));
+
+        // Cursor on module alias `ch` highlights alias binding and usage as Module.
+        let alias_off = src.find("ch.start").unwrap() + 1;
+        state
+            .active_entry_mut()
+            .unwrap()
+            .1
+            .buffer
+            .set_cursor(alias_off, false);
+        let alias_hls = state.active_document_highlights().to_vec();
+        assert_eq!(alias_hls.len(), 2);
+        assert!(alias_hls.iter().all(|h| h.kind == DocumentHighlightKind::Module));
+
+        // Cursor on `fadeIn` highlights both declaration (Write) and call (Function).
+        let fn_off = src.find("fadeIn()").unwrap() + 2;
+        state
+            .active_entry_mut()
+            .unwrap()
+            .1
+            .buffer
+            .set_cursor(fn_off, false);
+        let fn_hls = state.active_document_highlights().to_vec();
+        assert_eq!(fn_hls.len(), 2);
+        assert!(fn_hls.iter().any(|h| h.kind == DocumentHighlightKind::Write));
+        assert!(fn_hls.iter().any(|h| h.kind == DocumentHighlightKind::Function));
+
+        // Multi-line selection clears occurrence highlights cleanly.
+        state
+            .active_entry_mut()
+            .unwrap()
+            .1
+            .buffer
+            .set_selection_range(0, src.len());
+        assert!(state.active_document_highlights().is_empty());
     }
 }
