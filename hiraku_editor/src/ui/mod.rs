@@ -8,6 +8,7 @@ pub mod inspector;
 pub mod log_window;
 pub mod multi_window;
 pub mod node_graph;
+pub mod project_settings_panel;
 pub mod quick_jump;
 pub mod start_screen;
 pub mod toolbar;

@@ -1,12 +1,17 @@
 //! Docked bottom-left Asset Browser & Importer panel built with Bevy 0.20 `bsn!`,
 //! official `bevy_feathers` controls, Lucide icons, and the in-app File Dialog.
 //!
-//! Displays categorized project assets (Characters, Textures, BGM, SFX, Fonts),
-//! supports importing raw images/audio/fonts and `.texture.hson`/`.char.hson`/`.music.hson`/
-//! `.sfx.hson`/`.font.hson` bundles via `crate::model::asset_import`, and emits `PreviewRequest`
-//! when clicking a Character (auto-switching to the `Characters` workspace tab) or Texture.
+//! Displays categorized project assets (Characters, Textures, BGM, SFX, Voices, Movies, Fonts,
+//! Data [Localization & Icon]), supports single/multi-file and recursive folder imports via
+//! `crate::model::asset_import` on a background worker thread with live footer progress and a
+//! single post-batch catalog + diagnostics refresh, and emits `PreviewRequest` when clicking a
+//! Character or Texture.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Mutex,
+    mpsc::{self, Receiver},
+};
 
 use bevy::{
     feathers::{
@@ -31,9 +36,11 @@ use crate::layout::Tooltip;
 use crate::model::{
     EditorProject,
     asset_import::{
-        AudioCategory, AudioImportOptions, ImportReport, TextureCategory, TextureImportOptions,
-        import_audio, import_character_bundle, import_font, import_movie, import_psd,
-        import_texture, refresh_project_after_import,
+        AssetImportKind, AudioCategory, AudioImportOptions, BatchImportContext,
+        FolderImportOptions, TextureCategory, TextureImportOptions, import_audio,
+        import_character_bundle_with_ctx, import_folder_recursive_with_progress, import_font,
+        import_localization_csv, import_movie, import_project_icon, import_psd,
+        import_texture_with_ctx,
     },
 };
 use crate::theme::colors;
@@ -45,6 +52,14 @@ use crate::ui::start_screen::AppViewMode;
 
 const MAX_VISIBLE_ROWS: usize = 250;
 
+const RAW_TEXTURE_CATEGORIES: &[(TextureCategory, &str)] = &[
+    (TextureCategory::Background, "bg"),
+    (TextureCategory::Ui, "ui"),
+    (TextureCategory::Character, "char"),
+    (TextureCategory::Still, "still"),
+    (TextureCategory::Transition, "transition"),
+];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AssetTab {
     #[default]
@@ -52,18 +67,22 @@ enum AssetTab {
     Textures,
     Music,
     Sfx,
+    Voices,
     Movies,
     Fonts,
+    Data,
 }
 
 impl AssetTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Characters,
         Self::Textures,
         Self::Music,
         Self::Sfx,
+        Self::Voices,
         Self::Movies,
         Self::Fonts,
+        Self::Data,
     ];
 
     fn short_label(self) -> &'static str {
@@ -72,8 +91,10 @@ impl AssetTab {
             Self::Textures => "Tex",
             Self::Music => "BGM",
             Self::Sfx => "SFX",
+            Self::Voices => "Voices",
             Self::Movies => "Mov",
             Self::Fonts => "Fonts",
+            Self::Data => "Data",
         }
     }
 
@@ -83,15 +104,52 @@ impl AssetTab {
             Self::Textures => "textures",
             Self::Music => "music tracks",
             Self::Sfx => "sound effects",
+            Self::Voices => "voice clips",
             Self::Movies => "movies",
             Self::Fonts => "fonts",
+            Self::Data => "localization or icon files",
         }
     }
+}
+
+#[derive(Clone, Debug)]
+enum ImportJobKind {
+    Textures(TextureCategory),
+    Characters,
+    Audio(AudioCategory),
+    Movies,
+    Fonts,
+    Localization,
+    Icon,
+    FolderRecursive {
+        default_texture_category: TextureCategory,
+    },
+}
+
+enum AsyncImportEvent {
+    Progress {
+        done: usize,
+        total: usize,
+        label: String,
+    },
+    Finished {
+        tab_after: Option<AssetTab>,
+        summary: String,
+        warnings: Vec<String>,
+        errors: Vec<String>,
+        updated_icon: Option<String>,
+    },
+}
+
+#[derive(Resource, Default)]
+struct AsyncAssetImportWorker {
+    active_rx: Option<Mutex<Receiver<AsyncImportEvent>>>,
 }
 
 #[derive(Resource)]
 struct AssetBrowserState {
     active_tab: AssetTab,
+    raw_texture_category: TextureCategory,
     filter: String,
     show_character_atlas_parts: bool,
     status_message: String,
@@ -104,6 +162,7 @@ impl Default for AssetBrowserState {
     fn default() -> Self {
         Self {
             active_tab: AssetTab::Characters,
+            raw_texture_category: TextureCategory::Background,
             filter: String::new(),
             show_character_atlas_parts: false,
             status_message: "Click a character or texture to preview".to_string(),
@@ -135,6 +194,9 @@ struct AssetBrowserStatusLabel;
 #[derive(Component, Clone, Copy)]
 struct AssetTabButton(AssetTab);
 
+#[derive(Component, Clone, Copy)]
+struct RawTextureCategoryChip(TextureCategory);
+
 #[derive(Component, Clone)]
 enum AssetPreviewAction {
     Character(String),
@@ -145,14 +207,18 @@ pub struct AssetBrowserPlugin;
 
 impl Plugin for AssetBrowserPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<AssetBrowserState>().add_systems(
-            Update,
-            (
-                handle_asset_browser_file_dialog_results,
-                handle_asset_browser_scroll,
-                sync_asset_browser_ui,
-            ),
-        );
+        app.init_resource::<AssetBrowserState>()
+            .init_resource::<AsyncAssetImportWorker>()
+            .add_systems(
+                Update,
+                (
+                    handle_asset_browser_file_dialog_results,
+                    poll_async_asset_import,
+                    handle_asset_browser_scroll,
+                    sync_asset_browser_ui,
+                )
+                    .chain(),
+            );
     }
 }
 
@@ -174,16 +240,16 @@ pub fn asset_browser_panel_scene() -> impl Scene {
         BackgroundColor({colors::PANEL_BG})
         BorderColor::all(colors::PANEL_BORDER)
         Children [
-            // Compact header bar: title + count badge + quick import icon buttons
+            // Header bar: title + count badge + Refresh
             Node {
                 width: percent(100),
-                height: px(32),
+                min_height: px(30),
                 flex_shrink: 0.0,
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
                 justify_content: JustifyContent::SpaceBetween,
-                padding: UiRect::horizontal(px(8)),
+                padding: UiRect::axes(px(8), px(4)),
                 column_gap: px(4),
                 border: UiRect::bottom(px(1)),
                 overflow: Overflow::clip(),
@@ -227,56 +293,33 @@ pub fn asset_browser_panel_scene() -> impl Scene {
                     ]
                 ]
                 --
-                // Compact +Import actions cluster
                 Node {
                     display: Display::Flex,
                     flex_direction: FlexDirection::Row,
                     align_items: AlignItems::Center,
-                    column_gap: px(2),
+                    column_gap: px(3),
                     flex_shrink: 0.0,
                 }
                 Children [
-                    @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::User, 12.5)} },
-                        @variant: ButtonVariant::Plain,
+                    @FeathersButton {
+                        @caption: bsn! {
+                            Node {
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(4),
+                            }
+                            Pickable::IGNORE
+                            Children [
+                                @{icons::button_icon(Icon::FolderPlus, 11.5)}
+                                --
+                                @caption("+ Folder")
+                            ]
+                        },
+                        @variant: ButtonVariant::Normal,
                     }
-                    Tooltip("Import Character")
-                    on(on_import_character_clicked)
-                    --
-                    @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::Image, 12.5)} },
-                        @variant: ButtonVariant::Plain,
-                    }
-                    Tooltip("Import Texture")
-                    on(on_import_texture_clicked)
-                    --
-                    @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::Music, 12.5)} },
-                        @variant: ButtonVariant::Plain,
-                    }
-                    Tooltip("Import Music / BGM")
-                    on(on_import_music_clicked)
-                    --
-                    @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::Sparkles, 12.5)} },
-                        @variant: ButtonVariant::Plain,
-                    }
-                    Tooltip("Import SFX")
-                    on(on_import_sfx_clicked)
-                    --
-                    @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::Film, 12.5)} },
-                        @variant: ButtonVariant::Plain,
-                    }
-                    Tooltip("Import Movie")
-                    on(on_import_movie_clicked)
-                    --
-                    @FeathersToolButton {
-                        @caption: bsn! { @{icons::button_icon(Icon::FileText, 12.5)} },
-                        @variant: ButtonVariant::Plain,
-                    }
-                    Tooltip("Import Font")
-                    on(on_import_font_clicked)
+                    Tooltip("Import Folder Recursively (All Supported Assets)")
+                    on(on_import_folder_clicked)
                     --
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::RefreshCw, 12.0)} },
@@ -285,6 +328,86 @@ pub fn asset_browser_panel_scene() -> impl Scene {
                     Tooltip("Refresh Asset Catalog")
                     on(on_refresh_assets_clicked)
                 ]
+            ]
+            --
+            // Wrapping per-category +Import toolbar strip (never clips at narrow pane widths)
+            Node {
+                width: percent(100),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                align_items: AlignItems::Center,
+                padding: UiRect::axes(px(6), px(4)),
+                column_gap: px(2),
+                row_gap: px(2),
+                border: UiRect::bottom(px(1)),
+            }
+            BackgroundColor({colors::PANEL_HEADER_BG.with_alpha(0.65)})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::User, 12.5)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Import Character (.char.hson or .psd)")
+                on(on_import_character_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Image, 12.5)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Import Texture (.texture.hson, Image, or .psd)")
+                on(on_import_texture_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Music, 12.5)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Import Music / BGM")
+                on(on_import_music_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Sparkles, 12.5)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Import SFX")
+                on(on_import_sfx_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Mic, 12.5)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("+ Voice (.voice.hson, .voices.hson, or Audio)")
+                on(on_import_voice_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Film, 12.5)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Import Movie (.movie.hson or Video)")
+                on(on_import_movie_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::FileText, 12.5)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Import Font (.font.hson, .ttf, .otf)")
+                on(on_import_font_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Languages, 12.5)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("+ Localization (localization.csv)")
+                on(on_import_localization_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn! { @{icons::button_icon(Icon::Star, 12.5)} },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("+ Icon (Project Icon Image)")
+                on(on_import_icon_clicked)
             ]
             --
             // Category filter pills + search box
@@ -356,7 +479,7 @@ pub fn asset_browser_panel_scene() -> impl Scene {
                 AssetBrowserListBody
             ]
             --
-            // Compact status footer
+            // Compact status & live import progress footer
             Node {
                 width: percent(100),
                 height: px(22),
@@ -392,11 +515,13 @@ fn on_refresh_assets_clicked(
     project.run_diagnostics();
     project.bump();
     state.status_message = format!(
-        "Refreshed: {} chars, {} tex, {} bgm, {} sfx, {} fonts",
+        "Refreshed: {} chars, {} tex, {} bgm, {} sfx, {} voices, {} mov, {} fonts",
         project.assets.engine_catalog.characters.len(),
         project.assets.engine_catalog.textures.len(),
         project.assets.engine_catalog.music.len(),
         project.assets.engine_catalog.sfx.len(),
+        project.assets.engine_catalog.voices.len(),
+        project.assets.engine_catalog.movies.len(),
         project.assets.fonts.len(),
     );
     state.status_is_error = false;
@@ -431,6 +556,28 @@ fn on_tab_clicked(
             if let Ok(mut scroll) = q_scroll.single_mut() {
                 scroll.y = 0.0;
             }
+        }
+        press.propagate(false);
+    }
+}
+
+fn on_raw_texture_category_clicked(
+    mut press: On<PointerPress>,
+    chips: Query<&RawTextureCategoryChip>,
+    mut state: ResMut<AssetBrowserState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(&RawTextureCategoryChip(cat)) = chips.get(press.event_target()) {
+        if state.raw_texture_category != cat {
+            state.raw_texture_category = cat;
+            state.status_message = format!(
+                "Raw texture import category set to `{}`",
+                cat.default_id_prefix()
+            );
+            state.status_is_error = false;
+            state.dirty = true;
         }
         press.propagate(false);
     }
@@ -485,54 +632,321 @@ fn on_asset_row_out(
     }
 }
 
-fn run_batch_import<F>(
-    files: Option<Vec<PathBuf>>,
+fn start_async_import(
+    paths: Vec<PathBuf>,
+    kind: ImportJobKind,
+    tab_after: Option<AssetTab>,
     project: &mut EditorProject,
     state: &mut AssetBrowserState,
-    tab_after: AssetTab,
-    mut importer: F,
-) where
-    F: FnMut(&std::path::Path, &std::path::Path) -> Result<ImportReport, String>,
-{
-    let Some(paths) = files else {
-        return;
-    };
+    worker: &mut AsyncAssetImportWorker,
+) {
     if paths.is_empty() {
+        return;
+    }
+    if worker.active_rx.is_some() {
+        state.status_message = "An asset import is already running...".to_string();
+        state.status_is_error = true;
+        state.dirty = true;
         return;
     }
 
     let assets_root = project.root.clone();
+    let (tx, rx) = mpsc::channel::<AsyncImportEvent>();
+    project.async_busy = true;
+    state.status_message = match &kind {
+        ImportJobKind::FolderRecursive { .. } => "Scanning folder for assets...".to_string(),
+        _ => format!("Importing {} item(s)...", paths.len()),
+    };
+    state.status_is_error = false;
+    state.dirty = true;
+
+    let run_job = move || {
+        execute_import_job(&assets_root, paths, kind, tab_after, &tx);
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = std::thread::Builder::new()
+            .name("hiraku-asset-importer".to_string())
+            .spawn(run_job);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        run_job();
+    }
+
+    worker.active_rx = Some(Mutex::new(rx));
+}
+
+fn execute_import_job(
+    assets_root: &Path,
+    paths: Vec<PathBuf>,
+    kind: ImportJobKind,
+    tab_after: Option<AssetTab>,
+    tx: &mpsc::Sender<AsyncImportEvent>,
+) {
+    if let ImportJobKind::FolderRecursive {
+        default_texture_category,
+    } = kind
+    {
+        let folder = &paths[0];
+        let opts = FolderImportOptions {
+            default_texture_category,
+            default_audio_category: None,
+            import_psd_as_character: false,
+            include_icon_and_localization: true,
+        };
+        let result = import_folder_recursive_with_progress(
+            assets_root,
+            folder,
+            None,
+            &opts,
+            |done, total, label| {
+                let _ = tx.send(AsyncImportEvent::Progress {
+                    done,
+                    total,
+                    label: label.to_string(),
+                });
+            },
+        );
+        match result {
+            Ok(report) => {
+                let updated_icon = if report.counts_by_kind.contains_key(AssetImportKind::Icon.label()) {
+                    read_settings_icon_name(assets_root)
+                } else {
+                    None
+                };
+                let summary = if report.errors.is_empty() {
+                    report.summary_line()
+                } else {
+                    format!(
+                        "{} ({} error(s): {})",
+                        report.summary_line(),
+                        report.errors.len(),
+                        report.errors[0]
+                    )
+                };
+                let _ = tx.send(AsyncImportEvent::Finished {
+                    tab_after,
+                    summary,
+                    warnings: report.warnings,
+                    errors: report.errors,
+                    updated_icon,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(AsyncImportEvent::Finished {
+                    tab_after: None,
+                    summary: format!("Folder import error: {err}"),
+                    warnings: Vec::new(),
+                    errors: vec![err],
+                    updated_icon: None,
+                });
+            }
+        }
+        return;
+    }
+
+    let total = paths.len();
+    let mut ctx = BatchImportContext::new(assets_root);
     let mut imported_count = 0usize;
     let mut last_summary = String::new();
+    let mut warnings = Vec::new();
     let mut errors = Vec::new();
+    let mut updated_icon = None;
 
-    for path in paths {
-        match importer(&assets_root, &path) {
+    for (idx, path) in paths.iter().enumerate() {
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset")
+            .to_string();
+        let _ = tx.send(AsyncImportEvent::Progress {
+            done: idx,
+            total,
+            label,
+        });
+
+        let is_psd = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("psd"));
+
+        let res = match kind {
+            ImportJobKind::Textures(category) => {
+                if is_psd {
+                    import_psd(assets_root, path, false)
+                } else {
+                    let opts = TextureImportOptions {
+                        category,
+                        target_subdir: None,
+                        custom_id: None,
+                    };
+                    import_texture_with_ctx(&mut ctx, path, &opts)
+                }
+            }
+            ImportJobKind::Characters => {
+                if is_psd {
+                    import_psd(assets_root, path, true)
+                } else {
+                    import_character_bundle_with_ctx(&mut ctx, path, false)
+                }
+            }
+            ImportJobKind::Audio(category) => {
+                let opts = AudioImportOptions {
+                    category: Some(category),
+                    target_subdir: None,
+                    custom_id: None,
+                };
+                import_audio(assets_root, path, &opts)
+            }
+            ImportJobKind::Movies => import_movie(assets_root, path),
+            ImportJobKind::Fonts => import_font(assets_root, path),
+            ImportJobKind::Localization => import_localization_csv(assets_root, path),
+            ImportJobKind::Icon => import_project_icon(assets_root, path),
+            ImportJobKind::FolderRecursive { .. } => unreachable!(),
+        };
+
+        match res {
             Ok(report) => {
+                if report.kind == AssetImportKind::Icon
+                    && let Some(first_id) = report.asset_ids.first()
+                {
+                    updated_icon = Some(first_id.clone());
+                }
                 last_summary = report.summary_line();
-                refresh_project_after_import(project, &report);
+                warnings.extend(report.warnings);
                 imported_count += 1;
             }
             Err(err) => {
-                project.log_error(format!("Asset import failed: {err}"));
                 errors.push(err);
             }
         }
     }
 
-    if errors.is_empty() {
-        state.active_tab = tab_after;
-        state.status_message = if imported_count == 1 {
+    let summary = if errors.is_empty() {
+        if imported_count == 1 {
             last_summary
         } else {
             format!("Imported {imported_count} assets")
-        };
-        state.status_is_error = false;
+        }
+    } else if imported_count > 0 {
+        format!(
+            "Imported {imported_count} ({} error(s): {})",
+            errors.len(),
+            errors[0]
+        )
     } else {
-        state.status_message = format!("Import error: {}", errors[0]);
-        state.status_is_error = true;
+        format!("Import error: {}", errors[0])
+    };
+
+    let _ = tx.send(AsyncImportEvent::Finished {
+        tab_after,
+        summary,
+        warnings,
+        errors,
+        updated_icon,
+    });
+}
+
+fn read_settings_icon_name(assets_root: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(assets_root.join("settings.hson")).ok()?;
+    let map = hiraku_script::hson::from_str::<hiraku_script::hson::HsonMap>(&raw).ok()?;
+    map.get("icon")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn poll_async_asset_import(
+    mut worker: ResMut<AsyncAssetImportWorker>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<AssetBrowserState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let mut events = Vec::new();
+    let mut disconnected = false;
+    if let Some(rx_mutex) = &worker.active_rx
+        && let Ok(rx) = rx_mutex.lock()
+    {
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => events.push(ev),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
     }
-    state.dirty = true;
+
+    if events.is_empty() {
+        if disconnected {
+            worker.active_rx = None;
+            project.async_busy = false;
+            state.dirty = true;
+            redraw.write(RequestRedraw);
+        }
+        return;
+    }
+
+    let mut finished_event = None;
+    for ev in events {
+        match ev {
+            AsyncImportEvent::Progress { done, total, label } => {
+                state.status_message = if total > 0 {
+                    format!("Importing {}/{total}: {label}", (done + 1).min(total))
+                } else {
+                    format!("Importing: {label}")
+                };
+                state.status_is_error = false;
+                state.dirty = true;
+                redraw.write(RequestRedraw);
+            }
+            fin @ AsyncImportEvent::Finished { .. } => {
+                finished_event = Some(fin);
+            }
+        }
+    }
+
+    if let Some(AsyncImportEvent::Finished {
+        tab_after,
+        summary,
+        warnings,
+        errors,
+        updated_icon,
+    }) = finished_event
+    {
+        worker.active_rx = None;
+        project.async_busy = false;
+
+        if let Some(icon) = updated_icon {
+            project.settings_icon = Some(icon);
+        }
+
+        // Refresh catalog and diagnostics ONCE at the end of the entire batch.
+        project.refresh_assets();
+        project.run_diagnostics();
+        project.log_info(summary.clone());
+        for w in &warnings {
+            project.log_warn(format!("Import warning: {w}"));
+        }
+        for e in &errors {
+            project.log_error(format!("Asset import failed: {e}"));
+        }
+        project.bump();
+
+        if errors.is_empty()
+            && let Some(tab) = tab_after
+        {
+            state.active_tab = tab;
+        }
+        state.status_message = summary;
+        state.status_is_error = !errors.is_empty();
+        state.dirty = true;
+        redraw.write(RequestRedraw);
+    }
 }
 
 fn on_import_texture_clicked(
@@ -545,7 +959,16 @@ fn on_import_texture_clicked(
         initial_dir: None,
         filters: vec![FileDialogFilter::new(
             "Textures, Images & PSD",
-            &["texture.hson", "png", "jpg", "jpeg", "webp", "bmp", "tga", "psd"],
+            &[
+                "texture.hson",
+                "png",
+                "jpg",
+                "jpeg",
+                "webp",
+                "bmp",
+                "tga",
+                "psd",
+            ],
         )],
         purpose: FileDialogPurpose::AssetImportTexture,
     });
@@ -599,6 +1022,30 @@ fn on_import_sfx_clicked(
     });
 }
 
+fn on_import_voice_clicked(
+    _: On<Activate>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Voice (.voice.hson, .voices.hson, or Audio)".to_string(),
+        mode: FileDialogMode::OpenFiles,
+        initial_dir: None,
+        filters: vec![FileDialogFilter::new(
+            "Voice & Audio",
+            &[
+                "voices.hson",
+                "voice.hson",
+                "ogg",
+                "wav",
+                "flac",
+                "mp3",
+                "opus",
+            ],
+        )],
+        purpose: FileDialogPurpose::AssetImportVoice,
+    });
+}
+
 fn on_import_font_clicked(
     _: On<Activate>,
     mut file_dialog: MessageWriter<OpenFileDialogRequest>,
@@ -607,7 +1054,10 @@ fn on_import_font_clicked(
         title: "Import Font (.font.hson or .ttf / .otf)".to_string(),
         mode: FileDialogMode::OpenFiles,
         initial_dir: None,
-        filters: vec![FileDialogFilter::new("Fonts", &["font.hson", "ttf", "otf", "ttc"])],
+        filters: vec![FileDialogFilter::new(
+            "Fonts",
+            &["font.hson", "ttf", "otf", "ttc"],
+        )],
         purpose: FileDialogPurpose::AssetImportFont,
     });
 }
@@ -622,9 +1072,60 @@ fn on_import_movie_clicked(
         initial_dir: None,
         filters: vec![FileDialogFilter::new(
             "Movies & Videos",
-            &["movie.hson", "webm", "mkv", "webma", "mkva", "mp4", "mov", "m4v"],
+            &[
+                "movie.hson",
+                "webm",
+                "mkv",
+                "webma",
+                "mkva",
+                "mp4",
+                "mov",
+                "m4v",
+            ],
         )],
         purpose: FileDialogPurpose::AssetImportMovie,
+    });
+}
+
+fn on_import_localization_clicked(
+    _: On<Activate>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Localization Catalog (.csv)".to_string(),
+        mode: FileDialogMode::OpenFile,
+        initial_dir: None,
+        filters: vec![FileDialogFilter::new("Localization CSV", &["csv"])],
+        purpose: FileDialogPurpose::AssetImportLocalization,
+    });
+}
+
+fn on_import_icon_clicked(
+    _: On<Activate>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Project Icon (.png, .ico, .icns)".to_string(),
+        mode: FileDialogMode::OpenFile,
+        initial_dir: None,
+        filters: vec![FileDialogFilter::new(
+            "Icon Images",
+            &["png", "ico", "icns", "webp", "jpg", "jpeg"],
+        )],
+        purpose: FileDialogPurpose::AssetImportIcon,
+    });
+}
+
+fn on_import_folder_clicked(
+    _: On<Activate>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Asset Folder Recursively".to_string(),
+        mode: FileDialogMode::PickFolder,
+        initial_dir: None,
+        filters: Vec::new(),
+        purpose: FileDialogPurpose::AssetImportFolder,
     });
 }
 
@@ -632,64 +1133,114 @@ fn handle_asset_browser_file_dialog_results(
     mut results: MessageReader<FileDialogResult>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<AssetBrowserState>,
+    mut worker: ResMut<AsyncAssetImportWorker>,
 ) {
     for res in results.read() {
-        let files = Some(res.paths.clone());
+        let paths = res.paths.clone();
         match res.purpose {
             FileDialogPurpose::AssetImportTexture => {
-                let opts = TextureImportOptions {
-                    category: TextureCategory::Background,
-                    target_subdir: None,
-                    custom_id: None,
-                };
-                run_batch_import(files, &mut project, &mut state, AssetTab::Textures, |root, p| {
-                    if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("psd")) {
-                        import_psd(root, p, false)
-                    } else {
-                        import_texture(root, p, &opts)
-                    }
-                });
-            }
-            FileDialogPurpose::AssetImportCharacter => {
-                run_batch_import(
-                    files,
+                let category = state.raw_texture_category;
+                start_async_import(
+                    paths,
+                    ImportJobKind::Textures(category),
+                    Some(AssetTab::Textures),
                     &mut project,
                     &mut state,
-                    AssetTab::Characters,
-                    |root, p| {
-                        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("psd")) {
-                            import_psd(root, p, true)
-                        } else {
-                            import_character_bundle(root, p)
-                        }
-                    },
+                    &mut worker,
+                );
+            }
+            FileDialogPurpose::AssetImportCharacter => {
+                start_async_import(
+                    paths,
+                    ImportJobKind::Characters,
+                    Some(AssetTab::Characters),
+                    &mut project,
+                    &mut state,
+                    &mut worker,
                 );
             }
             FileDialogPurpose::AssetImportBgm => {
-                let opts = AudioImportOptions {
-                    category: Some(AudioCategory::Music),
-                    target_subdir: None,
-                    custom_id: None,
-                };
-                run_batch_import(files, &mut project, &mut state, AssetTab::Music, |root, p| {
-                    import_audio(root, p, &opts)
-                });
+                start_async_import(
+                    paths,
+                    ImportJobKind::Audio(AudioCategory::Music),
+                    Some(AssetTab::Music),
+                    &mut project,
+                    &mut state,
+                    &mut worker,
+                );
             }
             FileDialogPurpose::AssetImportSfx => {
-                let opts = AudioImportOptions {
-                    category: Some(AudioCategory::Sfx),
-                    target_subdir: None,
-                    custom_id: None,
-                };
-                run_batch_import(files, &mut project, &mut state, AssetTab::Sfx, |root, p| {
-                    import_audio(root, p, &opts)
-                });
+                start_async_import(
+                    paths,
+                    ImportJobKind::Audio(AudioCategory::Sfx),
+                    Some(AssetTab::Sfx),
+                    &mut project,
+                    &mut state,
+                    &mut worker,
+                );
+            }
+            FileDialogPurpose::AssetImportVoice => {
+                start_async_import(
+                    paths,
+                    ImportJobKind::Audio(AudioCategory::Voice),
+                    Some(AssetTab::Voices),
+                    &mut project,
+                    &mut state,
+                    &mut worker,
+                );
             }
             FileDialogPurpose::AssetImportMovie => {
-                run_batch_import(files, &mut project, &mut state, AssetTab::Movies, import_movie);
+                start_async_import(
+                    paths,
+                    ImportJobKind::Movies,
+                    Some(AssetTab::Movies),
+                    &mut project,
+                    &mut state,
+                    &mut worker,
+                );
             }
             FileDialogPurpose::AssetImportFont => {
-                run_batch_import(files, &mut project, &mut state, AssetTab::Fonts, import_font);
+                start_async_import(
+                    paths,
+                    ImportJobKind::Fonts,
+                    Some(AssetTab::Fonts),
+                    &mut project,
+                    &mut state,
+                    &mut worker,
+                );
+            }
+            FileDialogPurpose::AssetImportLocalization => {
+                start_async_import(
+                    paths,
+                    ImportJobKind::Localization,
+                    Some(AssetTab::Data),
+                    &mut project,
+                    &mut state,
+                    &mut worker,
+                );
+            }
+            FileDialogPurpose::AssetImportIcon => {
+                start_async_import(
+                    paths,
+                    ImportJobKind::Icon,
+                    Some(AssetTab::Data),
+                    &mut project,
+                    &mut state,
+                    &mut worker,
+                );
+            }
+            FileDialogPurpose::AssetImportFolder => {
+                let category = state.raw_texture_category;
+                start_async_import(
+                    paths,
+                    ImportJobKind::FolderRecursive {
+                        default_texture_category: category,
+                    },
+                    None,
+                    &mut project,
+                    &mut state,
+                    &mut worker,
+                );
             }
             _ => {}
         }
@@ -748,6 +1299,21 @@ fn handle_asset_browser_scroll(
     }
 }
 
+fn count_project_data_items(project: &EditorProject) -> usize {
+    let mut n = 0usize;
+    if project.root.join("localization.csv").is_file() {
+        n += 1;
+    }
+    if project
+        .settings_icon
+        .as_deref()
+        .is_some_and(|rel| !rel.trim().is_empty())
+    {
+        n += 1;
+    }
+    n
+}
+
 fn sync_asset_browser_ui(
     view_mode: Res<AppViewMode>,
     project: Res<EditorProject>,
@@ -781,12 +1347,15 @@ fn sync_asset_browser_ui(
         .iter()
         .filter(|e| !is_character_part_texture(&e.source_path))
         .count();
+    let data_count = count_project_data_items(&project);
     let total_count = catalog.characters.len()
         + standalone_tex_count
         + catalog.music.len()
         + catalog.sfx.len()
+        + catalog.voices.len()
         + catalog.movies.len()
-        + project.assets.fonts.len();
+        + project.assets.fonts.len()
+        + data_count;
 
     if let Ok(mut badge) = q_badge.single_mut() {
         badge.0 = total_count.to_string();
@@ -796,6 +1365,8 @@ fn sync_asset_browser_ui(
         status_text.0 = state.status_message.clone();
         status_color.0 = if state.status_is_error {
             colors::ERROR_RED
+        } else if project.async_busy {
+            colors::PAUSE_AMBER
         } else {
             colors::TEXT_MUTED
         };
@@ -816,8 +1387,10 @@ fn sync_asset_browser_ui(
                 }
                 AssetTab::Music => catalog.music.len(),
                 AssetTab::Sfx => catalog.sfx.len(),
+                AssetTab::Voices => catalog.voices.len(),
                 AssetTab::Movies => catalog.movies.len(),
                 AssetTab::Fonts => project.assets.fonts.len(),
+                AssetTab::Data => data_count,
             };
             let active = state.active_tab == tab;
             let bg = if active {
@@ -883,6 +1456,10 @@ fn sync_asset_browser_ui(
                 {
                     continue;
                 }
+                if rendered >= MAX_VISIBLE_ROWS {
+                    truncated_total += 1;
+                    continue;
+                }
                 let subtitle = format!("{} · {} poses", ch.display_name, ch.poses.len());
                 let row = spawn_asset_row(
                     &mut commands,
@@ -897,6 +1474,73 @@ fn sync_asset_browser_ui(
             }
         }
         AssetTab::Textures => {
+            // Raw texture import category selector chips (`bg`, `ui`, `char`, `still`, `transition`)
+            let cat_strip = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        align_items: AlignItems::Center,
+                        column_gap: px(3),
+                        row_gap: px(3),
+                        margin: UiRect::bottom(px(3)),
+                    }
+                    Children [
+                        Text("Import as:")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(9.5),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                    ]
+                })
+                .id();
+            for &(cat, label) in RAW_TEXTURE_CATEGORIES {
+                let active = state.raw_texture_category == cat;
+                let bg = if active {
+                    colors::TAB_ACTIVE_BG
+                } else {
+                    colors::GRAPH_PORT_BG.with_alpha(0.6)
+                };
+                let border = if active {
+                    colors::TAB_ACTIVE_BORDER
+                } else {
+                    colors::PANEL_BORDER
+                };
+                let fg = if active {
+                    colors::TEXT_PRIMARY
+                } else {
+                    colors::TEXT_MUTED
+                };
+                let chip = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            padding: UiRect::axes(px(5), px(1)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        BackgroundColor({bg})
+                        BorderColor::all(border)
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        Children [
+                            Text({label.to_string()})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(9.5),
+                            }
+                            TextColor({fg})
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .insert(RawTextureCategoryChip(cat))
+                    .observe(on_raw_texture_category_clicked)
+                    .id();
+                commands.entity(cat_strip).add_child(chip);
+            }
+            commands.entity(body_entity).add_child(cat_strip);
+
             let show_parts = state.show_character_atlas_parts || !query.is_empty();
             let hidden_parts = catalog.textures.len().saturating_sub(standalone_tex_count);
             if hidden_parts > 0 {
@@ -1000,6 +1644,30 @@ fn sync_asset_browser_ui(
                 rendered += 1;
             }
         }
+        AssetTab::Voices => {
+            for entry in &catalog.voices {
+                if !query.is_empty()
+                    && !entry.id.to_ascii_lowercase().contains(&query)
+                    && !entry.source_path.to_ascii_lowercase().contains(&query)
+                {
+                    continue;
+                }
+                if rendered >= MAX_VISIBLE_ROWS {
+                    truncated_total += 1;
+                    continue;
+                }
+                let row = spawn_asset_row(
+                    &mut commands,
+                    Icon::Mic,
+                    Color::srgb(0.95, 0.58, 0.72),
+                    entry.id.clone(),
+                    entry.source_path.clone(),
+                    None,
+                );
+                commands.entity(body_entity).add_child(row);
+                rendered += 1;
+            }
+        }
         AssetTab::Movies => {
             for mov in &catalog.movies {
                 if !query.is_empty()
@@ -1008,8 +1676,15 @@ fn sync_asset_browser_ui(
                 {
                     continue;
                 }
+                if rendered >= MAX_VISIBLE_ROWS {
+                    truncated_total += 1;
+                    continue;
+                }
                 let lower = mov.source_path.to_ascii_lowercase();
-                let tag = if lower.ends_with(".mp4") || lower.ends_with(".mov") || lower.ends_with(".m4v") {
+                let tag = if lower.ends_with(".mp4")
+                    || lower.ends_with(".mov")
+                    || lower.ends_with(".m4v")
+                {
                     format!("{} · HW preview (AV1 on Build)", mov.source_path)
                 } else {
                     mov.source_path.clone()
@@ -1031,6 +1706,10 @@ fn sync_asset_browser_ui(
                 if !query.is_empty() && !font_path.to_ascii_lowercase().contains(&query) {
                     continue;
                 }
+                if rendered >= MAX_VISIBLE_ROWS {
+                    truncated_total += 1;
+                    continue;
+                }
                 let file_name = std::path::Path::new(font_path)
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -1047,6 +1726,79 @@ fn sync_asset_browser_ui(
                 commands.entity(body_entity).add_child(row);
                 rendered += 1;
             }
+        }
+        AssetTab::Data => {
+            let loc_path = project.root.join("localization.csv");
+            if loc_path.is_file()
+                && (query.is_empty() || "localization.csv".contains(&query))
+            {
+                let subtitle = summarize_csv_file(&loc_path);
+                let row = spawn_asset_row(
+                    &mut commands,
+                    Icon::Languages,
+                    Color::srgb(0.45, 0.84, 0.60),
+                    "localization.csv".to_string(),
+                    subtitle,
+                    None,
+                );
+                commands.entity(body_entity).add_child(row);
+                rendered += 1;
+            }
+
+            if let Some(icon_rel) = project
+                .settings_icon
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                && (query.is_empty()
+                    || "icon".contains(&query)
+                    || icon_rel.to_ascii_lowercase().contains(&query))
+            {
+                let exists = project.root.join(icon_rel).is_file();
+                let subtitle = if exists {
+                    format!("Project icon · {icon_rel}")
+                } else {
+                    format!("Missing icon file: {icon_rel}")
+                };
+                let row = spawn_asset_row(
+                    &mut commands,
+                    Icon::Star,
+                    Color::srgb(0.95, 0.78, 0.34),
+                    icon_rel.to_string(),
+                    subtitle,
+                    None,
+                );
+                commands.entity(body_entity).add_child(row);
+                rendered += 1;
+            }
+
+            // Quick action row inside Data tab for importing Localization / Icon directly.
+            let actions_row = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::Wrap,
+                        column_gap: px(4),
+                        row_gap: px(4),
+                        margin: UiRect::top(px(4)),
+                    }
+                    Children [
+                        @FeathersButton {
+                            @caption: bsn! { @caption("+ Localization") },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        on(on_import_localization_clicked)
+                        --
+                        @FeathersButton {
+                            @caption: bsn! { @caption("+ Icon") },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        on(on_import_icon_clicked)
+                    ]
+                })
+                .id();
+            commands.entity(body_entity).add_child(actions_row);
         }
     }
 
@@ -1098,6 +1850,19 @@ fn sync_asset_browser_ui(
             .id();
         commands.entity(body_entity).add_child(note);
     }
+}
+
+fn summarize_csv_file(path: &Path) -> String {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return "Localization CSV".to_string();
+    };
+    let mut lines = raw.lines().filter(|l| !l.trim().is_empty());
+    let Some(header) = lines.next() else {
+        return "Empty CSV".to_string();
+    };
+    let cols = header.split(',').count();
+    let rows = lines.count();
+    format!("{rows} row(s) · {cols} column(s)")
 }
 
 fn spawn_asset_row(

@@ -25,8 +25,12 @@ use bevy::{
     ecs::system::SystemParam,
     feathers::{
         constants::{fonts, size},
-        controls::{ButtonVariant, FeathersButton, FeathersToolButton},
+        controls::{
+            ButtonVariant, FeathersButton, FeathersTextInput, FeathersTextInputContainer,
+            FeathersToolButton,
+        },
         display::caption,
+        font_styles::InheritableFont,
     },
     image::{CompressedImageFormats, ImageSampler, ImageType},
     input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel},
@@ -34,7 +38,7 @@ use bevy::{
     picking::{cursor::EntityCursor, hover::HoverMap},
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
-    text::{EditableText, FontSourceTemplate},
+    text::{EditableText, FontSourceTemplate, TextEditChange},
     ui_widgets::Activate,
     window::{RequestRedraw, SystemCursorIcon},
 };
@@ -63,6 +67,8 @@ use crate::theme::colors;
 const MAX_COMPOSITE_DIM: u32 = 1400;
 const MAX_TEXTURE_LIGHTBOX_DIM: u32 = 1024;
 const MAX_CACHED_SOURCE_IMAGES: usize = 6;
+const MAX_VISIBLE_ROSTER_CHIPS: usize = 48;
+const MAX_VISIBLE_POSE_CHIPS: usize = 48;
 const CHAR_MIN_ZOOM: f32 = 0.25;
 const CHAR_MAX_ZOOM: f32 = 6.0;
 const LIGHTBOX_W: f32 = 680.0;
@@ -305,6 +311,8 @@ pub struct CharacterPreviewState {
     pub selected_character: Option<String>,
     pub selected_poses: Vec<String>,
     pub selected_pose_category: String,
+    pub roster_search: String,
+    pub pose_search: String,
     pub backdrop: PreviewBackdrop,
     pub fit_to_stage: bool,
     pub zoom: f32,
@@ -352,6 +360,8 @@ impl Default for CharacterPreviewState {
             selected_character: None,
             selected_poses: Vec::new(),
             selected_pose_category: "All".to_string(),
+            roster_search: String::new(),
+            pose_search: String::new(),
             backdrop: PreviewBackdrop::Checker,
             fit_to_stage: true,
             zoom: 1.0,
@@ -406,6 +416,14 @@ impl CharacterPreviewState {
         }
     }
 
+    /// Lightweight catalog reload that preserves decoded source images in `image_cache`
+    /// so composer part/expression edits re-composite instantaneously.
+    pub(crate) fn reload_catalog_keep_images(&mut self) {
+        self.catalog = None;
+        self.ui_dirty = true;
+        self.render_dirty = true;
+    }
+
     pub(crate) fn mark_render_dirty(&mut self) {
         self.ui_dirty = true;
         self.render_dirty = true;
@@ -445,6 +463,12 @@ struct CharRosterBody;
 
 #[derive(Component, Default, Clone, Copy)]
 struct CharLeftBody;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CharRosterSearchInput;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CharPoseSearchInput;
 
 #[derive(Component, Default, Clone, Copy)]
 struct CharStageViewport;
@@ -647,6 +671,98 @@ pub fn characters_workspace_scene() -> impl Scene {
                 ]
                 --
                 @crate::ui::character_composer::char_new_bar_scene()
+                --
+                // Persistent Roster & Pose search filter bar (kept outside rebuilt scroll body
+                // so typing never loses focus).
+                Node {
+                    width: percent(100),
+                    flex_shrink: 0.0,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(6),
+                    padding: UiRect::axes(px(8), px(6)),
+                    border: UiRect::bottom(px(1)),
+                }
+                BackgroundColor({colors::TOOLBAR_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    Node {
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        min_width: px(0),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                    }
+                    Children [
+                        Text("Char")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(9.5),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        --
+                        @FeathersTextInputContainer
+                        Node {
+                            flex_grow: 1.0,
+                            flex_basis: px(0),
+                            min_width: px(0),
+                            min_height: px(22),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        BorderColor::all(colors::PANEL_BORDER)
+                        Children [
+                            @FeathersTextInput
+                            CharRosterSearchInput
+                            InheritableFont {
+                                font: fonts::MONO,
+                                font_size: size::COMPACT_FONT,
+                            }
+                            on(on_roster_search_changed)
+                        ]
+                    ]
+                    --
+                    Node {
+                        flex_grow: 1.0,
+                        flex_basis: px(0),
+                        min_width: px(0),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                    }
+                    Children [
+                        Text("Pose")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(9.5),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        --
+                        @FeathersTextInputContainer
+                        Node {
+                            flex_grow: 1.0,
+                            flex_basis: px(0),
+                            min_width: px(0),
+                            min_height: px(22),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        BorderColor::all(colors::PANEL_BORDER)
+                        Children [
+                            @FeathersTextInput
+                            CharPoseSearchInput
+                            InheritableFont {
+                                font: fonts::MONO,
+                                font_size: size::COMPACT_FONT,
+                            }
+                            on(on_pose_search_changed)
+                        ]
+                    ]
+                ]
                 --
                 Node {
                     width: percent(100),
@@ -1430,6 +1546,51 @@ fn on_reset_poses(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
         state.selected_poses.clear();
         state.ui_dirty = true;
         state.render_dirty = true;
+    }
+}
+
+fn on_save_stack_as_expr_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut state: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<crate::ui::character_composer::CharacterComposerState>,
+) {
+    composer.save_pose_stack_as_expression(&mut project, &mut state);
+}
+
+fn on_roster_search_changed(
+    change: On<TextEditChange>,
+    focus: Res<InputFocus>,
+    q: Query<&EditableText, With<CharRosterSearchInput>>,
+    mut state: ResMut<CharacterPreviewState>,
+) {
+    if focus.get() != Some(change.event_target()) {
+        return;
+    }
+    if let Ok(ed) = q.get(change.event_target()) {
+        let next = ed.value().to_string();
+        if state.roster_search != next {
+            state.roster_search = next;
+            state.ui_dirty = true;
+        }
+    }
+}
+
+fn on_pose_search_changed(
+    change: On<TextEditChange>,
+    focus: Res<InputFocus>,
+    q: Query<&EditableText, With<CharPoseSearchInput>>,
+    mut state: ResMut<CharacterPreviewState>,
+) {
+    if focus.get() != Some(change.event_target()) {
+        return;
+    }
+    if let Ok(ed) = q.get(change.event_target()) {
+        let next = ed.value().to_string();
+        if state.pose_search != next {
+            state.pose_search = next;
+            state.ui_dirty = true;
+        }
     }
 }
 
@@ -2790,15 +2951,36 @@ fn rebuild_character_selector_ui(
     state: &CharacterPreviewState,
     pose_groups: &[CharacterPoseGroup],
 ) {
-    // 1. Character Roster (compact scrollable box so Pose controls stay visible on large casts)
-    spawn_section_header(
-        commands,
-        body_entity,
-        &format!(
-            "CHARACTER ROSTER ({})",
-            project.assets.engine_catalog.characters.len()
-        ),
-    );
+    // 1. Character Roster (filtered + bounded to keep 70+ character projects responsive)
+    let roster_needle = state.roster_search.trim().to_ascii_lowercase();
+    let total_chars = project.assets.engine_catalog.characters.len();
+    let mut matching_chars: Vec<&hiraku_engine::authoring::ProjectCharacterEntry> = project
+        .assets
+        .engine_catalog
+        .characters
+        .iter()
+        .filter(|entry| {
+            roster_needle.is_empty()
+                || entry.id.to_ascii_lowercase().contains(&roster_needle)
+                || entry
+                    .display_name
+                    .to_ascii_lowercase()
+                    .contains(&roster_needle)
+        })
+        .collect();
+    if let Some(sel) = state.selected_character.as_deref()
+        && let Some(pos) = matching_chars.iter().position(|e| e.id == sel)
+        && pos >= MAX_VISIBLE_ROSTER_CHIPS
+    {
+        let picked = matching_chars.remove(pos);
+        matching_chars.insert(0, picked);
+    }
+    let roster_header = if matching_chars.len() == total_chars {
+        format!("CHARACTER ROSTER ({total_chars})")
+    } else {
+        format!("CHARACTER ROSTER ({}/{total_chars})", matching_chars.len())
+    };
+    spawn_section_header(commands, body_entity, &roster_header);
     let roster_scroll = commands
         .spawn_scene(bsn! {
             Node {
@@ -2837,7 +3019,7 @@ fn rebuild_character_selector_ui(
     commands.entity(char_wrap).insert(CharRosterBody);
     commands.entity(roster_scroll).add_child(char_wrap);
 
-    if project.assets.engine_catalog.characters.is_empty() {
+    if total_chars == 0 {
         let empty = commands
             .spawn_scene(bsn! {
                 Text("No .char.hson characters in project yet.")
@@ -2849,8 +3031,21 @@ fn rebuild_character_selector_ui(
             })
             .id();
         commands.entity(char_wrap).add_child(empty);
+    } else if matching_chars.is_empty() {
+        let empty = commands
+            .spawn_scene(bsn! {
+                Text("No characters match filter.")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: size::COMPACT_FONT,
+                }
+                TextColor({colors::TEXT_MUTED})
+            })
+            .id();
+        commands.entity(char_wrap).add_child(empty);
     } else {
-        for entry in &project.assets.engine_catalog.characters {
+        let matching_len = matching_chars.len();
+        for entry in matching_chars.into_iter().take(MAX_VISIBLE_ROSTER_CHIPS) {
             let selected = state.selected_character.as_deref() == Some(entry.id.as_str());
             let label = if entry.display_name.is_empty() || entry.display_name == entry.id {
                 format!("{} ({})", entry.id, entry.poses.len())
@@ -2896,6 +3091,23 @@ fn rebuild_character_selector_ui(
             let chip_id = chip.id();
             commands.entity(char_wrap).add_child(chip_id);
         }
+        if matching_len > MAX_VISIBLE_ROSTER_CHIPS {
+            let extra = matching_len - MAX_VISIBLE_ROSTER_CHIPS;
+            let hint = commands
+                .spawn_scene(bsn! {
+                    Node { width: percent(100), padding: UiRect::top(px(2)) }
+                    Children [
+                        Text({format!("+{extra} more — filter Char above to narrow")})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(9.5),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                    ]
+                })
+                .id();
+            commands.entity(char_wrap).add_child(hint);
+        }
     }
 
     // 2. Active Pose Stack
@@ -2917,17 +3129,37 @@ fn rebuild_character_selector_ui(
                 }
                 TextColor({colors::TEXT_MUTED})
                 --
-                @FeathersToolButton {
-                    @caption: bsn_list! {
-                        @{icons::button_icon(Icon::RotateCcw, 11.5)}
-                        --
-                        Node { margin: UiRect::left(px(4)) }
-                        @caption("Reset")
-                    },
-                    @variant: ButtonVariant::Plain,
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
                 }
-                Tooltip("Clear pose stack and reset to character basis")
-                on(on_reset_poses)
+                Children [
+                    @FeathersToolButton {
+                        @caption: bsn_list! {
+                            @{icons::button_icon(Icon::Save, 11.0)}
+                            --
+                            Node { margin: UiRect::left(px(3)) }
+                            @caption("Save Stack as Expr")
+                        },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Save active pose stack as a reusable expression in Composer")
+                    on(on_save_stack_as_expr_clicked)
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn_list! {
+                            @{icons::button_icon(Icon::RotateCcw, 11.5)}
+                            --
+                            Node { margin: UiRect::left(px(4)) }
+                            @caption("Reset")
+                        },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Clear pose stack and reset to character basis")
+                    on(on_reset_poses)
+                ]
             ]
         })
         .id();
@@ -3059,16 +3291,53 @@ fn rebuild_character_selector_ui(
             commands.entity(cat_wrap).add_child(chip_id);
         }
 
+        let pose_needle = state.pose_search.trim().to_ascii_lowercase();
+        let mut shown_pose_chips = 0usize;
+        let mut hidden_pose_chips = 0usize;
+        let mut total_matching_poses = 0usize;
+
         for group in pose_groups {
             if state.selected_pose_category != "All"
                 && state.selected_pose_category != group.category
             {
                 continue;
             }
+            let mut matching_poses: Vec<&String> = group
+                .poses
+                .iter()
+                .filter(|pose_name| {
+                    pose_needle.is_empty()
+                        || pose_name.to_ascii_lowercase().contains(&pose_needle)
+                })
+                .collect();
+            if matching_poses.is_empty() {
+                continue;
+            }
+            // Keep currently stacked poses at the front so they are always visible.
+            matching_poses.sort_by_key(|p| {
+                (
+                    state.selected_poses.iter().position(|s| s == *p).is_none(),
+                    p.as_str(),
+                )
+            });
+            total_matching_poses += matching_poses.len();
+
+            if shown_pose_chips >= MAX_VISIBLE_POSE_CHIPS {
+                hidden_pose_chips += matching_poses.len();
+                continue;
+            }
+            let budget = MAX_VISIBLE_POSE_CHIPS - shown_pose_chips;
+            let to_show = matching_poses.len().min(budget);
+            hidden_pose_chips += matching_poses.len() - to_show;
+
             spawn_section_header(
                 commands,
                 body_entity,
-                &format!("{} ({})", group.category.to_uppercase(), group.poses.len()),
+                &format!(
+                    "{} ({})",
+                    group.category.to_uppercase(),
+                    matching_poses.len()
+                ),
             );
             let grid = commands
                 .spawn_scene(bsn! {
@@ -3084,7 +3353,8 @@ fn rebuild_character_selector_ui(
                 .id();
             commands.entity(body_entity).add_child(grid);
 
-            for pose_name in &group.poses {
+            for pose_name in matching_poses.into_iter().take(to_show) {
+                shown_pose_chips += 1;
                 let stack_pos = state.selected_poses.iter().position(|p| p == pose_name);
                 let active = stack_pos.is_some();
                 let label = match stack_pos {
@@ -3125,6 +3395,32 @@ fn rebuild_character_selector_ui(
                 let chip_id = chip.id();
                 commands.entity(grid).add_child(chip_id);
             }
+        }
+
+        if total_matching_poses == 0 && !pose_needle.is_empty() {
+            let empty = commands
+                .spawn_scene(bsn! {
+                    Text("No poses match filter.")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: size::COMPACT_FONT,
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                })
+                .id();
+            commands.entity(body_entity).add_child(empty);
+        } else if hidden_pose_chips > 0 {
+            let hint = commands
+                .spawn_scene(bsn! {
+                    Text({format!("+{hidden_pose_chips} more poses — filter Pose above or pick a category")})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                })
+                .id();
+            commands.entity(body_entity).add_child(hint);
         }
     }
 }

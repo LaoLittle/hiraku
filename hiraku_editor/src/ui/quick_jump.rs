@@ -34,6 +34,97 @@ pub enum RenameTarget {
     Folder(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateTargetKind {
+    Script,
+    Folder,
+}
+
+#[derive(Resource, Default)]
+pub struct CreateModalState {
+    pub kind: Option<CreateTargetKind>,
+    pub draft_path: String,
+    pub initial_world_pos: Option<Vec2>,
+    pub error: Option<String>,
+    pub pending_seed_focus: bool,
+    pub revision: u64,
+}
+
+impl CreateModalState {
+    pub fn open_for_script(&mut self, suggested_path: String, world_pos: Option<Vec2>) {
+        self.kind = Some(CreateTargetKind::Script);
+        self.draft_path = suggested_path;
+        self.initial_world_pos = world_pos;
+        self.error = None;
+        self.pending_seed_focus = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn open_for_folder(&mut self, suggested_folder: String, world_pos: Option<Vec2>) {
+        self.kind = Some(CreateTargetKind::Folder);
+        self.draft_path = suggested_folder;
+        self.initial_world_pos = world_pos;
+        self.error = None;
+        self.pending_seed_focus = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn close(&mut self) {
+        if self.kind.is_some() {
+            self.kind = None;
+            self.initial_world_pos = None;
+            self.error = None;
+            self.pending_seed_focus = false;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+}
+
+pub fn suggest_next_script_path(project: &EditorProject, folder: Option<&str>) -> String {
+    let prefix = match folder {
+        Some(f) if !f.trim().is_empty() => {
+            let trimmed = f.trim().trim_matches('/');
+            if trimmed == "scripts" || trimmed.starts_with("scripts/") || trimmed == "ui" || trimmed.starts_with("ui/") {
+                trimmed.to_string()
+            } else {
+                format!("scripts/{trimmed}")
+            }
+        }
+        _ => "scripts".to_string(),
+    };
+    let mut idx = 1usize;
+    loop {
+        let candidate = format!("{prefix}/scene_{idx}.hks");
+        if !project.documents.contains_key(&candidate) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
+pub fn suggest_next_folder_path(project: &EditorProject, parent_folder: Option<&str>) -> String {
+    let prefix = match parent_folder {
+        Some(f) if !f.trim().is_empty() => {
+            let trimmed = f.trim().trim_matches('/');
+            if trimmed == "scripts" || trimmed.starts_with("scripts/") {
+                trimmed.to_string()
+            } else {
+                format!("scripts/{trimmed}")
+            }
+        }
+        _ => "scripts".to_string(),
+    };
+    let mut idx = 1usize;
+    loop {
+        let candidate = format!("{prefix}/route_{idx}");
+        let dir_prefix = format!("{candidate}/");
+        if !project.documents.keys().any(|k| k.starts_with(&dir_prefix)) {
+            return candidate;
+        }
+        idx += 1;
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct QuickJumpState {
     pub open: bool,
@@ -126,18 +217,35 @@ struct RenameModalInput;
 #[derive(Component, Default, Clone, Copy)]
 struct RenameModalError;
 
+#[derive(Component, Default, Clone, Copy)]
+struct CreateModalRoot;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CreateModalTitle;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CreateModalSubtitle;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CreateModalInput;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CreateModalError;
+
 pub struct QuickJumpPlugin;
 
 impl Plugin for QuickJumpPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<QuickJumpState>()
             .init_resource::<RenameModalState>()
+            .init_resource::<CreateModalState>()
             .add_systems(
                 Update,
                 (
                     handle_quick_jump_shortcuts,
                     sync_quick_jump_modal,
                     sync_rename_modal,
+                    sync_create_modal,
                 ),
             );
     }
@@ -316,6 +424,101 @@ pub fn quick_jump_and_rename_overlays_scene() -> impl Scene {
                     ]
                 ]
             ]
+            --
+            // New Script / New Folder Modal
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                width: percent(100),
+                height: percent(100),
+                display: Display::None,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+            }
+            CreateModalRoot
+            BackgroundColor({Color::srgba(0.03, 0.035, 0.045, 0.62)})
+            Pickable::default()
+            on(on_create_backdrop_press)
+            Children [
+                Node {
+                    width: px(430),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    padding: UiRect::all(px(16)),
+                    row_gap: px(10),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(10)),
+                }
+                BackgroundColor({colors::PANEL_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Pickable::default()
+                on(on_modal_card_swallow)
+                Children [
+                    Text("New Script")
+                    CreateModalTitle
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(14.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    --
+                    Text("Enter a relative path (e.g. scripts/ch01/ep01.hks, scripts/common/helpers.hks, boot.hks).")
+                    CreateModalSubtitle
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: size::COMPACT_FONT,
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    @FeathersTextInputContainer
+                    Node {
+                        width: percent(100),
+                        height: px(30),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(5)),
+                    }
+                    BorderColor::all(colors::GRAPH_NODE_SELECTED_BORDER.with_alpha(0.65))
+                    Children [
+                        @FeathersTextInput
+                        CreateModalInput
+                        InheritableFont {
+                            font: fonts::MONO,
+                            font_size: FontSize::Px(12.5),
+                        }
+                        on(on_create_text_changed)
+                    ]
+                    --
+                    Text("")
+                    CreateModalError
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: size::COMPACT_FONT,
+                    }
+                    TextColor({colors::ERROR_RED})
+                    --
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        justify_content: JustifyContent::FlexEnd,
+                        column_gap: px(8),
+                    }
+                    Children [
+                        @FeathersButton {
+                            @caption: bsn! { @caption("Cancel") },
+                            @variant: ButtonVariant::Plain,
+                        }
+                        on(on_create_cancel_clicked)
+                        --
+                        @FeathersButton {
+                            @caption: bsn! { @caption("Create") },
+                            @variant: ButtonVariant::Primary,
+                        }
+                        on(on_create_confirm_clicked)
+                    ]
+                ]
+            ]
         ]
     }
 }
@@ -399,6 +602,70 @@ fn on_rename_confirm_clicked(
     commit_rename(&mut rm, &mut project);
 }
 
+fn on_create_backdrop_press(mut press: On<PointerPress>, mut cm: ResMut<CreateModalState>) {
+    if press.button == PointerButton::Primary {
+        press.propagate(false);
+        cm.close();
+    }
+}
+
+fn on_create_text_changed(
+    _: On<TextEditChange>,
+    q_input: Single<&EditableText, With<CreateModalInput>>,
+    mut cm: ResMut<CreateModalState>,
+) {
+    if cm.kind.is_none() || cm.pending_seed_focus {
+        return;
+    }
+    let val = q_input.value().to_string();
+    if cm.draft_path != val {
+        cm.draft_path = val;
+        cm.error = None;
+    }
+}
+
+fn on_create_cancel_clicked(_: On<Activate>, mut cm: ResMut<CreateModalState>) {
+    cm.close();
+}
+
+fn commit_create(cm: &mut CreateModalState, project: &mut EditorProject) {
+    let Some(kind) = cm.kind else {
+        return;
+    };
+    let path = cm.draft_path.clone();
+    let world_pos = cm.initial_world_pos;
+    let res = match kind {
+        CreateTargetKind::Script => project.create_script_named(&path, None),
+        CreateTargetKind::Folder => project.create_subfolder(&path),
+    };
+    match res {
+        Ok(created_path) => {
+            if let Some(pos) = world_pos
+                && let Some(node_id) = project
+                    .graph
+                    .node_for_script(&created_path)
+                    .map(ToString::to_string)
+            {
+                project.set_node_position(node_id, pos);
+                project.bump_graph();
+            }
+            cm.close();
+        }
+        Err(err) => {
+            cm.error = Some(err);
+            cm.revision = cm.revision.wrapping_add(1);
+        }
+    }
+}
+
+fn on_create_confirm_clicked(
+    _: On<Activate>,
+    mut cm: ResMut<CreateModalState>,
+    mut project: ResMut<EditorProject>,
+) {
+    commit_create(&mut cm, &mut project);
+}
+
 fn jump_to_hit(
     hit: &GlobalSearchHit,
     project: &mut EditorProject,
@@ -435,12 +702,26 @@ fn handle_quick_jump_shortcuts(
     q_vp: Query<&ComputedNode, With<GraphViewport>>,
     mut qj: ResMut<QuickJumpState>,
     mut rm: ResMut<RenameModalState>,
+    mut cm: ResMut<CreateModalState>,
     mut project: ResMut<EditorProject>,
     mut view: ResMut<GraphCanvasView>,
 ) {
     if *view_mode != AppViewMode::Workbench {
         qj.close();
         rm.close();
+        cm.close();
+        return;
+    }
+
+    if cm.kind.is_some() {
+        if keys.just_pressed(KeyCode::Escape) {
+            cm.close();
+            return;
+        }
+        if keys.just_pressed(KeyCode::Enter) {
+            commit_create(&mut cm, &mut project);
+            return;
+        }
         return;
     }
 
@@ -740,5 +1021,87 @@ fn sync_rename_modal(
         editable.queue_edit(TextEdit::SelectAll);
         focus.set(input_e, FocusCause::Navigated);
         rm.pending_seed_focus = false;
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn sync_create_modal(
+    mut focus: ResMut<InputFocus>,
+    mut cm: ResMut<CreateModalState>,
+    mut q_modal: Query<&mut Node, With<CreateModalRoot>>,
+    mut q_title: Query<
+        &mut Text,
+        (
+            With<CreateModalTitle>,
+            Without<CreateModalSubtitle>,
+            Without<CreateModalError>,
+        ),
+    >,
+    mut q_subtitle: Query<
+        &mut Text,
+        (
+            With<CreateModalSubtitle>,
+            Without<CreateModalTitle>,
+            Without<CreateModalError>,
+        ),
+    >,
+    mut q_error: Query<
+        &mut Text,
+        (
+            With<CreateModalError>,
+            Without<CreateModalTitle>,
+            Without<CreateModalSubtitle>,
+        ),
+    >,
+    mut q_input: Query<(Entity, &mut EditableText), With<CreateModalInput>>,
+) {
+    let open = cm.kind.is_some();
+    if let Ok(mut style) = q_modal.single_mut() {
+        let desired = if open { Display::Flex } else { Display::None };
+        if style.display != desired {
+            style.display = desired;
+        }
+    }
+    if !open {
+        return;
+    }
+    if let Ok(mut title) = q_title.single_mut() {
+        let desired = match cm.kind {
+            Some(CreateTargetKind::Script) => "New Script",
+            Some(CreateTargetKind::Folder) => "New Folder",
+            None => "",
+        };
+        if title.0 != desired {
+            title.0 = desired.to_string();
+        }
+    }
+    if let Ok(mut sub) = q_subtitle.single_mut() {
+        let desired = match cm.kind {
+            Some(CreateTargetKind::Script) => {
+                "Enter a relative script path (e.g. scripts/ch01/ep01.hks, scripts/common/helpers.hks, boot.hks)."
+            }
+            Some(CreateTargetKind::Folder) => {
+                "Enter a folder path (e.g. act1/ch01 or scripts/act1/ch01). A starter scene is created inside."
+            }
+            None => "",
+        };
+        if sub.0 != desired {
+            sub.0 = desired.to_string();
+        }
+    }
+    if let Ok(mut err_text) = q_error.single_mut() {
+        let desired = cm.error.clone().unwrap_or_default();
+        if err_text.0 != desired {
+            err_text.0 = desired;
+        }
+    }
+    if cm.pending_seed_focus
+        && let Ok((input_e, mut editable)) = q_input.single_mut()
+    {
+        editable.queue_edit(TextEdit::SelectAll);
+        editable.queue_edit(TextEdit::Insert(cm.draft_path.clone().into()));
+        editable.queue_edit(TextEdit::SelectAll);
+        focus.set(input_e, FocusCause::Navigated);
+        cm.pending_seed_focus = false;
     }
 }

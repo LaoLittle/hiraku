@@ -4,6 +4,10 @@
 //! and automatic `UiTargetCamera` routing so Feathers popups/dialogs render on the editor's
 //! primary window camera instead of Hiraku's offscreen `IsDefaultUiCamera`.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
 use bevy::{
     camera::visibility::RenderLayers,
     feathers::{
@@ -17,15 +21,19 @@ use bevy::{
         tokens,
     },
     input_focus::tab_navigation::TabGroup,
+    math::FloatOrd,
     picking::{cursor::EntityCursor, hover::HoverMap},
     prelude::*,
     text::FontSourceTemplate,
     ui_widgets::Activate,
-    window::{PrimaryWindow, SystemCursorIcon},
+    window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-use bevy::{text::FontSource, window::RequestRedraw};
+use bevy::{
+    text::FontSource,
+    winit::{EventLoopProxyWrapper, WinitUserEvent},
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::icons::LucideIconGlyph;
@@ -39,7 +47,7 @@ use crate::ui::{
         DetachPanelButton, DetachablePanel, DetachedTabPlaceholder, MultiWindowManager,
         PanelWindowQuery, on_dock_panel_clicked,
     },
-    node_graph, quick_jump,
+    node_graph, project_settings_panel, quick_jump,
     start_screen::{self, AppViewMode, HubRootNode, ReturnToHubRequest},
     toolbar, ui_editor, viewport,
 };
@@ -130,7 +138,10 @@ pub struct CenterBottomGraphSlot;
 #[derive(Component, Default, Clone, Copy)]
 struct CenterBothDetachedPlaceholder;
 
-/// Lightweight hover tooltip attached to icon-only buttons.
+/// Unified hover delay before any editor tooltip becomes visible.
+pub const TOOLTIP_HOVER_DELAY: Duration = Duration::from_secs(1);
+
+/// Lightweight hover tooltip attached to icon-only buttons and widgets.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Tooltip(pub &'static str);
 
@@ -139,6 +150,182 @@ struct FloatingTooltipOverlay;
 
 #[derive(Component, Default, Clone, Copy)]
 struct FloatingTooltipLabel;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HoveredTooltipTarget {
+    entity: Entity,
+    text: &'static str,
+    started_at: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TooltipDelayDecision {
+    /// Hide the tooltip immediately (nothing hovered, cursor missing, or pointer held).
+    Hide,
+    /// Hovering a valid tooltip widget; keep hidden until `TOOLTIP_HOVER_DELAY` elapses.
+    Waiting { remaining: Duration },
+    /// Dwell delay has elapsed; show the tooltip overlay.
+    Show,
+}
+
+/// Tracks the currently hovered `Tooltip` target and its real-time dwell start so all
+/// tooltips across the editor consistently wait [`TOOLTIP_HOVER_DELAY`] (1.0s) before appearing.
+#[derive(Resource, Default, Debug)]
+struct TooltipHoverState {
+    active: Option<HoveredTooltipTarget>,
+}
+
+impl TooltipHoverState {
+    fn update(
+        &mut self,
+        hovered: Option<(Entity, &'static str)>,
+        now: Duration,
+        pointer_pressed: bool,
+        pointer_clicked: bool,
+    ) -> TooltipDelayDecision {
+        if pointer_pressed {
+            self.active = None;
+            return TooltipDelayDecision::Hide;
+        }
+
+        let Some((entity, text)) = hovered.filter(|(_, text)| !text.is_empty()) else {
+            self.active = None;
+            return TooltipDelayDecision::Hide;
+        };
+
+        if pointer_clicked {
+            self.active = Some(HoveredTooltipTarget {
+                entity,
+                text,
+                started_at: now,
+            });
+            return TooltipDelayDecision::Waiting {
+                remaining: TOOLTIP_HOVER_DELAY,
+            };
+        }
+
+        match self.active {
+            Some(current) if current.entity == entity && current.text == text => {
+                let elapsed = now.saturating_sub(current.started_at);
+                if elapsed >= TOOLTIP_HOVER_DELAY {
+                    TooltipDelayDecision::Show
+                } else {
+                    TooltipDelayDecision::Waiting {
+                        remaining: TOOLTIP_HOVER_DELAY - elapsed,
+                    }
+                }
+            }
+            _ => {
+                self.active = Some(HoveredTooltipTarget {
+                    entity,
+                    text,
+                    started_at: now,
+                });
+                TooltipDelayDecision::Waiting {
+                    remaining: TOOLTIP_HOVER_DELAY,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct TooltipWakeThread {
+    shared: Arc<(Mutex<Option<std::time::Instant>>, Condvar)>,
+    armed_until: Option<std::time::Instant>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TooltipWakeThread {
+    fn get_or_spawn<'a>(
+        slot: &'a mut Option<Self>,
+        proxy: &EventLoopProxyWrapper,
+    ) -> &'a mut Self {
+        slot.get_or_insert_with(|| {
+            let shared: Arc<(Mutex<Option<std::time::Instant>>, Condvar)> =
+                Arc::new((Mutex::new(None), Condvar::new()));
+            let bg_shared = Arc::clone(&shared);
+            let bg_proxy = (**proxy).clone();
+            let _ = std::thread::Builder::new()
+                .name("hiraku-editor-tooltip-waker".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*bg_shared;
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    loop {
+                        let Some(deadline) = *guard else {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                            continue;
+                        };
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            *guard = None;
+                            drop(guard);
+                            let _ = bg_proxy.send_event(WinitUserEvent::WakeUp);
+                            guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        } else {
+                            let wait = deadline.saturating_duration_since(now);
+                            let (next_guard, _) = match cvar.wait_timeout(guard, wait) {
+                                Ok(res) => res,
+                                Err(e) => e.into_inner(),
+                            };
+                            guard = next_guard;
+                        }
+                    }
+                });
+            Self {
+                shared,
+                armed_until: None,
+            }
+        })
+    }
+
+    fn schedule(&mut self, remaining: Duration) {
+        let now = std::time::Instant::now();
+        // Add a 2ms cushion so `Time<Real>` reliably reaches `>= TOOLTIP_HOVER_DELAY` on wakeup.
+        let target = now + remaining + Duration::from_millis(2);
+        if let Some(prev) = self.armed_until
+            && now < prev
+        {
+            let diff = prev
+                .saturating_duration_since(target)
+                .max(target.saturating_duration_since(prev));
+            if diff <= Duration::from_millis(16) {
+                return;
+            }
+        }
+        self.armed_until = Some(target);
+        let (lock, cvar) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        *guard = Some(target);
+        cvar.notify_one();
+    }
+
+    fn cancel(&mut self) {
+        if self.armed_until.take().is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if guard.take().is_some() {
+            cvar.notify_one();
+        }
+    }
+}
 
 #[derive(Component, Default, Clone, Copy)]
 struct DraftRecoveryBanner;
@@ -170,6 +357,7 @@ impl Plugin for EditorLayoutPlugin {
             .init_resource::<EditorLayoutState>()
             .init_resource::<DraftAutosaveWorkerRes>()
             .init_resource::<UnsavedLeaveGuard>()
+            .init_resource::<TooltipHoverState>()
             .add_systems(Startup, setup_editor_shell)
             .add_systems(
                 Update,
@@ -557,6 +745,8 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                 @inspector::inspector_dropdown_overlay_scene()
                 --
                 @quick_jump::quick_jump_and_rename_overlays_scene()
+                --
+                @project_settings_panel::project_settings_overlay_scene()
                 --
                 // Unsaved changes guard modal when leaving Workbench with dirty memory buffers
                 Node {
@@ -1297,14 +1487,21 @@ fn attach_editor_cjk_fallback_fonts(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_hover_tooltip(
     editor_camera: Option<Res<EditorCamera>>,
+    time: Res<Time<Real>>,
+    mouse_buttons: Option<Res<ButtonInput<MouseButton>>>,
     hover_map: Res<HoverMap>,
     parents: Query<&ChildOf>,
     tooltips: Query<(&Tooltip, Option<&ComputedUiTargetCamera>)>,
     panel_win: PanelWindowQuery,
+    mut tooltip_state: ResMut<TooltipHoverState>,
     mut q_overlay: Query<(&mut Node, &mut UiTargetCamera), With<FloatingTooltipOverlay>>,
     mut q_label: Query<&mut Text, With<FloatingTooltipLabel>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    #[cfg(not(target_arch = "wasm32"))] proxy: Option<Res<EventLoopProxyWrapper>>,
+    #[cfg(not(target_arch = "wasm32"))] mut wake_thread: Local<Option<TooltipWakeThread>>,
 ) {
     let Some(primary_cam) = editor_camera.map(|c| c.0) else {
         return;
@@ -1312,59 +1509,410 @@ fn update_hover_tooltip(
     let Ok((mut node, mut overlay_cam)) = q_overlay.single_mut() else {
         return;
     };
-    let hovered_tip = hover_map.values().find_map(|map| {
-        map.keys().find_map(|&ent| {
-            if let Ok((tip, cam)) = tooltips.get(ent) {
-                return Some((tip.0, cam.and_then(|c| c.get())));
+
+    // Deterministically pick the frontmost hovered tooltip (smallest hit depth, then closest
+    // ancestor distance, then Entity tiebreaker) so nested tooltips never flicker across frames.
+    let mut best_tip: Option<((FloatOrd, usize, Entity), Entity, &'static str, Option<Entity>)> =
+        None;
+    for map in hover_map.values() {
+        for (&ent, hit) in map {
+            let resolved = if let Ok((tip, cam)) = tooltips.get(ent) {
+                Some((0usize, ent, tip.0, cam.and_then(|c| c.get())))
+            } else {
+                parents.iter_ancestors(ent).enumerate().find_map(|(idx, anc)| {
+                    tooltips
+                        .get(anc)
+                        .ok()
+                        .map(|(tip, cam)| (idx + 1, anc, tip.0, cam.and_then(|c| c.get())))
+                })
+            };
+            if let Some((anc_steps, tip_entity, tip_text, cam)) = resolved {
+                let key = (FloatOrd(hit.depth), anc_steps, tip_entity);
+                if best_tip.is_none_or(|(best_key, _, _, _)| key < best_key) {
+                    best_tip = Some((key, tip_entity, tip_text, cam));
+                }
             }
-            parents.iter_ancestors(ent).find_map(|anc| {
-                tooltips
-                    .get(anc)
-                    .ok()
-                    .map(|(t, cam)| (t.0, cam.and_then(|c| c.get())))
-            })
-        })
+        }
+    }
+
+    let resolved_hover = best_tip.and_then(|(_, tip_entity, tip_text, hovered_cam)| {
+        let target_cam = hovered_cam.unwrap_or(primary_cam);
+        let window = panel_win.window_for_camera(Some(target_cam), primary_cam)?;
+        let cursor = window.cursor_position()?;
+        Some((
+            tip_entity,
+            tip_text,
+            target_cam,
+            cursor,
+            window.width(),
+            window.height(),
+        ))
     });
 
-    let Some((tip_text, hovered_cam)) = hovered_tip else {
-        if node.display != Display::None {
-            node.display = Display::None;
+    let pointer_pressed = mouse_buttons
+        .as_ref()
+        .is_some_and(|m| m.get_pressed().next().is_some());
+    let pointer_clicked = mouse_buttons.as_ref().is_some_and(|m| {
+        m.get_just_pressed().next().is_some() || m.get_just_released().next().is_some()
+    });
+
+    let decision = tooltip_state.update(
+        resolved_hover.map(|(ent, text, _, _, _, _)| (ent, text)),
+        time.elapsed(),
+        pointer_pressed,
+        pointer_clicked,
+    );
+
+    match decision {
+        TooltipDelayDecision::Hide => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(waker) = wake_thread.as_mut() {
+                waker.cancel();
+            }
+            if node.display != Display::None {
+                node.display = Display::None;
+                redraw.write(RequestRedraw);
+            }
         }
-        return;
-    };
-    let target_cam = hovered_cam.unwrap_or(primary_cam);
-    if overlay_cam.0 != target_cam {
-        overlay_cam.0 = target_cam;
-    }
-    let Some(window) = panel_win.window_for_camera(Some(target_cam), primary_cam) else {
-        return;
-    };
-    let Some(cursor) = window.cursor_position() else {
-        return;
-    };
+        TooltipDelayDecision::Waiting { remaining } => {
+            if node.display != Display::None {
+                node.display = Display::None;
+                redraw.write(RequestRedraw);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(proxy) = proxy.as_deref() {
+                TooltipWakeThread::get_or_spawn(&mut wake_thread, proxy).schedule(remaining);
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = remaining;
+        }
+        TooltipDelayDecision::Show => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(waker) = wake_thread.as_mut() {
+                waker.cancel();
+            }
+            let Some((_, tip_text, target_cam, cursor, win_w, win_h)) = resolved_hover else {
+                if node.display != Display::None {
+                    node.display = Display::None;
+                    redraw.write(RequestRedraw);
+                }
+                return;
+            };
 
-    if let Ok(mut label) = q_label.single_mut()
-        && label.0 != tip_text
-    {
-        label.0 = tip_text.to_string();
+            let mut changed = false;
+            if overlay_cam.0 != target_cam {
+                overlay_cam.0 = target_cam;
+                changed = true;
+            }
+            if let Ok(mut label) = q_label.single_mut()
+                && label.0 != tip_text
+            {
+                label.0 = tip_text.to_string();
+                changed = true;
+            }
+
+            let approx_w = (tip_text.len() as f32) * 6.5 + 16.0;
+            let x = (cursor.x + 12.0).min((win_w - approx_w - 8.0).max(8.0));
+            let y = if cursor.y + 34.0 > win_h {
+                (cursor.y - 28.0).max(8.0)
+            } else {
+                cursor.y + 18.0
+            };
+            let dl = px(x);
+            let dt = px(y);
+            if node.display != Display::Flex {
+                node.display = Display::Flex;
+                changed = true;
+            }
+            if node.left != dl {
+                node.left = dl;
+                changed = true;
+            }
+            if node.top != dt {
+                node.top = dt;
+                changed = true;
+            }
+            if changed {
+                redraw.write(RequestRedraw);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::picking::{backend::HitData, pointer::PointerId};
+
+    fn setup_tooltip_test_app() -> (App, Entity, Entity, Entity, Entity) {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<HoverMap>()
+            .init_resource::<MultiWindowManager>()
+            .init_resource::<TooltipHoverState>()
+            .add_message::<RequestRedraw>()
+            .add_systems(Update, update_hover_tooltip);
+
+        let cam = app.world_mut().spawn_empty().id();
+        app.world_mut().insert_resource(EditorCamera(cam));
+
+        let mut win = Window::default();
+        win.resolution.set(1280.0, 720.0);
+        win.set_cursor_position(Some(Vec2::new(100.0, 100.0)));
+        let window_entity = app.world_mut().spawn((win, PrimaryWindow)).id();
+
+        let overlay = app
+            .world_mut()
+            .spawn((
+                Node {
+                    display: Display::None,
+                    ..default()
+                },
+                UiTargetCamera(cam),
+                FloatingTooltipOverlay,
+            ))
+            .id();
+        let label = app
+            .world_mut()
+            .spawn((Text::new(""), FloatingTooltipLabel))
+            .id();
+
+        (app, cam, window_entity, overlay, label)
     }
 
-    let approx_w = (tip_text.len() as f32) * 6.5 + 16.0;
-    let x = (cursor.x + 12.0).min((window.width() - approx_w - 8.0).max(8.0));
-    let y = if cursor.y + 34.0 > window.height() {
-        (cursor.y - 28.0).max(8.0)
-    } else {
-        cursor.y + 18.0
-    };
-    let dl = px(x);
-    let dt = px(y);
-    if node.display != Display::Flex {
-        node.display = Display::Flex;
+    fn set_hover(app: &mut App, cam: Entity, hits: &[(Entity, f32)]) {
+        let mut hover_map = app.world_mut().resource_mut::<HoverMap>();
+        hover_map.0.clear();
+        if !hits.is_empty() {
+            let entry = hover_map.0.entry(PointerId::Mouse).or_default();
+            for &(entity, depth) in hits {
+                entry.insert(entity, HitData::new(cam, depth, None, None));
+            }
+        }
     }
-    if node.left != dl {
-        node.left = dl;
+
+    fn advance_and_update(app: &mut App, delta: Duration) {
+        app.world_mut()
+            .resource_mut::<Time<Real>>()
+            .advance_by(delta);
+        app.update();
     }
-    if node.top != dt {
-        node.top = dt;
+
+    #[test]
+    fn tooltip_waits_full_one_second_before_showing() {
+        let (mut app, cam, _win, overlay, label) = setup_tooltip_test_app();
+        let btn = app.world_mut().spawn(Tooltip("Save Script")).id();
+
+        set_hover(&mut app, cam, &[(btn, 0.0)]);
+        advance_and_update(&mut app, Duration::from_millis(100));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+
+        advance_and_update(&mut app, Duration::from_millis(500));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+
+        advance_and_update(&mut app, Duration::from_millis(499));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+
+        advance_and_update(&mut app, Duration::from_millis(1));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::Flex
+        );
+        assert_eq!(app.world().get::<Text>(label).unwrap().0, "Save Script");
+    }
+
+    #[test]
+    fn hovering_away_resets_timer_so_rehover_waits_full_second() {
+        let (mut app, cam, _win, overlay, _label) = setup_tooltip_test_app();
+        let btn = app.world_mut().spawn(Tooltip("Run Script")).id();
+
+        set_hover(&mut app, cam, &[(btn, 0.0)]);
+        advance_and_update(&mut app, Duration::from_millis(100));
+        advance_and_update(&mut app, Duration::from_millis(800));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+
+        // Hover away briefly, then return.
+        set_hover(&mut app, cam, &[]);
+        advance_and_update(&mut app, Duration::from_millis(50));
+        set_hover(&mut app, cam, &[(btn, 0.0)]);
+        advance_and_update(&mut app, Duration::from_millis(10));
+
+        // 400ms after re-entering (>1.0s since initial hover) must still be hidden.
+        advance_and_update(&mut app, Duration::from_millis(400));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+
+        // Full 1.0s after re-entering shows the tooltip.
+        advance_and_update(&mut app, Duration::from_millis(600));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::Flex
+        );
+    }
+
+    #[test]
+    fn switching_between_tooltips_hides_stale_tip_and_restarts_one_second_timer() {
+        let (mut app, cam, _win, overlay, label) = setup_tooltip_test_app();
+        let btn_a = app.world_mut().spawn(Tooltip("Action A")).id();
+        let btn_b = app.world_mut().spawn(Tooltip("Action B")).id();
+
+        set_hover(&mut app, cam, &[(btn_a, 0.0)]);
+        advance_and_update(&mut app, Duration::from_millis(10));
+        advance_and_update(&mut app, TOOLTIP_HOVER_DELAY);
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::Flex
+        );
+        assert_eq!(app.world().get::<Text>(label).unwrap().0, "Action A");
+
+        // Move directly from A to B with zero gap frames.
+        set_hover(&mut app, cam, &[(btn_b, 0.0)]);
+        advance_and_update(&mut app, Duration::from_millis(16));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+
+        advance_and_update(&mut app, Duration::from_millis(999));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+
+        advance_and_update(&mut app, Duration::from_millis(1));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::Flex
+        );
+        assert_eq!(app.world().get::<Text>(label).unwrap().0, "Action B");
+    }
+
+    #[test]
+    fn clicking_hides_tooltip_and_resets_delay_timer() {
+        let (mut app, cam, _win, overlay, _label) = setup_tooltip_test_app();
+        let btn = app.world_mut().spawn(Tooltip("Build Project")).id();
+
+        // Hover 700ms, then press and release mouse button.
+        set_hover(&mut app, cam, &[(btn, 0.0)]);
+        advance_and_update(&mut app, Duration::from_millis(10));
+        advance_and_update(&mut app, Duration::from_millis(700));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        advance_and_update(&mut app, Duration::from_millis(50));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+
+        {
+            let mut buttons = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            buttons.clear_just_pressed(MouseButton::Left);
+            buttons.release(MouseButton::Left);
+        }
+        advance_and_update(&mut app, Duration::from_millis(50));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .clear_just_released(MouseButton::Left);
+
+        // 500ms after click release (1.3s since initial hover) must still stay hidden.
+        advance_and_update(&mut app, Duration::from_millis(500));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+
+        // Full 1.0s after click release displays the tooltip.
+        advance_and_update(&mut app, Duration::from_millis(500));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::Flex
+        );
+
+        // Clicking while visible immediately dismisses the tooltip.
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        advance_and_update(&mut app, Duration::from_millis(16));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+    }
+
+    #[test]
+    fn nested_tooltips_pick_frontmost_and_cursor_exit_resets_timer() {
+        let (mut app, cam, win_entity, overlay, label) = setup_tooltip_test_app();
+        let outer = app.world_mut().spawn(Tooltip("Outer Row")).id();
+        let inner = app
+            .world_mut()
+            .spawn((Tooltip("Inner Handle"), ChildOf(outer)))
+            .id();
+
+        set_hover(&mut app, cam, &[(outer, 2.0), (inner, 1.0)]);
+        advance_and_update(&mut app, Duration::from_millis(10));
+        advance_and_update(&mut app, TOOLTIP_HOVER_DELAY);
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::Flex
+        );
+        assert_eq!(app.world().get::<Text>(label).unwrap().0, "Inner Handle");
+
+        // Cursor leaves the OS window -> immediately hides and resets state.
+        app.world_mut()
+            .get_mut::<Window>(win_entity)
+            .unwrap()
+            .set_cursor_position(None);
+        advance_and_update(&mut app, Duration::from_millis(16));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+
+        // Cursor re-enters window over the same target -> must wait a full 1.0s again.
+        app.world_mut()
+            .get_mut::<Window>(win_entity)
+            .unwrap()
+            .set_cursor_position(Some(Vec2::new(100.0, 100.0)));
+        advance_and_update(&mut app, Duration::from_millis(16));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+        advance_and_update(&mut app, Duration::from_millis(999));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::None
+        );
+        advance_and_update(&mut app, Duration::from_millis(1));
+        assert_eq!(
+            app.world().get::<Node>(overlay).unwrap().display,
+            Display::Flex
+        );
     }
 }

@@ -5,12 +5,16 @@
 use bevy::{
     feathers::{
         constants::{fonts, size},
-        controls::{ButtonVariant, FeathersToolButton},
+        controls::{
+            ButtonVariant, FeathersTextInput, FeathersTextInputContainer, FeathersToolButton,
+        },
+        font_styles::InheritableFont,
     },
     input::mouse::{MouseScrollUnit, MouseWheel},
+    input_focus::{FocusCause, InputFocus},
     picking::{cursor::EntityCursor, hover::HoverMap},
     prelude::*,
-    text::FontSourceTemplate,
+    text::{EditableText, FontSourceTemplate, TextEdit, TextEditChange},
     ui_widgets::Activate,
     window::{PrimaryWindow, RequestRedraw, SystemCursorIcon},
 };
@@ -21,10 +25,12 @@ use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{
     AsyncExecMode, CommandFields, CommandItem, CommandKind, EditorProject, NewCommandPreset,
-    ScriptBlockSpan, ScriptViewMode, TaskBindingAnalysis, command_subtree_end,
-    extract_script_block_spans, graph::display_script_name, movable_sibling_indices, task_color,
+    ScriptBlockSpan, ScriptViewMode, TaskBindingAnalysis, command_list::CommandCategory,
+    command_subtree_end, extract_script_block_spans, graph::display_script_name,
+    movable_sibling_indices, task_color,
 };
 use crate::theme::{colors, command_accent};
+use crate::ui::quick_jump::{CreateModalState, suggest_next_script_path};
 use crate::ui::toolbar::PreviewLaunchRequest;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -72,6 +78,23 @@ struct CommandSeamAddIcon;
 #[derive(Component, Default, Clone, Copy)]
 struct CommandContextMenuOverlay;
 
+#[derive(Component, Default, Clone, Copy)]
+struct CommandPickerFilterInput;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CommandPickerCategoryBar;
+
+#[derive(Component, Clone, Copy, Default)]
+struct CommandPickerCategoryBtn {
+    category: Option<CommandCategory>,
+}
+
+#[derive(Component, Default, Clone, Copy)]
+struct CommandPickerScrollArea;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CommandPickerListContainer;
+
 #[derive(Component, Clone)]
 enum CommandContextMenuItem {
     PlayFromHere { cmd_id: usize },
@@ -101,8 +124,28 @@ struct OpenCommandContextMenu {
     cmd_id: usize,
     anchor_local: Vec2,
     mode: CommandMenuMode,
+    category: Option<CommandCategory>,
+    filter: String,
     dirty: bool,
+    list_dirty: bool,
+    pending_focus: bool,
     just_opened: bool,
+}
+
+impl OpenCommandContextMenu {
+    fn new(cmd_id: usize, anchor_local: Vec2, mode: CommandMenuMode) -> Self {
+        Self {
+            cmd_id,
+            anchor_local,
+            mode,
+            category: None,
+            filter: String::new(),
+            dirty: true,
+            list_dirty: true,
+            pending_focus: mode != CommandMenuMode::Actions,
+            just_opened: true,
+        }
+    }
 }
 
 #[derive(Resource, Default)]
@@ -267,6 +310,7 @@ impl Plugin for CommandListPlugin {
                 (
                     handle_tab_bar_scroll,
                     handle_command_list_scroll,
+                    handle_command_picker_scroll,
                     update_command_list_drag,
                     rebuild_command_list_on_change,
                     sync_active_tab_scroll,
@@ -274,6 +318,7 @@ impl Plugin for CommandListPlugin {
                     update_command_seam_add_overlay,
                     dismiss_command_context_menu,
                     sync_command_context_menu_ui,
+                    sync_command_picker_list_ui,
                     animate_playing_command_pulse,
                 )
                     .chain(),
@@ -557,17 +602,17 @@ pub fn command_list_panel_scene() -> impl Scene {
                 ]
             ]
             --
-            // Floating right-click Command context menu & preset picker (row seam + bottom append)
+            // Floating right-click Command context menu & categorized preset picker
             Node {
                 position_type: PositionType::Absolute,
                 left: px(0),
                 top: px(0),
                 min_width: px(168),
-                max_width: px(270),
+                max_width: px(320),
                 display: Display::None,
                 flex_direction: FlexDirection::Column,
-                padding: UiRect::all(px(5)),
-                row_gap: px(2),
+                padding: UiRect::all(px(6)),
+                row_gap: px(4),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(7)),
             }
@@ -581,8 +626,17 @@ pub fn command_list_panel_scene() -> impl Scene {
     }
 }
 
-fn on_new_script_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
-    project.create_new_script(None);
+fn on_new_script_clicked(
+    _: On<Activate>,
+    project: Res<EditorProject>,
+    mut create_modal: ResMut<CreateModalState>,
+) {
+    let target_folder = project
+        .active_tab
+        .as_deref()
+        .and_then(crate::model::graph::nested_story_folder);
+    let suggested = suggest_next_script_path(&project, target_folder.as_deref());
+    create_modal.open_for_script(suggested, None);
 }
 
 fn on_toggle_view_mode(_: On<Activate>, mut project: ResMut<EditorProject>) {
@@ -849,13 +903,11 @@ fn on_command_row_press(
                 })
             })
             .unwrap_or(Vec2::new(24.0, 80.0));
-        ctx_menu.open = Some(OpenCommandContextMenu {
-            cmd_id: row.command_index,
+        ctx_menu.open = Some(OpenCommandContextMenu::new(
+            row.command_index,
             anchor_local,
-            mode: CommandMenuMode::Actions,
-            dirty: true,
-            just_opened: true,
-        });
+            CommandMenuMode::Actions,
+        ));
         redraw.write(RequestRedraw);
         press.propagate(false);
         return;
@@ -1286,8 +1338,8 @@ fn on_bottom_append_press(
     }
     ctx_menu.last_bottom_append_click = Some(now);
 
-    let est_w = 256.0;
-    let est_h = 240.0;
+    let est_w = 304.0;
+    let est_h = 340.0;
     let anchor_local = q_panel
         .single()
         .ok()
@@ -1315,13 +1367,11 @@ fn on_bottom_append_press(
         })
         .unwrap_or(Vec2::new(16.0, 80.0));
 
-    ctx_menu.open = Some(OpenCommandContextMenu {
-        cmd_id: 0,
+    ctx_menu.open = Some(OpenCommandContextMenu::new(
+        0,
         anchor_local,
-        mode: CommandMenuMode::Append,
-        dirty: true,
-        just_opened: true,
-    });
+        CommandMenuMode::Append,
+    ));
     redraw.write(RequestRedraw);
 }
 
@@ -1411,13 +1461,11 @@ fn on_seam_add_press(
                 })
             })
             .unwrap_or(Vec2::new(24.0, 120.0));
-        ctx_menu.open = Some(OpenCommandContextMenu {
+        ctx_menu.open = Some(OpenCommandContextMenu::new(
             cmd_id,
             anchor_local,
-            mode: CommandMenuMode::InsertAfter,
-            dirty: true,
-            just_opened: true,
-        });
+            CommandMenuMode::InsertAfter,
+        ));
         ctx_menu.last_bottom_append_click = None;
         seam.seam_hovered = false;
         seam.hovered_row = None;
@@ -1645,7 +1693,11 @@ fn on_command_ctx_menu_item_press(
             if let Some(menu) = ctx_menu.open.as_mut() {
                 menu.cmd_id = cmd_id;
                 menu.mode = CommandMenuMode::InsertAfter;
+                menu.category = None;
+                menu.filter.clear();
                 menu.dirty = true;
+                menu.list_dirty = true;
+                menu.pending_focus = true;
                 menu.just_opened = true;
             }
         }
@@ -1653,7 +1705,11 @@ fn on_command_ctx_menu_item_press(
             if let Some(menu) = ctx_menu.open.as_mut() {
                 menu.cmd_id = cmd_id;
                 menu.mode = CommandMenuMode::InsertInside;
+                menu.category = None;
+                menu.filter.clear();
                 menu.dirty = true;
+                menu.list_dirty = true;
+                menu.pending_focus = true;
                 menu.just_opened = true;
             }
         }
@@ -1812,13 +1868,13 @@ fn sync_command_context_menu_ui(
         CommandMenuMode::Actions => 174.0,
         CommandMenuMode::InsertAfter
         | CommandMenuMode::InsertInside
-        | CommandMenuMode::Append => 256.0,
+        | CommandMenuMode::Append => 304.0,
     };
     let est_h = match menu.mode {
         CommandMenuMode::Actions => 205.0,
         CommandMenuMode::InsertAfter
         | CommandMenuMode::InsertInside
-        | CommandMenuMode::Append => 240.0,
+        | CommandMenuMode::Append => 340.0,
     };
     let clamped_x = menu
         .anchor_local
@@ -1984,86 +2040,487 @@ fn sync_command_context_menu_ui(
         CommandMenuMode::InsertAfter
         | CommandMenuMode::InsertInside
         | CommandMenuMode::Append => {
-            let mode = menu.mode;
-
-            let presets: &[(Icon, Color, &str, NewCommandPreset)] = &[
-                (Icon::MessageSquare, command_accent(CommandKind::Dialogue), "Dialogue", NewCommandPreset::Dialogue),
-                (Icon::User, command_accent(CommandKind::Character), "Character", NewCommandPreset::Character),
-                (Icon::Image, command_accent(CommandKind::Background), "Background", NewCommandPreset::Background),
-                (Icon::Music, command_accent(CommandKind::Audio), "Audio", NewCommandPreset::Audio),
-                (Icon::GitBranch, command_accent(CommandKind::Choice), "Choice", NewCommandPreset::Choice),
-                (Icon::GitFork, command_accent(CommandKind::ControlFlow), "If Branch", NewCommandPreset::If),
-                (Icon::Repeat, command_accent(CommandKind::ControlFlow), "While Loop", NewCommandPreset::While),
-                (Icon::Clock, command_accent(CommandKind::Wait), "Wait", NewCommandPreset::Wait),
-                (Icon::Layers, command_accent(CommandKind::Parallel), "Parallel", NewCommandPreset::Parallel),
-                (Icon::List, command_accent(CommandKind::Sequence), "Sequence", NewCommandPreset::Sequence),
-                (Icon::Hourglass, command_accent(CommandKind::AwaitTask), "Await Task", NewCommandPreset::AwaitTask),
-                (Icon::Sparkles, command_accent(CommandKind::Action), "Action Call", NewCommandPreset::ActionCall),
-                (Icon::ArrowRight, command_accent(CommandKind::Navigate), "Goto Script", NewCommandPreset::Navigate),
-                (Icon::CornerDownRight, colors::CALL_CYAN, "Call Script", NewCommandPreset::Call),
-                (Icon::SlidersHorizontal, command_accent(CommandKind::Variable), "Variable", NewCommandPreset::Variable),
-                (Icon::Code, command_accent(CommandKind::Raw), "Raw Code", NewCommandPreset::RawCode),
-                (Icon::Hash, command_accent(CommandKind::Comment), "Comment", NewCommandPreset::Comment),
-            ];
-            let grid = commands
+            let mode_title = match menu.mode {
+                CommandMenuMode::InsertInside => "Insert Inside Block",
+                CommandMenuMode::InsertAfter => "Insert Command After",
+                CommandMenuMode::Append => "Append Command",
+                CommandMenuMode::Actions => unreachable!(),
+            };
+            let hdr = commands
                 .spawn_scene(bsn! {
                     Node {
-                        width: px(244),
+                        width: px(290),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        padding: UiRect::horizontal(px(2)),
+                    }
+                    Children [
+                        Text({mode_title})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        --
+                        Text("Filter or pick category")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(9.5),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                    ]
+                })
+                .id();
+            commands.entity(overlay_ent).add_child(hdr);
+
+            // Quick filter input
+            let filter_bar = commands
+                .spawn_scene(bsn! {
+                    @FeathersTextInputContainer
+                    Node {
+                        width: px(290),
+                        height: px(26),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(6),
+                        padding: UiRect::horizontal(px(6)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(5)),
+                    }
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        @{icons::icon(Icon::Search, 12.0, colors::TEXT_MUTED)}
+                        --
+                        @FeathersTextInput
+                        CommandPickerFilterInput
+                        InheritableFont {
+                            font: fonts::REGULAR,
+                            font_size: FontSize::Px(11.5),
+                        }
+                        on(on_command_picker_filter_changed)
+                    ]
+                })
+                .id();
+            commands.entity(overlay_ent).add_child(filter_bar);
+
+            // Category filter tabs (All + 8 categories)
+            let cat_bar = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: px(290),
                         display: Display::Flex,
                         flex_direction: FlexDirection::Row,
                         flex_wrap: FlexWrap::Wrap,
-                        column_gap: px(2),
-                        row_gap: px(2),
+                        column_gap: px(3),
+                        row_gap: px(3),
                     }
+                    CommandPickerCategoryBar
                 })
                 .id();
-            for &(glyph, col, label, preset) in presets {
-                let action = match mode {
-                    CommandMenuMode::InsertInside => {
-                        CommandContextMenuItem::InsertInsidePreset { cmd_id, preset }
+            commands.entity(overlay_ent).add_child(cat_bar);
+
+            // Scrollable categorized preset list container (rebuilt on filter/category change)
+            let scroll = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: px(290),
+                        max_height: px(242),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        overflow: Overflow {
+                            x: OverflowAxis::Clip,
+                            y: OverflowAxis::Scroll,
+                        },
                     }
-                    CommandMenuMode::InsertAfter => {
-                        CommandContextMenuItem::InsertAfterPreset { cmd_id, preset }
-                    }
-                    CommandMenuMode::Append => CommandContextMenuItem::AppendPreset { preset },
-                    CommandMenuMode::Actions => unreachable!(),
-                };
-                let cell = commands
-                    .spawn_scene(bsn! {
+                    CommandPickerScrollArea
+                    ScrollPosition::default()
+                    Pickable::default()
+                    Children [
                         Node {
-                            width: px(120),
-                            height: px(24),
+                            width: percent(100),
+                            flex_shrink: 0.0,
                             display: Display::Flex,
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            column_gap: px(6),
-                            padding: UiRect::axes(px(7), px(2)),
-                            border_radius: BorderRadius::all(px(4)),
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(3),
                         }
-                        BackgroundColor({Color::NONE})
-                        action
-                        EntityCursor::System(SystemCursorIcon::Pointer)
-                        on(on_command_ctx_menu_item_over)
-                        on(on_command_ctx_menu_item_out)
-                        on(on_command_ctx_menu_item_press)
-                        Children [
-                            @{icons::icon(glyph, 11.5, col)}
-                            --
-                            Text({label})
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::REGULAR),
-                                font_size: FontSize::Px(11.0),
-                            }
-                            TextColor({colors::TEXT_PRIMARY})
-                            TextLayout { linebreak: LineBreak::NoWrap }
-                            Pickable::IGNORE
-                        ]
-                    })
-                    .id();
-                commands.entity(grid).add_child(cell);
-            }
-            commands.entity(overlay_ent).add_child(grid);
+                        CommandPickerListContainer
+                    ]
+                })
+                .id();
+            commands.entity(overlay_ent).add_child(scroll);
+            menu.list_dirty = true;
         }
+    }
+}
+
+fn preset_icon(preset: NewCommandPreset) -> Icon {
+    match preset {
+        NewCommandPreset::Dialogue => Icon::MessageSquare,
+        NewCommandPreset::Narration => Icon::Type,
+        NewCommandPreset::Choice => Icon::GitBranch,
+        NewCommandPreset::Comment => Icon::Hash,
+        NewCommandPreset::Background => Icon::Image,
+        NewCommandPreset::Character => Icon::User,
+        NewCommandPreset::Picture => Icon::Layers,
+        NewCommandPreset::TransformPicture => Icon::Maximize,
+        NewCommandPreset::HidePicture | NewCommandPreset::HideCharacters => Icon::X,
+        NewCommandPreset::TintPicture => Icon::Sparkles,
+        NewCommandPreset::NoisePicture => Icon::Grid3x3,
+        NewCommandPreset::CaptureComp => Icon::Copy,
+        NewCommandPreset::RevealComp => Icon::Monitor,
+        NewCommandPreset::Curtain => Icon::Square,
+        NewCommandPreset::Shake => Icon::Repeat,
+        NewCommandPreset::ClearPictures => Icon::Trash2,
+        NewCommandPreset::Video => Icon::Film,
+        NewCommandPreset::Movie => Icon::MonitorPlay,
+        NewCommandPreset::Camera => Icon::Crosshair,
+        NewCommandPreset::Audio | NewCommandPreset::Sfx | NewCommandPreset::Voice => Icon::Music,
+        NewCommandPreset::StopAudio => Icon::X,
+        NewCommandPreset::AudioVolume => Icon::SlidersHorizontal,
+        NewCommandPreset::Wait => Icon::Clock,
+        NewCommandPreset::Parallel => Icon::Layers,
+        NewCommandPreset::Sequence => Icon::List,
+        NewCommandPreset::AwaitTask => Icon::Hourglass,
+        NewCommandPreset::ClickSkip => Icon::MousePointerClick,
+        NewCommandPreset::Navigate => Icon::ArrowRight,
+        NewCommandPreset::Call => Icon::CornerDownRight,
+        NewCommandPreset::If => Icon::GitFork,
+        NewCommandPreset::While => Icon::Repeat,
+        NewCommandPreset::SceneTitles => Icon::FileText,
+        NewCommandPreset::BindUi => Icon::LayoutPanelTop,
+        NewCommandPreset::OpenUi => Icon::ExternalLink,
+        NewCommandPreset::PrinterHide | NewCommandPreset::PrinterClear => Icon::LayoutPanelTop,
+        NewCommandPreset::Variable => Icon::SlidersHorizontal,
+        NewCommandPreset::ProfileWrite => Icon::Save,
+        NewCommandPreset::StorageSuspend => Icon::Package,
+        NewCommandPreset::ActionCall => Icon::Sparkles,
+        NewCommandPreset::RawCode => Icon::Code,
+        NewCommandPreset::CastActor => Icon::User,
+        NewCommandPreset::ModuleImport => Icon::Link2,
+        NewCommandPreset::Function => Icon::Code,
+    }
+}
+
+fn preset_accent(preset: NewCommandPreset) -> Color {
+    match preset {
+        NewCommandPreset::Call => colors::CALL_CYAN,
+        _ => command_accent(preset.command_kind()),
+    }
+}
+
+fn on_command_picker_filter_changed(
+    _: On<TextEditChange>,
+    q_input: Query<&EditableText, With<CommandPickerFilterInput>>,
+    mut ctx_menu: ResMut<CommandContextMenuState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Some(menu) = ctx_menu.open.as_mut() else {
+        return;
+    };
+    if menu.pending_focus {
+        return;
+    }
+    let Ok(editable) = q_input.single() else {
+        return;
+    };
+    let val = editable.value().to_string();
+    if menu.filter != val {
+        menu.filter = val;
+        menu.list_dirty = true;
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_command_picker_category_press(
+    mut press: On<PointerPress>,
+    q_btns: Query<&CommandPickerCategoryBtn>,
+    mut ctx_menu: ResMut<CommandContextMenuState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(btn) = q_btns.get(press.event_target()) else {
+        return;
+    };
+    press.propagate(false);
+    if let Some(menu) = ctx_menu.open.as_mut() {
+        menu.category = btn.category;
+        menu.list_dirty = true;
+        redraw.write(RequestRedraw);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_command_picker_list_ui(
+    mut commands: Commands,
+    mut focus: ResMut<InputFocus>,
+    mut ctx_menu: ResMut<CommandContextMenuState>,
+    mut q_input: Query<(Entity, &mut EditableText), With<CommandPickerFilterInput>>,
+    q_cat_bar: Query<Entity, With<CommandPickerCategoryBar>>,
+    mut q_scroll: Query<&mut ScrollPosition, With<CommandPickerScrollArea>>,
+    q_list: Query<Entity, With<CommandPickerListContainer>>,
+) {
+    let Some(menu) = ctx_menu.open.as_mut() else {
+        return;
+    };
+    if menu.mode == CommandMenuMode::Actions {
+        return;
+    }
+
+    if menu.pending_focus
+        && let Ok((input_e, mut editable)) = q_input.single_mut()
+    {
+        editable.queue_edit(TextEdit::SelectAll);
+        editable.queue_edit(TextEdit::Insert(menu.filter.clone().into()));
+        focus.set(input_e, FocusCause::Navigated);
+        menu.pending_focus = false;
+    }
+
+    if !menu.list_dirty {
+        return;
+    }
+    let Ok(list_ent) = q_list.single() else {
+        return;
+    };
+    menu.list_dirty = false;
+
+    if let Ok(mut scroll) = q_scroll.single_mut() {
+        scroll.y = 0.0;
+    }
+
+    // Rebuild category tab bar active highlight
+    if let Ok(cat_bar_ent) = q_cat_bar.single() {
+        commands.entity(cat_bar_ent).despawn_children();
+        let tabs: Vec<(Option<CommandCategory>, &str)> = std::iter::once((None, "All"))
+            .chain(CommandCategory::ALL.into_iter().map(|c| (Some(c), c.short_label())))
+            .collect();
+        for (cat_opt, lbl) in tabs {
+            let active = menu.category == cat_opt;
+            let pill = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(6), px(2)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG.with_alpha(0.55) }})
+                    BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                    CommandPickerCategoryBtn { category: {cat_opt} }
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_command_picker_category_press)
+                    Children [
+                        Text({lbl})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(10.0),
+                        }
+                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(cat_bar_ent).add_child(pill);
+        }
+    }
+
+    // Rebuild filtered, categorized preset grid
+    commands.entity(list_ent).despawn_children();
+    let mode = menu.mode;
+    let cmd_id = menu.cmd_id;
+    let query = menu.filter.trim().to_ascii_lowercase();
+    let active_cat = menu.category;
+
+    let categories_to_show: Vec<CommandCategory> = if let Some(cat) = active_cat {
+        if query.is_empty() {
+            vec![cat]
+        } else {
+            CommandCategory::ALL.to_vec()
+        }
+    } else {
+        CommandCategory::ALL.to_vec()
+    };
+
+    let mut total_matches = 0usize;
+    for cat in categories_to_show {
+        let presets: Vec<NewCommandPreset> = NewCommandPreset::ALL
+            .into_iter()
+            .filter(|p| {
+                if active_cat.is_some() && query.is_empty() && p.category() != cat {
+                    return false;
+                }
+                if p.category() != cat {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                p.label().to_ascii_lowercase().contains(&query)
+                    || p.snippet().to_ascii_lowercase().contains(&query)
+                    || cat.label().to_ascii_lowercase().contains(&query)
+            })
+            .collect();
+        if presets.is_empty() {
+            continue;
+        }
+        total_matches += presets.len();
+
+        let header = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    padding: UiRect {
+                        left: px(4),
+                        right: px(4),
+                        top: px(3),
+                        bottom: px(1),
+                    },
+                }
+                Children [
+                    Text({cat.label()})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(list_ent).add_child(header);
+
+        let grid = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(2),
+                    row_gap: px(2),
+                }
+            })
+            .id();
+        for preset in presets {
+            let glyph = preset_icon(preset);
+            let col = preset_accent(preset);
+            let label = preset.label();
+            let action = match mode {
+                CommandMenuMode::InsertInside => {
+                    CommandContextMenuItem::InsertInsidePreset { cmd_id, preset }
+                }
+                CommandMenuMode::InsertAfter => {
+                    CommandContextMenuItem::InsertAfterPreset { cmd_id, preset }
+                }
+                CommandMenuMode::Append => CommandContextMenuItem::AppendPreset { preset },
+                CommandMenuMode::Actions => unreachable!(),
+            };
+            let cell = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: px(143),
+                        height: px(24),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(6),
+                        padding: UiRect::axes(px(6), px(2)),
+                        border_radius: BorderRadius::all(px(4)),
+                        overflow: Overflow::clip(),
+                    }
+                    BackgroundColor({Color::NONE})
+                    action
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_command_ctx_menu_item_over)
+                    on(on_command_ctx_menu_item_out)
+                    on(on_command_ctx_menu_item_press)
+                    Children [
+                        @{icons::icon(glyph, 11.5, col)}
+                        --
+                        Text({label})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        TextLayout { linebreak: LineBreak::NoWrap }
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(grid).add_child(cell);
+        }
+        commands.entity(list_ent).add_child(grid);
+    }
+
+    if total_matches == 0 {
+        let empty = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    padding: UiRect::all(px(10)),
+                    justify_content: JustifyContent::Center,
+                }
+                Children [
+                    Text("No matching commands")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                ]
+            })
+            .id();
+        commands.entity(list_ent).add_child(empty);
+    }
+}
+
+fn handle_command_picker_scroll(
+    hover_map: Res<HoverMap>,
+    mut wheel: MessageReader<MouseWheel>,
+    parents: Query<&ChildOf>,
+    mut q_scroll: Query<
+        (Entity, &ComputedNode, &mut ScrollPosition),
+        With<CommandPickerScrollArea>,
+    >,
+    q_list: Query<&ComputedNode, (With<CommandPickerListContainer>, Without<CommandPickerScrollArea>)>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Ok((scroll_ent, scroll_comp, mut scroll_pos)) = q_scroll.single_mut() else {
+        return;
+    };
+    let mut delta_y = 0.0f32;
+    for ev in wheel.read() {
+        delta_y += match ev.unit {
+            MouseScrollUnit::Line => ev.y * 28.0,
+            MouseScrollUnit::Pixel => ev.y,
+        };
+    }
+    if delta_y.abs() < f32::EPSILON {
+        return;
+    }
+    let hovered = hover_map.values().any(|map| {
+        map.keys().any(|&ent| {
+            ent == scroll_ent || parents.iter_ancestors(ent).any(|a| a == scroll_ent)
+        })
+    });
+    if !hovered {
+        return;
+    }
+    let vp_h = (scroll_comp.size().y * scroll_comp.inverse_scale_factor()).max(1.0);
+    let content_h = q_list
+        .single()
+        .ok()
+        .map(|c| c.size().y * c.inverse_scale_factor())
+        .unwrap_or(0.0);
+    let max_scroll = (content_h - vp_h).max(0.0);
+    let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
+    if (next_y - scroll_pos.y).abs() > 0.01 {
+        scroll_pos.y = next_y;
+        redraw.write(RequestRedraw);
     }
 }
 

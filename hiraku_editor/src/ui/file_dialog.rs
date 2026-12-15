@@ -33,6 +33,9 @@ use crate::model::{EditorProject, canonicalize_clean};
 use crate::theme::colors;
 use crate::ui::start_screen::AppViewMode;
 
+/// Maximum number of file-dialog rows materialized per page so 5,000+ file folders open instantly.
+pub const MAX_VISIBLE_DIALOG_ROWS: usize = 200;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FileDialogMode {
     #[default]
@@ -82,8 +85,12 @@ pub enum FileDialogPurpose {
     AssetImportTexture,
     AssetImportBgm,
     AssetImportSfx,
+    AssetImportVoice,
     AssetImportFont,
     AssetImportMovie,
+    AssetImportLocalization,
+    AssetImportIcon,
+    AssetImportFolder,
     CharacterPreviewImport,
 }
 
@@ -130,6 +137,8 @@ pub struct FileDialogState {
     new_folder_name: String,
     pending_new_folder_seed: bool,
     entries: Vec<DirEntryRow>,
+    page: usize,
+    pending_scroll_top: bool,
     selected_paths: BTreeSet<PathBuf>,
     last_click: Option<(PathBuf, f64)>,
     status_error: Option<String>,
@@ -159,6 +168,8 @@ impl Default for FileDialogState {
             new_folder_name: String::new(),
             pending_new_folder_seed: false,
             entries: Vec::new(),
+            page: 0,
+            pending_scroll_top: false,
             selected_paths: BTreeSet::new(),
             last_click: None,
             status_error: None,
@@ -193,6 +204,8 @@ impl FileDialogState {
         self.path_input_text = self.current_dir.to_string_lossy().into_owned();
         self.pending_path_seed = true;
         self.selected_paths.clear();
+        self.page = 0;
+        self.pending_scroll_top = true;
         self.status_error = None;
         self.reload_entries();
         self.bump();
@@ -209,10 +222,13 @@ impl FileDialogState {
         ) {
             Ok(rows) => {
                 self.entries = rows;
+                let max_page = dialog_page_count(self.entries.len()).saturating_sub(1);
+                self.page = self.page.min(max_page);
                 self.status_error = None;
             }
             Err(err) => {
                 self.entries.clear();
+                self.page = 0;
                 self.status_error = Some(err);
             }
         }
@@ -958,7 +974,13 @@ fn rebuild_file_dialog_on_change(
     }
     if let Ok(mut confirm_text) = q_confirm_text.single_mut() {
         confirm_text.0 = match state.mode {
-            FileDialogMode::PickFolder => "Select Folder".to_string(),
+            FileDialogMode::PickFolder => {
+                if state.purpose == Some(FileDialogPurpose::AssetImportFolder) {
+                    "Import Folder".to_string()
+                } else {
+                    "Select Folder".to_string()
+                }
+            }
             FileDialogMode::OpenFile => "Open".to_string(),
             FileDialogMode::OpenFiles => {
                 let count = state.selected_paths.iter().filter(|p| p.is_file()).count();
@@ -1094,8 +1116,26 @@ fn rebuild_file_dialog_on_change(
                 .id();
             commands.entity(entries_entity).add_child(empty_msg);
         } else {
+            let total_entries = state.entries.len();
+            let page_count = dialog_page_count(total_entries);
+            let page = state.page.min(page_count.saturating_sub(1));
+            state.page = page;
+            let (start_idx, end_idx) = dialog_page_bounds(total_entries, page);
+
+            if page_count > 1 {
+                let pager = spawn_dialog_pager_bar(
+                    &mut commands,
+                    start_idx + 1,
+                    end_idx,
+                    total_entries,
+                    page,
+                    page_count,
+                );
+                commands.entity(entries_entity).add_child(pager);
+            }
+
             let multi_files = state.mode == FileDialogMode::OpenFiles;
-            for entry in &state.entries {
+            for entry in &state.entries[start_idx..end_idx] {
                 let selected = state.selected_paths.contains(&entry.path);
                 let glyph = if entry.is_dir {
                     Icon::Folder
@@ -1199,13 +1239,26 @@ fn rebuild_file_dialog_on_change(
 
                 commands.entity(entries_entity).add_child(row);
             }
+
+            if page_count > 1 {
+                let bottom_pager = spawn_dialog_pager_bar(
+                    &mut commands,
+                    start_idx + 1,
+                    end_idx,
+                    total_entries,
+                    page,
+                    page_count,
+                );
+                commands.entity(entries_entity).add_child(bottom_pager);
+            }
         }
     }
 
-    if state.pending_path_seed
+    if (state.pending_path_seed || state.pending_scroll_top)
         && let Ok(mut scroll) = q_scroll.single_mut()
     {
         scroll.y = 0.0;
+        state.pending_scroll_top = false;
     }
 }
 
@@ -1377,6 +1430,8 @@ fn on_search_input_changed(
     let next = q_input.value().to_string();
     if state.search_query != next {
         state.search_query = next;
+        state.page = 0;
+        state.pending_scroll_top = true;
         state.reload_entries();
         state.bump();
     }
@@ -1429,8 +1484,109 @@ fn create_subfolder_in_dialog(state: &mut FileDialogState) {
 
 fn on_toggle_hidden_clicked(_: On<Activate>, mut state: ResMut<FileDialogState>) {
     state.show_hidden = !state.show_hidden;
+    state.page = 0;
+    state.pending_scroll_top = true;
     state.reload_entries();
     state.bump();
+}
+
+fn on_dialog_prev_page_clicked(_: On<Activate>, mut state: ResMut<FileDialogState>) {
+    if state.page > 0 {
+        state.page -= 1;
+        state.pending_scroll_top = true;
+        state.bump();
+    }
+}
+
+fn on_dialog_next_page_clicked(_: On<Activate>, mut state: ResMut<FileDialogState>) {
+    let max_page = dialog_page_count(state.entries.len()).saturating_sub(1);
+    if state.page < max_page {
+        state.page += 1;
+        state.pending_scroll_top = true;
+        state.bump();
+    }
+}
+
+fn dialog_page_count(total_entries: usize) -> usize {
+    total_entries.div_ceil(MAX_VISIBLE_DIALOG_ROWS).max(1)
+}
+
+fn dialog_page_bounds(total_entries: usize, page: usize) -> (usize, usize) {
+    let start = page.saturating_mul(MAX_VISIBLE_DIALOG_ROWS).min(total_entries);
+    let end = start.saturating_add(MAX_VISIBLE_DIALOG_ROWS).min(total_entries);
+    (start, end)
+}
+
+fn spawn_dialog_pager_bar(
+    commands: &mut Commands,
+    first_item: usize,
+    last_item: usize,
+    total_entries: usize,
+    page: usize,
+    page_count: usize,
+) -> Entity {
+    let summary = format!(
+        "Showing {first_item}-{last_item} of {total_entries} (Page {}/{page_count})",
+        page + 1
+    );
+    let has_prev = page > 0;
+    let has_next = page + 1 < page_count;
+    let prev_variant = if has_prev {
+        ButtonVariant::Normal
+    } else {
+        ButtonVariant::Plain
+    };
+    let next_variant = if has_next {
+        ButtonVariant::Normal
+    } else {
+        ButtonVariant::Plain
+    };
+    commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect::axes(px(8), px(4)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+                margin: UiRect::vertical(px(2)),
+            }
+            BackgroundColor({colors::GRAPH_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Text({summary})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(10.5),
+                }
+                TextColor({colors::TEXT_MUTED})
+                --
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(6),
+                }
+                Children [
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Prev") },
+                        @variant: prev_variant,
+                    }
+                    on(on_dialog_prev_page_clicked)
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Next") },
+                        @variant: next_variant,
+                    }
+                    on(on_dialog_next_page_clicked)
+                ]
+            ]
+        })
+        .id()
 }
 
 fn on_bookmark_press(
@@ -1460,6 +1616,8 @@ fn on_filter_chip_press(
         && idx < state.filters.len()
     {
         state.active_filter = idx;
+        state.page = 0;
+        state.pending_scroll_top = true;
         state.reload_entries();
         state.bump();
         press.propagate(false);
@@ -1603,7 +1761,9 @@ fn read_directory_entries(
     search: &str,
     show_hidden: bool,
 ) -> Result<Vec<DirEntryRow>, String> {
-    let read = fs::read_dir(dir).map_err(|err| format!("Cannot open `{}`: {err}", dir.display()))?;
+    let base_dir = canonicalize_clean(dir);
+    let read =
+        fs::read_dir(&base_dir).map_err(|err| format!("Cannot open `{}`: {err}", dir.display()))?;
     let needle = search.trim().to_ascii_lowercase();
     let mut rows = Vec::new();
     for entry in read.flatten() {
@@ -1611,15 +1771,19 @@ fn read_directory_entries(
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        let path = entry.path();
-        let meta = match fs::metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let is_dir = meta.is_dir();
         if !needle.is_empty() && !name.to_ascii_lowercase().contains(&needle) {
             continue;
         }
+        let path = base_dir.join(&name);
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        let is_dir = if file_type.is_symlink() {
+            fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false)
+        } else {
+            file_type.is_dir()
+        };
         if !is_dir {
             if mode == FileDialogMode::PickFolder {
                 continue;
@@ -1630,11 +1794,16 @@ fn read_directory_entries(
                 continue;
             }
         }
+        let size_bytes = if is_dir {
+            0
+        } else {
+            entry.metadata().map(|m| m.len()).unwrap_or(0)
+        };
         rows.push(DirEntryRow {
             name,
-            path: canonicalize_clean(&path),
+            path,
             is_dir,
-            size_bytes: meta.len(),
+            size_bytes,
         });
     }
     rows.sort_by(|a, b| {
@@ -1656,11 +1825,14 @@ fn file_entry_icon(file_name: &str) -> Icon {
         || lower.ends_with(".webp")
         || lower.ends_with(".bmp")
         || lower.ends_with(".tga")
+        || lower.ends_with(".ico")
+        || lower.ends_with(".icns")
     {
         Icon::Image
     } else if lower.ends_with(".music.hson")
         || lower.ends_with(".sfx.hson")
         || lower.ends_with(".voice.hson")
+        || lower.ends_with(".voices.hson")
         || lower.ends_with(".ogg")
         || lower.ends_with(".wav")
         || lower.ends_with(".mp3")
@@ -1668,12 +1840,22 @@ fn file_entry_icon(file_name: &str) -> Icon {
         || lower.ends_with(".opus")
     {
         Icon::Music
+    } else if lower.ends_with(".movie.hson")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".m4v")
+    {
+        Icon::Film
     } else if lower.ends_with(".font.hson")
         || lower.ends_with(".ttf")
         || lower.ends_with(".otf")
         || lower.ends_with(".ttc")
     {
         Icon::Type
+    } else if lower.ends_with(".csv") {
+        Icon::Languages
     } else if lower.ends_with(".hks") || lower.ends_with(".hson") {
         Icon::FileCode
     } else {
@@ -1741,5 +1923,18 @@ mod tests {
         assert_eq!(with_hidden[0].name, ".hidden.png");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn paging_bounds_cap_large_directories_to_max_visible_rows() {
+        assert_eq!(dialog_page_count(0), 1);
+        assert_eq!(dialog_page_count(MAX_VISIBLE_DIALOG_ROWS), 1);
+        assert_eq!(dialog_page_count(MAX_VISIBLE_DIALOG_ROWS + 1), 2);
+        assert_eq!(dialog_page_count(5000), 25);
+
+        assert_eq!(dialog_page_bounds(5000, 0), (0, 200));
+        assert_eq!(dialog_page_bounds(5000, 1), (200, 400));
+        assert_eq!(dialog_page_bounds(5000, 24), (4800, 5000));
+        assert_eq!(dialog_page_bounds(250, 1), (200, 250));
     }
 }

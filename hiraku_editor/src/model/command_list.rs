@@ -181,6 +181,10 @@ pub enum CommandFields {
         exec_mode: AsyncExecMode,
         handle_name: String,
     },
+    ScopedBlock {
+        callee: String,
+        args: Vec<String>,
+    },
     AwaitTask {
         handle: String,
         is_cancel: bool,
@@ -208,65 +212,256 @@ pub struct CommandItem {
     pub fields: CommandFields,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CommandCategory {
+    Story,
+    StagingAndEffects,
+    Audio,
+    TimingAndAsync,
+    FlowAndNavigation,
+    UiAndPrinter,
+    DataAndState,
+    Declarations,
+}
+
+impl CommandCategory {
+    pub const ALL: [Self; 8] = [
+        Self::Story,
+        Self::StagingAndEffects,
+        Self::Audio,
+        Self::TimingAndAsync,
+        Self::FlowAndNavigation,
+        Self::UiAndPrinter,
+        Self::DataAndState,
+        Self::Declarations,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Story => "Story",
+            Self::StagingAndEffects => "Staging & Effects",
+            Self::Audio => "Audio",
+            Self::TimingAndAsync => "Timing & Async",
+            Self::FlowAndNavigation => "Flow & Navigation",
+            Self::UiAndPrinter => "UI & Printer",
+            Self::DataAndState => "Data & State",
+            Self::Declarations => "Declarations",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Story => "Story",
+            Self::StagingAndEffects => "Stage",
+            Self::Audio => "Audio",
+            Self::TimingAndAsync => "Async",
+            Self::FlowAndNavigation => "Flow",
+            Self::UiAndPrinter => "UI",
+            Self::DataAndState => "Data",
+            Self::Declarations => "Decl",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewCommandPreset {
     Dialogue,
+    Narration,
     Background,
     Character,
+    Picture,
+    TransformPicture,
+    HidePicture,
+    TintPicture,
+    NoisePicture,
+    CaptureComp,
+    RevealComp,
+    Curtain,
+    Shake,
+    ClearPictures,
+    HideCharacters,
+    Video,
+    Movie,
+    Camera,
     Audio,
+    Sfx,
+    Voice,
+    StopAudio,
+    AudioVolume,
     Choice,
     If,
     While,
     Parallel,
     Sequence,
     AwaitTask,
+    ClickSkip,
     Wait,
     ActionCall,
     Navigate,
     Call,
+    SceneTitles,
+    BindUi,
+    OpenUi,
+    PrinterHide,
+    PrinterClear,
     Variable,
+    ProfileWrite,
+    StorageSuspend,
+    CastActor,
+    ModuleImport,
+    Function,
     RawCode,
     Comment,
 }
 
 impl NewCommandPreset {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 47] = [
+        // Story
         Self::Dialogue,
+        Self::Narration,
+        Self::Choice,
+        Self::Comment,
+        // Staging & Effects
         Self::Background,
         Self::Character,
+        Self::Picture,
+        Self::TransformPicture,
+        Self::HidePicture,
+        Self::TintPicture,
+        Self::NoisePicture,
+        Self::CaptureComp,
+        Self::RevealComp,
+        Self::Curtain,
+        Self::Shake,
+        Self::ClearPictures,
+        Self::HideCharacters,
+        Self::Video,
+        Self::Movie,
+        Self::Camera,
+        // Audio
         Self::Audio,
-        Self::Choice,
-        Self::If,
-        Self::While,
+        Self::Sfx,
+        Self::Voice,
+        Self::StopAudio,
+        Self::AudioVolume,
+        // Timing & Async
+        Self::Wait,
         Self::Parallel,
         Self::Sequence,
         Self::AwaitTask,
-        Self::Wait,
-        Self::ActionCall,
+        Self::ClickSkip,
+        // Flow & Navigation
         Self::Navigate,
         Self::Call,
+        Self::If,
+        Self::While,
+        Self::SceneTitles,
+        // UI & Printer
+        Self::BindUi,
+        Self::OpenUi,
+        Self::PrinterHide,
+        Self::PrinterClear,
+        // Data & State
         Self::Variable,
+        Self::ProfileWrite,
+        Self::StorageSuspend,
+        Self::ActionCall,
         Self::RawCode,
-        Self::Comment,
+        // Declarations
+        Self::CastActor,
+        Self::ModuleImport,
+        Self::Function,
     ];
+
+    pub fn category(self) -> CommandCategory {
+        match self {
+            Self::Dialogue | Self::Narration | Self::Choice | Self::Comment => {
+                CommandCategory::Story
+            }
+            Self::Background
+            | Self::Character
+            | Self::Picture
+            | Self::TransformPicture
+            | Self::HidePicture
+            | Self::TintPicture
+            | Self::NoisePicture
+            | Self::CaptureComp
+            | Self::RevealComp
+            | Self::Curtain
+            | Self::Shake
+            | Self::ClearPictures
+            | Self::HideCharacters
+            | Self::Video
+            | Self::Movie
+            | Self::Camera => CommandCategory::StagingAndEffects,
+            Self::Audio | Self::Sfx | Self::Voice | Self::StopAudio | Self::AudioVolume => {
+                CommandCategory::Audio
+            }
+            Self::Wait | Self::Parallel | Self::Sequence | Self::AwaitTask | Self::ClickSkip => {
+                CommandCategory::TimingAndAsync
+            }
+            Self::Navigate | Self::Call | Self::If | Self::While | Self::SceneTitles => {
+                CommandCategory::FlowAndNavigation
+            }
+            Self::BindUi | Self::OpenUi | Self::PrinterHide | Self::PrinterClear => {
+                CommandCategory::UiAndPrinter
+            }
+            Self::Variable
+            | Self::ProfileWrite
+            | Self::StorageSuspend
+            | Self::ActionCall
+            | Self::RawCode => CommandCategory::DataAndState,
+            Self::CastActor | Self::ModuleImport | Self::Function => CommandCategory::Declarations,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Dialogue => "Dialogue",
+            Self::Narration => "Narration",
             Self::Background => "Background",
             Self::Character => "Character",
+            Self::Picture => "Picture",
+            Self::TransformPicture => "Transform Picture",
+            Self::HidePicture => "Hide Picture",
+            Self::TintPicture => "Tint Picture",
+            Self::NoisePicture => "Noise Picture",
+            Self::CaptureComp => "Capture Comp",
+            Self::RevealComp => "Reveal Comp",
+            Self::Curtain => "Curtain",
+            Self::Shake => "Shake",
+            Self::ClearPictures => "Clear Pictures",
+            Self::HideCharacters => "Hide Characters",
+            Self::Video => "Video Picture",
+            Self::Movie => "Movie",
+            Self::Camera => "Camera",
             Self::Audio => "BGM Audio",
+            Self::Sfx => "SFX",
+            Self::Voice => "Voice",
+            Self::StopAudio => "Stop Audio",
+            Self::AudioVolume => "Audio Volume",
             Self::Choice => "Choice Block",
             Self::If => "If Branch",
             Self::While => "While Loop",
             Self::Parallel => "Parallel Block",
             Self::Sequence => "Sequence Block",
             Self::AwaitTask => "Await Task",
+            Self::ClickSkip => "Click-Skip Block",
             Self::Wait => "Wait / Delay",
             Self::ActionCall => "Action / Call Fn",
             Self::Navigate => "Goto Script",
             Self::Call => "Call Script",
+            Self::SceneTitles => "Scene Titles",
+            Self::BindUi => "Bind UI",
+            Self::OpenUi => "Open UI",
+            Self::PrinterHide => "Printer Hide",
+            Self::PrinterClear => "Printer Clear",
             Self::Variable => "Variable",
+            Self::ProfileWrite => "Profile Write",
+            Self::StorageSuspend => "Storage Suspend",
+            Self::CastActor => "Cast Actor",
+            Self::ModuleImport => "Module Import",
+            Self::Function => "Function",
             Self::RawCode => "Code Statement",
             Self::Comment => "Comment",
         }
@@ -275,9 +470,28 @@ impl NewCommandPreset {
     pub fn snippet(self) -> &'static str {
         match self {
             Self::Dialogue => "\"Speaker\": \"New dialogue line.\"",
+            Self::Narration => "\"New narration line.\"",
             Self::Background => "bg(\"bg/default\").time(500ms)",
             Self::Character => "char(\"Hero\").pose(\"neutral\").show().time(300ms)",
+            Self::Picture => "scene.picture(\"pic1\", \"bg/default\").at(.rel(50, 50)).time(500ms)",
+            Self::TransformPicture => "scene.transformPicture(\"pic1\").at(.rel(50, 50)).time(500ms)",
+            Self::HidePicture => "scene.hidePicture(\"pic1\").time(500ms)",
+            Self::TintPicture => "scene.tintPicture(\"pic1\", 255, 255, 255, 255).time(500ms)",
+            Self::NoisePicture => "scene.noisePicture(\"pic1\", 64, 50ms)",
+            Self::CaptureComp => "scene.captureComposition().await()",
+            Self::RevealComp => "scene.revealComposition().time(500ms).await()",
+            Self::Curtain => "scene.curtain(1.0).time(500ms).await()",
+            Self::Shake => "scene.shake(8, 8, 50ms).time(400ms)",
+            Self::ClearPictures => "scene.clearPictures()",
+            Self::HideCharacters => "scene.hideCharacters().time(300ms)",
+            Self::Video => "scene.video(\"vid1\", \"movie/intro\").looped(false)",
+            Self::Movie => "movie(\"movie/intro\").await()",
+            Self::Camera => "camera(.canvas).zoom(1.05).time(500ms)",
             Self::Audio => "bgm(\"theme\").time(500ms)",
+            Self::Sfx => "sfx(\"sfx/click\")",
+            Self::Voice => "voice(\"voice/01\")",
+            Self::StopAudio => "audio.stop(.bgm).time(500ms)",
+            Self::AudioVolume => "audio.volume(.bgm, 0.5).time(500ms)",
             Self::Choice => {
                 "choice {\n    option(\"Option A\") {\n        \"Narrator\": \"You chose A.\"\n    }\n    option(\"Option B\") {\n        \"Narrator\": \"You chose B.\"\n    }\n}"
             }
@@ -286,13 +500,61 @@ impl NewCommandPreset {
             Self::Parallel => "par {\n    delay().time(500ms)\n}.await()",
             Self::Sequence => "seq {\n    delay().time(500ms)\n}.await()",
             Self::AwaitTask => "task_1.await()",
+            Self::ClickSkip => "story.withClickSkip() {\n    delay().time(500ms).await()\n}",
             Self::Wait => "delay().time(500ms).await()",
             Self::ActionCall => "printer.hide().await()",
             Self::Navigate => "story.goto(\"\")",
             Self::Call => "story.call(\"\")",
+            Self::SceneTitles => "story.sceneTitles([\"Chapter 1\"])",
+            Self::BindUi => "ui.set(.dialogue, @ui.dialogue.view)",
+            Self::OpenUi => "ui.open(@ui.title.view)",
+            Self::PrinterHide => "printer.hide().await()",
+            Self::PrinterClear => "printer.clear()",
             Self::Variable => "let flag = true",
+            Self::ProfileWrite => "profile.write(\"flag\", true)",
+            Self::StorageSuspend => "storage.setSuspendSlot(\"continue\")",
+            Self::CastActor => "let hero = char(\"Hero\")",
+            Self::ModuleImport => "let .{ helper } = @root.common",
+            Self::Function => "fn helper() {\n    delay().time(100ms).await()\n}",
             Self::RawCode => "printer.clear()",
             Self::Comment => "// Note",
+        }
+    }
+
+    pub fn command_kind(self) -> CommandKind {
+        match self {
+            Self::Dialogue | Self::Narration => CommandKind::Dialogue,
+            Self::Comment => CommandKind::Comment,
+            Self::Choice => CommandKind::Choice,
+            Self::Background
+            | Self::Picture
+            | Self::TransformPicture
+            | Self::HidePicture
+            | Self::TintPicture
+            | Self::NoisePicture
+            | Self::CaptureComp
+            | Self::RevealComp
+            | Self::Curtain
+            | Self::Shake
+            | Self::ClearPictures
+            | Self::Video
+            | Self::Movie
+            | Self::Camera => CommandKind::Background,
+            Self::Character | Self::HideCharacters => CommandKind::Character,
+            Self::Audio | Self::Sfx | Self::Voice | Self::StopAudio | Self::AudioVolume => {
+                CommandKind::Audio
+            }
+            Self::Wait => CommandKind::Wait,
+            Self::Parallel => CommandKind::Parallel,
+            Self::Sequence => CommandKind::Sequence,
+            Self::AwaitTask => CommandKind::AwaitTask,
+            Self::If | Self::While | Self::ClickSkip => CommandKind::ControlFlow,
+            Self::Navigate | Self::Call | Self::SceneTitles => CommandKind::Navigate,
+            Self::BindUi | Self::OpenUi | Self::PrinterHide | Self::PrinterClear => CommandKind::Ui,
+            Self::Variable => CommandKind::Variable,
+            Self::ProfileWrite | Self::StorageSuspend | Self::ActionCall => CommandKind::Action,
+            Self::CastActor | Self::ModuleImport | Self::Function => CommandKind::Declaration,
+            Self::RawCode => CommandKind::Raw,
         }
     }
 }
@@ -870,6 +1132,50 @@ fn collect_expr_stmt(
         return;
     }
 
+    // 2b. Scoped container blocks (`story.withClickSkip() { ... }`, `story.withInput(...) { ... }`)
+    if let ExprKind::Call {
+        callee,
+        arguments,
+        trailing_block: Some(block),
+        ..
+    } = &expr.kind
+        && matches!(
+            callee_name(callee).as_str(),
+            "story.withClickSkip" | "story.withInput"
+        )
+    {
+        let callee_str = callee_name(callee);
+        let args: Vec<String> = arguments
+            .iter()
+            .map(|a| slice(source, a.value.span.start..a.value.span.end))
+            .collect();
+        let count = block.statements.len();
+        let summary = if callee_str == "story.withClickSkip" {
+            format!("Click-Skip Block ({count})")
+        } else if args.is_empty() {
+            format!("{callee_str} ({count})")
+        } else {
+            format!("{callee_str}({}) ({count})", args.join(", "))
+        };
+        out.push(CommandItem {
+            id: 0,
+            indent,
+            kind: CommandKind::ControlFlow,
+            span,
+            line: line_idx.line_at(expr.span.start),
+            summary,
+            raw_source: raw,
+            fields: CommandFields::ScopedBlock {
+                callee: callee_str,
+                args,
+            },
+        });
+        for child in &block.statements {
+            collect_stmt(source, line_idx, child, indent + 1, out);
+        }
+        return;
+    }
+
     // 3. Fluent call chains (`bg(...).time(...)`, `char(...).pose(...)`, `bgm(...)`, `audio.stop(...)`, `delay().time(...)`, `story.goto(...)`)
     let chain = flatten_call_chain(expr);
     if let Some((root_name, root_args)) = chain.first() {
@@ -890,6 +1196,36 @@ fn collect_expr_stmt(
                 } else {
                     format!("{speaker}: {text}")
                 };
+                if let Some((_, fluent_summary, fields)) = try_parse_fluent_call(source, expr) {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind: CommandKind::Dialogue,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary: if speaker.is_empty() && text.is_empty() {
+                            fluent_summary
+                        } else {
+                            summary
+                        },
+                        raw_source: raw,
+                        fields,
+                    });
+                    return;
+                }
+                if let Some((_, _, fields)) = try_parse_action_call(source, expr, None) {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind: CommandKind::Dialogue,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary,
+                        raw_source: raw,
+                        fields,
+                    });
+                    return;
+                }
                 out.push(CommandItem {
                     id: 0,
                     indent,
@@ -898,7 +1234,6 @@ fn collect_expr_stmt(
                     line: line_idx.line_at(expr.span.start),
                     summary,
                     raw_source: raw.clone(),
-                    // Preserve original function-call syntax (`say(...)` / `presentDialogue(...)`) losslessly.
                     fields: CommandFields::Raw { code: raw },
                 });
                 return;
@@ -923,6 +1258,23 @@ fn collect_expr_stmt(
                         ("transition", 1) | ("time", 1) | ("frame", 1..=5) | ("await", 0)
                     )
                 });
+                let has_advanced_chain = asset_opt.is_none() || !extra_chain.is_empty();
+                if has_advanced_chain
+                    && let Some((kind, fluent_summary, fields)) =
+                        try_parse_fluent_call(source, expr)
+                {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary: fluent_summary,
+                        raw_source: raw,
+                        fields,
+                    });
+                    return;
+                }
                 let mut summary = format!("back {asset}");
                 if !frame.is_empty() {
                     summary.push_str(" [frame]");
@@ -953,32 +1305,6 @@ fn collect_expr_stmt(
                             awaited,
                         }
                     },
-                });
-                return;
-            }
-            "scene.picture" => {
-                let slot = root_args
-                    .first()
-                    .and_then(|a| expr_as_string(&a.value))
-                    .unwrap_or_default();
-                let asset = root_args
-                    .get(1)
-                    .and_then(|a| expr_as_string(&a.value))
-                    .unwrap_or_default();
-                let summary = if asset.is_empty() {
-                    format!("picture {slot}")
-                } else {
-                    format!("picture {slot} \"{asset}\"")
-                };
-                out.push(CommandItem {
-                    id: 0,
-                    indent,
-                    kind: CommandKind::Background,
-                    span,
-                    line: line_idx.line_at(expr.span.start),
-                    summary,
-                    raw_source: raw.clone(),
-                    fields: CommandFields::Raw { code: raw },
                 });
                 return;
             }
@@ -1104,6 +1430,22 @@ fn collect_expr_stmt(
                             ("channel", 1) | ("volume", 1) | ("await", 0)
                         ) && !(m == "time" && args.len() == 1 && !is_voice)
                     });
+                if has_advanced_chain
+                    && let Some((kind, fluent_summary, fields)) =
+                        try_parse_fluent_call(source, expr)
+                {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary: fluent_summary,
+                        raw_source: raw,
+                        fields,
+                    });
+                    return;
+                }
                 let mut summary = format!("{root_name} {track}");
                 if !channel.is_empty() {
                     summary.push_str(&format!(" ch:{channel}"));
@@ -1147,6 +1489,22 @@ fn collect_expr_stmt(
                     || chain.iter().skip(1).any(|(m, args)| {
                         !matches!((m.as_str(), args.len()), ("time", 1) | ("await", 0))
                     });
+                if has_advanced_chain
+                    && let Some((kind, fluent_summary, fields)) =
+                        try_parse_fluent_call(source, expr)
+                {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary: fluent_summary,
+                        raw_source: raw,
+                        fields,
+                    });
+                    return;
+                }
                 let target_summary = match &target {
                     Some((true, _)) => "bgm".to_string(),
                     Some((false, ch)) => format!("channel \"{ch}\""),
@@ -1297,6 +1655,19 @@ fn collect_expr_stmt(
             }
             name if name.starts_with("ui.") || name.starts_with("printer.") => {
                 if let Some((kind, summary, fields)) = try_parse_action_call(source, expr, None) {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary,
+                        raw_source: raw,
+                        fields,
+                    });
+                    return;
+                }
+                if let Some((kind, summary, fields)) = try_parse_fluent_call(source, expr) {
                     out.push(CommandItem {
                         id: 0,
                         indent,
@@ -1752,6 +2123,17 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
                 }
             }
         }
+        CommandFields::ScopedBlock { callee, args } => {
+            let existing = &source[item.span.clone()];
+            let body_part = if let Some(open_rel) = find_top_level_open_brace(existing)
+                && let Some(close_rel) = find_matching_brace(existing, open_rel)
+            {
+                &existing[open_rel..=close_rel]
+            } else {
+                "{\n    delay().time(500ms).await()\n}"
+            };
+            format!("{}({}) {body_part}", callee.trim(), args.join(", "))
+        }
         CommandFields::AwaitTask { handle, is_cancel } => {
             let h = if handle.trim().is_empty() {
                 "task_1"
@@ -1785,6 +2167,153 @@ pub fn apply_command_edit(source: &str, item: &CommandItem, fields: &CommandFiel
     out.push_str(&replacement);
     out.push_str(&source[item.span.end..]);
     Some(out)
+}
+
+/// Upgrades a simple structured command (`Background`, `Character`, `Audio`, `AudioStop`, `Wait`)
+/// into a schema-driven [`CommandFields::FluentCall`] so any engine modifier
+/// (`colorGrade`, `grayscaleGamma`, `blur`, `tint`, `scale`, `rotation`, `easing`, `clip`,
+/// `depth`, `oscillate`, `jitter`, `dissolve`, `looped`, `voices`, etc.) can be added visually.
+pub fn promote_to_fluent_call(fields: &CommandFields) -> Option<CommandFields> {
+    if matches!(fields, CommandFields::FluentCall { .. }) {
+        return Some(fields.clone());
+    }
+    let synthesized = match fields {
+        CommandFields::Background {
+            asset,
+            transition,
+            duration,
+            frame,
+            extra_chain,
+            awaited,
+        } => {
+            let mut s = format!("bg(\"{}\")", escape_hks_string(asset.trim()));
+            if !frame.trim().is_empty() {
+                s.push_str(&format!(".frame({})", frame.trim()));
+            }
+            if !transition.trim().is_empty() {
+                s.push_str(&format!(".transition({})", transition.trim()));
+            }
+            if !duration.trim().is_empty() {
+                s.push_str(&format!(".time({})", duration.trim()));
+            }
+            if !extra_chain.trim().is_empty() {
+                s.push_str(extra_chain.trim());
+            }
+            if *awaited {
+                s.push_str(".await()");
+            }
+            s
+        }
+        CommandFields::Character {
+            name,
+            pose,
+            slot,
+            visibility,
+            duration,
+            awaited,
+        } => {
+            let mut s = format!("char(\"{}\")", escape_hks_string(name.trim()));
+            if !pose.trim().is_empty() {
+                s.push_str(&format!(".pose(\"{}\")", escape_hks_string(pose.trim())));
+            }
+            if !slot.trim().is_empty() {
+                s.push_str(&format!(".at({})", slot.trim()));
+            }
+            match visibility.trim() {
+                "show" => s.push_str(".show()"),
+                "hide" => s.push_str(".hide()"),
+                _ => {}
+            }
+            if !duration.trim().is_empty() {
+                s.push_str(&format!(".time({})", duration.trim()));
+            }
+            if *awaited {
+                s.push_str(".await()");
+            }
+            s
+        }
+        CommandFields::Audio {
+            kind,
+            track,
+            channel,
+            volume,
+            duration,
+            awaited,
+        } => {
+            let fn_name = match kind.trim() {
+                "sfx" => "sfx",
+                "voice" => "voice",
+                _ => "bgm",
+            };
+            let mut s = format!("{fn_name}(\"{}\")", escape_hks_string(track.trim()));
+            if !channel.trim().is_empty() {
+                s.push_str(&format!(
+                    ".channel(\"{}\")",
+                    escape_hks_string(channel.trim())
+                ));
+            }
+            if !volume.trim().is_empty() {
+                s.push_str(&format!(".volume({})", volume.trim()));
+            }
+            if fn_name != "voice" && !duration.trim().is_empty() {
+                s.push_str(&format!(".time({})", duration.trim()));
+            }
+            if *awaited {
+                s.push_str(".await()");
+            }
+            s
+        }
+        CommandFields::AudioStop {
+            is_bgm,
+            channel,
+            duration,
+            awaited,
+        } => {
+            let mut s = if *is_bgm {
+                "audio.stop(.bgm)".to_string()
+            } else {
+                format!(
+                    "audio.stop(.named(\"{}\"))",
+                    escape_hks_string(channel.trim())
+                )
+            };
+            if !duration.trim().is_empty() {
+                s.push_str(&format!(".time({})", duration.trim()));
+            }
+            if *awaited {
+                s.push_str(".await()");
+            }
+            s
+        }
+        CommandFields::Wait {
+            duration,
+            unscaled,
+            interruptible,
+            awaited,
+        } => {
+            let mut s = "delay()".to_string();
+            if *unscaled {
+                s.push_str(".unscaled()");
+            }
+            if *interruptible {
+                s.push_str(".interruptible()");
+            }
+            if !duration.trim().is_empty() {
+                s.push_str(&format!(".time({})", duration.trim()));
+            }
+            if *awaited {
+                s.push_str(".await()");
+            }
+            s
+        }
+        _ => return None,
+    };
+
+    let program = hiraku_script::parse_program(&synthesized).ok()?;
+    let Stmt::Expr(expr) = program.statements.first()? else {
+        return None;
+    };
+    try_parse_fluent_call(&synthesized, expr).map(|(_, _, fluent)| fluent)
 }
 
 /// Inserts a new command snippet right after `after_item` (or at the end of the file).
@@ -2342,10 +2871,13 @@ fn command_kind_for_fluent(builder_type: &str, root_callee: &str) -> CommandKind
         || builder_type.starts_with("Scene")
         || builder_type.starts_with("Fade")
         || builder_type.starts_with("Stage")
+        || builder_type.starts_with("Movie")
         || root_callee.starts_with("scene.")
         || root_callee == "camera"
         || root_callee == "cg"
         || root_callee == "bg"
+        || root_callee == "movie"
+        || root_callee.starts_with("movie.")
     {
         CommandKind::Background
     } else if builder_type.starts_with("Music")
@@ -2354,11 +2886,19 @@ fn command_kind_for_fluent(builder_type: &str, root_callee: &str) -> CommandKind
         || builder_type.starts_with("Voice")
         || builder_type.starts_with("Audio")
         || root_callee.starts_with("audio.")
+        || matches!(root_callee, "bgm" | "sfx" | "voice")
     {
         CommandKind::Audio
-    } else if builder_type.starts_with("Delay") || root_callee == "delay" {
+    } else if builder_type.starts_with("Delay")
+        || builder_type.starts_with("Countdown")
+        || root_callee == "delay"
+    {
         CommandKind::Wait
-    } else if root_callee.starts_with("ui.") {
+    } else if builder_type.starts_with("Printer")
+        || builder_type.starts_with("Ui")
+        || root_callee.starts_with("ui.")
+        || root_callee.starts_with("printer.")
+    {
         CommandKind::Ui
     } else {
         CommandKind::Raw
@@ -2662,11 +3202,17 @@ fn format_action_summary(callee: &str, args: &[String], awaited: bool, handle: &
         "printer.show" => "Show Dialogue Box".to_string(),
         "printer.clear" => "Clear Dialogue Box".to_string(),
         "story.input" if !args.is_empty() => format!("Story Input {}", args[0].trim()),
+        "story.sceneTitles" if !args.is_empty() => format!("Scene Titles {}", args[0].trim()),
         "profile.write" if args.len() >= 2 => {
             format!("Save Flag {} = {}", args[0].trim(), args[1].trim())
         }
+        "profile.read" if !args.is_empty() => format!("Read Flag {}", args[0].trim()),
         "storage.save" if !args.is_empty() => format!("Save Slot {}", args[0].trim()),
         "storage.load" if !args.is_empty() => format!("Load Slot {}", args[0].trim()),
+        "storage.delete" if !args.is_empty() => format!("Delete Slot {}", args[0].trim()),
+        "storage.setSuspendSlot" if !args.is_empty() => {
+            format!("Suspend Slot {}", args[0].trim())
+        }
         "stage.open" if !args.is_empty() => format!("Open Stage {}", args[0].trim()),
         _ => {
             if args.is_empty() {
@@ -3178,13 +3724,19 @@ bgm("theme").looped()
             }
         );
 
-        // 7: Unsupported modifier (.looped()) falls back safely to Raw
-        assert_eq!(
-            items[7].fields,
-            CommandFields::Raw {
-                code: "bgm(\"theme\").looped()".into(),
-            }
-        );
+        // 7: Advanced audio modifier (.looped()) routes through FluentCall cleanly
+        assert!(matches!(
+            &items[7].fields,
+            CommandFields::FluentCall {
+                root_callee,
+                builder_type,
+                modifiers,
+                ..
+            } if root_callee == "bgm"
+                && builder_type == "MusicBuilder"
+                && modifiers.len() == 1
+                && modifiers[0].method == "looped"
+        ));
     }
 
     #[test]
@@ -3471,5 +4023,256 @@ seq {
         )
         .expect("should edit await task");
         assert!(edited_await.contains("intro_anim.cancel()"));
+    }
+
+    #[test]
+    fn parses_picture_advanced_staging_audio_composition_and_say_line_without_raw() {
+        let src = concat!(
+            "scene.picture(\"overlay\", \"cg/sunset\").at(.rel(50, 50)).layer(10).tint(255, 240, 220, 200).blur(2.0).time(500ms).await()\n",
+            "bg(\"bg/plaza\").blur(3.5).grayscaleGamma(0.8, 0.8, 0.8).dissolve(\"fx/wipe\", 0.2).time(600ms)\n",
+            "char(\"Hero\").pose(\"smile\").scale(1.1).rotation(5.0).colorGrade(255, 240, 220, 255, 0.1, 0.05).show().time(300ms)\n",
+            "sfx(\"sfx/rain\").channel(\"ambient\").looped().voices(4).volume(0.6).time(1s)\n",
+            "voice(\"voice/hero_01\").channel(\"hero\").enabled(true).volume(0.9)\n",
+            "scene.captureComposition().await()\n",
+            "scene.revealComposition().dissolve(\"fx/wipe\", 0.25).easing(.easeOut).time(500ms).await()\n",
+            "sayLine(\"Guide\", \"Step inside.\")\n",
+        );
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none(), "unexpected parse error: {err:?}");
+        assert_eq!(items.len(), 8);
+
+        for (i, item) in items.iter().enumerate() {
+            assert!(
+                !matches!(item.fields, CommandFields::Raw { .. }),
+                "item {i} ({}) should not fall back to Raw: {:?}",
+                item.raw_source,
+                item.fields
+            );
+        }
+
+        // 0: scene.picture -> FluentCall on PictureShowBuilder
+        assert!(matches!(
+            &items[0].fields,
+            CommandFields::FluentCall {
+                root_callee,
+                builder_type,
+                root_args,
+                modifiers,
+                ..
+            } if root_callee == "scene.picture"
+                && builder_type == "PictureShowBuilder"
+                && root_args.len() == 2
+                && modifiers.len() == 6
+        ));
+        let mut pic_edited = items[0].fields.clone();
+        if let CommandFields::FluentCall { root_args, .. } = &mut pic_edited {
+            root_args[1] = "\"cg/dawn\"".into();
+        }
+        let pic_out = apply_command_edit(src, &items[0], &pic_edited).unwrap();
+        assert!(pic_out.starts_with("scene.picture(\"overlay\", \"cg/dawn\").at(.rel(50, 50))"));
+
+        // 1: advanced bg -> FluentCall (no opaque extra_chain)
+        assert!(matches!(
+            &items[1].fields,
+            CommandFields::FluentCall {
+                root_callee,
+                builder_type,
+                modifiers,
+                ..
+            } if root_callee == "bg"
+                && builder_type == "PictureShowBuilder"
+                && modifiers.iter().any(|m| m.method == "blur")
+                && modifiers.iter().any(|m| m.method == "grayscaleGamma")
+                && modifiers.iter().any(|m| m.method == "dissolve")
+        ));
+
+        // 2: advanced char -> FluentCall
+        assert!(matches!(
+            &items[2].fields,
+            CommandFields::FluentCall {
+                root_callee,
+                builder_type,
+                modifiers,
+                ..
+            } if root_callee == "char"
+                && builder_type == "Actor"
+                && modifiers.iter().any(|m| m.method == "colorGrade")
+        ));
+
+        // 3: advanced sfx -> FluentCall transitioning SfxBuilder -> NamedSfxBuilder
+        assert!(matches!(
+            &items[3].fields,
+            CommandFields::FluentCall {
+                root_callee,
+                builder_type,
+                modifiers,
+                ..
+            } if root_callee == "sfx"
+                && builder_type == "SfxBuilder"
+                && modifiers.iter().any(|m| m.method == "looped")
+                && modifiers.iter().any(|m| m.method == "voices")
+        ));
+
+        // 4: advanced voice -> FluentCall
+        assert!(matches!(
+            &items[4].fields,
+            CommandFields::FluentCall {
+                root_callee,
+                builder_type,
+                modifiers,
+                ..
+            } if root_callee == "voice"
+                && builder_type == "VoiceBuilder"
+                && modifiers.iter().any(|m| m.method == "enabled")
+        ));
+
+        // 5 & 6: captureComposition & revealComposition -> FluentCall
+        assert!(matches!(
+            &items[5].fields,
+            CommandFields::FluentCall { root_callee, .. } if root_callee == "scene.captureComposition"
+        ));
+        assert!(matches!(
+            &items[6].fields,
+            CommandFields::FluentCall { root_callee, modifiers, .. }
+                if root_callee == "scene.revealComposition"
+                    && modifiers.iter().any(|m| m.method == "dissolve")
+        ));
+
+        // 7: sayLine -> structured Dialogue ActionCall
+        assert_eq!(items[7].kind, CommandKind::Dialogue);
+        assert!(matches!(
+            &items[7].fields,
+            CommandFields::ActionCall { callee, args, awaited: false, .. }
+                if callee == "sayLine" && args.len() == 2
+        ));
+        let say_out = apply_command_edit(
+            src,
+            &items[7],
+            &CommandFields::ActionCall {
+                callee: "sayLine".into(),
+                args: vec!["\"Guide\"".into(), "\"Welcome!\"".into()],
+                awaited: false,
+                handle_name: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(say_out.contains("sayLine(\"Guide\", \"Welcome!\")"));
+    }
+
+    #[test]
+    fn parses_click_skip_container_block_and_inserts_inside() {
+        let src = "story.withClickSkip() {\n    delay().time(1s).await()\n}\n";
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none(), "unexpected parse error: {err:?}");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, CommandKind::ControlFlow);
+        assert_eq!(
+            items[0].fields,
+            CommandFields::ScopedBlock {
+                callee: "story.withClickSkip".into(),
+                args: Vec::new(),
+            }
+        );
+        assert_eq!(items[1].indent, 1);
+        assert_eq!(items[1].kind, CommandKind::Wait);
+
+        let inserted = insert_command_into_block(src, &items[0], NewCommandPreset::Curtain)
+            .expect("should insert inside click-skip block");
+        let (after, err2) = parse_command_list(&inserted);
+        assert!(err2.is_none(), "inserted click-skip should parse: {err2:?}");
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[2].indent, 1);
+    }
+
+    #[test]
+    fn promote_to_fluent_call_upgrades_bg_char_audio_losslessly() {
+        let bg = CommandFields::Background {
+            asset: "bg/sky".into(),
+            transition: ".fade".into(),
+            duration: "500ms".into(),
+            frame: String::new(),
+            extra_chain: String::new(),
+            awaited: true,
+        };
+        let promoted_bg = promote_to_fluent_call(&bg).expect("bg promotes to FluentCall");
+        assert!(matches!(
+            &promoted_bg,
+            CommandFields::FluentCall {
+                root_callee,
+                builder_type,
+                modifiers,
+                ..
+            } if root_callee == "bg"
+                && builder_type == "PictureShowBuilder"
+                && modifiers.len() == 3
+        ));
+
+        let ch = CommandFields::Character {
+            name: "Hero".into(),
+            pose: "neutral".into(),
+            slot: ".center".into(),
+            visibility: "show".into(),
+            duration: "300ms".into(),
+            awaited: false,
+        };
+        let promoted_ch = promote_to_fluent_call(&ch).expect("char promotes to FluentCall");
+        let src = "char(\"Hero\").pose(\"neutral\").at(.center).show().time(300ms)\n";
+        let (items, _) = parse_command_list(src);
+        let mut with_scale = promoted_ch.clone();
+        if let CommandFields::FluentCall { modifiers, .. } = &mut with_scale {
+            modifiers.push(FluentModifierCall {
+                method: "scale".into(),
+                args: vec!["1.2".into()],
+            });
+        }
+        let serialized = apply_command_edit(src, &items[0], &with_scale).unwrap();
+        assert_eq!(
+            serialized,
+            "char(\"Hero\").pose(\"neutral\").at(.center).show().time(300ms).scale(1.2)\n"
+        );
+        let (reparsed, err) = parse_command_list(&serialized);
+        assert!(err.is_none());
+        assert!(matches!(reparsed[0].fields, CommandFields::FluentCall { .. }));
+
+        let sfx = CommandFields::Audio {
+            kind: "sfx".into(),
+            track: "sfx/wind".into(),
+            channel: "ambient".into(),
+            volume: "0.7".into(),
+            duration: "500ms".into(),
+            awaited: false,
+        };
+        let promoted_sfx = promote_to_fluent_call(&sfx).expect("sfx promotes to FluentCall");
+        assert!(matches!(
+            &promoted_sfx,
+            CommandFields::FluentCall {
+                root_callee,
+                builder_type,
+                modifiers,
+                ..
+            } if root_callee == "sfx"
+                && builder_type == "SfxBuilder"
+                && modifiers.len() == 3
+        ));
+    }
+
+    #[test]
+    fn all_command_presets_parse_cleanly_and_have_categories() {
+        for preset in NewCommandPreset::ALL {
+            let (items, err) = parse_command_list(preset.snippet());
+            assert!(
+                err.is_none(),
+                "preset {:?} snippet failed to parse: {err:?}\nsnippet:\n{}",
+                preset,
+                preset.snippet()
+            );
+            assert!(
+                !items.is_empty(),
+                "preset {:?} produced zero command items",
+                preset
+            );
+            assert!(!preset.label().is_empty());
+            assert!(!preset.category().label().is_empty());
+        }
     }
 }

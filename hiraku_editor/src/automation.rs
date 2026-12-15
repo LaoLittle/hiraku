@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use bevy::{
     asset::RenderAssetUsages,
@@ -22,6 +23,7 @@ use bevy::{
         PickingSystems,
         pointer::{Location, PointerAction, PointerButton, PointerId, PointerInput, PointerLocation},
     },
+    platform::time::Instant,
     prelude::*,
     render::{
         render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
@@ -38,6 +40,7 @@ use crate::model::EditorProject;
 use crate::ui::character_preview::CharacterPreviewState;
 use crate::ui::file_dialog::FileDialogState;
 use crate::ui::start_screen::AppViewMode;
+use crate::ui::ui_editor::UiEditorState;
 
 /// Offscreen GPU texture that `editor_camera` renders into when `--headless` is enabled.
 #[derive(Resource, Clone)]
@@ -127,6 +130,10 @@ enum RpcCommand {
         #[serde(default)]
         frames: Option<u32>,
     },
+    WaitIdle {
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
     Screenshot {
         path: String,
     },
@@ -191,6 +198,7 @@ struct ActiveJob {
     beats: VecDeque<InputBeat>,
     awaiting_screenshot: Option<Entity>,
     screenshot_result: Arc<Mutex<Option<Result<Value, String>>>>,
+    wait_idle_deadline: Option<Instant>,
 }
 
 #[derive(Resource, Default)]
@@ -347,7 +355,7 @@ fn drive_automation_beats(world: &mut World) {
         let Some(job) = driver.active.as_mut() else {
             return;
         };
-        if job.awaiting_screenshot.is_some() {
+        if job.awaiting_screenshot.is_some() || job.wait_idle_deadline.is_some() {
             return;
         }
         if job.wait_frames > 0 {
@@ -486,8 +494,15 @@ fn update_mouse_pointer_location(
     }
 }
 
+fn is_editor_async_busy(world: &World) -> bool {
+    world
+        .get_resource::<EditorProject>()
+        .is_some_and(|p| p.async_busy)
+}
+
 fn poll_automation_requests(world: &mut World) {
-    // 1. Check whether an active async job (beats or screenshot) has finished.
+    let editor_busy = is_editor_async_busy(world);
+    // 1. Check whether an active async job (beats, wait_idle, or screenshot) has finished.
     let finished_reply: Option<(mpsc::Sender<Value>, Value)> = {
         let mut driver = world.resource_mut::<AutomationDriver>();
         if let Some(job) = driver.active.as_ref() {
@@ -504,6 +519,27 @@ fn poll_automation_requests(world: &mut World) {
                         Err(err) => json!({ "ok": false, "error": err }),
                     };
                     Some((completed.reply, payload))
+                } else {
+                    None
+                }
+            } else if let Some(deadline) = job.wait_idle_deadline {
+                if !editor_busy {
+                    let completed = driver.active.take().unwrap();
+                    Some((
+                        completed.reply,
+                        json!({ "ok": true, "timed_out": false, "async_busy": false }),
+                    ))
+                } else if Instant::now() >= deadline {
+                    let completed = driver.active.take().unwrap();
+                    Some((
+                        completed.reply,
+                        json!({
+                            "ok": false,
+                            "timed_out": true,
+                            "async_busy": true,
+                            "error": "timed out waiting for editor idle"
+                        }),
+                    ))
                 } else {
                     None
                 }
@@ -659,6 +695,26 @@ fn poll_automation_requests(world: &mut World) {
         RpcCommand::Step { frames } => {
             start_job(world, reply, VecDeque::new(), frames.unwrap_or(4).min(240));
         }
+        RpcCommand::WaitIdle { timeout_ms } => {
+            if !is_editor_async_busy(world) {
+                let _ = reply.send(json!({
+                    "ok": true,
+                    "timed_out": false,
+                    "async_busy": false,
+                }));
+            } else {
+                let timeout = Duration::from_millis(timeout_ms.unwrap_or(10_000).min(300_000));
+                world.resource_mut::<AutomationDriver>().active = Some(ActiveJob {
+                    reply,
+                    wait_frames: 0,
+                    beats: VecDeque::new(),
+                    awaiting_screenshot: None,
+                    screenshot_result: Arc::new(Mutex::new(None)),
+                    wait_idle_deadline: Some(Instant::now() + timeout),
+                });
+                world.write_message(RequestRedraw);
+            }
+        }
         RpcCommand::Screenshot { path } => {
             start_screenshot_job(world, reply, PathBuf::from(path));
         }
@@ -681,6 +737,7 @@ fn start_job(
         beats,
         awaiting_screenshot: None,
         screenshot_result: Arc::new(Mutex::new(None)),
+        wait_idle_deadline: None,
     });
     world.write_message(RequestRedraw);
 }
@@ -712,6 +769,7 @@ fn start_screenshot_job(world: &mut World, reply: mpsc::Sender<Value>, out_path:
         beats: VecDeque::new(),
         awaiting_screenshot: Some(ent),
         screenshot_result: result_slot,
+        wait_idle_deadline: None,
     });
     world.write_message(RequestRedraw);
 }
@@ -763,8 +821,37 @@ fn build_key_beats(key: &str) -> VecDeque<InputBeat> {
         "Cmd2" | "Ctrl2" => {
             return chord_beats(KeyCode::SuperLeft, Key::Super, KeyCode::Digit2, Key::Character("2".into()));
         }
+        "Cmd3" | "Ctrl3" => {
+            return chord_beats(KeyCode::SuperLeft, Key::Super, KeyCode::Digit3, Key::Character("3".into()));
+        }
         "CmdZ" | "CtrlZ" => {
             return chord_beats(KeyCode::SuperLeft, Key::Super, KeyCode::KeyZ, Key::Character("z".into()));
+        }
+        "CmdShiftZ" | "CtrlShiftZ" | "CtrlY" | "CmdY" => {
+            return chord2_beats(
+                KeyCode::SuperLeft,
+                Key::Super,
+                KeyCode::ShiftLeft,
+                Key::Shift,
+                KeyCode::KeyZ,
+                Key::Character("z".into()),
+            );
+        }
+        "CmdP" | "CtrlP" => {
+            return chord_beats(KeyCode::SuperLeft, Key::Super, KeyCode::KeyP, Key::Character("p".into()));
+        }
+        "CmdF" | "CtrlF" => {
+            return chord_beats(KeyCode::SuperLeft, Key::Super, KeyCode::KeyF, Key::Character("f".into()));
+        }
+        "CmdShiftF" | "CtrlShiftF" => {
+            return chord2_beats(
+                KeyCode::SuperLeft,
+                Key::Super,
+                KeyCode::ShiftLeft,
+                Key::Shift,
+                KeyCode::KeyF,
+                Key::Character("f".into()),
+            );
         }
         _ => {}
     }
@@ -807,6 +894,8 @@ fn build_key_beats(key: &str) -> VecDeque<InputBeat> {
         "ArrowDown" => (KeyCode::ArrowDown, Key::ArrowDown, None),
         "ArrowLeft" => (KeyCode::ArrowLeft, Key::ArrowLeft, None),
         "ArrowRight" => (KeyCode::ArrowRight, Key::ArrowRight, None),
+        "Home" => (KeyCode::Home, Key::Home, None),
+        "End" => (KeyCode::End, Key::End, None),
         "Delete" => (KeyCode::Delete, Key::Delete, None),
         "F5" => (KeyCode::F5, Key::F5, None),
         other => (
@@ -882,6 +971,67 @@ fn chord_beats(
     beats
 }
 
+fn chord2_beats(
+    mod1_code: KeyCode,
+    mod1_logical: Key,
+    mod2_code: KeyCode,
+    mod2_logical: Key,
+    key_code: KeyCode,
+    logical_key: Key,
+) -> VecDeque<InputBeat> {
+    let mut beats = VecDeque::new();
+    beats.push_back(InputBeat {
+        events: vec![
+            InputEmit::Key {
+                key_code: mod1_code,
+                logical_key: mod1_logical.clone(),
+                text: None,
+                state: ButtonState::Pressed,
+            },
+            InputEmit::Key {
+                key_code: mod2_code,
+                logical_key: mod2_logical.clone(),
+                text: None,
+                state: ButtonState::Pressed,
+            },
+        ],
+        wait_frames: 1,
+    });
+    beats.push_back(InputBeat {
+        events: vec![InputEmit::Key {
+            key_code,
+            logical_key: logical_key.clone(),
+            text: None,
+            state: ButtonState::Pressed,
+        }],
+        wait_frames: 1,
+    });
+    beats.push_back(InputBeat {
+        events: vec![
+            InputEmit::Key {
+                key_code,
+                logical_key,
+                text: None,
+                state: ButtonState::Released,
+            },
+            InputEmit::Key {
+                key_code: mod2_code,
+                logical_key: mod2_logical,
+                text: None,
+                state: ButtonState::Released,
+            },
+            InputEmit::Key {
+                key_code: mod1_code,
+                logical_key: mod1_logical,
+                text: None,
+                state: ButtonState::Released,
+            },
+        ],
+        wait_frames: 2,
+    });
+    beats
+}
+
 fn query_editor_state(world: &mut World) -> Value {
     let view_mode = world
         .get_resource::<AppViewMode>()
@@ -891,22 +1041,40 @@ fn query_editor_state(world: &mut World) -> Value {
         .get_resource::<WorkbenchWorkspaceTab>()
         .map(|t| format!("{t:?}"))
         .unwrap_or_else(|| "Unknown".into());
-    let (project_name, workspace_root, active_script, selected_command, diag_count, script_count, char_count, tex_count) =
-        world
-            .get_resource::<EditorProject>()
-            .map(|p| {
-                (
-                    p.name.clone(),
-                    p.workspace_root.to_string_lossy().into_owned(),
-                    p.active_tab.clone(),
-                    p.selected_command,
-                    p.diagnostics.len(),
-                    p.documents.len(),
-                    p.assets.engine_catalog.characters.len(),
-                    p.assets.engine_catalog.textures.len(),
-                )
-            })
-            .unwrap_or_default();
+    let (
+        project_name,
+        workspace_root,
+        active_script,
+        selected_command,
+        diag_count,
+        script_count,
+        char_count,
+        tex_count,
+        voice_count,
+        movie_count,
+        async_busy,
+    ) = world
+        .get_resource::<EditorProject>()
+        .map(|p| {
+            (
+                p.name.clone(),
+                p.workspace_root.to_string_lossy().into_owned(),
+                p.active_tab.clone(),
+                p.selected_command,
+                p.diagnostics.len(),
+                p.documents.len(),
+                p.assets.engine_catalog.characters.len(),
+                p.assets.engine_catalog.textures.len(),
+                p.assets.engine_catalog.voices.len(),
+                p.assets.engine_catalog.movies.len(),
+                p.async_busy,
+            )
+        })
+        .unwrap_or_default();
+    let (ui_editor_doc, ui_editor_selected_widget) = world
+        .get_resource::<UiEditorState>()
+        .map(|ui| (ui.active_doc.clone(), ui.selected_widget))
+        .unwrap_or_default();
     let (file_dialog_open, file_dialog_dir) = world
         .get_resource::<FileDialogState>()
         .map(|fd| (fd.open, fd.current_dir.to_string_lossy().into_owned()))
@@ -952,6 +1120,11 @@ fn query_editor_state(world: &mut World) -> Value {
         "script_count": script_count,
         "character_count": char_count,
         "texture_count": tex_count,
+        "voice_count": voice_count,
+        "movie_count": movie_count,
+        "async_busy": async_busy,
+        "ui_editor_doc": ui_editor_doc,
+        "ui_editor_selected_widget": ui_editor_selected_widget,
         "file_dialog_open": file_dialog_open,
         "file_dialog_dir": file_dialog_dir,
         "preview_character": preview_char,
@@ -992,7 +1165,7 @@ fn query_ui_tree(
     limit: Option<usize>,
 ) -> Value {
     let needle = filter.map(|f| f.to_ascii_lowercase());
-    let max_items = limit.unwrap_or(200);
+    let max_items = limit.unwrap_or(2000);
     let mut rows = Vec::new();
 
     let entities: Vec<Entity> = world
@@ -1090,4 +1263,97 @@ fn query_ui_tree(
         "count": rows.len(),
         "nodes": rows,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_idle_command_deserializes_with_and_without_timeout() {
+        let cmd1: RpcCommand = serde_json::from_str(r#"{"cmd":"wait_idle"}"#).unwrap();
+        assert!(matches!(cmd1, RpcCommand::WaitIdle { timeout_ms: None }));
+
+        let cmd2: RpcCommand =
+            serde_json::from_str(r#"{"cmd":"wait_idle","timeout_ms":2500}"#).unwrap();
+        assert!(matches!(
+            cmd2,
+            RpcCommand::WaitIdle {
+                timeout_ms: Some(2500)
+            }
+        ));
+    }
+
+    #[test]
+    fn key_beats_cover_all_editor_chords_and_navigation_keys() {
+        for key in [
+            "Cmd3",
+            "Ctrl3",
+            "CmdShiftZ",
+            "CtrlY",
+            "CmdP",
+            "CtrlP",
+            "CmdF",
+            "CtrlF",
+            "Home",
+            "End",
+            "Backspace",
+            "Delete",
+            "Tab",
+        ] {
+            let beats = build_key_beats(key);
+            assert!(
+                !beats.is_empty(),
+                "expected non-empty input beats for key `{key}`"
+            );
+            let has_unidentified = beats.iter().any(|b| {
+                b.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        InputEmit::Key {
+                            key_code: KeyCode::Unidentified(_),
+                            ..
+                        }
+                    )
+                })
+            });
+            assert!(
+                !has_unidentified,
+                "key `{key}` should map to recognized KeyCode(s)"
+            );
+        }
+    }
+
+    #[test]
+    fn query_editor_state_includes_enriched_telemetry_fields() {
+        let mut world = World::new();
+        let mut project = EditorProject::load_embedded_demo();
+        project.async_busy = true;
+        project.assets.engine_catalog.voices.push(
+            hiraku_engine::authoring::ProjectAssetEntry {
+                id: "vo/line_01".into(),
+                source_path: "audio/voice/line_01.ogg".into(),
+            },
+        );
+        project.assets.engine_catalog.movies.push(
+            hiraku_engine::authoring::ProjectAssetEntry {
+                id: "intro_movie".into(),
+                source_path: "movies/intro.movie.hson".into(),
+            },
+        );
+        world.insert_resource(project);
+
+        let mut ui_state = UiEditorState::default();
+        ui_state.active_doc = Some("ui/dialogue.hks".into());
+        ui_state.selected_widget = Some(3);
+        world.insert_resource(ui_state);
+
+        let state = query_editor_state(&mut world);
+        assert_eq!(state["ok"], json!(true));
+        assert_eq!(state["ui_editor_doc"], json!("ui/dialogue.hks"));
+        assert_eq!(state["ui_editor_selected_widget"], json!(3));
+        assert_eq!(state["voice_count"], json!(1));
+        assert_eq!(state["movie_count"], json!(1));
+        assert_eq!(state["async_busy"], json!(true));
+    }
 }

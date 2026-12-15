@@ -1,7 +1,7 @@
 //! In-memory project state: loaded `.hks` documents, undo/redo stacks,
 //! asset catalog index, diagnostics, and Story Flow Graph synchronization.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -165,9 +165,112 @@ pub struct AssetCatalogIndex {
     /// Engine-resolved asset catalog loaded via `hiraku_engine::authoring::project_asset_catalog`
     /// (preserves descriptor `name`, atlas regions, variants, and runtime audio IDs).
     pub engine_catalog: hiraku_engine::authoring::ProjectAssetCatalog,
+    /// O(1) lookup indices built from `engine_catalog` during catalog refresh.
+    pub texture_id_set: HashSet<String>,
+    pub character_id_set: HashSet<String>,
+    pub music_id_set: HashSet<String>,
+    pub sfx_id_set: HashSet<String>,
+    pub voice_id_set: HashSet<String>,
+    pub movie_id_set: HashSet<String>,
+}
+
+fn starts_with_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb[..nb.len()]
+        .iter()
+        .zip(nb.iter())
+        .all(|(h, n)| h.to_ascii_lowercase() == *n)
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len())
+        .any(|w| w.iter().zip(nb.iter()).all(|(h, n)| h.to_ascii_lowercase() == *n))
+}
+
+fn top_k_matching_entry_ids<'a>(
+    entries: &'a [hiraku_engine::authoring::ProjectAssetEntry],
+    query: &str,
+    limit: usize,
+) -> Vec<&'a str> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return entries.iter().take(limit).map(|e| e.id.as_str()).collect();
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let mut prefix_matches = Vec::with_capacity(limit.min(32));
+    let mut sub_matches = Vec::with_capacity(limit.min(32));
+    for entry in entries {
+        let id = entry.id.as_str();
+        if starts_with_ascii_ignore_case(id, &needle) {
+            prefix_matches.push(id);
+            if prefix_matches.len() >= limit {
+                return prefix_matches;
+            }
+        } else if sub_matches.len() < limit && contains_ascii_ignore_case(id, &needle) {
+            sub_matches.push(id);
+        }
+    }
+    let remaining = limit - prefix_matches.len();
+    prefix_matches.extend(sub_matches.into_iter().take(remaining));
+    prefix_matches
 }
 
 impl AssetCatalogIndex {
+    /// Rebuilds the O(1) `HashSet` lookup indices from `self.engine_catalog`.
+    pub fn rebuild_lookup_indices(&mut self) {
+        self.texture_id_set = self
+            .engine_catalog
+            .textures
+            .iter()
+            .map(|e| e.id.clone())
+            .collect();
+        self.character_id_set = self
+            .engine_catalog
+            .characters
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        self.music_id_set = self
+            .engine_catalog
+            .music
+            .iter()
+            .map(|e| e.id.clone())
+            .collect();
+        self.sfx_id_set = self
+            .engine_catalog
+            .sfx
+            .iter()
+            .map(|e| e.id.clone())
+            .collect();
+        self.voice_id_set = self
+            .engine_catalog
+            .voices
+            .iter()
+            .map(|e| e.id.clone())
+            .collect();
+        self.movie_id_set = self
+            .engine_catalog
+            .movies
+            .iter()
+            .map(|e| e.id.clone())
+            .collect();
+    }
+
     pub fn refresh_engine_catalog_with_overlay(
         &mut self,
         asset_root: &Path,
@@ -175,6 +278,7 @@ impl AssetCatalogIndex {
     ) {
         self.engine_catalog =
             hiraku_engine::authoring::project_asset_catalog_with_overlay(asset_root, overlay);
+        self.rebuild_lookup_indices();
     }
 
     /// Returns `(engine_id, source_path)` pairs for all defined textures.
@@ -197,12 +301,14 @@ impl AssetCatalogIndex {
             .collect()
     }
 
-    /// Returns true if `id` is defined in the engine-resolved texture catalog.
+    /// Returns true if `id` is defined in the engine-resolved texture catalog (O(1)).
     pub fn has_texture_id(&self, id: &str) -> bool {
-        self.engine_catalog
-            .textures
-            .iter()
-            .any(|e| e.id == id)
+        self.texture_id_set.contains(id)
+    }
+
+    /// Returns up to `limit` borrowed texture IDs matching `query` (prefix matches prioritized).
+    pub fn matching_texture_ids(&self, query: &str, limit: usize) -> Vec<&str> {
+        top_k_matching_entry_ids(&self.engine_catalog.textures, query, limit)
     }
 
     /// Picks a valid existing background/texture ID when inserting a new `bg(...)` command.
@@ -215,12 +321,49 @@ impl AssetCatalogIndex {
             .map(|e| e.id.clone())
     }
 
-    /// Returns true if `id` is defined in the engine-resolved character catalog.
+    /// Returns true if `id` is defined in the engine-resolved character catalog (O(1)).
     pub fn has_character_id(&self, id: &str) -> bool {
-        self.engine_catalog
-            .characters
-            .iter()
-            .any(|c| c.id == id)
+        self.character_id_set.contains(id)
+    }
+
+    /// Returns up to `limit` borrowed character IDs matching `query` by ID or display name.
+    pub fn matching_character_ids(&self, query: &str, limit: usize) -> Vec<&str> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return self
+                .engine_catalog
+                .characters
+                .iter()
+                .take(limit)
+                .map(|c| c.id.as_str())
+                .collect();
+        }
+        let needle = trimmed.to_ascii_lowercase();
+        let mut prefix_matches = Vec::with_capacity(limit.min(32));
+        let mut sub_matches = Vec::with_capacity(limit.min(32));
+        for ch in &self.engine_catalog.characters {
+            let id = ch.id.as_str();
+            let display = ch.display_name.as_str();
+            if starts_with_ascii_ignore_case(id, &needle)
+                || starts_with_ascii_ignore_case(display, &needle)
+            {
+                prefix_matches.push(id);
+                if prefix_matches.len() >= limit {
+                    return prefix_matches;
+                }
+            } else if sub_matches.len() < limit
+                && (contains_ascii_ignore_case(id, &needle)
+                    || contains_ascii_ignore_case(display, &needle))
+            {
+                sub_matches.push(id);
+            }
+        }
+        let remaining = limit - prefix_matches.len();
+        prefix_matches.extend(sub_matches.into_iter().take(remaining));
+        prefix_matches
     }
 
     /// Returns `(character_id, display_name)` pairs for all defined characters.
@@ -280,17 +423,48 @@ impl AssetCatalogIndex {
             .collect()
     }
 
+    /// Returns true if `id` is defined in the engine-resolved audio catalog for `kind` (O(1)).
     pub fn has_audio_id(&self, kind: &str, id: &str) -> bool {
         match kind {
-            "bgm" => self.engine_catalog.music.iter().any(|e| e.id == id),
-            "sfx" => self.engine_catalog.sfx.iter().any(|e| e.id == id),
-            "voice" => self.engine_catalog.voices.iter().any(|e| e.id == id),
+            "bgm" => self.music_id_set.contains(id),
+            "sfx" => self.sfx_id_set.contains(id),
+            "voice" => self.voice_id_set.contains(id),
             _ => {
-                self.engine_catalog.music.iter().any(|e| e.id == id)
-                    || self.engine_catalog.sfx.iter().any(|e| e.id == id)
-                    || self.engine_catalog.voices.iter().any(|e| e.id == id)
+                self.music_id_set.contains(id)
+                    || self.sfx_id_set.contains(id)
+                    || self.voice_id_set.contains(id)
             }
         }
+    }
+
+    /// Returns true if `id` is defined in the engine-resolved voice catalog (O(1)).
+    pub fn has_voice_id(&self, id: &str) -> bool {
+        self.voice_id_set.contains(id)
+    }
+
+    /// Returns true if `id` is defined in the engine-resolved movie catalog (O(1)).
+    pub fn has_movie_id(&self, id: &str) -> bool {
+        self.movie_id_set.contains(id)
+    }
+
+    /// Returns up to `limit` borrowed BGM/music IDs matching `query`.
+    pub fn matching_music_ids(&self, query: &str, limit: usize) -> Vec<&str> {
+        top_k_matching_entry_ids(&self.engine_catalog.music, query, limit)
+    }
+
+    /// Returns up to `limit` borrowed SFX IDs matching `query`.
+    pub fn matching_sfx_ids(&self, query: &str, limit: usize) -> Vec<&str> {
+        top_k_matching_entry_ids(&self.engine_catalog.sfx, query, limit)
+    }
+
+    /// Returns up to `limit` borrowed voice IDs matching `query`.
+    pub fn matching_voice_ids(&self, query: &str, limit: usize) -> Vec<&str> {
+        top_k_matching_entry_ids(&self.engine_catalog.voices, query, limit)
+    }
+
+    /// Returns up to `limit` borrowed movie IDs matching `query`.
+    pub fn matching_movie_ids(&self, query: &str, limit: usize) -> Vec<&str> {
+        top_k_matching_entry_ids(&self.engine_catalog.movies, query, limit)
     }
 }
 
@@ -359,6 +533,10 @@ pub struct GlobalSearchHit {
     pub preview: String,
 }
 
+/// Request message emitted when a UI control asks to open the full Project Settings panel.
+#[derive(Message, Clone, Debug, Default)]
+pub struct OpenProjectSettingsRequest;
+
 #[derive(Resource)]
 pub struct EditorProject {
     /// Runtime assets directory (`<workspace>/project/` for Workspace projects, or `<dir>` for legacy projects).
@@ -413,6 +591,8 @@ pub struct EditorProject {
     pub unread_errors: usize,
     pub unread_warnings: usize,
     pub log_window_open: bool,
+    pub show_project_settings: bool,
+    pub async_busy: bool,
     pub bottom_drawer_tab: BottomDrawerTab,
     pub started_at: Instant,
     pub revision: u64,
@@ -632,6 +812,8 @@ impl EditorProject {
             unread_errors: 0,
             unread_warnings: 0,
             log_window_open: false,
+            show_project_settings: false,
+            async_busy: false,
             bottom_drawer_tab: BottomDrawerTab::Problems,
             started_at,
             revision: 1,
@@ -776,6 +958,8 @@ impl EditorProject {
             unread_errors: 0,
             unread_warnings: 0,
             log_window_open: false,
+            show_project_settings: false,
+            async_busy: false,
             bottom_drawer_tab: BottomDrawerTab::Problems,
             started_at,
             revision: 1,
@@ -2033,6 +2217,89 @@ impl EditorProject {
         path
     }
 
+    /// Creates a new script at an arbitrary validated project-relative path (including nested
+    /// subfolders such as `scripts/act1/ch01/ep01.hks`, `scripts/common/helpers.hks`,
+    /// `ui/confirm_exit.hks`, `boot.hks`, or `route.hks`) purely in memory, updating `documents`,
+    /// `graph_cache`, `assets.ui_scripts`, and the Story Flow Graph.
+    pub fn create_script_named(
+        &mut self,
+        rel_path: &str,
+        initial_source: Option<String>,
+    ) -> Result<String, String> {
+        let rel = validate_new_script_rel_path(rel_path)?;
+        if self.documents.contains_key(&rel)
+            || self.documents.keys().any(|k| script_paths_match(k, &rel))
+        {
+            return Err(format!("`{rel}` already exists"));
+        }
+
+        let source = initial_source.unwrap_or_else(|| {
+            if rel.starts_with("ui/") {
+                "global fn view(close: Fn() -> Unit) -> UiNode {\n    canvas {\n        text(\"New Screen\")\n    }\n}\n"
+                    .to_string()
+            } else {
+                "// Created in Hiraku Editor.\n\"Narrator\": \"New scene.\"\n".to_string()
+            }
+        });
+
+        let folder_opt = nested_story_folder(&rel);
+        self.snapshot_existing_scope_positions(folder_opt.as_deref());
+        self.pending_deletes.remove(&rel);
+
+        let doc = ScriptDocument::from_source(rel.clone(), source, true);
+        let is_ui = doc.is_ui_script;
+        self.documents.insert(rel.clone(), doc);
+        self.refresh_script_cache(&rel);
+
+        if is_ui {
+            if !self.assets.ui_scripts.contains(&rel) {
+                self.assets.ui_scripts.push(rel.clone());
+                self.assets.ui_scripts.sort();
+                self.assets_revision = self.assets_revision.wrapping_add(1);
+            }
+        }
+
+        self.mark_draft_dirty();
+        self.rebuild_graph();
+        if !is_ui {
+            self.open_script(&rel);
+        }
+        self.log_info(format!("Created {rel} (unsaved)"));
+        self.bump_graph();
+        Ok(rel)
+    }
+
+    /// Creates a new subfolder at an arbitrary nested path (e.g. `act1/ch01`,
+    /// `scripts/act1/ch01`, or `ui/menus`) by initializing a starter script inside it in memory
+    /// so the subfolder immediately appears in `documents`, `graph_cache`, Story Graph, and
+    /// `assets.ui_scripts` (when under `ui/`). Returns the created starter script path.
+    pub fn create_subfolder(&mut self, rel_folder: &str) -> Result<String, String> {
+        let folder = normalize_target_folder_path(rel_folder)?;
+        let is_ui_folder = folder == "ui" || folder.starts_with("ui/");
+        let stem_prefix = if is_ui_folder { "screen" } else { "scene" };
+        let mut idx = 1usize;
+        let script_path = loop {
+            let candidate = format!("{folder}/{stem_prefix}_{idx}.hks");
+            if !self.documents.contains_key(&candidate)
+                && !self.documents.keys().any(|k| script_paths_match(k, &candidate))
+            {
+                break candidate;
+            }
+            idx += 1;
+        };
+        let starter_source = if is_ui_folder {
+            Some(
+                "global fn view(close: Fn() -> Unit) -> UiNode {\n    canvas {\n        text(\"New Screen\")\n    }\n}\n"
+                    .to_string(),
+            )
+        } else {
+            Some(format!(
+                "// New scene created in Hiraku Editor.\n\"Narrator\": \"Scene {idx} begins.\"\n"
+            ))
+        };
+        self.create_script_named(&script_path, starter_source)
+    }
+
     pub fn create_new_folder_script(&mut self) {
         self.create_new_folder_script_at(None);
     }
@@ -2060,6 +2327,10 @@ impl EditorProject {
             return false;
         }
         self.graph_cache.remove(path);
+        if let Some(pos) = self.assets.ui_scripts.iter().position(|p| p == path) {
+            self.assets.ui_scripts.remove(pos);
+            self.assets_revision = self.assets_revision.wrapping_add(1);
+        }
         // Defer disk deletion until explicit Save; only record if the file actually exists in `project/`.
         if self.root.join(path).is_file() {
             self.pending_deletes.insert(path.to_string());
@@ -2395,6 +2666,62 @@ impl EditorProject {
         assets.ui_scripts.sort();
         assets.refresh_engine_catalog_with_overlay(&self.root, &self.psd_overlay);
         self.assets = assets;
+        self.assets_revision = self.assets_revision.wrapping_add(1);
+    }
+
+    /// Incrementally updates a single `.char.hson` character entry inside `self.assets`
+    /// without re-walking the entire project asset tree on disk.
+    pub fn refresh_single_character(&mut self, rel_path: &str) {
+        let rel = rel_path
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_string();
+        if rel.is_empty() {
+            return;
+        }
+        let full = self.root.join(&rel);
+        let source_opt = fs::read_to_string(&full).ok();
+        if let Some(source) = source_opt {
+            if !self.assets.characters.iter().any(|p| p == &rel) {
+                self.assets.characters.push(rel.clone());
+                self.assets.characters.sort();
+            }
+            if let Ok(doc) = super::character_doc::CharacterDocument::parse(&source) {
+                let char_id = doc.name.trim().to_string();
+                if !char_id.is_empty() {
+                    let poses: Vec<String> = doc
+                        .expressions
+                        .keys()
+                        .filter(|name| !name.starts_with("__"))
+                        .cloned()
+                        .collect();
+                    let entry = hiraku_engine::authoring::ProjectCharacterEntry {
+                        id: char_id.clone(),
+                        display_name: char_id.clone(),
+                        poses,
+                    };
+                    if let Some(existing) = self
+                        .assets
+                        .engine_catalog
+                        .characters
+                        .iter_mut()
+                        .find(|c| c.id == char_id)
+                    {
+                        *existing = entry;
+                    } else {
+                        self.assets.engine_catalog.characters.push(entry);
+                        self.assets
+                            .engine_catalog
+                            .characters
+                            .sort_by(|a, b| a.id.cmp(&b.id));
+                    }
+                    self.assets.character_id_set.insert(char_id);
+                }
+            }
+        } else {
+            self.assets.characters.retain(|p| p != &rel);
+        }
         self.assets_revision = self.assets_revision.wrapping_add(1);
     }
 
@@ -3229,8 +3556,10 @@ impl EditorProject {
         })
     }
 
-    /// Safely renames a script purely in memory and automatically rewrites all
-    /// `story.goto(...)` / `story.call(...)` references across the entire project.
+    /// Safely renames (or moves to a multi-level path) a script purely in memory, updates
+    /// `assets.ui_scripts` for UI scripts, and automatically rewrites all `story.goto(...)`,
+    /// `story.call(...)`, and `@module` references (`@scripts.<old>`, `@ui.<old>`, etc.) across
+    /// the entire project.
     pub fn rename_script(&mut self, old_path: &str, raw_new_name: &str) -> Result<String, String> {
         if old_path == self.startup_script {
             return Err("Cannot rename startup script".to_string());
@@ -3238,28 +3567,24 @@ impl EditorProject {
         if !self.documents.contains_key(old_path) {
             return Err(format!("Script `{old_path}` does not exist"));
         }
-        let stem = raw_new_name
-            .trim()
-            .trim_end_matches(".hks")
-            .trim_matches('/');
-        let norm_stem = hiraku_script::project::normalize_module_segment(stem);
-        if !hiraku_script::project::is_valid_module_segment(&norm_stem)
-            || hiraku_script::project::RESERVED_MODULE_SEGMENTS.contains(&norm_stem.as_str())
-            || (Path::new(old_path).parent().is_none_or(|p| p.as_os_str().is_empty())
-                && norm_stem == "intrinsics")
-        {
-            return Err(format!(
-                "Invalid script name `{stem}` (must be a valid identifier and not reserved: root, super, self, id)"
-            ));
-        }
-        let parent = Path::new(old_path)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let new_path = if parent.is_empty() {
-            format!("{stem}.hks")
+        let cleaned = raw_new_name.trim().replace('\\', "/");
+        let new_path = if cleaned.contains('/') {
+            validate_new_script_rel_path(&cleaned)?
         } else {
-            format!("{parent}/{stem}.hks")
+            let stem = cleaned.trim_end_matches(".hks").trim_matches('/');
+            let is_top_level = Path::new(old_path)
+                .parent()
+                .is_none_or(|p| p.as_os_str().is_empty());
+            validate_module_segment(stem, is_top_level)?;
+            let parent = Path::new(old_path)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if parent.is_empty() {
+                format!("{stem}.hks")
+            } else {
+                format!("{parent}/{stem}.hks")
+            }
         };
         if new_path == old_path {
             return Ok(new_path);
@@ -3268,7 +3593,8 @@ impl EditorProject {
             return Err(format!("`{new_path}` already exists"));
         }
 
-        let updated_refs = self.rename_script_inner(old_path, &new_path);
+        let updated_refs =
+            self.rename_scripts_batch(&[(old_path.to_string(), new_path.clone())]);
         self.mark_draft_dirty();
         self.rebuild_graph();
         self.log_info(format!(
@@ -3280,27 +3606,71 @@ impl EditorProject {
         Ok(new_path)
     }
 
-    /// Safely renames a route folder (`scripts/<old>/` -> `scripts/<new>/`) purely in memory
-    /// and rewrites all cross-script `story.goto`/`story.call` references.
+    /// Safely renames a folder (including multi-level subfolders like `act1/ch01` -> `act1/ch02`,
+    /// `scripts/act1/ch01` -> `scripts/act2/ch01`, or `ui/menus` -> `ui/dialogs`) purely in memory,
+    /// updates `assets.ui_scripts`, and rewrites all `story.goto`, `story.call`, and `@module`
+    /// references across the project.
     pub fn rename_folder(
         &mut self,
         old_folder: &str,
         raw_new_folder: &str,
     ) -> Result<usize, String> {
-        let new_folder = raw_new_folder.trim().trim_matches('/');
-        let norm_folder = hiraku_script::project::normalize_module_segment(new_folder);
-        if !hiraku_script::project::is_valid_module_segment(&norm_folder)
-            || hiraku_script::project::RESERVED_MODULE_SEGMENTS.contains(&norm_folder.as_str())
-        {
-            return Err(format!(
-                "Invalid folder name `{new_folder}` (must be a valid identifier and not reserved: root, super, self, id)"
-            ));
+        let old_clean = old_folder
+            .trim()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_string();
+        if old_clean.is_empty() {
+            return Err("Old folder name cannot be empty".to_string());
         }
-        if new_folder == old_folder {
+        let new_clean = raw_new_folder
+            .trim()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_string();
+        if new_clean.is_empty() {
+            return Err("Invalid folder name `` (cannot be empty)".to_string());
+        }
+        validate_folder_segments(&new_clean)?;
+
+        // Determine canonical project-relative folder prefixes for both old and new paths.
+        let (old_rel_dir, new_rel_dir) = if old_clean.starts_with("scripts/") {
+            let new_dir = if new_clean.starts_with("scripts/") || new_clean.starts_with("ui/") {
+                new_clean.clone()
+            } else {
+                format!("scripts/{new_clean}")
+            };
+            (old_clean.clone(), new_dir)
+        } else if old_clean.starts_with("ui/") {
+            let new_dir = if new_clean.starts_with("ui/") || new_clean.starts_with("scripts/") {
+                new_clean.clone()
+            } else {
+                format!("ui/{new_clean}")
+            };
+            (old_clean.clone(), new_dir)
+        } else {
+            let scripts_pref = format!("scripts/{old_clean}/");
+            let has_under_scripts = self.documents.keys().any(|k| k.starts_with(&scripts_pref));
+            let direct_pref = format!("{old_clean}/");
+            let has_direct = self.documents.keys().any(|k| k.starts_with(&direct_pref));
+            if has_under_scripts || !has_direct {
+                let new_dir = if new_clean.starts_with("scripts/") || new_clean.starts_with("ui/") {
+                    new_clean.clone()
+                } else {
+                    format!("scripts/{new_clean}")
+                };
+                (format!("scripts/{old_clean}"), new_dir)
+            } else {
+                (old_clean.clone(), new_clean.clone())
+            }
+        };
+
+        if old_rel_dir == new_rel_dir {
             return Ok(0);
         }
-        let old_prefix = format!("scripts/{old_folder}/");
-        let new_prefix = format!("scripts/{new_folder}/");
+
+        let old_prefix = format!("{old_rel_dir}/");
+        let new_prefix = format!("{new_rel_dir}/");
         let pairs: Vec<(String, String)> = self
             .documents
             .keys()
@@ -3313,107 +3683,204 @@ impl EditorProject {
         if pairs.is_empty() {
             return Err(format!("Folder `{old_folder}` has no scripts"));
         }
+        let moving_from: HashSet<&str> = pairs.iter().map(|(o, _)| o.as_str()).collect();
         for (_, new_p) in &pairs {
-            if self.documents.contains_key(new_p) {
+            if self.documents.contains_key(new_p) && !moving_from.contains(new_p.as_str()) {
                 return Err(format!("Target `{new_p}` already exists"));
             }
         }
 
-        let mut total_refs = 0usize;
-        for (old_p, new_p) in &pairs {
-            total_refs += self.rename_script_inner(old_p, new_p);
-        }
-        let old_folder_id = format!("folder:{old_folder}");
-        let new_folder_id = format!("folder:{new_folder}");
-        if let Some(pos) = self.node_positions.remove(&old_folder_id) {
-            self.node_positions.insert(new_folder_id.clone(), pos);
-        }
+        let total_refs = self.rename_scripts_batch(&pairs);
+
+        // Migrate folder node positions, nested folder scopes, and selection.
+        let old_story_folder = old_rel_dir
+            .strip_prefix("scripts/")
+            .unwrap_or(&old_rel_dir)
+            .to_string();
+        let new_story_folder = new_rel_dir
+            .strip_prefix("scripts/")
+            .unwrap_or(&new_rel_dir)
+            .to_string();
+        let remap_folder_name = |name: &str| -> Option<String> {
+            if name == old_story_folder {
+                Some(new_story_folder.clone())
+            } else if let Some(rest) = name.strip_prefix(&format!("{old_story_folder}/")) {
+                Some(format!("{new_story_folder}/{rest}"))
+            } else {
+                None
+            }
+        };
+
+        let remap_pos_map = |map: &mut BTreeMap<String, Vec2>| {
+            let to_move: Vec<(String, String)> = map
+                .keys()
+                .filter_map(|k| {
+                    let f = k.strip_prefix("folder:")?;
+                    let next_f = remap_folder_name(f)?;
+                    Some((k.clone(), format!("folder:{next_f}")))
+                })
+                .collect();
+            for (old_k, new_k) in to_move {
+                if let Some(pos) = map.remove(&old_k) {
+                    map.insert(new_k, pos);
+                }
+            }
+        };
+        remap_pos_map(&mut self.node_positions);
         for map in self.scoped_positions.values_mut() {
-            if let Some(pos) = map.remove(&old_folder_id) {
-                map.insert(new_folder_id.clone(), pos);
+            remap_pos_map(map);
+        }
+        let scope_keys_to_move: Vec<(String, String)> = self
+            .scoped_positions
+            .keys()
+            .filter_map(|k| {
+                let f = k.strip_prefix("folder:")?;
+                let next_f = remap_folder_name(f)?;
+                Some((k.clone(), format!("folder:{next_f}")))
+            })
+            .collect();
+        for (old_k, new_k) in scope_keys_to_move {
+            if let Some(scope_map) = self.scoped_positions.remove(&old_k) {
+                self.scoped_positions.insert(new_k, scope_map);
             }
         }
-        if let Some(folder_scope_map) = self.scoped_positions.remove(&old_folder_id) {
-            self.scoped_positions.insert(new_folder_id.clone(), folder_scope_map);
+        if let GraphScope::Folder(f) = &self.graph_scope
+            && let Some(next_f) = remap_folder_name(f)
+        {
+            self.graph_scope = GraphScope::Folder(next_f);
         }
-        if matches!(&self.graph_scope, GraphScope::Folder(f) if f == old_folder) {
-            self.graph_scope = GraphScope::Folder(new_folder.to_string());
+        if let Some(sel) = self.selected_graph_node.as_deref()
+            && let Some(f) = sel.strip_prefix("folder:")
+            && let Some(next_f) = remap_folder_name(f)
+        {
+            self.selected_graph_node = Some(format!("folder:{next_f}"));
         }
-        if self.selected_graph_node.as_deref() == Some(old_folder_id.as_str()) {
-            self.selected_graph_node = Some(new_folder_id);
-        }
+
         self.metadata_dirty = true;
         self.session_dirty = true;
         self.mark_draft_dirty();
         self.rebuild_graph();
         self.log_info(format!(
-            "Renamed folder `{old_folder}` -> `{new_folder}` ({} script(s), {total_refs} ref(s) updated, unsaved)",
+            "Renamed folder `{old_story_folder}` -> `{new_story_folder}` ({} script(s), {total_refs} ref(s) updated, unsaved)",
             pairs.len()
         ));
         self.bump_graph();
         Ok(pairs.len())
     }
 
-    fn rename_script_inner(&mut self, old_path: &str, new_path: &str) -> usize {
-        let Some(mut doc) = self.documents.remove(old_path) else {
+    fn rename_scripts_batch(&mut self, pairs: &[(String, String)]) -> usize {
+        if pairs.is_empty() {
             return 0;
-        };
-        self.graph_cache.remove(old_path);
-        if self.root.join(old_path).is_file() {
-            self.pending_deletes.insert(old_path.to_string());
         }
-        self.pending_deletes.remove(new_path);
+        let old_doc_paths: Vec<String> = self.documents.keys().cloned().collect();
+        let mut new_to_old: BTreeMap<String, String> = BTreeMap::new();
+        let mut moved_docs: Vec<(String, ScriptDocument)> = Vec::with_capacity(pairs.len());
+        let mut ui_list_changed = false;
 
-        doc.path = new_path.to_string();
-        doc.dirty = true;
-        self.documents.insert(new_path.to_string(), doc);
-        self.refresh_script_cache(new_path);
+        for (old_path, new_path) in pairs {
+            let Some(mut doc) = self.documents.remove(old_path) else {
+                continue;
+            };
+            self.graph_cache.remove(old_path);
+            if self.root.join(old_path).is_file() {
+                self.pending_deletes.insert(old_path.clone());
+            }
+            doc.path = new_path.clone();
+            doc.dirty = true;
+            new_to_old.insert(new_path.clone(), old_path.clone());
+            moved_docs.push((new_path.clone(), doc));
+        }
 
-        // Migrate tabs, scope, selection, and saved node positions.
-        for tab in &mut self.open_tabs {
-            if tab == old_path {
-                *tab = new_path.to_string();
+        for (new_path, doc) in moved_docs {
+            let is_ui = doc.is_ui_script;
+            let old_path = new_to_old
+                .get(&new_path)
+                .cloned()
+                .unwrap_or_else(|| new_path.clone());
+            self.pending_deletes.remove(&new_path);
+            self.documents.insert(new_path.clone(), doc);
+            self.refresh_script_cache(&new_path);
+
+            // Sync `assets.ui_scripts` when a UI script is renamed/moved.
+            if let Some(pos) = self.assets.ui_scripts.iter().position(|p| p == &old_path) {
+                if is_ui {
+                    self.assets.ui_scripts[pos] = new_path.clone();
+                } else {
+                    self.assets.ui_scripts.remove(pos);
+                }
+                ui_list_changed = true;
+            } else if is_ui {
+                self.assets.ui_scripts.push(new_path.clone());
+                ui_list_changed = true;
+            }
+
+            // Migrate tabs, scope, selection, and saved node positions.
+            for tab in &mut self.open_tabs {
+                if tab == &old_path {
+                    *tab = new_path.clone();
+                }
+            }
+            if self.active_tab.as_deref() == Some(old_path.as_str()) {
+                self.active_tab = Some(new_path.clone());
+            }
+            if matches!(&self.graph_scope, GraphScope::Script(p) if p == &old_path) {
+                self.graph_scope = GraphScope::Script(new_path.clone());
+            }
+            let old_id = format!("script:{old_path}");
+            let new_id = format!("script:{new_path}");
+            if let Some(pos) = self.node_positions.remove(&old_id) {
+                self.node_positions.insert(new_id.clone(), pos);
+            }
+            for scope_map in self.scoped_positions.values_mut() {
+                if let Some(pos) = scope_map.remove(&old_id) {
+                    scope_map.insert(new_id.clone(), pos);
+                }
+            }
+            if let Some(cfg_pos) = self.scoped_positions.remove(&old_id) {
+                self.scoped_positions.insert(new_id.clone(), cfg_pos);
+            }
+            if self.selected_graph_node.as_deref() == Some(old_id.as_str()) {
+                self.selected_graph_node = Some(new_id);
+            } else if self.selected_graph_node.as_deref() == Some(old_path.as_str()) {
+                self.selected_graph_node = Some(new_path.clone());
             }
         }
-        if self.active_tab.as_deref() == Some(old_path) {
-            self.active_tab = Some(new_path.to_string());
+
+        if ui_list_changed {
+            self.assets.ui_scripts.sort();
+            self.assets.ui_scripts.dedup();
+            self.assets_revision = self.assets_revision.wrapping_add(1);
         }
-        if matches!(&self.graph_scope, GraphScope::Script(p) if p == old_path) {
-            self.graph_scope = GraphScope::Script(new_path.to_string());
-        }
-        let old_id = format!("script:{old_path}");
-        let new_id = format!("script:{new_path}");
-        if let Some(pos) = self.node_positions.remove(&old_id) {
-            self.node_positions.insert(new_id.clone(), pos);
-        }
-        for scope_map in self.scoped_positions.values_mut() {
-            if let Some(pos) = scope_map.remove(&old_id) {
-                scope_map.insert(new_id.clone(), pos);
-            }
-        }
-        if let Some(cfg_pos) = self.scoped_positions.remove(&old_id) {
-            self.scoped_positions.insert(new_id.clone(), cfg_pos);
-        }
-        if self.selected_graph_node.as_deref() == Some(old_id.as_str()) {
-            self.selected_graph_node = Some(new_id);
-        } else if self.selected_graph_node.as_deref() == Some(old_path) {
-            self.selected_graph_node = Some(new_path.to_string());
-        }
+
         self.metadata_dirty = true;
         self.session_dirty = true;
 
-        // Rewrite all `story.goto(...)` and `story.call(...)` references across the project.
+        // Rewrite all `story.goto(...)`, `story.call(...)`, and `@module` references across
+        // every document in the project.
         let candidate_paths: Vec<String> = self
             .documents
             .iter()
-            .filter(|(_, d)| d.source.contains("story.goto") || d.source.contains("story.call"))
+            .filter(|(_, d)| {
+                d.source.contains('@')
+                    || d.source.contains("story.goto")
+                    || d.source.contains("story.call")
+            })
             .map(|(p, _)| p.clone())
             .collect();
         let mut updated_refs = 0usize;
-        for src_path in candidate_paths {
-            let new_source_opt = self.documents.get(&src_path).and_then(|d| {
-                let (rewritten, count) =
-                    rewrite_script_nav_targets(&src_path, &d.source, old_path, new_path);
+        for new_src_path in candidate_paths {
+            let old_src_path = new_to_old
+                .get(&new_src_path)
+                .map(String::as_str)
+                .unwrap_or(new_src_path.as_str());
+            let new_source_opt = self.documents.get(&new_src_path).and_then(|d| {
+                let (rewritten, count) = rewrite_script_module_refs(
+                    old_src_path,
+                    &new_src_path,
+                    &d.source,
+                    pairs,
+                    &old_doc_paths,
+                );
                 if count > 0 {
                     Some((rewritten, count))
                 } else {
@@ -3421,10 +3888,10 @@ impl EditorProject {
                 }
             });
             if let Some((rewritten, count)) = new_source_opt {
-                if let Some(d) = self.documents.get_mut(&src_path) {
+                if let Some(d) = self.documents.get_mut(&new_src_path) {
                     d.apply_new_source(rewritten);
                 }
-                self.refresh_script_cache(&src_path);
+                self.refresh_script_cache(&new_src_path);
                 updated_refs += count;
             }
         }
@@ -3504,78 +3971,249 @@ impl EditorProject {
     }
 }
 
-fn rewrite_script_nav_targets(
-    src_path: &str,
+fn validate_module_segment(seg: &str, is_top_level: bool) -> Result<(), String> {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return Err(format!("Invalid path segment `{seg}`"));
+    }
+    let norm = hiraku_script::project::normalize_module_segment(seg);
+    if !hiraku_script::project::is_valid_module_segment(&norm)
+        || hiraku_script::project::RESERVED_MODULE_SEGMENTS.contains(&norm.as_str())
+        || (is_top_level && norm == "intrinsics")
+    {
+        return Err(format!(
+            "Invalid name `{seg}` (must be a valid identifier and not reserved: root, super, self, id)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_folder_segments(folder: &str) -> Result<(), String> {
+    let segs: Vec<&str> = folder.split('/').collect();
+    if segs.is_empty() || segs.iter().any(|s| s.is_empty()) {
+        return Err(format!("Invalid folder path `{folder}`"));
+    }
+    for (idx, seg) in segs.iter().enumerate() {
+        validate_module_segment(seg, idx == 0)?;
+    }
+    Ok(())
+}
+
+fn validate_new_script_rel_path(raw: &str) -> Result<String, String> {
+    let normalized = raw
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string();
+    if normalized.is_empty() || normalized.ends_with('/') {
+        return Err(format!("Invalid script path `{raw}`"));
+    }
+    let no_ext = normalized.strip_suffix(".hks").unwrap_or(&normalized);
+    let segs: Vec<&str> = no_ext.split('/').collect();
+    if segs.is_empty() || segs.iter().any(|s| s.is_empty()) {
+        return Err(format!("Invalid script path `{raw}`"));
+    }
+    for (idx, seg) in segs.iter().enumerate() {
+        validate_module_segment(seg, idx == 0 && segs.len() == 1)?;
+    }
+    Ok(format!("{}.hks", segs.join("/")))
+}
+
+fn normalize_target_folder_path(raw: &str) -> Result<String, String> {
+    let clean = raw
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_matches('/')
+        .to_string();
+    if clean.is_empty() {
+        return Err("Folder path cannot be empty".to_string());
+    }
+    validate_folder_segments(&clean)?;
+    if clean == "scripts" || clean == "ui" || clean.starts_with("scripts/") || clean.starts_with("ui/") {
+        Ok(clean)
+    } else {
+        Ok(format!("scripts/{clean}"))
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn rewrite_script_module_refs(
+    old_src_path: &str,
+    new_src_path: &str,
     source: &str,
-    old_target: &str,
-    new_target: &str,
+    rename_pairs: &[(String, String)],
+    old_doc_paths: &[String],
 ) -> (String, usize) {
     let mut out = String::with_capacity(source.len() + 32);
-    let mut cursor = 0usize;
-    let mut count = 0usize;
     let bytes = source.as_bytes();
-    while cursor < bytes.len() {
-        let rest = &source[cursor..];
-        let next_goto = rest.find("story.goto");
-        let next_call = rest.find("story.call");
-        let rel_hit = match (next_goto, next_call) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        let Some(off) = rel_hit else {
-            out.push_str(rest);
-            break;
-        };
-        let call_pos = cursor + off;
-        let after_fn = call_pos + 10; // len("story.goto") == len("story.call") == 10
-        out.push_str(&source[cursor..after_fn]);
-        cursor = after_fn;
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut count = 0usize;
+    let src_dir_changed = Path::new(old_src_path).parent() != Path::new(new_src_path).parent();
 
-        // Parse optional whitespace, `(`, optional whitespace, `"<literal>"`.
-        let tail = &source[cursor..];
-        let ws1 = tail.len() - tail.trim_start().len();
-        let tail_after_ws1 = &tail[ws1..];
-        if let Some(after_paren) = tail_after_ws1.strip_prefix('(') {
-            let ws2 = after_paren.len() - after_paren.trim_start().len();
-            let after_ws2 = &after_paren[ws2..];
-            if after_ws2.starts_with('@') {
-                let end_at = after_ws2
-                    .bytes()
-                    .enumerate()
-                    .skip(1)
-                    .find(|(_, b)| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.'))
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(after_ws2.len());
-                let lit = &after_ws2[..end_at];
-                if script_paths_match(&resolve_relative_script(src_path, lit), old_target) {
-                    let replacement =
-                        EditorProject::format_relative_script_target(src_path, new_target);
-                    let lit_start_in_tail = ws1 + 1 + ws2;
-                    let lit_end_in_tail = lit_start_in_tail + end_at;
-                    out.push_str(&tail[..lit_start_in_tail]);
-                    out.push_str(&replacement);
-                    cursor += lit_end_in_tail;
-                    count += 1;
+    while i < len {
+        // Skip line comments `// ...`
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        // Skip block comments `/* ... */`
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        // Skip string literals `"..."` respecting `\` escapes
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
                     continue;
                 }
-            } else if let Some(after_quote) = after_ws2.strip_prefix('"')
-                && let Some(end_q) = after_quote.find('"')
-            {
-                let lit = &after_quote[..end_q];
-                if script_paths_match(&resolve_relative_script(src_path, lit), old_target) {
-                    let replacement =
-                        EditorProject::format_relative_script_target(src_path, new_target);
-                    let quote_start_in_tail = ws1 + 1 + ws2;
-                    let quote_end_in_tail = quote_start_in_tail + 1 + end_q + 1;
-                    out.push_str(&tail[..quote_start_in_tail]);
-                    out.push_str(&replacement);
-                    cursor += quote_end_in_tail;
-                    count += 1;
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+
+        // Legacy quoted `story.goto("...")` / `story.call("...")` targets
+        let rest = &source[i..];
+        let is_nav_call = (rest.starts_with("story.goto") || rest.starts_with("story.call"))
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && (i + 10 >= len || !is_ident_byte(bytes[i + 10]));
+        if is_nav_call {
+            let after_fn = i + 10;
+            let tail = &source[after_fn..];
+            let ws1 = tail.len() - tail.trim_start().len();
+            let tail_after_ws1 = &tail[ws1..];
+            if let Some(after_paren) = tail_after_ws1.strip_prefix('(') {
+                let ws2 = after_paren.len() - after_paren.trim_start().len();
+                let after_ws2 = &after_paren[ws2..];
+                if let Some(after_quote) = after_ws2.strip_prefix('"')
+                    && let Some(end_q) = after_quote.find('"')
+                {
+                    let lit = &after_quote[..end_q];
+                    let resolved = resolve_relative_script(old_src_path, lit);
+                    if let Some((_, new_target)) = rename_pairs
+                        .iter()
+                        .find(|(old_t, _)| script_paths_match(&resolved, old_t))
+                    {
+                        let replacement =
+                            EditorProject::format_relative_script_target(new_src_path, new_target);
+                        let quote_start_in_tail = ws1 + 1 + ws2;
+                        let quote_end_in_tail = quote_start_in_tail + 1 + end_q + 1;
+                        out.push_str(&source[i..after_fn]);
+                        out.push_str(&tail[..quote_start_in_tail]);
+                        out.push_str(&replacement);
+                        i = after_fn + quote_end_in_tail;
+                        count += 1;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&source[i..after_fn]);
+            i = after_fn;
+            continue;
+        }
+
+        // `@module` references anywhere in code (`@scripts.foo`, `@ui.bar.view`, `@root.x`, `@super.y`, `@local`)
+        if bytes[i] == b'@' && (i == 0 || !is_ident_byte(bytes[i - 1])) {
+            let start = i;
+            let mut end = i + 1;
+            while end < len && (is_ident_byte(bytes[end]) || bytes[end] == b'.') {
+                end += 1;
+            }
+            // Do not consume trailing dots not followed by an identifier segment.
+            while end > start + 1 && bytes[end - 1] == b'.' {
+                end -= 1;
+            }
+            let raw_chain = &source[start..end];
+            let body = &raw_chain[1..];
+            let segments: Vec<&str> = body.split('.').collect();
+            if !body.is_empty() && segments.iter().all(|s| !s.is_empty()) {
+                let min_prefix = if matches!(segments[0], "root" | "super") {
+                    2
+                } else {
+                    1
+                };
+                let mut matched = false;
+                if segments.len() >= min_prefix {
+                    for prefix_len in (min_prefix..=segments.len()).rev() {
+                        let cand = format!("@{}", segments[..prefix_len].join("."));
+                        let resolved_old = resolve_relative_script(old_src_path, &cand);
+                        let mapped_target = rename_pairs
+                            .iter()
+                            .find(|(old_t, _)| script_paths_match(&resolved_old, old_t))
+                            .map(|(_, new_t)| new_t.as_str());
+                        let target_to_format = if let Some(new_t) = mapped_target {
+                            Some(new_t)
+                        } else if src_dir_changed {
+                            old_doc_paths
+                                .iter()
+                                .find(|p| script_paths_match(&resolved_old, p))
+                                .filter(|actual| {
+                                    let resolved_new =
+                                        resolve_relative_script(new_src_path, &cand);
+                                    !script_paths_match(&resolved_new, actual)
+                                })
+                                .map(String::as_str)
+                        } else {
+                            None
+                        };
+                        if let Some(target_path) = target_to_format {
+                            let mut replacement = EditorProject::format_relative_script_target(
+                                new_src_path,
+                                target_path,
+                            );
+                            for suffix_seg in &segments[prefix_len..] {
+                                replacement.push('.');
+                                replacement.push_str(suffix_seg);
+                            }
+                            if replacement != raw_chain {
+                                out.push_str(&replacement);
+                                count += 1;
+                            } else {
+                                out.push_str(raw_chain);
+                            }
+                            i = end;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if matched {
                     continue;
                 }
             }
+            out.push('@');
+            i += 1;
+            continue;
         }
+
+        // Copy UTF-8 char safely.
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     (out, count)
 }
@@ -4760,5 +5398,323 @@ mod tests {
             doc.commands[len_before_choice].kind,
             crate::model::CommandKind::Choice
         );
+    }
+
+    #[test]
+    fn nested_script_creation_multilevel_rename_and_module_rewriting() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_editor_nested_rename_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let ws = super::super::workspace::scaffold_new_project(&tmp, "NestedTest", (1920, 1080))
+            .expect("scaffold");
+        let mut project = EditorProject::load_directory(&ws);
+
+        // Create nested story, helper, UI, and root scripts via `create_script_named`.
+        let ep1 = project
+            .create_script_named(
+                "scripts/act1/ch01/ep01.hks",
+                Some("// Episode 1\nlet h = @root.scripts.common.helpers\n\"Narrator\": \"Hello\"\nstory.goto(@ep02)\n".into()),
+            )
+            .expect("create nested ep01");
+        assert_eq!(ep1, "scripts/act1/ch01/ep01.hks");
+        assert!(project.documents.contains_key(&ep1));
+        assert!(project.graph_cache.contains_key(&ep1));
+
+        let ep2 = project
+            .create_script_named("scripts/act1/ch01/ep02.hks", None)
+            .expect("create nested ep02");
+        assert_eq!(ep2, "scripts/act1/ch01/ep02.hks");
+
+        let helpers = project
+            .create_script_named(
+                "scripts/common/helpers.hks",
+                Some("global fn greet() -> String { \"hi\" }\n".into()),
+            )
+            .expect("create helpers");
+        assert_eq!(helpers, "scripts/common/helpers.hks");
+
+        let confirm_ui = project
+            .create_script_named("ui/confirm_exit.hks", None)
+            .expect("create ui screen");
+        assert_eq!(confirm_ui, "ui/confirm_exit.hks");
+        assert!(project.documents[&confirm_ui].is_ui_script);
+        assert!(project.assets.ui_scripts.contains(&confirm_ui));
+
+        let boot = project
+            .create_script_named("boot.hks", None)
+            .expect("create root boot");
+        assert_eq!(boot, "boot.hks");
+        let route = project
+            .create_script_named("route.hks", None)
+            .expect("create root route");
+        assert_eq!(route, "route.hks");
+
+        // Reject duplicates and invalid/reserved segments.
+        assert!(project.create_script_named("scripts/act1/ch01/ep01.hks", None).is_err());
+        assert!(project.create_script_named("../escape.hks", None).is_err());
+        assert!(project.create_script_named("scripts/root/bad.hks", None).is_err());
+        assert!(project.create_script_named("intrinsics.hks", None).is_err());
+
+        // `create_subfolder` creates nested story and UI subfolders cleanly.
+        let sub_story = project
+            .create_subfolder("act2/ch01")
+            .expect("create nested story subfolder");
+        assert_eq!(sub_story, "scripts/act2/ch01/scene_1.hks");
+        assert!(project.documents.contains_key(&sub_story));
+        assert!(project.graph_cache.contains_key(&sub_story));
+
+        let sub_ui = project
+            .create_subfolder("ui/dialogs")
+            .expect("create nested ui subfolder");
+        assert_eq!(sub_ui, "ui/dialogs/screen_1.hks");
+        assert!(project.assets.ui_scripts.contains(&sub_ui));
+
+        // Add `@module` references (plus string/comment decoys) in `startup.hks`.
+        project.update_raw_source(
+            "startup.hks",
+            "// Keep comment @scripts.common.helpers untouched\n\
+             let helper_mod = @scripts.common.helpers\n\
+             let label = \"email@scripts.common.helpers\"\n\
+             ui.set(.confirm, @ui.confirm_exit.view)\n\
+             ui.set(.modal, @ui.dialogs.screen_1.view)\n\
+             story.goto(@scripts.act1.ch01.ep01)\n"
+                .into(),
+        );
+
+        // Rename UI script -> updates `assets.ui_scripts` and `@ui.<old>.view`.
+        let renamed_ui = project
+            .rename_script("ui/confirm_exit.hks", "confirm_quit")
+            .expect("rename ui script");
+        assert_eq!(renamed_ui, "ui/confirm_quit.hks");
+        assert!(project.assets.ui_scripts.contains(&renamed_ui));
+        assert!(!project.assets.ui_scripts.contains(&"ui/confirm_exit.hks".to_string()));
+        assert!(project.documents["startup.hks"].source.contains("@ui.confirm_quit.view"));
+
+        // Rename helper module -> rewrites `@scripts.common.helpers` & `@root.scripts.common.helpers`,
+        // leaving comments and string literals untouched.
+        let renamed_helpers = project
+            .rename_script("scripts/common/helpers.hks", "utils")
+            .expect("rename helper module");
+        assert_eq!(renamed_helpers, "scripts/common/utils.hks");
+        let startup_src = &project.documents["startup.hks"].source;
+        assert!(startup_src.contains("let helper_mod = @scripts.common.utils"));
+        assert!(startup_src.contains("// Keep comment @scripts.common.helpers untouched"));
+        assert!(startup_src.contains("\"email@scripts.common.helpers\""));
+        assert!(
+            project.documents["scripts/act1/ch01/ep01.hks"]
+                .source
+                .contains("@root.scripts.common.utils")
+        );
+
+        // Multi-level folder rename (`act1/ch01` -> `act1/ch02`) moves all nested scripts & rewrites refs.
+        let moved_count = project
+            .rename_folder("act1/ch01", "act1/ch02")
+            .expect("rename multi-level story folder");
+        assert_eq!(moved_count, 2);
+        assert!(project.documents.contains_key("scripts/act1/ch02/ep01.hks"));
+        assert!(project.documents.contains_key("scripts/act1/ch02/ep02.hks"));
+        assert!(!project.documents.contains_key("scripts/act1/ch01/ep01.hks"));
+        assert!(
+            project.documents["startup.hks"]
+                .source
+                .contains("story.goto(@scripts.act1.ch02.ep01)")
+        );
+        // Sibling relative ref inside moved folder stays valid `@ep02`.
+        assert!(
+            project.documents["scripts/act1/ch02/ep01.hks"]
+                .source
+                .contains("story.goto(@ep02)")
+        );
+
+        // Multi-level UI folder rename (`ui/dialogs` -> `ui/modals`) updates `assets.ui_scripts` & `@ui.*`.
+        let moved_ui = project
+            .rename_folder("ui/dialogs", "ui/modals")
+            .expect("rename ui folder");
+        assert_eq!(moved_ui, 1);
+        assert!(project.assets.ui_scripts.contains(&"ui/modals/screen_1.hks".to_string()));
+        assert!(!project.assets.ui_scripts.contains(&"ui/dialogs/screen_1.hks".to_string()));
+        assert!(
+            project.documents["startup.hks"]
+                .source
+                .contains("@ui.modals.screen_1.view")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn synthetic_scale_o1_catalog_lookup_single_char_refresh_and_fast_diagnostics() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_editor_scale_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let ws = super::super::workspace::scaffold_new_project(&tmp, "ScaleProject", (1920, 1080))
+            .expect("scaffold");
+        let assets_root = ws.join("project");
+
+        // 1. Author 2,000 texture IDs across 20 atlas descriptors (100 regions each).
+        let tex_dir = assets_root.join("textures/atlas_batch");
+        fs::create_dir_all(&tex_dir).unwrap();
+        fs::write(tex_dir.join("sheet.png"), b"").unwrap();
+        for sheet in 0..20usize {
+            let mut hson = String::from(".{\n    image: \"sheet.png\",\n    regions: .{\n");
+            for idx in 0..100usize {
+                let global_id = sheet * 100 + idx;
+                hson.push_str(&format!(
+                    "        \"bg/scene_{global_id:04}\": (0, 0, 1, 1),\n"
+                ));
+            }
+            hson.push_str("    },\n}\n");
+            fs::write(tex_dir.join(format!("sheet_{sheet:02}.texture.hson")), hson).unwrap();
+        }
+
+        // 2. Author 50 characters (`actor_00`..`actor_49`) referencing valid textures.
+        let char_dir = assets_root.join("characters");
+        fs::create_dir_all(&char_dir).unwrap();
+        for c in 0..50usize {
+            let tex_id = format!("bg/scene_{c:04}");
+            let content = format!(
+                ".{{\n    name: \"actor_{c:02}\",\n    slots: [\"body\"],\n    parts: .{{\n        \"base\": .{{ texture: \"{tex_id}\", slot: \"body\", offset: (0, 0), layer: 1 }},\n    }},\n    expressions: .{{\n        \"Default\": .{{ parts: [\"base\"] }},\n    }},\n    basis: [\"Default\"],\n}}\n"
+            );
+            fs::write(char_dir.join(format!("actor_{c:02}.char.hson")), content).unwrap();
+        }
+
+        // 3. Author 100 story scripts in nested folders referencing valid textures and characters.
+        for s in 0..100usize {
+            let act = s / 20 + 1;
+            let ch = (s % 20) / 10 + 1;
+            let ep = s % 10 + 1;
+            let dir = assets_root.join(format!("scripts/act{act}/ch{ch:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            let tex_id = format!("bg/scene_{:04}", (s * 17) % 2000);
+            let actor_id = format!("actor_{:02}", s % 50);
+            let script_src = format!(
+                "// Scale test script {s}\n\
+                 bg(\"{tex_id}\")\n\
+                 char(\"{actor_id}\").pose(\"Default\").show()\n\
+                 \"Narrator\": \"Line {s}\"\n"
+            );
+            fs::write(dir.join(format!("ep_{ep:02}.hks")), script_src).unwrap();
+        }
+
+        let mut project = EditorProject::load_directory(&ws);
+        assert!(project.documents.len() >= 100);
+        assert!(project.assets.engine_catalog.textures.len() >= 2000);
+        assert_eq!(project.assets.engine_catalog.characters.len(), 50);
+        assert_eq!(project.assets.texture_id_set.len(), project.assets.engine_catalog.textures.len());
+        assert_eq!(project.assets.character_id_set.len(), 50);
+
+        // Verify O(1) lookups across all 2,000 textures and 50 characters.
+        for id in 0..2000usize {
+            assert!(project.assets.has_texture_id(&format!("bg/scene_{id:04}")));
+        }
+        assert!(!project.assets.has_texture_id("bg/scene_9999"));
+        for c in 0..50usize {
+            assert!(project.assets.has_character_id(&format!("actor_{c:02}")));
+        }
+        assert!(!project.assets.has_character_id("actor_99"));
+        assert!(!project.assets.has_voice_id("vo/nonexistent"));
+        assert!(!project.assets.has_movie_id("mv/nonexistent"));
+
+        // Verify top-K borrowed candidate matchers (zero-allocation filtering + prefix priority).
+        let tex_top5 = project.assets.matching_texture_ids("bg/scene_199", 5);
+        assert_eq!(tex_top5.len(), 5);
+        assert!(tex_top5.iter().all(|id| id.starts_with("bg/scene_199")));
+        assert_eq!(project.assets.matching_texture_ids("", 8).len(), 8);
+        assert!(project.assets.matching_texture_ids("bg/scene_00", 0).is_empty());
+
+        let char_top3 = project.assets.matching_character_ids("actor_4", 3);
+        assert_eq!(char_top3.len(), 3);
+        assert!(char_top3.iter().all(|id| id.starts_with("actor_4")));
+
+        // Populate synthetic audio/movie catalog entries to verify audio/voice/movie helpers too.
+        project.assets.engine_catalog.music.push(
+            hiraku_engine::authoring::ProjectAssetEntry {
+                id: "bgm/main_theme".into(),
+                source_path: "audio/bgm/main_theme.ogg".into(),
+            },
+        );
+        project.assets.engine_catalog.sfx.push(
+            hiraku_engine::authoring::ProjectAssetEntry {
+                id: "sfx/click".into(),
+                source_path: "audio/sfx/click.wav".into(),
+            },
+        );
+        project.assets.engine_catalog.voices.push(
+            hiraku_engine::authoring::ProjectAssetEntry {
+                id: "vo/ep01_001".into(),
+                source_path: "audio/voice/ep01_001.ogg".into(),
+            },
+        );
+        project.assets.engine_catalog.movies.push(
+            hiraku_engine::authoring::ProjectAssetEntry {
+                id: "op_movie".into(),
+                source_path: "movies/op_movie.movie.hson".into(),
+            },
+        );
+        project.assets.rebuild_lookup_indices();
+        assert!(project.assets.has_audio_id("bgm", "bgm/main_theme"));
+        assert!(project.assets.has_audio_id("sfx", "sfx/click"));
+        assert!(project.assets.has_audio_id("voice", "vo/ep01_001"));
+        assert!(project.assets.has_voice_id("vo/ep01_001"));
+        assert!(project.assets.has_movie_id("op_movie"));
+        assert_eq!(project.assets.matching_music_ids("main", 4), vec!["bgm/main_theme"]);
+        assert_eq!(project.assets.matching_sfx_ids("click", 4), vec!["sfx/click"]);
+        assert_eq!(project.assets.matching_voice_ids("ep01", 4), vec!["vo/ep01_001"]);
+        assert_eq!(project.assets.matching_movie_ids("op", 4), vec!["op_movie"]);
+
+        // Verify `refresh_single_character` updates an edited character without full rescan.
+        let edited_rel = "characters/actor_00.char.hson";
+        fs::write(
+            assets_root.join(edited_rel),
+            ".{\n    name: \"actor_00\",\n    slots: [\"body\"],\n    parts: .{\n        \"base\": .{ texture: \"bg/scene_0000\", slot: \"body\", offset: (0, 0), layer: 1 },\n    },\n    expressions: .{\n        \"Default\": .{ parts: [\"base\"] },\n        \"Happy\": .{ parts: [\"base\"] },\n    },\n    basis: [\"Default\"],\n}\n",
+        )
+        .unwrap();
+        let rev_before = project.assets_revision;
+        project.refresh_single_character(edited_rel);
+        assert_ne!(project.assets_revision, rev_before);
+        let updated_actor = project
+            .assets
+            .engine_catalog
+            .characters
+            .iter()
+            .find(|c| c.id == "actor_00")
+            .expect("actor_00 present");
+        assert!(updated_actor.poses.iter().any(|p| p == "Happy"));
+
+        // Verify `create_script_named` works cleanly at scale.
+        let nested = project
+            .create_script_named("scripts/act9/ch01/ep01.hks", None)
+            .expect("nested create_script_named");
+        assert_eq!(nested, "scripts/act9/ch01/ep01.hks");
+
+        // Verify `run_diagnostics` passes with 0 errors on 100+ scripts / 50 chars / 2,000 textures.
+        let diag_start = Instant::now();
+        project.run_diagnostics();
+        let diag_elapsed = diag_start.elapsed();
+        assert!(
+            project.diagnostics.is_empty(),
+            "expected 0 diagnostics at scale, got: {:?}",
+            project.diagnostics
+        );
+        assert!(
+            diag_elapsed.as_secs() < 15,
+            "run_diagnostics took too long at scale: {diag_elapsed:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

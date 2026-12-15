@@ -1,17 +1,20 @@
 //! Structured AST model and lossless span-based editor for Hiraku UI component documents (`ui/*.hks`).
 //!
-//! Parses any UI `.hks` file via `hiraku_script::parse_program`, extracts its visual widget
-//! hierarchy (`canvas`, `column`, `row`, `image`, `text`, `button`, `choiceOptions`, `slider`,
-//! `toggle`, `textInput`, `scroll`, and common helper patterns such as `art(asset, x, y, w, h)`),
-//! resolves logical canvas rectangles for both `.abs(x, y)` and `.rel(px, py)` coordinates, and
-//! applies lossless span edits back to the HKS source while preserving surrounding helpers,
-//! imports, shaders, comments, and reactive bindings.
+//! Parses any UI `.hks` file via `hiraku_script::parse_program`, extracts its module outline
+//! (imports, module `global var`/`let` state, helper functions, and all exported `global fn` UI
+//! entry points), walks its visual widget hierarchy (`canvas`, `screen`, `column`, `row`, `image`,
+//! `art`, `text`, `button`, `choiceOptions`, `slider`, `toggle`, `checkbox`, `textInput`,
+//! `scroll`/`scrollable`, `progress`, `spacer`, plus structural `if`/`else`/`while` blocks),
+//! captures all engine UI modifiers with lossless spans, resolves logical canvas rectangles for
+//! both `.abs(x, y)` and `.rel(px, py)` coordinates, and applies lossless span edits back to the
+//! HKS source while preserving surrounding helpers, imports, shaders, comments, and reactive
+//! bindings.
 
 use std::ops::Range;
 
 use hiraku_script::{
     Span,
-    ast::{Block, Expr, ExprKind, Stmt},
+    ast::{Block, Expr, ExprKind, Stmt, TypeExpr, TypeExprKind},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,8 +28,14 @@ pub enum UiWidgetKind {
     ChoiceOptions,
     Slider,
     Toggle,
+    Checkbox,
     TextInput,
     Scroll,
+    Progress,
+    Spacer,
+    IfBranch,
+    ElseBranch,
+    LoopBlock,
     Custom,
 }
 
@@ -42,8 +51,14 @@ impl UiWidgetKind {
             Self::ChoiceOptions => "ChoiceOptions",
             Self::Slider => "Slider",
             Self::Toggle => "Toggle",
+            Self::Checkbox => "Checkbox",
             Self::TextInput => "TextInput",
-            Self::Scroll => "Scroll",
+            Self::Scroll => "Scrollable",
+            Self::Progress => "Progress",
+            Self::Spacer => "Spacer",
+            Self::IfBranch => "If",
+            Self::ElseBranch => "Else",
+            Self::LoopBlock => "While",
             Self::Custom => "Widget",
         }
     }
@@ -51,8 +66,21 @@ impl UiWidgetKind {
     pub fn is_container(self) -> bool {
         matches!(
             self,
-            Self::Canvas | Self::Column | Self::Row | Self::Button | Self::ChoiceOptions | Self::Scroll
+            Self::Canvas
+                | Self::Column
+                | Self::Row
+                | Self::Button
+                | Self::ChoiceOptions
+                | Self::Scroll
+                | Self::Toggle
+                | Self::IfBranch
+                | Self::ElseBranch
+                | Self::LoopBlock
         )
+    }
+
+    pub fn is_control_flow(self) -> bool {
+        matches!(self, Self::IfBranch | Self::ElseBranch | Self::LoopBlock)
     }
 }
 
@@ -70,6 +98,16 @@ pub enum UiInsertWidgetKind {
     ImageButton,
     Column,
     Row,
+    Slider,
+    Toggle,
+    Checkbox,
+    Scrollable,
+    Progress,
+    TextInput,
+    Spacer,
+    ChoiceOptions,
+    IfBlock,
+    WhileLoop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +149,774 @@ impl UiScreenTemplate {
             Self::History => "History",
             Self::Settings => "Settings",
             Self::Overlay => "Overlay",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generalized Modifier Catalog & Model
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UiModifierCategory {
+    #[default]
+    Layout,
+    Style,
+    Typography,
+    State,
+    Events,
+    Animation,
+    Screen,
+}
+
+impl UiModifierCategory {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Layout,
+            Self::Style,
+            Self::Typography,
+            Self::State,
+            Self::Events,
+            Self::Animation,
+            Self::Screen,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Layout => "Layout",
+            Self::Style => "Style",
+            Self::Typography => "Type",
+            Self::State => "State",
+            Self::Events => "Events",
+            Self::Animation => "Anim",
+            Self::Screen => "Screen",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UiModifierSpec {
+    pub method: &'static str,
+    pub category: UiModifierCategory,
+    pub is_block: bool,
+    pub is_zero_arg: bool,
+    pub default_syntax: &'static str,
+    pub description: &'static str,
+}
+
+pub const UI_MODIFIER_CATALOG: &[UiModifierSpec] = &[
+    // Layout
+    UiModifierSpec {
+        method: "at",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(.abs(0, 0))",
+        description: "Position relative to parent (.abs or .rel)",
+    },
+    UiModifierSpec {
+        method: "size",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(.abs(320, 80))",
+        description: "Width and height (.abs or .rel)",
+    },
+    UiModifierSpec {
+        method: "width",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(320)",
+        description: "Override logical width in pixels",
+    },
+    UiModifierSpec {
+        method: "padding",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(16)",
+        description: "Inner container padding in pixels",
+    },
+    UiModifierSpec {
+        method: "gap",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(12)",
+        description: "Spacing between children in column/row/choiceOptions",
+    },
+    UiModifierSpec {
+        method: "centered",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Center children inside row, column, or choiceOptions",
+    },
+    UiModifierSpec {
+        method: "clip",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Clip child content to widget bounds",
+    },
+    UiModifierSpec {
+        method: "stretch",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Stretch image to fill bounds",
+    },
+    UiModifierSpec {
+        method: "flipX",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Mirror image horizontally",
+    },
+    UiModifierSpec {
+        method: "rotation",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(0.0)",
+        description: "Rotate widget in degrees",
+    },
+    UiModifierSpec {
+        method: "vertical",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Orient slider vertically",
+    },
+    UiModifierSpec {
+        method: "range",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(0.0, 1.0)",
+        description: "Progress bar min and max bounds",
+    },
+    UiModifierSpec {
+        method: "scrollSpeed",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(48.0)",
+        description: "Scroll wheel speed multiplier",
+    },
+    UiModifierSpec {
+        method: "defaultScrollAnchor",
+        category: UiModifierCategory::Layout,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(.bottom)",
+        description: "Initial scroll anchor (.top or .bottom)",
+    },
+    // Style
+    UiModifierSpec {
+        method: "surface",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(0.12, 0.14, 0.20, 0.90)",
+        description: "Fill background surface color RGBA",
+    },
+    UiModifierSpec {
+        method: "hoveredSurface",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(0.20, 0.24, 0.34, 0.95)",
+        description: "Button hover surface color RGBA",
+    },
+    UiModifierSpec {
+        method: "overlay",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(0.0, 0.0, 0.0, 0.60)",
+        description: "Overlay tint color RGBA",
+    },
+    UiModifierSpec {
+        method: "tint",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(1.0, 1.0, 1.0, 1.0)",
+        description: "Image tint color RGBA",
+    },
+    UiModifierSpec {
+        method: "skin",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(\"ui/track\", \"ui/fill\", \"ui/thumb\")",
+        description: "Slider skin textures (track, fill, thumb)",
+    },
+    UiModifierSpec {
+        method: "background",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(\"bg/placeholder\")",
+        description: "Screen background texture ID",
+    },
+    UiModifierSpec {
+        method: "buttonImage",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(\"ui/button\")",
+        description: "Default button image texture ID",
+    },
+    UiModifierSpec {
+        method: "hoveredButtonImage",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(\"ui/button_hover\")",
+        description: "Hovered button image texture ID",
+    },
+    UiModifierSpec {
+        method: "hoverMask",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(\"ui/mask\")",
+        description: "Hit-test alpha mask texture ID",
+    },
+    UiModifierSpec {
+        method: "hoverBrightness",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(1.15)",
+        description: "Brightness multiplier when hovered",
+    },
+    UiModifierSpec {
+        method: "hoverScale",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(1.04)",
+        description: "Scale factor when hovered",
+    },
+    UiModifierSpec {
+        method: "hoverOffset",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(0.0, -4.0)",
+        description: "Pixel offset applied on hover",
+    },
+    UiModifierSpec {
+        method: "pressScale",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(0.96)",
+        description: "Scale factor when pressed",
+    },
+    UiModifierSpec {
+        method: "underlineImage",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(\"ui/underline\", 4.0, 2.0)",
+        description: "Underline texture, height, and vertical offset",
+    },
+    UiModifierSpec {
+        method: "blend",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(.normal)",
+        description: "Color blend mode",
+    },
+    UiModifierSpec {
+        method: "alphaBlend",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(.normal)",
+        description: "Alpha channel blend mode",
+    },
+    UiModifierSpec {
+        method: "shader",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(\"effect\")",
+        description: "Custom shader effect",
+    },
+    UiModifierSpec {
+        method: "panel",
+        category: UiModifierCategory::Style,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(false)",
+        description: "Toggle default screen panel chrome",
+    },
+    // Typography
+    UiModifierSpec {
+        method: "fontSize",
+        category: UiModifierCategory::Typography,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(32)",
+        description: "Text font size in logical pixels",
+    },
+    UiModifierSpec {
+        method: "fontFamily",
+        category: UiModifierCategory::Typography,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(\"default\")",
+        description: "Font family name",
+    },
+    UiModifierSpec {
+        method: "lineHeight",
+        category: UiModifierCategory::Typography,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(44)",
+        description: "Absolute baseline spacing in logical pixels",
+    },
+    UiModifierSpec {
+        method: "textAlign",
+        category: UiModifierCategory::Typography,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(0.5)",
+        description: "Horizontal text alignment (0.0 left, 0.5 center, 1.0 right)",
+    },
+    UiModifierSpec {
+        method: "color",
+        category: UiModifierCategory::Typography,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(1.0, 1.0, 1.0, 1.0)",
+        description: "Text color RGBA",
+    },
+    UiModifierSpec {
+        method: "textShadow",
+        category: UiModifierCategory::Typography,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(true)",
+        description: "Enable or disable text drop shadow",
+    },
+    UiModifierSpec {
+        method: "fitText",
+        category: UiModifierCategory::Typography,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Shrink text to fit inside container bounds",
+    },
+    UiModifierSpec {
+        method: "reveal",
+        category: UiModifierCategory::Typography,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(dialogue.revealedCharacters)",
+        description: "Incremental character reveal count",
+    },
+    UiModifierSpec {
+        method: "placeholder",
+        category: UiModifierCategory::Typography,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(\"Enter text...\")",
+        description: "Placeholder text for textInput or fallback image",
+    },
+    UiModifierSpec {
+        method: "prefix",
+        category: UiModifierCategory::Typography,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(0)",
+        description: "String prefix count",
+    },
+    // State
+    UiModifierSpec {
+        method: "visible",
+        category: UiModifierCategory::State,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(true)",
+        description: "Conditional visibility expression",
+    },
+    UiModifierSpec {
+        method: "enabled",
+        category: UiModifierCategory::State,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(true)",
+        description: "Interactive enabled state expression",
+    },
+    UiModifierSpec {
+        method: "hovered",
+        category: UiModifierCategory::State,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ text(\"Hovered\").fontSize(32).color(1, 1, 1, 1) }",
+        description: "Replacement visual content when button is hovered",
+    },
+    UiModifierSpec {
+        method: "pressed",
+        category: UiModifierCategory::State,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ text(\"Pressed\").fontSize(32).color(0.85, 0.9, 1, 1) }",
+        description: "Replacement visual content when button is pressed",
+    },
+    UiModifierSpec {
+        method: "checked",
+        category: UiModifierCategory::State,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ image(\"ui/toggle_on\") }",
+        description: "Replacement image content when toggle is checked",
+    },
+    UiModifierSpec {
+        method: "hoveredWhenDisabled",
+        category: UiModifierCategory::State,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(true)",
+        description: "Keep hover visual feedback while disabled",
+    },
+    // Events
+    UiModifierSpec {
+        method: "onClick",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ () }",
+        description: "Handler invoked when button is clicked",
+    },
+    UiModifierSpec {
+        method: "onHoverChange",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ hovered: Bool -> () }",
+        description: "Handler invoked when hover state changes",
+    },
+    UiModifierSpec {
+        method: "onPressedChange",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ pressed: Bool -> () }",
+        description: "Handler invoked when button pressed state changes",
+    },
+    UiModifierSpec {
+        method: "onChange",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ value: Float -> () }",
+        description: "Handler invoked when slider/toggle/checkbox/textInput value changes",
+    },
+    UiModifierSpec {
+        method: "onCommit",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ value: Float -> () }",
+        description: "Handler invoked when slider or textInput commits",
+    },
+    UiModifierSpec {
+        method: "onBack",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ close() }",
+        description: "Screen back/cancel handler (Escape / right-click / B)",
+    },
+    UiModifierSpec {
+        method: "onShortcut",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "(\"Escape\") { close() }",
+        description: "Bind keyboard, mouse, wheel, or gamepad shortcut on screen",
+    },
+    UiModifierSpec {
+        method: "onAdvance",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ () }",
+        description: "Screen advance handler",
+    },
+    UiModifierSpec {
+        method: "onUpdate",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ dt: Duration -> () }",
+        description: "Per-frame update callback on screen",
+    },
+    UiModifierSpec {
+        method: "after",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ () }",
+        description: "One-shot delayed screen timer (pair with .time(1s))",
+    },
+    UiModifierSpec {
+        method: "onTwoFingerTap",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ () }",
+        description: "Touch two-finger tap gesture handler",
+    },
+    UiModifierSpec {
+        method: "onThreeFingerPress",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ () }",
+        description: "Touch three-finger press gesture handler",
+    },
+    UiModifierSpec {
+        method: "onSwipeUp",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ () }",
+        description: "Touch swipe-up gesture handler",
+    },
+    UiModifierSpec {
+        method: "onSwipeDown",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ () }",
+        description: "Touch swipe-down gesture handler",
+    },
+    UiModifierSpec {
+        method: "onSwipeLeft",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ () }",
+        description: "Touch swipe-left gesture handler",
+    },
+    UiModifierSpec {
+        method: "onSwipeRight",
+        category: UiModifierCategory::Events,
+        is_block: true,
+        is_zero_arg: false,
+        default_syntax: "{ () }",
+        description: "Touch swipe-right gesture handler",
+    },
+    // Animation
+    UiModifierSpec {
+        method: "time",
+        category: UiModifierCategory::Animation,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(300ms)",
+        description: "Duration for transition, timer, or animation",
+    },
+    UiModifierSpec {
+        method: "easing",
+        category: UiModifierCategory::Animation,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(.easeOut)",
+        description: "Easing curve (.linear, .easeIn, .easeOut, .smoothStep)",
+    },
+    UiModifierSpec {
+        method: "transition",
+        category: UiModifierCategory::Animation,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(.fade)",
+        description: "Screen entry/exit transition",
+    },
+    UiModifierSpec {
+        method: "contentTransition",
+        category: UiModifierCategory::Animation,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(.fade)",
+        description: "Content cross-fade transition",
+    },
+    UiModifierSpec {
+        method: "keyframes",
+        category: UiModifierCategory::Animation,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "([])",
+        description: "Sprite/keyframe animation frames",
+    },
+    UiModifierSpec {
+        method: "repeatKeyframes",
+        category: UiModifierCategory::Animation,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(true)",
+        description: "Loop keyframe playback",
+    },
+    UiModifierSpec {
+        method: "repeatForever",
+        category: UiModifierCategory::Animation,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Loop UI animation indefinitely",
+    },
+    UiModifierSpec {
+        method: "phaseAnimator",
+        category: UiModifierCategory::Animation,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "([0.0, 1.0])",
+        description: "Multi-phase animation sequence",
+    },
+    UiModifierSpec {
+        method: "spin",
+        category: UiModifierCategory::Animation,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Continuous spin animation",
+    },
+    UiModifierSpec {
+        method: "pulse",
+        category: UiModifierCategory::Animation,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Opacity/scale pulse animation",
+    },
+    UiModifierSpec {
+        method: "bob",
+        category: UiModifierCategory::Animation,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Vertical bobbing animation",
+    },
+    UiModifierSpec {
+        method: "track",
+        category: UiModifierCategory::Animation,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(\"track\")",
+        description: "Bind animation to named track",
+    },
+    // Screen
+    UiModifierSpec {
+        method: "pauseScene",
+        category: UiModifierCategory::Screen,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(true)",
+        description: "Pause underlying story scene while screen is open",
+    },
+    UiModifierSpec {
+        method: "pauseTimers",
+        category: UiModifierCategory::Screen,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(true)",
+        description: "Pause story timers while screen is open",
+    },
+    UiModifierSpec {
+        method: "allowOverlay",
+        category: UiModifierCategory::Screen,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(true)",
+        description: "Allow mounted overlay screens above this screen",
+    },
+    UiModifierSpec {
+        method: "overlayOrder",
+        category: UiModifierCategory::Screen,
+        is_block: false,
+        is_zero_arg: false,
+        default_syntax: "(10)",
+        description: "Z-order priority for mounted overlay screens",
+    },
+    UiModifierSpec {
+        method: "dismissible",
+        category: UiModifierCategory::Screen,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Allow dismissing screen on outside/back input",
+    },
+    UiModifierSpec {
+        method: "horizontalFocus",
+        category: UiModifierCategory::Screen,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Prefer horizontal keyboard/gamepad focus traversal",
+    },
+    UiModifierSpec {
+        method: "confirmOnFaces",
+        category: UiModifierCategory::Screen,
+        is_block: false,
+        is_zero_arg: true,
+        default_syntax: "()",
+        description: "Confirm on gamepad face buttons",
+    },
+];
+
+pub fn ui_modifier_catalog() -> &'static [UiModifierSpec] {
+    UI_MODIFIER_CATALOG
+}
+
+pub fn ui_modifier_spec(method: &str) -> Option<&'static UiModifierSpec> {
+    UI_MODIFIER_CATALOG.iter().find(|s| s.method == method)
+}
+
+pub fn ui_modifier_category(method: &str) -> UiModifierCategory {
+    ui_modifier_spec(method)
+        .map(|s| s.category)
+        .unwrap_or(UiModifierCategory::Style)
+}
+
+#[derive(Clone, Debug)]
+pub struct UiModifier {
+    pub method: String,
+    pub category: UiModifierCategory,
+    /// Raw arguments inside `(...)`, empty if none.
+    pub args_raw: String,
+    /// Raw trailing block body inside `{ ... }` (trimmed, without braces), if present.
+    pub block_raw: Option<String>,
+    /// Full modifier source starting with `.` (e.g. `.padding(12)` or `.hovered { ... }`).
+    pub full_raw: String,
+    /// Byte span from `.` to end of the modifier call (including trailing block if any).
+    pub call_span: Range<usize>,
+    /// Targeted inner span for editing arguments or block body when unambiguous.
+    pub value_span: Option<Range<usize>>,
+}
+
+impl UiModifier {
+    /// Compact display/edit value representation suitable for a single inspector field.
+    pub fn edit_value(&self) -> String {
+        match (&self.args_raw.is_empty(), &self.block_raw) {
+            (false, Some(body)) => format!("({}) {{ {} }}", self.args_raw, body),
+            (true, Some(body)) => format!("{{ {body} }}"),
+            (false, None) => self.args_raw.clone(),
+            (true, None) => String::new(),
         }
     }
 }
@@ -170,7 +976,8 @@ pub struct UiWidgetNode {
     pub expr_span: Range<usize>,
     /// Trailing `{ ... }` block span if this widget is a container.
     pub block_span: Option<Range<usize>>,
-    /// Primary content argument (asset ID for `image`/`art`, text expression for `text`, return value for `button`).
+    /// Primary content argument (asset ID for `image`/`art`, text expression for `text`,
+    /// condition expression for `if`/`while`, value expression for `slider`/`toggle`/`progress`).
     pub content_raw: Option<String>,
     pub content_literal: Option<String>,
     pub content_span: Option<Range<usize>>,
@@ -179,24 +986,104 @@ pub struct UiWidgetNode {
     pub font_size: Option<UiScalarProp>,
     pub color: Option<UiColorProp>,
     pub overlay_color: Option<UiColorProp>,
+    pub surface_color: Option<UiColorProp>,
+    pub hovered_surface_color: Option<UiColorProp>,
+    pub tint_color: Option<UiColorProp>,
     pub visible: Option<UiExprProp>,
+    pub enabled: Option<UiExprProp>,
     pub button_image: Option<UiExprProp>,
     pub hovered_button_image: Option<UiExprProp>,
+    pub hovered_image_literal: Option<String>,
+    pub pressed_image_literal: Option<String>,
     pub background_image: Option<UiExprProp>,
     pub gap: f32,
+    pub padding: f32,
+    pub centered: bool,
     pub on_click_raw: Option<String>,
     pub on_click_span: Option<Range<usize>>,
     pub on_click_call_span: Option<Range<usize>>,
+    pub modifiers: Vec<UiModifier>,
     pub helper_art: Option<UiHelperArtSpans>,
     /// Resolved logical canvas rectangle `[x, y, width, height]` in project canvas coordinates.
     pub resolved_rect: [f32; 4],
     pub children: Vec<usize>,
 }
 
+// ---------------------------------------------------------------------------
+// Module Outline (Imports, State Vars, Helper Fns, Exported UI Entry Points)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct UiImportDecl {
+    pub names: Vec<String>,
+    pub module_raw: String,
+    pub span: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiStateVarDecl {
+    pub is_global: bool,
+    pub mutable: bool,
+    pub name: String,
+    pub ty_raw: Option<String>,
+    pub value_raw: Option<String>,
+    pub span: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiParamDecl {
+    pub name: String,
+    pub ty_raw: Option<String>,
+    pub span: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiHelperFnDecl {
+    pub exported: bool,
+    pub name: String,
+    pub params: Vec<UiParamDecl>,
+    pub return_type_raw: Option<String>,
+    pub span: Range<usize>,
+    pub body_span: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiEntryPointDecl {
+    pub name: String,
+    pub params: Vec<UiParamDecl>,
+    /// `None` = non-modal; `Some("Unit")` = `close: Fn() -> Unit`; `Some(T)` = `close: Fn(T) -> Unit`.
+    pub close_return_type: Option<String>,
+    /// Byte span strictly inside `(...)` of the entry parameter list.
+    pub params_span: Range<usize>,
+    pub span: Range<usize>,
+    pub body_span: Range<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UiModuleOutline {
+    pub imports: Vec<UiImportDecl>,
+    pub state_vars: Vec<UiStateVarDecl>,
+    pub helpers: Vec<UiHelperFnDecl>,
+    pub entries: Vec<UiEntryPointDecl>,
+    pub active_entry_name: Option<String>,
+}
+
+impl UiModuleOutline {
+    pub fn active_entry(&self) -> Option<&UiEntryPointDecl> {
+        if let Some(name) = &self.active_entry_name
+            && let Some(e) = self.entries.iter().find(|e| &e.name == name)
+        {
+            return Some(e);
+        }
+        self.entries.first()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct UiDocumentModel {
     pub nodes: Vec<UiWidgetNode>,
     pub root_ids: Vec<usize>,
+    pub outline: UiModuleOutline,
     pub parse_error: Option<String>,
 }
 
@@ -214,16 +1101,17 @@ impl UiDocumentModel {
     }
 
     /// Coordinate-space reference rectangle for a widget's `.at(...)` / `.size(...)` modifiers.
-    /// Transparent wrapper buttons without explicit `.at`/`.size` pass through their enclosing
-    /// sized container's bounds (e.g. `button { image(...).at(.rel(x, y)) }`).
+    /// Transparent wrapper buttons (without explicit `.at`/`.size`) and structural control-flow
+    /// blocks (`IfBranch`, `ElseBranch`, `LoopBlock`) pass through their enclosing sized
+    /// container's bounds.
     pub fn coord_reference_rect(&self, node_id: usize, canvas_size: (u32, u32)) -> [f32; 4] {
         let mut cur = self.nodes.get(node_id).and_then(|n| n.parent_id);
         while let Some(pid) = cur {
             let Some(p) = self.nodes.get(pid) else {
                 break;
             };
-            let is_transparent_wrapper =
-                p.kind == UiWidgetKind::Button && p.position.is_none() && p.size.is_none();
+            let is_transparent_wrapper = p.kind.is_control_flow()
+                || (p.kind == UiWidgetKind::Button && p.position.is_none() && p.size.is_none());
             if !is_transparent_wrapper {
                 return p.resolved_rect;
             }
@@ -233,8 +1121,19 @@ impl UiDocumentModel {
     }
 }
 
-/// Parse a `.ui.hks` file into a visual widget hierarchy with resolved logical canvas rectangles.
+/// Parse a UI `.hks` file into a visual widget hierarchy and module outline using the first
+/// exported `global fn ... -> UiNode` entry point.
 pub fn parse_ui_document(source: &str, canvas_size: (u32, u32)) -> UiDocumentModel {
+    parse_ui_document_entry(source, canvas_size, None)
+}
+
+/// Parse a UI `.hks` file into a visual widget hierarchy and module outline, selecting a specific
+/// exported `global fn <entry_name>(...) -> UiNode` when provided.
+pub fn parse_ui_document_entry(
+    source: &str,
+    canvas_size: (u32, u32),
+    entry_name: Option<&str>,
+) -> UiDocumentModel {
     let cw = canvas_size.0.max(1) as f32;
     let ch = canvas_size.1.max(1) as f32;
     let parsed = match hiraku_script::parse_program(source) {
@@ -247,10 +1146,13 @@ pub fn parse_ui_document(source: &str, canvas_size: (u32, u32)) -> UiDocumentMod
             return UiDocumentModel {
                 nodes: Vec::new(),
                 root_ids: Vec::new(),
+                outline: UiModuleOutline::default(),
                 parse_error: Some(msg),
             };
         }
     };
+
+    let mut outline = extract_module_outline(source, &parsed.statements);
 
     let mut ctx = ParseCtx {
         source,
@@ -260,21 +1162,31 @@ pub fn parse_ui_document(source: &str, canvas_size: (u32, u32)) -> UiDocumentMod
         root_ids: Vec::new(),
     };
 
-    // Locate the exported `global fn ... -> UiNode` component function if present;
-    // otherwise walk top-level statements.
+    // Locate the requested exported `global fn ... -> UiNode` component function, falling back to
+    // the first exported UI entry function if none matches; otherwise walk top-level statements.
+    let target_name = entry_name
+        .filter(|want| outline.entries.iter().any(|e| e.name == *want))
+        .map(str::to_string)
+        .or_else(|| outline.entries.first().map(|e| e.name.clone()));
+    outline.active_entry_name = target_name.clone();
+
     let mut found_entry = false;
-    for stmt in &parsed.statements {
-        if let Stmt::Function {
-            exported: true,
-            return_type: Some(ret),
-            body,
-            ..
-        } = stmt
-            && hiraku_ui::is_ui_node_type(ret)
-        {
-            found_entry = true;
-            ctx.walk_block(body, None, 0, [0.0, 0.0, cw, ch]);
-            break;
+    if let Some(active_name) = target_name.as_deref() {
+        for stmt in &parsed.statements {
+            if let Stmt::Function {
+                exported: true,
+                name,
+                return_type: Some(ret),
+                body,
+                ..
+            } = stmt
+                && name == active_name
+                && hiraku_ui::is_ui_node_type(ret)
+            {
+                found_entry = true;
+                ctx.walk_block(body, None, 0, [0.0, 0.0, cw, ch]);
+                break;
+            }
         }
     }
     if !found_entry {
@@ -286,8 +1198,196 @@ pub fn parse_ui_document(source: &str, canvas_size: (u32, u32)) -> UiDocumentMod
     UiDocumentModel {
         nodes: ctx.nodes,
         root_ids: ctx.root_ids,
+        outline,
         parse_error: None,
     }
+}
+
+fn slice_span(source: &str, span: Span) -> &str {
+    source.get(span.range()).unwrap_or("")
+}
+
+fn find_fn_params_span(source: &str, fn_span: Span, body_span: Span) -> Range<usize> {
+    let header_start = fn_span.start.min(source.len());
+    let header_end = body_span.start.min(source.len());
+    if header_start >= header_end {
+        return header_start..header_start;
+    }
+    let header = &source[header_start..header_end];
+    let Some(open_rel) = header.find('(') else {
+        return header_start..header_start;
+    };
+    let mut depth = 0usize;
+    for (idx, ch) in header[open_rel..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let start = header_start + open_rel + 1;
+                    let end = header_start + open_rel + idx;
+                    return start..end;
+                }
+            }
+            _ => {}
+        }
+    }
+    let pos = header_start + open_rel + 1;
+    pos..pos
+}
+
+fn extract_close_return_type(source: &str, ty: &TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeExprKind::Function { parameters, .. } => {
+            if parameters.is_empty() {
+                Some("Unit".to_string())
+            } else {
+                let joined: Vec<String> = parameters
+                    .iter()
+                    .map(|p| slice_span(source, p.span).trim().to_string())
+                    .collect();
+                Some(joined.join(", "))
+            }
+        }
+        TypeExprKind::Applied { name, arguments } if name == "Fn" => {
+            if arguments.is_empty() {
+                Some("Unit".to_string())
+            } else {
+                Some(slice_span(source, arguments[0].span).trim().to_string())
+            }
+        }
+        _ => {
+            let raw = slice_span(source, ty.span).trim();
+            if let Some(after_fn) = raw.strip_prefix("Fn(")
+                && let Some(close_paren) = after_fn.find(')')
+            {
+                let inner = after_fn[..close_paren].trim();
+                return Some(if inner.is_empty() {
+                    "Unit".to_string()
+                } else {
+                    inner.to_string()
+                });
+            }
+            None
+        }
+    }
+}
+
+fn extract_module_outline(source: &str, statements: &[Stmt]) -> UiModuleOutline {
+    let mut outline = UiModuleOutline::default();
+
+    for stmt in statements {
+        match stmt {
+            Stmt::LetDestructure { names, value, span } => {
+                outline.imports.push(UiImportDecl {
+                    names: names.iter().map(|(n, _)| n.clone()).collect(),
+                    module_raw: slice_span(source, value.span).trim().to_string(),
+                    span: span.range(),
+                });
+            }
+            Stmt::Let {
+                mutable,
+                name,
+                type_annotation,
+                value,
+                span,
+            } => {
+                if matches!(
+                    &value.kind,
+                    ExprKind::ModuleRef { .. } | ExprKind::ModuleValue(_)
+                ) {
+                    outline.imports.push(UiImportDecl {
+                        names: vec![name.clone()],
+                        module_raw: slice_span(source, value.span).trim().to_string(),
+                        span: span.range(),
+                    });
+                } else {
+                    outline.state_vars.push(UiStateVarDecl {
+                        is_global: false,
+                        mutable: *mutable,
+                        name: name.clone(),
+                        ty_raw: type_annotation
+                            .as_ref()
+                            .map(|t| slice_span(source, t.span).trim().to_string()),
+                        value_raw: Some(slice_span(source, value.span).trim().to_string()),
+                        span: span.range(),
+                    });
+                }
+            }
+            Stmt::Global {
+                mutable,
+                name,
+                type_annotation,
+                value,
+                span,
+            } => {
+                outline.state_vars.push(UiStateVarDecl {
+                    is_global: true,
+                    mutable: *mutable,
+                    name: name.clone(),
+                    ty_raw: type_annotation
+                        .as_ref()
+                        .map(|t| slice_span(source, t.span).trim().to_string()),
+                    value_raw: value
+                        .as_ref()
+                        .map(|v| slice_span(source, v.span).trim().to_string()),
+                    span: span.range(),
+                });
+            }
+            Stmt::Function {
+                exported,
+                name,
+                parameters,
+                return_type,
+                body,
+                span,
+                ..
+            } => {
+                let params: Vec<UiParamDecl> = parameters
+                    .iter()
+                    .map(|p| UiParamDecl {
+                        name: p.name.clone(),
+                        ty_raw: p
+                            .ty
+                            .as_ref()
+                            .map(|t| slice_span(source, t.span).trim().to_string()),
+                        span: p.span.range(),
+                    })
+                    .collect();
+
+                if *exported && return_type.as_ref().is_some_and(hiraku_ui::is_ui_node_type) {
+                    let close_return_type = parameters
+                        .iter()
+                        .find(|p| p.name == "close")
+                        .and_then(|p| p.ty.as_ref())
+                        .and_then(|t| extract_close_return_type(source, t));
+                    let params_span = find_fn_params_span(source, *span, body.span);
+                    outline.entries.push(UiEntryPointDecl {
+                        name: name.clone(),
+                        params,
+                        close_return_type,
+                        params_span,
+                        span: span.range(),
+                        body_span: body.span.range(),
+                    });
+                } else {
+                    outline.helpers.push(UiHelperFnDecl {
+                        exported: *exported,
+                        name: name.clone(),
+                        params,
+                        return_type_raw: return_type
+                            .as_ref()
+                            .map(|t| slice_span(source, t.span).trim().to_string()),
+                        span: span.range(),
+                        body_span: body.span.range(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    outline
 }
 
 struct ParseCtx<'a> {
@@ -303,13 +1403,25 @@ impl<'a> ParseCtx<'a> {
         self.source.get(span.range()).unwrap_or("")
     }
 
-    fn walk_block(&mut self, block: &'a Block, parent: Option<usize>, depth: usize, parent_rect: [f32; 4]) {
+    fn walk_block(
+        &mut self,
+        block: &'a Block,
+        parent: Option<usize>,
+        depth: usize,
+        parent_rect: [f32; 4],
+    ) {
         for stmt in &block.statements {
             self.walk_stmt(stmt, parent, depth, parent_rect);
         }
     }
 
-    fn walk_stmt(&mut self, stmt: &'a Stmt, parent: Option<usize>, depth: usize, parent_rect: [f32; 4]) {
+    fn walk_stmt(
+        &mut self,
+        stmt: &'a Stmt,
+        parent: Option<usize>,
+        depth: usize,
+        parent_rect: [f32; 4],
+    ) {
         match stmt {
             Stmt::Expr(expr) => {
                 self.walk_expr(expr, parent, depth, parent_rect);
@@ -317,28 +1429,189 @@ impl<'a> ParseCtx<'a> {
             Stmt::Let { value, .. } => {
                 self.walk_expr(value, parent, depth, parent_rect);
             }
-            Stmt::Return { value: Some(expr), .. } => {
+            Stmt::Return {
+                value: Some(expr), ..
+            } => {
                 self.walk_expr(expr, parent, depth, parent_rect);
             }
             Stmt::If {
+                condition,
                 then_block,
                 else_block,
-                ..
+                span,
             } => {
-                self.walk_block(then_block, parent, depth, parent_rect);
-                if let Some(eb) = else_block {
-                    self.walk_block(eb, parent, depth, parent_rect);
+                // Outside a widget container (top-level setup before `canvas`), only surface `if`
+                // blocks if they actually construct UI widgets (skipping pure logic like
+                // `if start < 0 { start = 0 }`). Inside a UI container, always surface structural
+                // `IfBranch`/`ElseBranch` nodes so they can be selected and edited.
+                if parent.is_none()
+                    && !block_contains_widgets(then_block)
+                    && !else_block.as_ref().is_some_and(block_contains_widgets)
+                {
+                    return;
                 }
+                let cond_raw = self.slice(condition.span).trim().to_string();
+                let if_id = self.push_control_node(
+                    UiWidgetKind::IfBranch,
+                    "if",
+                    Some(cond_raw),
+                    Some(condition.span.range()),
+                    span.range(),
+                    Some(then_block.span.range()),
+                    parent,
+                    depth,
+                    parent_rect,
+                );
+                self.walk_block(then_block, Some(if_id), depth + 1, parent_rect);
+                self.shrink_wrap_to_children(if_id, parent_rect);
+
+                if let Some(eb) = else_block {
+                    let else_start = find_else_keyword_start(self.source, then_block.span.end, eb.span.start);
+                    let else_id = self.push_control_node(
+                        UiWidgetKind::ElseBranch,
+                        "else",
+                        None,
+                        None,
+                        else_start..eb.span.end,
+                        Some(eb.span.range()),
+                        parent,
+                        depth,
+                        parent_rect,
+                    );
+                    self.walk_block(eb, Some(else_id), depth + 1, parent_rect);
+                    self.shrink_wrap_to_children(else_id, parent_rect);
+                }
+            }
+            Stmt::While {
+                condition,
+                body,
+                span,
+            } => {
+                if parent.is_none() && !block_contains_widgets(body) {
+                    return;
+                }
+                let cond_raw = self.slice(condition.span).trim().to_string();
+                let loop_id = self.push_control_node(
+                    UiWidgetKind::LoopBlock,
+                    "while",
+                    Some(cond_raw),
+                    Some(condition.span.range()),
+                    span.range(),
+                    Some(body.span.range()),
+                    parent,
+                    depth,
+                    parent_rect,
+                );
+                // Show a 1-iteration preview of loop body children on the visual canvas.
+                self.walk_block(body, Some(loop_id), depth + 1, parent_rect);
+                self.shrink_wrap_to_children(loop_id, parent_rect);
             }
             _ => {}
         }
     }
 
-    fn walk_expr(&mut self, expr: &'a Expr, parent: Option<usize>, depth: usize, parent_rect: [f32; 4]) {
+    #[allow(clippy::too_many_arguments)]
+    fn push_control_node(
+        &mut self,
+        kind: UiWidgetKind,
+        callee_name: &str,
+        content_raw: Option<String>,
+        content_span: Option<Range<usize>>,
+        expr_span: Range<usize>,
+        block_span: Option<Range<usize>>,
+        parent: Option<usize>,
+        depth: usize,
+        parent_rect: [f32; 4],
+    ) -> usize {
+        let label = build_widget_label(kind, None, content_raw.as_deref());
+        let id = self.nodes.len();
+        self.nodes.push(UiWidgetNode {
+            id,
+            parent_id: parent,
+            depth,
+            kind,
+            callee_name: callee_name.to_string(),
+            label,
+            expr_span,
+            block_span,
+            content_raw,
+            content_literal: None,
+            content_span,
+            position: None,
+            size: None,
+            font_size: None,
+            color: None,
+            overlay_color: None,
+            surface_color: None,
+            hovered_surface_color: None,
+            tint_color: None,
+            visible: None,
+            enabled: None,
+            button_image: None,
+            hovered_button_image: None,
+            hovered_image_literal: None,
+            pressed_image_literal: None,
+            background_image: None,
+            gap: 0.0,
+            padding: 0.0,
+            centered: false,
+            on_click_raw: None,
+            on_click_span: None,
+            on_click_call_span: None,
+            modifiers: Vec::new(),
+            helper_art: None,
+            resolved_rect: [
+                parent_rect[0],
+                parent_rect[1],
+                parent_rect[2].min(360.0).max(80.0),
+                96.0,
+            ],
+            children: Vec::new(),
+        });
+        if let Some(pid) = parent {
+            self.nodes[pid].children.push(id);
+        } else {
+            self.root_ids.push(id);
+        }
+        id
+    }
+
+    fn shrink_wrap_to_children(&mut self, id: usize, fallback_parent_rect: [f32; 4]) {
+        if self.nodes[id].children.is_empty() {
+            self.nodes[id].resolved_rect = [
+                fallback_parent_rect[0],
+                fallback_parent_rect[1],
+                fallback_parent_rect[2].min(360.0).max(80.0),
+                72.0,
+            ];
+            return;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &cid in &self.nodes[id].children {
+            let cr = self.nodes[cid].resolved_rect;
+            min_x = min_x.min(cr[0]);
+            min_y = min_y.min(cr[1]);
+            max_x = max_x.max(cr[0] + cr[2]);
+            max_y = max_y.max(cr[1] + cr[3]);
+        }
+        if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
+            self.nodes[id].resolved_rect = [min_x, min_y, max_x - min_x, max_y - min_y];
+        }
+    }
+
+    fn walk_expr(
+        &mut self,
+        expr: &'a Expr,
+        parent: Option<usize>,
+        depth: usize,
+        parent_rect: [f32; 4],
+    ) {
         if let Some(chain) = unwrap_widget_chain(expr) {
             // Special wrapper calls like `advController(canvas { ... })` or `languageFont(text(...))`
             if is_passthrough_wrapper(&chain.callee_name) && chain.root_args.len() == 1 {
-                // Attach outer modifiers from wrapper onto inner widget if inner is a widget!
                 let inner_expr = &chain.root_args[0].value;
                 if let Some(mut inner_chain) = unwrap_widget_chain(inner_expr) {
                     inner_chain.outer_span = expr.span;
@@ -389,8 +1662,11 @@ impl<'a> ParseCtx<'a> {
             "choiceOptions" => UiWidgetKind::ChoiceOptions,
             "slider" => UiWidgetKind::Slider,
             "toggle" => UiWidgetKind::Toggle,
+            "checkbox" => UiWidgetKind::Checkbox,
             "textInput" => UiWidgetKind::TextInput,
-            "scroll" => UiWidgetKind::Scroll,
+            "scroll" | "scrollable" => UiWidgetKind::Scroll,
+            "progress" => UiWidgetKind::Progress,
+            "spacer" => UiWidgetKind::Spacer,
             _ => UiWidgetKind::Custom,
         };
 
@@ -399,14 +1675,23 @@ impl<'a> ParseCtx<'a> {
         let mut font_size: Option<UiScalarProp> = None;
         let mut color: Option<UiColorProp> = None;
         let mut overlay_color: Option<UiColorProp> = None;
+        let mut surface_color: Option<UiColorProp> = None;
+        let mut hovered_surface_color: Option<UiColorProp> = None;
+        let mut tint_color: Option<UiColorProp> = None;
         let mut visible: Option<UiExprProp> = None;
+        let mut enabled: Option<UiExprProp> = None;
         let mut button_image: Option<UiExprProp> = None;
         let mut hovered_button_image: Option<UiExprProp> = None;
+        let mut hovered_image_literal: Option<String> = None;
+        let mut pressed_image_literal: Option<String> = None;
         let mut background_image: Option<UiExprProp> = None;
         let mut gap: f32 = 0.0;
+        let mut padding: f32 = 0.0;
+        let mut centered: bool = false;
         let mut on_click_raw: Option<String> = None;
         let mut on_click_span: Option<Range<usize>> = None;
         let mut on_click_call_span: Option<Range<usize>> = None;
+        let mut modifiers: Vec<UiModifier> = Vec::with_capacity(chain.modifiers.len());
         let mut helper_art: Option<UiHelperArtSpans> = None;
 
         let mut content_raw: Option<String> = None;
@@ -452,6 +1737,48 @@ impl<'a> ParseCtx<'a> {
 
         for m in &chain.modifiers {
             let call_span = m.dot_span.start..m.call_span.end;
+            let args_raw = if !m.args.is_empty() {
+                let s = m.args.first().unwrap().span.start;
+                let e = m.args.last().unwrap().span.end;
+                self.source.get(s..e).unwrap_or("").trim().to_string()
+            } else {
+                String::new()
+            };
+            let block_raw = m.trailing_block.map(|tb| {
+                let raw_block = self.slice(tb.span).trim();
+                raw_block
+                    .strip_prefix('{')
+                    .and_then(|s| s.strip_suffix('}'))
+                    .unwrap_or(raw_block)
+                    .trim()
+                    .to_string()
+            });
+            let value_span = match (m.args.is_empty(), m.trailing_block) {
+                (true, Some(tb)) => Some(tb.span.range()),
+                (false, None) => {
+                    let s = m.args.first().unwrap().span.start;
+                    let e = m.args.last().unwrap().span.end;
+                    Some(s..e)
+                }
+                _ => None,
+            };
+            let full_raw = self
+                .source
+                .get(call_span.clone())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+
+            modifiers.push(UiModifier {
+                method: m.name.clone(),
+                category: ui_modifier_category(&m.name),
+                args_raw,
+                block_raw: block_raw.clone(),
+                full_raw,
+                call_span: call_span.clone(),
+                value_span,
+            });
+
             match m.name.as_str() {
                 "at" if !m.args.is_empty() => {
                     if let Some((unit, a, b)) = parse_coord_expr(&m.args[0].value) {
@@ -497,9 +1824,39 @@ impl<'a> ParseCtx<'a> {
                     let a = m.args.get(3).and_then(|x| eval_f32(&x.value)).unwrap_or(0.5);
                     overlay_color = Some(UiColorProp { r, g, b, a, call_span });
                 }
+                "surface" if m.args.len() >= 3 => {
+                    let r = eval_f32(&m.args[0].value).unwrap_or(0.12);
+                    let g = eval_f32(&m.args[1].value).unwrap_or(0.14);
+                    let b = eval_f32(&m.args[2].value).unwrap_or(0.20);
+                    let a = m.args.get(3).and_then(|x| eval_f32(&x.value)).unwrap_or(0.9);
+                    surface_color = Some(UiColorProp { r, g, b, a, call_span });
+                }
+                "hoveredSurface" if m.args.len() >= 3 => {
+                    let r = eval_f32(&m.args[0].value).unwrap_or(0.20);
+                    let g = eval_f32(&m.args[1].value).unwrap_or(0.24);
+                    let b = eval_f32(&m.args[2].value).unwrap_or(0.34);
+                    let a = m.args.get(3).and_then(|x| eval_f32(&x.value)).unwrap_or(0.95);
+                    hovered_surface_color = Some(UiColorProp { r, g, b, a, call_span });
+                }
+                "tint" if m.args.len() >= 3 => {
+                    let r = eval_f32(&m.args[0].value).unwrap_or(1.0);
+                    let g = eval_f32(&m.args[1].value).unwrap_or(1.0);
+                    let b = eval_f32(&m.args[2].value).unwrap_or(1.0);
+                    let a = m.args.get(3).and_then(|x| eval_f32(&x.value)).unwrap_or(1.0);
+                    tint_color = Some(UiColorProp { r, g, b, a, call_span });
+                }
                 "visible" if !m.args.is_empty() => {
                     let arg = &m.args[0].value;
                     visible = Some(UiExprProp {
+                        raw: self.slice(arg.span).trim().to_string(),
+                        literal: extract_string_literal(arg),
+                        call_span,
+                        arg_span: arg.span.range(),
+                    });
+                }
+                "enabled" if !m.args.is_empty() => {
+                    let arg = &m.args[0].value;
+                    enabled = Some(UiExprProp {
                         raw: self.slice(arg.span).trim().to_string(),
                         literal: extract_string_literal(arg),
                         call_span,
@@ -533,20 +1890,32 @@ impl<'a> ParseCtx<'a> {
                         arg_span: arg.span.range(),
                     });
                 }
+                "hovered" => {
+                    if let Some(tb) = m.trailing_block {
+                        hovered_image_literal = extract_first_image_literal(tb);
+                    }
+                }
+                "pressed" => {
+                    if let Some(tb) = m.trailing_block {
+                        pressed_image_literal = extract_first_image_literal(tb);
+                    }
+                }
                 "gap" if !m.args.is_empty() => {
                     if let Some(g) = eval_f32(&m.args[0].value) {
                         gap = g.max(0.0);
                     }
                 }
+                "padding" if !m.args.is_empty() => {
+                    if let Some(p) = eval_f32(&m.args[0].value) {
+                        padding = p.max(0.0);
+                    }
+                }
+                "centered" => {
+                    centered = true;
+                }
                 "onClick" => {
                     if let Some(tb) = m.trailing_block {
-                        let raw_block = self.slice(tb.span).trim();
-                        let inner = raw_block
-                            .strip_prefix('{')
-                            .and_then(|s| s.strip_suffix('}'))
-                            .unwrap_or(raw_block)
-                            .trim();
-                        on_click_raw = Some(inner.to_string());
+                        on_click_raw = block_raw;
                         on_click_span = Some(tb.span.range());
                         on_click_call_span = Some(call_span);
                     }
@@ -585,6 +1954,12 @@ impl<'a> ParseCtx<'a> {
                 }
                 UiWidgetKind::Button => (280.0, 84.0),
                 UiWidgetKind::Image => (240.0, 160.0),
+                UiWidgetKind::Slider => (360.0, 40.0),
+                UiWidgetKind::Progress => (360.0, 24.0),
+                UiWidgetKind::Toggle => (120.0, 48.0),
+                UiWidgetKind::Checkbox => (36.0, 36.0),
+                UiWidgetKind::TextInput => (420.0, 56.0),
+                UiWidgetKind::Spacer => (40.0, 40.0),
                 _ => (320.0, 80.0),
             },
         };
@@ -611,14 +1986,23 @@ impl<'a> ParseCtx<'a> {
             font_size,
             color,
             overlay_color,
+            surface_color,
+            hovered_surface_color,
+            tint_color,
             visible,
+            enabled,
             button_image,
             hovered_button_image,
+            hovered_image_literal,
+            pressed_image_literal,
             background_image,
             gap,
+            padding,
+            centered,
             on_click_raw,
             on_click_span,
             on_click_call_span,
+            modifiers,
             helper_art,
             resolved_rect,
             children: Vec::new(),
@@ -638,6 +2022,13 @@ impl<'a> ParseCtx<'a> {
             } else {
                 [lx, ly, parent_rect[2], parent_rect[3]]
             }
+        } else if padding > 0.0 {
+            [
+                resolved_rect[0] + padding,
+                resolved_rect[1] + padding,
+                (resolved_rect[2] - padding * 2.0).max(8.0),
+                (resolved_rect[3] - padding * 2.0).max(8.0),
+            ]
         } else {
             resolved_rect
         };
@@ -678,10 +2069,11 @@ impl<'a> ParseCtx<'a> {
         }
         if chain.trailing_block.is_some() || kind == UiWidgetKind::ChoiceOptions {
             // Flow-stack direct children inside Column / Row / ChoiceOptions when they omit explicit `.at(...)`.
-            if matches!(kind, UiWidgetKind::Column | UiWidgetKind::Row | UiWidgetKind::ChoiceOptions) {
+            if matches!(kind, UiWidgetKind::Column | UiWidgetKind::Row | UiWidgetKind::ChoiceOptions)
+            {
                 let child_ids = self.nodes[id].children.clone();
-                let mut cursor_x = resolved_rect[0];
-                let mut cursor_y = resolved_rect[1];
+                let mut cursor_x = child_parent_rect[0];
+                let mut cursor_y = child_parent_rect[1];
                 let is_row = kind == UiWidgetKind::Row;
                 for cid in child_ids {
                     if self.nodes[cid].position.is_some() {
@@ -702,6 +2094,103 @@ impl<'a> ParseCtx<'a> {
             }
         }
     }
+}
+
+fn find_else_keyword_start(source: &str, after_then: usize, before_else_block: usize) -> usize {
+    let start = after_then.min(source.len());
+    let end = before_else_block.min(source.len());
+    if start < end
+        && let Some(rel) = source[start..end].find("else")
+    {
+        return start + rel;
+    }
+    before_else_block
+}
+
+fn block_contains_widgets(block: &Block) -> bool {
+    for stmt in &block.statements {
+        match stmt {
+            Stmt::Expr(e) | Stmt::Let { value: e, .. } | Stmt::Return { value: Some(e), .. } => {
+                if expr_contains_widget(e) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                if block_contains_widgets(then_block)
+                    || else_block.as_ref().is_some_and(block_contains_widgets)
+                {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. } => {
+                if block_contains_widgets(body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_contains_widget(expr: &Expr) -> bool {
+    if let Some(chain) = unwrap_widget_chain(expr) {
+        if is_recognized_widget(&chain.callee_name) {
+            return true;
+        }
+        if chain.trailing_block.is_some_and(block_contains_widgets) {
+            return true;
+        }
+        if chain.root_args.iter().any(|a| expr_contains_widget(&a.value)) {
+            return true;
+        }
+    }
+    match &expr.kind {
+        ExprKind::Block(b) | ExprKind::Lambda { body: b, .. } => block_contains_widgets(b),
+        _ => false,
+    }
+}
+
+fn extract_first_image_literal(block: &Block) -> Option<String> {
+    for stmt in &block.statements {
+        match stmt {
+            Stmt::Expr(e) | Stmt::Return { value: Some(e), .. } => {
+                if let Some(chain) = unwrap_widget_chain(e) {
+                    if matches!(chain.callee_name.as_str(), "image" | "art")
+                        && let Some(arg0) = chain.root_args.first()
+                        && let Some(lit) = extract_string_literal(&arg0.value)
+                    {
+                        return Some(lit);
+                    }
+                    if let Some(tb) = chain.trailing_block
+                        && let Some(found) = extract_first_image_literal(tb)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                if let Some(found) = extract_first_image_literal(then_block) {
+                    return Some(found);
+                }
+                if let Some(eb) = else_block
+                    && let Some(found) = extract_first_image_literal(eb)
+                {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn offset_subtree(nodes: &mut [UiWidgetNode], id: usize, dx: f32, dy: f32) {
@@ -773,10 +2262,7 @@ fn unwrap_widget_chain<'a>(expr: &'a Expr) -> Option<WidgetChain<'a>> {
 }
 
 fn is_passthrough_wrapper(name: &str) -> bool {
-    matches!(
-        name,
-        "languageFont" | "advController" | "styled" | "wrap"
-    )
+    matches!(name, "languageFont" | "advController" | "styled" | "wrap")
 }
 
 fn is_recognized_widget(name: &str) -> bool {
@@ -793,8 +2279,12 @@ fn is_recognized_widget(name: &str) -> bool {
             | "choiceOptions"
             | "slider"
             | "toggle"
+            | "checkbox"
             | "textInput"
             | "scroll"
+            | "scrollable"
+            | "progress"
+            | "spacer"
     )
 }
 
@@ -880,6 +2370,482 @@ fn apply_span_replacements(source: &str, mut edits: Vec<(Range<usize>, String)>)
     out
 }
 
+// ---------------------------------------------------------------------------
+// Generalized Lossless Modifier Editing
+// ---------------------------------------------------------------------------
+
+/// Format a modifier method and user-provided argument/block syntax into valid HKS chain text.
+pub fn format_modifier_call(method: &str, args_or_block: &str) -> String {
+    let trimmed = args_or_block.trim();
+    let spec = ui_modifier_spec(method);
+
+    if trimmed.is_empty() {
+        if let Some(s) = spec {
+            if s.is_zero_arg {
+                return format!(".{method}()");
+            }
+            if s.is_block {
+                return format!(".{method} {}", s.default_syntax);
+            }
+            return format!(".{method}{}", s.default_syntax);
+        }
+        return format!(".{method}()");
+    }
+
+    if trimmed.starts_with('{') {
+        return format!(".{method} {trimmed}");
+    }
+    if trimmed.starts_with('(') {
+        return format!(".{method}{trimmed}");
+    }
+
+    if method == "onShortcut" {
+        if let Some(brace_pos) = trimmed.find('{') {
+            let key = trimmed[..brace_pos].trim().trim_end_matches(',');
+            let body = trimmed[brace_pos..].trim();
+            return format!(".onShortcut({key}) {body}");
+        }
+        return format!(".onShortcut({trimmed}) {{ () }}");
+    }
+
+    if spec.is_some_and(|s| s.is_block) {
+        return format!(".{method} {{ {trimmed} }}");
+    }
+
+    format!(".{method}({trimmed})")
+}
+
+fn extract_shortcut_key(args_or_block: &str) -> Option<String> {
+    let t = args_or_block.trim();
+    let inner = t.strip_prefix('(').unwrap_or(t);
+    let end = inner.find(')').or_else(|| inner.find('{'))?;
+    let key = inner[..end].trim();
+    (!key.is_empty()).then(|| key.to_string())
+}
+
+/// Losslessly insert or update any engine UI modifier on a widget node.
+///
+/// For `onShortcut`, matches an existing modifier with the same key argument so multiple
+/// shortcuts on a single screen coexist cleanly.
+pub fn upsert_widget_modifier(
+    source: &str,
+    node: &UiWidgetNode,
+    method: &str,
+    args_or_block: &str,
+) -> String {
+    if node.kind.is_control_flow() {
+        return source.to_string();
+    }
+    let formatted = format_modifier_call(method, args_or_block);
+
+    let existing = if method == "onShortcut" {
+        let want_key = extract_shortcut_key(args_or_block);
+        want_key.and_then(|k| {
+            node.modifiers
+                .iter()
+                .find(|m| m.method == "onShortcut" && m.args_raw.trim() == k)
+        })
+    } else {
+        node.modifiers.iter().find(|m| m.method == method)
+    };
+
+    if let Some(existing_mod) = existing {
+        apply_span_replacements(source, vec![(existing_mod.call_span.clone(), formatted)])
+    } else {
+        apply_span_replacements(source, vec![(node.expr_span.end..node.expr_span.end, formatted)])
+    }
+}
+
+/// Losslessly update a specific parsed `UiModifier` instance in place.
+pub fn upsert_widget_modifier_at(
+    source: &str,
+    modifier: &UiModifier,
+    args_or_block: &str,
+) -> String {
+    let formatted = format_modifier_call(&modifier.method, args_or_block);
+    apply_span_replacements(source, vec![(modifier.call_span.clone(), formatted)])
+}
+
+/// Losslessly remove the first modifier with the given method name from a widget node.
+pub fn remove_widget_modifier(source: &str, node: &UiWidgetNode, method: &str) -> String {
+    let Some(m) = node.modifiers.iter().find(|m| m.method == method) else {
+        return source.to_string();
+    };
+    remove_widget_modifier_at(source, m)
+}
+
+/// Losslessly remove a specific parsed `UiModifier` instance from the source.
+pub fn remove_widget_modifier_at(source: &str, modifier: &UiModifier) -> String {
+    let mut range = modifier.call_span.clone();
+    range.start = range.start.min(source.len());
+    range.end = range.end.min(source.len());
+    // If this modifier occupies its own chained line, remove the whole line cleanly.
+    let line_start = source[..range.start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = source[range.end..]
+        .find('\n')
+        .map(|i| range.end + i + 1)
+        .unwrap_or(source.len());
+    if source[line_start..range.start].trim().is_empty()
+        && source[range.end..line_end].trim().is_empty()
+    {
+        range = line_start..line_end;
+    }
+    apply_span_replacements(source, vec![(range, String::new())])
+}
+
+// ---------------------------------------------------------------------------
+// Lossless Module Outline Editors (Screen Params, Close Callback, Imports, State Vars, Helpers)
+// ---------------------------------------------------------------------------
+
+fn format_param_list(params: &[(String, Option<String>)]) -> String {
+    params
+        .iter()
+        .map(|(name, ty)| match ty {
+            Some(t) if !t.trim().is_empty() => format!("{name}: {}", t.trim()),
+            _ => name.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Add or update a typed parameter on an exported UI entry point (e.g. `page: Int`).
+/// Keeps `close: Fn(...) -> Unit` as the trailing parameter if present.
+pub fn upsert_entry_param(
+    source: &str,
+    entry: &UiEntryPointDecl,
+    param_name: &str,
+    param_type: &str,
+) -> String {
+    let name = param_name.trim();
+    if name.is_empty() {
+        return source.to_string();
+    }
+    let ty = param_type.trim();
+    let ty_opt = (!ty.is_empty()).then(|| ty.to_string());
+
+    let mut params: Vec<(String, Option<String>)> = entry
+        .params
+        .iter()
+        .map(|p| (p.name.clone(), p.ty_raw.clone()))
+        .collect();
+
+    if let Some(existing) = params.iter_mut().find(|(n, _)| n == name) {
+        existing.1 = ty_opt;
+    } else if let Some(close_idx) = params.iter().position(|(n, _)| n == "close") {
+        params.insert(close_idx, (name.to_string(), ty_opt));
+    } else {
+        params.push((name.to_string(), ty_opt));
+    }
+
+    let formatted = format_param_list(&params);
+    apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)])
+}
+
+/// Remove a parameter by name from an exported UI entry point.
+pub fn remove_entry_param(source: &str, entry: &UiEntryPointDecl, param_name: &str) -> String {
+    let params: Vec<(String, Option<String>)> = entry
+        .params
+        .iter()
+        .filter(|p| p.name != param_name)
+        .map(|p| (p.name.clone(), p.ty_raw.clone()))
+        .collect();
+    if params.len() == entry.params.len() {
+        return source.to_string();
+    }
+    let formatted = format_param_list(&params);
+    apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)])
+}
+
+/// Set or remove the modal `close: Fn(T) -> Unit` callback parameter on an exported UI entry point.
+///
+/// - `None`: non-modal screen (removes `close` parameter).
+/// - `Some("")` or `Some("Unit")`: `close: Fn() -> Unit`.
+/// - `Some(ty)`: `close: Fn(<ty>) -> Unit`.
+pub fn set_entry_close_callback(
+    source: &str,
+    entry: &UiEntryPointDecl,
+    close_result_type: Option<&str>,
+) -> String {
+    let mut params: Vec<(String, Option<String>)> = entry
+        .params
+        .iter()
+        .filter(|p| p.name != "close")
+        .map(|p| (p.name.clone(), p.ty_raw.clone()))
+        .collect();
+
+    if let Some(raw_ty) = close_result_type {
+        let trimmed = raw_ty.trim();
+        let fn_ty = if trimmed.is_empty() || trimmed == "Unit" || trimmed == "()" {
+            "Fn() -> Unit".to_string()
+        } else {
+            format!("Fn({trimmed}) -> Unit")
+        };
+        params.push(("close".to_string(), Some(fn_ty)));
+    }
+
+    let formatted = format_param_list(&params);
+    apply_span_replacements(source, vec![(entry.params_span.clone(), formatted)])
+}
+
+fn expand_decl_span_start(source: &str, span: Range<usize>) -> Range<usize> {
+    let mut start = span.start.min(source.len());
+    let end = span.end.min(source.len());
+    let line_start = source[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    if source[line_start..start].trim() == "global" {
+        start = line_start
+            + source[line_start..start]
+                .find("global")
+                .unwrap_or(0);
+    }
+    start..end
+}
+
+fn full_span_line_range(source: &str, span: Range<usize>) -> Range<usize> {
+    let expanded = expand_decl_span_start(source, span);
+    let mut start = expanded.start;
+    let mut end = expanded.end;
+    let line_start = source[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = source[end..]
+        .find('\n')
+        .map(|i| end + i + 1)
+        .unwrap_or(source.len());
+    if source[line_start..start].trim().is_empty() && source[end..line_end].trim().is_empty() {
+        start = line_start;
+        end = line_end;
+    }
+    start..end
+}
+
+/// Losslessly delete any top-level outline declaration (import, state var, or helper function).
+pub fn remove_outline_span(source: &str, span: Range<usize>) -> String {
+    let range = full_span_line_range(source, span);
+    apply_span_replacements(source, vec![(range, String::new())])
+}
+
+/// Losslessly insert a top-level `@module` destructuring import (`let .{ names } = @mod`).
+pub fn add_module_import(
+    source: &str,
+    outline: &UiModuleOutline,
+    names: &str,
+    module_ref: &str,
+) -> String {
+    let mod_trimmed = module_ref.trim();
+    if mod_trimmed.is_empty() {
+        return source.to_string();
+    }
+    let normalized_mod = if mod_trimmed.starts_with('@') {
+        mod_trimmed.to_string()
+    } else {
+        format!("@{mod_trimmed}")
+    };
+    let clean_names = names
+        .trim()
+        .strip_prefix(".{")
+        .unwrap_or(names.trim())
+        .strip_suffix('}')
+        .unwrap_or(names.trim())
+        .trim();
+    let stmt_line = if clean_names.is_empty() {
+        let alias = normalized_mod
+            .rsplit('.')
+            .next()
+            .unwrap_or("mod_ref")
+            .trim_start_matches('@');
+        format!("let {alias} = {normalized_mod}\n")
+    } else {
+        format!("let .{{ {clean_names} }} = {normalized_mod}\n")
+    };
+
+    let insert_at = outline
+        .imports
+        .last()
+        .map(|imp| full_span_line_range(source, imp.span.clone()).end)
+        .unwrap_or(0);
+    let mut out = source.to_string();
+    if insert_at > 0 && !out[..insert_at].ends_with('\n') {
+        out.insert(insert_at, '\n');
+        out.insert_str(insert_at + 1, &stmt_line);
+    } else {
+        out.insert_str(insert_at, &stmt_line);
+    }
+    out
+}
+
+/// Losslessly insert a top-level `global var` / `let` state declaration.
+pub fn add_module_state_var(
+    source: &str,
+    outline: &UiModuleOutline,
+    is_global: bool,
+    mutable: bool,
+    name: &str,
+    ty: Option<&str>,
+    initial_value: &str,
+) -> String {
+    let var_name = name.trim();
+    if var_name.is_empty() {
+        return source.to_string();
+    }
+    let val = initial_value.trim();
+    let decl_line = format_state_var_decl(is_global, mutable, var_name, ty, val);
+
+    let insert_at = outline
+        .state_vars
+        .last()
+        .map(|v| full_span_line_range(source, v.span.clone()).end)
+        .or_else(|| {
+            outline
+                .imports
+                .last()
+                .map(|i| full_span_line_range(source, i.span.clone()).end)
+        })
+        .unwrap_or(0);
+
+    let mut out = source.to_string();
+    if insert_at > 0 && !out[..insert_at].ends_with('\n') {
+        out.insert(insert_at, '\n');
+        out.insert_str(insert_at + 1, &decl_line);
+    } else {
+        out.insert_str(insert_at, &decl_line);
+    }
+    out
+}
+
+/// Losslessly update an existing module state declaration in place.
+pub fn update_module_state_var(
+    source: &str,
+    var: &UiStateVarDecl,
+    name: &str,
+    ty: Option<&str>,
+    initial_value: &str,
+) -> String {
+    let var_name = name.trim();
+    if var_name.is_empty() {
+        return source.to_string();
+    }
+    let line = format_state_var_decl(
+        var.is_global,
+        var.mutable,
+        var_name,
+        ty,
+        initial_value.trim(),
+    );
+    let trimmed_line = line.trim_end_matches('\n').to_string();
+    let span = expand_decl_span_start(source, var.span.clone());
+    apply_span_replacements(source, vec![(span, trimmed_line)])
+}
+
+fn format_state_var_decl(
+    is_global: bool,
+    mutable: bool,
+    name: &str,
+    ty: Option<&str>,
+    initial_value: &str,
+) -> String {
+    let prefix = match (is_global, mutable) {
+        (true, true) => "global var",
+        (true, false) => "global let",
+        (false, true) => "var",
+        (false, false) => "let",
+    };
+    let ty_part = ty
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| format!(": {t}"))
+        .unwrap_or_default();
+    let val_part = if initial_value.is_empty() {
+        String::new()
+    } else {
+        format!(" = {initial_value}")
+    };
+    format!("{prefix} {name}{ty_part}{val_part}\n")
+}
+
+/// Losslessly insert a top-level helper function (`fn` or `global fn`) above the first exported UI
+/// entry point (or at the end of the file).
+pub fn add_helper_function(
+    source: &str,
+    outline: &UiModuleOutline,
+    exported: bool,
+    name: &str,
+    params: &str,
+    return_type: &str,
+    body: &str,
+) -> String {
+    let fn_name = name.trim();
+    if fn_name.is_empty() {
+        return source.to_string();
+    }
+    let fn_src = format_helper_fn_decl(exported, fn_name, params, return_type, body);
+
+    let insert_at = outline
+        .entries
+        .first()
+        .map(|e| full_span_line_range(source, e.span.clone()).start)
+        .unwrap_or(source.len());
+
+    let mut out = source.to_string();
+    let mut snippet = fn_src;
+    if insert_at > 0 && !out[..insert_at].ends_with('\n') {
+        snippet.insert(0, '\n');
+    }
+    snippet.push('\n');
+    out.insert_str(insert_at, &snippet);
+    out
+}
+
+/// Losslessly update an existing top-level helper function in place.
+pub fn update_helper_function(
+    source: &str,
+    helper: &UiHelperFnDecl,
+    exported: bool,
+    name: &str,
+    params: &str,
+    return_type: &str,
+    body: &str,
+) -> String {
+    let fn_name = name.trim();
+    if fn_name.is_empty() {
+        return source.to_string();
+    }
+    let fn_src = format_helper_fn_decl(exported, fn_name, params, return_type, body);
+    let span = expand_decl_span_start(source, helper.span.clone());
+    apply_span_replacements(
+        source,
+        vec![(span, fn_src.trim_end_matches('\n').to_string())],
+    )
+}
+
+fn format_helper_fn_decl(
+    exported: bool,
+    name: &str,
+    params: &str,
+    return_type: &str,
+    body: &str,
+) -> String {
+    let kw = if exported { "global fn" } else { "fn" };
+    let ret = return_type.trim();
+    let ret_part = if ret.is_empty() {
+        String::new()
+    } else {
+        format!(" -> {ret}")
+    };
+    let body_trimmed = body.trim();
+    let inner = if body_trimmed.is_empty() {
+        "    ()".to_string()
+    } else {
+        body_trimmed
+            .lines()
+            .map(|l| format!("    {}", l.trim()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!("{kw} {name}({}){ret_part} {{\n{inner}\n}}\n", params.trim())
+}
+
+// ---------------------------------------------------------------------------
+// Existing Typed Lossless Property Editors
+// ---------------------------------------------------------------------------
+
 /// Losslessly update a widget's position and size in `.ui.hks` source, preserving `.abs` vs `.rel`
 /// units and `art(asset, x, y, w, h)` helper calls when present.
 pub fn update_widget_rect(
@@ -891,6 +2857,9 @@ pub fn update_widget_rect(
     new_w: f32,
     new_h: f32,
 ) -> String {
+    if node.kind.is_control_flow() {
+        return source.to_string();
+    }
     let rel_x = new_x - parent_rect[0];
     let rel_y = new_y - parent_rect[1];
     let clamped_w = new_w.max(8.0);
@@ -980,7 +2949,7 @@ pub fn update_widget_rect(
     apply_span_replacements(source, edits)
 }
 
-/// Losslessly update a widget's primary text or image asset expression.
+/// Losslessly update a widget's primary text, image asset, or control-flow condition expression.
 pub fn update_widget_content(source: &str, node: &UiWidgetNode, new_expr: &str) -> String {
     let trimmed = new_expr.trim();
     if trimmed.is_empty() {
@@ -1114,7 +3083,7 @@ pub fn update_widget_on_click(source: &str, node: &UiWidgetNode, new_body: &str)
     }
 }
 
-/// Insert a new widget statement cleanly at the end of a container block (or root `canvas`).
+/// Insert a new widget or control-flow statement cleanly at the end of a container block.
 pub fn insert_widget_into_container(
     source: &str,
     container: Option<&UiWidgetNode>,
@@ -1135,11 +3104,23 @@ pub fn insert_widget_into_container(
     let cx = (cw * 0.25).round();
     let cy = (ch * 0.35).round();
 
-    let indent = "        ";
+    let line_start = source[..close_brace]
+        .rfind('\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let prefix_on_close_line = &source[line_start..close_brace];
+    let base_indent = if prefix_on_close_line.trim().is_empty() {
+        prefix_on_close_line
+    } else {
+        "    "
+    };
+    let indent = format!("{base_indent}    ");
+
+    let asset = default_texture.unwrap_or("ui/placeholder");
     let snippet = match kind {
         UiInsertWidgetKind::Image => {
-            let asset = default_texture.unwrap_or("bg/placeholder");
-            format!("{indent}image(\"{asset}\").at(.abs({cx}, {cy})).size(.abs(480, 270))\n")
+            let img_asset = default_texture.unwrap_or("bg/placeholder");
+            format!("{indent}image(\"{img_asset}\").at(.abs({cx}, {cy})).size(.abs(480, 270))\n")
         }
         UiInsertWidgetKind::Text => {
             format!(
@@ -1152,9 +3133,9 @@ pub fn insert_widget_into_container(
             )
         }
         UiInsertWidgetKind::ImageButton => {
-            let asset = default_texture.unwrap_or("ui/button");
+            let btn_asset = default_texture.unwrap_or("ui/button");
             format!(
-                "{indent}button {{ spacer() }}.at(.abs({cx}, {cy})).size(.abs(260, 84)).buttonImage(\"{asset}\").hoveredButtonImage(\"{asset}\").onClick {{ () }}\n"
+                "{indent}button {{ spacer() }}.at(.abs({cx}, {cy})).size(.abs(260, 84)).buttonImage(\"{btn_asset}\").hoveredButtonImage(\"{btn_asset}\").onClick {{ () }}\n"
             )
         }
         UiInsertWidgetKind::Column => {
@@ -1163,14 +3144,56 @@ pub fn insert_widget_into_container(
         UiInsertWidgetKind::Row => {
             format!("{indent}row {{\n{indent}}}.at(.abs({cx}, {cy})).size(.abs(600, 100)).gap(16)\n")
         }
+        UiInsertWidgetKind::Slider => {
+            format!(
+                "{indent}slider(0.5, 0.0, 1.0).at(.abs({cx}, {cy})).size(.abs(360, 40)).onChange {{ v: Float -> () }}\n"
+            )
+        }
+        UiInsertWidgetKind::Toggle => {
+            format!(
+                "{indent}toggle(false) {{ image(\"{asset}\") }}.at(.abs({cx}, {cy})).size(.abs(120, 48)).onChange {{ v: Bool -> () }}\n"
+            )
+        }
+        UiInsertWidgetKind::Checkbox => {
+            format!(
+                "{indent}checkbox(false).at(.abs({cx}, {cy})).size(.abs(36, 36)).onChange {{ v: Bool -> () }}\n"
+            )
+        }
+        UiInsertWidgetKind::Scrollable => {
+            format!(
+                "{indent}scrollable {{\n{indent}    column {{\n{indent}        text(\"Scroll Item\").fontSize(28).color(1, 1, 1, 1)\n{indent}    }}.gap(12)\n{indent}}}.at(.abs({cx}, {cy})).size(.abs(640, 420))\n"
+            )
+        }
+        UiInsertWidgetKind::Progress => {
+            format!(
+                "{indent}progress(0.5).range(0.0, 1.0).at(.abs({cx}, {cy})).size(.abs(360, 24))\n"
+            )
+        }
+        UiInsertWidgetKind::TextInput => {
+            format!(
+                "{indent}textInput(\"\").placeholder(\"Enter text...\").at(.abs({cx}, {cy})).size(.abs(420, 56)).onChange {{ v: String -> () }}\n"
+            )
+        }
+        UiInsertWidgetKind::Spacer => {
+            format!("{indent}spacer().size(.abs(40, 40))\n")
+        }
+        UiInsertWidgetKind::ChoiceOptions => {
+            format!(
+                "{indent}choiceOptions {{ index: Int, label: String ->\n{indent}    button(index) {{ text(label).fontSize(32).color(1, 1, 1, 1) }}.size(.abs(720, 80)).overlay(0.14, 0.16, 0.22, 0.90)\n{indent}}}.gap(16)\n"
+            )
+        }
+        UiInsertWidgetKind::IfBlock => {
+            format!(
+                "{indent}if true {{\n{indent}    text(\"Conditional\").at(.abs({cx}, {cy})).size(.abs(360, 56)).fontSize(32).color(1, 1, 1, 1)\n{indent}}}\n"
+            )
+        }
+        UiInsertWidgetKind::WhileLoop => {
+            format!(
+                "{indent}var loopIdx = 0\n{indent}while loopIdx < 3 {{\n{indent}    text(\"Row \" + loopIdx.toString()).fontSize(28).color(1, 1, 1, 1)\n{indent}    loopIdx = loopIdx + 1\n{indent}}}\n"
+            )
+        }
     };
 
-    // Preserve indentation before closing `}`
-    let line_start = source[..close_brace]
-        .rfind('\n')
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let prefix_on_close_line = &source[line_start..close_brace];
     let insert_at = if prefix_on_close_line.trim().is_empty() {
         line_start
     } else {
@@ -1249,7 +3272,11 @@ pub fn move_widget_sibling(
     out.push_str(&source[rb.end..]);
 
     // Re-parse to locate the moved widget's exact new node ID at `target_pos` inside the same parent.
-    let reparsed = parse_ui_document(&out, canvas_size);
+    let reparsed = parse_ui_document_entry(
+        &out,
+        canvas_size,
+        model.outline.active_entry_name.as_deref(),
+    );
     let new_id = match parent_id {
         Some(pid) => reparsed
             .node(pid)
@@ -1258,6 +3285,39 @@ pub fn move_widget_sibling(
         None => reparsed.root_ids.get(target_pos).copied().unwrap_or(node_id),
     };
     Some((out, new_id))
+}
+
+/// Generate a clean, engine-validated custom UI screen starter scaled to `canvas_size`.
+pub fn custom_ui_screen_starter(title: &str, canvas_size: (u32, u32)) -> String {
+    let w = canvas_size.0.max(640) as f32;
+    let h = canvas_size.1.max(360) as f32;
+    let sx = w / 1920.0;
+    let sy = h / 1080.0;
+    let s = sx.min(sy);
+    let p = |v: f32| (v * sx).round() as i64;
+    let q = |v: f32| (v * sy).round() as i64;
+    let f = |v: f32| (v * s).round().max(18.0) as i64;
+    let clean_title = title.replace('"', "'");
+
+    format!(
+        "global fn view(close: Fn() -> Unit) -> UiNode {{\n\
+         \x20   canvas {{\n\
+         \x20       column {{\n\
+         \x20           text(\"{clean_title}\").fontSize({}).color(1.0, 1.0, 1.0, 1.0)\n\
+         \x20           button {{ text(\"Close\").fontSize({}).color(1, 1, 1, 1) }}.size(.abs({}, {})).overlay(0.16, 0.20, 0.28, 0.92).onClick {{ close() }}\n\
+         \x20       }}.at(.abs({}, {})).size(.abs({}, {})).gap({})\n\
+         \x20   }}.overlay(0.03, 0.04, 0.07, 0.86).onBack {{ close() }}\n\
+         }}\n",
+        f(44.0),
+        f(30.0),
+        p(280.0),
+        q(76.0),
+        p(640.0),
+        q(320.0),
+        p(640.0),
+        q(360.0),
+        q(24.0),
+    )
 }
 
 /// Generate a clean, engine-validated `.ui.hks` starter template scaled to `canvas_size`.
@@ -1481,12 +3541,19 @@ mod tests {
 
         let model = parse_ui_document(&src, (2560, 1440));
         assert!(model.parse_error.is_none());
-        assert!(model.nodes.len() >= 4, "expected canvas + column + 2 texts, got {}", model.nodes.len());
+        assert!(
+            model.nodes.len() >= 4,
+            "expected canvas + column + 2 texts, got {}",
+            model.nodes.len()
+        );
 
         let speaker = model
             .nodes
             .iter()
-            .find(|n| n.kind == UiWidgetKind::Text && n.content_raw.as_deref() == Some("dialogue.speaker"))
+            .find(|n| {
+                n.kind == UiWidgetKind::Text
+                    && n.content_raw.as_deref() == Some("dialogue.speaker")
+            })
             .expect("speaker text widget");
         let parent_rect = model.nodes[speaker.parent_id.unwrap()].resolved_rect;
         let updated = update_widget_rect(
@@ -1528,7 +3595,12 @@ mod tests {
             Some("title/background"),
         );
         let m1 = parse_ui_document(&with_bg, (1920, 1080));
-        let img_id1 = m1.nodes.iter().find(|n| n.kind == UiWidgetKind::Image).unwrap().id;
+        let img_id1 = m1
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Image)
+            .unwrap()
+            .id;
         let (swapped1, img_id2) =
             move_widget_sibling(&with_bg, &m1, img_id1, true, (1920, 1080)).unwrap();
         let m2 = parse_ui_document(&swapped1, (1920, 1080));
@@ -1537,7 +3609,10 @@ mod tests {
             move_widget_sibling(&swapped1, &m2, img_id2, true, (1920, 1080)).unwrap();
         let m3 = parse_ui_document(&swapped2, (1920, 1080));
         assert_eq!(m3.node(img_id3).unwrap().kind, UiWidgetKind::Image);
-        assert_eq!(m3.nodes[0].children[0], img_id3, "Image should now be first child of Canvas");
+        assert_eq!(
+            m3.nodes[0].children[0], img_id3,
+            "Image should now be first child of Canvas"
+        );
 
         // Validate all standalone VN UI screen templates compile cleanly with engine
         for tmpl in [
@@ -1571,7 +3646,10 @@ global fn view() -> UiNode {
         let model = parse_ui_document(helper_src, (2560, 1440));
         assert!(model.parse_error.is_none());
         assert!(
-            model.nodes.iter().any(|n| n.content_literal.as_deref() == Some("ui/adv/frame/bottom")),
+            model
+                .nodes
+                .iter()
+                .any(|n| n.content_literal.as_deref() == Some("ui/adv/frame/bottom")),
             "should parse art() helper widgets"
         );
 
@@ -1657,6 +3735,226 @@ global fn view() -> UiNode {
         assert_eq!(
             btn2.button_image.as_ref().and_then(|p| p.literal.as_deref()),
             Some("ui/select/normal")
+        );
+    }
+
+    #[test]
+    fn lossless_modifiers_multi_state_button_and_shortcuts_compile_cleanly() {
+        let base = custom_ui_screen_starter("Confirm", (1920, 1080));
+        let diags0 = hiraku_engine::authoring::check_ui_source("ui/confirm.hks", &base);
+        assert!(diags0.is_empty(), "starter must compile: {diags0:?}");
+
+        let m0 = parse_ui_document(&base, (1920, 1080));
+        let btn = m0
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Button)
+            .expect("button");
+
+        // Add .hovered, .pressed, .enabled, .hoveredSurface, .hoverScale, .pressScale, .onHoverChange
+        let s1 = upsert_widget_modifier(
+            &base,
+            btn,
+            "hovered",
+            "{ text(\"Close!\").fontSize(32).color(1, 0.95, 0.6, 1) }",
+        );
+        let m1 = parse_ui_document(&s1, (1920, 1080));
+        let btn1 = m1.nodes.iter().find(|n| n.kind == UiWidgetKind::Button).unwrap();
+        let s2 = upsert_widget_modifier(
+            &s1,
+            btn1,
+            "pressed",
+            "{ text(\"Closing\").fontSize(30).color(0.8, 0.85, 1, 1) }",
+        );
+        let m2 = parse_ui_document(&s2, (1920, 1080));
+        let btn2 = m2.nodes.iter().find(|n| n.kind == UiWidgetKind::Button).unwrap();
+        let s3 = upsert_widget_modifier(&s2, btn2, "enabled", "true");
+        let m3 = parse_ui_document(&s3, (1920, 1080));
+        let btn3 = m3.nodes.iter().find(|n| n.kind == UiWidgetKind::Button).unwrap();
+        let s4 = upsert_widget_modifier(&s3, btn3, "onHoverChange", "{ h: Bool -> () }");
+        let m4 = parse_ui_document(&s4, (1920, 1080));
+        let canvas = m4.nodes.iter().find(|n| n.kind == UiWidgetKind::Canvas).unwrap();
+        let s5 = upsert_widget_modifier(&s4, canvas, "onShortcut", "(\"Escape\") { close() }");
+        let m5 = parse_ui_document(&s5, (1920, 1080));
+        let canvas5 = m5.nodes.iter().find(|n| n.kind == UiWidgetKind::Canvas).unwrap();
+        let s6 = upsert_widget_modifier(&s5, canvas5, "pauseScene", "true");
+
+        let diags = hiraku_engine::authoring::check_ui_source("ui/confirm.hks", &s6);
+        assert!(diags.is_empty(), "multi-state button & shortcuts must compile: {diags:?}\n{s6}");
+
+        // Remove modifier cleanly
+        let m6 = parse_ui_document(&s6, (1920, 1080));
+        let btn6 = m6.nodes.iter().find(|n| n.kind == UiWidgetKind::Button).unwrap();
+        assert!(btn6.modifiers.iter().any(|m| m.method == "hovered"));
+        assert!(btn6.modifiers.iter().any(|m| m.method == "pressed"));
+        assert!(btn6.modifiers.iter().any(|m| m.method == "onHoverChange"));
+        let s7 = remove_widget_modifier(&s6, btn6, "onHoverChange");
+        assert!(!s7.contains(".onHoverChange"));
+        let diags7 = hiraku_engine::authoring::check_ui_source("ui/confirm.hks", &s7);
+        assert!(diags7.is_empty(), "after removing modifier must compile: {diags7:?}");
+    }
+
+    #[test]
+    fn recognizes_all_widgets_control_flow_and_insert_kinds() {
+        let base = r#"global fn view(close: Fn() -> Unit) -> UiNode {
+    canvas {
+        text("Base").at(.abs(40, 40)).size(.abs(300, 56)).fontSize(32).color(1, 1, 1, 1)
+    }.onBack { close() }
+}
+"#;
+        let all_kinds = [
+            UiInsertWidgetKind::Image,
+            UiInsertWidgetKind::Text,
+            UiInsertWidgetKind::Button,
+            UiInsertWidgetKind::ImageButton,
+            UiInsertWidgetKind::Column,
+            UiInsertWidgetKind::Row,
+            UiInsertWidgetKind::Slider,
+            UiInsertWidgetKind::Toggle,
+            UiInsertWidgetKind::Checkbox,
+            UiInsertWidgetKind::Scrollable,
+            UiInsertWidgetKind::Progress,
+            UiInsertWidgetKind::TextInput,
+            UiInsertWidgetKind::Spacer,
+            UiInsertWidgetKind::ChoiceOptions,
+            UiInsertWidgetKind::IfBlock,
+            UiInsertWidgetKind::WhileLoop,
+        ];
+
+        for kind in all_kinds {
+            let m = parse_ui_document(base, (1920, 1080));
+            let root = m.node(m.root_container_id().unwrap());
+            let inserted = insert_widget_into_container(base, root, kind, (1920, 1080), Some("ui/icon"));
+            let diags = hiraku_engine::authoring::check_ui_source("ui/test_insert.hks", &inserted);
+            assert!(
+                diags.is_empty(),
+                "inserted widget {kind:?} must compile cleanly: {diags:?}\n{inserted}"
+            );
+            let parsed = parse_ui_document(&inserted, (1920, 1080));
+            assert!(parsed.parse_error.is_none());
+            assert!(
+                parsed.nodes.len() > m.nodes.len(),
+                "inserted widget {kind:?} should appear in parsed tree"
+            );
+        }
+
+        // Verify IfBranch, ElseBranch, LoopBlock, Scrollable, Slider, Progress, Checkbox, Spacer
+        let complex = r#"global fn view(close: Fn() -> Unit) -> UiNode {
+    var showExtra = true
+    canvas {
+        scrollable {
+            column {
+                if showExtra {
+                    slider(0.5, 0.0, 1.0).size(.abs(320, 36)).skin("ui/track", "ui/fill", "ui/thumb").onChange { v: Float -> () }
+                } else {
+                    progress(0.4).range(0.0, 1.0).size(.abs(320, 20))
+                }
+                var idx = 0
+                while idx < 2 {
+                    row {
+                        checkbox(false).size(.abs(32, 32)).onChange { b: Bool -> () }
+                        spacer().size(.abs(12, 12))
+                        text("Entry " + idx.toString()).fontSize(26).color(1, 1, 1, 1)
+                    }.gap(8).centered()
+                    idx = idx + 1
+                }
+            }.padding(16).gap(12)
+        }.at(.abs(100, 100)).size(.abs(800, 600)).scrollSpeed(40.0).defaultScrollAnchor(.bottom)
+    }.onBack { close() }
+}
+"#;
+        let diags = hiraku_engine::authoring::check_ui_source("ui/complex.hks", complex);
+        assert!(diags.is_empty(), "complex widget tree must compile: {diags:?}");
+        let model = parse_ui_document(complex, (1920, 1080));
+        assert!(model.parse_error.is_none());
+        assert!(model.nodes.iter().any(|n| n.kind == UiWidgetKind::Scroll));
+        assert!(model.nodes.iter().any(|n| n.kind == UiWidgetKind::IfBranch));
+        assert!(model.nodes.iter().any(|n| n.kind == UiWidgetKind::ElseBranch));
+        assert!(model.nodes.iter().any(|n| n.kind == UiWidgetKind::LoopBlock));
+        assert!(model.nodes.iter().any(|n| n.kind == UiWidgetKind::Slider));
+        assert!(model.nodes.iter().any(|n| n.kind == UiWidgetKind::Progress));
+        assert!(model.nodes.iter().any(|n| n.kind == UiWidgetKind::Checkbox));
+        assert!(model.nodes.iter().any(|n| n.kind == UiWidgetKind::Spacer));
+
+        // Update condition on IfBranch losslessly
+        let if_node = model
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::IfBranch)
+            .unwrap();
+        let edited_if = update_widget_content(complex, if_node, "!showExtra");
+        assert!(edited_if.contains("if !showExtra {"));
+        let diags_if = hiraku_engine::authoring::check_ui_source("ui/complex.hks", &edited_if);
+        assert!(diags_if.is_empty(), "edited if condition must compile: {diags_if:?}");
+    }
+
+    #[test]
+    fn module_outline_and_lossless_header_state_helper_edits_compile_cleanly() {
+        let base = r#"global fn view() -> UiNode {
+    canvas {
+        text("Screen A").at(.abs(40, 40)).size(.abs(320, 56)).fontSize(32).color(1, 1, 1, 1)
+    }
+}
+
+global fn secondary(close: Fn(Bool) -> Unit) -> UiNode {
+    canvas {
+        button { text("Confirm").fontSize(30).color(1, 1, 1, 1) }.at(.abs(80, 120)).size(.abs(240, 64)).onClick { close(true) }
+    }
+}
+"#;
+        let m0 = parse_ui_document(base, (1920, 1080));
+        assert_eq!(m0.outline.entries.len(), 2);
+        assert_eq!(m0.outline.active_entry_name.as_deref(), Some("view"));
+
+        // Switch active entry to secondary
+        let m_sec = parse_ui_document_entry(base, (1920, 1080), Some("secondary"));
+        assert_eq!(m_sec.outline.active_entry_name.as_deref(), Some("secondary"));
+        assert!(m_sec.nodes.iter().any(|n| n.kind == UiWidgetKind::Button));
+        assert_eq!(
+            m_sec.outline.active_entry().unwrap().close_return_type.as_deref(),
+            Some("Bool")
+        );
+
+        // Add typed screen parameter, set close callback, add global var & helper fn
+        let entry0 = m0.outline.active_entry().unwrap();
+        let s1 = set_entry_close_callback(base, entry0, Some("String"));
+        let m1 = parse_ui_document(&s1, (1920, 1080));
+        let entry1 = m1.outline.active_entry().unwrap();
+        assert_eq!(entry1.close_return_type.as_deref(), Some("String"));
+
+        let s2 = upsert_entry_param(&s1, entry1, "page", "Int");
+        let m2 = parse_ui_document(&s2, (1920, 1080));
+        assert_eq!(m2.outline.active_entry().unwrap().params.len(), 2);
+        assert!(s2.contains("global fn view(page: Int, close: Fn(String) -> Unit) -> UiNode"));
+
+        let s3 = add_module_state_var(&s2, &m2.outline, true, true, "activeTab", Some("Int"), "0");
+        let m3 = parse_ui_document(&s3, (1920, 1080));
+        assert_eq!(m3.outline.state_vars.len(), 1);
+        assert_eq!(m3.outline.state_vars[0].name, "activeTab");
+
+        let s4 = add_helper_function(
+            &s3,
+            &m3.outline,
+            false,
+            "formatPage",
+            "n: Int",
+            "String",
+            "\"Page \" + n.toString()",
+        );
+        let m4 = parse_ui_document(&s4, (1920, 1080));
+        assert_eq!(m4.outline.helpers.len(), 1);
+        assert_eq!(m4.outline.helpers[0].name, "formatPage");
+        let canvas4 = m4
+            .nodes
+            .iter()
+            .find(|n| n.kind == UiWidgetKind::Canvas)
+            .unwrap();
+        let s5 = upsert_widget_modifier(&s4, canvas4, "onBack", "{ close(\"cancel\") }");
+
+        let diags = hiraku_engine::authoring::check_ui_source("ui/multi_entry.hks", &s5);
+        assert!(
+            diags.is_empty(),
+            "edited outline with typed params, global var, and helper fn must compile: {diags:?}\n{s5}"
         );
     }
 }

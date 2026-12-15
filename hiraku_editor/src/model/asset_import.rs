@@ -13,7 +13,7 @@
 //! - Fonts: `.font.hson` descriptors + referenced font files, OR raw `.ttf` / `.otf` / `.ttc`
 //!   files with auto-generated `.font.hson` descriptors so `hiraku_engine` loads them immediately.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -26,9 +26,11 @@ const DEFAULT_CHARACTERS_DIR: &str = "characters";
 const DEFAULT_BGM_DIR: &str = "bgm";
 const DEFAULT_SOUNDEFFECTS_DIR: &str = "soundeffects";
 const DEFAULT_VOICE_DIR: &str = "voice";
+const DEFAULT_MOVIES_DIR: &str = "movies";
 const DEFAULT_FONTS_DIR: &str = "fonts";
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tga"];
+const ICON_EXTENSIONS: &[&str] = &["png", "ico", "icns", "webp", "jpg", "jpeg"];
 const AUDIO_EXTENSIONS: &[&str] = &["ogg", "wav", "flac", "mp3", "opus"];
 const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc"];
 
@@ -40,6 +42,7 @@ pub struct ProjectAssetDirs {
     pub bgm: String,
     pub sfx: String,
     pub voice: String,
+    pub movies: String,
     pub fonts: String,
 }
 
@@ -51,6 +54,7 @@ impl Default for ProjectAssetDirs {
             bgm: DEFAULT_BGM_DIR.to_string(),
             sfx: DEFAULT_SOUNDEFFECTS_DIR.to_string(),
             voice: DEFAULT_VOICE_DIR.to_string(),
+            movies: DEFAULT_MOVIES_DIR.to_string(),
             fonts: DEFAULT_FONTS_DIR.to_string(),
         }
     }
@@ -127,7 +131,7 @@ impl AudioCategory {
 }
 
 /// High-level asset category reported by [`ImportReport`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AssetImportKind {
     Texture,
     Character,
@@ -137,6 +141,8 @@ pub enum AssetImportKind {
     Font,
     Movie,
     Psd,
+    Localization,
+    Icon,
 }
 
 impl AssetImportKind {
@@ -150,6 +156,8 @@ impl AssetImportKind {
             Self::Font => "font",
             Self::Movie => "movie",
             Self::Psd => "psd",
+            Self::Localization => "localization",
+            Self::Icon => "icon",
         }
     }
 }
@@ -235,6 +243,9 @@ pub fn resolve_project_asset_dirs(assets_root: &Path) -> ProjectAssetDirs {
     }
     if let Some(s) = map_str(&map, "voiceDir") {
         dirs.voice = normalize_dir_setting(&s, DEFAULT_VOICE_DIR);
+    }
+    if let Some(s) = map_str(&map, "moviesDir") {
+        dirs.movies = normalize_dir_setting(&s, DEFAULT_MOVIES_DIR);
     }
     if let Some(HsonValue::Map(fonts_map)) = map.get("fonts")
         && let Some(s) = map_str(fonts_map, "path")
@@ -360,6 +371,19 @@ pub fn import_asset_auto(
     if lower.ends_with(".font.hson") || has_extension_in(source_path, FONT_EXTENSIONS) {
         return import_font(target_assets_root, source_path);
     }
+    if lower.ends_with(".movie.hson") || has_extension_in(source_path, VIDEO_EXTENSIONS) {
+        return import_movie(target_assets_root, source_path);
+    }
+    if has_extension_in(source_path, &["psd"]) {
+        return import_psd(
+            target_assets_root,
+            source_path,
+            infer_psd_as_character(source_path),
+        );
+    }
+    if has_extension_in(source_path, &["csv"]) {
+        return import_localization_csv(target_assets_root, source_path);
+    }
     if has_extension_in(source_path, AUDIO_EXTENSIONS) {
         let inferred = infer_audio_category_from_path(source_path).unwrap_or(AudioCategory::Sfx);
         return import_audio(
@@ -373,7 +397,7 @@ pub fn import_asset_auto(
     }
 
     Err(format!(
-        "Unsupported asset format `{file_name}` (expected .texture.hson, .char.hson, .music.hson, .sfx.hson, .voice.hson, .font.hson, image, audio, or font file)"
+        "Unsupported asset format `{file_name}` (expected .texture.hson, .char.hson, .music.hson, .sfx.hson, .voice.hson, .movie.hson, .font.hson, image, audio, video, font, .psd, or .csv)"
     ))
 }
 
@@ -400,6 +424,145 @@ pub fn import_texture(
     }
 }
 
+/// Options controlling recursive folder / batch asset import.
+#[derive(Clone, Debug)]
+pub struct FolderImportOptions {
+    /// Category assigned to unreferenced raw images without a detected `textures/` root.
+    pub default_texture_category: TextureCategory,
+    /// Fallback audio category for unreferenced raw audio files when folder path has no hint.
+    pub default_audio_category: Option<AudioCategory>,
+    /// Whether `.psd` files without a `characters/` path hint import as characters.
+    pub import_psd_as_character: bool,
+    /// Whether root `icon.*` and `localization.csv` files are included in unfiltered folder imports.
+    pub include_icon_and_localization: bool,
+}
+
+impl Default for FolderImportOptions {
+    fn default() -> Self {
+        Self {
+            default_texture_category: TextureCategory::Background,
+            default_audio_category: None,
+            import_psd_as_character: false,
+            include_icon_and_localization: true,
+        }
+    }
+}
+
+/// Aggregated summary returned by [`import_folder_recursive`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatchImportReport {
+    pub imported_files: usize,
+    pub skipped_files: usize,
+    pub counts_by_kind: BTreeMap<String, usize>,
+    pub written_files: Vec<String>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+impl BatchImportReport {
+    pub fn summary_line(&self) -> String {
+        if self.imported_files == 0 && !self.errors.is_empty() {
+            return format!("Import failed ({} error(s))", self.errors.len());
+        }
+        let breakdown = self
+            .counts_by_kind
+            .iter()
+            .map(|(k, v)| format!("{v} {k}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if breakdown.is_empty() {
+            format!("Imported {} asset(s)", self.imported_files)
+        } else {
+            format!("Imported {} asset(s) ({breakdown})", self.imported_files)
+        }
+    }
+}
+
+/// Reusable O(1)-lookup batch import cache avoiding O(N^2) catalog and texture-index rebuilds
+/// when importing dozens of `.char.hson` bundles or thousands of textures in one batch.
+pub struct BatchImportContext {
+    target_assets_root: PathBuf,
+    target_dirs: ProjectAssetDirs,
+    target_texture_ids: HashSet<String>,
+    source_texture_indices: HashMap<PathBuf, BTreeMap<String, PathBuf>>,
+    source_project_cache: HashMap<PathBuf, Option<(PathBuf, ProjectAssetDirs)>>,
+    copied_descriptors: HashSet<PathBuf>,
+    /// Number of times a source `textures/` descriptor index was built (useful for telemetry/tests).
+    pub source_index_builds: usize,
+}
+
+impl BatchImportContext {
+    /// Initializes a batch context by resolving `settings.hson` dirs and snapshotting target
+    /// texture IDs exactly once.
+    pub fn new(target_assets_root: &Path) -> Self {
+        let target_dirs = resolve_project_asset_dirs(target_assets_root);
+        let catalog = hiraku_engine::authoring::project_asset_catalog(target_assets_root);
+        let target_texture_ids: HashSet<String> =
+            catalog.textures.into_iter().map(|e| e.id).collect();
+        Self {
+            target_assets_root: target_assets_root.to_path_buf(),
+            target_dirs,
+            target_texture_ids,
+            source_texture_indices: HashMap::new(),
+            source_project_cache: HashMap::new(),
+            copied_descriptors: HashSet::new(),
+            source_index_builds: 0,
+        }
+    }
+
+    pub fn target_dirs(&self) -> &ProjectAssetDirs {
+        &self.target_dirs
+    }
+
+    pub fn target_assets_root(&self) -> &Path {
+        &self.target_assets_root
+    }
+
+    pub fn has_target_texture(&self, id: &str) -> bool {
+        self.target_texture_ids.contains(id)
+    }
+
+    pub fn register_texture_ids(&mut self, ids: &[String]) {
+        for id in ids {
+            self.target_texture_ids.insert(id.clone());
+        }
+    }
+
+    fn mark_descriptor_copied(&mut self, source_desc: &Path) {
+        self.copied_descriptors.insert(normalize_lexical(source_desc));
+    }
+
+    fn is_descriptor_copied(&self, source_desc: &Path) -> bool {
+        self.copied_descriptors
+            .contains(&normalize_lexical(source_desc))
+    }
+
+    fn detect_source_project_root_cached(
+        &mut self,
+        source_file: &Path,
+    ) -> Option<(PathBuf, ProjectAssetDirs)> {
+        let parent = source_file.parent()?.to_path_buf();
+        if let Some(cached) = self.source_project_cache.get(&parent) {
+            return cached.clone();
+        }
+        let detected = detect_source_project_root(source_file);
+        self.source_project_cache.insert(parent, detected.clone());
+        detected
+    }
+
+    fn get_or_build_source_index(&mut self, textures_root: &Path) -> &BTreeMap<String, PathBuf> {
+        let key = normalize_lexical(textures_root);
+        if !self.source_texture_indices.contains_key(&key) {
+            let built = build_texture_descriptor_index(textures_root);
+            self.source_texture_indices.insert(key.clone(), built);
+            self.source_index_builds += 1;
+        }
+        self.source_texture_indices
+            .get(&key)
+            .expect("source texture index just inserted")
+    }
+}
+
 /// Imports a `.char.hson` character descriptor and automatically resolves & copies all part
 /// textures (both atlas-region `.texture.hson` descriptors and loose-part `.texture.hson`
 /// descriptors, plus any direct `path` images) from the source project's textures directory
@@ -407,6 +570,20 @@ pub fn import_texture(
 pub fn import_character_bundle(
     target_assets_root: &Path,
     source_char_hson: &Path,
+) -> Result<ImportReport, String> {
+    let mut ctx = BatchImportContext::new(target_assets_root);
+    import_character_bundle_with_ctx(&mut ctx, source_char_hson, true)
+}
+
+/// Batch-optimized character importer reusing [`BatchImportContext`]'s cached source texture index
+/// and target texture set across multiple characters.
+///
+/// When `verify_catalog` is `false` (recommended inside multi-file batches), skips the per-file
+/// `hiraku_engine::authoring::project_asset_catalog` scan so importing N characters stays O(N).
+pub fn import_character_bundle_with_ctx(
+    ctx: &mut BatchImportContext,
+    source_char_hson: &Path,
+    verify_catalog: bool,
 ) -> Result<ImportReport, String> {
     ensure_source_file(source_char_hson)?;
     let file_name = file_name_str(source_char_hson)?;
@@ -439,12 +616,13 @@ pub fn import_character_bundle(
         }
     }
 
-    let target_dirs = resolve_project_asset_dirs(target_assets_root);
+    let target_assets_root = ctx.target_assets_root.clone();
+    let target_dirs = ctx.target_dirs.clone();
     let mut written_files = BTreeSet::<String>::new();
     let mut warnings = Vec::<String>::new();
 
-    // Locate source project textures root & index all texture IDs defined there.
-    let source_ctx = detect_source_project_root(source_char_hson);
+    // Locate source project textures root & consult cached index.
+    let source_ctx = ctx.detect_source_project_root_cached(source_char_hson);
     let source_textures_root = source_ctx
         .as_ref()
         .map(|(root, dirs)| join_asset_dir(root, &dirs.textures))
@@ -452,25 +630,25 @@ pub fn import_character_bundle(
         .or_else(|| find_ancestor_dir_named(source_char_hson, "textures"));
 
     if !required_texture_ids.is_empty() {
-        let existing_target_catalog = hiraku_engine::authoring::project_asset_catalog(target_assets_root);
-        let existing_target_ids: BTreeSet<&str> = existing_target_catalog
-            .textures
-            .iter()
-            .map(|e| e.id.as_str())
-            .collect();
-
-        let source_index = match &source_textures_root {
-            Some(tex_root) => build_texture_descriptor_index(tex_root),
-            None => BTreeMap::new(),
-        };
-
         let mut descriptors_to_copy = BTreeSet::<PathBuf>::new();
         let mut missing_ids = Vec::<String>::new();
 
+        if let Some(tex_root) = &source_textures_root {
+            let _ = ctx.get_or_build_source_index(tex_root);
+        }
+        let source_index_key = source_textures_root.as_deref().map(normalize_lexical);
+
         for tex_id in &required_texture_ids {
-            if let Some(desc_path) = source_index.get(tex_id) {
-                descriptors_to_copy.insert(desc_path.clone());
-            } else if existing_target_ids.contains(tex_id.as_str()) {
+            let found_desc = source_index_key
+                .as_ref()
+                .and_then(|k| ctx.source_texture_indices.get(k))
+                .and_then(|idx| idx.get(tex_id))
+                .cloned();
+            if let Some(desc_path) = found_desc {
+                if !ctx.is_descriptor_copied(&desc_path) {
+                    descriptors_to_copy.insert(desc_path);
+                }
+            } else if ctx.has_target_texture(tex_id) {
                 // Already defined inside target project.
             } else {
                 missing_ids.push(tex_id.clone());
@@ -509,7 +687,9 @@ pub fn import_character_bundle(
                 custom_id: None,
             };
             let tex_report =
-                import_texture_descriptor(target_assets_root, &target_dirs, &desc_path, &opts)?;
+                import_texture_descriptor(&target_assets_root, &target_dirs, &desc_path, &opts)?;
+            ctx.register_texture_ids(&tex_report.asset_ids);
+            ctx.mark_descriptor_copied(&desc_path);
             for f in tex_report.written_files {
                 written_files.insert(f);
             }
@@ -519,7 +699,7 @@ pub fn import_character_bundle(
 
     // Copy character descriptor itself, preserving relative subdirectory inside source `charactersDir` when present.
     let char_dest_dir = {
-        let base = join_asset_dir(target_assets_root, &target_dirs.characters);
+        let base = join_asset_dir(&target_assets_root, &target_dirs.characters);
         let rel_sub = source_ctx
             .as_ref()
             .and_then(|(root, dirs)| {
@@ -548,29 +728,31 @@ pub fn import_character_bundle(
                 ));
             }
             let dest_img = normalize_lexical(&char_dest_dir.join(rel_img));
-            ensure_within_root(target_assets_root, &dest_img)?;
+            ensure_within_root(&target_assets_root, &dest_img)?;
             copy_file_checked(&src_img, &dest_img)?;
-            written_files.insert(rel_to_root(target_assets_root, &dest_img)?);
+            written_files.insert(rel_to_root(&target_assets_root, &dest_img)?);
         }
     }
 
     let dest_char_path = char_dest_dir.join(file_name);
     copy_file_checked(source_char_hson, &dest_char_path)?;
-    written_files.insert(rel_to_root(target_assets_root, &dest_char_path)?);
+    written_files.insert(rel_to_root(&target_assets_root, &dest_char_path)?);
 
-    // Verify with hiraku_engine that the character loads with zero broken texture references!
-    let catalog = hiraku_engine::authoring::project_asset_catalog(target_assets_root);
-    if !catalog.characters.iter().any(|c| c.id == char_id) {
-        let detail = catalog
-            .warnings
-            .iter()
-            .filter(|w| w.starts_with("characters:") || w.starts_with("textures:"))
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(format!(
-            "Imported `{char_id}` but engine catalog failed to resolve it ({detail})"
-        ));
+    if verify_catalog {
+        // Verify with hiraku_engine that the character loads with zero broken texture references.
+        let catalog = hiraku_engine::authoring::project_asset_catalog(&target_assets_root);
+        if !catalog.characters.iter().any(|c| c.id == char_id) {
+            let detail = catalog
+                .warnings
+                .iter()
+                .filter(|w| w.starts_with("characters:") || w.starts_with("textures:"))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "Imported `{char_id}` but engine catalog failed to resolve it ({detail})"
+            ));
+        }
     }
 
     Ok(ImportReport {
@@ -581,6 +763,35 @@ pub fn import_character_bundle(
     })
 }
 
+/// Batch-aware texture importer updating [`BatchImportContext`]'s texture ID cache and copied
+/// descriptor set so subsequent characters in the same batch see newly imported textures.
+pub fn import_texture_with_ctx(
+    ctx: &mut BatchImportContext,
+    source_path: &Path,
+    options: &TextureImportOptions,
+) -> Result<ImportReport, String> {
+    ensure_source_file(source_path)?;
+    let file_name = file_name_str(source_path)?;
+    let lower = file_name.to_ascii_lowercase();
+    let root = ctx.target_assets_root.clone();
+    let dirs = ctx.target_dirs.clone();
+
+    let report = if lower.ends_with(".texture.hson") {
+        let rep = import_texture_descriptor(&root, &dirs, source_path, options)?;
+        ctx.mark_descriptor_copied(source_path);
+        rep
+    } else if has_extension_in(source_path, IMAGE_EXTENSIONS) {
+        import_raw_texture_image(&root, &dirs, source_path, options)?
+    } else {
+        return Err(format!(
+            "Unsupported texture file `{file_name}` (expected .texture.hson or png/jpg/webp/bmp/tga)"
+        ));
+    };
+
+    ctx.register_texture_ids(&report.asset_ids);
+    Ok(report)
+}
+
 /// Imports either an audio descriptor (`.music.hson`, `.sfx.hson`, `.voice.hson`, `.voices.hson`)
 /// together with its referenced audio / prelude files, OR a raw audio file with an auto-generated descriptor.
 pub fn import_audio(
@@ -588,15 +799,24 @@ pub fn import_audio(
     source_path: &Path,
     options: &AudioImportOptions,
 ) -> Result<ImportReport, String> {
-    ensure_source_file(source_path)?;
     let target_dirs = resolve_project_asset_dirs(target_assets_root);
+    import_audio_with_dirs(target_assets_root, &target_dirs, source_path, options)
+}
+
+fn import_audio_with_dirs(
+    target_assets_root: &Path,
+    target_dirs: &ProjectAssetDirs,
+    source_path: &Path,
+    options: &AudioImportOptions,
+) -> Result<ImportReport, String> {
+    ensure_source_file(source_path)?;
     let file_name = file_name_str(source_path)?;
     let lower = file_name.to_ascii_lowercase();
 
     if lower.ends_with(".music.hson") {
         return import_audio_descriptor(
             target_assets_root,
-            &target_dirs,
+            target_dirs,
             source_path,
             AudioCategory::Music,
             options.target_subdir.as_deref(),
@@ -605,7 +825,7 @@ pub fn import_audio(
     if lower.ends_with(".sfx.hson") {
         return import_audio_descriptor(
             target_assets_root,
-            &target_dirs,
+            target_dirs,
             source_path,
             AudioCategory::Sfx,
             options.target_subdir.as_deref(),
@@ -614,7 +834,7 @@ pub fn import_audio(
     if lower.ends_with(".voice.hson") || lower.ends_with(".voices.hson") {
         return import_audio_descriptor(
             target_assets_root,
-            &target_dirs,
+            target_dirs,
             source_path,
             AudioCategory::Voice,
             options.target_subdir.as_deref(),
@@ -632,7 +852,7 @@ pub fn import_audio(
             })?;
         return import_raw_audio_file(
             target_assets_root,
-            &target_dirs,
+            target_dirs,
             source_path,
             category,
             options,
@@ -737,8 +957,18 @@ const VIDEO_EXTENSIONS: &[&str] = &["webm", "mkv", "webma", "mkva", "mp4", "mov"
 /// (`.webm`/`.mkv`/`.mp4`/`.mov`/`.m4v`). Non-standard videos play in real time via `wcodecs`
 /// hardware decoding during editing and automatically transcode to AV1+Opus via `ffmpeg` on HDP build.
 pub fn import_movie(target_assets_root: &Path, source_path: &Path) -> Result<ImportReport, String> {
+    let target_dirs = resolve_project_asset_dirs(target_assets_root);
+    import_movie_with_dirs(target_assets_root, &target_dirs, source_path, None)
+}
+
+fn import_movie_with_dirs(
+    target_assets_root: &Path,
+    target_dirs: &ProjectAssetDirs,
+    source_path: &Path,
+    explicit_subdir: Option<&str>,
+) -> Result<ImportReport, String> {
     ensure_source_file(source_path)?;
-    let target_movies_root = target_assets_root.join("movies");
+    let target_movies_root = join_asset_dir(target_assets_root, &target_dirs.movies);
     let file_name = file_name_str(source_path)?;
     let lower = file_name.to_ascii_lowercase();
     let mut written_files = BTreeSet::<String>::new();
@@ -764,7 +994,10 @@ pub fn import_movie(target_assets_root: &Path, source_path: &Path) -> Result<Imp
             ));
         }
 
-        let rel_sub = detect_source_subdir(source_path, &["movies"]).unwrap_or_default();
+        let rel_sub = explicit_subdir
+            .map(clean_rel_subdir)
+            .or_else(|| detect_source_subdir(source_path, &[target_dirs.movies.as_str(), "movies"]))
+            .unwrap_or_default();
         let dest_dir = if rel_sub.is_empty() {
             target_movies_root
         } else {
@@ -795,7 +1028,16 @@ pub fn import_movie(target_assets_root: &Path, source_path: &Path) -> Result<Imp
         ));
     }
 
-    let dest_video = target_movies_root.join(file_name);
+    let rel_sub = explicit_subdir
+        .map(clean_rel_subdir)
+        .or_else(|| detect_source_subdir(source_path, &[target_dirs.movies.as_str(), "movies"]))
+        .unwrap_or_default();
+    let dest_dir = if rel_sub.is_empty() {
+        target_movies_root
+    } else {
+        target_movies_root.join(&rel_sub)
+    };
+    let dest_video = dest_dir.join(file_name);
     copy_file_checked(source_path, &dest_video)?;
     written_files.insert(rel_to_root(target_assets_root, &dest_video)?);
 
@@ -804,9 +1046,13 @@ pub fn import_movie(target_assets_root: &Path, source_path: &Path) -> Result<Imp
         .and_then(|s| s.to_str())
         .unwrap_or("movie");
     let slug = normalize_asset_slug(stem);
-    let movie_id = format!("movie/{slug}");
+    let movie_id = if rel_sub.is_empty() {
+        format!("movie/{slug}")
+    } else {
+        format!("movie/{rel_sub}/{slug}")
+    };
     let desc_name = format!("{slug}.movie.hson");
-    let dest_desc = target_movies_root.join(&desc_name);
+    let dest_desc = dest_dir.join(&desc_name);
     let desc_body = format!(
         ".{{ name: \"{}\", video: \"{}\" }}\n",
         escape_hson_str(&movie_id),
@@ -894,6 +1140,537 @@ pub fn import_psd(
         written_files: vec![rel_to_root(target_assets_root, &dest_psd)?],
         warnings,
     })
+}
+
+/// Imports a localization catalog `.csv` file into `<target_assets_root>/localization.csv`.
+pub fn import_localization_csv(
+    target_assets_root: &Path,
+    source_path: &Path,
+) -> Result<ImportReport, String> {
+    ensure_source_file(source_path)?;
+    let file_name = file_name_str(source_path)?;
+    if !has_extension_in(source_path, &["csv"]) {
+        return Err(format!(
+            "Unsupported localization file `{file_name}` (expected .csv)"
+        ));
+    }
+
+    let text = fs::read_to_string(source_path)
+        .map_err(|e| format!("Failed reading UTF-8 CSV {}: {e}", source_path.display()))?;
+    let mut warnings = Vec::new();
+    if text.trim().is_empty() {
+        warnings.push("Imported localization CSV is empty.".to_string());
+    } else if !file_name.eq_ignore_ascii_case("localization.csv") {
+        warnings.push(format!(
+            "Renamed `{file_name}` to `localization.csv` at project root for runtime loading."
+        ));
+    }
+
+    let dest_csv = target_assets_root.join("localization.csv");
+    copy_file_checked(source_path, &dest_csv)?;
+
+    Ok(ImportReport {
+        kind: AssetImportKind::Localization,
+        asset_ids: vec!["localization.csv".to_string()],
+        written_files: vec![rel_to_root(target_assets_root, &dest_csv)?],
+        warnings,
+    })
+}
+
+/// Imports a project icon image into `<target_assets_root>/<file_name>` and updates `icon` in
+/// `<target_assets_root>/settings.hson`.
+pub fn import_project_icon(
+    target_assets_root: &Path,
+    source_path: &Path,
+) -> Result<ImportReport, String> {
+    ensure_source_file(source_path)?;
+    let file_name = file_name_str(source_path)?;
+    if !has_extension_in(source_path, ICON_EXTENSIONS) {
+        return Err(format!(
+            "Unsupported icon file `{file_name}` (expected png, ico, icns, webp, or jpg)"
+        ));
+    }
+
+    let dest_icon = target_assets_root.join(file_name);
+    copy_file_checked(source_path, &dest_icon)?;
+
+    let mut written_files = vec![rel_to_root(target_assets_root, &dest_icon)?];
+    let mut warnings = Vec::new();
+
+    let settings_path = target_assets_root.join("settings.hson");
+    let escaped = escape_hson_str(file_name);
+    if settings_path.is_file() {
+        let existing = fs::read_to_string(&settings_path)
+            .map_err(|e| format!("Failed reading settings.hson: {e}"))?;
+        let patched = patch_settings_top_level_string(&existing, "icon", &escaped);
+        write_text_checked(&settings_path, &patched)?;
+        written_files.push("settings.hson".to_string());
+    } else {
+        warnings.push("`settings.hson` not found; icon copied without updating settings.".into());
+    }
+
+    Ok(ImportReport {
+        kind: AssetImportKind::Icon,
+        asset_ids: vec![file_name.to_string()],
+        written_files,
+        warnings,
+    })
+}
+
+/// Creates a multi-region atlas `.texture.hson` descriptor under `texturesDir`.
+pub fn create_atlas_texture_descriptor(
+    target_assets_root: &Path,
+    rel_subdir: Option<&str>,
+    file_stem: &str,
+    image_rel: &str,
+    regions: &[(String, [u32; 4])],
+) -> Result<ImportReport, String> {
+    let target_dirs = resolve_project_asset_dirs(target_assets_root);
+    let tex_root = join_asset_dir(target_assets_root, &target_dirs.textures);
+    let subdir = rel_subdir.map(clean_rel_subdir).unwrap_or_default();
+    let dest_dir = if subdir.is_empty() {
+        tex_root
+    } else {
+        tex_root.join(&subdir)
+    };
+    let slug = normalize_asset_slug(file_stem);
+    let dest_desc = dest_dir.join(format!("{slug}.texture.hson"));
+
+    let mut body = String::new();
+    body.push_str(".{\n");
+    body.push_str(&format!("    image: \"{}\",\n", escape_hson_str(image_rel)));
+    body.push_str("    regions: .{\n");
+    let mut asset_ids = Vec::with_capacity(regions.len());
+    for (id, rect) in regions {
+        asset_ids.push(id.clone());
+        body.push_str(&format!(
+            "        \"{}\": ({}, {}, {}, {}),\n",
+            escape_hson_str(id),
+            rect[0],
+            rect[1],
+            rect[2],
+            rect[3]
+        ));
+    }
+    body.push_str("    },\n}\n");
+    write_text_checked(&dest_desc, &body)?;
+
+    Ok(ImportReport {
+        kind: AssetImportKind::Texture,
+        asset_ids,
+        written_files: vec![rel_to_root(target_assets_root, &dest_desc)?],
+        warnings: Vec::new(),
+    })
+}
+
+/// Creates a layered composite `.texture.hson` descriptor under `texturesDir`.
+pub fn create_composite_texture_descriptor(
+    target_assets_root: &Path,
+    rel_subdir: Option<&str>,
+    file_stem: &str,
+    texture_id: &str,
+    layers: &[(String, [i32; 2])],
+) -> Result<ImportReport, String> {
+    let target_dirs = resolve_project_asset_dirs(target_assets_root);
+    let tex_root = join_asset_dir(target_assets_root, &target_dirs.textures);
+    let subdir = rel_subdir.map(clean_rel_subdir).unwrap_or_default();
+    let dest_dir = if subdir.is_empty() {
+        tex_root
+    } else {
+        tex_root.join(&subdir)
+    };
+    let slug = normalize_asset_slug(file_stem);
+    let dest_desc = dest_dir.join(format!("{slug}.texture.hson"));
+
+    let mut body = String::new();
+    body.push_str(".{\n");
+    body.push_str(&format!("    name: \"{}\",\n", escape_hson_str(texture_id)));
+    body.push_str("    layers: [\n");
+    for (img, offset) in layers {
+        body.push_str(&format!(
+            "        .{{ image: \"{}\", offset: ({}, {}) }},\n",
+            escape_hson_str(img),
+            offset[0],
+            offset[1]
+        ));
+    }
+    body.push_str("    ],\n}\n");
+    write_text_checked(&dest_desc, &body)?;
+
+    Ok(ImportReport {
+        kind: AssetImportKind::Texture,
+        asset_ids: vec![texture_id.to_string()],
+        written_files: vec![rel_to_root(target_assets_root, &dest_desc)?],
+        warnings: Vec::new(),
+    })
+}
+
+/// Walks `source_folder` recursively and imports all supported descriptors and raw assets
+/// (`.texture.hson`/images, `.char.hson`, `.music.hson`/`.sfx.hson`/`.voice.hson`/`.voices.hson`/
+/// raw audio, `.movie.hson`/video, `.font.hson`/fonts, `.psd`, `localization.csv`, and root
+/// `icon.*`), using a shared [`BatchImportContext`] for O(N) performance and skipping raw media
+/// files already owned by a descriptor in the same folder tree.
+pub fn import_folder_recursive(
+    target_assets_root: &Path,
+    source_folder: &Path,
+    filter_kind: Option<AssetImportKind>,
+    options: &FolderImportOptions,
+) -> Result<BatchImportReport, String> {
+    import_folder_recursive_with_progress(
+        target_assets_root,
+        source_folder,
+        filter_kind,
+        options,
+        |_, _, _| {},
+    )
+}
+
+/// Same as [`import_folder_recursive`], invoking `on_progress(completed, total, current_label)`
+/// before each item so a background UI worker can stream live progress updates.
+pub fn import_folder_recursive_with_progress<F>(
+    target_assets_root: &Path,
+    source_folder: &Path,
+    filter_kind: Option<AssetImportKind>,
+    options: &FolderImportOptions,
+    mut on_progress: F,
+) -> Result<BatchImportReport, String>
+where
+    F: FnMut(usize, usize, &str),
+{
+    if !source_folder.is_dir() {
+        return Err(format!(
+            "Source folder does not exist: {}",
+            source_folder.display()
+        ));
+    }
+
+    let mut all_files = Vec::<PathBuf>::new();
+    collect_files_recursive(source_folder, &mut all_files);
+    all_files.sort();
+
+    // Pass 1: Collect media paths already referenced by descriptors so we never duplicate raw
+    // files that are already imported alongside their `.texture.hson` / `.music.hson` / `.movie.hson`
+    // / `.font.hson` / `.voices.hson` / `.char.hson` descriptor.
+    let mut referenced_media = HashSet::<PathBuf>::new();
+    for path in &all_files {
+        collect_descriptor_referenced_media(path, &mut referenced_media);
+    }
+
+    // Pass 2: Classify files into ordered work items (textures & audio/movies/fonts first, then
+    // `.char.hson` bundles so target texture cache is already warm).
+    #[derive(Clone)]
+    struct PlannedItem {
+        priority: u8,
+        kind: AssetImportKind,
+        path: PathBuf,
+        is_descriptor: bool,
+    }
+
+    let mut items = Vec::<PlannedItem>::new();
+    let mut skipped_files = 0usize;
+    let norm_folder = normalize_lexical(source_folder);
+
+    for path in all_files {
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            skipped_files += 1;
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        let norm_path = normalize_lexical(&path);
+
+        // Skip non-asset project/script files.
+        if matches!(
+            lower.as_str(),
+            "settings.hson" | "project.hson" | "workspace.hson" | "manifest.hson"
+        ) || lower.ends_with(".hks")
+        {
+            skipped_files += 1;
+            continue;
+        }
+
+        // Descriptors first.
+        if lower.ends_with(".texture.hson") {
+            items.push(PlannedItem {
+                priority: 0,
+                kind: AssetImportKind::Texture,
+                path,
+                is_descriptor: true,
+            });
+            continue;
+        }
+        if lower.ends_with(".music.hson") {
+            items.push(PlannedItem {
+                priority: 1,
+                kind: AssetImportKind::Music,
+                path,
+                is_descriptor: true,
+            });
+            continue;
+        }
+        if lower.ends_with(".sfx.hson") {
+            items.push(PlannedItem {
+                priority: 1,
+                kind: AssetImportKind::Sfx,
+                path,
+                is_descriptor: true,
+            });
+            continue;
+        }
+        if lower.ends_with(".voice.hson") || lower.ends_with(".voices.hson") {
+            items.push(PlannedItem {
+                priority: 1,
+                kind: AssetImportKind::Voice,
+                path,
+                is_descriptor: true,
+            });
+            continue;
+        }
+        if lower.ends_with(".movie.hson") {
+            items.push(PlannedItem {
+                priority: 2,
+                kind: AssetImportKind::Movie,
+                path,
+                is_descriptor: true,
+            });
+            continue;
+        }
+        if lower.ends_with(".font.hson") {
+            items.push(PlannedItem {
+                priority: 2,
+                kind: AssetImportKind::Font,
+                path,
+                is_descriptor: true,
+            });
+            continue;
+        }
+        if lower.ends_with(".char.hson") {
+            items.push(PlannedItem {
+                priority: 5,
+                kind: AssetImportKind::Character,
+                path,
+                is_descriptor: true,
+            });
+            continue;
+        }
+
+        // Localization CSV & root project icon.
+        if lower.ends_with(".csv") {
+            let include = lower == "localization.csv"
+                || filter_kind == Some(AssetImportKind::Localization);
+            if include && (options.include_icon_and_localization || filter_kind.is_some()) {
+                items.push(PlannedItem {
+                    priority: 6,
+                    kind: AssetImportKind::Localization,
+                    path,
+                    is_descriptor: false,
+                });
+            } else {
+                skipped_files += 1;
+            }
+            continue;
+        }
+
+        let is_root_icon = path
+            .parent()
+            .is_some_and(|p| normalize_lexical(p) == norm_folder)
+            && matches!(lower.as_str(), "icon.png" | "icon.ico" | "icon.icns");
+        if (is_root_icon && options.include_icon_and_localization)
+            || (filter_kind == Some(AssetImportKind::Icon) && has_extension_in(&path, ICON_EXTENSIONS))
+        {
+            items.push(PlannedItem {
+                priority: 6,
+                kind: AssetImportKind::Icon,
+                path,
+                is_descriptor: false,
+            });
+            continue;
+        }
+
+        // Skip raw media files already referenced by a descriptor in the same source tree.
+        if referenced_media.contains(&norm_path) {
+            skipped_files += 1;
+            continue;
+        }
+
+        if has_extension_in(&path, IMAGE_EXTENSIONS) {
+            items.push(PlannedItem {
+                priority: 3,
+                kind: AssetImportKind::Texture,
+                path,
+                is_descriptor: false,
+            });
+        } else if has_extension_in(&path, AUDIO_EXTENSIONS) {
+            let cat = infer_audio_category_from_path(&path)
+                .or(options.default_audio_category)
+                .unwrap_or(AudioCategory::Sfx);
+            let kind = match cat {
+                AudioCategory::Music => AssetImportKind::Music,
+                AudioCategory::Sfx => AssetImportKind::Sfx,
+                AudioCategory::Voice => AssetImportKind::Voice,
+            };
+            items.push(PlannedItem {
+                priority: 3,
+                kind,
+                path,
+                is_descriptor: false,
+            });
+        } else if has_extension_in(&path, VIDEO_EXTENSIONS) {
+            items.push(PlannedItem {
+                priority: 3,
+                kind: AssetImportKind::Movie,
+                path,
+                is_descriptor: false,
+            });
+        } else if has_extension_in(&path, FONT_EXTENSIONS) {
+            items.push(PlannedItem {
+                priority: 3,
+                kind: AssetImportKind::Font,
+                path,
+                is_descriptor: false,
+            });
+        } else if has_extension_in(&path, &["psd"]) {
+            items.push(PlannedItem {
+                priority: 4,
+                kind: AssetImportKind::Psd,
+                path,
+                is_descriptor: false,
+            });
+        } else {
+            skipped_files += 1;
+        }
+    }
+
+    if let Some(wanted) = filter_kind {
+        let before = items.len();
+        items.retain(|item| item.kind == wanted);
+        skipped_files += before - items.len();
+    }
+
+    items.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.path.cmp(&b.path)));
+
+    let mut ctx = BatchImportContext::new(target_assets_root);
+    let mut report = BatchImportReport {
+        skipped_files,
+        ..Default::default()
+    };
+    let mut written_set = BTreeSet::<String>::new();
+    let total = items.len();
+
+    for (idx, item) in items.iter().enumerate() {
+        let label = item
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset");
+        on_progress(idx, total, label);
+
+        let rel_dir_from_folder = item
+            .path
+            .parent()
+            .and_then(|p| p.strip_prefix(source_folder).ok())
+            .map(path_to_forward_slashes)
+            .filter(|s| !s.is_empty());
+
+        let result = match item.kind {
+            AssetImportKind::Texture => {
+                let target_subdir = if item.is_descriptor {
+                    if detect_source_subdir(&item.path, &[ctx.target_dirs.textures.as_str(), "textures"]).is_some() {
+                        None
+                    } else {
+                        rel_dir_from_folder
+                    }
+                } else if detect_source_subdir(&item.path, &[ctx.target_dirs.textures.as_str(), "textures"]).is_some() {
+                    None
+                } else {
+                    rel_dir_from_folder.map(|sub| {
+                        let base = options.default_texture_category.default_subdir();
+                        if base.is_empty() {
+                            sub
+                        } else {
+                            format!("{base}/{sub}")
+                        }
+                    })
+                };
+                let opts = TextureImportOptions {
+                    category: options.default_texture_category,
+                    target_subdir,
+                    custom_id: None,
+                };
+                import_texture_with_ctx(&mut ctx, &item.path, &opts)
+            }
+            AssetImportKind::Character => import_character_bundle_with_ctx(&mut ctx, &item.path, false),
+            AssetImportKind::Music | AssetImportKind::Sfx | AssetImportKind::Voice => {
+                let category = match item.kind {
+                    AssetImportKind::Music => AudioCategory::Music,
+                    AssetImportKind::Sfx => AudioCategory::Sfx,
+                    AssetImportKind::Voice => AudioCategory::Voice,
+                    _ => unreachable!(),
+                };
+                let target_subdir = if detect_source_audio_subdir(&item.path, category).is_some() {
+                    None
+                } else {
+                    rel_dir_from_folder
+                };
+                let opts = AudioImportOptions {
+                    category: Some(category),
+                    target_subdir,
+                    custom_id: None,
+                };
+                import_audio_with_dirs(
+                    target_assets_root,
+                    ctx.target_dirs(),
+                    &item.path,
+                    &opts,
+                )
+            }
+            AssetImportKind::Movie => {
+                let explicit_subdir = if detect_source_subdir(
+                    &item.path,
+                    &[ctx.target_dirs.movies.as_str(), "movies"],
+                )
+                .is_some()
+                {
+                    None
+                } else {
+                    rel_dir_from_folder
+                };
+                import_movie_with_dirs(
+                    target_assets_root,
+                    ctx.target_dirs(),
+                    &item.path,
+                    explicit_subdir.as_deref(),
+                )
+            }
+            AssetImportKind::Font => import_font(target_assets_root, &item.path),
+            AssetImportKind::Psd => {
+                let as_char = options.import_psd_as_character || infer_psd_as_character(&item.path);
+                import_psd(target_assets_root, &item.path, as_char)
+            }
+            AssetImportKind::Localization => import_localization_csv(target_assets_root, &item.path),
+            AssetImportKind::Icon => import_project_icon(target_assets_root, &item.path),
+        };
+
+        match result {
+            Ok(rep) => {
+                report.imported_files += 1;
+                *report
+                    .counts_by_kind
+                    .entry(rep.kind.label().to_string())
+                    .or_insert(0) += 1;
+                for f in rep.written_files {
+                    written_set.insert(f);
+                }
+                report.warnings.extend(rep.warnings);
+            }
+            Err(err) => {
+                report.errors.push(err);
+            }
+        }
+    }
+
+    on_progress(total, total, "Done");
+    report.written_files = written_set.into_iter().collect();
+    Ok(report)
 }
 
 /// Immediately refreshes `EditorProject`'s asset catalog & diagnostics after a successful import,
@@ -1522,6 +2299,184 @@ fn rewrite_hson_string_field(raw: &str, _field: &str, old_val: &str, new_val: &s
     raw.replacen(&old_lit, &new_lit, 1)
 }
 
+fn infer_psd_as_character(source_file: &Path) -> bool {
+    for ancestor in source_file.ancestors().skip(1).take(6) {
+        if let Some(name) = ancestor.file_name().and_then(|s| s.to_str())
+            && matches!(name.to_ascii_lowercase().as_str(), "characters" | "char" | "chars")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            let lower = name_str.to_ascii_lowercase();
+            if matches!(lower.as_str(), "temp" | "build" | "node_modules" | "target") {
+                continue;
+            }
+            collect_files_recursive(&path, out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn collect_descriptor_referenced_media(desc_path: &Path, out: &mut HashSet<PathBuf>) {
+    let Some(fname) = desc_path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let lower = fname.to_ascii_lowercase();
+    let is_desc = lower.ends_with(".texture.hson")
+        || lower.ends_with(".char.hson")
+        || lower.ends_with(".music.hson")
+        || lower.ends_with(".sfx.hson")
+        || lower.ends_with(".voice.hson")
+        || lower.ends_with(".voices.hson")
+        || lower.ends_with(".movie.hson")
+        || lower.ends_with(".font.hson");
+    if !is_desc {
+        return;
+    }
+    let Some(parent) = desc_path.parent() else {
+        return;
+    };
+    let Ok(raw) = fs::read_to_string(desc_path) else {
+        return;
+    };
+    let Ok(map) = hson::from_str::<HsonMap>(&raw) else {
+        return;
+    };
+
+    let mut push_rel = |rel: &str| {
+        out.insert(normalize_lexical(&parent.join(rel)));
+    };
+
+    if lower.ends_with(".texture.hson") {
+        if let Some(img) = map_str(&map, "image") {
+            push_rel(&img);
+        }
+        if let Some(HsonValue::Array(layers)) = map.get("layers") {
+            for layer in layers {
+                if let HsonValue::Map(lm) = layer
+                    && let Some(img) = map_str(lm, "image")
+                {
+                    push_rel(&img);
+                }
+            }
+        }
+    } else if lower.ends_with(".char.hson") {
+        if let Some(HsonValue::Map(parts)) = map.get("parts") {
+            for part_val in parts.values() {
+                if let HsonValue::Map(pm) = part_val
+                    && let Some(rel) = map_str(pm, "path")
+                {
+                    push_rel(&rel);
+                }
+            }
+        }
+    } else if lower.ends_with(".music.hson")
+        || lower.ends_with(".sfx.hson")
+        || lower.ends_with(".voice.hson")
+        || lower.ends_with(".voices.hson")
+    {
+        if let Some(a) = map_str(&map, "audio") {
+            push_rel(&a);
+        }
+        if let Some(p) = map_str(&map, "prelude") {
+            push_rel(&p);
+        }
+        if let Some(HsonValue::Array(voices)) = map.get("voices") {
+            for entry in voices {
+                if let HsonValue::Map(vm) = entry
+                    && let Some(f) = map_str(vm, "file")
+                {
+                    push_rel(&f);
+                }
+            }
+        }
+    } else if lower.ends_with(".movie.hson") {
+        if let Some(v) = map_str(&map, "video") {
+            push_rel(&v);
+        }
+    } else if lower.ends_with(".font.hson")
+        && let Some(f) = map_str(&map, "font")
+    {
+        push_rel(&f);
+    }
+}
+
+/// Replaces or inserts a top-level string field (e.g. `icon: "icon.png"`) in `settings.hson`
+/// while preserving surrounding formatting and nested blocks.
+fn patch_settings_top_level_string(source: &str, key: &str, escaped_value: &str) -> String {
+    let mut depth: i32 = 0;
+    let mut lines: Vec<String> = source.lines().map(ToString::to_string).collect();
+    let mut replaced = false;
+
+    for line in &mut lines {
+        let trimmed_owned = line.trim_start().to_string();
+        if depth == 1 && !replaced {
+            let prefix = format!("{key}:");
+            if trimmed_owned.starts_with(&prefix) {
+                let indent_len = line.len() - trimmed_owned.len();
+                let indent = line[..indent_len].to_string();
+                *line = format!("{indent}{key}: \"{escaped_value}\",");
+                replaced = true;
+            }
+        }
+        let mut in_str = false;
+        let mut esc = false;
+        for ch in trimmed_owned.chars() {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+
+    if replaced {
+        let mut out = lines.join("\n");
+        if source.ends_with('\n') || !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return out;
+    }
+
+    // Insert right before the closing `}` of the root map.
+    if let Some(pos) = source.rfind('}') {
+        let before = source[..pos].trim_end();
+        let needs_comma = !before.ends_with('{') && !before.ends_with(',');
+        let comma = if needs_comma { "," } else { "" };
+        let after = &source[pos..];
+        format!("{before}{comma}\n    {key}: \"{escaped_value}\",\n{after}")
+    } else {
+        format!(".{{\n    {key}: \"{escaped_value}\",\n}}\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1882,6 +2837,254 @@ mod tests {
         assert_eq!(r2.asset_ids, vec!["ui/frame/base"]);
         assert!(assets.join("textures/ui/panel/base.png").is_file());
         assert!(assets.join("textures/ui/frame/base.png").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_movie_respects_movies_dir_and_preserves_extra_descriptor_fields() {
+        let tmp = unique_temp_dir("movie_dir");
+        let ws = scaffold_new_project(&tmp, "MovieDirProj", (1920, 1080)).unwrap();
+        let assets = ws.join("project");
+        fs::write(
+            assets.join("settings.hson"),
+            ".{\n    name: \"MovieDirProj\",\n    canvasSize: (1920, 1080),\n    startup: \"startup.hks\",\n    moviesDir: \"custom_movies\",\n}\n",
+        )
+        .unwrap();
+
+        let src_movies = tmp.join("pack/movies/openings");
+        fs::create_dir_all(&src_movies).unwrap();
+        fs::write(src_movies.join("opening.webm"), b"fake-webm-bytes").unwrap();
+        let src_desc = src_movies.join("opening.movie.hson");
+        fs::write(
+            &src_desc,
+            ".{\n    name: \"movie/opening\",\n    video: \"opening.webm\",\n    layout: \"vertical\",\n}\n",
+        )
+        .unwrap();
+
+        let report = import_asset_auto(&assets, &src_desc).expect("auto movie import");
+        assert_eq!(report.kind, AssetImportKind::Movie);
+        assert_eq!(report.asset_ids, vec!["movie/opening"]);
+        let dest_desc = assets.join("custom_movies/openings/opening.movie.hson");
+        assert!(dest_desc.is_file());
+        assert!(assets.join("custom_movies/openings/opening.webm").is_file());
+        let written = fs::read_to_string(&dest_desc).unwrap();
+        assert!(written.contains("layout: \"vertical\""), "{written}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_localization_csv_and_project_icon_update_project_root_and_settings() {
+        let tmp = unique_temp_dir("loc_icon");
+        let ws = scaffold_new_project(&tmp, "LocIconProj", (1920, 1080)).unwrap();
+        let assets = ws.join("project");
+
+        let src_csv = tmp.join("strings.csv");
+        fs::write(&src_csv, "id,ja,en\ngreeting,こんにちは,Hello\n").unwrap();
+        let csv_report = import_asset_auto(&assets, &src_csv).expect("auto csv import");
+        assert_eq!(csv_report.kind, AssetImportKind::Localization);
+        assert_eq!(csv_report.asset_ids, vec!["localization.csv"]);
+        assert!(assets.join("localization.csv").is_file());
+        assert!(
+            fs::read_to_string(assets.join("localization.csv"))
+                .unwrap()
+                .contains("greeting")
+        );
+
+        let src_icon = tmp.join("app_icon.png");
+        fs::write(&src_icon, TINY_PNG).unwrap();
+        let icon_report = import_project_icon(&assets, &src_icon).expect("icon import");
+        assert_eq!(icon_report.kind, AssetImportKind::Icon);
+        assert_eq!(icon_report.asset_ids, vec!["app_icon.png"]);
+        assert!(assets.join("app_icon.png").is_file());
+        let settings_text = fs::read_to_string(assets.join("settings.hson")).unwrap();
+        assert!(
+            settings_text.contains("icon: \"app_icon.png\""),
+            "settings.hson should contain updated icon field: {settings_text}"
+        );
+        // Ensure settings.hson remains valid HSON after patching.
+        let parsed = hson::from_str::<HsonMap>(&settings_text).expect("valid settings.hson");
+        assert_eq!(map_str(&parsed, "icon").as_deref(), Some("app_icon.png"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn batch_import_context_caches_source_texture_index_across_characters() {
+        let tmp = unique_temp_dir("batch_ctx");
+        let ws = scaffold_new_project(&tmp, "BatchCtxProj", (1920, 1080)).unwrap();
+        let target_assets = ws.join("project");
+
+        let src = tmp.join("src_pack");
+        fs::create_dir_all(src.join("characters")).unwrap();
+        fs::create_dir_all(src.join("textures/characters")).unwrap();
+        fs::write(
+            src.join("settings.hson"),
+            ".{ texturesDir: \"textures\", charactersDir: \"characters\" }\n",
+        )
+        .unwrap();
+        fs::write(src.join("textures/characters/SharedAtlas.png"), TINY_PNG).unwrap();
+        fs::write(
+            src.join("textures/characters/shared.texture.hson"),
+            ".{\n    image: \"SharedAtlas.png\",\n    regions: .{\n        \"shared/a_body\": (0, 0, 1, 1),\n        \"shared/b_body\": (0, 0, 1, 1),\n        \"shared/c_body\": (0, 0, 1, 1),\n    },\n}\n",
+        )
+        .unwrap();
+
+        let mut char_paths = Vec::new();
+        for (id, tex) in [
+            ("actor_a", "shared/a_body"),
+            ("actor_b", "shared/b_body"),
+            ("actor_c", "shared/c_body"),
+        ] {
+            let p = src.join(format!("characters/{id}.char.hson"));
+            fs::write(
+                &p,
+                format!(
+                    ".{{\n    name: \"{id}\",\n    parts: .{{ \"body\": .{{ texture: \"{tex}\", offset: (0, 0), layer: 1 }} }},\n    expressions: .{{ \"Default\": .{{ parts: [\"body\"] }} }},\n}}\n"
+                ),
+            )
+            .unwrap();
+            char_paths.push(p);
+        }
+
+        let mut ctx = BatchImportContext::new(&target_assets);
+        for p in &char_paths {
+            let rep = import_character_bundle_with_ctx(&mut ctx, p, false).expect("batch char");
+            assert_eq!(rep.kind, AssetImportKind::Character);
+        }
+        assert_eq!(
+            ctx.source_index_builds, 1,
+            "source texture descriptor index should be built exactly once for the whole batch"
+        );
+
+        let catalog = hiraku_engine::authoring::project_asset_catalog(&target_assets);
+        assert_eq!(catalog.characters.len(), 3);
+        assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_folder_recursive_imports_mixed_pack_without_duplicating_referenced_media() {
+        let tmp = unique_temp_dir("folder_recursive");
+        let ws = scaffold_new_project(&tmp, "FolderRecProj", (1920, 1080)).unwrap();
+        let target_assets = ws.join("project");
+
+        let pack = tmp.join("asset_pack");
+        fs::create_dir_all(pack.join("textures/backgrounds")).unwrap();
+        fs::create_dir_all(pack.join("textures/characters")).unwrap();
+        fs::create_dir_all(pack.join("characters")).unwrap();
+        fs::create_dir_all(pack.join("bgm")).unwrap();
+        fs::create_dir_all(pack.join("voice/ch01")).unwrap();
+        fs::create_dir_all(pack.join("movies")).unwrap();
+        fs::create_dir_all(pack.join("fonts")).unwrap();
+        fs::write(
+            pack.join("settings.hson"),
+            ".{ texturesDir: \"textures\", charactersDir: \"characters\", bgmDir: \"bgm\", voiceDir: \"voice\", moviesDir: \"movies\" }\n",
+        )
+        .unwrap();
+
+        // 1. Descriptor texture + its PNG (PNG must NOT get a duplicate auto descriptor).
+        fs::write(pack.join("textures/backgrounds/plaza.png"), TINY_PNG).unwrap();
+        fs::write(
+            pack.join("textures/backgrounds/plaza.texture.hson"),
+            ".{ name: \"bg/plaza\", image: \"plaza.png\" }\n",
+        )
+        .unwrap();
+
+        // 2. Character + atlas texture.
+        fs::write(pack.join("textures/characters/HeroAtlas.png"), TINY_PNG).unwrap();
+        fs::write(
+            pack.join("textures/characters/hero.texture.hson"),
+            ".{ image: \"HeroAtlas.png\", regions: .{ \"hero/base\": (0, 0, 1, 1) } }\n",
+        )
+        .unwrap();
+        fs::write(
+            pack.join("characters/Hero.char.hson"),
+            ".{ name: \"hero\", parts: .{ \"base\": .{ texture: \"hero/base\", offset: (0, 0), layer: 1 } }, expressions: .{ \"Default\": .{ parts: [\"base\"] } } }\n",
+        )
+        .unwrap();
+
+        // 3. Music + Voice collection.
+        fs::write(pack.join("bgm/main.ogg"), b"ogg").unwrap();
+        fs::write(
+            pack.join("bgm/main.music.hson"),
+            ".{ name: \"bgm/main\", audio: \"main.ogg\" }\n",
+        )
+        .unwrap();
+        fs::write(pack.join("voice/ch01/v001.ogg"), b"vogg").unwrap();
+        fs::write(
+            pack.join("voice/ch01/ep1.voices.hson"),
+            ".{ voices: [ .{ name: \"voice/ep1_001\", file: \"v001.ogg\" } ] }\n",
+        )
+        .unwrap();
+
+        // 4. Movie with `layout: "vertical"`.
+        fs::write(pack.join("movies/op.webm"), b"webm").unwrap();
+        fs::write(
+            pack.join("movies/op.movie.hson"),
+            ".{ name: \"movie/op\", video: \"op.webm\", layout: \"vertical\" }\n",
+        )
+        .unwrap();
+
+        // 5. Font descriptor + TTF.
+        fs::write(pack.join("fonts/Body.ttf"), b"ttf").unwrap();
+        fs::write(
+            pack.join("fonts/body.font.hson"),
+            ".{ font: \"Body.ttf\" }\n",
+        )
+        .unwrap();
+
+        // 6. Localization CSV + root icon.
+        fs::write(pack.join("localization.csv"), "id,en\nhi,Hello\n").unwrap();
+        fs::write(pack.join("icon.png"), TINY_PNG).unwrap();
+
+        let report = import_folder_recursive(
+            &target_assets,
+            &pack,
+            None,
+            &FolderImportOptions::default(),
+        )
+        .expect("recursive folder import should succeed");
+
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(report.counts_by_kind.get("texture"), Some(&2));
+        assert_eq!(report.counts_by_kind.get("character"), Some(&1));
+        assert_eq!(report.counts_by_kind.get("music"), Some(&1));
+        assert_eq!(report.counts_by_kind.get("voice"), Some(&1));
+        assert_eq!(report.counts_by_kind.get("movie"), Some(&1));
+        assert_eq!(report.counts_by_kind.get("font"), Some(&1));
+        assert_eq!(report.counts_by_kind.get("localization"), Some(&1));
+        assert_eq!(report.counts_by_kind.get("icon"), Some(&1));
+
+        assert!(target_assets.join("localization.csv").is_file());
+        assert!(target_assets.join("icon.png").is_file());
+        assert!(
+            fs::read_to_string(target_assets.join("movies/op.movie.hson"))
+                .unwrap()
+                .contains("layout: \"vertical\"")
+        );
+
+        let catalog = hiraku_engine::authoring::project_asset_catalog(&target_assets);
+        assert!(catalog.textures.iter().any(|t| t.id == "bg/plaza"));
+        assert!(catalog.characters.iter().any(|c| c.id == "hero"));
+        assert!(catalog.music.iter().any(|m| m.id == "bgm/main"));
+        assert!(catalog.voices.iter().any(|v| v.id == "voice/ep1_001"));
+        assert!(catalog.movies.iter().any(|m| m.id == "movie/op"));
+
+        // Filtered folder import test: only Voice files.
+        let ws2 = scaffold_new_project(&tmp, "FilteredVoiceProj", (1920, 1080)).unwrap();
+        let filtered = import_folder_recursive(
+            &ws2.join("project"),
+            &pack,
+            Some(AssetImportKind::Voice),
+            &FolderImportOptions::default(),
+        )
+        .expect("filtered voice folder import");
+        assert_eq!(filtered.imported_files, 1);
+        assert_eq!(filtered.counts_by_kind.get("voice"), Some(&1));
+        assert!(!ws2.join("project/localization.csv").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

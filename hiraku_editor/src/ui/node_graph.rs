@@ -42,7 +42,9 @@ use crate::ui::multi_window::{
     DetachPanelButton, DetachPanelIcon, DetachablePanel, PanelWindowQuery,
     on_toggle_detach_panel_clicked,
 };
-use crate::ui::quick_jump::RenameModalState;
+use crate::ui::quick_jump::{
+    CreateModalState, RenameModalState, suggest_next_folder_path, suggest_next_script_path,
+};
 use crate::ui::toolbar::PreviewLaunchRequest;
 use crate::ui::viewport::ViewportPlaybackState;
 
@@ -916,17 +918,31 @@ fn ensure_grid_material(
     }
 }
 
-fn on_new_script_node(_: On<Activate>, mut project: ResMut<EditorProject>) {
+fn on_new_script_node(
+    _: On<Activate>,
+    project: Res<EditorProject>,
+    mut create_modal: ResMut<CreateModalState>,
+) {
     let target_folder = match &project.graph_scope {
         GraphScope::Folder(folder) => Some(folder.clone()),
         GraphScope::Script(path) => nested_story_folder(path),
         GraphScope::Root => None,
     };
-    project.create_new_script(target_folder.as_deref());
+    let suggested = suggest_next_script_path(&project, target_folder.as_deref());
+    create_modal.open_for_script(suggested, None);
 }
 
-fn on_new_folder_node(_: On<Activate>, mut project: ResMut<EditorProject>) {
-    project.create_new_folder_script();
+fn on_new_folder_node(
+    _: On<Activate>,
+    project: Res<EditorProject>,
+    mut create_modal: ResMut<CreateModalState>,
+) {
+    let parent_folder = match &project.graph_scope {
+        GraphScope::Folder(folder) => Some(folder.clone()),
+        _ => None,
+    };
+    let suggested = suggest_next_folder_path(&project, parent_folder.as_deref());
+    create_modal.open_for_folder(suggested, None);
 }
 
 fn on_auto_layout_clicked(_: On<Activate>, mut project: ResMut<EditorProject>) {
@@ -6575,6 +6591,12 @@ fn rebuild_context_menu_on_change(
                     action: GraphContextAction::NewScriptHere,
                     danger: false,
                 });
+                items.push(MenuItemSpec::Action {
+                    icon: Icon::FolderPlus,
+                    label: "New Subfolder".to_string(),
+                    action: GraphContextAction::NewFolderHere,
+                    danger: false,
+                });
                 items.push(MenuItemSpec::Divider);
                 items.push(MenuItemSpec::Action {
                     icon: Icon::LayoutGrid,
@@ -6887,6 +6909,7 @@ fn on_context_action_out(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn on_context_action_press(
     mut press: On<PointerPress>,
     actions: Query<&GraphContextAction>,
@@ -6895,6 +6918,7 @@ fn on_context_action_press(
     mut view: ResMut<GraphCanvasView>,
     mut menu: ResMut<GraphContextMenuState>,
     mut rename_modal: ResMut<RenameModalState>,
+    mut create_modal: ResMut<CreateModalState>,
     mut playback: ResMut<ViewportPlaybackState>,
     mut preview_req: MessageWriter<PreviewLaunchRequest>,
 ) {
@@ -6914,10 +6938,16 @@ fn on_context_action_press(
                 GraphScope::Folder(f) => Some(f.clone()),
                 _ => None,
             };
-            project.create_new_script_at(folder.as_deref(), Some(world_pos));
+            let suggested = suggest_next_script_path(&project, folder.as_deref());
+            create_modal.open_for_script(suggested, Some(world_pos));
         }
         GraphContextAction::NewFolderHere => {
-            project.create_new_folder_script_at(Some(world_pos));
+            let parent_folder = match &project.graph_scope {
+                GraphScope::Folder(f) => Some(f.clone()),
+                _ => None,
+            };
+            let suggested = suggest_next_folder_path(&project, parent_folder.as_deref());
+            create_modal.open_for_folder(suggested, Some(world_pos));
         }
         GraphContextAction::AutoArrange => {
             project.auto_layout_graph();
@@ -6987,7 +7017,8 @@ fn on_context_action_press(
             view.target_zoom = 0.96;
         }
         GraphContextAction::NewScriptInFolder(folder) => {
-            project.create_new_script_at(Some(&folder), None);
+            let suggested = suggest_next_script_path(&project, Some(&folder));
+            create_modal.open_for_script(suggested, None);
         }
         GraphContextAction::RenameFolder(folder) => {
             rename_modal.open_for_folder(folder);
