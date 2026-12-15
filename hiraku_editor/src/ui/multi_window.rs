@@ -30,6 +30,7 @@ use bevy::{
     },
 };
 
+use crate::i18n::tr;
 use crate::icons::{self, Icon};
 use crate::layout::{
     CenterBottomGraphSlot, CenterTopViewportSlot, EDITOR_RENDER_LAYER, EditorLayoutState,
@@ -39,10 +40,15 @@ use crate::layout::{
 use crate::model::EditorProject;
 use crate::theme::colors;
 use crate::ui::{
+    about_window::{AboutBackdrop, AboutFrame, AboutHeader, AboutWindowState},
     character_preview::CharactersWorkspaceRoot,
     file_dialog::{FileDialogBackdrop, FileDialogFrame, FileDialogHeader, FileDialogState},
     log_window::{FloatingLogWindow, LogWindowCloseButton, LogWindowHeader},
     node_graph::{NodeGraphHeader, NodeGraphPanelRoot},
+    project_settings_panel::{
+        ProjectSettingsBackdrop, ProjectSettingsFrame, ProjectSettingsHeader,
+        ProjectSettingsPanelState,
+    },
     start_screen::AppViewMode,
     ui_editor::UiEditorWorkspaceRoot,
     viewport::{GameViewportHeader, GameViewportPanelRoot, ViewportExpandButton},
@@ -62,6 +68,8 @@ pub enum DetachablePanel {
     UiEditor,
     EditorLog,
     FilePicker,
+    Preferences,
+    About,
 }
 
 impl DetachablePanel {
@@ -73,6 +81,8 @@ impl DetachablePanel {
             Self::UiEditor => "UI Editor",
             Self::EditorLog => "Editor Log",
             Self::FilePicker => "Select File",
+            Self::Preferences => "Preferences",
+            Self::About => "About Hiraku Editor",
         }
     }
 
@@ -84,6 +94,8 @@ impl DetachablePanel {
             Self::UiEditor => (Icon::LayoutGrid, colors::GRAPH_NODE_SELECTED_BORDER),
             Self::EditorLog => (Icon::ScrollText, colors::GRAPH_NODE_SELECTED_BORDER),
             Self::FilePicker => (Icon::FolderOpen, colors::GRAPH_NODE_SELECTED_BORDER),
+            Self::Preferences => (Icon::SlidersHorizontal, colors::GRAPH_NODE_SELECTED_BORDER),
+            Self::About => (Icon::Info, colors::GRAPH_NODE_SELECTED_BORDER),
         }
     }
 
@@ -95,11 +107,13 @@ impl DetachablePanel {
             Self::UiEditor => (1360, 840),
             Self::EditorLog => (640, 420),
             Self::FilePicker => (880, 580),
+            Self::Preferences => (900, 640),
+            Self::About => (660, 520),
         }
     }
 
     pub fn is_workbench_only(self) -> bool {
-        !matches!(self, Self::FilePicker)
+        !matches!(self, Self::FilePicker | Self::Preferences | Self::About)
     }
 
     /// Panels that already own a full-width top header bar transfer that header directly into
@@ -284,6 +298,7 @@ impl Plugin for MultiWindowPlugin {
             (
                 handle_secondary_window_close_events,
                 sync_file_picker_os_window,
+                sync_preferences_and_about_os_windows,
                 sync_editor_log_os_window,
                 dock_workbench_panels_on_hub_return,
                 process_detach_and_dock_requests,
@@ -515,6 +530,12 @@ struct PanelRootQueries<'w, 's> {
     file_backdrop: Query<'w, 's, Entity, With<FileDialogBackdrop>>,
     file_frame: Query<'w, 's, Entity, With<FileDialogFrame>>,
     file_header: Query<'w, 's, Entity, With<FileDialogHeader>>,
+    pref_backdrop: Query<'w, 's, Entity, With<ProjectSettingsBackdrop>>,
+    pref_frame: Query<'w, 's, Entity, With<ProjectSettingsFrame>>,
+    pref_header: Query<'w, 's, Entity, With<ProjectSettingsHeader>>,
+    about_backdrop: Query<'w, 's, Entity, With<AboutBackdrop>>,
+    about_frame: Query<'w, 's, Entity, With<AboutFrame>>,
+    about_header: Query<'w, 's, Entity, With<AboutHeader>>,
 }
 
 impl<'w, 's> PanelRootQueries<'w, 's> {
@@ -526,6 +547,8 @@ impl<'w, 's> PanelRootQueries<'w, 's> {
             DetachablePanel::UiEditor => self.ui_root.single().ok(),
             DetachablePanel::EditorLog => self.log_root.single().ok(),
             DetachablePanel::FilePicker => self.file_backdrop.single().ok(),
+            DetachablePanel::Preferences => self.pref_backdrop.single().ok(),
+            DetachablePanel::About => self.about_backdrop.single().ok(),
         }
     }
 
@@ -545,7 +568,9 @@ impl<'w, 's> PanelRootQueries<'w, 's> {
             DetachablePanel::Characters => self.chars_slot.single().ok(),
             DetachablePanel::UiEditor => self.ui_slot.single().ok(),
             DetachablePanel::EditorLog => self.workbench_root.single().ok(),
-            DetachablePanel::FilePicker => self.editor_root.single().ok(),
+            DetachablePanel::FilePicker
+            | DetachablePanel::Preferences
+            | DetachablePanel::About => self.editor_root.single().ok(),
         }
     }
 }
@@ -660,7 +685,7 @@ fn detach_panel_now(
                 *cursor = EntityCursor::System(SystemCursorIcon::Default);
             }
         }
-        DetachablePanel::FilePicker => {
+        DetachablePanel::FilePicker | DetachablePanel::Preferences | DetachablePanel::About => {
             if let Ok(mut n) = q_nodes.get_mut(panel_root) {
                 n.position_type = PositionType::Relative;
                 n.left = Val::Auto;
@@ -673,7 +698,19 @@ fn detach_panel_now(
             if let Ok(mut bg) = q_bg.get_mut(panel_root) {
                 bg.0 = colors::PANEL_BG;
             }
-            if let Ok(frame_ent) = roots.file_frame.single()
+            let (frame_ent, hdr_ent) = match panel {
+                DetachablePanel::FilePicker => {
+                    (roots.file_frame.single().ok(), roots.file_header.single().ok())
+                }
+                DetachablePanel::Preferences => {
+                    (roots.pref_frame.single().ok(), roots.pref_header.single().ok())
+                }
+                DetachablePanel::About => {
+                    (roots.about_frame.single().ok(), roots.about_header.single().ok())
+                }
+                _ => (None, None),
+            };
+            if let Some(frame_ent) = frame_ent
                 && let Ok(mut fn_node) = q_nodes.get_mut(frame_ent)
             {
                 fn_node.width = percent(100);
@@ -683,7 +720,7 @@ fn detach_panel_now(
                 fn_node.border = UiRect::ZERO;
                 fn_node.border_radius = BorderRadius::ZERO;
             }
-            if let Ok(hdr_ent) = roots.file_header.single()
+            if let Some(hdr_ent) = hdr_ent
                 && let Ok(mut hdr_node) = q_nodes.get_mut(hdr_ent)
             {
                 hdr_node.display = Display::None;
@@ -801,30 +838,54 @@ fn dock_panel_now(
                 cn.display = Display::Flex;
             }
         }
-        DetachablePanel::FilePicker => {
+        DetachablePanel::FilePicker | DetachablePanel::Preferences | DetachablePanel::About => {
+            let (pad, w, h, frame_ent, hdr_ent) = match panel {
+                DetachablePanel::FilePicker => (
+                    16.0,
+                    840.0,
+                    560.0,
+                    roots.file_frame.single().ok(),
+                    roots.file_header.single().ok(),
+                ),
+                DetachablePanel::Preferences => (
+                    18.0,
+                    880.0,
+                    620.0,
+                    roots.pref_frame.single().ok(),
+                    roots.pref_header.single().ok(),
+                ),
+                DetachablePanel::About => (
+                    18.0,
+                    640.0,
+                    500.0,
+                    roots.about_frame.single().ok(),
+                    roots.about_header.single().ok(),
+                ),
+                _ => (16.0, 800.0, 560.0, None, None),
+            };
             if let Ok(mut n) = q_nodes.get_mut(info.panel_root) {
                 n.position_type = PositionType::Absolute;
                 n.left = px(0);
                 n.top = px(0);
                 n.width = percent(100);
                 n.height = percent(100);
-                n.padding = UiRect::all(px(16));
+                n.padding = UiRect::all(px(pad));
                 n.display = Display::None;
             }
             if let Ok(mut bg) = q_bg.get_mut(info.panel_root) {
                 bg.0 = Color::srgba(0.02, 0.025, 0.035, 0.72);
             }
-            if let Ok(frame_ent) = roots.file_frame.single()
+            if let Some(frame_ent) = frame_ent
                 && let Ok(mut fn_node) = q_nodes.get_mut(frame_ent)
             {
-                fn_node.width = px(840);
+                fn_node.width = px(w);
                 fn_node.max_width = percent(94);
-                fn_node.height = px(560);
+                fn_node.height = px(h);
                 fn_node.max_height = percent(90);
                 fn_node.border = UiRect::all(px(1));
                 fn_node.border_radius = BorderRadius::all(px(8));
             }
-            if let Ok(hdr_ent) = roots.file_header.single()
+            if let Some(hdr_ent) = hdr_ent
                 && let Ok(mut hdr_node) = q_nodes.get_mut(hdr_ent)
             {
                 hdr_node.display = Display::Flex;
@@ -842,12 +903,15 @@ fn dock_panel_now(
 
 /// Handles native OS close button clicks on any secondary window by cleanly re-docking the
 /// panel back into the primary window (or cancelling File Picker / closing Editor Log).
+#[allow(clippy::too_many_arguments)]
 fn handle_secondary_window_close_events(
     mut close_req: MessageReader<WindowCloseRequested>,
     mut closed: MessageReader<WindowClosed>,
     mut commands: Commands,
     mut multi: ResMut<MultiWindowManager>,
     mut file_dialog: ResMut<FileDialogState>,
+    mut pref_state: ResMut<ProjectSettingsPanelState>,
+    mut about_state: ResMut<AboutWindowState>,
     mut project: ResMut<EditorProject>,
     roots: PanelRootQueries,
     mut q_nodes: Query<&mut Node>,
@@ -881,6 +945,15 @@ fn handle_secondary_window_close_events(
             DetachablePanel::FilePicker => {
                 file_dialog.open = false;
                 file_dialog.purpose = None;
+            }
+            DetachablePanel::Preferences => {
+                pref_state.open = false;
+                pref_state.dirty = true;
+                project.show_project_settings = false;
+            }
+            DetachablePanel::About => {
+                about_state.open = false;
+                about_state.dirty = true;
             }
             DetachablePanel::EditorLog => {
                 project.set_log_window_open(false);
@@ -963,6 +1036,81 @@ fn sync_file_picker_os_window(
             &q_win_entities,
             &mut redraw,
         );
+    }
+}
+
+/// Automatically opens `Preferences` and `About` in dedicated native secondary OS windows
+/// on desktop (keeping them as centered in-window modals in `--headless` / `wasm32`).
+#[allow(clippy::too_many_arguments)]
+fn sync_preferences_and_about_os_windows(
+    headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
+    pref_state: Res<ProjectSettingsPanelState>,
+    about_state: Res<AboutWindowState>,
+    mut commands: Commands,
+    mut multi: ResMut<MultiWindowManager>,
+    roots: PanelRootQueries,
+    mut q_nodes: Query<&mut Node>,
+    mut q_bg: Query<&mut BackgroundColor>,
+    mut q_cursors: Query<&mut EntityCursor>,
+    q_win_entities: Query<Entity, With<Window>>,
+    mut q_win_titles: Query<&mut Window>,
+    mut q_bar_titles: Query<(&SecondaryWindowTitleLabel, &mut Text)>,
+    mut layout: ResMut<EditorLayoutState>,
+    mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if headless.is_some() {
+        return;
+    }
+
+    for (panel, is_open, title) in [
+        (
+            DetachablePanel::Preferences,
+            pref_state.open,
+            tr("preferences.title"),
+        ),
+        (DetachablePanel::About, about_state.open, tr("about.title")),
+    ] {
+        let is_detached = multi.is_detached(panel);
+        if is_open && !is_detached {
+            detach_panel_now(
+                panel,
+                Some(title),
+                &mut commands,
+                &mut multi,
+                &roots,
+                &mut q_nodes,
+                &mut q_bg,
+                &mut q_cursors,
+                &mut layout,
+                &mut workspace_tab,
+                &mut redraw,
+            );
+        } else if is_open && is_detached {
+            if let Some(win_ent) = multi.window_entity(panel)
+                && let Ok(mut win) = q_win_titles.get_mut(win_ent)
+                && win.title != title
+            {
+                win.title = title.clone();
+            }
+            for (lbl, mut text) in &mut q_bar_titles {
+                if lbl.0 == panel && text.0 != title {
+                    text.0 = title.clone();
+                }
+            }
+        } else if !is_open && is_detached {
+            dock_panel_now(
+                panel,
+                &mut commands,
+                &mut multi,
+                &roots,
+                &mut q_nodes,
+                &mut q_bg,
+                &mut q_cursors,
+                &q_win_entities,
+                &mut redraw,
+            );
+        }
     }
 }
 

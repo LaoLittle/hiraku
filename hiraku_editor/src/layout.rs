@@ -41,8 +41,8 @@ use crate::icons::{self, Icon};
 use crate::model::{AsyncDraftWorker, EditorProject};
 use crate::theme::colors;
 use crate::ui::{
-    asset_browser, autocomplete, character_preview, command_list, file_dialog, inspector,
-    log_window,
+    about_window, asset_browser, autocomplete, character_preview, command_list, file_dialog,
+    inspector, log_window,
     multi_window::{
         DetachPanelButton, DetachablePanel, DetachedTabPlaceholder, MultiWindowManager,
         PanelWindowQuery, on_dock_panel_clicked,
@@ -762,13 +762,13 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
                 --
                 @toolbar::build_popover_overlay_scene()
                 --
+                @toolbar::help_menu_popover_overlay_scene()
+                --
                 @autocomplete::autocomplete_overlay_scene()
                 --
                 @inspector::inspector_dropdown_overlay_scene()
                 --
                 @quick_jump::quick_jump_and_rename_overlays_scene()
-                --
-                @project_settings_panel::project_settings_overlay_scene()
                 --
                 // Unsaved changes guard modal when leaving Workbench with dirty memory buffers
                 Node {
@@ -846,6 +846,12 @@ fn editor_root_scene(editor_camera: Entity) -> impl Scene {
             --
             // Global in-app File & Directory Dialog (shared across Hub & Workbench)
             @file_dialog::file_dialog_overlay_scene()
+            --
+            // Global Preferences window (Editor & Project Settings; detached to OS window on desktop)
+            @project_settings_panel::project_settings_overlay_scene()
+            --
+            // Global About window (detached to OS window on desktop)
+            @about_window::about_window_overlay_scene()
         ]
     }
 }

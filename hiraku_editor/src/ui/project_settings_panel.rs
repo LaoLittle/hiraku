@@ -33,6 +33,7 @@ use bevy::{
     window::{RequestRedraw, SystemCursorIcon},
 };
 
+use crate::i18n::{LanguageState, LocalizedText, tr};
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{
@@ -46,17 +47,26 @@ use crate::theme::colors;
 use crate::ui::file_dialog::{
     FileDialogFilter, FileDialogMode, FileDialogPurpose, OpenFileDialogRequest,
 };
-use crate::ui::start_screen::AppViewMode;
-
-const CANVAS_PRESETS: &[(u32, u32, &str)] = &[
-    (1280, 720, "1280×720"),
-    (1600, 900, "1600×900"),
-    (1920, 1080, "1920×1080"),
-    (2560, 1440, "2560×1440"),
-    (800, 600, "800×600"),
-];
+use crate::ui::start_screen::{
+    AppViewMode, CanvasSizePreset, HubState, spawn_editor_settings_cards,
+    validate_canvas_dimensions,
+};
 
 const MAX_STARTUP_SCRIPT_CHIPS: usize = 60;
+
+/// Top-level left-sidebar section inside the unified Preferences window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PreferencesSection {
+    #[default]
+    Editor,
+    Project,
+}
+
+/// Request message to open the unified Preferences window on a specific sidebar section.
+#[derive(Message, Clone, Copy, Debug, Default)]
+pub struct OpenPreferencesRequest {
+    pub section: PreferencesSection,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SettingsTab {
@@ -77,23 +87,25 @@ impl SettingsTab {
         Self::Preferences,
     ];
 
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            Self::General => "General",
-            Self::Directories => "Directories",
-            Self::InputPrinter => "Input & Printer",
-            Self::Localization => "Localization",
-            Self::Preferences => "Preferences",
+            Self::General => tr("project_settings.tab_general"),
+            Self::Directories => tr("project_settings.tab_directories"),
+            Self::InputPrinter => tr("project_settings.tab_input_printer"),
+            Self::Localization => tr("project_settings.tab_localization"),
+            Self::Preferences => tr("project_settings.tab_preferences"),
         }
     }
 }
 
-/// Resource storing draft edits for the Project Settings modal.
+/// Resource storing draft edits and active section for the unified Preferences window.
 #[derive(Resource, Default)]
-struct ProjectSettingsPanelState {
-    open: bool,
+pub struct ProjectSettingsPanelState {
+    pub open: bool,
+    pub section: PreferencesSection,
     active_tab: SettingsTab,
     doc: ProjectSettingsDocument,
+    canvas_preset: CanvasSizePreset,
     // Raw text buffers for numeric & helper inputs so users can type partial numbers smoothly.
     canvas_w_text: String,
     canvas_h_text: String,
@@ -123,11 +135,13 @@ struct ProjectSettingsPanelState {
     pref_skip_time_scale: String,
     status_message: Option<String>,
     status_is_error: bool,
-    dirty: bool,
+    pub dirty: bool,
     startup_chips_dirty: bool,
     pending_seed: bool,
     pending_scroll_top: bool,
     last_synced_icon_revision: u64,
+    last_hub_revision: u64,
+    last_lang_revision: u64,
 }
 
 impl ProjectSettingsPanelState {
@@ -164,6 +178,7 @@ impl ProjectSettingsPanelState {
 
     fn sync_buffers_from_doc(&mut self) {
         let [w, h] = self.doc.canvas_size.unwrap_or([1920, 1080]);
+        self.canvas_preset = CanvasSizePreset::from_dimensions((w, h));
         self.canvas_w_text = w.to_string();
         self.canvas_h_text = h.to_string();
 
@@ -189,17 +204,12 @@ impl ProjectSettingsPanelState {
 
     /// Parses all numeric string buffers back into `self.doc` before validation/save.
     fn apply_numeric_buffers(&mut self) -> Result<(), String> {
-        let w_trim = self.canvas_w_text.trim();
-        let h_trim = self.canvas_h_text.trim();
-        if w_trim.is_empty() && h_trim.is_empty() {
-            self.doc.canvas_size = None;
+        if let Some((w, h)) = self.canvas_preset.dimensions() {
+            self.doc.canvas_size = Some([w, h]);
+            self.canvas_w_text = w.to_string();
+            self.canvas_h_text = h.to_string();
         } else {
-            let w: u32 = w_trim
-                .parse()
-                .map_err(|_| format!("Invalid canvas width `{w_trim}`"))?;
-            let h: u32 = h_trim
-                .parse()
-                .map_err(|_| format!("Invalid canvas height `{h_trim}`"))?;
+            let (w, h) = validate_canvas_dimensions(&self.canvas_w_text, &self.canvas_h_text)?;
             self.doc.canvas_size = Some([w, h]);
         }
 
@@ -256,10 +266,25 @@ impl ProjectSettingsPanelState {
 }
 
 #[derive(Component, Default, Clone, Copy)]
-struct ProjectSettingsBackdrop;
+pub struct ProjectSettingsBackdrop;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct ProjectSettingsFrame;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct ProjectSettingsHeader;
+
+#[derive(Component, Default, Clone, Copy)]
+struct PreferencesSidebar;
+
+#[derive(Component, Clone, Copy)]
+struct PreferencesSectionBtn(PreferencesSection);
 
 #[derive(Component, Default, Clone, Copy)]
 struct ProjectSettingsTabsBar;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ProjectSettingsFooter;
 
 #[derive(Component, Default, Clone, Copy)]
 struct ProjectSettingsScrollArea;
@@ -328,7 +353,7 @@ enum SettingsFieldKey {
 }
 
 #[derive(Component, Clone, Copy)]
-struct CanvasPresetBtn(u32, u32);
+struct CanvasPresetBtn(CanvasSizePreset);
 
 #[derive(Component, Clone)]
 struct StartupScriptChip(String);
@@ -387,6 +412,7 @@ impl Plugin for ProjectSettingsPanelPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ProjectSettingsPanelState>()
             .add_message::<OpenProjectSettingsRequest>()
+            .add_message::<OpenPreferencesRequest>()
             .add_systems(
                 Update,
                 (
@@ -402,7 +428,8 @@ impl Plugin for ProjectSettingsPanelPlugin {
     }
 }
 
-/// Full-screen centered Project Settings modal overlay mounted inside `editor_root_scene`.
+/// Full-screen centered Preferences modal overlay mounted inside `editor_root_scene`
+/// (automatically detached into its own native OS window on desktop via `MultiWindowManager`).
 pub fn project_settings_overlay_scene() -> impl Scene {
     bsn! {
         Node {
@@ -422,9 +449,9 @@ pub fn project_settings_overlay_scene() -> impl Scene {
         Pickable::default()
         Children [
             Node {
-                width: px(780),
+                width: px(880),
                 max_width: percent(94),
-                height: px(600),
+                height: px(620),
                 max_height: percent(90),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
@@ -433,11 +460,12 @@ pub fn project_settings_overlay_scene() -> impl Scene {
                 border_radius: BorderRadius::all(px(8)),
                 overflow: Overflow::clip(),
             }
+            ProjectSettingsFrame
             BackgroundColor({colors::PANEL_BG})
             BorderColor::all(colors::GRAPH_NODE_SELECTED_BORDER.with_alpha(0.55))
             Pickable::default()
             Children [
-                // Header
+                // Modal Header (hidden automatically when running inside native secondary OS window)
                 Node {
                     width: percent(100),
                     height: px(40),
@@ -450,6 +478,7 @@ pub fn project_settings_overlay_scene() -> impl Scene {
                     border: UiRect::bottom(px(1)),
                     border_radius: BorderRadius::top(px(7)),
                 }
+                ProjectSettingsHeader
                 BackgroundColor({colors::PANEL_HEADER_BG})
                 BorderColor::all(colors::PANEL_BORDER)
                 Children [
@@ -460,9 +489,10 @@ pub fn project_settings_overlay_scene() -> impl Scene {
                         column_gap: px(8),
                     }
                     Children [
-                        @{icons::icon(Icon::Settings, 15.0, colors::GRAPH_NODE_SELECTED_BORDER)}
+                        @{icons::icon(Icon::SlidersHorizontal, 15.0, colors::GRAPH_NODE_SELECTED_BORDER)}
                         --
-                        Text("Project Settings (settings.hson)")
+                        Text("Preferences")
+                        LocalizedText("preferences.title")
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::BOLD),
                             font_size: FontSize::Px(13.0),
@@ -478,107 +508,173 @@ pub fn project_settings_overlay_scene() -> impl Scene {
                     on(on_settings_close_clicked)
                 ]
                 --
-                // Tab bar
-                Node {
-                    width: percent(100),
-                    flex_shrink: 0.0,
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    flex_wrap: FlexWrap::Wrap,
-                    align_items: AlignItems::Center,
-                    padding: UiRect::axes(px(12), px(7)),
-                    column_gap: px(6),
-                    row_gap: px(4),
-                    border: UiRect::bottom(px(1)),
-                }
-                BackgroundColor({colors::TOOLBAR_BG})
-                BorderColor::all(colors::PANEL_BORDER)
-                ProjectSettingsTabsBar
-                --
-                // Scrollable body
+                // Main split: Left Sidebar (Editor / Project) + Right Content Column
                 Node {
                     width: percent(100),
                     flex_grow: 1.0,
                     flex_basis: px(0),
                     min_height: px(0),
                     display: Display::Flex,
-                    flex_direction: FlexDirection::Column,
-                    padding: UiRect::all(px(14)),
-                    overflow: Overflow {
-                        x: OverflowAxis::Clip,
-                        y: OverflowAxis::Scroll,
-                    },
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Stretch,
+                    overflow: Overflow::clip(),
                 }
-                ProjectSettingsScrollArea
-                ScrollPosition::default()
-                Pickable::default()
                 Children [
+                    // Left category sidebar
                     Node {
-                        width: percent(100),
+                        width: px(168),
+                        height: percent(100),
                         flex_shrink: 0.0,
                         display: Display::Flex,
                         flex_direction: FlexDirection::Column,
-                        row_gap: px(10),
+                        padding: UiRect::all(px(10)),
+                        row_gap: px(4),
+                        border: UiRect::right(px(1)),
                     }
-                    ProjectSettingsBody
-                ]
-                --
-                // Footer: status/validation + Reload / Cancel / Save Settings
-                Node {
-                    width: percent(100),
-                    flex_shrink: 0.0,
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
-                    padding: UiRect::axes(px(14), px(9)),
-                    column_gap: px(10),
-                    border: UiRect::top(px(1)),
-                    border_radius: BorderRadius::bottom(px(7)),
-                }
-                BackgroundColor({colors::PANEL_HEADER_BG})
-                BorderColor::all(colors::PANEL_BORDER)
-                Children [
+                    PreferencesSidebar
+                    BackgroundColor({colors::TOOLBAR_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    --
+                    // Right content area (sub-tabs + scroll body + project footer)
                     Node {
                         flex_grow: 1.0,
+                        flex_basis: px(0),
                         min_width: px(0),
+                        height: percent(100),
+                        min_height: px(0),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        align_items: AlignItems::Stretch,
                         overflow: Overflow::clip(),
                     }
                     Children [
-                        Text("")
-                        ProjectSettingsStatusText
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::REGULAR),
-                            font_size: FontSize::Px(11.0),
+                        // Project sub-tabs bar (hidden when on Editor section)
+                        Node {
+                            width: percent(100),
+                            flex_shrink: 0.0,
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            flex_wrap: FlexWrap::Wrap,
+                            align_items: AlignItems::Center,
+                            padding: UiRect::axes(px(12), px(7)),
+                            column_gap: px(6),
+                            row_gap: px(4),
+                            border: UiRect::bottom(px(1)),
                         }
-                        TextColor({colors::TEXT_MUTED})
-                    ]
-                    --
-                    Node {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
-                        column_gap: px(8),
-                        flex_shrink: 0.0,
-                    }
-                    Children [
-                        @FeathersButton {
-                            @caption: bsn! { @caption("Reload") },
-                            @variant: ButtonVariant::Plain,
-                        }
-                        on(on_settings_reload_clicked)
+                        BackgroundColor({colors::TOOLBAR_BG})
+                        BorderColor::all(colors::PANEL_BORDER)
+                        ProjectSettingsTabsBar
                         --
-                        @FeathersButton {
-                            @caption: bsn! { @caption("Cancel") },
-                            @variant: ButtonVariant::Normal,
+                        // Scrollable body
+                        Node {
+                            width: percent(100),
+                            flex_grow: 1.0,
+                            flex_basis: px(0),
+                            min_height: px(0),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            padding: UiRect::all(px(14)),
+                            overflow: Overflow {
+                                x: OverflowAxis::Clip,
+                                y: OverflowAxis::Scroll,
+                            },
                         }
-                        on(on_settings_close_clicked)
+                        ProjectSettingsScrollArea
+                        ScrollPosition::default()
+                        Pickable::default()
+                        Children [
+                            Node {
+                                width: percent(100),
+                                flex_shrink: 0.0,
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Column,
+                                row_gap: px(10),
+                            }
+                            ProjectSettingsBody
+                        ]
                         --
-                        @FeathersButton {
-                            @caption: bsn! { @caption("Save Settings") },
-                            @variant: ButtonVariant::Primary,
+                        // Footer (shown on Project section: status/validation + Reload / Cancel / Save Settings)
+                        Node {
+                            width: percent(100),
+                            flex_shrink: 0.0,
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            justify_content: JustifyContent::SpaceBetween,
+                            padding: UiRect::axes(px(14), px(9)),
+                            column_gap: px(10),
+                            border: UiRect::top(px(1)),
                         }
-                        on(on_settings_save_clicked)
+                        ProjectSettingsFooter
+                        BackgroundColor({colors::PANEL_HEADER_BG})
+                        BorderColor::all(colors::PANEL_BORDER)
+                        Children [
+                            Node {
+                                flex_grow: 1.0,
+                                min_width: px(0),
+                                overflow: Overflow::clip(),
+                            }
+                            Children [
+                                Text("")
+                                ProjectSettingsStatusText
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                    font_size: FontSize::Px(11.0),
+                                }
+                                TextColor({colors::TEXT_MUTED})
+                            ]
+                            --
+                            Node {
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Row,
+                                align_items: AlignItems::Center,
+                                column_gap: px(8),
+                                flex_shrink: 0.0,
+                            }
+                            Children [
+                                @FeathersButton {
+                                    @caption: bsn! {
+                                        Text("Reload")
+                                        LocalizedText("preferences.reload")
+                                        TextFont {
+                                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                            font_size: size::COMPACT_FONT,
+                                        }
+                                        Pickable::IGNORE
+                                    },
+                                    @variant: ButtonVariant::Plain,
+                                }
+                                on(on_settings_reload_clicked)
+                                --
+                                @FeathersButton {
+                                    @caption: bsn! {
+                                        Text("Close")
+                                        LocalizedText("preferences.close")
+                                        TextFont {
+                                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                            font_size: size::COMPACT_FONT,
+                                        }
+                                        Pickable::IGNORE
+                                    },
+                                    @variant: ButtonVariant::Normal,
+                                }
+                                on(on_settings_close_clicked)
+                                --
+                                @FeathersButton {
+                                    @caption: bsn! {
+                                        Text("Save Settings")
+                                        LocalizedText("preferences.save_project_settings")
+                                        TextFont {
+                                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                            font_size: size::COMPACT_FONT,
+                                        }
+                                        Pickable::IGNORE
+                                    },
+                                    @variant: ButtonVariant::Primary,
+                                }
+                                on(on_settings_save_clicked)
+                            ]
+                        ]
                     ]
                 ]
             ]
@@ -590,39 +686,89 @@ pub fn project_settings_overlay_scene() -> impl Scene {
 // Systems
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn consume_open_project_settings_requests(
     view_mode: Res<AppViewMode>,
-    mut requests: MessageReader<OpenProjectSettingsRequest>,
+    mut project_requests: MessageReader<OpenProjectSettingsRequest>,
+    mut pref_requests: MessageReader<OpenPreferencesRequest>,
+    hub: Option<Res<HubState>>,
+    lang: Option<Res<LanguageState>>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<ProjectSettingsPanelState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if *view_mode != AppViewMode::Workbench {
-        requests.clear();
-        if state.open {
-            state.open = false;
-            project.show_project_settings = false;
-            state.dirty = true;
-        }
-        return;
+    let mut requested_section: Option<PreferencesSection> = None;
+    for req in pref_requests.read() {
+        requested_section = Some(req.section);
+    }
+    if project_requests.read().count() > 0 {
+        requested_section = Some(PreferencesSection::Project);
     }
 
-    if requests.read().count() > 0 {
+    if let Some(sec) = requested_section {
+        let effective_sec = if *view_mode == AppViewMode::Workbench {
+            sec
+        } else {
+            PreferencesSection::Editor
+        };
+        let section_changed = state.section != effective_sec;
+        state.section = effective_sec;
         project.show_project_settings = true;
+        if !state.open {
+            state.open = true;
+            if *view_mode == AppViewMode::Workbench {
+                state.load_from_project(&project);
+            }
+            state.dirty = true;
+            redraw.write(RequestRedraw);
+        } else if section_changed {
+            state.dirty = true;
+            state.pending_scroll_top = true;
+            redraw.write(RequestRedraw);
+        }
+    }
+
+    if *view_mode != AppViewMode::Workbench && state.open && state.section == PreferencesSection::Project {
+        state.section = PreferencesSection::Editor;
+        state.dirty = true;
+        redraw.write(RequestRedraw);
     }
 
     if project.show_project_settings && !state.open {
         state.open = true;
-        state.load_from_project(&project);
+        if *view_mode == AppViewMode::Workbench {
+            state.load_from_project(&project);
+        } else {
+            state.section = PreferencesSection::Editor;
+        }
+        state.dirty = true;
         redraw.write(RequestRedraw);
     } else if !project.show_project_settings && state.open {
         state.open = false;
         state.dirty = true;
         redraw.write(RequestRedraw);
-    } else if state.open && project.settings_icon_revision != state.last_synced_icon_revision {
-        state.last_synced_icon_revision = project.settings_icon_revision;
-        if let Some(icon) = project.settings_icon.clone() {
-            state.doc.icon = Some(icon);
+    } else if state.open {
+        if project.settings_icon_revision != state.last_synced_icon_revision {
+            state.last_synced_icon_revision = project.settings_icon_revision;
+            if let Some(icon) = project.settings_icon.clone() {
+                state.doc.icon = Some(icon);
+                state.dirty = true;
+                redraw.write(RequestRedraw);
+            }
+        }
+        if let Some(hub) = hub.as_deref()
+            && hub.revision != state.last_hub_revision
+        {
+            state.last_hub_revision = hub.revision;
+            if state.section == PreferencesSection::Editor {
+                state.dirty = true;
+                redraw.write(RequestRedraw);
+            }
+        }
+        if let Some(lang) = lang.as_deref()
+            && lang.revision != state.last_lang_revision
+        {
+            state.last_lang_revision = lang.revision;
             state.dirty = true;
             redraw.write(RequestRedraw);
         }
@@ -728,11 +874,37 @@ fn seed_project_settings_inputs(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn rebuild_project_settings_ui(
+    view_mode: Res<AppViewMode>,
     project: Res<EditorProject>,
+    hub: Option<Res<HubState>>,
     mut state: ResMut<ProjectSettingsPanelState>,
-    mut q_backdrop: Query<&mut Node, With<ProjectSettingsBackdrop>>,
-    q_tabs: Query<Entity, With<ProjectSettingsTabsBar>>,
+    mut q_backdrop: Query<
+        &mut Node,
+        (
+            With<ProjectSettingsBackdrop>,
+            Without<ProjectSettingsTabsBar>,
+            Without<ProjectSettingsFooter>,
+        ),
+    >,
+    q_sidebar: Query<Entity, With<PreferencesSidebar>>,
+    mut q_tabs: Query<
+        (Entity, &mut Node),
+        (
+            With<ProjectSettingsTabsBar>,
+            Without<ProjectSettingsBackdrop>,
+            Without<ProjectSettingsFooter>,
+        ),
+    >,
+    mut q_footer: Query<
+        &mut Node,
+        (
+            With<ProjectSettingsFooter>,
+            Without<ProjectSettingsBackdrop>,
+            Without<ProjectSettingsTabsBar>,
+        ),
+    >,
     q_body: Query<Entity, With<ProjectSettingsBody>>,
     mut q_status: Query<(&mut Text, &mut TextColor), With<ProjectSettingsStatusText>>,
     mut q_scroll: Query<&mut ScrollPosition, With<ProjectSettingsScrollArea>>,
@@ -756,7 +928,151 @@ fn rebuild_project_settings_ui(
         return;
     }
 
-    if let Ok((mut status_text, mut status_color)) = q_status.single_mut() {
+    let in_workbench = *view_mode == AppViewMode::Workbench;
+    let is_project_section = state.section == PreferencesSection::Project;
+
+    // 1. Rebuild left sidebar (`Editor` / `Project`)
+    if let Ok(sidebar_ent) = q_sidebar.single() {
+        commands.entity(sidebar_ent).despawn_children();
+        let sections: &[(PreferencesSection, Icon, String)] = if in_workbench {
+            &[
+                (
+                    PreferencesSection::Editor,
+                    Icon::SlidersHorizontal,
+                    tr("preferences.editor_tab"),
+                ),
+                (
+                    PreferencesSection::Project,
+                    Icon::FolderCog,
+                    tr("preferences.project_tab"),
+                ),
+            ]
+        } else {
+            &[(
+                PreferencesSection::Editor,
+                Icon::SlidersHorizontal,
+                tr("preferences.editor_tab"),
+            )]
+        };
+        for (sec, icon, label) in sections {
+            let active = state.section == *sec;
+            let bg = if active {
+                colors::TAB_ACTIVE_BG
+            } else {
+                Color::NONE
+            };
+            let border = if active {
+                colors::TAB_ACTIVE_BORDER
+            } else {
+                Color::NONE
+            };
+            let fg = if active {
+                colors::TEXT_PRIMARY
+            } else {
+                colors::TEXT_MUTED
+            };
+            let label = label.clone();
+            let item = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        height: px(32),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        padding: UiRect::horizontal(px(10)),
+                        column_gap: px(8),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(5)),
+                    }
+                    BackgroundColor({bg})
+                    BorderColor::all(border)
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    Children [
+                        @{icons::icon(*icon, 14.0, fg)}
+                        --
+                        Text({label})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(12.0),
+                        }
+                        TextColor({fg})
+                        Pickable::IGNORE
+                    ]
+                })
+                .insert(PreferencesSectionBtn(*sec))
+                .observe(on_preferences_section_clicked)
+                .id();
+            commands.entity(sidebar_ent).add_child(item);
+        }
+    }
+
+    // 2. Toggle Project sub-tabs bar & footer visibility
+    if let Ok((tabs_entity, mut tabs_node)) = q_tabs.single_mut() {
+        tabs_node.display = if is_project_section && in_workbench {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        commands.entity(tabs_entity).despawn_children();
+        if is_project_section && in_workbench {
+            for tab in SettingsTab::ALL {
+                let active = state.active_tab == tab;
+                let bg = if active {
+                    colors::TAB_ACTIVE_BG
+                } else {
+                    colors::TAB_INACTIVE_BG
+                };
+                let border = if active {
+                    colors::TAB_ACTIVE_BORDER
+                } else {
+                    colors::PANEL_BORDER
+                };
+                let fg = if active {
+                    colors::TEXT_PRIMARY
+                } else {
+                    colors::TEXT_MUTED
+                };
+                let tab_label = tab.label();
+                let chip = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            padding: UiRect::axes(px(10), px(4)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        BackgroundColor({bg})
+                        BorderColor::all(border)
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        Children [
+                            Text({tab_label})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(11.0),
+                            }
+                            TextColor({fg})
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .insert(SettingsTabBtn(tab))
+                    .observe(on_settings_tab_clicked)
+                    .id();
+                commands.entity(tabs_entity).add_child(chip);
+            }
+        }
+    }
+
+    if let Ok(mut footer_node) = q_footer.single_mut() {
+        footer_node.display = if is_project_section && in_workbench {
+            Display::Flex
+        } else {
+            Display::None
+        };
+    }
+
+    if is_project_section
+        && let Ok((mut status_text, mut status_color)) = q_status.single_mut()
+    {
         if let Some(msg) = &state.status_message {
             status_text.0 = msg.clone();
             status_color.0 = if state.status_is_error {
@@ -770,76 +1086,52 @@ fn rebuild_project_settings_ui(
         }
     }
 
-    // Rebuild tabs
-    if let Ok(tabs_entity) = q_tabs.single() {
-        commands.entity(tabs_entity).despawn_children();
-        for tab in SettingsTab::ALL {
-            let active = state.active_tab == tab;
-            let bg = if active {
-                colors::TAB_ACTIVE_BG
-            } else {
-                colors::TAB_INACTIVE_BG
-            };
-            let border = if active {
-                colors::TAB_ACTIVE_BORDER
-            } else {
-                colors::PANEL_BORDER
-            };
-            let fg = if active {
-                colors::TEXT_PRIMARY
-            } else {
-                colors::TEXT_MUTED
-            };
-            let tab_label = tab.label().to_string();
-            let chip = commands
-                .spawn_scene(bsn! {
-                    Node {
-                        padding: UiRect::axes(px(10), px(4)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                    }
-                    BackgroundColor({bg})
-                    BorderColor::all(border)
-                    EntityCursor::System(SystemCursorIcon::Pointer)
-                    Children [
-                        Text({tab_label})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::BOLD),
-                            font_size: FontSize::Px(11.0),
-                        }
-                        TextColor({fg})
-                        Pickable::IGNORE
-                    ]
-                })
-                .insert(SettingsTabBtn(tab))
-                .observe(on_settings_tab_clicked)
-                .id();
-            commands.entity(tabs_entity).add_child(chip);
-        }
-    }
-
-    // Rebuild active tab body
+    // 3. Rebuild active section/tab body
     let Ok(body_entity) = q_body.single() else {
         return;
     };
     commands.entity(body_entity).despawn_children();
     let mut spawned_inputs = false;
 
-    match state.active_tab {
-        SettingsTab::General => {
-            build_general_tab(&mut commands, body_entity, &project, &state, &mut spawned_inputs);
+    match state.section {
+        PreferencesSection::Editor => {
+            if let Some(hub) = hub.as_deref() {
+                spawn_editor_settings_cards(&mut commands, body_entity, &hub.config);
+            }
         }
-        SettingsTab::Directories => {
-            build_directories_tab(&mut commands, body_entity, &state, &mut spawned_inputs);
-        }
-        SettingsTab::InputPrinter => {
-            build_input_printer_tab(&mut commands, body_entity, &state, &mut spawned_inputs);
-        }
-        SettingsTab::Localization => {
-            build_localization_tab(&mut commands, body_entity, &state, &mut spawned_inputs);
-        }
-        SettingsTab::Preferences => {
-            build_preferences_tab(&mut commands, body_entity, &project, &state, &mut spawned_inputs);
+        PreferencesSection::Project => {
+            if !in_workbench {
+                let msg = tr("preferences.no_project_open");
+                let empty = commands
+                    .spawn_scene(bsn! {
+                        Text({msg})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(12.5),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                    })
+                    .id();
+                commands.entity(body_entity).add_child(empty);
+            } else {
+                match state.active_tab {
+                    SettingsTab::General => {
+                        build_general_tab(&mut commands, body_entity, &project, &state, &mut spawned_inputs);
+                    }
+                    SettingsTab::Directories => {
+                        build_directories_tab(&mut commands, body_entity, &state, &mut spawned_inputs);
+                    }
+                    SettingsTab::InputPrinter => {
+                        build_input_printer_tab(&mut commands, body_entity, &state, &mut spawned_inputs);
+                    }
+                    SettingsTab::Localization => {
+                        build_localization_tab(&mut commands, body_entity, &state, &mut spawned_inputs);
+                    }
+                    SettingsTab::Preferences => {
+                        build_preferences_tab(&mut commands, body_entity, &project, &state, &mut spawned_inputs);
+                    }
+                }
+            }
         }
     }
 
@@ -915,26 +1207,27 @@ fn build_general_tab(
     commands.entity(meta_sec).add_child(icon_row);
     commands.entity(parent).add_child(meta_sec);
 
-    // Canvas resolution section
-    let res_sec = spawn_section_card(commands, "Canvas Resolution (canvasSize)");
+    // Canvas size section (720p / 1080p / 2160p / Custom)
+    let res_title = tr("project_settings.canvas_resolution");
+    let res_sec = spawn_section_card(commands, &res_title);
     let preset_row = commands
         .spawn(Node {
             width: percent(100),
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::Wrap,
-            column_gap: px(5),
-            row_gap: px(5),
+            column_gap: px(6),
+            row_gap: px(6),
             ..default()
         })
         .id();
-    for &(w, h, lbl) in CANVAS_PRESETS {
-        let active = state.doc.canvas_size == Some([w, h]);
-        let preset_label = lbl.to_string();
+    for preset in CanvasSizePreset::ALL {
+        let active = state.canvas_preset == preset;
+        let preset_label = preset.label();
         let pill = commands
             .spawn_scene(bsn! {
                 Node {
-                    padding: UiRect::axes(px(8), px(4)),
+                    padding: UiRect::axes(px(10), px(5)),
                     border: UiRect::all(px(1)),
                     border_radius: BorderRadius::all(px(4)),
                 }
@@ -945,47 +1238,51 @@ fn build_general_tab(
                     Text({preset_label})
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::MONO),
-                        font_size: FontSize::Px(10.5),
+                        font_size: FontSize::Px(11.0),
                     }
                     TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
                     Pickable::IGNORE
                 ]
             })
-            .insert(CanvasPresetBtn(w, h))
+            .insert(CanvasPresetBtn(preset))
             .observe(on_canvas_preset_clicked)
             .id();
         commands.entity(preset_row).add_child(pill);
     }
     commands.entity(res_sec).add_child(preset_row);
 
-    let custom_row = commands
-        .spawn(Node {
-            width: percent(100),
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            column_gap: px(8),
-            ..default()
-        })
-        .id();
-    let w_lbl = spawn_field_label(commands, "Custom Width", 100.0);
-    let w_inp = spawn_text_input(
-        commands,
-        &state.canvas_w_text,
-        SettingsFieldKey::CanvasW,
-        spawned_inputs,
-    );
-    let h_lbl = spawn_field_label(commands, "Height", 52.0);
-    let h_inp = spawn_text_input(
-        commands,
-        &state.canvas_h_text,
-        SettingsFieldKey::CanvasH,
-        spawned_inputs,
-    );
-    commands
-        .entity(custom_row)
-        .add_children(&[w_lbl, w_inp, h_lbl, h_inp]);
-    commands.entity(res_sec).add_child(custom_row);
+    if state.canvas_preset == CanvasSizePreset::Custom {
+        let custom_row = commands
+            .spawn(Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+                ..default()
+            })
+            .id();
+        let w_lbl_str = tr("new_project.width");
+        let h_lbl_str = tr("new_project.height");
+        let w_lbl = spawn_field_label(commands, &w_lbl_str, 70.0);
+        let w_inp = spawn_text_input(
+            commands,
+            &state.canvas_w_text,
+            SettingsFieldKey::CanvasW,
+            spawned_inputs,
+        );
+        let h_lbl = spawn_field_label(commands, &h_lbl_str, 56.0);
+        let h_inp = spawn_text_input(
+            commands,
+            &state.canvas_h_text,
+            SettingsFieldKey::CanvasH,
+            spawned_inputs,
+        );
+        commands
+            .entity(custom_row)
+            .add_children(&[w_lbl, w_inp, h_lbl, h_inp]);
+        commands.entity(res_sec).add_child(custom_row);
+    }
     commands.entity(parent).add_child(res_sec);
 
     // Startup script picker (any non-UI script, including nested subfolders)
@@ -2223,6 +2520,24 @@ fn on_browse_icon_clicked(
     });
 }
 
+fn on_preferences_section_clicked(
+    mut press: On<PointerPress>,
+    q_btns: Query<&PreferencesSectionBtn>,
+    mut state: ResMut<ProjectSettingsPanelState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(&PreferencesSectionBtn(sec)) = q_btns.get(press.event_target()) {
+        if state.section != sec {
+            state.section = sec;
+            state.dirty = true;
+            state.pending_scroll_top = true;
+        }
+        press.propagate(false);
+    }
+}
+
 fn on_canvas_preset_clicked(
     mut press: On<PointerPress>,
     q_btns: Query<&CanvasPresetBtn>,
@@ -2231,10 +2546,13 @@ fn on_canvas_preset_clicked(
     if press.button != PointerButton::Primary {
         return;
     }
-    if let Ok(&CanvasPresetBtn(w, h)) = q_btns.get(press.event_target()) {
-        state.doc.canvas_size = Some([w, h]);
-        state.canvas_w_text = w.to_string();
-        state.canvas_h_text = h.to_string();
+    if let Ok(&CanvasPresetBtn(preset)) = q_btns.get(press.event_target()) {
+        state.canvas_preset = preset;
+        if let Some((w, h)) = preset.dimensions() {
+            state.doc.canvas_size = Some([w, h]);
+            state.canvas_w_text = w.to_string();
+            state.canvas_h_text = h.to_string();
+        }
         state.dirty = true;
         press.propagate(false);
     }
@@ -2662,6 +2980,7 @@ mod tests {
             .insert_resource(EditorProject::load_embedded_demo())
             .init_resource::<ProjectSettingsPanelState>()
             .add_message::<OpenProjectSettingsRequest>()
+            .add_message::<OpenPreferencesRequest>()
             .add_message::<RequestRedraw>()
             .add_systems(Update, consume_open_project_settings_requests);
         app
@@ -2671,18 +2990,36 @@ mod tests {
     fn open_project_settings_request_opens_idempotently() {
         let mut app = test_app();
 
-        // Single request opens the modal.
+        // Single request opens Preferences directly on the Project section.
         app.world_mut().write_message(OpenProjectSettingsRequest);
         app.update();
         assert!(app.world().resource::<EditorProject>().show_project_settings);
         assert!(app.world().resource::<ProjectSettingsPanelState>().open);
+        assert_eq!(
+            app.world().resource::<ProjectSettingsPanelState>().section,
+            PreferencesSection::Project
+        );
 
-        // Sending another request while already open (or alongside show_project_settings = true)
-        // must keep the modal open rather than toggling it closed.
+        // Opening Preferences on Editor switches section cleanly while staying open.
+        app.world_mut().write_message(OpenPreferencesRequest {
+            section: PreferencesSection::Editor,
+        });
+        app.update();
+        assert!(app.world().resource::<ProjectSettingsPanelState>().open);
+        assert_eq!(
+            app.world().resource::<ProjectSettingsPanelState>().section,
+            PreferencesSection::Editor
+        );
+
+        // Sending another project request keeps the window open and focuses Project.
         app.world_mut().write_message(OpenProjectSettingsRequest);
         app.update();
         assert!(app.world().resource::<EditorProject>().show_project_settings);
         assert!(app.world().resource::<ProjectSettingsPanelState>().open);
+        assert_eq!(
+            app.world().resource::<ProjectSettingsPanelState>().section,
+            PreferencesSection::Project
+        );
 
         // Multiple requests in the same frame also open cleanly when starting closed.
         app.world_mut()

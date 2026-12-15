@@ -1,0 +1,71 @@
+hub:
+  projects: "Projects"
+  settings: "Settings"
+  new_project: "New Project"
+  open_project: "Open..."
+  search_projects: "Search projects..."
+  no_projects: "No recent Hiraku projects yet."
+  create_first_hint: "Click New Project to create one, or Open... to import an existing project."
+
+settings:
+  title: "Settings"
+  default_projects_dir: "Default Projects Directory"
+  browse: "Browse..."
+  language: "Language"
+  theme: "Theme"
+  theme_dark: "Dark"
+  theme_bright: "Bright"
+  theme_system: "Follow System"
+  editor_section: "Editor"
+  project_section: "Project"
+
+new_project:
+  title: "New Hiraku Project"
+  project_name: "Project Name"
+  location: "Location"
+  canvas_size: "Canvas Size"
+  preset_720p: "720p (1280×720)"
+  preset_1080p: "1080p (1920×1080)"
+  preset_2160p: "2160p (3840×2160)"
+  preset_custom: "Custom"
+  width: "Width"
+  height: "Height"
+  cancel: "Cancel"
+  create: "Create Project"
+
+toolbar:
+  back_to_projects: "Back to Projects"
+  preferences: "Preferences"
+  help: "Help"
+  about: "About"
+  tab_story: "Story"
+  tab_characters: "Characters"
+  tab_ui: "UI"
+  tab_script: "Script"
+  save: "Save"
+  check: "Check"
+  build: "Build"
+
+preferences:
+  title: "Preferences"
+  editor_tab: "Editor"
+  project_tab: "Project"
+  close: "Close"
+  save_project_settings: "Save Settings"
+  reload: "Reload"
+  no_project_open: "Open a project to configure Project Settings."
+
+project_settings:
+  tab_general: "General"
+  tab_directories: "Directories"
+  tab_input_printer: "Input & Printer"
+  tab_localization: "Localization"
+  tab_preferences: "Preferences"
+  canvas_resolution: "Canvas Size"
+
+about:
+  title: "About Hiraku Editor"
+  version_prefix: "Version:"
+  license_summary: "Licensed under MIT OR Apache-2.0"
+  github: "GitHub"
+  licenses_heading: "License"

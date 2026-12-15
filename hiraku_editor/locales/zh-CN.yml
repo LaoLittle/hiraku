@@ -1,0 +1,71 @@
+hub:
+  projects: "项目"
+  settings: "设置"
+  new_project: "新建项目"
+  open_project: "打开..."
+  search_projects: "搜索项目..."
+  no_projects: "暂无最近的 Hiraku 项目。"
+  create_first_hint: "点击「新建项目」创建，或点击「打开...」导入已有项目。"
+
+settings:
+  title: "设置"
+  default_projects_dir: "默认项目目录"
+  browse: "浏览..."
+  language: "语言"
+  theme: "主题"
+  theme_dark: "深色 (Dark)"
+  theme_bright: "浅色 (Bright)"
+  theme_system: "跟随系统"
+  editor_section: "编辑器"
+  project_section: "项目"
+
+new_project:
+  title: "新建 Hiraku 项目"
+  project_name: "项目名称"
+  location: "项目位置"
+  canvas_size: "画布分辨率"
+  preset_720p: "720p (1280×720)"
+  preset_1080p: "1080p (1920×1080)"
+  preset_2160p: "2160p (3840×2160)"
+  preset_custom: "自定义"
+  width: "宽度"
+  height: "高度"
+  cancel: "取消"
+  create: "创建项目"
+
+toolbar:
+  back_to_projects: "返回项目列表"
+  preferences: "偏好设置"
+  help: "帮助"
+  about: "关于"
+  tab_story: "剧情"
+  tab_characters: "角色"
+  tab_ui: "界面"
+  tab_script: "脚本"
+  save: "保存"
+  check: "检查"
+  build: "构建"
+
+preferences:
+  title: "偏好设置"
+  editor_tab: "编辑器"
+  project_tab: "项目"
+  close: "关闭"
+  save_project_settings: "保存设置"
+  reload: "重新加载"
+  no_project_open: "请先打开一个项目以修改项目设置。"
+
+project_settings:
+  tab_general: "常规"
+  tab_directories: "目录"
+  tab_input_printer: "输入与文本"
+  tab_localization: "本地化"
+  tab_preferences: "运行偏好"
+  canvas_resolution: "画布分辨率"
+
+about:
+  title: "关于 Hiraku Editor"
+  version_prefix: "版本："
+  license_summary: "基于 MIT OR Apache-2.0 协议开源"
+  github: "GitHub"
+  licenses_heading: "开源许可"

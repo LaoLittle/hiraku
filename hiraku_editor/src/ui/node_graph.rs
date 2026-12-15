@@ -2363,7 +2363,9 @@ fn compute_minimap_projection(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn apply_canvas_transform_and_grid(
+    theme: Option<Res<crate::theme::ThemeManager>>,
     mut view: ResMut<GraphCanvasView>,
     mut sync: ResMut<GraphSyncState>,
     q_vp: Query<&ComputedNode, With<GraphViewport>>,
@@ -2403,7 +2405,9 @@ fn apply_canvas_transform_and_grid(
         .unwrap_or((1.0, Vec2::new(720.0, 340.0)));
 
     let card_count = q_cards_vis.iter().len();
-    let changed = sync.pending_camera_sync > 0
+    let theme_changed = theme.as_ref().is_some_and(|t| t.is_changed());
+    let changed = theme_changed
+        || sync.pending_camera_sync > 0
         || sync.last_card_count != card_count
         || (sync.last_offset - view.offset).length_squared() > 1e-4
         || (sync.last_zoom - view.zoom).abs() > 1e-5
@@ -2439,6 +2443,16 @@ fn apply_canvas_transform_and_grid(
     if let Ok(mat_node) = q_grid.single()
         && let Some(mut mat) = grid_mats.get_mut(&mat_node.0)
     {
+        if let Some(theme) = theme.as_deref() {
+            let desired_minor = color_to_linear_vec4(theme.active.graph_grid_minor);
+            let desired_major = color_to_linear_vec4(theme.active.graph_grid_major);
+            if mat.minor_color != desired_minor {
+                mat.minor_color = desired_minor;
+            }
+            if mat.major_color != desired_major {
+                mat.major_color = desired_major;
+            }
+        }
         let desired_off = view.offset * scale_factor;
         let desired_spacing = 24.0 * scale_factor;
         if mat.offset.distance_squared(desired_off) > 1e-4

@@ -36,11 +36,14 @@ use hiraku_hdp::{
     CompressionMethod, CompressionOptions, EncryptionOptions, HdpKey, PackOptions,
 };
 
+use crate::i18n::LocalizedText;
 use crate::icons::{self, Icon};
 use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard, WorkbenchWorkspaceTab};
 use crate::model::EditorProject;
 use crate::theme::colors;
+use crate::ui::about_window::OpenAboutWindowRequest;
 use crate::ui::file_dialog::{FileDialogMode, FileDialogPurpose, FileDialogResult, OpenFileDialogRequest};
+use crate::ui::project_settings_panel::{OpenPreferencesRequest, PreferencesSection};
 use crate::ui::script_editor::{CodeEditorSurface, ScriptEditorState};
 use crate::ui::start_screen::{AppViewMode, OpenProjectRequest, ReturnToHubRequest};
 use crate::ui::viewport::{ViewportPlaybackState, ViewportSeekFreezeState};
@@ -237,12 +240,28 @@ struct BuildConfirmButton;
 #[derive(Component, Default, Clone, Copy)]
 struct BuildConfirmLabel;
 
+#[derive(Resource, Default)]
+struct HelpMenuState {
+    open: bool,
+    just_opened: bool,
+}
+
+#[derive(Component, Default, Clone, Copy)]
+struct HelpToolbarButton;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct HelpMenuPopoverOverlay;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HelpAboutMenuItem;
+
 impl Plugin for ToolbarPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<PreviewLaunchRequest>()
             .init_resource::<RuntimeFeedbackTracker>()
             .init_resource::<HdpBuildJob>()
             .init_resource::<BuildPopoverState>()
+            .init_resource::<HelpMenuState>()
             .add_systems(
                 Update,
                 (
@@ -251,12 +270,68 @@ impl Plugin for ToolbarPlugin {
                     poll_hdp_build_job,
                     dismiss_build_popover,
                     sync_build_popover_ui,
+                    dismiss_help_menu_popover,
+                    sync_help_menu_popover_ui,
                     handle_editor_shortcuts,
                     sync_runtime_feedback,
                     sync_toolbar_labels,
                     sync_undo_redo_buttons,
                 ),
             );
+    }
+}
+
+/// Anchored Help dropdown menu overlay (contains About).
+pub fn help_menu_popover_overlay_scene() -> impl Scene {
+    bsn! {
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(42),
+            left: px(180),
+            min_width: px(152),
+            display: Display::None,
+            flex_direction: FlexDirection::Column,
+            padding: UiRect::all(px(4)),
+            row_gap: px(2),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(6)),
+        }
+        ZIndex(95)
+        HelpMenuPopoverOverlay
+        BackgroundColor({colors::PANEL_BG})
+        BorderColor::all(colors::PANEL_BORDER)
+        Pickable::default()
+        on(on_help_popover_absorb_press)
+        Children [
+            Node {
+                width: percent(100),
+                height: px(28),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                padding: UiRect::horizontal(px(10)),
+                column_gap: px(8),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            HelpAboutMenuItem
+            BackgroundColor({Color::NONE})
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_help_about_press)
+            on(on_help_item_over)
+            on(on_help_item_out)
+            Children [
+                @{icons::icon(Icon::Info, 13.0, colors::TEXT_MUTED)}
+                --
+                Text("About")
+                LocalizedText("toolbar.about")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(12.0),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                Pickable::IGNORE
+            ]
+        ]
     }
 }
 
@@ -819,6 +894,43 @@ pub fn toolbar_scene() -> impl Scene {
                 Tooltip("Open Project Directory")
                 on(on_open_project_clicked)
                 --
+                @FeathersToolButton {
+                    @caption: bsn_list! {
+                        @{icons::button_icon(Icon::SlidersHorizontal, 13.0)}
+                        --
+                        Node { margin: UiRect::left(px(5)) }
+                        Text("Preferences")
+                        LocalizedText("toolbar.preferences")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        Pickable::IGNORE
+                    },
+                    @variant: ButtonVariant::Plain,
+                }
+                Tooltip("Editor & Project Preferences")
+                on(on_open_preferences_clicked)
+                --
+                @FeathersToolButton {
+                    @caption: bsn_list! {
+                        Text("Help")
+                        LocalizedText("toolbar.help")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: size::COMPACT_FONT,
+                        }
+                        Pickable::IGNORE
+                        --
+                        Node { margin: UiRect::left(px(3)) }
+                        @{icons::button_icon(Icon::ChevronDown, 11.5)}
+                    },
+                    @variant: ButtonVariant::Plain,
+                }
+                HelpToolbarButton
+                Tooltip("Help")
+                on(on_help_menu_clicked)
+                --
                 // Subtle separator
                 Node {
                     width: px(1),
@@ -863,6 +975,7 @@ pub fn toolbar_scene() -> impl Scene {
                         WorkspaceTabLabel(WorkbenchWorkspaceTab::Story)
                         --
                         Text("Story")
+                        LocalizedText("toolbar.tab_story")
                         WorkspaceTabLabel(WorkbenchWorkspaceTab::Story)
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::BOLD),
@@ -892,6 +1005,7 @@ pub fn toolbar_scene() -> impl Scene {
                         WorkspaceTabLabel(WorkbenchWorkspaceTab::Characters)
                         --
                         Text("Characters")
+                        LocalizedText("toolbar.tab_characters")
                         WorkspaceTabLabel(WorkbenchWorkspaceTab::Characters)
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::BOLD),
@@ -921,6 +1035,7 @@ pub fn toolbar_scene() -> impl Scene {
                         WorkspaceTabLabel(WorkbenchWorkspaceTab::Ui)
                         --
                         Text("UI")
+                        LocalizedText("toolbar.tab_ui")
                         WorkspaceTabLabel(WorkbenchWorkspaceTab::Ui)
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::BOLD),
@@ -950,6 +1065,7 @@ pub fn toolbar_scene() -> impl Scene {
                         WorkspaceTabLabel(WorkbenchWorkspaceTab::Script)
                         --
                         Text("Script")
+                        LocalizedText("toolbar.tab_script")
                         WorkspaceTabLabel(WorkbenchWorkspaceTab::Script)
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::BOLD),
@@ -2379,6 +2495,138 @@ fn sync_undo_redo_buttons(
         let desired = if can_redo { enabled_col } else { disabled_col };
         if icon_col.0 != desired {
             icon_col.0 = desired;
+        }
+    }
+}
+
+fn on_open_preferences_clicked(
+    _: On<Activate>,
+    mut help_menu: ResMut<HelpMenuState>,
+    mut open_prefs: MessageWriter<OpenPreferencesRequest>,
+) {
+    help_menu.open = false;
+    open_prefs.write(OpenPreferencesRequest {
+        section: PreferencesSection::Editor,
+    });
+}
+
+fn on_help_menu_clicked(
+    _: On<Activate>,
+    mut help_menu: ResMut<HelpMenuState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    help_menu.open = !help_menu.open;
+    help_menu.just_opened = help_menu.open;
+    redraw.write(RequestRedraw);
+}
+
+fn on_help_popover_absorb_press(mut press: On<PointerPress>) {
+    press.propagate(false);
+}
+
+fn on_help_about_press(
+    mut press: On<PointerPress>,
+    mut help_menu: ResMut<HelpMenuState>,
+    mut open_about: MessageWriter<OpenAboutWindowRequest>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    help_menu.open = false;
+    open_about.write(OpenAboutWindowRequest);
+    redraw.write(RequestRedraw);
+    press.propagate(false);
+}
+
+fn on_help_item_over(
+    over: On<PointerOver>,
+    mut q: Query<&mut BackgroundColor, With<HelpAboutMenuItem>>,
+) {
+    if let Ok(mut bg) = q.get_mut(over.event_target()) {
+        bg.0 = colors::ROW_HOVER;
+    }
+}
+
+fn on_help_item_out(
+    out: On<PointerOut>,
+    mut q: Query<&mut BackgroundColor, With<HelpAboutMenuItem>>,
+) {
+    if let Ok(mut bg) = q.get_mut(out.event_target()) {
+        bg.0 = Color::NONE;
+    }
+}
+
+fn dismiss_help_menu_popover(
+    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    hover_map: Res<HoverMap>,
+    parents: Query<&ChildOf>,
+    q_popover: Query<Entity, With<HelpMenuPopoverOverlay>>,
+    q_help_btn: Query<Entity, With<HelpToolbarButton>>,
+    mut help_menu: ResMut<HelpMenuState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if !help_menu.open {
+        return;
+    }
+    if help_menu.just_opened {
+        help_menu.just_opened = false;
+        return;
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        help_menu.open = false;
+        redraw.write(RequestRedraw);
+        return;
+    }
+    if mouse.just_pressed(MouseButton::Left) || mouse.just_pressed(MouseButton::Right) {
+        let pop_ent = q_popover.single().ok();
+        let btn_ent = q_help_btn.single().ok();
+        let over_menu_or_btn = hover_map.values().any(|map| {
+            map.keys().any(|&e| {
+                Some(e) == pop_ent
+                    || Some(e) == btn_ent
+                    || parents
+                        .iter_ancestors(e)
+                        .any(|a| Some(a) == pop_ent || Some(a) == btn_ent)
+            })
+        });
+        if !over_menu_or_btn {
+            help_menu.open = false;
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+fn sync_help_menu_popover_ui(
+    help_menu: Res<HelpMenuState>,
+    q_help_btn: Query<(&ComputedNode, &UiGlobalTransform), With<HelpToolbarButton>>,
+    mut q_popover: Query<&mut Node, With<HelpMenuPopoverOverlay>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let Ok(mut pop_node) = q_popover.single_mut() else {
+        return;
+    };
+    let desired = if help_menu.open {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    if pop_node.display != desired {
+        pop_node.display = desired;
+        redraw.write(RequestRedraw);
+    }
+    if help_menu.open
+        && let Ok((btn_comp, btn_tf)) = q_help_btn.single()
+    {
+        let inv = btn_comp.inverse_scale_factor();
+        let (_, _, center) = btn_tf.to_scale_angle_translation();
+        let left_px = ((center.x - btn_comp.size().x * 0.5) * inv).max(8.0);
+        let top_px = ((center.y + btn_comp.size().y * 0.5) * inv + 4.0).max(40.0);
+        if pop_node.left != px(left_px) || pop_node.top != px(top_px) {
+            pop_node.left = px(left_px);
+            pop_node.top = px(top_px);
+            redraw.write(RequestRedraw);
         }
     }
 }

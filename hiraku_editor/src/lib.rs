@@ -3,7 +3,10 @@
 //! Built with Bevy 0.20, official `bevy_feathers` widgets & theming, `bsn!` declarative UI,
 //! and GPU-accelerated cubic Bezier node-graph wires adapted from Jackdaw.
 
+rust_i18n::i18n!("locales", fallback = "en");
+
 pub mod automation;
+pub mod i18n;
 pub mod icons;
 pub mod layout;
 pub mod model;
@@ -28,12 +31,14 @@ use hiraku_engine::{
 
 use crate::automation::{AutomationConfig, AutomationPlugin, HeadlessRenderTarget};
 
+use crate::i18n::{EditorI18nPlugin, EditorLanguage, LanguageState};
 use crate::layout::{EditorLayoutPlugin, EditorLayoutState};
 use crate::model::EditorProject;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::ensure_silent_standby_project;
-use crate::theme::editor_theme;
+use crate::theme::{EditorThemePlugin, ThemeManager, editor_theme_for};
 use crate::ui::{
+    about_window::AboutWindowPlugin,
     asset_browser::AssetBrowserPlugin,
     autocomplete::AutocompletePlugin,
     character_preview::CharacterPreviewPlugin,
@@ -205,7 +210,15 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
         });
     }
 
-    app.insert_resource(UiTheme(editor_theme()))
+    let initial_lang = EditorLanguage::from_code(&hub_state.config.language);
+    let initial_theme_pref = hub_state.config.theme;
+    let initial_theme_mgr = ThemeManager::new(initial_theme_pref);
+    let initial_clear = initial_theme_mgr.active.workspace_bg;
+
+    app.insert_resource(UiTheme(editor_theme_for(initial_theme_pref)))
+        .insert_resource(ClearColor(initial_clear))
+        .insert_resource(LanguageState::new(initial_lang))
+        .insert_resource(initial_theme_mgr)
         .insert_resource(RuntimeExitPolicy::NotifyHost)
         .insert_resource(initial_view_mode)
         .insert_resource(hub_state)
@@ -245,7 +258,14 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
         StoryGraphPlugin,
         InspectorPlugin,
     ))
-    .add_plugins((ScriptEditorPlugin, MultiWindowPlugin, ProjectSettingsPanelPlugin))
+    .add_plugins((
+        ScriptEditorPlugin,
+        MultiWindowPlugin,
+        ProjectSettingsPanelPlugin,
+        AboutWindowPlugin,
+        EditorI18nPlugin,
+        EditorThemePlugin,
+    ))
     .insert_resource(initial_layout)
     .insert_resource(ViewportPlaybackState {
         paused: initial_paused,

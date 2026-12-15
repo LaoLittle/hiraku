@@ -403,6 +403,8 @@ pub struct HubProjectSummary {
 #[derive(Clone, Debug)]
 pub struct HubConfig {
     pub default_projects_dir: PathBuf,
+    pub language: String,
+    pub theme: crate::theme::ThemePreference,
     pub default_canvas_size: (u32, u32),
     pub show_line_numbers: bool,
     pub show_call_wires: bool,
@@ -414,6 +416,8 @@ impl Default for HubConfig {
     fn default() -> Self {
         Self {
             default_projects_dir: default_projects_root(),
+            language: "en".to_string(),
+            theme: crate::theme::ThemePreference::Dark,
             default_canvas_size: (1920, 1080),
             show_line_numbers: true,
             show_call_wires: false,
@@ -1021,6 +1025,14 @@ fn parse_hub_config(text: &str) -> Option<HubConfig> {
     if let Some(s) = map.get("defaultProjectsDir").and_then(hson_as_nonempty_str) {
         cfg.default_projects_dir = PathBuf::from(s);
     }
+    if let Some(s) = map.get("language").and_then(hson_as_nonempty_str) {
+        cfg.language = crate::i18n::EditorLanguage::from_code(&s)
+            .code()
+            .to_string();
+    }
+    if let Some(s) = map.get("theme").and_then(hson_as_nonempty_str) {
+        cfg.theme = crate::theme::ThemePreference::from_str_lossy(&s);
+    }
     if let Some(HsonValue::Array(arr)) = map.get("defaultCanvasSize")
         && arr.len() == 2
         && let (Some(w), Some(h)) = (hson_as_u32(&arr[0]), hson_as_u32(&arr[1]))
@@ -1065,6 +1077,11 @@ fn format_hub_config(cfg: &HubConfig) -> String {
         "    defaultProjectsDir: \"{}\",\n",
         escape_hson_str(&cfg.default_projects_dir.to_string_lossy())
     ));
+    out.push_str(&format!(
+        "    language: \"{}\",\n",
+        escape_hson_str(&cfg.language)
+    ));
+    out.push_str(&format!("    theme: \"{}\",\n", cfg.theme.as_str()));
     out.push_str(&format!(
         "    defaultCanvasSize: ({}, {}),\n",
         cfg.default_canvas_size.0, cfg.default_canvas_size.1
@@ -1279,6 +1296,8 @@ mod tests {
     #[test]
     fn hub_config_roundtrips_and_orders_starred_projects_first() {
         let mut cfg = HubConfig::default();
+        cfg.language = "zh-CN".to_string();
+        cfg.theme = crate::theme::ThemePreference::Bright;
         cfg.default_canvas_size = (2560, 1440);
         cfg.projects = vec![
             HubProjectEntry {
@@ -1295,6 +1314,8 @@ mod tests {
         cfg.sort_projects();
         let text = format_hub_config(&cfg);
         let parsed = parse_hub_config(&text).expect("parse hub.hson");
+        assert_eq!(parsed.language, "zh-CN");
+        assert_eq!(parsed.theme, crate::theme::ThemePreference::Bright);
         assert_eq!(parsed.default_canvas_size, (2560, 1440));
         assert_eq!(parsed.projects.len(), 2);
         assert_eq!(parsed.projects[0].path, PathBuf::from("/tmp/proj_b"));

@@ -1,3 +1,4 @@
+pub mod about_window;
 pub mod asset_browser;
 pub mod autocomplete;
 pub mod character_composer;

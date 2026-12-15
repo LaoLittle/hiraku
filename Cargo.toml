@@ -28,6 +28,7 @@ version = "0.2.0"
 edition = "2024"
 authors = ["LaoLittle"]
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/LaoLittle/hiraku"
 
 [workspace.dependencies]
 blake3 = "1"
@@ -36,6 +37,7 @@ foldhash = "0.2"
 event-listener = "5.4.2"
 futures-lite = "2.6.1"
 prost = "0.14.4"
+rust-i18n = "4"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.20"
 bumpalo = "3.20.3"

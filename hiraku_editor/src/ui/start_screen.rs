@@ -36,13 +36,14 @@ use bevy::{
 };
 use hiraku_engine::runtime_control::RuntimeControl;
 
+use crate::i18n::{EditorLanguage, LanguageState, LocalizedText, tr};
 use crate::icons::{self, Icon};
 use crate::layout::{EditorLayoutState, Tooltip};
 use crate::model::{
     EditorProject, HubConfig, HubProjectSummary, ProjectStructure, ensure_silent_standby_project,
-    format_relative_time, hub_config_file, scaffold_new_project,
+    format_relative_time, scaffold_new_project,
 };
-use crate::theme::colors;
+use crate::theme::{ThemeManager, ThemePreference, colors};
 use crate::ui::file_dialog::{
     FileDialogMode, FileDialogPurpose, FileDialogResult, FileDialogState, OpenFileDialogRequest,
 };
@@ -51,20 +52,70 @@ use crate::ui::window_chrome::{
 };
 use crate::ui::viewport::ViewportPlaybackState;
 
-const HUB_CANVAS_BG: Color = Color::srgb(0.067, 0.071, 0.078);
-const HUB_CARD_BG: Color = Color::srgb(0.094, 0.098, 0.110);
-const HUB_CARD_BORDER: Color = Color::srgb(0.155, 0.165, 0.188);
-const HUB_SIDEBAR_ACTIVE: Color = Color::srgb(0.155, 0.168, 0.198);
-const HUB_SIDEBAR_HOVER: Color = Color::srgb(0.125, 0.135, 0.158);
-const HUB_ROW_HOVER: Color = Color::srgb(0.125, 0.133, 0.152);
-const HUB_ROW_BORDER: Color = Color::srgb(0.135, 0.143, 0.162);
+const HUB_CANVAS_BG: Color = colors::HUB_CANVAS_BG;
+const HUB_CARD_BG: Color = colors::HUB_CARD_BG;
+const HUB_CARD_BORDER: Color = colors::HUB_CARD_BORDER;
+const HUB_SIDEBAR_ACTIVE: Color = colors::HUB_SIDEBAR_ACTIVE;
+const HUB_SIDEBAR_HOVER: Color = colors::HUB_SIDEBAR_HOVER;
+const HUB_ROW_HOVER: Color = colors::HUB_ROW_HOVER;
+const HUB_ROW_BORDER: Color = colors::HUB_ROW_BORDER;
 const HUB_BLUE_ACCENT: Color = Color::srgb(0.24, 0.52, 0.94);
 
-const CANVAS_PRESETS: &[(u32, u32, &str)] = &[
-    (1920, 1080, "1920 × 1080  (Full HD 16:9)"),
-    (2560, 1440, "2560 × 1440  (QHD 16:9)"),
-    (1280, 720, "1280 × 720  (HD 16:9)"),
-];
+/// Standard canvas resolution presets shared between New Project and Project Settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CanvasSizePreset {
+    P720,
+    #[default]
+    P1080,
+    P2160,
+    Custom,
+}
+
+impl CanvasSizePreset {
+    pub const ALL: [Self; 4] = [Self::P720, Self::P1080, Self::P2160, Self::Custom];
+
+    pub const fn dimensions(self) -> Option<(u32, u32)> {
+        match self {
+            Self::P720 => Some((1280, 720)),
+            Self::P1080 => Some((1920, 1080)),
+            Self::P2160 => Some((3840, 2160)),
+            Self::Custom => None,
+        }
+    }
+
+    pub const fn from_dimensions(size: (u32, u32)) -> Self {
+        match size {
+            (1280, 720) => Self::P720,
+            (1920, 1080) => Self::P1080,
+            (3840, 2160) => Self::P2160,
+            _ => Self::Custom,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::P720 => tr("new_project.preset_720p"),
+            Self::P1080 => tr("new_project.preset_1080p"),
+            Self::P2160 => tr("new_project.preset_2160p"),
+            Self::Custom => tr("new_project.preset_custom"),
+        }
+    }
+}
+
+pub fn validate_canvas_dimensions(w_text: &str, h_text: &str) -> Result<(u32, u32), String> {
+    let w: u32 = w_text
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid canvas width `{}`", w_text.trim()))?;
+    let h: u32 = h_text
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid canvas height `{}`", h_text.trim()))?;
+    if !(320..=16384).contains(&w) || !(240..=16384).contains(&h) {
+        return Err("Canvas size must be between 320×240 and 16384×16384.".to_string());
+    }
+    Ok((w, h))
+}
 
 /// Top-level application screen mode: Start Screen (`Hub`) vs active Editor (`Workbench`).
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,8 +153,13 @@ pub struct HubState {
     pub new_name: String,
     pub new_location: PathBuf,
     pub new_canvas: (u32, u32),
+    pub new_canvas_preset: CanvasSizePreset,
+    pub new_custom_w: String,
+    pub new_custom_h: String,
     pub status_message: Option<(bool, String)>,
     pub pending_name_seed: bool,
+    pub pending_location_seed: bool,
+    pub pending_custom_canvas_seed: bool,
     pub revision: u64,
 }
 
@@ -112,6 +168,7 @@ impl HubState {
         let config = HubConfig::load();
         let new_location = config.default_projects_dir.clone();
         let new_canvas = config.default_canvas_size;
+        let new_canvas_preset = CanvasSizePreset::from_dimensions(new_canvas);
         Self {
             config,
             tab: HubTab::Projects,
@@ -120,8 +177,13 @@ impl HubState {
             new_name: "My Visual Novel".to_string(),
             new_location,
             new_canvas,
+            new_canvas_preset,
+            new_custom_w: new_canvas.0.to_string(),
+            new_custom_h: new_canvas.1.to_string(),
             status_message: None,
             pending_name_seed: false,
+            pending_location_seed: false,
+            pending_custom_canvas_seed: false,
             revision: 1,
         }
     }
@@ -138,10 +200,15 @@ impl HubState {
     pub fn open_new_modal(&mut self) {
         self.new_location = self.config.default_projects_dir.clone();
         self.new_canvas = self.config.default_canvas_size;
+        self.new_canvas_preset = CanvasSizePreset::from_dimensions(self.new_canvas);
+        self.new_custom_w = self.new_canvas.0.to_string();
+        self.new_custom_h = self.new_canvas.1.to_string();
         self.new_name = next_available_project_name(&self.new_location, "My Visual Novel");
         self.status_message = None;
         self.new_modal_open = true;
         self.pending_name_seed = true;
+        self.pending_location_seed = true;
+        self.pending_custom_canvas_seed = true;
         self.bump();
     }
 }
@@ -149,6 +216,7 @@ impl HubState {
 #[derive(Resource, Default)]
 struct HubSyncState {
     last_revision: u64,
+    last_lang_revision: u64,
     last_view_mode: Option<AppViewMode>,
 }
 
@@ -225,7 +293,16 @@ struct HubNewProjectModal;
 struct HubNewNameInput;
 
 #[derive(Component, Default, Clone, Copy)]
-struct HubNewLocationLabel;
+struct HubNewLocationInput;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubNewCustomCanvasRow;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubNewCustomWidthInput;
+
+#[derive(Component, Default, Clone, Copy)]
+struct HubNewCustomHeightInput;
 
 #[derive(Component, Default, Clone, Copy)]
 struct HubNewPreviewLabel;
@@ -246,18 +323,13 @@ struct HubStarButton(PathBuf);
 struct HubRemoveButton(PathBuf);
 
 #[derive(Component, Default, Clone, Copy)]
-struct ModalResolutionChip(u32, u32);
+struct ModalResolutionChip(CanvasSizePreset);
 
 #[derive(Component, Default, Clone, Copy)]
-struct SettingsResolutionChip(u32, u32);
+pub struct SettingsLanguageChip(pub EditorLanguage);
 
 #[derive(Component, Default, Clone, Copy)]
-enum SettingsToggleKind {
-    #[default]
-    LineNumbers,
-    CallWires,
-    ExpandAllIfs,
-}
+pub struct SettingsThemeChip(pub ThemePreference);
 
 pub struct StartScreenPlugin;
 
@@ -363,9 +435,9 @@ pub fn start_screen_scene() -> impl Scene {
                 BackgroundColor({HUB_CARD_BG})
                 BorderColor::all(HUB_CARD_BORDER)
                 Children [
-                    @sidebar_nav_button(HubTab::Projects, Icon::Folder, "Projects")
+                    @sidebar_nav_button(HubTab::Projects, Icon::Folder, "Projects", "hub.projects")
                     --
-                    @sidebar_nav_button(HubTab::Settings, Icon::Settings, "Settings")
+                    @sidebar_nav_button(HubTab::Settings, Icon::Settings, "Settings", "hub.settings")
                 ]
                 --
                 // Right main card
@@ -409,6 +481,7 @@ pub fn start_screen_scene() -> impl Scene {
                         }
                         Children [
                             Text("Projects")
+                            LocalizedText("hub.projects")
                             TextFont {
                                 font: FontSourceTemplate::Handle(fonts::BOLD),
                                 font_size: FontSize::Px(22.0),
@@ -596,7 +669,12 @@ pub fn start_screen_scene() -> impl Scene {
     }
 }
 
-fn sidebar_nav_button(tab: HubTab, glyph: Icon, label: &'static str) -> impl Scene {
+fn sidebar_nav_button(
+    tab: HubTab,
+    glyph: Icon,
+    label: &'static str,
+    i18n_key: &'static str,
+) -> impl Scene {
     let is_default_active = tab == HubTab::Projects;
     let bg = if is_default_active {
         HUB_SIDEBAR_ACTIVE
@@ -629,6 +707,7 @@ fn sidebar_nav_button(tab: HubTab, glyph: Icon, label: &'static str) -> impl Sce
             @{icons::icon(glyph, 15.0, fg)}
             --
             Text({label})
+            LocalizedText(i18n_key)
             TextFont {
                 font: FontSourceTemplate::Handle(fonts::REGULAR),
                 font_size: FontSize::Px(13.5),
@@ -665,8 +744,8 @@ fn new_project_modal_scene() -> impl Scene {
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(10)),
             }
-            BackgroundColor({Color::srgb(0.112, 0.118, 0.132)})
-            BorderColor::all(Color::srgb(0.22, 0.235, 0.27))
+            BackgroundColor({colors::HUB_MODAL_BG})
+            BorderColor::all(colors::HUB_MODAL_BORDER)
             Children [
                 // Header
                 Node {
@@ -687,6 +766,7 @@ fn new_project_modal_scene() -> impl Scene {
                         @{icons::icon(Icon::FolderPlus, 16.0, HUB_BLUE_ACCENT)}
                         --
                         Text("New Hiraku Project")
+                        LocalizedText("new_project.title")
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::BOLD),
                             font_size: FontSize::Px(16.0),
@@ -711,6 +791,7 @@ fn new_project_modal_scene() -> impl Scene {
                 }
                 Children [
                     Text("Project Name")
+                    LocalizedText("new_project.project_name")
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::BOLD),
                         font_size: FontSize::Px(12.0),
@@ -738,7 +819,7 @@ fn new_project_modal_scene() -> impl Scene {
                     ]
                 ]
                 --
-                // Location picker row
+                // Editable Location input + Browse button
                 Node {
                     width: percent(100),
                     display: Display::Flex,
@@ -747,6 +828,7 @@ fn new_project_modal_scene() -> impl Scene {
                 }
                 Children [
                     Text("Location")
+                    LocalizedText("new_project.location")
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::BOLD),
                         font_size: FontSize::Px(12.0),
@@ -761,39 +843,45 @@ fn new_project_modal_scene() -> impl Scene {
                         column_gap: px(8),
                     }
                     Children [
+                        @FeathersTextInputContainer
                         Node {
                             flex_grow: 1.0,
                             flex_basis: px(0),
                             min_width: px(0),
                             height: px(32),
-                            display: Display::Flex,
                             align_items: AlignItems::Center,
-                            padding: UiRect::horizontal(px(10)),
+                            padding: UiRect::horizontal(px(8)),
                             border: UiRect::all(px(1)),
                             border_radius: BorderRadius::all(px(5)),
-                            overflow: Overflow::clip(),
                         }
-                        BackgroundColor({colors::GRAPH_BG})
                         BorderColor::all(colors::PANEL_BORDER)
                         Children [
-                            Text("")
-                            HubNewLocationLabel
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::MONO),
+                            @FeathersTextInput
+                            HubNewLocationInput
+                            InheritableFont {
+                                font: fonts::MONO,
                                 font_size: FontSize::Px(11.5),
                             }
-                            TextColor({colors::TEXT_MUTED})
+                            on(on_new_location_changed)
                         ]
                         --
                         @FeathersButton {
-                            @caption: bsn! { @caption("Browse...") },
+                            @caption: bsn! {
+                                Text("Browse...")
+                                LocalizedText("settings.browse")
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                    font_size: FontSize::Px(12.0),
+                                }
+                                Pickable::IGNORE
+                            },
                             @variant: ButtonVariant::Normal,
                         }
                         on(on_browse_new_location_clicked)
                     ]
                 ]
                 --
-                // Canvas Resolution chips
+                // Canvas Size presets (720p / 1080p / 2160p / Custom) + Custom W×H inputs
                 Node {
                     width: percent(100),
                     display: Display::Flex,
@@ -801,7 +889,8 @@ fn new_project_modal_scene() -> impl Scene {
                     row_gap: px(6),
                 }
                 Children [
-                    Text("Canvas Resolution")
+                    Text("Canvas Size")
+                    LocalizedText("new_project.canvas_size")
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::BOLD),
                         font_size: FontSize::Px(12.0),
@@ -817,11 +906,87 @@ fn new_project_modal_scene() -> impl Scene {
                         row_gap: px(6),
                     }
                     Children [
-                        @modal_resolution_chip(1920, 1080, "1920 × 1080")
+                        @modal_resolution_chip(CanvasSizePreset::P720, "720p (1280×720)", "new_project.preset_720p")
                         --
-                        @modal_resolution_chip(2560, 1440, "2560 × 1440")
+                        @modal_resolution_chip(CanvasSizePreset::P1080, "1080p (1920×1080)", "new_project.preset_1080p")
                         --
-                        @modal_resolution_chip(1280, 720, "1280 × 720")
+                        @modal_resolution_chip(CanvasSizePreset::P2160, "2160p (3840×2160)", "new_project.preset_2160p")
+                        --
+                        @modal_resolution_chip(CanvasSizePreset::Custom, "Custom", "new_project.preset_custom")
+                    ]
+                    --
+                    Node {
+                        width: percent(100),
+                        display: Display::None,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(8),
+                        margin: UiRect::top(px(4)),
+                    }
+                    HubNewCustomCanvasRow
+                    Children [
+                        Text("Width")
+                        LocalizedText("new_project.width")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(11.5),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        --
+                        @FeathersTextInputContainer
+                        Node {
+                            width: px(96),
+                            height: px(28),
+                            align_items: AlignItems::Center,
+                            padding: UiRect::horizontal(px(6)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(5)),
+                        }
+                        BorderColor::all(colors::PANEL_BORDER)
+                        Children [
+                            @FeathersTextInput
+                            HubNewCustomWidthInput
+                            InheritableFont {
+                                font: fonts::MONO,
+                                font_size: FontSize::Px(12.0),
+                            }
+                            on(on_new_custom_w_changed)
+                        ]
+                        --
+                        Text("×")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::BOLD),
+                            font_size: FontSize::Px(12.5),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        --
+                        Text("Height")
+                        LocalizedText("new_project.height")
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(11.5),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        --
+                        @FeathersTextInputContainer
+                        Node {
+                            width: px(96),
+                            height: px(28),
+                            align_items: AlignItems::Center,
+                            padding: UiRect::horizontal(px(6)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(5)),
+                        }
+                        BorderColor::all(colors::PANEL_BORDER)
+                        Children [
+                            @FeathersTextInput
+                            HubNewCustomHeightInput
+                            InheritableFont {
+                                font: fonts::MONO,
+                                font_size: FontSize::Px(12.0),
+                            }
+                            on(on_new_custom_h_changed)
+                        ]
                     ]
                 ]
                 --
@@ -892,20 +1057,25 @@ fn new_project_modal_scene() -> impl Scene {
     }
 }
 
-fn modal_resolution_chip(w: u32, h: u32, label: &'static str) -> impl Scene {
+fn modal_resolution_chip(
+    preset: CanvasSizePreset,
+    label: &'static str,
+    i18n_key: &'static str,
+) -> impl Scene {
     bsn! {
         Node {
             padding: UiRect::axes(px(10), px(5)),
             border: UiRect::all(px(1)),
             border_radius: BorderRadius::all(px(5)),
         }
-        ModalResolutionChip(w, h)
+        ModalResolutionChip(preset)
         BackgroundColor({colors::GRAPH_PORT_BG})
         BorderColor::all(colors::PANEL_BORDER)
         EntityCursor::System(SystemCursorIcon::Pointer)
         on(on_modal_resolution_press)
         Children [
             Text({label})
+            LocalizedText(i18n_key)
             TextFont {
                 font: FontSourceTemplate::Handle(fonts::MONO),
                 font_size: FontSize::Px(11.5),
@@ -1035,6 +1205,52 @@ fn on_browse_new_location_clicked(
     });
 }
 
+fn on_new_location_changed(
+    _: On<TextEditChange>,
+    q_input: Single<&EditableText, With<HubNewLocationInput>>,
+    mut hub: ResMut<HubState>,
+) {
+    let raw = q_input.value().to_string();
+    let next = PathBuf::from(raw.trim());
+    if !next.as_os_str().is_empty() && hub.new_location != next {
+        hub.new_location = next;
+        hub.status_message = None;
+        hub.bump();
+    }
+}
+
+fn on_new_custom_w_changed(
+    _: On<TextEditChange>,
+    q_input: Single<&EditableText, With<HubNewCustomWidthInput>>,
+    mut hub: ResMut<HubState>,
+) {
+    let digits: String = q_input.value().chars().filter(|c| c.is_ascii_digit()).collect();
+    if hub.new_custom_w != digits {
+        hub.new_custom_w = digits;
+        if let Ok(dims) = validate_canvas_dimensions(&hub.new_custom_w, &hub.new_custom_h) {
+            hub.new_canvas = dims;
+        }
+        hub.status_message = None;
+        hub.bump();
+    }
+}
+
+fn on_new_custom_h_changed(
+    _: On<TextEditChange>,
+    q_input: Single<&EditableText, With<HubNewCustomHeightInput>>,
+    mut hub: ResMut<HubState>,
+) {
+    let digits: String = q_input.value().chars().filter(|c| c.is_ascii_digit()).collect();
+    if hub.new_custom_h != digits {
+        hub.new_custom_h = digits;
+        if let Ok(dims) = validate_canvas_dimensions(&hub.new_custom_w, &hub.new_custom_h) {
+            hub.new_canvas = dims;
+        }
+        hub.status_message = None;
+        hub.bump();
+    }
+}
+
 fn on_modal_resolution_press(
     mut press: On<PointerPress>,
     chips: Query<&ModalResolutionChip>,
@@ -1043,8 +1259,16 @@ fn on_modal_resolution_press(
     if press.button != PointerButton::Primary {
         return;
     }
-    if let Ok(&ModalResolutionChip(w, h)) = chips.get(press.event_target()) {
-        hub.new_canvas = (w, h);
+    if let Ok(&ModalResolutionChip(preset)) = chips.get(press.event_target()) {
+        hub.new_canvas_preset = preset;
+        if let Some(dims) = preset.dimensions() {
+            hub.new_canvas = dims;
+            hub.new_custom_w = dims.0.to_string();
+            hub.new_custom_h = dims.1.to_string();
+        } else {
+            hub.pending_custom_canvas_seed = true;
+        }
+        hub.status_message = None;
         hub.bump();
         press.propagate(false);
     }
@@ -1056,7 +1280,17 @@ fn create_new_project_from_hub(
 ) {
     let name = hub.new_name.trim().to_string();
     let location = hub.new_location.clone();
-    let canvas = hub.new_canvas;
+    let canvas = match hub.new_canvas_preset.dimensions() {
+        Some(dims) => dims,
+        None => match validate_canvas_dimensions(&hub.new_custom_w, &hub.new_custom_h) {
+            Ok(dims) => dims,
+            Err(err) => {
+                hub.set_error(err);
+                return;
+            }
+        },
+    };
+    hub.new_canvas = canvas;
     match scaffold_new_project(&location, &name, canvas) {
         Ok(created_root) => {
             hub.new_modal_open = false;
@@ -1161,13 +1395,13 @@ fn on_remove_button_press(
     }
 }
 
-fn on_settings_browse_dir_clicked(
+pub fn on_settings_browse_dir_clicked(
     _: On<Activate>,
     hub: Res<HubState>,
     mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
     file_dialog.write(OpenFileDialogRequest {
-        title: "Choose Default Projects Directory".to_string(),
+        title: tr("settings.default_projects_dir"),
         mode: FileDialogMode::PickFolder,
         initial_dir: hub
             .config
@@ -1209,6 +1443,7 @@ fn handle_hub_file_dialog_results(
             }
             FileDialogPurpose::HubNewProjectParent => {
                 hub.new_location = dir;
+                hub.pending_location_seed = true;
                 hub.status_message = None;
                 hub.bump();
             }
@@ -1222,43 +1457,37 @@ fn handle_hub_file_dialog_results(
     }
 }
 
-fn on_settings_resolution_press(
+pub fn on_settings_language_press(
     mut press: On<PointerPress>,
-    chips: Query<&SettingsResolutionChip>,
+    chips: Query<&SettingsLanguageChip>,
     mut hub: ResMut<HubState>,
+    mut lang_state: ResMut<LanguageState>,
 ) {
     if press.button != PointerButton::Primary {
         return;
     }
-    if let Ok(&SettingsResolutionChip(w, h)) = chips.get(press.event_target()) {
-        hub.config.default_canvas_size = (w, h);
+    if let Ok(&SettingsLanguageChip(lang)) = chips.get(press.event_target()) {
+        hub.config.language = lang.code().to_string();
         let _ = hub.config.save();
+        lang_state.set(lang);
         hub.bump();
         press.propagate(false);
     }
 }
 
-fn on_settings_toggle_press(
+pub fn on_settings_theme_press(
     mut press: On<PointerPress>,
-    toggles: Query<&SettingsToggleKind>,
+    chips: Query<&SettingsThemeChip>,
     mut hub: ResMut<HubState>,
+    mut theme_mgr: ResMut<ThemeManager>,
 ) {
     if press.button != PointerButton::Primary {
         return;
     }
-    if let Ok(&kind) = toggles.get(press.event_target()) {
-        match kind {
-            SettingsToggleKind::LineNumbers => {
-                hub.config.show_line_numbers = !hub.config.show_line_numbers;
-            }
-            SettingsToggleKind::CallWires => {
-                hub.config.show_call_wires = !hub.config.show_call_wires;
-            }
-            SettingsToggleKind::ExpandAllIfs => {
-                hub.config.expand_all_if_blocks = !hub.config.expand_all_if_blocks;
-            }
-        }
+    if let Ok(&SettingsThemeChip(pref)) = chips.get(press.event_target()) {
+        hub.config.theme = pref;
         let _ = hub.config.save();
+        theme_mgr.set_preference(pref);
         hub.bump();
         press.propagate(false);
     }
@@ -1410,21 +1639,86 @@ fn handle_return_to_hub_requests(
     redraw.write(RequestRedraw);
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn seed_new_project_name_input(
     mut hub: ResMut<HubState>,
     mut focus: ResMut<InputFocus>,
-    mut q_input: Query<(Entity, &mut EditableText), With<HubNewNameInput>>,
+    mut q_name: Query<
+        (Entity, &mut EditableText),
+        (
+            With<HubNewNameInput>,
+            Without<HubNewLocationInput>,
+            Without<HubNewCustomWidthInput>,
+            Without<HubNewCustomHeightInput>,
+        ),
+    >,
+    mut q_loc: Query<
+        &mut EditableText,
+        (
+            With<HubNewLocationInput>,
+            Without<HubNewNameInput>,
+            Without<HubNewCustomWidthInput>,
+            Without<HubNewCustomHeightInput>,
+        ),
+    >,
+    mut q_cw: Query<
+        &mut EditableText,
+        (
+            With<HubNewCustomWidthInput>,
+            Without<HubNewNameInput>,
+            Without<HubNewLocationInput>,
+            Without<HubNewCustomHeightInput>,
+        ),
+    >,
+    mut q_ch: Query<
+        &mut EditableText,
+        (
+            With<HubNewCustomHeightInput>,
+            Without<HubNewNameInput>,
+            Without<HubNewLocationInput>,
+            Without<HubNewCustomWidthInput>,
+        ),
+    >,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if !hub.pending_name_seed || !hub.new_modal_open {
+    if !hub.new_modal_open {
         return;
     }
-    if let Ok((entity, mut editable)) = q_input.single_mut() {
+    if hub.pending_name_seed
+        && let Ok((entity, mut editable)) = q_name.single_mut()
+    {
         editable.queue_edit(TextEdit::SelectAll);
         editable.queue_edit(TextEdit::Insert(hub.new_name.clone().into()));
         focus.set(entity, FocusCause::Navigated);
         hub.pending_name_seed = false;
         redraw.write(RequestRedraw);
+    }
+    if hub.pending_location_seed
+        && let Ok(mut editable) = q_loc.single_mut()
+    {
+        editable.queue_edit(TextEdit::SelectAll);
+        editable.queue_edit(TextEdit::Insert(
+            hub.new_location.to_string_lossy().into_owned().into(),
+        ));
+        hub.pending_location_seed = false;
+        redraw.write(RequestRedraw);
+    }
+    if hub.pending_custom_canvas_seed {
+        let mut seeded = false;
+        if let Ok(mut editable) = q_cw.single_mut() {
+            editable.queue_edit(TextEdit::SelectAll);
+            editable.queue_edit(TextEdit::Insert(hub.new_custom_w.clone().into()));
+            seeded = true;
+        }
+        if let Ok(mut editable) = q_ch.single_mut() {
+            editable.queue_edit(TextEdit::SelectAll);
+            editable.queue_edit(TextEdit::Insert(hub.new_custom_h.clone().into()));
+            seeded = true;
+        }
+        if seeded {
+            hub.pending_custom_canvas_seed = false;
+            redraw.write(RequestRedraw);
+        }
     }
 }
 
@@ -1499,6 +1793,7 @@ struct HubRebuildQueries<'w, 's> {
             With<HubProjectsView>,
             Without<HubSettingsView>,
             Without<HubNewProjectModal>,
+            Without<HubNewCustomCanvasRow>,
             Without<HubStatusBanner>,
             Without<HubProjectsTableHeader>,
             Without<HubNewModalErrorLabel>,
@@ -1512,6 +1807,7 @@ struct HubRebuildQueries<'w, 's> {
             With<HubSettingsView>,
             Without<HubProjectsView>,
             Without<HubNewProjectModal>,
+            Without<HubNewCustomCanvasRow>,
             Without<HubStatusBanner>,
             Without<HubProjectsTableHeader>,
             Without<HubNewModalErrorLabel>,
@@ -1525,6 +1821,21 @@ struct HubRebuildQueries<'w, 's> {
             With<HubNewProjectModal>,
             Without<HubProjectsView>,
             Without<HubSettingsView>,
+            Without<HubNewCustomCanvasRow>,
+            Without<HubStatusBanner>,
+            Without<HubProjectsTableHeader>,
+            Without<HubNewModalErrorLabel>,
+        ),
+    >,
+    q_custom_canvas_row: Query<
+        'w,
+        's,
+        &'static mut Node,
+        (
+            With<HubNewCustomCanvasRow>,
+            Without<HubProjectsView>,
+            Without<HubSettingsView>,
+            Without<HubNewProjectModal>,
             Without<HubStatusBanner>,
             Without<HubProjectsTableHeader>,
             Without<HubNewModalErrorLabel>,
@@ -1544,6 +1855,7 @@ struct HubRebuildQueries<'w, 's> {
             Without<HubProjectsView>,
             Without<HubSettingsView>,
             Without<HubNewProjectModal>,
+            Without<HubNewCustomCanvasRow>,
             Without<HubProjectsTableHeader>,
             Without<HubNewModalErrorLabel>,
             Without<ModalResolutionChip>,
@@ -1558,6 +1870,7 @@ struct HubRebuildQueries<'w, 's> {
             Without<HubProjectsView>,
             Without<HubSettingsView>,
             Without<HubNewProjectModal>,
+            Without<HubNewCustomCanvasRow>,
             Without<HubStatusBanner>,
             Without<HubNewModalErrorLabel>,
         ),
@@ -1568,18 +1881,6 @@ struct HubRebuildQueries<'w, 's> {
         &'static mut Text,
         (
             With<HubStatusBannerLabel>,
-            Without<HubNewLocationLabel>,
-            Without<HubNewPreviewLabel>,
-            Without<HubNewModalErrorLabel>,
-        ),
-    >,
-    q_modal_loc: Query<
-        'w,
-        's,
-        &'static mut Text,
-        (
-            With<HubNewLocationLabel>,
-            Without<HubStatusBannerLabel>,
             Without<HubNewPreviewLabel>,
             Without<HubNewModalErrorLabel>,
         ),
@@ -1591,7 +1892,6 @@ struct HubRebuildQueries<'w, 's> {
         (
             With<HubNewPreviewLabel>,
             Without<HubStatusBannerLabel>,
-            Without<HubNewLocationLabel>,
             Without<HubNewModalErrorLabel>,
         ),
     >,
@@ -1604,6 +1904,7 @@ struct HubRebuildQueries<'w, 's> {
             Without<HubProjectsView>,
             Without<HubSettingsView>,
             Without<HubNewProjectModal>,
+            Without<HubNewCustomCanvasRow>,
             Without<HubStatusBanner>,
             Without<HubProjectsTableHeader>,
         ),
@@ -1614,7 +1915,6 @@ struct HubRebuildQueries<'w, 's> {
         &'static mut Text,
         (
             Without<HubStatusBannerLabel>,
-            Without<HubNewLocationLabel>,
             Without<HubNewPreviewLabel>,
         ),
     >,
@@ -1632,9 +1932,11 @@ struct HubRebuildQueries<'w, 's> {
     q_settings_container: Query<'w, 's, Entity, With<HubSettingsContainer>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_hub_on_change(
     view_mode: Res<AppViewMode>,
     hub: Res<HubState>,
+    lang: Res<LanguageState>,
     mut sync: ResMut<HubSyncState>,
     mut icon_cache: ResMut<HubIconCache>,
     mut images: ResMut<Assets<Image>>,
@@ -1646,10 +1948,14 @@ fn rebuild_hub_on_change(
         sync.last_view_mode = Some(*view_mode);
         return;
     }
-    if sync.last_revision == hub.revision && sync.last_view_mode == Some(AppViewMode::Hub) {
+    if sync.last_revision == hub.revision
+        && sync.last_lang_revision == lang.revision
+        && sync.last_view_mode == Some(AppViewMode::Hub)
+    {
         return;
     }
     sync.last_revision = hub.revision;
+    sync.last_lang_revision = lang.revision;
     sync.last_view_mode = Some(AppViewMode::Hub);
     redraw.write(RequestRedraw);
 
@@ -1722,16 +2028,23 @@ fn rebuild_hub_on_change(
         };
     }
     if hub.new_modal_open {
-        if let Ok(mut loc_lbl) = ui.q_modal_loc.single_mut() {
-            loc_lbl.0 = hub.new_location.to_string_lossy().into_owned();
+        if let Ok(mut row_node) = ui.q_custom_canvas_row.single_mut() {
+            row_node.display = if hub.new_canvas_preset == CanvasSizePreset::Custom {
+                Display::Flex
+            } else {
+                Display::None
+            };
         }
         if let Ok(mut preview_lbl) = ui.q_modal_preview.single_mut() {
             let slug = preview_slug(&hub.new_name);
+            let (pw, ph) = match hub.new_canvas_preset.dimensions() {
+                Some(d) => d,
+                None => validate_canvas_dimensions(&hub.new_custom_w, &hub.new_custom_h)
+                    .unwrap_or(hub.new_canvas),
+            };
             preview_lbl.0 = format!(
-                "{}/{slug}/  ({} × {})\n  ├── project.hson   (editor metadata & graph layout)\n  ├── project/       (scripts, textures, characters, audio, fonts, ui)\n  ├── temp/          (local session, gitignored)\n  └── build/         (exported HDP outputs, gitignored)",
+                "{}/{slug}/  ({pw} × {ph})\n  ├── project.hson   (editor metadata & graph layout)\n  ├── project/       (scripts, textures, characters, audio, fonts, ui)\n  ├── temp/          (local session, gitignored)\n  └── build/         (exported HDP outputs, gitignored)",
                 hub.new_location.display(),
-                hub.new_canvas.0,
-                hub.new_canvas.1,
             );
         }
         if let Ok((mut err_node, children)) = ui.q_modal_err.single_mut() {
@@ -1750,8 +2063,8 @@ fn rebuild_hub_on_change(
                 }
             }
         }
-        for (&ModalResolutionChip(w, h), mut bg, mut border) in &mut ui.q_modal_chips {
-            let active = hub.new_canvas == (w, h);
+        for (&ModalResolutionChip(preset), mut bg, mut border) in &mut ui.q_modal_chips {
+            let active = hub.new_canvas_preset == preset;
             bg.0 = if active {
                 colors::ROW_SELECTED_BG
             } else {
@@ -2140,40 +2453,42 @@ fn spawn_project_row(
 }
 
 fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConfig) {
-    let dir_str = cfg.default_projects_dir.to_string_lossy().into_owned();
-    let hub_file_str = hub_config_file().to_string_lossy().into_owned();
-
+    let title = tr("settings.title");
     let header = commands
         .spawn_scene(bsn! {
             Node {
                 width: percent(100),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
-                row_gap: px(4),
                 padding: UiRect::bottom(px(8)),
                 border: UiRect::bottom(px(1)),
             }
             BorderColor::all(HUB_ROW_BORDER)
             Children [
-                Text("Settings")
+                Text({title})
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::BOLD),
                     font_size: FontSize::Px(22.0),
                 }
                 TextColor({colors::TEXT_PRIMARY})
-                --
-                Text("Configure default locations, canvas resolution, and editor preferences for new Hiraku projects.")
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::REGULAR),
-                    font_size: FontSize::Px(12.5),
-                }
-                TextColor({colors::TEXT_MUTED})
             ]
         })
         .id();
     commands.entity(parent).add_child(header);
 
-    // Section 1: Default Projects Directory
+    spawn_editor_settings_cards(commands, parent, cfg);
+}
+
+/// Shared Editor Settings cards used by both Hub Settings and the Preferences window:
+/// - Default Projects Directory
+/// - Language (`rust-i18n`)
+/// - Theme (`Dark` / `Bright` / `Follow System`)
+pub fn spawn_editor_settings_cards(commands: &mut Commands, parent: Entity, cfg: &HubConfig) {
+    let dir_str = cfg.default_projects_dir.to_string_lossy().into_owned();
+    let dir_title = tr("settings.default_projects_dir");
+    let browse_label = tr("settings.browse");
+
+    // Card 1: Default Projects Directory
     let dir_section = commands
         .spawn_scene(bsn! {
             Node {
@@ -2189,7 +2504,7 @@ fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConf
             BackgroundColor({colors::PANEL_BG})
             BorderColor::all(HUB_ROW_BORDER)
             Children [
-                Text("Default Projects Directory")
+                Text({dir_title})
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::BOLD),
                     font_size: FontSize::Px(13.5),
@@ -2228,7 +2543,14 @@ fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConf
                     ]
                     --
                     @FeathersButton {
-                        @caption: bsn! { @caption("Browse...") },
+                        @caption: bsn! {
+                            Text({browse_label})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                font_size: FontSize::Px(12.0),
+                            }
+                            Pickable::IGNORE
+                        },
                         @variant: ButtonVariant::Normal,
                     }
                     on(on_settings_browse_dir_clicked)
@@ -2238,8 +2560,10 @@ fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConf
         .id();
     commands.entity(parent).add_child(dir_section);
 
-    // Section 2: Default Canvas Resolution
-    let res_section = commands
+    // Card 2: Language (`rust-i18n`)
+    let lang_title = tr("settings.language");
+    let current_lang = EditorLanguage::from_code(&cfg.language);
+    let lang_section = commands
         .spawn_scene(bsn! {
             Node {
                 width: percent(100),
@@ -2254,7 +2578,7 @@ fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConf
             BackgroundColor({colors::PANEL_BG})
             BorderColor::all(HUB_ROW_BORDER)
             Children [
-                Text("Default Canvas Resolution")
+                Text({lang_title})
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::BOLD),
                     font_size: FontSize::Px(13.5),
@@ -2263,7 +2587,7 @@ fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConf
             ]
         })
         .id();
-    let chips_row = commands
+    let lang_row = commands
         .spawn_scene(bsn! {
             Node {
                 width: percent(100),
@@ -2275,20 +2599,21 @@ fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConf
             }
         })
         .id();
-    for &(w, h, label) in CANVAS_PRESETS {
-        let active = cfg.default_canvas_size == (w, h);
+    for lang in EditorLanguage::ALL {
+        let active = current_lang == lang;
+        let label = lang.native_name();
         let chip = commands
             .spawn_scene(bsn! {
                 Node {
-                    padding: UiRect::axes(px(12), px(7)),
+                    padding: UiRect::axes(px(14), px(7)),
                     border: UiRect::all(px(1)),
                     border_radius: BorderRadius::all(px(5)),
                 }
-                SettingsResolutionChip(w, h)
+                SettingsLanguageChip(lang)
                 BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
                 BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
                 EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_settings_resolution_press)
+                on(on_settings_language_press)
                 Children [
                     Text({label})
                     TextFont {
@@ -2300,20 +2625,21 @@ fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConf
                 ]
             })
             .id();
-        commands.entity(chips_row).add_child(chip);
+        commands.entity(lang_row).add_child(chip);
     }
-    commands.entity(res_section).add_child(chips_row);
-    commands.entity(parent).add_child(res_section);
+    commands.entity(lang_section).add_child(lang_row);
+    commands.entity(parent).add_child(lang_section);
 
-    // Section 3: Editor Defaults
-    let editor_section = commands
+    // Card 3: Theme (`Dark` / `Bright` / `Follow System`)
+    let theme_title = tr("settings.theme");
+    let theme_section = commands
         .spawn_scene(bsn! {
             Node {
                 width: percent(100),
                 max_width: px(680),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
-                row_gap: px(8),
+                row_gap: px(10),
                 padding: UiRect::all(px(16)),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(8)),
@@ -2321,7 +2647,7 @@ fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConf
             BackgroundColor({colors::PANEL_BG})
             BorderColor::all(HUB_ROW_BORDER)
             Children [
-                Text("Editor Defaults")
+                Text({theme_title})
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::BOLD),
                     font_size: FontSize::Px(13.5),
@@ -2330,120 +2656,52 @@ fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConf
             ]
         })
         .id();
-    for (kind, title, desc, enabled) in [
-        (
-            SettingsToggleKind::LineNumbers,
-            "Show Command Line Numbers",
-            "Display source line numbers along the left gutter of the Command List.",
-            cfg.show_line_numbers,
-        ),
-        (
-            SettingsToggleKind::CallWires,
-            "Show Call Wires in Story Graph",
-            "Render dashed cyan call wires in addition to direct goto flow wires.",
-            cfg.show_call_wires,
-        ),
-        (
-            SettingsToggleKind::ExpandAllIfs,
-            "Expand All If Blocks in Script CFG",
-            "Show every small guard if-statement as its own Basic Block node instead of folding micro-ifs.",
-            cfg.expand_all_if_blocks,
-        ),
-    ] {
-        let toggle_row = commands
-            .spawn_scene(bsn! {
-                Node {
-                    width: percent(100),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
-                    padding: UiRect::axes(px(10), px(8)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(6)),
-                }
-                BackgroundColor({colors::GRAPH_BG})
-                BorderColor::all(HUB_ROW_BORDER)
-                kind
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_settings_toggle_press)
-                Children [
-                    Node {
-                        flex_grow: 1.0,
-                        flex_basis: px(0),
-                        min_width: px(0),
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Column,
-                        row_gap: px(2),
-                    }
-                    Pickable::IGNORE
-                    Children [
-                        Text({title})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::REGULAR),
-                            font_size: FontSize::Px(12.5),
-                        }
-                        TextColor({colors::TEXT_PRIMARY})
-                        Pickable::IGNORE
-                        --
-                        Text({desc})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::REGULAR),
-                            font_size: FontSize::Px(11.0),
-                        }
-                        TextColor({colors::TEXT_MUTED})
-                        Pickable::IGNORE
-                    ]
-                    --
-                    Node {
-                        padding: UiRect::axes(px(10), px(4)),
-                        border_radius: BorderRadius::all(px(4)),
-                    }
-                    BackgroundColor({if enabled { HUB_BLUE_ACCENT } else { colors::PANEL_HEADER_BG }})
-                    Pickable::IGNORE
-                    Children [
-                        Text({if enabled { "ON" } else { "OFF" }})
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::BOLD),
-                            font_size: FontSize::Px(10.5),
-                        }
-                        TextColor({if enabled { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
-                        Pickable::IGNORE
-                    ]
-                ]
-            })
-            .id();
-        commands.entity(editor_section).add_child(toggle_row);
-    }
-    commands.entity(parent).add_child(editor_section);
-
-    // Section 4: Hub Config Path & Workspace Spec
-    let about_text = format!(
-        "Projects Registry: {hub_file_str}\nStandard Workspace Layout: project.hson + project/ (HDP root) + temp/ + build/"
-    );
-    let about = commands
+    let theme_row = commands
         .spawn_scene(bsn! {
             Node {
                 width: percent(100),
-                max_width: px(680),
-                padding: UiRect::all(px(14)),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(8)),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(8),
+                row_gap: px(8),
             }
-            BackgroundColor({colors::GRAPH_BG})
-            BorderColor::all(HUB_ROW_BORDER)
-            Children [
-                Text({about_text})
-                TextFont {
-                    font: FontSourceTemplate::Handle(fonts::MONO),
-                    font_size: FontSize::Px(11.0),
-                }
-                TextColor({colors::TEXT_MUTED})
-                TextLayout { linebreak: LineBreak::AnyCharacter }
-            ]
         })
         .id();
-    commands.entity(parent).add_child(about);
+    for pref in ThemePreference::ALL {
+        let active = cfg.theme == pref;
+        let label = match pref {
+            ThemePreference::Dark => tr("settings.theme_dark"),
+            ThemePreference::Bright => tr("settings.theme_bright"),
+            ThemePreference::FollowSystem => tr("settings.theme_system"),
+        };
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(14), px(7)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(5)),
+                }
+                SettingsThemeChip(pref)
+                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_settings_theme_press)
+                Children [
+                    Text({label})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(12.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(theme_row).add_child(chip);
+    }
+    commands.entity(theme_section).add_child(theme_row);
+    commands.entity(parent).add_child(theme_section);
 }
 
 fn next_available_project_name(parent_dir: &Path, base_name: &str) -> String {
@@ -2512,5 +2770,34 @@ mod tests {
         assert_eq!(preview_slug("星光物语 01"), "星光物语_01");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn canvas_size_presets_cover_720p_1080p_2160p_and_custom_validation() {
+        assert_eq!(CanvasSizePreset::P720.dimensions(), Some((1280, 720)));
+        assert_eq!(CanvasSizePreset::P1080.dimensions(), Some((1920, 1080)));
+        assert_eq!(CanvasSizePreset::P2160.dimensions(), Some((3840, 2160)));
+        assert_eq!(CanvasSizePreset::Custom.dimensions(), None);
+
+        assert_eq!(
+            CanvasSizePreset::from_dimensions((1280, 720)),
+            CanvasSizePreset::P720
+        );
+        assert_eq!(
+            CanvasSizePreset::from_dimensions((1920, 1080)),
+            CanvasSizePreset::P1080
+        );
+        assert_eq!(
+            CanvasSizePreset::from_dimensions((3840, 2160)),
+            CanvasSizePreset::P2160
+        );
+        assert_eq!(
+            CanvasSizePreset::from_dimensions((1600, 900)),
+            CanvasSizePreset::Custom
+        );
+
+        assert_eq!(validate_canvas_dimensions("1600", "900"), Ok((1600, 900)));
+        assert!(validate_canvas_dimensions("100", "900").is_err());
+        assert!(validate_canvas_dimensions("abc", "900").is_err());
     }
 }
