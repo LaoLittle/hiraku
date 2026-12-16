@@ -10,7 +10,13 @@ pub(super) fn sync(
     runtime: Res<super::runtime::StageRuntime>,
     shared: Res<crate::state::SceneSharedState>,
     parents: Query<&ChildOf>,
-    mut lights: Query<(Entity, &StageLightIdentity, &mut SpotLight)>,
+    mut lights: Query<(
+        Entity,
+        &StageLightIdentity,
+        Option<&mut SpotLight>,
+        Option<&mut PointLight>,
+        Option<&mut DirectionalLight>,
+    )>,
     mut redraw: super::redraw::StageRedraw,
 ) {
     let Some(root) = runtime.root else { return };
@@ -23,7 +29,7 @@ pub(super) fn sync(
     if !runtime.ready(state) {
         return;
     }
-    for (entity, identity, mut light) in &mut lights {
+    for (entity, identity, spot, point, directional) in &mut lights {
         if !parents
             .iter_ancestors(entity)
             .any(|ancestor| ancestor == root)
@@ -36,7 +42,21 @@ pub(super) fn sync(
             .map_or(identity.authored, |[r, g, b]| {
                 definition.shading.light_color(Color::srgb(*r, *g, *b))
             });
-        if light.color != color {
+        if let Some(mut light) = spot
+            && light.color != color
+        {
+            light.color = color;
+            redraw.request();
+        }
+        if let Some(mut light) = point
+            && light.color != color
+        {
+            light.color = color;
+            redraw.request();
+        }
+        if let Some(mut light) = directional
+            && light.color != color
+        {
             light.color = color;
             redraw.request();
         }

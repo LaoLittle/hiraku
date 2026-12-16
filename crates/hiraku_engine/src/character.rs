@@ -153,6 +153,7 @@ pub(crate) struct CharacterGltfConfig {
     pub(crate) poses: BTreeMap<String, CharacterGltfPoseDefinition>,
     pub(crate) scale: f32,
     pub(crate) offset: Vec2,
+    pub(crate) shading: crate::toon::GltfShadingConfig,
 }
 
 #[derive(Clone, Debug, Default, Resource)]
@@ -768,6 +769,8 @@ struct CharacterConfigFile {
     video: Option<CharacterVideoSectionFile>,
     #[serde(default)]
     gltf: Option<CharacterGltfSectionFile>,
+    #[serde(default)]
+    shading: Option<crate::toon::GltfShadingConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -897,6 +900,8 @@ struct CharacterGltfSectionFile {
     scale: Option<f64>,
     #[serde(default)]
     offset: Option<[f64; 2]>,
+    #[serde(default)]
+    shading: Option<crate::toon::GltfShadingConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1741,12 +1746,26 @@ fn build_gltf_config(
         poses.insert(pose_name.clone(), def);
     }
 
+    let shading = config
+        .shading
+        .clone()
+        .or_else(|| section.and_then(|s| s.shading.clone()))
+        .unwrap_or_default();
+    if let crate::toon::GltfShadingConfig::Toon(toon) = &shading {
+        toon.validate()
+            .map_err(|message| CharacterCatalogError::Data {
+                path: config_path.to_string(),
+                message: format!("invalid gltf `shading`: {message}"),
+            })?;
+    }
+
     Ok(CharacterGltfConfig {
         model,
         camera,
         poses,
         scale,
         offset,
+        shading,
     })
 }
 
@@ -2398,5 +2417,100 @@ mod tests {
         assert_eq!(composed.morphs.get("Smile"), Some(&0.85));
         assert_eq!(composed.show_nodes, vec!["Cape".to_string()]);
         assert_eq!(composed.hide_nodes, vec!["Jacket".to_string()]);
+        assert_eq!(gltf.shading, crate::toon::GltfShadingConfig::Pbr);
+    }
+
+    #[test]
+    fn gltf_character_parses_toon_shading_shorthand_and_table() {
+        let vfs = HdpVfs::new_with_config(
+            std::path::Path::new("."),
+            "settings.hson",
+            "startup.hks",
+        );
+
+        let shorthand_source = r#".{
+            kind: "gltf",
+            model: "models/shinano.glb",
+            shading: "toon",
+        }"#;
+        let shorthand_cfg: CharacterConfigFile =
+            parse_hks_data("characters/shinano.char.hson", shorthand_source)
+                .expect("shorthand toon config");
+        let shorthand_def = character_definition_from_config(
+            &vfs,
+            &TextureCatalog::default(),
+            "shinano".into(),
+            "characters/shinano.char.hson".into(),
+            shorthand_cfg,
+        )
+        .expect("valid shorthand toon character");
+        assert_eq!(
+            shorthand_def.gltf.as_ref().expect("gltf").shading,
+            crate::toon::GltfShadingConfig::Toon(crate::toon::ToonConfig::default())
+        );
+
+        let table_source = r#".{
+            kind: "gltf",
+            model: "models/shinano.glb",
+            shading: .{
+                kind: "toon",
+                shadeColor: [0.74, 0.64, 0.72],
+                threshold: 0.05,
+                softness: 0.03,
+                rimStrength: 0.3,
+                outlineWidth: 1.5,
+                outlineColor: [0.28, 0.20, 0.24],
+                faceAnchor: "Head",
+                materials: .{
+                    Shinano_face: .{ isFace: true, shadingWeight: 0.55, outlineWidth: 0.8 },
+                    Shinano_face_alpha: .{ outlineWidth: 0.0 },
+                },
+            },
+        }"#;
+        let table_cfg: CharacterConfigFile =
+            parse_hks_data("characters/shinano.char.hson", table_source)
+                .expect("table toon config");
+        let table_def = character_definition_from_config(
+            &vfs,
+            &TextureCatalog::default(),
+            "shinano".into(),
+            "characters/shinano.char.hson".into(),
+            table_cfg,
+        )
+        .expect("valid table toon character");
+        let crate::toon::GltfShadingConfig::Toon(toon) =
+            &table_def.gltf.as_ref().expect("gltf").shading
+        else {
+            panic!("expected toon shading");
+        };
+        assert_eq!(toon.shade_color, [0.74, 0.64, 0.72]);
+        assert!((toon.threshold - 0.05).abs() < 1e-6);
+        assert!((toon.softness - 0.03).abs() < 1e-6);
+        assert!((toon.rim_strength - 0.3).abs() < 1e-6);
+        assert!((toon.outline_width - 1.5).abs() < 1e-6);
+        assert_eq!(toon.outline_color, [0.28, 0.20, 0.24]);
+        assert_eq!(toon.face_anchor.as_deref(), Some("Head"));
+        let face_ov = toon.materials.get("Shinano_face").expect("face override");
+        assert_eq!(face_ov.is_face, Some(true));
+        assert_eq!(face_ov.shading_weight, Some(0.55));
+        assert_eq!(face_ov.outline_width, Some(0.8));
+
+        let invalid_source = r#".{
+            kind: "gltf",
+            model: "models/shinano.glb",
+            shading: .{ kind: "toon", outlineWidth: -1.0 },
+        }"#;
+        let invalid_cfg: CharacterConfigFile =
+            parse_hks_data("characters/bad.char.hson", invalid_source).expect("parses");
+        assert!(
+            character_definition_from_config(
+                &vfs,
+                &TextureCatalog::default(),
+                "bad".into(),
+                "characters/bad.char.hson".into(),
+                invalid_cfg,
+            )
+            .is_err()
+        );
     }
 }

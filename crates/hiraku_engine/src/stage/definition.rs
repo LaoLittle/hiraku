@@ -14,6 +14,15 @@ pub struct StagePose {
     #[serde(default = "unit_scale")]
     pub scale: (f32, f32, f32),
 }
+impl Default for StagePose {
+    fn default() -> Self {
+        Self {
+            position: (0.0, 0.0, 0.0),
+            rotation: (0.0, 0.0, 0.0),
+            scale: unit_scale(),
+        }
+    }
+}
 fn unit_scale() -> (f32, f32, f32) {
     (1.0, 1.0, 1.0)
 }
@@ -173,6 +182,9 @@ pub struct StageDefinition {
     /// Lighting arithmetic for legacy imported scenes; native stages use linear.
     #[serde(default)]
     pub shading: super::StageShading,
+    /// Optional cel/toon shading parameters when `shading` is `StageShading::Toon`.
+    #[serde(default)]
+    pub toon: Option<crate::toon::ToonConfig>,
     /// Linear camera exposure multiplier. None uses Bevy's physical default.
     #[serde(default)]
     pub exposure: Option<f32>,
@@ -220,6 +232,9 @@ impl StageDefinition {
             if name.trim().is_empty() || !light.validate() {
                 return Err(format!("invalid stage light `{name}`"));
             }
+        }
+        if let Some(toon) = &self.toon {
+            toon.validate()?;
         }
         if self
             .light_source_radius
@@ -372,5 +387,76 @@ mod tests {
         assert_eq!(world.query::<&Camera>().iter(&world).count(), 0);
         world.entity_mut(root).despawn();
         assert!(world.get_entity(anchor).is_err());
+    }
+
+    #[test]
+    fn stage_parses_toon_shading_and_directional_and_point_lights() {
+        let source = r#".{
+            scene: null,
+            shading: "toon",
+            toon: .{
+                shadeColor: [0.76, 0.68, 0.74],
+                threshold: 0.0,
+                softness: 0.05,
+                outlineWidth: 1.0,
+            },
+            lights: .{
+                sun: .{
+                    pose: .{ rotation: (-45, 30, 0) },
+                    light: .{ kind: "directional", color: [1.0, 0.96, 0.90], illuminance: 3200, shadows: true },
+                },
+                lamp: .{
+                    pose: .{ position: (1.5, 2.2, -0.5) },
+                    light: .{ kind: "point", color: [1.0, 0.85, 0.65], intensity: 400, range: 8.0, radius: 0.1 },
+                },
+            },
+            defaultCamera: "wide",
+            cameras: .{
+                wide: .{
+                    pose: .{ position: (0, 1.5, 4) },
+                    projection: .{ kind: "perspective", fov: 45, near: 0.1, far: 100 },
+                },
+            },
+        }"#;
+        let stage: StageDefinition = hiraku_script::hson::from_str(source).expect("toon stage");
+        stage.validate().expect("valid toon stage");
+        assert_eq!(stage.shading, crate::stage::StageShading::Toon);
+        let toon = stage.toon.as_ref().expect("toon config");
+        assert_eq!(toon.shade_color, [0.76, 0.68, 0.74]);
+        assert!((toon.outline_width - 1.0).abs() < 1e-6);
+        assert!(matches!(
+            stage.lights.get("sun").expect("sun").light,
+            crate::stage::StageLightKind::Directional {
+                illuminance,
+                shadows: true,
+                ..
+            } if (illuminance - 3200.0).abs() < 1e-3
+        ));
+        assert!(matches!(
+            stage.lights.get("lamp").expect("lamp").light,
+            crate::stage::StageLightKind::Point {
+                intensity,
+                range,
+                ..
+            } if (intensity - 400.0).abs() < 1e-3 && (range - 8.0).abs() < 1e-3
+        ));
+
+        let mut world = World::new();
+        let root = stage
+            .spawn(&mut world.commands())
+            .expect("spawn toon stage");
+        world.flush();
+        let root_toon = world
+            .get::<crate::toon::ToonSurfaceRoot>(root)
+            .expect("StageRoot receives ToonSurfaceRoot for StageShading::Toon");
+        assert_eq!(root_toon.0.shade_color, [0.76, 0.68, 0.74]);
+
+        // Round-trip serialization preserves shading, toon config, and lights.
+        let encoded = hiraku_script::hson::to_string(&stage).expect("serialize toon stage");
+        let restored: StageDefinition =
+            hiraku_script::hson::from_str(&encoded).expect("deserialize toon stage");
+        restored.validate().expect("valid restored toon stage");
+        assert_eq!(restored.shading, crate::stage::StageShading::Toon);
+        assert_eq!(restored.toon, stage.toon);
     }
 }

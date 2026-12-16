@@ -340,8 +340,15 @@ fn overlay_preferences(base: &mut hson::HsonMap, saved: hson::HsonMap) {
     }
 }
 
-pub(crate) fn read_user_settings(mut defaults: hson::HsonMap) -> Result<UserSettings, StorageError> {
-    if let Some(payload) = settings_storage().read(USER_SETTINGS_KEY)? {
+pub(crate) fn read_user_settings(defaults: hson::HsonMap) -> Result<UserSettings, StorageError> {
+    read_user_settings_at(&storage_base_path(), defaults)
+}
+
+pub(crate) fn read_user_settings_at(
+    base: &std::path::Path,
+    mut defaults: hson::HsonMap,
+) -> Result<UserSettings, StorageError> {
+    if let Some(payload) = settings_storage_at(base).read(USER_SETTINGS_KEY)? {
         let source = std::str::from_utf8(&payload)
             .map_err(|error| StorageError::HsonData(format!("settings are not UTF-8: {error}")))?;
         let saved = hson::from_str::<hson::HsonMap>(source).map_err(|error| {
@@ -366,11 +373,11 @@ pub(crate) fn write_user_settings(settings: &UserSettings) -> Result<(), Storage
 }
 
 pub(super) fn settings_storage() -> PlatformStorage {
-    PlatformStorage::new(
-        storage_base_path().join("config"),
-        "hiraku.config",
-        "hson",
-    )
+    settings_storage_at(&storage_base_path())
+}
+
+fn settings_storage_at(base: &std::path::Path) -> PlatformStorage {
+    PlatformStorage::new(base.join("config"), "hiraku.config", "hson")
 }
 
 #[cfg(test)]

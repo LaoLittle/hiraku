@@ -253,7 +253,8 @@ fn compile_request(current: &HdpVfs, request: RuntimeControl) -> PreparedRestart
             diagnostics,
         })?;
 
-    let frontend = crate::scene::frontend::prepare_from_vfs(&vfs);
+    let frontend =
+        crate::scene::frontend::prepare_from_vfs_with_storage(&vfs, new_storage_root.as_deref());
     let presentation = vfs.presentation_settings().unwrap_or_default();
 
     Ok(PreparedRestartData {
@@ -294,6 +295,7 @@ struct ReloadWorldContext<'w, 's> {
     terms: Option<ResMut<'w, TermCatalog>>,
     characters: Option<ResMut<'w, CharacterCatalog>>,
     localization: Option<ResMut<'w, crate::localization::Localization>>,
+    user_settings: Option<ResMut<'w, crate::storage::UserSettings>>,
     printer: Option<ResMut<'w, crate::vfs::settings::PrinterSettings>>,
     ui_fonts: Option<ResMut<'w, UiFonts>>,
 }
@@ -425,7 +427,7 @@ fn apply_reloaded_world(
     status: &mut RuntimeControlStatus,
 ) {
     let ReloadedWorldData {
-        frontend: prepared,
+        frontend: mut prepared,
         presentation,
         new_root,
         new_storage_root,
@@ -456,6 +458,11 @@ fn apply_reloaded_world(
             "hiraku".to_string()
         };
         crate::storage::initialize_runtime_storage_for_namespace(&namespace);
+        if let Err(error) = crate::storage::profile::warm() {
+            prepared
+                .diagnostics
+                .push(("failed to prepare profile document", error.to_string()));
+        }
     }
 
     for (label, message) in prepared.diagnostics {
@@ -469,11 +476,27 @@ fn apply_reloaded_world(
         });
     }
 
+    let next_revision = ctx
+        .localization
+        .as_deref()
+        .map_or(1, |current| current.revision.wrapping_add(1).max(1));
+    prepared.localization.revision = next_revision;
+
+    let mut next_settings = prepared.settings;
+    if let Some(user_settings) = ctx.user_settings.as_deref_mut() {
+        next_settings.display_available = user_settings.display_available;
+        next_settings.touch_available = user_settings.touch_available;
+        next_settings.speech_available = user_settings.speech_available;
+        next_settings.host_display = user_settings.host_display;
+        *user_settings = next_settings.clone();
+    }
+
     if let Some(frontend) = ctx.frontend_state.as_deref_mut() {
         frontend.startup_script = prepared.startup;
         frontend.notice = None;
     }
     if let Some(models) = ctx.models.as_deref_mut() {
+        models.set_preferences(&next_settings);
         models.set_localization(prepared.localization.clone());
         models.set_voice_characters(prepared.audio.voice_characters());
     }
@@ -878,5 +901,95 @@ mod tests {
         );
         assert!(apply_compilation(prepared_line_1, &mut vfs_res, &mut queue, &mut status, &mut host_seek).is_some());
         assert!(host_seek.0.is_none(), "line 1 should not arm fast-forward seek");
+    }
+
+    #[test]
+    fn switch_project_with_storage_loads_target_user_settings_and_localization() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root_a = Fixture(std::env::temp_dir().join(format!("hiraku-lang-a-{}", uuid::Uuid::new_v4())));
+        let root_b = Fixture(std::env::temp_dir().join(format!("hiraku-lang-b-{}", uuid::Uuid::new_v4())));
+        let temp_a = root_a.0.join("temp");
+        let temp_b = root_b.0.join("temp");
+        std::fs::create_dir_all(temp_a.join("config")).unwrap();
+        std::fs::create_dir_all(temp_b.join("config")).unwrap();
+        std::fs::write(root_a.0.join("startup.hks"), "log(\"standby\")\n").unwrap();
+        std::fs::write(temp_a.join("config/hiraku.hson"), ".{ language: null, bgmVolume: 1.0 }\n").unwrap();
+
+        std::fs::write(
+            root_b.0.join("settings.hson"),
+            ".{ startup: \"boot.hks\", localization: .{ original: \"ja\", languages: [.{ id: \"ja\", name: \"日本語\" }, .{ id: \"zh-CN\", name: \"简体中文\" }] }, userPreferences: .{ bgmVolume: 0.4 } }\n",
+        )
+        .unwrap();
+        std::fs::write(root_b.0.join("boot.hks"), "log(\"target\")\n").unwrap();
+        std::fs::write(root_b.0.join("localization.csv"), "id,original,zh-CN\ngreeting,こんにちは,你好\n").unwrap();
+        std::fs::write(temp_b.join("config/hiraku.hson"), ".{ language: \"zh-CN\" }\n").unwrap();
+
+        let previous_storage = crate::storage::storage_base_path();
+        crate::storage::set_storage_base_path(Some(temp_a.clone()));
+
+        let vfs_a = HdpVfs::new_with_config(&root_a.0, "settings.hson", "startup.hks");
+        let switched = compile_request(
+            &vfs_a,
+            RuntimeControl::SwitchProjectWithStorage {
+                root: root_b.0.clone(),
+                storage_root: Some(temp_b.clone()),
+            },
+        )
+        .ok()
+        .expect("switch project with storage should compile");
+
+        assert_eq!(switched.frontend.settings.language.as_deref(), Some("zh-CN"));
+        assert!((switched.frontend.settings.bgm_volume - 0.4).abs() < 1e-6);
+        assert_eq!(switched.frontend.localization.language(), "zh-CN");
+        assert_eq!(switched.frontend.localization.translate(Some("greeting"), "こんにちは"), "你好");
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Font>()
+            .init_resource::<crate::ui::UiModels>()
+            .init_resource::<crate::localization::Localization>()
+            .insert_resource(crate::storage::UserSettings {
+                display_available: true,
+                speech_available: true,
+                language: None,
+                ..Default::default()
+            })
+            .insert_resource(RuntimeControlStatus::default());
+
+        let world_data = ReloadedWorldData {
+            frontend: switched.frontend,
+            presentation: switched.presentation,
+            new_root: switched.new_root,
+            new_storage_root: switched.new_storage_root,
+            new_overlay: switched.vfs.overlay(),
+        };
+        let mut system_state =
+            bevy::ecs::system::SystemState::<(ReloadWorldContext, ResMut<RuntimeControlStatus>)>::new(
+                app.world_mut(),
+            );
+        {
+            let (mut ctx, mut status) = system_state
+                .get_mut(app.world_mut())
+                .expect("reload world system params");
+            apply_reloaded_world(world_data, &mut ctx, &mut status);
+        }
+        system_state.apply(app.world_mut());
+
+        let settings = app.world().resource::<crate::storage::UserSettings>();
+        assert_eq!(settings.language.as_deref(), Some("zh-CN"));
+        assert!((settings.bgm_volume - 0.4).abs() < 1e-6);
+        assert!(settings.display_available, "transient host capability must be preserved");
+        assert!(settings.speech_available, "transient host capability must be preserved");
+
+        let localization = app.world().resource::<crate::localization::Localization>();
+        assert_eq!(localization.language(), "zh-CN");
+        assert!(localization.revision >= 1);
+
+        crate::storage::set_storage_base_path(Some(previous_storage));
     }
 }

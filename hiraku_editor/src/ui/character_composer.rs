@@ -26,6 +26,7 @@ use bevy::{
 };
 
 use hiraku_engine::authoring::{GltfAssetSummary, inspect_gltf_asset};
+use hiraku_engine::toon::{GltfShadingConfig, ToonConfig};
 
 use crate::icons::{self, Icon};
 use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
@@ -219,6 +220,10 @@ pub struct CharacterComposerState {
     pub gltf_cam_res_h: String,
     pub gltf_cam_light: String,
     pub pending_seed_gltf_cam: bool,
+    pub gltf_toon_outline: String,
+    pub gltf_toon_softness: String,
+    pub gltf_last_toon_config: ToonConfig,
+    pub pending_seed_gltf_shading: bool,
     pub gltf_summary: Option<GltfAssetSummary>,
     pub gltf_summary_error: Option<String>,
     pub gltf_summary_for_model: Option<String>,
@@ -311,6 +316,10 @@ impl Default for CharacterComposerState {
             gltf_cam_res_h: "1024".to_string(),
             gltf_cam_light: "1".to_string(),
             pending_seed_gltf_cam: false,
+            gltf_toon_outline: "1.25".to_string(),
+            gltf_toon_softness: "0.04".to_string(),
+            gltf_last_toon_config: ToonConfig::default(),
+            pending_seed_gltf_shading: false,
             gltf_summary: None,
             gltf_summary_error: None,
             gltf_summary_for_model: None,
@@ -459,6 +468,17 @@ impl CharacterComposerState {
         self.gltf_cam_res_h = cam.resolution[1].to_string();
         self.gltf_cam_light = format!("{}", cam.light_intensity);
         self.pending_seed_gltf_cam = true;
+
+        let toon_cfg = doc
+            .gltf
+            .shading
+            .toon_config()
+            .cloned()
+            .unwrap_or_default();
+        self.gltf_toon_outline = format!("{}", toon_cfg.outline_width);
+        self.gltf_toon_softness = format!("{}", toon_cfg.softness);
+        self.gltf_last_toon_config = toon_cfg;
+        self.pending_seed_gltf_shading = true;
 
         let doc_kind = doc.kind;
         self.gltf_selected_pose = doc.gltf.poses.keys().next().cloned();
@@ -726,6 +746,8 @@ enum ComposerInputKind {
     GltfCamResW,
     GltfCamResH,
     GltfCamLight,
+    GltfToonOutline,
+    GltfToonSoftness,
     GltfPoseName,
     GltfMorphSearch,
 }
@@ -758,6 +780,7 @@ enum ComposerConditionalSection {
     PartsPane,
     ExprsPane,
     GltfModelPane,
+    GltfToonParamsRow,
     GltfPosesPane,
     VideoPosesPane,
     MotionsPane,
@@ -778,6 +801,7 @@ enum ComposerTabVisual {
     ComposerTab(CharComposerTab),
     ActorMode(ActorKind),
     NewCharKind(ActorKind),
+    GltfShadingMode(bool),
 }
 
 impl Default for ComposerTabVisual {
@@ -2229,6 +2253,92 @@ fn gltf_model_pane_scene() -> impl Scene {
                     on(on_apply_gltf_camera_clicked)
                 ]
             ]
+            --
+            // 3D Shading card (PBR / Toon toggle + compact Toon controls)
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(8)),
+                row_gap: px(6),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+            }
+            BackgroundColor({colors::TOOLBAR_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Text("3D SHADING")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(10.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(4),
+                }
+                Children [
+                    @{gltf_shading_mode_btn("PBR", false)}
+                    --
+                    @{gltf_shading_mode_btn("Toon / Cel", true)}
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::None,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                }
+                ComposerConditionalSection::GltfToonParamsRow
+                Children [
+                    @{mini_label("Outline")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::GltfToonOutline, Some(46.0))}
+                    --
+                    @{mini_label("Soft")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::GltfToonSoftness, Some(46.0))}
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Apply") },
+                        @variant: ButtonVariant::Primary,
+                    }
+                    on(on_apply_gltf_shading_clicked)
+                ]
+            ]
+        ]
+    }
+}
+
+fn gltf_shading_mode_btn(label: &'static str, is_toon: bool) -> impl Scene {
+    bsn! {
+        Node {
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            height: px(22),
+            display: Display::Flex,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(4)),
+        }
+        ComposerTabVisual::GltfShadingMode(is_toon)
+        BackgroundColor({Color::NONE})
+        BorderColor::all(colors::PANEL_BORDER)
+        EntityCursor::System(SystemCursorIcon::Pointer)
+        on(on_select_gltf_shading_mode_press)
+        Children [
+            Text(label)
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                font_size: FontSize::Px(9.5),
+            }
+            TextColor({colors::TEXT_PRIMARY})
+            Pickable::IGNORE
         ]
     }
 }
@@ -2820,6 +2930,34 @@ fn on_composer_input_changed(
         ComposerInputKind::GltfCamResW => composer.gltf_cam_res_w = next,
         ComposerInputKind::GltfCamResH => composer.gltf_cam_res_h = next,
         ComposerInputKind::GltfCamLight => composer.gltf_cam_light = next,
+        ComposerInputKind::GltfToonOutline => {
+            composer.gltf_toon_outline = next;
+            if let Ok(v) = composer.gltf_toon_outline.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                let clamped = v.clamp(0.0, 10.0);
+                composer.gltf_last_toon_config.outline_width = clamped;
+                if let Some(doc) = composer.doc.as_mut()
+                    && let GltfShadingConfig::Toon(cfg) = &mut doc.gltf.shading
+                {
+                    cfg.outline_width = clamped;
+                }
+            }
+        }
+        ComposerInputKind::GltfToonSoftness => {
+            composer.gltf_toon_softness = next;
+            if let Ok(v) = composer.gltf_toon_softness.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                let clamped = v.clamp(0.001, 1.0);
+                composer.gltf_last_toon_config.softness = clamped;
+                if let Some(doc) = composer.doc.as_mut()
+                    && let GltfShadingConfig::Toon(cfg) = &mut doc.gltf.shading
+                {
+                    cfg.softness = clamped;
+                }
+            }
+        }
         ComposerInputKind::GltfPoseName => composer.gltf_new_pose_name = next,
         ComposerInputKind::GltfMorphSearch => {
             if composer.gltf_morph_search != next {
@@ -3960,6 +4098,98 @@ fn on_apply_gltf_camera_clicked(
     }
 }
 
+fn on_select_gltf_shading_mode_press(
+    mut press: On<PointerPress>,
+    q_tabs: Query<&ComposerTabVisual>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(ComposerTabVisual::GltfShadingMode(want_toon)) = q_tabs.get(press.event_target()) else {
+        return;
+    };
+    let want_toon = *want_toon;
+    let changed = {
+        let c = &mut *composer;
+        if let Some(doc) = c.doc.as_mut() {
+            if doc.gltf.shading.is_toon() == want_toon {
+                false
+            } else {
+                if let GltfShadingConfig::Toon(existing) = &doc.gltf.shading {
+                    c.gltf_last_toon_config = existing.clone();
+                }
+                if want_toon {
+                    let cfg = c.gltf_last_toon_config.clone();
+                    c.gltf_toon_outline = format!("{}", cfg.outline_width);
+                    c.gltf_toon_softness = format!("{}", cfg.softness);
+                    c.pending_seed_gltf_shading = true;
+                    doc.gltf.shading = GltfShadingConfig::Toon(cfg);
+                } else {
+                    doc.gltf.shading = GltfShadingConfig::Pbr;
+                }
+                true
+            }
+        } else {
+            false
+        }
+    };
+    if changed {
+        let mode_label = if want_toon { "Toon / Cel" } else { "PBR" };
+        composer.save_and_refresh(
+            &mut project,
+            &mut preview,
+            format!("Switched 3D shading to {mode_label}"),
+        );
+    }
+    press.propagate(false);
+    redraw.write(RequestRedraw);
+}
+
+fn on_apply_gltf_shading_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    let outline = composer
+        .gltf_toon_outline
+        .trim()
+        .parse::<f32>()
+        .unwrap_or(composer.gltf_last_toon_config.outline_width)
+        .clamp(0.0, 10.0);
+    let softness = composer
+        .gltf_toon_softness
+        .trim()
+        .parse::<f32>()
+        .unwrap_or(composer.gltf_last_toon_config.softness)
+        .clamp(0.001, 1.0);
+    composer.gltf_last_toon_config.outline_width = outline;
+    composer.gltf_last_toon_config.softness = softness;
+
+    let mut cfg = composer
+        .doc
+        .as_ref()
+        .and_then(|d| d.gltf.shading.toon_config())
+        .cloned()
+        .unwrap_or_else(|| composer.gltf_last_toon_config.clone());
+    cfg.outline_width = outline;
+    cfg.softness = softness;
+    composer.gltf_last_toon_config = cfg.clone();
+
+    if let Some(doc) = composer.doc.as_mut() {
+        doc.gltf.shading = GltfShadingConfig::Toon(cfg);
+        composer.save_and_refresh(
+            &mut project,
+            &mut preview,
+            format!("Updated Toon shading (outline={outline:.2}, softness={softness:.3})"),
+        );
+    }
+}
+
 fn on_add_gltf_pose_clicked(
     _: On<Activate>,
     mut project: ResMut<EditorProject>,
@@ -4365,8 +4595,13 @@ fn on_select_motion_for_edit_press(
     {
         composer.load_motion_into_form(&act.0, &motion);
         composer.ui_dirty = true;
-        preview.selected_motion = Some(act.0.clone());
-        preview.mark_render_dirty();
+        if preview.selected_motion.as_deref() == Some(act.0.as_str()) && !motion.looped {
+            preview.request_replay();
+        } else {
+            preview.selected_motion = Some(act.0.clone());
+            preview.paused = false;
+            preview.mark_render_dirty();
+        }
         press.propagate(false);
         redraw.write(RequestRedraw);
     }
@@ -4637,6 +4872,7 @@ fn seed_composer_inputs(
         || composer.pending_seed_video_pose
         || composer.pending_seed_gltf_model
         || composer.pending_seed_gltf_cam
+        || composer.pending_seed_gltf_shading
         || composer.pending_seed_gltf_pose;
     if !any_pending {
         return;
@@ -4772,6 +5008,12 @@ fn seed_composer_inputs(
             ComposerInputKind::GltfCamLight if composer.pending_seed_gltf_cam => {
                 seed(&mut ed, &composer.gltf_cam_light);
             }
+            ComposerInputKind::GltfToonOutline if composer.pending_seed_gltf_shading => {
+                seed(&mut ed, &composer.gltf_toon_outline);
+            }
+            ComposerInputKind::GltfToonSoftness if composer.pending_seed_gltf_shading => {
+                seed(&mut ed, &composer.gltf_toon_softness);
+            }
             ComposerInputKind::GltfPoseName if composer.pending_seed_gltf_pose => {
                 seed(&mut ed, &composer.gltf_new_pose_name);
             }
@@ -4790,6 +5032,7 @@ fn seed_composer_inputs(
     composer.pending_seed_video_pose = false;
     composer.pending_seed_gltf_model = false;
     composer.pending_seed_gltf_cam = false;
+    composer.pending_seed_gltf_shading = false;
     composer.pending_seed_gltf_pose = false;
 }
 
@@ -4862,6 +5105,11 @@ fn rebuild_character_composer_ui(
         };
     }
 
+    let active_gltf_toon = composer
+        .doc
+        .as_ref()
+        .is_some_and(|d| d.gltf.shading.is_toon());
+
     for (&section, mut node) in &mut ui.sections {
         let show = match section {
             ComposerConditionalSection::NewBar => composer.new_char_open,
@@ -4877,6 +5125,9 @@ fn rebuild_character_composer_ui(
             }
             ComposerConditionalSection::GltfModelPane => {
                 active_kind == ActorKind::Gltf && composer.composer_tab == CharComposerTab::Parts
+            }
+            ComposerConditionalSection::GltfToonParamsRow => {
+                active_kind == ActorKind::Gltf && active_gltf_toon
             }
             ComposerConditionalSection::GltfPosesPane => {
                 active_kind == ActorKind::Gltf
@@ -4911,6 +5162,9 @@ fn rebuild_character_composer_ui(
             ComposerTabVisual::ActorMode(k) => (k == active_kind, colors::PANEL_BORDER),
             ComposerTabVisual::NewCharKind(k) => {
                 (k == composer.new_char_kind, colors::PANEL_BORDER)
+            }
+            ComposerTabVisual::GltfShadingMode(is_toon) => {
+                (is_toon == active_gltf_toon, colors::PANEL_BORDER)
             }
         };
         bg.0 = if active {

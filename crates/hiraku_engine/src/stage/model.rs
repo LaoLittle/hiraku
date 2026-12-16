@@ -78,13 +78,26 @@ impl StageMaterial {
     }
 }
 
-/// A light attached to a named imported node. Pose is relative to that node;
-/// this also supports models whose exporter retained only empty light markers.
+/// A light attached to a named imported node (or directly beneath `StageRoot`
+/// when no matching model node exists). Pose is relative to that parent.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StageLight {
+    #[serde(default)]
     pub pose: super::StagePose,
     pub light: StageLightKind,
+}
+
+fn default_light_color() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn default_directional_illuminance() -> f32 {
+    3200.0
+}
+
+fn default_point_range() -> f32 {
+    20.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -101,32 +114,74 @@ pub enum StageLightKind {
         #[serde(rename = "outerAngle")]
         outer_angle: f32,
     },
+    /// Directional sunlight. Illuminance is in lux; pose rotation aims the light along `-Z`.
+    Directional {
+        #[serde(default = "default_light_color")]
+        color: [f32; 3],
+        #[serde(default = "default_directional_illuminance", alias = "intensity")]
+        illuminance: f32,
+        #[serde(default, alias = "shadowMapsEnabled")]
+        shadows: bool,
+    },
+    /// Omnidirectional point light. Intensity is lumens; range/radius are world units.
+    Point {
+        #[serde(default = "default_light_color")]
+        color: [f32; 3],
+        intensity: f32,
+        #[serde(default = "default_point_range")]
+        range: f32,
+        #[serde(default)]
+        radius: f32,
+        #[serde(default, alias = "shadowMapsEnabled")]
+        shadows: bool,
+    },
 }
 impl StageLight {
     pub(super) fn validate(&self) -> bool {
-        let StageLightKind::Spot {
-            color,
-            intensity,
-            range,
-            radius,
-            inner_angle,
-            outer_angle,
-        } = self.light;
-        self.pose.validate()
-            && color
-                .into_iter()
-                .all(|c| c.is_finite() && (0.0..=1.0).contains(&c))
-            && intensity.is_finite()
-            && intensity >= 0.0
-            && range.is_finite()
-            && range > 0.0
-            && radius.is_finite()
-            && radius >= 0.0
-            && inner_angle.is_finite()
-            && outer_angle.is_finite()
-            && 0.0 <= inner_angle
-            && inner_angle < outer_angle
-            && outer_angle < 90.0
+        if !self.pose.validate() {
+            return false;
+        }
+        match self.light {
+            StageLightKind::Spot {
+                color,
+                intensity,
+                range,
+                radius,
+                inner_angle,
+                outer_angle,
+            } => {
+                valid_light_color(color)
+                    && intensity.is_finite()
+                    && intensity >= 0.0
+                    && range.is_finite()
+                    && range > 0.0
+                    && radius.is_finite()
+                    && radius >= 0.0
+                    && inner_angle.is_finite()
+                    && outer_angle.is_finite()
+                    && 0.0 <= inner_angle
+                    && inner_angle < outer_angle
+                    && outer_angle < 90.0
+            }
+            StageLightKind::Directional {
+                color, illuminance, ..
+            } => valid_light_color(color) && illuminance.is_finite() && illuminance >= 0.0,
+            StageLightKind::Point {
+                color,
+                intensity,
+                range,
+                radius,
+                ..
+            } => {
+                valid_light_color(color)
+                    && intensity.is_finite()
+                    && intensity >= 0.0
+                    && range.is_finite()
+                    && range > 0.0
+                    && radius.is_finite()
+                    && radius >= 0.0
+            }
+        }
     }
 
     pub(super) fn spawn(
@@ -136,33 +191,87 @@ impl StageLight {
         shading: super::StageShading,
         name: &str,
     ) {
-        let StageLightKind::Spot {
-            color: [r, g, b],
-            intensity,
-            range,
-            radius,
-            inner_angle,
-            outer_angle,
-        } = self.light;
-        commands.spawn((
-            SpotLight {
-                color: shading.light_color(Color::srgb(r, g, b)),
+        match self.light {
+            StageLightKind::Spot {
+                color: [r, g, b],
                 intensity,
                 range,
                 radius,
-                inner_angle: inner_angle.to_radians(),
-                outer_angle: outer_angle.to_radians(),
-                ..default()
-            },
-            self.pose.transform(),
-            ChildOf(parent),
-            super::runtime::StageSurface,
-            super::views::spatial_layer(),
-            super::lights::StageLightIdentity {
-                name: name.to_owned(),
-                authored: shading.light_color(Color::srgb(r, g, b)),
-            },
-        ));
+                inner_angle,
+                outer_angle,
+            } => {
+                let authored = shading.light_color(Color::srgb(r, g, b));
+                commands.spawn((
+                    SpotLight {
+                        color: authored,
+                        intensity,
+                        range,
+                        radius,
+                        inner_angle: inner_angle.to_radians(),
+                        outer_angle: outer_angle.to_radians(),
+                        ..default()
+                    },
+                    self.pose.transform(),
+                    ChildOf(parent),
+                    super::runtime::StageSurface,
+                    super::views::spatial_layer(),
+                    super::lights::StageLightIdentity {
+                        name: name.to_owned(),
+                        authored,
+                    },
+                ));
+            }
+            StageLightKind::Directional {
+                color: [r, g, b],
+                illuminance,
+                shadows,
+            } => {
+                let authored = shading.light_color(Color::srgb(r, g, b));
+                commands.spawn((
+                    DirectionalLight {
+                        color: authored,
+                        illuminance,
+                        shadow_maps_enabled: shadows,
+                        ..default()
+                    },
+                    self.pose.transform(),
+                    ChildOf(parent),
+                    super::runtime::StageSurface,
+                    super::views::spatial_layer(),
+                    super::lights::StageLightIdentity {
+                        name: name.to_owned(),
+                        authored,
+                    },
+                ));
+            }
+            StageLightKind::Point {
+                color: [r, g, b],
+                intensity,
+                range,
+                radius,
+                shadows,
+            } => {
+                let authored = shading.light_color(Color::srgb(r, g, b));
+                commands.spawn((
+                    PointLight {
+                        color: authored,
+                        intensity,
+                        range,
+                        radius,
+                        shadow_maps_enabled: shadows,
+                        ..default()
+                    },
+                    self.pose.transform(),
+                    ChildOf(parent),
+                    super::runtime::StageSurface,
+                    super::views::spatial_layer(),
+                    super::lights::StageLightIdentity {
+                        name: name.to_owned(),
+                        authored,
+                    },
+                ));
+            }
+        }
     }
 }
 

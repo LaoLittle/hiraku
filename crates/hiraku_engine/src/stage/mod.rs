@@ -53,7 +53,9 @@ impl Plugin for StagePlugin {
         );
         app.add_systems(
             PostUpdate,
-            runtime::prepare_surfaces.in_set(crate::RuntimePhase::Reconcile)
+            runtime::prepare_surfaces
+                .in_set(crate::RuntimePhase::Reconcile)
+                .before(crate::toon::ToonSystems::Convert)
                 .run_if(crate::runtime_initialized),
         );
         app.add_systems(
@@ -171,6 +173,11 @@ impl StageDefinition {
         let root = commands
             .spawn((StageRoot, Transform::default(), Visibility::default()))
             .id();
+        if self.shading == StageShading::Toon {
+            commands.entity(root).insert(crate::toon::ToonSurfaceRoot(
+                self.toon.clone().unwrap_or_default(),
+            ));
+        }
         commands.entity(root).with_children(|children| {
             if let Some(scene) = &self.scene_handle {
                 children.spawn(WorldAssetRoot(scene.clone()));

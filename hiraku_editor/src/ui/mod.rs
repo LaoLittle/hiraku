@@ -3,6 +3,8 @@ pub mod asset_browser;
 pub mod autocomplete;
 pub mod character_composer;
 pub mod character_preview;
+pub mod character_preview_gltf;
+pub mod character_preview_video;
 pub mod command_list;
 pub mod file_dialog;
 pub mod inspector;

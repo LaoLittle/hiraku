@@ -41,21 +41,40 @@ fn recover<T: Default>(
 }
 
 pub(crate) fn prepare_from_vfs(vfs: &crate::vfs::HdpVfs) -> PreparedFrontend {
+    prepare_from_vfs_with_storage(vfs, None)
+}
+
+pub(crate) fn prepare_from_vfs_with_storage(
+    vfs: &crate::vfs::HdpVfs,
+    storage_root: Option<&std::path::Path>,
+) -> PreparedFrontend {
     let mut diagnostics = Vec::new();
-    let textures = recover(crate::texture::load_texture_catalog(vfs), "failed to load texture catalog", &mut diagnostics);
+    let mut textures = recover(crate::texture::load_texture_catalog(vfs), "failed to load texture catalog", &mut diagnostics);
     let audio = recover(load_audio_catalog(vfs), "failed to load audio catalog", &mut diagnostics);
-    let movies = recover(load_movie_catalog(vfs), "failed to load movie catalog", &mut diagnostics);
+    let mut movies = recover(load_movie_catalog(vfs), "failed to load movie catalog", &mut diagnostics);
     let terms = recover(load_term_catalog(vfs), "failed to load glossary", &mut diagnostics);
     let startup = recover(vfs.load_startup_script_path(), "failed to resolve startup script", &mut diagnostics);
     let defaults = recover(vfs.user_preferences(), "failed to read project preferences", &mut diagnostics);
-    let settings = recover(read_user_settings(defaults), "failed to read user settings", &mut diagnostics);
+    let settings = recover(
+        match storage_root {
+            Some(root) => crate::storage::read_user_settings_at(root, defaults),
+            None => read_user_settings(defaults),
+        },
+        "failed to read user settings",
+        &mut diagnostics,
+    );
     let printer = recover(vfs.printer_settings(), "failed to read printer settings", &mut diagnostics);
     let fonts = recover(vfs.load_font_paths(), "failed to enumerate fonts directory:", &mut diagnostics);
     let characters = recover(load_character_catalog(vfs), "failed to load character catalog", &mut diagnostics);
-    if let Err(error) = crate::storage::profile::warm() {
+    if storage_root.is_none()
+        && let Err(error) = crate::storage::profile::warm()
+    {
         diagnostics.push(("failed to prepare profile document", error.to_string()));
     }
     let localization = recover(crate::localization::Localization::load(vfs, settings.language.as_deref(), settings.secondary_language.as_deref()), "failed to load localization", &mut diagnostics);
+    let chain = localization.chain();
+    textures.set_languages(&chain);
+    movies.set_languages(&chain);
     PreparedFrontend { textures, audio, movies, terms, characters, fonts, startup, settings, printer, localization, diagnostics }
 }
 

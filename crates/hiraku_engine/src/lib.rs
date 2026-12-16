@@ -38,6 +38,7 @@ pub use storage::{AutoVoice, PreferenceChange, ReadingPreferences, StorageError,
 #[cfg(target_arch = "wasm32")]
 pub mod storage_worker;
 mod texture;
+pub mod toon;
 mod ui;
 mod vfs;
 
@@ -470,7 +471,7 @@ impl Plugin for HirakuPlugin {
         scene::screen_ui::configure_screen_ui_phases(app);
         scene::screen_ui::deferred_image::install(app);
         scene::frontend::install(app);
-        app.add_plugins(stage::StagePlugin);
+        app.add_plugins((stage::StagePlugin, toon::HirakuToonPlugin));
         render::ui_quad::register(app);
         render::text_wipe::register(app);
         app.add_plugins(texture::ArtworkPlugin);

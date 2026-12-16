@@ -106,6 +106,8 @@ pub struct Sprite3d {
     pub color_grade: SpriteColorGrade,
     /// Optional world-space clipping, applied after the sprite's layer composition.
     pub clip: Option<crate::ClipRect>,
+    /// Optional alpha mask texture sampled across the world-space `clip` rectangle.
+    pub clip_mask: Option<Handle<Image>>,
     pub dissolve: Option<SpriteDissolve>,
     pub image: Option<Handle<Image>>,
     /// Bevy atlas cell selection, inherited by layers without their own atlas.
@@ -126,6 +128,7 @@ impl Default for Sprite3d {
             blur: 0.0,
             color_grade: SpriteColorGrade::default(),
             clip: None,
+            clip_mask: None,
             dissolve: None,
             image: None,
             texture_atlas: None,

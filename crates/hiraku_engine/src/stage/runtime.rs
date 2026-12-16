@@ -387,6 +387,7 @@ pub(crate) struct StageRuntime {
         AssetId<StandardMaterial>,
         Handle<super::shading::GammaStageMaterial>,
     >,
+    spawned_lights: std::collections::HashSet<String>,
 }
 impl StageRuntime {
     pub(crate) fn ready(&self, state: &StageSnapshot) -> bool {
@@ -437,6 +438,7 @@ pub(super) fn sync(
         runtime.instantiated = false;
         runtime.materials.clear();
         runtime.gamma_materials.clear();
+        runtime.spawned_lights.clear();
         runtime.error = None;
         runtime.handle = path.as_ref().map(|path| server.load(path.clone()));
         runtime.path = path;
@@ -712,7 +714,8 @@ pub(crate) fn prepare_surfaces(
 ) {
     let Some(root) = runtime.root else { return };
     let unlit = runtime.definition.as_ref().is_some_and(|d| d.unlit);
-    if let Some(definition) = &runtime.definition {
+    let instantiated = runtime.instantiated;
+    if let Some(definition) = runtime.definition.clone() {
         for (entity, name) in &markers {
             if let Some(light) = definition.lights.get(name.as_str()) {
                 if parents
@@ -720,8 +723,20 @@ pub(crate) fn prepare_surfaces(
                     .any(|ancestor| ancestor == root)
                 {
                     light.spawn(&mut commands, entity, definition.shading, name.as_str());
+                    runtime.spawned_lights.insert(name.as_str().to_owned());
                     redraw.request();
                     commands.entity(entity).insert(StageLightMarker);
+                }
+            }
+        }
+        // Once the stage scene is instantiated (or when `scene: null`), spawn any
+        // declared lights whose names did not match a GLB marker node directly
+        // beneath `StageRoot` (e.g. directional sunlight defined in `.stage.hson`).
+        if instantiated {
+            for (name, light) in &definition.lights {
+                if runtime.spawned_lights.insert(name.clone()) {
+                    light.spawn(&mut commands, root, definition.shading, name.as_str());
+                    redraw.request();
                 }
             }
         }
@@ -1318,5 +1333,71 @@ mod tests {
         assert!(StageSnapshot::apply(&mut snapshot, StageRuntimeCommand::Close { id: 1 }).is_err());
         StageSnapshot::apply(&mut snapshot, StageRuntimeCommand::Close { id: 2 }).expect("close current");
         assert!(snapshot.is_none());
+    }
+
+    #[test]
+    fn directional_and_point_stage_lights_spawn_on_spatial_layer_without_glb_markers() {
+        let definition: StageDefinition = hiraku_script::hson::from_str(
+            r#".{
+                scene: null,
+                shading: "toon",
+                lights: .{
+                    sun: .{
+                        pose: .{ rotation: (-45, 30, 0) },
+                        light: .{ kind: "directional", color: [1.0, 0.96, 0.90], illuminance: 3200, shadows: true },
+                    },
+                    lamp: .{
+                        pose: .{ position: (1.0, 2.0, 0.0) },
+                        light: .{ kind: "point", color: [1.0, 0.85, 0.65], intensity: 350, range: 10.0 },
+                    },
+                },
+                defaultCamera: "wide",
+                cameras: .{
+                    wide: .{ pose: .{ position: (0, 1.5, 4) }, projection: .{ kind: "perspective", fov: 45, near: 0.1, far: 100 } },
+                },
+            }"#,
+        )
+        .expect("stage fixture");
+
+        let mut app = App::new();
+        app.init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<crate::stage::shading::GammaStageMaterial>>()
+            .init_resource::<StageRuntime>()
+            .add_systems(Update, prepare_surfaces);
+
+        let root = definition
+            .spawn(&mut app.world_mut().commands())
+            .expect("spawn stage");
+        app.world_mut().flush();
+        {
+            let mut rt = app.world_mut().resource_mut::<StageRuntime>();
+            rt.root = Some(root);
+            rt.set_test_ready(1, "room.stage.hson", definition);
+        }
+
+        // Run multiple frames to verify lights spawn once and are never duplicated.
+        app.update();
+        app.update();
+
+        let dir_lights: Vec<_> = app
+            .world_mut()
+            .query::<(&DirectionalLight, &ChildOf, &bevy::camera::visibility::RenderLayers)>()
+            .iter(app.world())
+            .collect();
+        assert_eq!(dir_lights.len(), 1);
+        assert_eq!(dir_lights[0].1.parent(), root);
+        assert_eq!(*dir_lights[0].2, crate::stage::views::spatial_layer());
+        assert!((dir_lights[0].0.illuminance - 3200.0).abs() < 1e-3);
+        assert!(dir_lights[0].0.shadow_maps_enabled);
+
+        let point_lights: Vec<_> = app
+            .world_mut()
+            .query::<(&PointLight, &ChildOf, &bevy::camera::visibility::RenderLayers)>()
+            .iter(app.world())
+            .collect();
+        assert_eq!(point_lights.len(), 1);
+        assert_eq!(point_lights[0].1.parent(), root);
+        assert_eq!(*point_lights[0].2, crate::stage::views::spatial_layer());
+        assert!((point_lights[0].0.intensity - 350.0).abs() < 1e-3);
     }
 }

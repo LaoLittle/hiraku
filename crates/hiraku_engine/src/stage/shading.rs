@@ -14,12 +14,14 @@ pub enum StageShading {
     #[default]
     Linear,
     Gamma,
+    #[serde(alias = "cel")]
+    Toon,
 }
 
 impl StageShading {
     pub(super) fn light_color(self, color: Color) -> Color {
         match self {
-            Self::Linear => color,
+            Self::Linear | Self::Toon => color,
             Self::Gamma => {
                 let color = color.to_srgba();
                 Color::linear_rgba(color.red, color.green, color.blue, color.alpha)

@@ -46,7 +46,7 @@ pub(crate) use slots::{load_save_data, thumbnail_from_root, save_slot_exists, sa
 #[cfg(test)]
 pub(crate) use slots::{delete_save_slot, write_save_data_to_root};
 pub use user_settings::{AutoVoice, PreferenceChange, ReadingPreferences, UserSettings};
-pub(crate) use user_settings::{read_user_settings, write_user_settings};
+pub(crate) use user_settings::{read_user_settings, read_user_settings_at, write_user_settings};
 
 #[derive(Debug, Error)]
 pub enum StorageError {

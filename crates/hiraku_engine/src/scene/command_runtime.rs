@@ -1321,6 +1321,7 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 }
 
                 if navigation.reset != NavigationReset::None {
+                    script_runtime.composition = crate::scene::composition::CompositionState::Idle;
                     finish_all_voices(&mut commands, &mut animations, &mut voice_state);
                     clear_overlay_ui(&mut commands, &mut overlay_state);
                     script_runtime.mounted_ui_overlays.clear();

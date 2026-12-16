@@ -54,9 +54,6 @@ impl ClipState {
                 {
                     return Err("clip mask texture must not be empty".into());
                 }
-                if region.mask.is_some() && self.actors.values().any(|value| value == &name) {
-                    return Err("texture clips currently support pictures only".into());
-                }
                 self.regions.insert(name, region);
             }
             ClipCommand::Remove { name } => {
@@ -67,13 +64,6 @@ impl ClipState {
                 self.pictures.retain(|_, region| region != &name);
             }
             ClipCommand::Actor { id, region } => {
-                if region
-                    .as_ref()
-                    .and_then(|name| self.regions.get(name))
-                    .is_some_and(|r| r.mask.is_some())
-                {
-                    return Err("texture clips currently support pictures only".into());
-                }
                 Self::attach(&self.regions, &mut self.actors, id, region)?
             }
             ClipCommand::Picture { id, region } => {
@@ -109,6 +99,10 @@ impl ClipState {
     pub(crate) fn actor(&self, id: &str) -> Option<ClipRect> {
         self.resolve(self.actors.get(id))
     }
+
+    pub(crate) fn actor_mask(&self, id: &str) -> Option<&str> {
+        self.regions.get(self.actors.get(id)?)?.mask.as_deref()
+    }
     #[cfg(test)]
     pub(crate) fn picture(&self, id: &str) -> Option<ClipRect> {
         self.resolve(self.pictures.get(id))
@@ -128,7 +122,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn texture_clip_roundtrips_and_cannot_silently_be_used_as_actor_rectangle() {
+    fn texture_clip_roundtrips_and_attaches_to_pictures_and_actors() {
         let mut state = ClipState::default();
         state
             .apply(ClipCommand::Define {
@@ -147,24 +141,24 @@ mod tests {
                 region: Some("split".into()),
             })
             .expect("attach picture");
+        state
+            .apply(ClipCommand::Actor {
+                id: "alice".into(),
+                region: Some("split".into()),
+            })
+            .expect("attach actor");
         let bytes = hiraku_script::hson::to_vec(&state).expect("serialize");
         let restored: ClipState = hiraku_script::hson::from_slice(&bytes).expect("restore");
         assert_eq!(restored.picture_mask("room"), Some("textures/split.png"));
+        assert_eq!(restored.actor_mask("alice"), Some("textures/split.png"));
         assert_eq!(restored, state);
-        assert!(
-            state
-                .apply(ClipCommand::Actor {
-                    id: "alice".into(),
-                    region: Some("split".into())
-                })
-                .is_err()
-        );
         state
             .apply(ClipCommand::Remove {
                 name: "split".into(),
             })
             .expect("remove");
         assert_eq!(state.picture_mask("room"), None);
+        assert_eq!(state.actor_mask("alice"), None);
     }
 
     #[test]

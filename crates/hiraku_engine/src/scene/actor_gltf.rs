@@ -716,6 +716,7 @@ pub(crate) struct GltfActorEntry {
     pub(crate) model_path: String,
     pub(crate) gltf_handle: Handle<Gltf>,
     pub(crate) camera_spec: GltfCameraSpec,
+    pub(crate) shading: crate::toon::GltfShadingConfig,
     pub(crate) layer_index: usize,
     pub(crate) render_layers: RenderLayers,
     pub(crate) target_image: Handle<Image>,
@@ -759,6 +760,7 @@ impl GltfActorRuntime {
         root: Entity,
         model_path: &str,
         camera_spec: GltfCameraSpec,
+        shading: crate::toon::GltfShadingConfig,
         scale: f32,
         position: Vec2,
         focused: bool,
@@ -788,8 +790,18 @@ impl GltfActorRuntime {
                     ChildOf(offscreen_root),
                 ))
                 .id();
+            if let crate::toon::GltfShadingConfig::Toon(toon_cfg) = &shading {
+                commands
+                    .entity(scene_holder)
+                    .insert(crate::toon::ToonSurfaceRoot(toon_cfg.clone()));
+            }
 
             let intensity = camera_spec.effective_light_intensity();
+            let (ambient_scale, key_scale, rim_scale) = if shading.is_toon() {
+                (220.0, 2050.0, 500.0)
+            } else {
+                (280.0, 2300.0, 650.0)
+            };
             let look_at = Vec3::from_array(camera_spec.look_at);
 
             let camera_entity = commands
@@ -807,7 +819,7 @@ impl GltfActorRuntime {
                     },
                     AmbientLight {
                         color: Color::WHITE,
-                        brightness: 650.0 * intensity,
+                        brightness: ambient_scale * intensity,
                         ..default()
                     },
                     RenderTarget::Image(target_image.clone().into()),
@@ -822,7 +834,7 @@ impl GltfActorRuntime {
                     GltfActorLight,
                     DirectionalLight {
                         color: Color::srgb(1.0, 0.99, 0.97),
-                        illuminance: 4500.0 * intensity,
+                        illuminance: key_scale * intensity,
                         shadow_maps_enabled: false,
                         ..default()
                     },
@@ -837,7 +849,7 @@ impl GltfActorRuntime {
                     GltfActorLight,
                     DirectionalLight {
                         color: Color::srgb(0.92, 0.95, 1.0),
-                        illuminance: 1600.0 * intensity,
+                        illuminance: rim_scale * intensity,
                         shadow_maps_enabled: false,
                         ..default()
                     },
@@ -907,6 +919,7 @@ impl GltfActorRuntime {
                     model_path: model_path.to_owned(),
                     gltf_handle,
                     camera_spec,
+                    shading,
                     layer_index,
                     render_layers,
                     target_image,
@@ -934,6 +947,21 @@ impl GltfActorRuntime {
             );
         } else if let Some(entry) = self.actors.get_mut(actor_id) {
             entry.camera_spec = camera_spec;
+            if entry.shading != shading {
+                entry.shading = shading.clone();
+                match &entry.shading {
+                    crate::toon::GltfShadingConfig::Toon(toon_cfg) => {
+                        commands
+                            .entity(entry.scene_holder)
+                            .try_insert(crate::toon::ToonSurfaceRoot(toon_cfg.clone()));
+                    }
+                    crate::toon::GltfShadingConfig::Pbr => {
+                        commands
+                            .entity(entry.scene_holder)
+                            .try_remove::<crate::toon::ToonSurfaceRoot>();
+                    }
+                }
+            }
             if focused {
                 commands
                     .entity(entry.surface_part)
@@ -1201,6 +1229,11 @@ pub(crate) fn sync_gltf_actors(
         }
 
         let intensity = entry.camera_spec.effective_light_intensity();
+        let (ambient_scale, key_scale, rim_scale) = if entry.shading.is_toon() {
+            (220.0, 2050.0, 500.0)
+        } else {
+            (280.0, 2300.0, 650.0)
+        };
         let look_at = Vec3::from_array(entry.camera_spec.look_at);
         if let Ok((mut cam, mut cam_tf, mut proj, mut ambient)) =
             rig.cameras.get_mut(entry.camera_entity)
@@ -1221,14 +1254,14 @@ pub(crate) fn sync_gltf_actors(
             }
             let next_proj = entry.camera_spec.camera_projection();
             *proj = next_proj;
-            let desired_brightness = 650.0 * intensity;
+            let desired_brightness = ambient_scale * intensity;
             if (ambient.brightness - desired_brightness).abs() > 0.1 {
                 ambient.brightness = desired_brightness;
                 stage_redraw.request();
             }
         }
         if let Ok((mut light, mut tf, mut vis)) = rig.actor_lights.get_mut(entry.key_light) {
-            light.illuminance = 4500.0 * intensity;
+            light.illuminance = key_scale * intensity;
             *tf = Transform::from_xyz(1.6, 2.4, 3.0).looking_at(look_at, Vec3::Y);
             *vis = if mount_in_3d_stage {
                 Visibility::Hidden
@@ -1237,7 +1270,7 @@ pub(crate) fn sync_gltf_actors(
             };
         }
         if let Ok((mut light, mut tf, mut vis)) = rig.actor_lights.get_mut(entry.rim_light) {
-            light.illuminance = 1600.0 * intensity;
+            light.illuminance = rim_scale * intensity;
             *tf = Transform::from_xyz(-2.0, 1.8, 1.4).looking_at(look_at, Vec3::Y);
             *vis = if mount_in_3d_stage {
                 Visibility::Hidden
@@ -1890,6 +1923,7 @@ mod tests {
                                 root,
                                 "models/synthetic_actor.glb",
                                 GltfCameraSpec::default(),
+                                crate::toon::GltfShadingConfig::default(),
                                 1.0,
                                 Vec2::ZERO,
                                 false,

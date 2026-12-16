@@ -45,6 +45,9 @@ pub struct Sprite3dMaterial {
     #[texture(4)]
     #[sampler(5)]
     pub dissolve_image: Option<Handle<Image>>,
+    #[texture(6)]
+    #[sampler(7)]
+    pub clip_image: Option<Handle<Image>>,
 }
 
 impl Sprite3dMaterial {
@@ -108,14 +111,17 @@ impl Sprite3dMaterial {
         Self {
             image: sprite.image.clone(),
             dissolve_image: sprite.dissolve.as_ref().map(|mask| mask.image.clone()),
+            clip_image: sprite.clip_mask.clone(),
             sampling: UVec4::ZERO,
             uniform: SpriteUniform {
                 clip_bounds: sprite
                     .clip
                     .map_or(Vec4::ZERO, |clip| clip.shader_parameters()[0]),
-                clip_axes: sprite
-                    .clip
-                    .map_or(Vec4::ZERO, |clip| clip.shader_parameters()[1]),
+                clip_axes: sprite.clip.map_or(Vec4::ZERO, |clip| {
+                    let mut axes = clip.shader_parameters()[1];
+                    axes.w = if sprite.clip_mask.is_some() { 1.0 } else { 0.0 };
+                    axes
+                }),
                 tint: sprite.color.to_linear().to_f32_array().into(),
                 backface_tint: sprite.backface_color.to_linear().to_f32_array().into(),
                 dissolve: sprite.dissolve.as_ref().map_or(Vec4::ZERO, |mask| {

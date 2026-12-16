@@ -139,6 +139,7 @@ pub(crate) fn install(app: &mut App) {
         super::actor_gltf::sync_gltf_actors
             .in_set(crate::RuntimePhase::Reconcile)
             .before(bevy::app::AnimationSystems)
+            .before(crate::toon::ToonSystems::Convert)
             .before(compose_groups)
             .run_if(resource_exists::<AssetServer>)
             .run_if(resource_exists::<Assets<Mesh>>)
@@ -405,6 +406,7 @@ fn compose_groups(
     spatial: Option<Res<crate::stage::runtime::StageRuntime>>,
     layered_motions: Option<Res<super::actor_layered_motion::LayeredMotionRuntime>>,
     mut images: ResMut<Assets<Image>>,
+    assets: Option<Res<AssetServer>>,
     mut cpu: source::AtlasSources,
     device: Option<Res<bevy::render::renderer::RenderDevice>>,
     mut image_events: MessageReader<AssetEvent<Image>>,
@@ -619,6 +621,13 @@ fn compose_groups(
             blur,
             color_grade,
             clip: shared.0.clips.actor(&identity.actor_id),
+            clip_mask: assets.as_deref().and_then(|assets| {
+                shared
+                    .0
+                    .clips
+                    .actor_mask(&identity.actor_id)
+                    .map(|path| crate::texture::load_static_image(assets, path))
+            }),
             dissolve: group.dissolve.as_ref().map(|mask| SpriteDissolve {
                 progress: group.alpha,
                 ..mask.clone()

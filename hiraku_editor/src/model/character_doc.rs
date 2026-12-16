@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use hiraku_engine::toon::{GltfShadingConfig, ToonConfig, ToonMaterialOverride};
 use hiraku_script::hson::{self, HsonMap, HsonValue};
 
 use crate::model::asset_import::{normalize_asset_slug, resolve_project_asset_dirs};
@@ -167,6 +168,7 @@ pub struct CharacterGltfDoc {
     pub poses: BTreeMap<String, CharacterGltfPoseDoc>,
     pub scale: f32,
     pub offset: [f32; 2],
+    pub shading: GltfShadingConfig,
 }
 
 impl Default for CharacterGltfDoc {
@@ -177,6 +179,7 @@ impl Default for CharacterGltfDoc {
             poses: BTreeMap::new(),
             scale: 1.0,
             offset: [0.0, 0.0],
+            shading: GltfShadingConfig::default(),
         }
     }
 }
@@ -883,6 +886,7 @@ impl CharacterDocument {
                         fmt_num(self.gltf.offset[1])
                     ));
                 }
+                write_gltf_shading_hson(&mut out, &self.gltf.shading);
                 if !self.slots.is_empty() {
                     let slots_str = self
                         .slots
@@ -1939,6 +1943,14 @@ fn parse_gltf_doc(map: &HsonMap, kind: ActorKind, slots: &mut Vec<String>) -> Ch
         }
     }
 
+    if let Some(shading_val) = section
+        .and_then(|g| g.get("shading"))
+        .or_else(|| (kind == ActorKind::Gltf).then(|| map.get("shading")).flatten())
+        && let Ok(parsed_shading) = hson::from_value::<GltfShadingConfig>(shading_val.clone())
+    {
+        doc.shading = parsed_shading;
+    }
+
     let mut parse_poses_map = |poses_map: &HsonMap| {
         for (pose_name, pval) in poses_map {
             let Some(pm) = pval.as_map() else {
@@ -1994,6 +2006,169 @@ fn parse_gltf_doc(map: &HsonMap, kind: ActorKind, slots: &mut Vec<String>) -> Ch
         parse_poses_map(sec_poses);
     }
     doc
+}
+
+fn fmt_vec3_hson(v: [f32; 3]) -> String {
+    format!("[{}, {}, {}]", fmt_num(v[0]), fmt_num(v[1]), fmt_num(v[2]))
+}
+
+fn vec3_ne(a: [f32; 3], b: [f32; 3]) -> bool {
+    (a[0] - b[0]).abs() > 1e-4 || (a[1] - b[1]).abs() > 1e-4 || (a[2] - b[2]).abs() > 1e-4
+}
+
+fn format_toon_material_override(ov: &ToonMaterialOverride) -> String {
+    let mut fields = Vec::new();
+    if let Some(c) = ov.shade_color {
+        fields.push(format!("shadeColor: {}", fmt_vec3_hson(c)));
+    }
+    if let Some(v) = ov.threshold {
+        fields.push(format!("threshold: {}", fmt_num(v)));
+    }
+    if let Some(v) = ov.softness {
+        fields.push(format!("softness: {}", fmt_num(v)));
+    }
+    if let Some(v) = ov.shading_weight {
+        fields.push(format!("shadingWeight: {}", fmt_num(v)));
+    }
+    if let Some(v) = ov.specular_strength {
+        fields.push(format!("specularStrength: {}", fmt_num(v)));
+    }
+    if let Some(v) = ov.specular_threshold {
+        fields.push(format!("specularThreshold: {}", fmt_num(v)));
+    }
+    if let Some(v) = ov.rim_strength {
+        fields.push(format!("rimStrength: {}", fmt_num(v)));
+    }
+    if let Some(v) = ov.rim_width {
+        fields.push(format!("rimWidth: {}", fmt_num(v)));
+    }
+    if let Some(c) = ov.rim_color {
+        fields.push(format!("rimColor: {}", fmt_vec3_hson(c)));
+    }
+    if let Some(v) = ov.outline_width {
+        fields.push(format!("outlineWidth: {}", fmt_num(v)));
+    }
+    if let Some(c) = ov.outline_color {
+        fields.push(format!("outlineColor: {}", fmt_vec3_hson(c)));
+    }
+    if let Some(v) = ov.is_face {
+        fields.push(format!("isFace: {v}"));
+    }
+    if let Some(v) = ov.face_normal_blend {
+        fields.push(format!("faceNormalBlend: {}", fmt_num(v)));
+    }
+    if fields.is_empty() {
+        ".{}".to_string()
+    } else {
+        format!(".{{ {} }}", fields.join(", "))
+    }
+}
+
+fn write_gltf_shading_hson(out: &mut String, shading: &GltfShadingConfig) {
+    let GltfShadingConfig::Toon(cfg) = shading else {
+        return;
+    };
+    let def = ToonConfig::default();
+    if *cfg == def {
+        out.push_str("    shading: \"toon\",\n");
+        return;
+    }
+
+    out.push_str("    shading: .{\n");
+    out.push_str("        kind: \"toon\",\n");
+    if vec3_ne(cfg.shade_color, def.shade_color) {
+        out.push_str(&format!(
+            "        shadeColor: {},\n",
+            fmt_vec3_hson(cfg.shade_color)
+        ));
+    }
+    if (cfg.threshold - def.threshold).abs() > 1e-4 {
+        out.push_str(&format!("        threshold: {},\n", fmt_num(cfg.threshold)));
+    }
+    if (cfg.softness - def.softness).abs() > 1e-4 {
+        out.push_str(&format!("        softness: {},\n", fmt_num(cfg.softness)));
+    }
+    if (cfg.shading_weight - def.shading_weight).abs() > 1e-4 {
+        out.push_str(&format!(
+            "        shadingWeight: {},\n",
+            fmt_num(cfg.shading_weight)
+        ));
+    }
+    if (cfg.specular_strength - def.specular_strength).abs() > 1e-4 {
+        out.push_str(&format!(
+            "        specularStrength: {},\n",
+            fmt_num(cfg.specular_strength)
+        ));
+    }
+    if (cfg.specular_threshold - def.specular_threshold).abs() > 1e-4 {
+        out.push_str(&format!(
+            "        specularThreshold: {},\n",
+            fmt_num(cfg.specular_threshold)
+        ));
+    }
+    if (cfg.rim_strength - def.rim_strength).abs() > 1e-4 {
+        out.push_str(&format!(
+            "        rimStrength: {},\n",
+            fmt_num(cfg.rim_strength)
+        ));
+    }
+    if (cfg.rim_width - def.rim_width).abs() > 1e-4 {
+        out.push_str(&format!("        rimWidth: {},\n", fmt_num(cfg.rim_width)));
+    }
+    if vec3_ne(cfg.rim_color, def.rim_color) {
+        out.push_str(&format!(
+            "        rimColor: {},\n",
+            fmt_vec3_hson(cfg.rim_color)
+        ));
+    }
+    if (cfg.outline_width - def.outline_width).abs() > 1e-4 {
+        out.push_str(&format!(
+            "        outlineWidth: {},\n",
+            fmt_num(cfg.outline_width)
+        ));
+    }
+    if vec3_ne(cfg.outline_color, def.outline_color) {
+        out.push_str(&format!(
+            "        outlineColor: {},\n",
+            fmt_vec3_hson(cfg.outline_color)
+        ));
+    }
+    if let Some(ref anchor) = cfg.face_anchor {
+        out.push_str(&format!("        faceAnchor: {},\n", quote(anchor)));
+    }
+    if vec3_ne(cfg.face_forward, def.face_forward) {
+        out.push_str(&format!(
+            "        faceForward: {},\n",
+            fmt_vec3_hson(cfg.face_forward)
+        ));
+    }
+    if vec3_ne(cfg.face_up, def.face_up) {
+        out.push_str(&format!("        faceUp: {},\n", fmt_vec3_hson(cfg.face_up)));
+    }
+    if let Some(center) = cfg.face_center {
+        out.push_str(&format!(
+            "        faceCenter: {},\n",
+            fmt_vec3_hson(center)
+        ));
+    }
+    if (cfg.face_normal_blend - def.face_normal_blend).abs() > 1e-4 {
+        out.push_str(&format!(
+            "        faceNormalBlend: {},\n",
+            fmt_num(cfg.face_normal_blend)
+        ));
+    }
+    if !cfg.materials.is_empty() {
+        out.push_str("        materials: .{\n");
+        for (mat_name, ov) in &cfg.materials {
+            out.push_str(&format!(
+                "            {}: {},\n",
+                quote(mat_name),
+                format_toon_material_override(ov)
+            ));
+        }
+        out.push_str("        },\n");
+    }
+    out.push_str("    },\n");
 }
 
 fn parse_vec4(v: Option<&HsonValue>) -> Option<[f32; 4]> {
@@ -2511,5 +2686,91 @@ mod tests {
         assert_eq!(v.motions, vec!["idle".to_string()]);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gltf_shading_shorthand_and_table_round_trip() {
+        // 1. Default PBR omits `shading:` and parses back as Pbr.
+        let pbr_doc = CharacterDocument::new_with_kind("pbr_actor", ActorKind::Gltf);
+        let pbr_hson = pbr_doc.to_hson();
+        assert!(!pbr_hson.contains("shading:"), "default PBR should omit shading: {pbr_hson}");
+        let pbr_parsed = CharacterDocument::parse(&pbr_hson).expect("parse PBR");
+        assert_eq!(pbr_parsed.gltf.shading, GltfShadingConfig::Pbr);
+
+        // 2. Shorthand `"toon"` / `"cel"` round-trips as default ToonConfig shorthand.
+        let mut toon_short = CharacterDocument::new_with_kind("toon_short", ActorKind::Gltf);
+        toon_short.gltf.model = "models/shinano.glb".to_string();
+        toon_short.gltf.shading = GltfShadingConfig::Toon(ToonConfig::default());
+        let short_hson = toon_short.to_hson();
+        assert!(short_hson.contains("shading: \"toon\""));
+        let short_parsed = CharacterDocument::parse(&short_hson).expect("parse toon shorthand");
+        assert_eq!(
+            short_parsed.gltf.shading,
+            GltfShadingConfig::Toon(ToonConfig::default())
+        );
+
+        let cel_parsed = CharacterDocument::parse(
+            r#".{ name: "cel_actor", kind: "gltf", model: "models/a.glb", shading: "cel" }"#,
+        )
+        .expect("parse cel alias");
+        assert_eq!(
+            cel_parsed.gltf.shading,
+            GltfShadingConfig::Toon(ToonConfig::default())
+        );
+
+        // 3. Full structured table with custom fields + per-material overrides round-trips losslessly.
+        let mut custom = ToonConfig {
+            shade_color: [0.72, 0.64, 0.74],
+            threshold: 0.08,
+            softness: 0.06,
+            shading_weight: 0.9,
+            specular_strength: 0.25,
+            specular_threshold: 0.88,
+            rim_strength: 0.3,
+            rim_width: 0.42,
+            rim_color: [0.95, 0.92, 1.0],
+            outline_width: 1.5,
+            outline_color: [0.28, 0.22, 0.26],
+            face_anchor: Some("Head".to_string()),
+            face_forward: [0.0, 0.0, -1.0],
+            face_up: [0.0, 1.0, 0.0],
+            face_center: Some([0.0, 0.08, 0.01]),
+            face_normal_blend: 0.75,
+            materials: BTreeMap::new(),
+        };
+        custom.materials.insert(
+            "Shinano_face".to_string(),
+            ToonMaterialOverride {
+                shade_color: Some([0.9, 0.8, 0.82]),
+                threshold: Some(-0.05),
+                softness: Some(0.08),
+                shading_weight: Some(0.55),
+                specular_strength: Some(0.0),
+                specular_threshold: Some(0.95),
+                rim_strength: Some(0.1),
+                rim_width: Some(0.3),
+                rim_color: Some([1.0, 0.95, 0.9]),
+                outline_width: Some(0.8),
+                outline_color: Some([0.4, 0.3, 0.32]),
+                is_face: Some(true),
+                face_normal_blend: Some(0.9),
+            },
+        );
+        custom.materials.insert(
+            "Shinano_face_alpha".to_string(),
+            ToonMaterialOverride {
+                outline_width: Some(0.0),
+                ..Default::default()
+            },
+        );
+
+        let mut custom_doc = CharacterDocument::new_with_kind("shinano", ActorKind::Gltf);
+        custom_doc.gltf.model = "models/shinano.glb".to_string();
+        custom_doc.gltf.shading = GltfShadingConfig::Toon(custom.clone());
+        let custom_hson = custom_doc.to_hson();
+        assert!(custom_hson.contains("kind: \"toon\""));
+        assert!(custom_hson.contains("Shinano_face"));
+        let custom_parsed = CharacterDocument::parse(&custom_hson).expect("parse custom toon table");
+        assert_eq!(custom_parsed.gltf.shading, GltfShadingConfig::Toon(custom));
     }
 }

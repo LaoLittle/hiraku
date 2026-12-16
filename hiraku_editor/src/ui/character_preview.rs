@@ -67,7 +67,10 @@ use crate::model::{
     character_doc::{ActorKind, CharacterDocument},
 };
 use crate::theme::colors;
-use crate::ui::character_composer::{CharacterComposerState, ComposerDialogAction};
+use crate::ui::character_composer::{CharRightMode, CharacterComposerState, ComposerDialogAction};
+use crate::ui::character_preview_gltf::GltfCharacterPreviewPlugin;
+use crate::ui::character_preview_video::VideoCharacterPreviewPlugin;
+use crate::ui::start_screen::AppViewMode;
 
 const MAX_COMPOSITE_DIM: u32 = 1400;
 const MAX_TEXTURE_LIGHTBOX_DIM: u32 = 1024;
@@ -76,6 +79,8 @@ const MAX_VISIBLE_ROSTER_CHIPS: usize = 120;
 const MAX_VISIBLE_POSE_CHIPS: usize = 96;
 const CHAR_MIN_ZOOM: f32 = 0.25;
 const CHAR_MAX_ZOOM: f32 = 6.0;
+const ORBIT_SENSITIVITY: f32 = 0.008;
+const MAX_ORBIT_PITCH: f32 = 1.2;
 const LIGHTBOX_W: f32 = 680.0;
 const LIGHTBOX_H: f32 = 520.0;
 const LIGHTBOX_STAGE_W: f32 = 640.0;
@@ -119,6 +124,81 @@ impl PreviewBackdrop {
             Self::Light => "Light",
         }
     }
+}
+
+/// System ordering sets for the Characters preview pipeline in [`Update`].
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CharacterPreviewSet {
+    /// Processes preview requests, pointer/toolbar inputs, workspace UI, and publishes
+    /// [`CharacterPreviewTarget`].
+    SyncTarget,
+    /// Video (`character_preview_video`) and 3D glTF (`character_preview_gltf`) backends read
+    /// [`CharacterPreviewTarget`] and publish their live preview outputs.
+    BackendRender,
+    /// Binds live backend render-target handles to `CharCanvasImage` and animates canvas pan/zoom.
+    SyncCanvas,
+}
+
+/// Snapshot of the active Characters preview target shared with the Video and 3D glTF preview
+/// backend plugins.
+#[derive(Resource, Default, Clone, Debug, PartialEq)]
+pub struct CharacterPreviewTarget {
+    /// True iff the Characters workspace tab is active (or detached into its own window)
+    /// and a project is open (`AppViewMode::Workbench`).
+    pub active: bool,
+    pub project_root: PathBuf,
+    /// Bumps whenever the project root changes or an explicit reload occurs.
+    pub project_revision: u64,
+    pub character_id: Option<String>,
+    pub kind: ActorKind,
+    /// Latest edited character document (includes live unsaved and saved Composer edits).
+    pub doc: Option<CharacterDocument>,
+    pub selected_poses: Vec<String>,
+    pub selected_motion: Option<String>,
+    pub backdrop: PreviewBackdrop,
+    pub paused: bool,
+    /// Incremented when the user clicks Replay or re-clicks an active one-shot motion.
+    pub replay_nonce: u64,
+    /// Interactive 3D preview orbit yaw in radians (default `0.0`, reset on character change or Reset View).
+    pub orbit_yaw: f32,
+    /// Interactive 3D preview orbit pitch in radians (default `0.0`, reset on character change or Reset View).
+    pub orbit_pitch: f32,
+}
+
+/// Live offscreen preview output published by [`VideoCharacterPreviewPlugin`].
+///
+/// The GPU render-target `Handle<Image>` is owned by the video preview plugin;
+/// `character_preview.rs` never removes it from `Assets<Image>`.
+#[derive(Resource, Default, Clone, Debug)]
+pub struct VideoCharacterPreviewOutput {
+    pub handle: Option<Handle<Image>>,
+    /// Render target pixel dimensions.
+    pub size: UVec2,
+    /// Logical/display pixel size (e.g. post-alpha-matte layout).
+    pub source_size: UVec2,
+    /// Optional status message (e.g. loading / missing clip / decode error).
+    pub status: Option<String>,
+    /// Currently active video clip path or catalog ID, if any.
+    pub active_clip: Option<String>,
+    /// Whether the video decoder is actively playing.
+    pub playing: bool,
+}
+
+/// Live offscreen preview output published by [`GltfCharacterPreviewPlugin`].
+///
+/// The GPU render-target `Handle<Image>` is owned by the glTF preview plugin;
+/// `character_preview.rs` never removes it from `Assets<Image>`.
+#[derive(Resource, Default, Clone, Debug)]
+pub struct GltfCharacterPreviewOutput {
+    pub handle: Option<Handle<Image>>,
+    /// Render target pixel dimensions.
+    pub size: UVec2,
+    /// Logical/display pixel size.
+    pub source_size: UVec2,
+    /// Optional status message (e.g. loading / missing model / error).
+    pub status: Option<String>,
+    /// True while the glTF asset is still loading.
+    pub loading: bool,
 }
 
 /// Optional `.at(...)` placement preset for the live HKS fluent chain builder.
@@ -329,10 +409,17 @@ pub struct CharacterPreviewState {
     pub pending_fit_on_settle: bool,
     pub canvas_transform_dirty: bool,
     pub chain_options: HksChainOptions,
+    /// CPU-composited `Layered2d` preview image handle (never stores GPU backend render targets).
     pub composite_handle: Option<Handle<Image>>,
     pub composite_size: UVec2,
     pub composite_source_size: UVec2,
     pub composite_layer_count: usize,
+    /// Active canvas image size across all actor kinds (`Layered2d`, `Video`, `Gltf`).
+    pub canvas_size: UVec2,
+    pub paused: bool,
+    pub replay_nonce: u64,
+    pub orbit_yaw: f32,
+    pub orbit_pitch: f32,
     pub status_message: Option<String>,
     pub current_snippet: String,
     pub snippet_expanded: bool,
@@ -350,9 +437,19 @@ pub struct CharacterPreviewState {
     catalog: Option<AuthoringPreviewCatalog>,
     catalog_root: Option<PathBuf>,
     auto_pose_checked_for: Option<String>,
+    active_actor_kind: ActorKind,
+    active_actor_doc: Option<CharacterDocument>,
+    active_display_name: Option<String>,
+    canvas_has_image: bool,
+    live_bound_character: Option<String>,
+    live_auto_fitted: bool,
     image_cache: DecodedImageCache,
     panning: bool,
+    orbiting: bool,
+    orbit_button: Option<PointerButton>,
     last_project_revision: u64,
+    target_project_revision: u64,
+    last_target_root: Option<PathBuf>,
     last_stage_size: Vec2,
     ui_dirty: bool,
     render_dirty: bool,
@@ -384,6 +481,11 @@ impl Default for CharacterPreviewState {
             composite_size: UVec2::ZERO,
             composite_source_size: UVec2::ZERO,
             composite_layer_count: 0,
+            canvas_size: UVec2::ZERO,
+            paused: false,
+            replay_nonce: 0,
+            orbit_yaw: 0.0,
+            orbit_pitch: 0.0,
             status_message: None,
             current_snippet: String::new(),
             snippet_expanded: false,
@@ -400,9 +502,19 @@ impl Default for CharacterPreviewState {
             catalog: None,
             catalog_root: None,
             auto_pose_checked_for: None,
+            active_actor_kind: ActorKind::Layered2d,
+            active_actor_doc: None,
+            active_display_name: None,
+            canvas_has_image: false,
+            live_bound_character: None,
+            live_auto_fitted: false,
             image_cache: DecodedImageCache::default(),
             panning: false,
+            orbiting: false,
+            orbit_button: None,
             last_project_revision: u64::MAX,
+            target_project_revision: 0,
+            last_target_root: None,
             last_stage_size: Vec2::ZERO,
             ui_dirty: true,
             render_dirty: true,
@@ -418,6 +530,8 @@ impl CharacterPreviewState {
         self.catalog = None;
         self.catalog_root = None;
         self.image_cache.clear();
+        self.target_project_revision = self.target_project_revision.wrapping_add(1);
+        self.live_auto_fitted = false;
         self.ui_dirty = true;
         self.render_dirty = true;
         if self.texture_lightbox_open {
@@ -436,6 +550,22 @@ impl CharacterPreviewState {
     pub(crate) fn mark_render_dirty(&mut self) {
         self.ui_dirty = true;
         self.render_dirty = true;
+    }
+
+    pub(crate) fn request_replay(&mut self) {
+        self.paused = false;
+        self.replay_nonce = self.replay_nonce.wrapping_add(1);
+        self.ui_dirty = true;
+    }
+
+    fn reset_live_view_state(&mut self) {
+        self.paused = false;
+        self.orbit_yaw = 0.0;
+        self.orbit_pitch = 0.0;
+        self.orbiting = false;
+        self.orbit_button = None;
+        self.live_bound_character = None;
+        self.live_auto_fitted = false;
     }
 
     fn ensure_catalog(
@@ -496,6 +626,12 @@ struct CharBackdropLabel;
 
 #[derive(Component, Default, Clone, Copy)]
 struct CharZoomLabel;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CharAnimControlsRow;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CharPlayPauseIcon;
 
 #[derive(Component, Default, Clone, Copy)]
 pub(crate) struct CharLayersScrollArea;
@@ -573,6 +709,18 @@ impl Plugin for CharacterPreviewPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<PreviewRequest>()
             .init_resource::<CharacterPreviewState>()
+            .init_resource::<CharacterPreviewTarget>()
+            .init_resource::<VideoCharacterPreviewOutput>()
+            .init_resource::<GltfCharacterPreviewOutput>()
+            .configure_sets(
+                Update,
+                (
+                    CharacterPreviewSet::SyncTarget,
+                    CharacterPreviewSet::BackendRender,
+                    CharacterPreviewSet::SyncCanvas,
+                )
+                    .chain(),
+            )
             .add_systems(
                 Update,
                 (
@@ -581,11 +729,22 @@ impl Plugin for CharacterPreviewPlugin {
                     handle_preview_shortcuts,
                     handle_preview_pan_zoom_and_scroll,
                     sync_characters_workspace_ui,
+                    sync_character_preview_target,
+                )
+                    .chain()
+                    .in_set(CharacterPreviewSet::SyncTarget),
+            )
+            .add_systems(
+                Update,
+                (
+                    sync_live_character_preview_canvas,
                     animate_character_canvas_transform,
                     sync_texture_lightbox_ui,
                 )
-                    .chain(),
-            );
+                    .chain()
+                    .in_set(CharacterPreviewSet::SyncCanvas),
+            )
+            .add_plugins((VideoCharacterPreviewPlugin, GltfCharacterPreviewPlugin));
         crate::ui::character_composer::register_character_composer(app);
     }
 }
@@ -867,6 +1026,32 @@ pub fn characters_workspace_scene() -> impl Scene {
                         flex_shrink: 0.0,
                     }
                     Children [
+                        Node {
+                            display: Display::None,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(4),
+                        }
+                        CharAnimControlsRow
+                        Children [
+                            @FeathersToolButton {
+                                @caption: bsn! {
+                                    @{icons::button_icon(Icon::Pause, 12.5)}
+                                    CharPlayPauseIcon
+                                },
+                                @variant: ButtonVariant::Plain,
+                            }
+                            Tooltip("Play / Pause Character Animation")
+                            on(on_toggle_preview_paused)
+                            --
+                            @FeathersToolButton {
+                                @caption: bsn! { @{icons::button_icon(Icon::RotateCcw, 12.5)} },
+                                @variant: ButtonVariant::Plain,
+                            }
+                            Tooltip("Replay Active Motion from Start")
+                            on(on_replay_preview_motion)
+                        ]
+                        --
                         @FeathersToolButton {
                             @caption: bsn_list! {
                                 @{icons::button_icon(Icon::LayoutGrid, 12.5)}
@@ -894,7 +1079,7 @@ pub fn characters_workspace_scene() -> impl Scene {
                             },
                             @variant: ButtonVariant::Plain,
                         }
-                        Tooltip("Reset Zoom & Pan to Fit")
+                        Tooltip("Reset View (Fit, Pan & 3D Orbit)")
                         on(on_zoom_fit)
                         --
                         @FeathersToolButton {
@@ -905,7 +1090,7 @@ pub fn characters_workspace_scene() -> impl Scene {
                         on(on_zoom_in)
                         --
                         @FeathersToolButton {
-                            @caption: bsn! { @{icons::button_icon(Icon::RotateCcw, 12.5)} },
+                            @caption: bsn! { @{icons::button_icon(Icon::RefreshCw, 12.5)} },
                             @variant: ButtonVariant::Plain,
                         }
                         Tooltip("Reload Character Assets from Disk")
@@ -1456,12 +1641,48 @@ fn on_close_lightbox(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) 
     state.lightbox_dirty = true;
 }
 
-fn on_stage_pan_press(mut press: On<PointerPress>, mut state: ResMut<CharacterPreviewState>) {
+fn on_stage_pan_press(
+    mut press: On<PointerPress>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut state: ResMut<CharacterPreviewState>,
+) {
+    let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    if state.active_actor_kind == ActorKind::Gltf
+        && (press.button == PointerButton::Secondary
+            || (press.button == PointerButton::Primary && shift_held))
+    {
+        state.orbiting = true;
+        state.orbit_button = Some(press.button);
+        state.panning = false;
+        press.propagate(false);
+        return;
+    }
     if press.button != PointerButton::Primary {
         return;
     }
     state.panning = true;
+    state.orbiting = false;
+    state.orbit_button = None;
     press.propagate(false);
+}
+
+fn on_toggle_preview_paused(
+    _: On<Activate>,
+    mut state: ResMut<CharacterPreviewState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    state.paused = !state.paused;
+    state.ui_dirty = true;
+    redraw.write(RequestRedraw);
+}
+
+fn on_replay_preview_motion(
+    _: On<Activate>,
+    mut state: ResMut<CharacterPreviewState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    state.request_replay();
+    redraw.write(RequestRedraw);
 }
 
 fn on_cycle_backdrop(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
@@ -1550,6 +1771,10 @@ fn on_zoom_fit(_: On<Activate>, mut state: ResMut<CharacterPreviewState>) {
     state.pending_fit_on_settle = true;
     state.target_zoom = 1.0;
     state.target_pan = Vec2::ZERO;
+    state.orbit_yaw = 0.0;
+    state.orbit_pitch = 0.0;
+    state.orbiting = false;
+    state.orbit_button = None;
     state.canvas_transform_dirty = true;
 }
 
@@ -1742,6 +1967,7 @@ fn handle_character_preview_file_dialog_results(
             state.selected_motion = None;
             state.auto_pose_checked_for = None;
             state.selected_pose_category = "All".to_string();
+            state.reset_live_view_state();
         }
     }
 }
@@ -1767,6 +1993,7 @@ fn on_select_character_press(
             state.pending_fit_on_settle = false;
             state.zoom = 1.0;
             state.target_zoom = 1.0;
+            state.reset_live_view_state();
             state.canvas_transform_dirty = true;
             state.ui_dirty = true;
             state.render_dirty = true;
@@ -1778,6 +2005,7 @@ fn on_select_character_press(
 fn on_select_motion_press(
     mut press: On<PointerPress>,
     chips: Query<&SelectMotionChip>,
+    composer: Res<CharacterComposerState>,
     mut state: ResMut<CharacterPreviewState>,
 ) {
     if press.button != PointerButton::Primary {
@@ -1785,9 +2013,22 @@ fn on_select_motion_press(
     }
     if let Ok(chip) = chips.get(press.event_target()) {
         if state.selected_motion.as_deref() == Some(chip.0.as_str()) {
-            state.selected_motion = None;
+            let active_doc = if composer.loaded_char_id == state.selected_character {
+                composer.doc.as_ref().or(state.active_actor_doc.as_ref())
+            } else {
+                state.active_actor_doc.as_ref()
+            };
+            let is_one_shot = active_doc
+                .and_then(|d| d.motions.get(&chip.0))
+                .is_some_and(|m| !m.looped);
+            if is_one_shot {
+                state.request_replay();
+            } else {
+                state.selected_motion = None;
+            }
         } else {
             state.selected_motion = Some(chip.0.clone());
+            state.paused = false;
         }
         state.ui_dirty = true;
         state.render_dirty = true;
@@ -2019,6 +2260,7 @@ fn consume_preview_requests(
                 state.pending_fit_on_settle = false;
                 state.zoom = 1.0;
                 state.target_zoom = 1.0;
+                state.reset_live_view_state();
                 state.canvas_transform_dirty = true;
                 state.ui_dirty = true;
                 state.render_dirty = true;
@@ -2120,6 +2362,7 @@ struct CharPreviewScrollQueries<'w, 's> {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn handle_preview_pan_zoom_and_scroll(
+    view_mode: Res<AppViewMode>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     multi_window: Res<MultiWindowManager>,
     panel_win: PanelWindowQuery,
@@ -2138,13 +2381,46 @@ fn handle_preview_pan_zoom_and_scroll(
         mouse_delta += ev.delta;
     }
 
-    let chars_active = *workspace_tab == WorkbenchWorkspaceTab::Characters
-        || multi_window.is_detached(DetachablePanel::Characters);
-    if !chars_active || !mouse_buttons.pressed(MouseButton::Left)
-    {
+    let chars_active = is_characters_preview_active(&view_mode, &workspace_tab, &multi_window);
+    let orbit_button_held = match state.orbit_button {
+        Some(PointerButton::Secondary) => mouse_buttons.pressed(MouseButton::Right),
+        Some(PointerButton::Primary) => mouse_buttons.pressed(MouseButton::Left),
+        _ => false,
+    };
+    if !chars_active || state.active_actor_kind != ActorKind::Gltf || !orbit_button_held {
+        if state.orbiting {
+            state.orbiting = false;
+            state.orbit_button = None;
+            if let Ok((_, _, _, mut cursor)) = q_stage.single_mut() {
+                *cursor = EntityCursor::System(SystemCursorIcon::Grab);
+            }
+        }
+    } else if state.orbiting {
+        if let Ok((_, _, _, mut cursor)) = q_stage.single_mut() {
+            *cursor = EntityCursor::System(SystemCursorIcon::Move);
+        }
+        if mouse_delta != Vec2::ZERO {
+            let mut yaw = state.orbit_yaw - mouse_delta.x * ORBIT_SENSITIVITY;
+            while yaw > std::f32::consts::PI {
+                yaw -= std::f32::consts::TAU;
+            }
+            while yaw < -std::f32::consts::PI {
+                yaw += std::f32::consts::TAU;
+            }
+            state.orbit_yaw = yaw;
+            state.orbit_pitch = (state.orbit_pitch + mouse_delta.y * ORBIT_SENSITIVITY)
+                .clamp(-MAX_ORBIT_PITCH, MAX_ORBIT_PITCH);
+            state.canvas_transform_dirty = true;
+            redraw.write(RequestRedraw);
+        }
+    }
+
+    if !chars_active || state.orbiting || !mouse_buttons.pressed(MouseButton::Left) {
         if state.panning {
             state.panning = false;
-            if let Ok((_, _, _, mut cursor)) = q_stage.single_mut() {
+            if !state.orbiting
+                && let Ok((_, _, _, mut cursor)) = q_stage.single_mut()
+            {
                 *cursor = EntityCursor::System(SystemCursorIcon::Grab);
             }
         }
@@ -2442,10 +2718,116 @@ struct CharWorkspaceLabels<'w, 's> {
     >,
 }
 
+fn is_characters_preview_active(
+    view_mode: &AppViewMode,
+    workspace_tab: &WorkbenchWorkspaceTab,
+    multi_window: &MultiWindowManager,
+) -> bool {
+    *view_mode == AppViewMode::Workbench
+        && (*workspace_tab == WorkbenchWorkspaceTab::Characters
+            || multi_window.is_detached(DetachablePanel::Characters))
+}
+
+fn measure_stage_viewport(
+    q_stage_computed: &Query<&ComputedNode, With<CharStageViewport>>,
+) -> (Vec2, Vec2) {
+    let stage_outer = q_stage_computed
+        .single()
+        .ok()
+        .and_then(|c| {
+            let inv = c.inverse_scale_factor();
+            let sz = c.size() * if inv.is_finite() && inv > 0.0 { inv } else { 1.0 };
+            (sz.x.is_finite() && sz.y.is_finite() && sz.x > 32.0 && sz.y > 32.0).then_some(sz)
+        })
+        .unwrap_or(Vec2::new(648.0, 648.0));
+    let stage_size = (stage_outer - Vec2::splat(28.0)).max(Vec2::splat(160.0));
+    (stage_outer, stage_size)
+}
+
+fn format_zoom_reset_label(state: &CharacterPreviewState) -> String {
+    let has_orbit = state.active_actor_kind == ActorKind::Gltf
+        && (state.orbit_yaw.abs() > 0.01 || state.orbit_pitch.abs() > 0.01);
+    if state.fit_to_stage && state.pan.length() < 0.5 {
+        if has_orbit {
+            "Reset".to_string()
+        } else {
+            "Fit".to_string()
+        }
+    } else {
+        format!("{}%", (state.zoom * 100.0).round() as i32)
+    }
+}
+
+fn resolve_live_preview_doc(
+    state: &CharacterPreviewState,
+    composer: &CharacterComposerState,
+) -> Option<CharacterDocument> {
+    let char_id = state.selected_character.as_deref()?;
+    let mut doc = if composer.loaded_char_id.as_deref() == Some(char_id) {
+        composer
+            .doc
+            .clone()
+            .or_else(|| state.active_actor_doc.clone())
+    } else {
+        state.active_actor_doc.clone()
+    }?;
+
+    // Overlay live unsaved 3D camera edits while typing in the Composer before clicking Apply.
+    if doc.kind == ActorKind::Gltf
+        && composer.loaded_char_id.as_deref() == Some(char_id)
+        && composer.right_mode == CharRightMode::Composer
+    {
+        if let Ok(v) = composer.gltf_cam_dist.trim().parse::<f32>()
+            && v.is_finite()
+        {
+            doc.gltf.camera.distance = v.clamp(0.1, 100.0);
+        }
+        if let Ok(v) = composer.gltf_cam_fov.trim().parse::<f32>()
+            && v.is_finite()
+        {
+            doc.gltf.camera.fov_deg = v.clamp(5.0, 120.0);
+        }
+        if let Ok(v) = composer.gltf_cam_look_x.trim().parse::<f32>()
+            && v.is_finite()
+        {
+            doc.gltf.camera.look_at[0] = v.clamp(-100.0, 100.0);
+        }
+        if let Ok(v) = composer.gltf_cam_look_y.trim().parse::<f32>()
+            && v.is_finite()
+        {
+            doc.gltf.camera.look_at[1] = v.clamp(-100.0, 100.0);
+        }
+        if let Ok(v) = composer.gltf_cam_look_z.trim().parse::<f32>()
+            && v.is_finite()
+        {
+            doc.gltf.camera.look_at[2] = v.clamp(-100.0, 100.0);
+        }
+        if let Ok(v) = composer.gltf_cam_off_x.trim().parse::<f32>()
+            && v.is_finite()
+        {
+            doc.gltf.camera.offset[0] = v.clamp(-2000.0, 2000.0);
+        }
+        if let Ok(v) = composer.gltf_cam_off_y.trim().parse::<f32>()
+            && v.is_finite()
+        {
+            doc.gltf.camera.offset[1] = v.clamp(-2000.0, 2000.0);
+        }
+        if let Ok(v) = composer.gltf_cam_light.trim().parse::<f32>()
+            && v.is_finite()
+        {
+            doc.gltf.camera.light_intensity = v.clamp(0.0, 20.0);
+        }
+    }
+    Some(doc)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_characters_workspace_ui(
+    view_mode: Res<AppViewMode>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     multi_window: Res<MultiWindowManager>,
     project: Res<EditorProject>,
+    composer: Res<CharacterComposerState>,
     mut state: ResMut<CharacterPreviewState>,
     mut images: ResMut<Assets<Image>>,
     q_stage_computed: Query<&ComputedNode, With<CharStageViewport>>,
@@ -2479,28 +2861,41 @@ fn sync_characters_workspace_ui(
         }
     }
 
-    if state.last_project_revision != project.revision {
-        let root_changed = state.catalog_root.as_deref() != Some(project.root.as_path());
+    let root_changed = state.last_target_root.as_deref() != Some(project.root.as_path());
+    if root_changed {
+        state.last_target_root = Some(project.root.clone());
         state.last_project_revision = project.revision;
-        if root_changed {
-            state.invalidate_catalog();
-            state.selected_character = None;
-            state.selected_poses.clear();
-            state.selected_motion = None;
-            state.selected_texture = None;
-            state.texture_lightbox_open = false;
-        } else {
-            state.catalog = None;
-            state.ui_dirty = true;
-            state.render_dirty = true;
+        state.invalidate_catalog();
+        state.selected_character = None;
+        state.selected_poses.clear();
+        state.selected_motion = None;
+        state.selected_texture = None;
+        state.texture_lightbox_open = false;
+        state.active_actor_doc = None;
+        state.active_actor_kind = ActorKind::Layered2d;
+        state.active_display_name = None;
+        state.reset_live_view_state();
+        if let Some(old) = state.composite_handle.take() {
+            images.remove(&old);
         }
+        state.composite_size = UVec2::ZERO;
+        state.composite_source_size = UVec2::ZERO;
+        state.composite_layer_count = 0;
+        state.canvas_size = UVec2::ZERO;
+        state.canvas_has_image = false;
+    } else if state.last_project_revision != project.revision {
+        state.last_project_revision = project.revision;
+        state.catalog = None;
+        state.ui_dirty = true;
+        state.render_dirty = true;
     }
 
-    let chars_active = *workspace_tab == WorkbenchWorkspaceTab::Characters
-        || multi_window.is_detached(DetachablePanel::Characters);
-    if (workspace_tab.is_changed() || multi_window.is_changed()) && chars_active {
+    let chars_active = is_characters_preview_active(&view_mode, &workspace_tab, &multi_window);
+    if (view_mode.is_changed() || workspace_tab.is_changed() || multi_window.is_changed())
+        && chars_active
+    {
         state.ui_dirty = true;
-        if state.composite_handle.is_none() {
+        if state.active_actor_kind == ActorKind::Layered2d && state.composite_handle.is_none() {
             state.render_dirty = true;
         }
     }
@@ -2510,19 +2905,11 @@ fn sync_characters_workspace_ui(
     }
 
     // Track stage viewport resizes so Fit mode always scales crisply to fill the window.
-    let stage_outer = q_stage_computed
-        .single()
-        .ok()
-        .and_then(|c| {
-            let inv = c.inverse_scale_factor();
-            let sz = c.size() * if inv.is_finite() && inv > 0.0 { inv } else { 1.0 };
-            (sz.x.is_finite() && sz.y.is_finite() && sz.x > 32.0 && sz.y > 32.0).then_some(sz)
-        })
-        .unwrap_or(Vec2::new(648.0, 648.0));
-    let stage_size = (stage_outer - Vec2::splat(28.0)).max(Vec2::splat(160.0));
+    let (stage_outer, stage_size) = measure_stage_viewport(&q_stage_computed);
     if (stage_size - state.last_stage_size).length_squared() > 4.0 {
         state.last_stage_size = stage_size;
         state.ui_dirty = true;
+        state.canvas_transform_dirty = true;
     }
 
     if !state.ui_dirty && !state.render_dirty {
@@ -2535,6 +2922,7 @@ fn sync_characters_workspace_ui(
         && let Some(first) = project.assets.engine_catalog.characters.first()
     {
         state.selected_character = Some(first.id.clone());
+        state.reset_live_view_state();
         state.render_dirty = true;
     }
 
@@ -2561,6 +2949,15 @@ fn sync_characters_workspace_ui(
                     .unwrap_or(ActorKind::Layered2d);
 
                 if active_actor_kind != ActorKind::Layered2d {
+                    // Release any previous Layered2d CPU composite image; live Video/Gltf render
+                    // targets are owned exclusively by their respective preview plugins.
+                    if let Some(old) = state.composite_handle.take() {
+                        images.remove(&old);
+                    }
+                    state.composite_size = UVec2::ZERO;
+                    state.composite_source_size = UVec2::ZERO;
+                    state.composite_layer_count = 0;
+
                     active_display_name = project
                         .assets
                         .engine_catalog
@@ -2569,10 +2966,19 @@ fn sync_characters_workspace_ui(
                         .find(|c| c.id == char_id)
                         .map(|c| c.display_name.clone())
                         .or_else(|| Some(char_id.clone()));
-                    if let Some(rel) = CharacterDocument::find_character_file(&project.root, &char_id)
-                        && let Ok(text) = std::fs::read_to_string(project.root.join(&rel))
-                        && let Ok(doc) = CharacterDocument::parse(&text)
+
+                    let loaded_doc = if composer.loaded_char_id.as_deref() == Some(char_id.as_str())
+                        && composer.doc.is_some()
                     {
+                        composer.doc.clone()
+                    } else {
+                        CharacterDocument::find_character_file(&project.root, &char_id)
+                            .and_then(|rel| std::fs::read_to_string(project.root.join(&rel)).ok())
+                            .and_then(|text| CharacterDocument::parse(&text).ok())
+                    };
+
+                    if let Some(doc) = loaded_doc {
+                        active_actor_kind = doc.kind;
                         let pose_names = doc.public_pose_names();
                         if !pose_names.is_empty() {
                             active_pose_groups.push(CharacterPoseGroup {
@@ -2620,21 +3026,7 @@ fn sync_characters_workspace_ui(
                                     doc.transitions.len()
                                 )
                             });
-                            if state.render_dirty {
-                                let (img, src_size) = render_video_actor_preview_image(
-                                    active_video_info.as_ref(),
-                                    backdrop,
-                                );
-                                let out_size = img.size();
-                                let handle = images.add(img);
-                                if let Some(old) = state.composite_handle.replace(handle) {
-                                    images.remove(&old);
-                                }
-                                state.composite_size = out_size;
-                                state.composite_source_size = src_size;
-                                state.composite_layer_count = 0;
-                                state.status_message = None;
-                            }
+                            state.status_message = None;
                         } else if doc.kind == ActorKind::Gltf {
                             if !doc.gltf.model.trim().is_empty() {
                                 let model_path = project.root.join(doc.gltf.model.trim());
@@ -2651,19 +3043,7 @@ fn sync_characters_workspace_ui(
                                 doc.gltf.camera.resolution[0],
                                 doc.gltf.camera.resolution[1]
                             ));
-                            if state.render_dirty {
-                                let (img, src_size) =
-                                    render_gltf_actor_preview_image(&doc, backdrop);
-                                let out_size = img.size();
-                                let handle = images.add(img);
-                                if let Some(old) = state.composite_handle.replace(handle) {
-                                    images.remove(&old);
-                                }
-                                state.composite_size = out_size;
-                                state.composite_source_size = src_size;
-                                state.composite_layer_count = 0;
-                                state.status_message = None;
-                            }
+                            state.status_message = None;
                         }
                         active_actor_doc = Some(doc);
                     } else {
@@ -2750,8 +3130,18 @@ fn sync_characters_workspace_ui(
     } else {
         state.status_message =
             Some("No characters found in project. Click + New to compose a character or + Import to add a .char.hson bundle.".into());
-        state.composite_handle = None;
+        if let Some(old) = state.composite_handle.take() {
+            images.remove(&old);
+        }
+        state.composite_size = UVec2::ZERO;
+        state.composite_source_size = UVec2::ZERO;
+        state.composite_layer_count = 0;
+        state.canvas_size = UVec2::ZERO;
+        state.canvas_has_image = false;
     }
+    state.active_actor_kind = active_actor_kind;
+    state.active_actor_doc = active_actor_doc.clone();
+    state.active_display_name = active_display_name.clone();
     state.render_dirty = false;
 
     // Generate live HKS fluent chain
@@ -2769,45 +3159,63 @@ fn sync_characters_workspace_ui(
         None => "// No character selected".to_string(),
     };
 
-    // Update Canvas ImageNode
-    if let Ok((mut img_node, mut img_style)) = q_img.single_mut() {
-        if let Some(handle) = state.composite_handle.clone()
-            && state.composite_size.x > 0
-            && state.composite_size.y > 0
-            && state.status_message.is_none()
-        {
-            let (disp_w, disp_h) = compute_display_dimensions(
-                state.composite_size,
-                stage_size,
-                state.fit_to_stage,
-                state.zoom,
-            );
-            let disp_w = if disp_w.is_finite() { disp_w.max(1.0) } else { 1.0 };
-            let disp_h = if disp_h.is_finite() { disp_h.max(1.0) } else { 1.0 };
-            let left = ((stage_outer.x - disp_w) * 0.5 + state.pan.x).round();
-            let top = ((stage_outer.y - disp_h) * 0.5 + state.pan.y).round();
-            img_node.image = handle;
-            img_style.display = Display::Flex;
-            img_style.position_type = PositionType::Absolute;
-            img_style.width = px(disp_w);
-            img_style.height = px(disp_h);
-            img_style.left = px(left);
-            img_style.top = px(top);
-        } else {
+    // Update Canvas ImageNode (Layered2d CPU composite path; live Video/Gltf binding happens in
+    // `sync_live_character_preview_canvas` after `CharacterPreviewSet::BackendRender`).
+    if active_actor_kind == ActorKind::Layered2d || state.selected_character.is_none() {
+        state.live_bound_character = None;
+        state.live_auto_fitted = false;
+        if let Ok((mut img_node, mut img_style)) = q_img.single_mut() {
+            if let Some(handle) = state.composite_handle.clone()
+                && state.composite_size.x > 0
+                && state.composite_size.y > 0
+                && state.status_message.is_none()
+            {
+                let (disp_w, disp_h) = compute_display_dimensions(
+                    state.composite_size,
+                    stage_size,
+                    state.fit_to_stage,
+                    state.zoom,
+                );
+                let disp_w = if disp_w.is_finite() { disp_w.max(1.0) } else { 1.0 };
+                let disp_h = if disp_h.is_finite() { disp_h.max(1.0) } else { 1.0 };
+                let left = ((stage_outer.x - disp_w) * 0.5 + state.pan.x).round();
+                let top = ((stage_outer.y - disp_h) * 0.5 + state.pan.y).round();
+                img_node.image = handle;
+                img_style.display = Display::Flex;
+                img_style.position_type = PositionType::Absolute;
+                img_style.width = px(disp_w);
+                img_style.height = px(disp_h);
+                img_style.left = px(left);
+                img_style.top = px(top);
+                state.canvas_size = state.composite_size;
+                state.canvas_has_image = true;
+            } else {
+                img_style.display = Display::None;
+                state.canvas_size = UVec2::ZERO;
+                state.canvas_has_image = false;
+            }
+        }
+
+        if let Ok((mut empty_txt, mut empty_style)) = q_empty.single_mut() {
+            if let Some(msg) = state.status_message.as_ref() {
+                empty_txt.0 = msg.clone();
+                empty_style.display = Display::Flex;
+            } else if state.composite_handle.is_none() {
+                empty_txt.0 = "Select a character from the roster to preview.".to_string();
+                empty_style.display = Display::Flex;
+            } else {
+                empty_style.display = Display::None;
+            }
+        }
+    } else if state.live_bound_character != state.selected_character {
+        // Switching to a different Video/Gltf character: immediately hide any previous texture
+        // so we never flash a stale frame before the backend publishes the new character's target.
+        if let Ok((_, mut img_style)) = q_img.single_mut() {
             img_style.display = Display::None;
         }
-    }
-
-    if let Ok((mut empty_txt, mut empty_style)) = q_empty.single_mut() {
-        if let Some(msg) = state.status_message.as_ref() {
-            empty_txt.0 = msg.clone();
-            empty_style.display = Display::Flex;
-        } else if state.composite_handle.is_none() {
-            empty_txt.0 = "Select a character from the roster to preview.".to_string();
-            empty_style.display = Display::Flex;
-        } else {
-            empty_style.display = Display::None;
-        }
+        state.canvas_has_image = false;
+        state.canvas_size = UVec2::ZERO;
+        state.live_auto_fitted = false;
     }
 
     if let Ok(mut meta_txt) = labels.meta.single_mut() {
@@ -2836,11 +3244,7 @@ fn sync_characters_workspace_ui(
     }
 
     if let Ok(mut zoom_txt) = labels.zoom.single_mut() {
-        zoom_txt.0 = if state.fit_to_stage && state.pan == Vec2::ZERO {
-            "Fit".to_string()
-        } else {
-            format!("{}%", (state.zoom * 100.0).round() as i32)
-        };
+        zoom_txt.0 = format_zoom_reset_label(&state);
     }
 
     if let Ok(mut hdr) = labels.layers_hdr.single_mut() {
@@ -2924,13 +3328,336 @@ fn sync_characters_workspace_ui(
     }
 
     state.ui_dirty = false;
-    state.canvas_transform_dirty = false;
+    if active_actor_kind == ActorKind::Layered2d {
+        state.canvas_transform_dirty = false;
+    }
+}
+
+/// Publishes the live [`CharacterPreviewTarget`] snapshot every frame so Video and 3D glTF
+/// preview backends react immediately to tab visibility, project switches, selection, playback
+/// controls, 3D orbit drags, and live Composer edits.
+#[allow(clippy::too_many_arguments)]
+fn sync_character_preview_target(
+    view_mode: Res<AppViewMode>,
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    multi_window: Res<MultiWindowManager>,
+    project: Res<EditorProject>,
+    composer: Res<CharacterComposerState>,
+    state: Res<CharacterPreviewState>,
+    mut target: ResMut<CharacterPreviewTarget>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let active = is_characters_preview_active(&view_mode, &workspace_tab, &multi_window);
+    let doc = if active {
+        resolve_live_preview_doc(&state, &composer)
+    } else {
+        None
+    };
+    let kind = doc
+        .as_ref()
+        .map(|d| d.kind)
+        .unwrap_or(state.active_actor_kind);
+
+    let next = CharacterPreviewTarget {
+        active,
+        project_root: project.root.clone(),
+        project_revision: state.target_project_revision,
+        character_id: if active {
+            state.selected_character.clone()
+        } else {
+            None
+        },
+        kind: if active { kind } else { ActorKind::Layered2d },
+        doc,
+        selected_poses: if active {
+            state.selected_poses.clone()
+        } else {
+            Vec::new()
+        },
+        selected_motion: if active {
+            state.selected_motion.clone()
+        } else {
+            None
+        },
+        backdrop: state.backdrop,
+        paused: state.paused,
+        replay_nonce: state.replay_nonce,
+        orbit_yaw: state.orbit_yaw,
+        orbit_pitch: state.orbit_pitch,
+    };
+
+    if *target != next {
+        *target = next;
+        if active {
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+/// Binds live [`VideoCharacterPreviewOutput`] / [`GltfCharacterPreviewOutput`] GPU render-target
+/// handles onto `CharCanvasImage` and updates toolbar playback controls without ever removing
+/// backend-owned textures from `Assets<Image>`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_live_character_preview_canvas(
+    view_mode: Res<AppViewMode>,
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    multi_window: Res<MultiWindowManager>,
+    target: Res<CharacterPreviewTarget>,
+    video_output: Res<VideoCharacterPreviewOutput>,
+    gltf_output: Res<GltfCharacterPreviewOutput>,
+    mut state: ResMut<CharacterPreviewState>,
+    q_stage_computed: Query<&ComputedNode, With<CharStageViewport>>,
+    mut q_img: Query<
+        (&mut ImageNode, &mut Node),
+        (
+            With<CharCanvasImage>,
+            Without<CharEmptyLabel>,
+            Without<CharAnimControlsRow>,
+        ),
+    >,
+    mut q_empty: Query<
+        (&mut Text, &mut Node),
+        (
+            With<CharEmptyLabel>,
+            Without<CharCanvasImage>,
+            Without<CharAnimControlsRow>,
+            Without<CharMetaLabel>,
+            Without<CharPlayPauseIcon>,
+        ),
+    >,
+    mut q_meta: Query<
+        &mut Text,
+        (
+            With<CharMetaLabel>,
+            Without<CharEmptyLabel>,
+            Without<CharPlayPauseIcon>,
+        ),
+    >,
+    mut q_anim_row: Query<
+        &mut Node,
+        (
+            With<CharAnimControlsRow>,
+            Without<CharCanvasImage>,
+            Without<CharEmptyLabel>,
+        ),
+    >,
+    mut q_play_icon: Query<
+        &mut Text,
+        (
+            With<CharPlayPauseIcon>,
+            Without<CharEmptyLabel>,
+            Without<CharMetaLabel>,
+        ),
+    >,
+) {
+    let chars_active = is_characters_preview_active(&view_mode, &workspace_tab, &multi_window);
+    if !chars_active {
+        return;
+    }
+
+    let is_animated = target.character_id.is_some()
+        && matches!(target.kind, ActorKind::Video | ActorKind::Gltf);
+    if let Ok(mut row_style) = q_anim_row.single_mut() {
+        let desired = if is_animated {
+            Display::Flex
+        } else {
+            Display::None
+        };
+        if row_style.display != desired {
+            row_style.display = desired;
+        }
+    }
+    if is_animated && let Ok(mut icon_txt) = q_play_icon.single_mut() {
+        let desired = String::from(if state.paused {
+            Icon::Play.unicode()
+        } else {
+            Icon::Pause.unicode()
+        });
+        if icon_txt.0 != desired {
+            icon_txt.0 = desired;
+        }
+    }
+
+    if !is_animated {
+        return;
+    }
+
+    let name = state
+        .active_display_name
+        .as_deref()
+        .or(target.character_id.as_deref())
+        .unwrap_or("character");
+
+    let (live_handle, live_size, meta_label, fallback_text) = match target.kind {
+        ActorKind::Video => {
+            let ready_handle = if video_output.size.x > 0 && video_output.size.y > 0 {
+                video_output.handle.clone()
+            } else {
+                None
+            };
+            let disp = if video_output.source_size.x > 0 && video_output.source_size.y > 0 {
+                video_output.source_size
+            } else {
+                video_output.size
+            };
+            let meta = if let Some(ref st) = video_output.status {
+                format!("{name} · Video · {}", truncate_chars(st, 42))
+            } else if disp.x > 0 && disp.y > 0 {
+                let play_state = if target.paused {
+                    "Paused"
+                } else if video_output.playing {
+                    "Playing"
+                } else {
+                    "Stopped"
+                };
+                if let Some(ref motion) = target.selected_motion {
+                    format!(
+                        "{name} · Video · {}×{} · {motion} · {play_state}",
+                        disp.x, disp.y
+                    )
+                } else {
+                    format!("{name} · Video · {}×{} · {play_state}", disp.x, disp.y)
+                }
+            } else {
+                format!("{name} · Video")
+            };
+            let fallback = video_output
+                .status
+                .clone()
+                .or_else(|| state.status_message.clone())
+                .unwrap_or_else(|| "Loading video preview...".to_string());
+            (ready_handle, video_output.size, meta, fallback)
+        }
+        ActorKind::Gltf => {
+            let ready_handle =
+                if !gltf_output.loading && gltf_output.size.x > 0 && gltf_output.size.y > 0 {
+                    gltf_output.handle.clone()
+                } else {
+                    None
+                };
+            let disp = if gltf_output.source_size.x > 0 && gltf_output.source_size.y > 0 {
+                gltf_output.source_size
+            } else {
+                gltf_output.size
+            };
+            let meta = if let Some(ref st) = gltf_output.status {
+                format!("{name} · 3D glTF · {}", truncate_chars(st, 42))
+            } else if let Some(ref doc) = target.doc {
+                let cam = &doc.gltf.camera;
+                let pause_suffix = if target.paused { " · Paused" } else { "" };
+                if disp.x > 0 && disp.y > 0 {
+                    format!(
+                        "{name} · 3D glTF · {}×{} · dist={:.2} fov={:.0}°{pause_suffix}",
+                        disp.x, disp.y, cam.distance, cam.fov_deg
+                    )
+                } else {
+                    format!(
+                        "{name} · 3D glTF · dist={:.2} fov={:.0}°{pause_suffix}",
+                        cam.distance, cam.fov_deg
+                    )
+                }
+            } else {
+                format!("{name} · 3D glTF")
+            };
+            let fallback = gltf_output
+                .status
+                .clone()
+                .or_else(|| {
+                    gltf_output
+                        .loading
+                        .then(|| "Loading 3D glTF model...".to_string())
+                })
+                .or_else(|| state.status_message.clone())
+                .unwrap_or_else(|| "Loading 3D glTF preview...".to_string());
+            (ready_handle, gltf_output.size, meta, fallback)
+        }
+        ActorKind::Layered2d => return,
+    };
+
+    if let Some(handle) = live_handle {
+        let char_changed = state.live_bound_character != target.character_id;
+        let size_changed = state.canvas_size != live_size;
+        let needs_layout = !state.live_auto_fitted
+            || char_changed
+            || (size_changed && state.fit_to_stage)
+            || state.canvas_transform_dirty;
+
+        state.canvas_size = live_size;
+        state.canvas_has_image = true;
+        state.live_bound_character = target.character_id.clone();
+
+        if let Ok((mut img_node, mut img_style)) = q_img.single_mut() {
+            if img_node.image != handle {
+                img_node.image = handle;
+            }
+            if img_style.display != Display::Flex {
+                img_style.display = Display::Flex;
+            }
+            if needs_layout {
+                let (stage_outer, stage_size) = measure_stage_viewport(&q_stage_computed);
+                let (disp_w, disp_h) = compute_display_dimensions(
+                    live_size,
+                    stage_size,
+                    state.fit_to_stage,
+                    state.zoom,
+                );
+                let disp_w = if disp_w.is_finite() {
+                    disp_w.max(1.0)
+                } else {
+                    1.0
+                };
+                let disp_h = if disp_h.is_finite() {
+                    disp_h.max(1.0)
+                } else {
+                    1.0
+                };
+                let left = ((stage_outer.x - disp_w) * 0.5 + state.pan.x).round();
+                let top = ((stage_outer.y - disp_h) * 0.5 + state.pan.y).round();
+                img_style.position_type = PositionType::Absolute;
+                img_style.width = px(disp_w);
+                img_style.height = px(disp_h);
+                img_style.left = px(left);
+                img_style.top = px(top);
+                state.live_auto_fitted = true;
+            }
+        }
+        if let Ok((_, mut empty_style)) = q_empty.single_mut()
+            && empty_style.display != Display::None
+        {
+            empty_style.display = Display::None;
+        }
+    } else {
+        state.canvas_has_image = false;
+        state.canvas_size = UVec2::ZERO;
+        state.live_auto_fitted = false;
+        if let Ok((_, mut img_style)) = q_img.single_mut()
+            && img_style.display != Display::None
+        {
+            img_style.display = Display::None;
+        }
+        if let Ok((mut empty_txt, mut empty_style)) = q_empty.single_mut() {
+            if empty_txt.0 != fallback_text {
+                empty_txt.0 = fallback_text;
+            }
+            if empty_style.display != Display::Flex {
+                empty_style.display = Display::Flex;
+            }
+        }
+    }
+
+    if let Ok(mut meta_txt) = q_meta.single_mut()
+        && meta_txt.0 != meta_label
+    {
+        meta_txt.0 = meta_label;
+    }
 }
 
 /// Smoothly animates Character Preview `zoom` and `pan` toward their targets at 60/120fps
 /// without rebuilding the roster/pose/layers DOM trees, keeping the point under the cursor locked.
+#[allow(clippy::too_many_arguments)]
 fn animate_character_canvas_transform(
     time: Res<Time>,
+    view_mode: Res<AppViewMode>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     multi_window: Res<MultiWindowManager>,
     mut state: ResMut<CharacterPreviewState>,
@@ -2939,8 +3666,7 @@ fn animate_character_canvas_transform(
     mut q_zoom_lbl: Query<&mut Text, With<CharZoomLabel>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let chars_active = *workspace_tab == WorkbenchWorkspaceTab::Characters
-        || multi_window.is_detached(DetachablePanel::Characters);
+    let chars_active = is_characters_preview_active(&view_mode, &workspace_tab, &multi_window);
     if !chars_active {
         return;
     }
@@ -2968,28 +3694,15 @@ fn animate_character_canvas_transform(
     }
     state.canvas_transform_dirty = false;
 
-    let stage_outer = q_stage_computed
-        .single()
-        .ok()
-        .map(|c| {
-            let s = c.size() * c.inverse_scale_factor();
-            if s.x > 40.0 && s.y > 40.0 {
-                s
-            } else {
-                Vec2::new(620.0, 620.0)
-            }
-        })
-        .unwrap_or(Vec2::new(620.0, 620.0));
-    let stage_size = (stage_outer - Vec2::splat(24.0)).max(Vec2::splat(120.0));
+    let (stage_outer, stage_size) = measure_stage_viewport(&q_stage_computed);
 
     if let Ok(mut img_style) = q_img.single_mut()
-        && state.composite_handle.is_some()
-        && state.composite_size.x > 0
-        && state.composite_size.y > 0
-        && state.status_message.is_none()
+        && state.canvas_has_image
+        && state.canvas_size.x > 0
+        && state.canvas_size.y > 0
     {
         let (disp_w, disp_h) = compute_display_dimensions(
-            state.composite_size,
+            state.canvas_size,
             stage_size,
             state.fit_to_stage,
             state.zoom,
@@ -3006,11 +3719,7 @@ fn animate_character_canvas_transform(
     }
 
     if let Ok(mut zoom_txt) = q_zoom_lbl.single_mut() {
-        let next_label = if state.fit_to_stage && state.pan.length() < 0.5 {
-            "Fit".to_string()
-        } else {
-            format!("{}%", (state.zoom * 100.0).round() as i32)
-        };
+        let next_label = format_zoom_reset_label(&state);
         if zoom_txt.0 != next_label {
             zoom_txt.0 = next_label;
         }
@@ -4197,169 +4906,6 @@ fn rebuild_gltf_actor_summary_ui(
             &lines,
         );
     }
-}
-
-fn draw_rect_outline(
-    rgba: &mut [u8],
-    width: u32,
-    height: u32,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    color: [u8; 4],
-) {
-    let put = |buf: &mut [u8], x: i32, y: i32| {
-        if x >= 0 && y >= 0 && (x as u32) < width && (y as u32) < height {
-            let idx = ((y as u32 * width + x as u32) * 4) as usize;
-            let a = color[3] as f32 / 255.0;
-            let inv = 1.0 - a;
-            buf[idx] = (color[0] as f32 * a + buf[idx] as f32 * inv).round() as u8;
-            buf[idx + 1] = (color[1] as f32 * a + buf[idx + 1] as f32 * inv).round() as u8;
-            buf[idx + 2] = (color[2] as f32 * a + buf[idx + 2] as f32 * inv).round() as u8;
-            buf[idx + 3] = 255;
-        }
-    };
-    for x in x0..=x1 {
-        put(rgba, x, y0);
-        put(rgba, x, y1);
-    }
-    for y in y0..=y1 {
-        put(rgba, x0, y);
-        put(rgba, x1, y);
-    }
-}
-
-fn render_video_actor_preview_image(
-    info: Option<&hiraku_video::VideoStreamInfo>,
-    backdrop: PreviewBackdrop,
-) -> (Image, UVec2) {
-    let src_w = info.map(|i| i.width.max(64)).unwrap_or(512);
-    let src_h = info.map(|i| i.height.max(64)).unwrap_or(720);
-    let scale = (560.0 / src_w.max(src_h) as f32).min(1.0);
-    let out_w = ((src_w as f32 * scale).round() as u32).max(160);
-    let out_h = ((src_h as f32 * scale).round() as u32).max(160);
-    let lut = srgb_to_linear_lut();
-    let accum = vec![[0.0f32; 4]; (out_w * out_h) as usize];
-    let mut rgba = finalize_with_backdrop(&accum, out_w, out_h, backdrop, lut);
-    draw_rect_outline(
-        &mut rgba,
-        out_w,
-        out_h,
-        2,
-        2,
-        out_w as i32 - 3,
-        out_h as i32 - 3,
-        [80, 200, 240, 220],
-    );
-    // Safe-frame inner guide (10% inset)
-    let ix = (out_w as f32 * 0.1) as i32;
-    let iy = (out_h as f32 * 0.1) as i32;
-    draw_rect_outline(
-        &mut rgba,
-        out_w,
-        out_h,
-        ix,
-        iy,
-        out_w as i32 - ix,
-        out_h as i32 - iy,
-        [80, 200, 240, 96],
-    );
-    (
-        make_bevy_ui_image(rgba, UVec2::new(out_w, out_h)),
-        UVec2::new(src_w, src_h),
-    )
-}
-
-fn render_gltf_actor_preview_image(
-    doc: &CharacterDocument,
-    backdrop: PreviewBackdrop,
-) -> (Image, UVec2) {
-    let cam = &doc.gltf.camera;
-    let src_w = cam.resolution[0].clamp(64, 4096);
-    let src_h = cam.resolution[1].clamp(64, 4096);
-    let scale = (560.0 / src_w.max(src_h) as f32).min(1.0);
-    let out_w = ((src_w as f32 * scale).round() as u32).max(180);
-    let out_h = ((src_h as f32 * scale).round() as u32).max(180);
-    let lut = srgb_to_linear_lut();
-    let accum = vec![[0.0f32; 4]; (out_w * out_h) as usize];
-    let mut rgba = finalize_with_backdrop(&accum, out_w, out_h, backdrop, lut);
-
-    // Outer render-target frame
-    draw_rect_outline(
-        &mut rgba,
-        out_w,
-        out_h,
-        2,
-        2,
-        out_w as i32 - 3,
-        out_h as i32 - 3,
-        [120, 175, 255, 220],
-    );
-
-    // Project a reference 1.7m tall humanoid silhouette box using `camera.distance`, `fov_deg`, and `look_at[1]`
-    // so adjusting camera framing in the Composer updates the 3D framing guide live!
-    let half_fov_rad = (cam.fov_deg.clamp(10.0, 110.0) * 0.5).to_radians();
-    let visible_world_h = (2.0 * cam.distance.max(0.25) * half_fov_rad.tan()).max(0.2);
-    let px_per_meter = out_h as f32 / visible_world_h;
-    let center_x = out_w as f32 * 0.5 + cam.offset[0] * 0.25;
-    let y_for_world = |world_y: f32| -> i32 {
-        let dy_m = world_y - cam.look_at[1];
-        (out_h as f32 * 0.5 - dy_m * px_per_meter + cam.offset[1] * 0.25).round() as i32
-    };
-
-    // Floor horizon line (y = 0)
-    let floor_y = y_for_world(0.0);
-    draw_rect_outline(
-        &mut rgba,
-        out_w,
-        out_h,
-        12,
-        floor_y,
-        out_w as i32 - 12,
-        floor_y,
-        [140, 150, 170, 120],
-    );
-
-    // Head-to-toe reference silhouette box (width 0.55m, height 1.65m)
-    let body_half_w = (0.28 * px_per_meter).round() as i32;
-    let head_top = y_for_world(1.65);
-    let feet_bot = y_for_world(0.0);
-    draw_rect_outline(
-        &mut rgba,
-        out_w,
-        out_h,
-        center_x as i32 - body_half_w,
-        head_top,
-        center_x as i32 + body_half_w,
-        feet_bot,
-        [100, 220, 180, 190],
-    );
-
-    // Head region (1.40m .. 1.65m)
-    let head_half_w = (0.12 * px_per_meter).round() as i32;
-    let chin_y = y_for_world(1.40);
-    draw_rect_outline(
-        &mut rgba,
-        out_w,
-        out_h,
-        center_x as i32 - head_half_w,
-        head_top,
-        center_x as i32 + head_half_w,
-        chin_y,
-        [245, 200, 100, 220],
-    );
-
-    // LookAt target crosshair at viewport center
-    let cx = out_w as i32 / 2;
-    let cy = out_h as i32 / 2;
-    draw_rect_outline(&mut rgba, out_w, out_h, cx - 10, cy, cx + 10, cy, [255, 130, 130, 200]);
-    draw_rect_outline(&mut rgba, out_w, out_h, cx, cy - 10, cx, cy + 10, [255, 130, 130, 200]);
-
-    (
-        make_bevy_ui_image(rgba, UVec2::new(out_w, out_h)),
-        UVec2::new(src_w, src_h),
-    )
 }
 
 // ---------------------------------------------------------------------------

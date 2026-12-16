@@ -9,6 +9,7 @@ use crate::script::replay::{InputKind, ReplayJournal};
 use crate::{script::story::{ScriptRequestId, UiCommand, script_command_from_effect, VideoCommand, VoicePlaybackMode}, glossary::TermCatalog, audio::AudioCatalog};
 
 pub(in crate::scene) fn fail_runtime(runtime: &mut ScriptRuntimeState, pending: &mut PendingScriptCommands, title: &str, error: &str) {
+    runtime.composition = crate::scene::composition::CompositionState::Idle;
     runtime.fail(format!("{title}: {error}"));
     restore_failed_scopes(runtime, pending);
 }

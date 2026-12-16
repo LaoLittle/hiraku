@@ -655,6 +655,7 @@ fn show_gltf_character_world(
                             root,
                             &gltf_cfg.model,
                             cam_spec,
+                            gltf_cfg.shading.clone(),
                             effective_scale,
                             position,
                             focused,
