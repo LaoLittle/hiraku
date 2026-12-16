@@ -43,10 +43,8 @@ pub struct Sprite3dMaterial {
     #[sampler(2)]
     pub image: Option<Handle<Image>>,
     #[texture(4)]
-    #[sampler(5)]
     pub dissolve_image: Option<Handle<Image>>,
-    #[texture(6)]
-    #[sampler(7)]
+    #[texture(5)]
     pub clip_image: Option<Handle<Image>>,
 }
 

@@ -361,6 +361,7 @@ struct StartupScriptChip(String);
 #[derive(Component, Clone, Copy)]
 enum SettingsBoolToggle {
     KeyboardFocus,
+    RenderingHdr,
     GpNintendoConfirmEast,
     GpLeftTriggerConfirms,
     GpRightTriggerSkips,
@@ -383,6 +384,12 @@ enum SettingsBoolToggle {
     PrefSkipAfterChoice,
     PrefAutoAfterChoice,
 }
+
+#[derive(Component, Clone, Copy)]
+struct TonemappingModeChip(hiraku_engine::TonemappingMode);
+
+#[derive(Component, Clone, Copy)]
+struct DebandDitherChip(Option<bool>);
 
 #[derive(Component, Clone, Copy)]
 enum GamepadModeChip {
@@ -1284,6 +1291,111 @@ fn build_general_tab(
         commands.entity(res_sec).add_child(custom_row);
     }
     commands.entity(parent).add_child(res_sec);
+
+    // 3D Rendering (optional HDR + Tonemapping)
+    let render_sec = spawn_section_card(commands, "3D Rendering (HDR & Tonemapping)");
+    spawn_bool_toggle_row(
+        commands,
+        render_sec,
+        "hdr (16-bit float 3D pipeline)",
+        state.doc.rendering.hdr,
+        SettingsBoolToggle::RenderingHdr,
+    );
+    let tm_row = commands
+        .spawn(Node {
+            width: percent(100),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            align_items: AlignItems::Center,
+            column_gap: px(6),
+            row_gap: px(6),
+            ..default()
+        })
+        .id();
+    let tm_lbl = spawn_field_label(commands, "Tonemapping", 120.0);
+    commands.entity(tm_row).add_child(tm_lbl);
+    for (mode, label) in [
+        (hiraku_engine::TonemappingMode::None, "None"),
+        (hiraku_engine::TonemappingMode::AgX, "AgX"),
+        (hiraku_engine::TonemappingMode::TonyMcMapface, "TonyMcMapface"),
+        (hiraku_engine::TonemappingMode::AcesFitted, "ACES Fitted"),
+        (hiraku_engine::TonemappingMode::BlenderFilmic, "Blender Filmic"),
+        (hiraku_engine::TonemappingMode::Reinhard, "Reinhard"),
+        (hiraku_engine::TonemappingMode::ReinhardLuminance, "Reinhard Lum"),
+        (hiraku_engine::TonemappingMode::SomewhatBoringDisplayTransform, "SBDT"),
+    ] {
+        let active = state.doc.rendering.tonemapping == mode;
+        let lbl = label.to_string();
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(8), px(4)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                Children [
+                    Text({lbl})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .insert(TonemappingModeChip(mode))
+            .observe(on_tonemapping_chip_clicked)
+            .id();
+        commands.entity(tm_row).add_child(chip);
+    }
+    commands.entity(render_sec).add_child(tm_row);
+
+    let dither_row = commands
+        .spawn(Node {
+            width: percent(100),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            column_gap: px(6),
+            ..default()
+        })
+        .id();
+    let dither_lbl = spawn_field_label(commands, "Deband Dither", 120.0);
+    commands.entity(dither_row).add_child(dither_lbl);
+    for (value, label) in [(None, "Auto"), (Some(true), "On"), (Some(false), "Off")] {
+        let active = state.doc.rendering.deband_dither == value;
+        let lbl = label.to_string();
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(8), px(4)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                Children [
+                    Text({lbl})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .insert(DebandDitherChip(value))
+            .observe(on_deband_dither_chip_clicked)
+            .id();
+        commands.entity(dither_row).add_child(chip);
+    }
+    commands.entity(render_sec).add_child(dither_row);
+    commands.entity(parent).add_child(render_sec);
 
     // Startup script picker (any non-UI script, including nested subfolders)
     let startup_sec = spawn_section_card(commands, "Startup Script (Any Story Script or Subfolder)");
@@ -2612,6 +2724,9 @@ fn on_bool_toggle_clicked(
         SettingsBoolToggle::KeyboardFocus => {
             state.doc.keyboard_focus = !state.doc.keyboard_focus;
         }
+        SettingsBoolToggle::RenderingHdr => {
+            state.doc.rendering.hdr = !state.doc.rendering.hdr;
+        }
         SettingsBoolToggle::GpNintendoConfirmEast => {
             if let GamepadNavigationDoc::Custom(ref mut cfg) = state.doc.gamepad_navigation {
                 cfg.nintendo_confirm_east = !cfg.nintendo_confirm_east;
@@ -2705,6 +2820,36 @@ fn on_bool_toggle_clicked(
         }
     }
     state.dirty = true;
+}
+
+fn on_tonemapping_chip_clicked(
+    mut press: On<PointerPress>,
+    q_chips: Query<&TonemappingModeChip>,
+    mut state: ResMut<ProjectSettingsPanelState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(&TonemappingModeChip(mode)) = q_chips.get(press.event_target()) {
+        state.doc.rendering.tonemapping = mode;
+        state.dirty = true;
+        press.propagate(false);
+    }
+}
+
+fn on_deband_dither_chip_clicked(
+    mut press: On<PointerPress>,
+    q_chips: Query<&DebandDitherChip>,
+    mut state: ResMut<ProjectSettingsPanelState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(&DebandDitherChip(value)) = q_chips.get(press.event_target()) {
+        state.doc.rendering.deband_dither = value;
+        state.dirty = true;
+        press.propagate(false);
+    }
 }
 
 fn on_set_original_lang_clicked(

@@ -120,14 +120,14 @@ fn effective_light_intensity(intensity: f32) -> f32 {
 
 /// Offscreen rig lighting scales matching `hiraku_engine::scene::actor_gltf` 1:1.
 ///
-/// Calibrated for SDR `Tonemapping::None` (where Bevy's default `Exposure` gives
-/// `view.exposure ≈ 0.001`): Toon uses (`ambient: 220×`, `key: 2050×`, `rim: 500×`) so
-/// `radiance + ambient ≈ 0.87` at `intensity = 1.0`, while PBR uses (`280×`, `2300×`, `650×`).
-fn rig_light_scales(shading: &GltfShadingConfig) -> (f32, f32, f32) {
-    if shading.is_toon() {
-        (220.0, 2050.0, 500.0)
-    } else {
-        (280.0, 2300.0, 650.0)
+/// Uses lower flat ambient + stronger key/rim illuminance when tonemapping is active
+/// so highlights enter HDR headroom cleanly instead of compressing whites to gray.
+fn rig_light_scales(shading: &GltfShadingConfig, tonemapped: bool) -> (f32, f32, f32) {
+    match (shading.is_toon(), tonemapped) {
+        (true, true) => (135.0, 3400.0, 900.0),
+        (false, true) => (180.0, 3800.0, 1050.0),
+        (true, false) => (220.0, 2050.0, 500.0),
+        (false, false) => (280.0, 2300.0, 650.0),
     }
 }
 
@@ -913,7 +913,7 @@ impl GltfPreviewRuntime {
             let preview_layer = RenderLayers::layer(GLTF_PREVIEW_LAYER);
             let backdrop_layer = RenderLayers::layer(GLTF_BACKDROP_LAYER);
             let intensity = effective_light_intensity(camera_doc.light_intensity);
-            let (ambient_scale, key_scale, rim_scale) = rig_light_scales(shading);
+            let (ambient_scale, key_scale, rim_scale) = rig_light_scales(shading, false);
             let look_at = sanitized_look_at(camera_doc.look_at);
             let is_checker = backdrop == PreviewBackdrop::Checker;
 
@@ -1068,6 +1068,9 @@ struct TargetSyncRigQueries<'w, 's> {
             &'static mut Transform,
             &'static mut Projection,
             &'static mut AmbientLight,
+            &'static mut Tonemapping,
+            &'static mut DebandDither,
+            Has<bevy::camera::Hdr>,
         ),
         (
             With<GltfPreviewSceneCamera>,
@@ -1115,7 +1118,7 @@ fn deactivate_preview_cameras(rig: &Option<GltfPreviewRig>, queries: &mut Target
     let Some(rig) = rig else {
         return;
     };
-    if let Ok((mut cam, _, _, _)) = queries.scene_cam.get_mut(rig.scene_camera)
+    if let Ok((mut cam, ..)) = queries.scene_cam.get_mut(rig.scene_camera)
         && cam.is_active
     {
         cam.is_active = false;
@@ -1131,6 +1134,7 @@ fn deactivate_preview_cameras(rig: &Option<GltfPreviewRig>, queries: &mut Target
 fn sync_gltf_preview_target(
     mut commands: Commands,
     target: Res<CharacterPreviewTarget>,
+    rendering: Option<Res<hiraku_engine::RenderingSettings>>,
     asset_server: Option<Res<AssetServer>>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: Option<ResMut<Assets<Mesh>>>,
@@ -1311,14 +1315,50 @@ fn sync_gltf_preview_target(
         PreviewBackdrop::Dark => ClearColorConfig::Custom(BACKDROP_DARK_COLOR),
         PreviewBackdrop::Light => ClearColorConfig::Custom(BACKDROP_LIGHT_COLOR),
     };
+    let render_settings = rendering.as_deref().copied().unwrap_or_default();
+    let target_tonemapping = render_settings.bevy_tonemapping();
+    let target_dither = render_settings.bevy_deband_dither();
+    let tonemapped = !matches!(
+        render_settings.tonemapping,
+        hiraku_engine::TonemappingMode::None
+    );
     let intensity = effective_light_intensity(doc.gltf.camera.light_intensity);
-    let (ambient_scale, key_scale, rim_scale) = rig_light_scales(&doc.gltf.shading);
+    let (ambient_scale, key_scale, rim_scale) = rig_light_scales(&doc.gltf.shading, tonemapped);
     let look_at = sanitized_look_at(doc.gltf.camera.look_at);
+    // Checker backdrop shares `target_image` via a second SDR pass with `LoadOp::Load`,
+    // so only attach `Hdr` when `scene_camera` clears directly (Dark/Light backdrops);
+    // `Tonemapping` still applies in-shader in Checker mode.
+    let target_hdr = render_settings.hdr && !checker_active;
 
     if let Some(rig) = runtime.rig.as_ref() {
-        if let Ok((mut cam, mut cam_tf, mut proj, mut ambient)) =
-            rig_queries.scene_cam.get_mut(rig.scene_camera)
+        if let Ok((
+            mut cam,
+            mut cam_tf,
+            mut proj,
+            mut ambient,
+            mut current_tonemapping,
+            mut current_dither,
+            has_hdr,
+        )) = rig_queries.scene_cam.get_mut(rig.scene_camera)
         {
+            if *current_tonemapping != target_tonemapping {
+                *current_tonemapping = target_tonemapping;
+                needs_redraw = true;
+            }
+            if *current_dither != target_dither {
+                *current_dither = target_dither;
+                needs_redraw = true;
+            }
+            if has_hdr != target_hdr {
+                if target_hdr {
+                    commands.entity(rig.scene_camera).insert(bevy::camera::Hdr);
+                } else {
+                    commands
+                        .entity(rig.scene_camera)
+                        .remove::<bevy::camera::Hdr>();
+                }
+                needs_redraw = true;
+            }
             if cam.is_active != cameras_should_render {
                 cam.is_active = cameras_should_render;
                 needs_redraw = true;

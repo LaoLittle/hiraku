@@ -36,6 +36,7 @@ pub(crate) struct PresentationSettings {
     pub canvas_size: Option<[u32; 2]>,
     pub keyboard_focus: bool,
     pub gamepad_navigation: Option<crate::input::HirakuGamepadNavigation>,
+    pub rendering: settings::RenderingSettings,
 }
 
 pub(crate) const DEFAULT_ASSET_ROOT: &str = "assets";
@@ -416,7 +417,10 @@ impl HdpVfs {
     pub(crate) fn presentation_settings(&self) -> Result<PresentationSettings, VfsError> {
         match self.load_settings_file() {
             Ok(s) => Ok(PresentationSettings {
-                canvas_size: s.canvas_size, keyboard_focus: s.keyboard_focus, gamepad_navigation: s.gamepad_navigation,
+                canvas_size: s.canvas_size,
+                keyboard_focus: s.keyboard_focus,
+                gamepad_navigation: s.gamepad_navigation,
+                rendering: s.rendering,
             }),
             Err(VfsError::NotFound(_)) => Ok(PresentationSettings::default()),
             Err(error) => Err(error),

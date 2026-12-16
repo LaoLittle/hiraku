@@ -21,10 +21,8 @@ pub(crate) struct RuleTransitionMaterial {
     #[sampler(2)]
     pub from_texture: Handle<Image>,
     #[texture(3)]
-    #[sampler(4)]
     pub to_texture: Handle<Image>,
-    #[texture(5)]
-    #[sampler(6)]
+    #[texture(4)]
     pub rule_texture: Handle<Image>,
     pub progress: f32,
     pub vague: f32,

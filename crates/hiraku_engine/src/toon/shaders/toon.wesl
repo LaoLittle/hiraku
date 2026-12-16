@@ -123,16 +123,6 @@ fn toon_lighting(pbr: PbrInput) -> vec4<f32> {
     let ambient = albedo * lights.ambient_color.rgb * view.exposure * pbr.diffuse_occlusion;
     var emission = pbr.material.emissive.rgb * mix(1.0, view.exposure, pbr.material.emissive.a);
     var surface = shaded + ambient;
-    // Luminance-preserving soft-knee highlight compression so pale anime skin and
-    // bright clothing never hard-clip to flat #FFFFFF under SDR Tonemapping::None.
-    let peak = max(surface.r, max(surface.g, surface.b));
-    let knee = 0.88;
-    if peak > knee {
-        let headroom = 0.12;
-        let excess = peak - knee;
-        let compressed = knee + excess / (1.0 + excess / headroom);
-        surface = surface * (compressed / peak);
-    }
     if (pbr.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
         surface = albedo;
         emission = vec3<f32>(0.0);

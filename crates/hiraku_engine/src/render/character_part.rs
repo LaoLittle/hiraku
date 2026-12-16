@@ -26,7 +26,6 @@ pub struct AlphaMaskMaterial {
     #[sampler(2)]
     pub texture: Handle<Image>,
     #[texture(3)]
-    #[sampler(4)]
     pub mask_texture: Handle<Image>,
     pub tint: Vec4,
     pub main_rect: Vec4,

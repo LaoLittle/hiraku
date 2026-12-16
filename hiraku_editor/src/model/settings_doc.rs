@@ -287,6 +287,7 @@ pub struct ProjectSettingsDocument {
     pub keyboard_focus: bool,
     pub gamepad_navigation: GamepadNavigationDoc,
     pub printer: PrinterSettingsDoc,
+    pub rendering: hiraku_engine::RenderingSettings,
     pub localization: Option<LocalizationDoc>,
     pub user_preferences: UserPreferencesDoc,
     /// Unknown top-level keys preserved losslessly across round trips.
@@ -358,6 +359,11 @@ impl ProjectSettingsDocument {
         let keyboard_focus = take_opt_bool(&mut data, "keyboardFocus")?.unwrap_or(false);
         let gamepad_navigation = parse_gamepad_navigation(data.remove("gamepadNavigation"))?;
         let printer = parse_printer(data.remove("printer"))?;
+        let rendering = match data.remove("rendering") {
+            None => hiraku_engine::RenderingSettings::default(),
+            Some(val) => hson::from_value::<hiraku_engine::RenderingSettings>(val)
+                .map_err(|e| format!("Invalid `rendering`: {e}"))?,
+        };
         let localization = parse_localization(data.remove("localization"))?;
         let user_preferences = match data.remove("userPreferences") {
             None => UserPreferencesDoc::default(),
@@ -384,6 +390,7 @@ impl ProjectSettingsDocument {
             keyboard_focus,
             gamepad_navigation,
             printer,
+            rendering,
             localization,
             user_preferences,
             extra: data,
@@ -522,6 +529,19 @@ impl ProjectSettingsDocument {
                 "        hideDurationMs: {},\n",
                 self.printer.hide_duration_ms
             ));
+            out.push_str("    },\n");
+        }
+
+        if !self.rendering.is_default() {
+            out.push_str("    rendering: .{\n");
+            out.push_str(&format!("        hdr: {},\n", self.rendering.hdr));
+            out.push_str(&format!(
+                "        tonemapping: {},\n",
+                quote_str(self.rendering.tonemapping.as_str())
+            ));
+            if let Some(dither) = self.rendering.deband_dither {
+                out.push_str(&format!("        debandDither: {dither},\n"));
+            }
             out.push_str("    },\n");
         }
 

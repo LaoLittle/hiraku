@@ -19,9 +19,7 @@ struct WorldSpriteMaterial {
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var color_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var color_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(3) var dissolve_texture: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(4) var dissolve_sampler: sampler;
-@group(constants::MATERIAL_BIND_GROUP) @binding(5) var clip_texture: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(6) var clip_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(4) var clip_texture: texture_2d<f32>;
 
 // Keep corners at source-pixel size, shrinking proportionally when the target
 // is smaller than both borders combined. Only the center strip stretches.
@@ -79,7 +77,7 @@ fn finish(mesh: VertexOutput, value: vec4<f32>) -> vec4<f32> {
     if material.dissolve.x != 0.0 {
         // Screen coordinates keep a full-canvas mask independent of the large
         // scene-covering quad and of camera zoom/projection.
-        let mask = textureSampleLevel(dissolve_texture, dissolve_sampler, mesh.position.xy / material.dissolve.zw, 0.0);
+        let mask = textureSampleLevel(dissolve_texture, color_sampler, mesh.position.xy / material.dissolve.zw, 0.0);
         let threshold = mask.r;
         // Both entering and leaving traverse the mask from low to high.
         let reversed = material.dissolve.x < 0.0;
@@ -104,7 +102,7 @@ fn finish(mesh: VertexOutput, value: vec4<f32>) -> vec4<f32> {
     if material.clip_axes.w > 0.0 {
         // World-space mask: picture translation/scale does not move the window.
         let uv = vec2<f32>(local.x, -local.y) / (2.0 * material.clip_bounds.zw) + 0.5;
-        color.a *= textureSampleLevel(clip_texture, clip_sampler, uv, 0.0).a;
+        color.a *= textureSampleLevel(clip_texture, color_sampler, uv, 0.0).a;
     }
     let clipped_by_plane = material.clip_plane.w > 0.0
         && dot(material.clip_plane.xy, mesh.world_position.xy) > material.clip_plane.z;

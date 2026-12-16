@@ -15,7 +15,6 @@ struct AlphaMaskMaterial {
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var color_texture: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var color_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(3) var mask_texture: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(4) var mask_sampler: sampler;
 
 @fragment
 fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
@@ -39,7 +38,7 @@ fn fragment(mesh: VertexOutput) -> @location(0) vec4<f32> {
 
     let mask_size = vec2<f32>(textureDimensions(mask_texture));
     let mask_uv = (material.mask_rect.xy + clamped_local * material.mask_rect.zw) / mask_size;
-    let raw_mask_alpha = decode_color(textureSample(mask_texture, mask_sampler, mask_uv), sampling.y).a;
+    let raw_mask_alpha = decode_color(textureSample(mask_texture, color_sampler, mask_uv), sampling.y).a;
 
     let mask_pass = select(0.0, 1.0, (raw_mask_alpha * is_in_bounds) > (1.0 / 255.0));
 

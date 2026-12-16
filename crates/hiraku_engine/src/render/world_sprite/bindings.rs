@@ -21,10 +21,8 @@ pub struct SpriteBindings {
     #[sampler(2)]
     image: Option<Handle<Image>>,
     #[texture(3)]
-    #[sampler(4)]
     dissolve: Option<Handle<Image>>,
-    #[texture(5)]
-    #[sampler(6)]
+    #[texture(4)]
     clip: Option<Handle<Image>>,
     #[uniform(15)]
     sampling: UVec4,

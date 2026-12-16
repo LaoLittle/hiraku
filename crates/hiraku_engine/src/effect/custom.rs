@@ -21,16 +21,12 @@ pub(crate) struct CustomScreenEffectMaterial {
     #[sampler(2)]
     pub source_texture: Handle<Image>,
     #[texture(3)]
-    #[sampler(4)]
     pub target_texture: Handle<Image>,
-    #[texture(5)]
-    #[sampler(6)]
+    #[texture(4)]
     pub rule_texture: Handle<Image>,
-    #[texture(7)]
-    #[sampler(8)]
+    #[texture(5)]
     pub aux0_texture: Handle<Image>,
-    #[texture(9)]
-    #[sampler(10)]
+    #[texture(6)]
     pub aux1_texture: Handle<Image>,
     pub progress: f32,
     pub duration: f32,

@@ -64,6 +64,7 @@ pub fn validate_story_project(
 }
 
 pub use vfs::VfsOverlay;
+pub use vfs::settings::{RenderingSettings, TonemappingMode};
 
 /// Validate the entry the desktop runtime would actually start. The fallback
 /// is consulted only when the project settings do not select a startup script.
@@ -611,6 +612,7 @@ pub fn publish_hdp_archive(
 }
 
 fn register_runtime_frame(app: &mut App) {
+    app.init_resource::<RenderingSettings>();
     display::install(app);
     app.configure_sets(Update, HirakuRuntimeSystems.run_if(scene::clock::foreground));
     app.add_systems(Update, (
@@ -923,6 +925,7 @@ fn prepare_project_canvas(
     *task = None;
     match result {
         Ok(settings) => {
+            commands.insert_resource(settings.rendering);
             if settings.keyboard_focus { commands.insert_resource(input::HirakuKeyboardFocus); }
             if let Some(navigation) = settings.gamepad_navigation { commands.insert_resource(navigation); }
             if let Some([width, height]) = settings.canvas_size {

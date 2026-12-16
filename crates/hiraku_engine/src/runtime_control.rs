@@ -296,6 +296,7 @@ struct ReloadWorldContext<'w, 's> {
     characters: Option<ResMut<'w, CharacterCatalog>>,
     localization: Option<ResMut<'w, crate::localization::Localization>>,
     user_settings: Option<ResMut<'w, crate::storage::UserSettings>>,
+    rendering: Option<ResMut<'w, crate::RenderingSettings>>,
     printer: Option<ResMut<'w, crate::vfs::settings::PrinterSettings>>,
     ui_fonts: Option<ResMut<'w, UiFonts>>,
 }
@@ -556,6 +557,11 @@ fn apply_reloaded_world(
         *printer = prepared.printer;
     }
 
+    if let Some(rendering) = ctx.rendering.as_deref_mut() {
+        *rendering = presentation.rendering;
+    } else {
+        ctx.commands.insert_resource(presentation.rendering);
+    }
     if presentation.keyboard_focus {
         ctx.commands.insert_resource(crate::input::HirakuKeyboardFocus);
     }

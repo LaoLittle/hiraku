@@ -63,12 +63,16 @@ pub(super) fn sync(
             &mut Projection,
             &mut bevy::camera::Exposure,
             Option<&AmbientLight>,
+            &mut bevy::core_pipeline::tonemapping::Tonemapping,
+            &mut bevy::core_pipeline::tonemapping::DebandDither,
+            Has<bevy::camera::Hdr>,
         ),
         With<ViewCamera>,
     >,
     mut surfaces: Query<&mut WorldSprite>,
     mut redraw: super::redraw::StageRedraw,
     camera_state: Option<Res<crate::render::camera::CameraState>>,
+    rendering: Option<Res<crate::RenderingSettings>>,
 ) {
     let state = shared.0.spatial_stage.as_ref();
     let owner = state.map(|s| (s.id, s.path.clone()));
@@ -131,6 +135,9 @@ pub(super) fn sync(
         .map(|d| d.camera_exposure())
         .unwrap_or_default();
     let ambient = stage.definition.as_ref().and_then(|d| d.ambient_brightness);
+    let render_settings = rendering.as_deref().copied().unwrap_or_default();
+    let target_tonemapping = render_settings.bevy_tonemapping();
+    let target_dither = render_settings.bevy_deband_dither();
     for (name, view) in &state.views {
         let Some(preset) = &view.camera else { continue };
         let visible = view.alpha > 0.0 || view.fade.is_some();
@@ -161,8 +168,27 @@ pub(super) fn sync(
                 mut lens,
                 mut current_exposure,
                 current_ambient,
+                mut current_tonemapping,
+                mut current_dither,
+                has_hdr,
             )) = cameras.get_mut(entities.camera)
             {
+                if *current_tonemapping != target_tonemapping {
+                    redraw.request();
+                    *current_tonemapping = target_tonemapping;
+                }
+                if *current_dither != target_dither {
+                    redraw.request();
+                    *current_dither = target_dither;
+                }
+                if has_hdr != render_settings.hdr {
+                    redraw.request();
+                    if render_settings.hdr {
+                        commands.entity(entities.camera).insert(bevy::camera::Hdr);
+                    } else {
+                        commands.entity(entities.camera).remove::<bevy::camera::Hdr>();
+                    }
+                }
                 if current_ambient.map(|light| light.brightness) != ambient {
                     redraw.request();
                     if let Some(brightness) = ambient {
@@ -216,11 +242,8 @@ pub(super) fn sync(
             .spawn((
                 ViewCamera,
                 Camera3d::default(),
-                // This view is composed as an SDR image. Do not inherit the
-                // cinematic tone mapper required by Camera3d and compress the
-                // authored colors before the presentation pass samples them.
-                bevy::core_pipeline::tonemapping::Tonemapping::None,
-                bevy::core_pipeline::tonemapping::DebandDither::Disabled,
+                target_tonemapping,
+                target_dither,
                 exposure,
                 Camera {
                     order: primary.order - 1 - view.order as isize,
@@ -235,6 +258,9 @@ pub(super) fn sync(
                 ChildOf(root),
             ))
             .id();
+        if render_settings.hdr {
+            commands.entity(camera).insert(bevy::camera::Hdr);
+        }
         if stage
             .definition
             .as_ref()

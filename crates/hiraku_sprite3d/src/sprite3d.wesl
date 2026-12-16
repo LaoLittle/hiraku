@@ -12,9 +12,7 @@ struct Sprite { clip_bounds: vec4<f32>, clip_axes: vec4<f32>, tint: vec4<f32>, b
 @group(constants::MATERIAL_BIND_GROUP) @binding(1) var atlas: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(2) var atlas_sampler: sampler;
 @group(constants::MATERIAL_BIND_GROUP) @binding(4) var dissolve_texture: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(5) var dissolve_sampler: sampler;
-@group(constants::MATERIAL_BIND_GROUP) @binding(6) var clip_texture: texture_2d<f32>;
-@group(constants::MATERIAL_BIND_GROUP) @binding(7) var clip_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(5) var clip_texture: texture_2d<f32>;
 
 // Premultiplied operands, including genuinely translucent layers.
 fn compose(dst: vec4<f32>, src: vec4<f32>, multiply: bool) -> vec4<f32> {
@@ -159,11 +157,11 @@ fn fragment(mesh: VertexOutput, @builtin(front_facing) front: bool) -> @location
     var clip_cov = 1.0;
     if sprite.clip_axes.w > 0.0 {
         let clip_uv = vec2<f32>(local.x, -local.y) / (2.0 * sprite.clip_bounds.zw) + 0.5;
-        clip_cov = textureSampleLevel(clip_texture, clip_sampler, clip_uv, 0.0).a;
+        clip_cov = textureSampleLevel(clip_texture, atlas_sampler, clip_uv, 0.0).a;
     }
     var dissolve_cov = 1.0;
     if sprite.dissolve.z > 0.0 {
-        let rule = textureSampleLevel(dissolve_texture, dissolve_sampler, mesh.position.xy / sprite.dissolve.zw, 0.0);
+        let rule = textureSampleLevel(dissolve_texture, atlas_sampler, mesh.position.xy / sprite.dissolve.zw, 0.0);
         let threshold = rule.r;
         let progress = sprite.dissolve.x;
         let softness = sprite.dissolve.y;

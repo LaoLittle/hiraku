@@ -39,6 +39,118 @@ pub(super) struct SettingsFile {
     pub(super) boot: BootSection,
     pub(super) localization: Option<LocalizationSettings>,
     pub(super) printer: PrinterSettings,
+    pub(super) rendering: RenderingSettings,
+}
+
+/// Tonemapping operator applied to 3D stage and 3D actor cameras.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum TonemappingMode {
+    #[default]
+    None,
+    Reinhard,
+    ReinhardLuminance,
+    AcesFitted,
+    #[serde(rename = "agx", alias = "agX", alias = "AgX")]
+    AgX,
+    SomewhatBoringDisplayTransform,
+    TonyMcMapface,
+    BlenderFilmic,
+}
+
+impl TonemappingMode {
+    pub const ALL: [Self; 8] = [
+        Self::None,
+        Self::AgX,
+        Self::TonyMcMapface,
+        Self::AcesFitted,
+        Self::BlenderFilmic,
+        Self::Reinhard,
+        Self::ReinhardLuminance,
+        Self::SomewhatBoringDisplayTransform,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Reinhard => "reinhard",
+            Self::ReinhardLuminance => "reinhardLuminance",
+            Self::AcesFitted => "acesFitted",
+            Self::AgX => "agx",
+            Self::SomewhatBoringDisplayTransform => "somewhatBoringDisplayTransform",
+            Self::TonyMcMapface => "tonyMcMapface",
+            Self::BlenderFilmic => "blenderFilmic",
+        }
+    }
+
+    pub const fn to_bevy(self) -> bevy::core_pipeline::tonemapping::Tonemapping {
+        use bevy::core_pipeline::tonemapping::Tonemapping;
+        match self {
+            Self::None => Tonemapping::None,
+            Self::Reinhard => Tonemapping::Reinhard,
+            Self::ReinhardLuminance => Tonemapping::ReinhardLuminance,
+            Self::AcesFitted => Tonemapping::AcesFitted,
+            Self::AgX => Tonemapping::AgX,
+            Self::SomewhatBoringDisplayTransform => Tonemapping::SomewhatBoringDisplayTransform,
+            Self::TonyMcMapface => Tonemapping::TonyMcMapface,
+            Self::BlenderFilmic => Tonemapping::BlenderFilmic,
+        }
+    }
+}
+
+/// Project-wide 3D rendering configuration declared under `rendering` in `settings.hson`.
+///
+/// Defaults to SDR (`hdr: false`, `tonemapping: "none"`) so pure-2D visual novels
+/// preserve authored pixel values verbatim, while 3D / toon-shaded projects can opt
+/// into HDR rendering and filmic tonemapping cleanly.
+#[derive(
+    bevy::prelude::Resource,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct RenderingSettings {
+    /// Enable HDR (`Rgba16Float`) offscreen rendering on 3D stage and 3D actor cameras.
+    pub hdr: bool,
+    /// Tonemapping operator applied on 3D stage and 3D actor cameras.
+    pub tonemapping: TonemappingMode,
+    /// Optional deband dithering override. When omitted, dithering is enabled whenever
+    /// tonemapping is active and disabled for `TonemappingMode::None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deband_dither: Option<bool>,
+}
+
+impl RenderingSettings {
+    pub const fn is_default(&self) -> bool {
+        !self.hdr
+            && matches!(self.tonemapping, TonemappingMode::None)
+            && self.deband_dither.is_none()
+    }
+
+    pub const fn bevy_tonemapping(&self) -> bevy::core_pipeline::tonemapping::Tonemapping {
+        self.tonemapping.to_bevy()
+    }
+
+    pub const fn bevy_deband_dither(&self) -> bevy::core_pipeline::tonemapping::DebandDither {
+        let enabled = match self.deband_dither {
+            Some(explicit) => explicit,
+            None => !matches!(self.tonemapping, TonemappingMode::None),
+        };
+        if enabled {
+            bevy::core_pipeline::tonemapping::DebandDither::Enabled
+        } else {
+            bevy::core_pipeline::tonemapping::DebandDither::Disabled
+        }
+    }
 }
 
 #[derive(bevy::prelude::Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -223,6 +335,15 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
         PrinterSettings::default()
     };
 
+    let rendering = data
+        .remove("rendering")
+        .map(|value| {
+            hiraku_script::hson::from_value::<RenderingSettings>(value)
+                .map_err(|error| invalid_settings_data(path, format!("invalid `rendering`: {error}")))
+        })
+        .transpose()?
+        .unwrap_or_default();
+
     ensure_empty_data_map(data, path, "settings")?;
     Ok(SettingsFile {
         name,
@@ -244,6 +365,7 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
         boot,
         localization,
         printer,
+        rendering,
     })
 }
 
@@ -386,5 +508,48 @@ mod tests {
                 id: Some("sample_vn".into()),
             }
         );
+    }
+
+    #[test]
+    fn rendering_settings_parse_optional_hdr_and_tonemapping() {
+        let parse = |source: &str| {
+            settings_from_data(hiraku_script::hson::from_str(source).unwrap(), "settings.hson")
+        };
+        let default_cfg = parse(".{}").unwrap().rendering;
+        assert!(default_cfg.is_default());
+        assert!(!default_cfg.hdr);
+        assert_eq!(default_cfg.tonemapping, TonemappingMode::None);
+        assert_eq!(
+            default_cfg.bevy_deband_dither(),
+            bevy::core_pipeline::tonemapping::DebandDither::Disabled
+        );
+
+        let hdr_agx = parse(r#".{ rendering: .{ hdr: true, tonemapping: "agx" } }"#)
+            .unwrap()
+            .rendering;
+        assert!(hdr_agx.hdr);
+        assert_eq!(hdr_agx.tonemapping, TonemappingMode::AgX);
+        assert_eq!(
+            hdr_agx.bevy_tonemapping(),
+            bevy::core_pipeline::tonemapping::Tonemapping::AgX
+        );
+        assert_eq!(
+            hdr_agx.bevy_deband_dither(),
+            bevy::core_pipeline::tonemapping::DebandDither::Enabled
+        );
+
+        let explicit_off = parse(
+            r#".{ rendering: .{ hdr: true, tonemapping: "tonyMcMapface", debandDither: false } }"#,
+        )
+        .unwrap()
+        .rendering;
+        assert_eq!(explicit_off.tonemapping, TonemappingMode::TonyMcMapface);
+        assert_eq!(
+            explicit_off.bevy_deband_dither(),
+            bevy::core_pipeline::tonemapping::DebandDither::Disabled
+        );
+
+        assert!(parse(r#".{ rendering: .{ tonemapping: "unknownMode" } }"#).is_err());
+        assert!(parse(r#".{ rendering: .{ hdr: true, extra: 1 } }"#).is_err());
     }
 }

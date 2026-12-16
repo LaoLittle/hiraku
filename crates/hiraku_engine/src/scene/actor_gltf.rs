@@ -1059,6 +1059,9 @@ pub(crate) struct GltfSyncRigQueries<'w, 's> {
             &'static mut Transform,
             &'static mut Projection,
             &'static mut AmbientLight,
+            &'static mut bevy::core_pipeline::tonemapping::Tonemapping,
+            &'static mut bevy::core_pipeline::tonemapping::DebandDither,
+            Has<bevy::camera::Hdr>,
         ),
         (
             With<GltfActorCamera>,
@@ -1134,6 +1137,7 @@ pub(crate) fn sync_gltf_actors(
     mut assets: GltfSyncAssets,
     shared: Res<SceneSharedState>,
     spatial: Option<Res<crate::stage::runtime::StageRuntime>>,
+    rendering: Option<Res<crate::RenderingSettings>>,
     mut runtime: ResMut<GltfActorRuntime>,
     mut layer_pool: ResMut<OffscreenLayerPool>,
     mut stage: ResMut<StageState>,
@@ -1147,6 +1151,9 @@ pub(crate) fn sync_gltf_actors(
 
     let primary_order = rig.primary_camera.single().map_or(-1, |c| c.order);
     let has_gpu = assets.device.is_some();
+    let render_settings = rendering.as_deref().copied().unwrap_or_default();
+    let target_tonemapping = render_settings.bevy_tonemapping();
+    let target_dither = render_settings.bevy_deband_dither();
     let anim_dt = time.delta_secs();
     let trans_dt = time.transition_delta().as_secs_f32();
 
@@ -1229,15 +1236,47 @@ pub(crate) fn sync_gltf_actors(
         }
 
         let intensity = entry.camera_spec.effective_light_intensity();
-        let (ambient_scale, key_scale, rim_scale) = if entry.shading.is_toon() {
-            (220.0, 2050.0, 500.0)
-        } else {
-            (280.0, 2300.0, 650.0)
+        let hdr_tonemapped = !matches!(
+            render_settings.tonemapping,
+            crate::TonemappingMode::None
+        );
+        let (ambient_scale, key_scale, rim_scale) = match (entry.shading.is_toon(), hdr_tonemapped) {
+            (true, true) => (135.0, 3400.0, 900.0),
+            (false, true) => (180.0, 3800.0, 1050.0),
+            (true, false) => (220.0, 2050.0, 500.0),
+            (false, false) => (280.0, 2300.0, 650.0),
         };
         let look_at = Vec3::from_array(entry.camera_spec.look_at);
-        if let Ok((mut cam, mut cam_tf, mut proj, mut ambient)) =
-            rig.cameras.get_mut(entry.camera_entity)
+        if let Ok((
+            mut cam,
+            mut cam_tf,
+            mut proj,
+            mut ambient,
+            mut current_tonemapping,
+            mut current_dither,
+            has_hdr,
+        )) = rig.cameras.get_mut(entry.camera_entity)
         {
+            if *current_tonemapping != target_tonemapping {
+                *current_tonemapping = target_tonemapping;
+                stage_redraw.request();
+            }
+            if *current_dither != target_dither {
+                *current_dither = target_dither;
+                stage_redraw.request();
+            }
+            if has_hdr != render_settings.hdr {
+                if render_settings.hdr {
+                    commands
+                        .entity(entry.camera_entity)
+                        .insert(bevy::camera::Hdr);
+                } else {
+                    commands
+                        .entity(entry.camera_entity)
+                        .remove::<bevy::camera::Hdr>();
+                }
+                stage_redraw.request();
+            }
             let desired_order = primary_order - 20 - (entry.layer_index as isize);
             if cam.order != desired_order {
                 cam.order = desired_order;

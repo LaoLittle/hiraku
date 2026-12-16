@@ -1057,6 +1057,33 @@ mod tests {
             *tonemapping,
             bevy::core_pipeline::tonemapping::Tonemapping::None
         );
+        app.world_mut().insert_resource(crate::RenderingSettings {
+            hdr: true,
+            tonemapping: crate::TonemappingMode::AgX,
+            deband_dither: None,
+        });
+        app.update();
+        let (tonemapping, dither, has_hdr) = app
+            .world_mut()
+            .query_filtered::<(
+                &bevy::core_pipeline::tonemapping::Tonemapping,
+                &bevy::core_pipeline::tonemapping::DebandDither,
+                Has<bevy::camera::Hdr>,
+            ), With<crate::stage::views::ViewCamera>>()
+            .single(app.world())
+            .expect("updated stage view hdr & tone mapping");
+        assert_eq!(
+            *tonemapping,
+            bevy::core_pipeline::tonemapping::Tonemapping::AgX
+        );
+        assert_eq!(
+            *dither,
+            bevy::core_pipeline::tonemapping::DebandDither::Enabled
+        );
+        assert!(has_hdr, "ViewCamera must attach Hdr when RenderingSettings.hdr is enabled");
+        app.world_mut()
+            .insert_resource(crate::RenderingSettings::default());
+        app.update();
         let (surface, image) = app.world_mut()
             .query_filtered::<(Entity, &crate::render::world_sprite::WorldSprite), With<crate::stage::views::ViewSurface>>()
             .single(app.world()).map(|(entity, sprite)| (entity, sprite.image.clone()))
