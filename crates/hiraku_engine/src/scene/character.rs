@@ -4,7 +4,6 @@ use crate::scene::{CharacterBlendMode, STAGE_Z_OVERLAY, animate_visual_tweens};
 use bevy::prelude::*;
 use std::time::Duration;
 
-#[path = "character_checkpoint.rs"]
 pub(super) mod checkpoint;
 use super::CharacterReveal;
 

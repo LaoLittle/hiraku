@@ -17,10 +17,8 @@ use bevy::{
 };
 use std::time::Duration;
 
-#[path = "printer_visibility.rs"]
 pub(crate) mod printer_visibility;
 
-#[path = "ui_recomposition.rs"]
 mod recomposition;
 pub(crate) use recomposition::RecompositionJobs;
 
@@ -1499,9 +1497,7 @@ pub(super) fn should_clear_stale_screen_before_command(command: &ScriptCommand) 
 }
 
 #[cfg(test)]
-#[path = "screen_dependency_tests.rs"]
 mod dependency_tests;
 
 #[cfg(test)]
-#[path = "screen_ui/tests.rs"]
 mod tests;

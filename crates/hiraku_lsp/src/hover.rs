@@ -12,7 +12,9 @@ use hiraku_script::{
     span::Span,
 };
 
-use crate::completion::{CompletionSymbol, resolve_module_ref};
+use crate::completion::{
+    CompletionSymbol, enclosing_implicit_receiver_type, resolve_module_ref,
+};
 
 /// Structured hover payload returned by [`hover_in_tree`] and [`crate::LanguageService::hover`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -993,6 +995,7 @@ pub fn hover_in_tree(
     }
 
     let bindings = collect_file_bindings(source, &nt, tree, current_module);
+    let implicit_receiver = enclosing_implicit_receiver_type(tree, &nt, byte_offset, symbols);
 
     // 2. Destructuring import member: `let .{ name } = @mod` or `= alias`.
     if let Some(target_mod) =
@@ -1035,6 +1038,25 @@ pub fn hover_in_tree(
             && recv_tok.kind == TokenKind::Ident
         {
             let recv = &source[recv_tok.span.start..recv_tok.span.end];
+            if recv == "self"
+                && let Some(recv_ty) = &implicit_receiver
+            {
+                let qualified = format!("{recv_ty}.{name}");
+                if let Some(sym) = find_symbol(symbols, &qualified) {
+                    return Some(HoverInfo {
+                        span: tok.span,
+                        signature: sym.detail.clone(),
+                        documentation: sym.documentation.clone(),
+                    });
+                }
+                if let Some((sig, doc)) = lookup_local_extend_method(tree, Some(recv_ty), name) {
+                    return Some(HoverInfo {
+                        span: tok.span,
+                        signature: sig,
+                        documentation: doc,
+                    });
+                }
+            }
             if let Some(target_mod) = bindings.module_aliases.get(recv) {
                 let qualified = format!("{target_mod}.{name}");
                 if let Some(sym) = find_symbol(symbols, &qualified) {
@@ -1152,6 +1174,32 @@ pub fn hover_in_tree(
             signature,
             documentation,
         });
+    }
+
+    // 6b. Implicit receiver member inside a receiver lambda (e.g. `option` inside `choice { ... }`).
+    if let Some(recv_ty) = &implicit_receiver {
+        if name == "self" {
+            return Some(HoverInfo {
+                span: tok.span,
+                signature: format!("self: {recv_ty}"),
+                documentation: None,
+            });
+        }
+        let qualified = format!("{recv_ty}.{name}");
+        if let Some(sym) = find_symbol(symbols, &qualified) {
+            return Some(HoverInfo {
+                span: tok.span,
+                signature: sym.detail.clone(),
+                documentation: sym.documentation.clone(),
+            });
+        }
+        if let Some((sig, doc)) = lookup_local_extend_method(tree, Some(recv_ty), name) {
+            return Some(HoverInfo {
+                span: tok.span,
+                signature: sig,
+                documentation: doc,
+            });
+        }
     }
 
     // 7. Global / stdlib / host symbol (e.g. `char`, `say`, `screen`, `panic`, `Actor`, `bg`, `wait`).

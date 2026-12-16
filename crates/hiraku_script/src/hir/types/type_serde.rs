@@ -162,9 +162,11 @@ impl Serialize for ScriptType {
             Self::Selector => serialize_unit(serializer, 13, "Selector"),
             Self::Module => serialize_unit(serializer, 30, "Module"),
             Self::Function => serialize_unit(serializer, 14, "Function"),
-            Self::Callable { parameters, result } => {
-                serialize_callable(serializer, parameters, result)
-            }
+            Self::Callable {
+                receiver,
+                parameters,
+                result,
+            } => serialize_callable(serializer, receiver.as_deref(), parameters, result),
             Self::TupleOf(value) => serialize_tuple_of(serializer, value),
             Self::Task => serialize_unit(serializer, 18, "Task"),
             Self::TypeParameter(value) => serialize_type_parameter(serializer, value),
@@ -275,10 +277,16 @@ newtype_serializers! {
 #[inline(never)]
 fn serialize_callable<S: Serializer>(
     serializer: S,
+    receiver: Option<&ScriptType>,
     parameters: &Vec<ScriptType>,
     result: &ScriptType,
 ) -> Result<S::Ok, S::Error> {
-    let mut variant = serializer.serialize_struct_variant("ScriptType", 15, "Callable", 2)?;
+    let field_count = 2 + usize::from(receiver.is_some());
+    let mut variant =
+        serializer.serialize_struct_variant("ScriptType", 15, "Callable", field_count)?;
+    if let Some(receiver) = receiver {
+        variant.serialize_field("receiver", receiver)?;
+    }
     variant.serialize_field("parameters", parameters)?;
     variant.serialize_field("result", result)?;
     variant.end()
@@ -566,6 +574,8 @@ macro_rules! struct_deserializers {
 
 struct_deserializers! {
     deserialize_callable => Callable {
+        #[serde(default)]
+        receiver: Option<Box<ScriptType>>,
         #[serde(deserialize_with = "deserialize_types")]
         parameters: Vec<ScriptType>,
         result: Box<ScriptType>,
@@ -1096,11 +1106,13 @@ mod tests {
         );
         let values = [
             ScriptType::Callable {
+                receiver: None,
                 parameters: vec![ScriptType::Bool],
                 result: Box::new(ScriptType::String),
             },
             ScriptType::TupleOf(vec![ScriptType::Int]),
             ScriptType::Callable {
+                receiver: Some(Box::new(ScriptType::Named(SymbolId(3)))),
                 parameters: Vec::new(),
                 result: Box::new(ScriptType::Bool),
             },

@@ -1307,7 +1307,6 @@ pub(super) fn screen_picture_transform(
 }
 
 #[cfg(test)]
-#[path = "pictures/screen_space_tests.rs"]
 mod screen_space_tests;
 
 #[cfg(test)]

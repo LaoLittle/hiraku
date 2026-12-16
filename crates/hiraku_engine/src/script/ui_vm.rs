@@ -64,6 +64,7 @@ impl IntoHksValue for UiVoidCallable {
 impl HksScriptType for UiVoidCallable {
     fn hks_script_type<C>(_registry: &mut NativeRegistry<C>) -> ScriptType {
         ScriptType::Callable {
+            receiver: None,
             parameters: Vec::new(),
             result: Box::new(ScriptType::Unit),
         }
@@ -88,6 +89,7 @@ impl<T> FromHksValue for UiScalarCallable<T> {
 impl<T: HksScriptType> HksScriptType for UiScalarCallable<T> {
     fn hks_script_type<C>(registry: &mut NativeRegistry<C>) -> ScriptType {
         ScriptType::Callable {
+            receiver: None,
             parameters: vec![T::hks_script_type(registry)],
             result: Box::new(ScriptType::Unit),
         }
@@ -106,6 +108,7 @@ impl HksScriptType for UiInputCallable {
             [ScriptType::Bool, ScriptType::Float, ScriptType::String]
                 .into_iter()
                 .map(|parameter| ScriptType::Callable {
+                    receiver: None,
                     parameters: vec![parameter],
                     result: Box::new(ScriptType::Unit),
                 })
@@ -423,7 +426,6 @@ impl UiVmError {
 }
 
 #[cfg(test)]
-#[path = "ui_dependency_tests.rs"]
 mod dependency_tests;
 
 

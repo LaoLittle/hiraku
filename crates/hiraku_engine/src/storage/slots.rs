@@ -8,7 +8,6 @@ use bevy::prelude::*;
 
 use serde::{Deserialize, Serialize};
 
-#[path = "slot_mutation.rs"]
 mod mutation;
 pub(crate) use mutation::{PreparedSlotMutation, Publication, SlotTransfer, prepare_comment, prepare_delete, prepare_transfer};
 #[cfg(not(target_arch = "wasm32"))]
@@ -489,7 +488,6 @@ pub(crate) fn write_save_data_to_root(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "slot_cache_tests.rs"]
 mod cache_tests;
 
 #[cfg(test)]

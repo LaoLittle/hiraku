@@ -219,5 +219,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "budget_regressions.rs"]
 mod regressions;

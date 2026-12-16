@@ -80,7 +80,14 @@ pub(super) fn admit(
                     TypeExprKind::Applied { arguments, .. } => arguments.len().saturating_add(1),
                     TypeExprKind::Named(_) => 1,
                     TypeExprKind::Tuple(types) | TypeExprKind::Union(types) => types.len(),
-                    TypeExprKind::Function { parameters, .. } => parameters.len().saturating_add(1),
+                    TypeExprKind::Function {
+                        receiver,
+                        parameters,
+                        ..
+                    } => parameters
+                        .len()
+                        .saturating_add(1)
+                        .saturating_add(usize::from(receiver.is_some())),
                     TypeExprKind::Nullable(_)
                     | TypeExprKind::List(_)
                     | TypeExprKind::Member { .. } => 1,
@@ -173,8 +180,15 @@ pub(super) fn admit(
                     TypeExprKind::Tuple(types) | TypeExprKind::Union(types) => {
                         pending.extend(types.iter().map(|ty| Work::Type(ty, next)))
                     }
-                    TypeExprKind::Function { parameters, result } => {
+                    TypeExprKind::Function {
+                        receiver,
+                        parameters,
+                        result,
+                    } => {
                         pending.push(Work::Type(result, next));
+                        if let Some(receiver) = receiver {
+                            pending.push(Work::Type(receiver, next));
+                        }
                         pending.extend(parameters.iter().map(|ty| Work::Type(ty, next)));
                     }
                     TypeExprKind::Nullable(ty)

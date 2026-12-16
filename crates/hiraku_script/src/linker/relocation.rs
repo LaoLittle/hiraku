@@ -30,7 +30,14 @@ pub(super) fn relocate_execution_symbols(
                     nominal_ids(ty, ids);
                 }
             }
-            T::Callable { parameters, result } => {
+            T::Callable {
+                receiver,
+                parameters,
+                result,
+            } => {
+                if let Some(receiver) = receiver {
+                    nominal_ids(receiver, ids);
+                }
                 for ty in parameters {
                     nominal_ids(ty, ids);
                 }

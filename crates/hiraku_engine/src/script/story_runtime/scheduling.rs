@@ -3,25 +3,37 @@
 use hiraku_script::Value;
 
 use crate::script::capabilities::{
-    StoryCallOutcome, StoryControl, StoryEffect, StoryHostError, StoryTaskKind,
+    CHOICE_BUILDER_HANDLE_TYPE, StoryCallOutcome, StoryControl, StoryEffect, StoryHostError,
+    StoryTaskKind,
 };
 use crate::script::execution_runtime::{ExecutionEvent, ExecutionId, ExecutionMode};
 use crate::script::story_runtime::{
-    ChoiceBuildState, PlanMode, SessionPlan, StoryRuntime, StoryRuntimeError, StoryRuntimeEvent,
+    ChoiceBuildState, ChoiceFrame, PendingPlanSpawn, PlanMode, SessionPlan, StoryRuntime,
+    StoryRuntimeError, StoryRuntimeEvent,
 };
 
 impl StoryRuntime {
-    fn build_plan(
-        &mut self,
-        kind: StoryTaskKind,
-        closure: &Value,
-    ) -> Result<ExecutionId, StoryRuntimeError> {
-        let mode = match kind {
+    pub(super) fn plan_mode_for(kind: StoryTaskKind) -> PlanMode {
+        match kind {
             StoryTaskKind::Sequence => PlanMode::Sequence,
             StoryTaskKind::Parallel => PlanMode::Parallel,
-        };
+        }
+    }
+
+    pub(super) fn build_plan(
+        &mut self,
+        caller: ExecutionId,
+        mode: PlanMode,
+        closure: &Value,
+    ) -> Result<ExecutionId, StoryRuntimeError> {
         let task = self.execution.spawn(closure, ExecutionMode::Interactive)?;
-        let click_group = self.host.context.scopes.click_scope(ExecutionId::MAIN).map(|(token, _)| token);
+        let click_group = self
+            .host
+            .context
+            .scopes
+            .click_scope(caller)
+            .or_else(|| self.host.context.scopes.click_scope(ExecutionId::MAIN))
+            .map(|(token, _)| token);
         let mut plan = SessionPlan::new(mode, click_group);
         let result = self.continue_plan_build(task, &mut plan);
         if let Err(error) = result {
@@ -92,6 +104,29 @@ impl StoryRuntime {
                             self.cancel_operation(operation)?;
                             self.execution.resume(task, Value::Unit)?;
                         }
+                        StoryCallOutcome::Control(StoryControl::SpawnTask { kind, closure }) => {
+                            let mode = Self::plan_mode_for(kind);
+                            if plan.mode == PlanMode::Sequence
+                                && (!plan.batches.is_empty()
+                                    || self.active_task_effects.contains_key(&task))
+                            {
+                                plan.pending_spawn = Some(PendingPlanSpawn { mode, closure });
+                                return Ok(());
+                            }
+                            let child = self.build_plan(task, mode, &closure)?;
+                            plan.child_tasks.push(child);
+                            if plan.mode == PlanMode::Sequence
+                                && !self.completed_groups.contains(&child)
+                            {
+                                plan.waiting_on_task = Some(child);
+                                return Ok(());
+                            }
+                            self.execution
+                                .resume(task, Value::Task(child.task_handle()))?;
+                            if self.has_pending_native_io() {
+                                return Ok(());
+                            }
+                        }
                         StoryCallOutcome::Control(StoryControl::Navigate(request)) => {
                             plan.record(
                                 vec![StoryRuntimeEvent::Effect(StoryEffect::Navigate(request))],
@@ -138,6 +173,16 @@ impl StoryRuntime {
                 self.cancel_sequence_plan(task)?;
                 return Ok(());
             }
+            if let Some(waiting_task) = self.plans.get(&task).and_then(|plan| plan.waiting_on_task) {
+                if !self.completed_groups.contains(&waiting_task) {
+                    return Ok(());
+                }
+                if let Some(plan) = self.plans.get_mut(&task) {
+                    plan.waiting_on_task = None;
+                }
+                self.execution
+                    .resume(task, Value::Task(waiting_task.task_handle()))?;
+            }
             if self.execution.mode(task).is_some() && !self.execution.is_waiting_for_host(task) {
                 if self.instruction_allowance == 0 {
                     return Ok(());
@@ -167,7 +212,35 @@ impl StoryRuntime {
             }
             let batch = self.plans.get_mut(&task).and_then(SessionPlan::next);
             let Some(batch) = batch else {
+                if let Some(spawn) = self
+                    .plans
+                    .get_mut(&task)
+                    .and_then(|plan| plan.pending_spawn.take())
+                {
+                    let child = self.build_plan(task, spawn.mode, &spawn.closure)?;
+                    if let Some(plan) = self.plans.get_mut(&task) {
+                        plan.child_tasks.push(child);
+                        if plan.mode == PlanMode::Sequence && !self.completed_groups.contains(&child)
+                        {
+                            plan.waiting_on_task = Some(child);
+                            return Ok(());
+                        }
+                    }
+                    self.execution
+                        .resume(task, Value::Task(child.task_handle()))?;
+                    if self.has_pending_native_io() {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 if self.execution.mode(task).is_some() {
+                    return Ok(());
+                }
+                if self.plans.get(&task).is_some_and(|plan| {
+                    plan.child_tasks
+                        .iter()
+                        .any(|child| !self.completed_groups.contains(child))
+                }) {
                     return Ok(());
                 }
                 self.plans.remove(&task);
@@ -362,12 +435,17 @@ impl StoryRuntime {
         if self.execution.object_collection_due() {
             let mut roots = self.deferred_task_completions.values().collect::<Vec<_>>();
             roots.extend(self.operations.values().map(|state| &state.result));
-            if let Some(
-                ChoiceBuildState::Collecting { options, .. }
-                | ChoiceBuildState::AwaitingSelection { options, .. },
-            ) = &self.choice
-            {
-                roots.extend(options.iter().map(|option| &option.body));
+            for frame in &self.choices {
+                if let ChoiceBuildState::Collecting { options, .. }
+                | ChoiceBuildState::AwaitingSelection { options, .. } = &frame.state
+                {
+                    roots.extend(options.iter().map(|option| &option.body));
+                }
+            }
+            for plan in self.plans.values() {
+                if let Some(spawn) = &plan.pending_spawn {
+                    roots.push(&spawn.closure);
+                }
             }
             for (_, event) in &self.pending {
                 if let StoryRuntimeEvent::Completed(value) = event {
@@ -384,18 +462,24 @@ impl StoryRuntime {
         }) {
             return Err(StoryRuntimeError::OperationCancelled(*operation));
         }
-        let mut cursor = std::ops::Bound::Unbounded;
         loop {
-            let task = self
-                .plans
-                .range((cursor, std::ops::Bound::Unbounded))
-                .find(|(task, _)| !self.active_task_effects.contains_key(*task))
-                .map(|(task, _)| *task);
-            let Some(task) = task else { break };
-            cursor = std::ops::Bound::Excluded(task);
-            self.advance_plan(task)?;
-            if self.has_pending_native_io() {
-                return Ok(None);
+            let completed_before = self.completed_groups.len();
+            let mut cursor = std::ops::Bound::Unbounded;
+            loop {
+                let task = self
+                    .plans
+                    .range((cursor, std::ops::Bound::Unbounded))
+                    .find(|(task, _)| !self.active_task_effects.contains_key(*task))
+                    .map(|(task, _)| *task);
+                let Some(task) = task else { break };
+                cursor = std::ops::Bound::Excluded(task);
+                self.advance_plan(task)?;
+                if self.has_pending_native_io() {
+                    return Ok(None);
+                }
+            }
+            if self.completed_groups.len() == completed_before {
+                break;
             }
         }
         if let Some(event) = self.pop_pending()? {
@@ -457,7 +541,8 @@ impl StoryRuntime {
                             self.execution.resume(ExecutionId::MAIN, value)?
                         }
                         StoryCallOutcome::Control(StoryControl::SpawnTask { kind, closure }) => {
-                            let task = self.build_plan(kind, &closure)?;
+                            let mode = Self::plan_mode_for(kind);
+                            let task = self.build_plan(ExecutionId::MAIN, mode, &closure)?;
                             self.execution
                                 .resume(ExecutionId::MAIN, Value::Task(task.task_handle()))?;
                             if self.has_pending_native_io() {
@@ -471,12 +556,22 @@ impl StoryRuntime {
                             prompt,
                             closure,
                         }) => {
-                            let builder_task =
-                                self.execution.spawn(&closure, ExecutionMode::Interactive)?;
-                            self.choice = Some(ChoiceBuildState::Collecting {
-                                builder_task,
-                                prompt,
-                                options: Vec::new(),
+                            let builder_handle = Value::Handle {
+                                type_id: CHOICE_BUILDER_HANDLE_TYPE,
+                                id: self.execution.next_execution_handle(),
+                            };
+                            let builder_task = self.execution.spawn_with_args(
+                                &closure,
+                                vec![builder_handle],
+                                ExecutionMode::Interactive,
+                            )?;
+                            self.choices.push(ChoiceFrame {
+                                caller: ExecutionId::MAIN,
+                                state: ChoiceBuildState::Collecting {
+                                    builder_task,
+                                    prompt,
+                                    options: Vec::new(),
+                                },
                             });
                         }
                         StoryCallOutcome::Control(StoryControl::RandomInt { min, max }) => {

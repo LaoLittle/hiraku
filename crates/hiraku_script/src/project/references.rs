@@ -198,7 +198,14 @@ impl Walker<'_> {
             TypeExprKind::Qualified { owner, protocol } => { self.ty(owner); self.ty(protocol); }
             TypeExprKind::List(ty) | TypeExprKind::Nullable(ty) => self.ty(ty),
             TypeExprKind::Tuple(items) | TypeExprKind::Union(items) => for item in items { self.ty(item); },
-            TypeExprKind::Function { parameters, result } => {
+            TypeExprKind::Function {
+                receiver,
+                parameters,
+                result,
+            } => {
+                if let Some(receiver) = receiver {
+                    self.ty(receiver);
+                }
                 for ty in parameters { self.ty(ty); }
                 self.ty(result);
             }

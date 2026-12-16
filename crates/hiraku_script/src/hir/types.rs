@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::SymbolId;
 
-#[path = "type_serde.rs"]
 mod type_serde;
 
 /// Compiler-visible HKS type. Runtime values do not carry this structure except
@@ -31,6 +30,7 @@ pub enum ScriptType {
     Module,
     Function,
     Callable {
+        receiver: Option<Box<ScriptType>>,
         parameters: Vec<ScriptType>,
         result: Box<ScriptType>,
     },
@@ -66,8 +66,16 @@ impl ScriptType {
         match self {
             TypeParameter(_) => true,
             Optional(t) | List(t) => t.has_type_parameters(),
-            Callable { parameters, result } => {
-                parameters.iter().any(Self::has_type_parameters) || result.has_type_parameters()
+            Callable {
+                receiver,
+                parameters,
+                result,
+            } => {
+                receiver
+                    .as_deref()
+                    .is_some_and(Self::has_type_parameters)
+                    || parameters.iter().any(Self::has_type_parameters)
+                    || result.has_type_parameters()
             }
             TupleOf(types) | Union(types) => types.iter().any(Self::has_type_parameters),
             Map(k, v) => k.has_type_parameters() || v.has_type_parameters(),
@@ -106,8 +114,17 @@ impl ScriptType {
             || matches!((self, actual), (Self::Tuple, Self::TupleOf(_)))
             || matches!((self, actual), (Self::TupleOf(expected), Self::TupleOf(actual))
                 if expected.len() == actual.len() && expected.iter().zip(actual).all(|(expected, actual)| expected.accepts(actual)))
-            || matches!((self, actual), (Self::Callable { parameters: expected, result }, Self::Callable { parameters: actual, result: actual_result })
-                if expected.len() == actual.len() && expected.iter().zip(actual).all(|(expected, actual)| actual.accepts(expected)) && result.accepts(actual_result))
+            || matches!((self, actual), (
+                Self::Callable { receiver: expected_receiver, parameters: expected, result },
+                Self::Callable { receiver: actual_receiver, parameters: actual, result: actual_result },
+            ) if match (expected_receiver, actual_receiver) {
+                    (None, None) => true,
+                    (Some(expected), Some(actual)) => actual.accepts(expected),
+                    _ => false,
+                }
+                && expected.len() == actual.len()
+                && expected.iter().zip(actual).all(|(expected, actual)| actual.accepts(expected))
+                && result.accepts(actual_result))
             || matches!(self, Self::Union(types) if types.iter().any(|expected| expected.accepts(actual)))
             || matches!((self, actual),
                 (Self::Optional(_), Self::Optional(actual)) if actual.as_ref() == &Self::Any)

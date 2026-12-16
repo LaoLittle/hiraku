@@ -5,7 +5,6 @@ use bevy::{
 };
 use crate::storage::{PreparedSlotMutation, Publication, StorageError, StorageTask};
 
-#[path = "save_capture.rs"]
 mod checkpoint;
 pub(crate) use checkpoint::{capture_snapshots, request_runtime_save, request_story_save};
 use checkpoint::SnapshotRequest;

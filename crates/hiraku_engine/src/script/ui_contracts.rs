@@ -443,7 +443,14 @@ fn collect_type_expr_roots(ty: &hiraku_script::TypeExpr, out: &mut std::collecti
                 collect_type_expr_roots(item, out);
             }
         }
-        TypeExprKind::Function { parameters, result } => {
+        TypeExprKind::Function {
+            receiver,
+            parameters,
+            result,
+        } => {
+            if let Some(receiver) = receiver {
+                collect_type_expr_roots(receiver, out);
+            }
             for p in parameters {
                 collect_type_expr_roots(p, out);
             }

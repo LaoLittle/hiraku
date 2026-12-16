@@ -171,5 +171,4 @@ pub(crate) fn capture_snapshots(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32"), not(target_os = "android")))]
-#[path = "save_capture_tests.rs"]
 mod tests;

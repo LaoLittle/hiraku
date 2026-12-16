@@ -4,7 +4,7 @@ use crate::script::capabilities::geometry::ActorPlacement;
 use crate::script::capabilities::schema::{StoryControlBuiltins, story_host_schema};
 use crate::script::capabilities::ui_roles::{UiRoleCodec, UiTarget};
 use crate::script::capabilities::{
-    ActorIdentity, CHOICE_OPTION_HANDLE_TYPE, CameraHandle, CameraOperation, CameraScope,
+    ActorIdentity, CHOICE_BUILDER_HANDLE_TYPE, CHOICE_OPTION_HANDLE_TYPE, CameraHandle, CameraOperation, CameraScope,
     NativeSubmission, OperationSubmission, StoryCallOutcome, StoryControl, StoryEffect,
     StoryTaskKind, actor_patch, clock, is_callable, movie, native_api, scene_visuals, scoped_api,
     sound, ui_overlay,
@@ -209,6 +209,15 @@ impl StoryNativeHost {
             }));
         }
         if call.builtin == self.controls.option {
+            let Some(Value::Handle {
+                type_id: CHOICE_BUILDER_HANDLE_TYPE,
+                id: builder,
+            }) = &call.receiver
+            else {
+                return Err(StoryHostError::InvalidArguments(
+                    "option requires a ChoiceBuilder receiver",
+                ));
+            };
             let label = call
                 .arguments
                 .first()
@@ -228,6 +237,7 @@ impl StoryNativeHost {
                     "option requires a trailing closure",
                 ))?;
             return Ok(StoryCallOutcome::Control(StoryControl::AddChoiceOption {
+                builder: *builder,
                 label,
                 closure,
             }));

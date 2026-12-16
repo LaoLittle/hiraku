@@ -202,5 +202,4 @@ pub(crate) fn animate_camera_shake(
 }
 
 #[cfg(test)]
-#[path = "camera_shake_tests.rs"]
 mod tests;

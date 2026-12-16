@@ -453,7 +453,20 @@ impl ExecutionRuntime {
         Ok(())
     }
 
+    pub(crate) fn next_execution_handle(&self) -> u64 {
+        self.next_execution
+    }
+
     pub(crate) fn spawn(&mut self, closure: &Value, mode: ExecutionMode) -> Result<ExecutionId, ExecutionRuntimeError> {
+        self.spawn_with_args(closure, Vec::new(), mode)
+    }
+
+    pub(crate) fn spawn_with_args(
+        &mut self,
+        closure: &Value,
+        args: Vec<Value>,
+        mode: ExecutionMode,
+    ) -> Result<ExecutionId, ExecutionRuntimeError> {
         if mode == ExecutionMode::Main { return Err(ExecutionRuntimeError::InvalidChildMode); }
         let execution = ExecutionId(self.next_execution);
         let next_execution = self.next_execution.checked_add(1).ok_or(ExecutionRuntimeError::ExecutionIdsExhausted)?;
@@ -465,7 +478,7 @@ impl ExecutionRuntime {
             _ => self.entry,
         };
         let code = self.program.modules.get(module.0 as usize).ok_or(VmError::ProgramFingerprintMismatch)?.execution_bytecode().clone();
-        let vm = Vm::from_callable(code, &closure, Vec::new())?;
+        let vm = Vm::from_callable(code, &closure, args)?;
         let usage = self.usage.add(ExecutionUsage::vm(&vm));
         usage.validate(ExecutionUsage::shared(&self.objects, &self.globals))?;
         self.next_execution = next_execution;

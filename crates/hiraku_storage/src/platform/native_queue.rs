@@ -255,5 +255,4 @@ impl Job {
 }
 
 #[cfg(test)]
-#[path = "native_queue_tests.rs"]
 mod tests;

@@ -1278,5 +1278,4 @@ mod batch_tests {
 }
 
 #[cfg(test)]
-#[path = "ingress_scoped_tests.rs"]
 mod scoped_tests;

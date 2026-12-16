@@ -1,13 +1,8 @@
-#[path = "enums.rs"]
 mod enums;
-#[path = "inference.rs"]
 mod inference;
-#[path = "lifecycle.rs"]
 mod lifecycle;
-#[path = "strings.rs"]
 mod strings;
 pub use strings::{auto_text_id, normalize_text_id_path, salted_text_id};
-#[path = "type_admission.rs"]
 mod type_admission;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -637,6 +632,7 @@ struct Lowerer<'hir, 'manifest> {
     current_function: Option<HirFunctionId>,
     return_context: Vec<Option<ScriptType>>,
     loop_depth: usize,
+    implicit_receiver: Option<(HirLocalId, TypeId)>,
     refinements: Vec<BTreeMap<HirLocalId, ScriptType>>,
     errors: Vec<LoweringError>,
     numeric_hints: BTreeSet<usize>,
@@ -743,6 +739,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             current_function: None,
             return_context: Vec::new(),
             loop_depth: 0,
+            implicit_receiver: None,
             refinements: Vec::new(),
             errors: Vec::new(),
             numeric_hints: BTreeSet::new(),
@@ -1165,6 +1162,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         protocol: witness.protocol.clone(),
                         method,
                         signature: ScriptType::Callable {
+                            receiver: None,
                             parameters,
                             result: Box::new(result),
                         },
@@ -1281,6 +1279,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.return_context
             .push((return_type.is_some() || statement_commit).then(|| expected_result.clone()));
         let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        let saved_implicit_receiver = self.implicit_receiver.take();
         let body = if return_type.is_some()
             && !matches!(expected_result, ScriptType::Unit | ScriptType::Never)
         {
@@ -1312,6 +1311,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         } else {
             self.lower_block(body, false)
         };
+        self.implicit_receiver = saved_implicit_receiver;
         self.loop_depth = saved_loop_depth;
         self.return_context.pop();
         let inferred_result =
@@ -2358,6 +2358,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         return self.external_accessor_call(symbol, &[], expression.span);
                     }
                     let ty = ScriptType::Callable {
+                        receiver: None,
                         parameters: signature.parameters.clone(),
                         result: Box::new(signature.result.clone()),
                     };
@@ -2721,14 +2722,37 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         expression.span,
                     );
                 }
+                let desugared_implicit_callee = if let ExprKind::Ident(name) = &syntax_callee.kind
+                {
+                    let name_sym = self.symbol(name);
+                    if self.resolve_local(name_sym).is_none()
+                        && self.implicit_receiver_has_member(name, true)
+                    {
+                        Some(Expr {
+                            kind: ExprKind::Member {
+                                object: Box::new(Expr {
+                                    kind: ExprKind::Ident("self".into()),
+                                    span: syntax_callee.span,
+                                }),
+                                name: name.clone(),
+                            },
+                            span: syntax_callee.span,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let effective_callee = desugared_implicit_callee.as_ref().unwrap_or(syntax_callee);
                 let previous_direct = self.direct_callee;
                 self.direct_callee = matches!(
-                    syntax_callee.kind,
+                    effective_callee.kind,
                     ExprKind::Ident(_) | ExprKind::Member { .. }
                 );
-                let mut callee = self.lower_expression(syntax_callee);
+                let mut callee = self.lower_expression(effective_callee);
                 self.direct_callee = previous_direct;
-                let mut function = self.resolve_call(expression);
+                let mut function = self.resolve_call_callee(effective_callee);
                 if let HirExprKind::Function(id) = callee.kind {
                     function = ResolvedFunction::User(id);
                 }
@@ -2814,15 +2838,62 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         callee = self.alloc_expression(
                             HirExprKind::Unresolved(symbol),
                             ScriptType::Callable {
+                                receiver: None,
                                 parameters: signature.parameters.clone(),
                                 result: Box::new(signature.result.clone()),
                             },
-                            syntax_callee.span,
+                            effective_callee.span,
                         );
                     }
                 }
+                // Support calling a local receiver-lambda with method-call syntax: `b.f(args)`.
                 if function == ResolvedFunction::Dynamic
-                    && let ExprKind::Member { name, .. } = &syntax_callee.kind
+                    && receiver.is_none()
+                    && let ExprKind::Member { name, .. } = &effective_callee.kind
+                    && let HirExprKind::Member { object, .. } = callee.kind
+                {
+                    let name_sym = self.symbol(name);
+                    if let Some(local) = self.resolve_local(name_sym) {
+                        let local_ty_id = self.locals[local.0 as usize].ty;
+                        if let Some(ScriptType::Callable {
+                            receiver: Some(expected_recv),
+                            ..
+                        }) = self.types.get(local_ty_id).cloned()
+                            && expected_recv.accepts(self.expression_type(object))
+                        {
+                            callee = self.alloc_typed_expression(
+                                HirExprKind::Local(local),
+                                local_ty_id,
+                                effective_callee.span,
+                            );
+                            receiver = Some(object);
+                        }
+                    }
+                }
+                // Support calling a receiver-lambda directly inside a matching implicit receiver scope.
+                if function == ResolvedFunction::Dynamic
+                    && receiver.is_none()
+                    && let Some((self_local, self_ty_id)) = self.implicit_receiver
+                    && let ScriptType::Callable {
+                        receiver: Some(expected_recv),
+                        parameters: expected_params,
+                        ..
+                    } = self.expression_type(callee).clone()
+                    && arguments.len() + usize::from(trailing_block.is_some())
+                        == expected_params.len()
+                    && self
+                        .types
+                        .get(self_ty_id)
+                        .is_some_and(|self_ty| expected_recv.accepts(self_ty))
+                {
+                    receiver = Some(self.alloc_typed_expression(
+                        HirExprKind::Local(self_local),
+                        self_ty_id,
+                        effective_callee.span,
+                    ));
+                }
+                if function == ResolvedFunction::Dynamic
+                    && let ExprKind::Member { name, .. } = &effective_callee.kind
                     && let HirExprKind::Member { object, .. } = callee.kind
                     && let Some(owner) = match self.expression_type(object) {
                         ScriptType::Struct {
@@ -2835,7 +2906,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     }
                 {
                     let owner = self.symbols.resolve(owner).unwrap_or("<unknown>");
-                    self.error(format!("unknown method `{name}` for `{owner}`; cross-module extension methods must be exported with `global fn`"), syntax_callee.span);
+                    self.error(format!("unknown method `{name}` for `{owner}`; cross-module extension methods must be exported with `global fn`"), effective_callee.span);
                     return self.alloc_expression(
                         HirExprKind::Literal(HirLiteral::Unit),
                         ScriptType::Never,
@@ -2843,7 +2914,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     );
                 }
                 if function == ResolvedFunction::Dynamic
-                    && let ExprKind::Member { name, .. } = &syntax_callee.kind
+                    && let ExprKind::Member { name, .. } = &effective_callee.kind
                     && let HirExprKind::Member { object, .. } = callee.kind
                     && let ScriptType::Named(owner) = self.expression_type(object)
                 {
@@ -2854,7 +2925,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     {
                         self.error(
                             format!("removed method `{owner}.{name}`; use {replacement}"),
-                            syntax_callee.span,
+                            effective_callee.span,
                         );
                         return self.alloc_expression(
                             HirExprKind::Literal(HirLiteral::Unit),
@@ -2864,7 +2935,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     }
                     self.error(
                         format!("unknown method `{name}` for `{owner}`"),
-                        syntax_callee.span,
+                        effective_callee.span,
                     );
                     return self.alloc_expression(
                         HirExprKind::Literal(HirLiteral::Unit),
@@ -2950,12 +3021,12 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     let expected = match expected {
                         ScriptType::Union(arms) => {
                             let mut plain = arms.iter().filter(|arm| {
-                                !matches!(arm, ScriptType::Callable { parameters, .. } if parameters.is_empty())
+                                !matches!(arm, ScriptType::Callable { receiver: None, parameters, .. } if parameters.is_empty())
                             });
                             match (plain.next(), plain.next()) {
                                 (Some(single), None)
                                     if arms.iter().any(|arm| {
-                                        matches!(arm, ScriptType::Callable { parameters, result } if parameters.is_empty() && result.as_ref() == single)
+                                        matches!(arm, ScriptType::Callable { receiver: None, parameters, result } if parameters.is_empty() && result.as_ref() == single)
                                     }) =>
                                 {
                                     single
@@ -3173,7 +3244,20 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         .map(|function| (Some(function.parameters.clone()), None))
                         .unwrap_or((None, None)),
                     _ => match self.expression_type(callee) {
-                        ScriptType::Callable { parameters, .. } => (Some(parameters.clone()), None),
+                        ScriptType::Callable {
+                            receiver: expected_recv,
+                            parameters,
+                            ..
+                        } => {
+                            let mut full = Vec::with_capacity(
+                                usize::from(expected_recv.is_some()) + parameters.len(),
+                            );
+                            if let Some(recv) = expected_recv {
+                                full.push((**recv).clone());
+                            }
+                            full.extend(parameters.iter().cloned());
+                            (Some(full), None)
+                        }
                         _ => (None, None),
                     },
                 };
@@ -3552,6 +3636,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             ExprKind::Lambda { parameters, body } => {
                 self.return_context.push(None);
                 let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+                let saved_implicit_receiver = self.implicit_receiver.take();
                 self.scopes.push(BTreeMap::new());
                 let parameters = parameters
                     .iter()
@@ -3565,11 +3650,13 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     })
                     .collect::<Vec<_>>();
                 let body = self.lower_value_block(body, false);
+                self.implicit_receiver = saved_implicit_receiver;
                 self.loop_depth = saved_loop_depth;
                 self.return_context.pop();
                 self.scopes.pop();
                 let result = self.checked_callable_result(body, None);
                 let signature = ScriptType::Callable {
+                    receiver: None,
                     parameters: parameters
                         .iter()
                         .map(|id| {
@@ -3596,13 +3683,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             ExprKind::Block(block) => {
                 self.return_context.push(None);
                 let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+                let saved_implicit_receiver = self.implicit_receiver.take();
                 let block = self.lower_value_block(block, true);
+                self.implicit_receiver = saved_implicit_receiver;
                 self.loop_depth = saved_loop_depth;
                 self.return_context.pop();
                 let result = self.checked_callable_result(block, None);
                 (
                     HirExprKind::Block(block),
                     ScriptType::Callable {
+                        receiver: None,
                         parameters: Vec::new(),
                         result: Box::new(result),
                     },
@@ -3635,6 +3725,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         let callee = self.alloc_expression(
                             HirExprKind::Unresolved(symbol),
                             ScriptType::Callable {
+                                receiver: None,
                                 parameters: signature.parameters.clone(),
                                 result: Box::new(signature.result.clone()),
                             },
@@ -3968,7 +4059,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         }
         self.return_context.push(None);
         let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        let saved_implicit_receiver = self.implicit_receiver.take();
         let block = self.lower_block(block, true);
+        self.implicit_receiver = saved_implicit_receiver;
         self.loop_depth = saved_loop_depth;
         self.return_context.pop();
         self.alloc_expression(HirExprKind::Block(block), ScriptType::Function, block.span)
@@ -4115,6 +4208,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             );
         }
         if let Some(ScriptType::Callable {
+            receiver: expected_receiver,
             parameters: expected_parameters,
             result,
         }) = expected
@@ -4135,28 +4229,33 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 );
             }
             self.scopes.push(BTreeMap::new());
-            let locals = parameters
-                .iter()
-                .enumerate()
-                .map(|(index, parameter)| {
-                    let expected = expected_parameters
-                        .get(index)
-                        .cloned()
-                        .unwrap_or(ScriptType::Any);
-                    let ty = parameter
-                        .ty
-                        .as_ref()
-                        .and_then(|ty| self.type_from_ast(ty))
-                        .unwrap_or_else(|| expected.clone());
-                    self.check_assignment(&ty, &expected, parameter.span);
-                    self.declare_local(&parameter.name, ty, false, parameter.span)
-                })
-                .collect::<Vec<_>>();
+            let mut locals =
+                Vec::with_capacity(usize::from(expected_receiver.is_some()) + parameters.len());
+            let next_implicit_receiver = expected_receiver.as_deref().map(|recv_ty| {
+                let local = self.declare_local("self", recv_ty.clone(), false, expression.span);
+                locals.push(local);
+                (local, self.locals[local.0 as usize].ty)
+            });
+            for (index, parameter) in parameters.iter().enumerate() {
+                let expected = expected_parameters
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(ScriptType::Any);
+                let ty = parameter
+                    .ty
+                    .as_ref()
+                    .and_then(|ty| self.type_from_ast(ty))
+                    .unwrap_or_else(|| expected.clone());
+                self.check_assignment(&ty, &expected, parameter.span);
+                locals.push(self.declare_local(&parameter.name, ty, false, parameter.span));
+            }
             let mut statements = Vec::new();
             let infer_result = result.has_type_parameters();
             self.return_context
                 .push((!infer_result).then(|| (**result).clone()));
             let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+            let saved_implicit_receiver =
+                std::mem::replace(&mut self.implicit_receiver, next_implicit_receiver);
             for (index, statement) in body.statements.iter().enumerate() {
                 if index + 1 == body.statements.len()
                     && **result != ScriptType::Unit
@@ -4185,6 +4284,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 statements: self.arena.alloc_slice_copy(&statements),
                 span: body.span,
             });
+            self.implicit_receiver = saved_implicit_receiver;
             self.loop_depth = saved_loop_depth;
             self.return_context.pop();
             let actual_result = if infer_result {
@@ -4204,6 +4304,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     return_value: !matches!(actual_result, ScriptType::Unit | ScriptType::Never),
                 },
                 ScriptType::Callable {
+                    receiver: expected_receiver.clone(),
                     parameters: expected_parameters.clone(),
                     result: Box::new(actual_result),
                 },
@@ -4759,19 +4860,29 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         if matches!(
             function,
             ResolvedFunction::Dynamic | ResolvedFunction::External(_)
-        ) && let ScriptType::Callable { parameters, .. } = self.expression_type(callee).clone()
+        ) && let ScriptType::Callable {
+            receiver,
+            parameters,
+            ..
+        } = self.expression_type(callee).clone()
         {
-            if parameters.len() != arguments.len() {
+            let expected_len = usize::from(receiver.is_some()) + parameters.len();
+            if expected_len != arguments.len() {
                 self.error(
                     format!(
                         "function expects {} arguments, got {}",
-                        parameters.len(),
+                        expected_len,
                         arguments.len()
                     ),
                     span,
                 );
             }
-            for (expected, actual) in parameters.iter().zip(arguments) {
+            for (expected, actual) in receiver
+                .as_deref()
+                .into_iter()
+                .chain(parameters.iter())
+                .zip(arguments)
+            {
                 self.check_assignment(
                     expected,
                     &self.expression_type(actual.value).clone(),
@@ -5148,6 +5259,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         self.manifest
             .and_then(|manifest| manifest.signature(builtin))
             .map_or(ScriptType::Any, |signature| ScriptType::Callable {
+                receiver: None,
                 parameters: signature
                     .receiver
                     .iter()
@@ -5156,6 +5268,46 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .collect(),
                 result: Box::new(signature.result.clone()),
             })
+    }
+
+    fn implicit_receiver_has_member(&mut self, name: &str, is_call: bool) -> bool {
+        let Some((_, recv_ty_id)) = self.implicit_receiver else {
+            return false;
+        };
+        let Some(recv_ty) = self.types.get(recv_ty_id).cloned() else {
+            return false;
+        };
+        let member_sym = self.symbol(name);
+        let getter_sym = self.symbol(&format!("get#{name}"));
+        if is_call {
+            if let ScriptType::Named(owner) = &recv_ty
+                && let Some(manifest) = self.manifest
+                && let Some(owner_name) = self.symbols.resolve(*owner)
+                && let Some(builtin) = manifest.resolve_selector(owner_name, name)
+                && manifest
+                    .signature(builtin)
+                    .is_some_and(|s| s.receiver.is_some())
+            {
+                return true;
+            }
+            if self.methods.contains_key(&(recv_ty_id, member_sym))
+                || self.protocol_methods.contains_key(&(recv_ty_id, member_sym))
+                || self.external_methods.contains_key(&(recv_ty_id, member_sym))
+            {
+                return true;
+            }
+        }
+        if self.methods.contains_key(&(recv_ty_id, getter_sym))
+            || self.external_methods.contains_key(&(recv_ty_id, getter_sym))
+        {
+            return true;
+        }
+        match &recv_ty {
+            ScriptType::Struct { fields, .. }
+            | ScriptType::Record(fields)
+            | ScriptType::PartialRecord(fields) => fields.contains_key(name),
+            _ => false,
+        }
     }
 
     fn lower_identifier(&mut self, name: &str, span: Span) -> &'hir HirExpr<'hir> {
@@ -5177,6 +5329,19 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 self.locals[local.0 as usize].ty,
                 span,
             );
+        }
+        if self.implicit_receiver_has_member(name, false) {
+            let synthetic = Expr {
+                kind: ExprKind::Member {
+                    object: Box::new(Expr {
+                        kind: ExprKind::Ident("self".into()),
+                        span,
+                    }),
+                    name: name.to_owned(),
+                },
+                span,
+            };
+            return self.lower_expression(&synthetic);
         }
         if let Some(global) = self.global_names.get(&symbol).copied() {
             return self.alloc_typed_expression(
@@ -5230,6 +5395,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             .external_functions
             .get(&symbol)
             .map_or(ScriptType::Any, |signature| ScriptType::Callable {
+                receiver: None,
                 parameters: signature.parameters.clone(),
                 result: Box::new(signature.result.clone()),
             });
@@ -5254,6 +5420,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 let symbol = self.symbol(name);
                 if let Some(local) = self.resolve_local(symbol) {
                     HirPlace::Local(local)
+                } else if let Some((recv_local, _)) = self.implicit_receiver
+                    && self.implicit_receiver_has_member(name, false)
+                {
+                    let object = self.arena.alloc(HirPlace::Local(recv_local));
+                    HirPlace::Member {
+                        object,
+                        member: symbol,
+                    }
                 } else if let Some(global) = self.global_names.get(&symbol).copied() {
                     HirPlace::Global(global)
                 } else {
@@ -5419,6 +5593,18 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         let ExprKind::Call { callee, .. } = &expression.kind else {
             return ResolvedFunction::Dynamic;
         };
+        if let ExprKind::Ident(name) = &callee.kind {
+            let name_sym = self.symbol(name);
+            if self.resolve_local(name_sym).is_none()
+                && self.implicit_receiver_has_member(name, true)
+            {
+                return ResolvedFunction::Dynamic;
+            }
+        }
+        self.resolve_call_callee(callee)
+    }
+
+    fn resolve_call_callee(&mut self, callee: &Expr) -> ResolvedFunction {
         if let Some(builtin) = self.native_module_member(callee) {
             return ResolvedFunction::Builtin(builtin);
         }
@@ -5848,7 +6034,15 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     _ => ScriptType::Union(alternatives),
                 })
             }
-            TypeExprKind::Function { parameters, result } => Some(ScriptType::Callable {
+            TypeExprKind::Function {
+                receiver,
+                parameters,
+                result,
+            } => Some(ScriptType::Callable {
+                receiver: match receiver {
+                    Some(receiver) => Some(Box::new(self.type_from_ast(receiver)?)),
+                    None => None,
+                },
                 parameters: parameters
                     .iter()
                     .map(|ty| self.type_from_ast(ty))
@@ -6187,6 +6381,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     fn function_type(&self, function: HirFunctionId) -> ScriptType {
         let declaration = &self.functions[function.0 as usize];
         ScriptType::Callable {
+            receiver: None,
             parameters: declaration.parameters.clone(),
             result: Box::new(declaration.result.clone()),
         }
@@ -6509,12 +6704,20 @@ fn infer_type_argument(
 ) {
     match (parameter, actual) {
         (
-            ScriptType::Callable { parameters, result },
             ScriptType::Callable {
+                receiver,
+                parameters,
+                result,
+            },
+            ScriptType::Callable {
+                receiver: actual_receiver,
                 parameters: actuals,
                 result: actual_result,
             },
         ) => {
+            if let (Some(receiver), Some(actual_receiver)) = (receiver, actual_receiver) {
+                infer_type_argument(receiver, actual_receiver, substitutions);
+            }
             for (parameter, actual) in parameters.iter().zip(actuals) {
                 infer_type_argument(parameter, actual, substitutions);
             }
@@ -6611,7 +6814,14 @@ pub(crate) fn discard_script_type(ty: ScriptType) {
     let mut pending = vec![ty];
     while let Some(ty) = pending.pop() {
         match ty {
-            ScriptType::Callable { parameters, result } => {
+            ScriptType::Callable {
+                receiver,
+                parameters,
+                result,
+            } => {
+                if let Some(receiver) = receiver {
+                    pending.push(*receiver);
+                }
                 pending.extend(parameters);
                 pending.push(*result);
             }
@@ -6667,7 +6877,14 @@ fn substitute_admitted_type(
     substitutions: &BTreeMap<SymbolId, ScriptType>,
 ) -> ScriptType {
     match ty {
-        ScriptType::Callable { parameters, result } => ScriptType::Callable {
+        ScriptType::Callable {
+            receiver,
+            parameters,
+            result,
+        } => ScriptType::Callable {
+            receiver: receiver
+                .as_deref()
+                .map(|ty| Box::new(substitute_admitted_type(ty, substitutions))),
             parameters: parameters
                 .iter()
                 .map(|ty| substitute_admitted_type(ty, substitutions))

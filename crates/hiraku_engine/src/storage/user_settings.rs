@@ -11,7 +11,6 @@ use super::storage_base_path;
 const USER_SETTINGS_PATH: &str = "hiraku.hson";
 const USER_SETTINGS_KEY: &str = "hiraku";
 
-#[path = "reading_preferences.rs"]
 mod reading;
 pub use reading::{AutoVoice, ReadingPreferences};
 

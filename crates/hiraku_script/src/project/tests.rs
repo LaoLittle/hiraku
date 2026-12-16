@@ -515,7 +515,9 @@ fn overloaded_native_callables_infer_ui_open_props_and_return_types() {
             FunctionSignature {
                 receiver: None,
                 parameters: vec![ScriptType::Callable {
+                    receiver: None,
                     parameters: vec![ScriptType::Callable {
+                        receiver: None,
                         parameters: vec![r.clone()],
                         result: Box::new(ScriptType::Unit),
                     }],
@@ -534,7 +536,9 @@ fn overloaded_native_callables_infer_ui_open_props_and_return_types() {
             FunctionSignature {
                 receiver: None,
                 parameters: vec![ScriptType::Callable {
+                    receiver: None,
                     parameters: vec![ScriptType::Callable {
+                        receiver: None,
                         parameters: vec![],
                         result: Box::new(ScriptType::Unit),
                     }],
@@ -554,9 +558,11 @@ fn overloaded_native_callables_infer_ui_open_props_and_return_types() {
                 receiver: None,
                 parameters: vec![
                     ScriptType::Callable {
+                        receiver: None,
                         parameters: vec![
                             p.clone(),
                             ScriptType::Callable {
+                                receiver: None,
                                 parameters: vec![r.clone()],
                                 result: Box::new(ScriptType::Unit),
                             },

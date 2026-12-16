@@ -489,7 +489,12 @@ impl UiDocument {
 }
 
 fn classify_close_param(ty: &ScriptType) -> Option<(bool, bool, bool)> {
-    let ScriptType::Callable { parameters, result } = ty else {
+    let ScriptType::Callable {
+        receiver: None,
+        parameters,
+        result,
+    } = ty
+    else {
         return None;
     };
     if !matches!(result.as_ref(), ScriptType::Unit | ScriptType::Any) {

@@ -80,7 +80,14 @@ impl FunctionSignature {
                         out.push(*id);
                     }
                 }
-                Callable { parameters, result } => {
+                Callable {
+                    receiver,
+                    parameters,
+                    result,
+                } => {
+                    if let Some(receiver) = receiver {
+                        collect(receiver, out);
+                    }
                     for ty in parameters {
                         collect(ty, out);
                     }
@@ -643,7 +650,14 @@ impl BuiltinManifest {
                         walk(ty, visit);
                     }
                 }
-                T::Callable { parameters, result } => {
+                T::Callable {
+                    receiver,
+                    parameters,
+                    result,
+                } => {
+                    if let Some(receiver) = receiver {
+                        walk(receiver, visit);
+                    }
                     for ty in parameters {
                         walk(ty, visit);
                     }

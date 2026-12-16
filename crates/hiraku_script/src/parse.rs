@@ -1942,6 +1942,23 @@ impl Parser {
         while self.budget_error.is_none() {
             let checkpoint = self.index;
             if self.at(TokenKind::Dot) {
+                if self.peek().kind == TokenKind::LParen {
+                    let start = ty.span;
+                    self.advance();
+                    let mut fn_ty = self.parse_parenthesized_type(start);
+                    match &mut fn_ty.kind {
+                        TypeExprKind::Function { receiver, .. } => {
+                            *receiver = Some(Box::new(ty));
+                        }
+                        _ => {
+                            self.error_here(
+                                "expected `-> ReturnType` after receiver function parameter list",
+                            );
+                        }
+                    }
+                    ty = fn_ty;
+                    break;
+                }
                 let valid_member = matches!(self.peek().kind, TokenKind::Ident(_));
                 ty = self.parse_type_member(ty);
                 if !valid_member {
@@ -2034,6 +2051,7 @@ impl Parser {
             let span = Span::join(&start, &result.span);
             TypeExpr {
                 kind: TypeExprKind::Function {
+                    receiver: None,
                     parameters,
                     result: Box::new(result),
                 },

@@ -300,5 +300,4 @@ pub(super) fn shutdown() {
 }
 
 #[cfg(test)]
-#[path = "client_tests.rs"]
 mod tests;

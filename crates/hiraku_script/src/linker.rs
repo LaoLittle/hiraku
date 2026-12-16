@@ -616,7 +616,20 @@ fn canonical_type(
                 })
                 .collect(),
         },
-        T::Callable { parameters, result } => T::Callable {
+        T::Callable {
+            receiver,
+            parameters,
+            result,
+        } => T::Callable {
+            receiver: receiver.as_deref().map(|ty| {
+                Box::new(canonical_type(
+                    ty,
+                    manifest,
+                    module,
+                    symbols,
+                    global_types,
+                ))
+            }),
             parameters: parameters
                 .iter()
                 .map(|ty| canonical_type(ty, manifest, module, symbols, global_types))
@@ -765,6 +778,48 @@ fn parameter_accepts(
                     })
                 })
         }
+        (
+            T::Callable {
+                receiver: expected_receiver,
+                parameters: expected_params,
+                result: expected_result,
+            },
+            T::Callable {
+                receiver: actual_receiver,
+                parameters: actual_params,
+                result: actual_result,
+            },
+        ) => {
+            let receiver_ok = match (expected_receiver, actual_receiver) {
+                (None, None) => true,
+                (Some(expected), Some(actual)) => {
+                    if let T::TypeParameter(id) = expected.as_ref()
+                        && !substitutions.contains_key(id)
+                    {
+                        substitutions.insert(*id, actual.as_ref().clone());
+                        true
+                    } else {
+                        actual.accepts(expected)
+                    }
+                }
+                _ => false,
+            };
+            receiver_ok
+                && expected_params.len() == actual_params.len()
+                && expected_params.iter().zip(actual_params).all(|(e, a)| {
+                    if let T::TypeParameter(id) = e && !substitutions.contains_key(id) {
+                        substitutions.insert(*id, a.clone());
+                        true
+                    } else {
+                        a.accepts(e)
+                    }
+                })
+                && if expected_result.has_type_parameters() && actual_result.as_ref() != &T::Any {
+                    parameter_accepts(expected_result, actual_result, substitutions)
+                } else {
+                    expected_result.accepts(actual_result)
+                }
+        }
         (T::Map(ek, ev), T::Map(ak, av)) => {
             parameter_accepts(ek, ak, substitutions) && parameter_accepts(ev, av, substitutions)
         }
@@ -783,10 +838,12 @@ mod tests {
         use crate::ScriptType as T;
         let parameter = SymbolId(0);
         let expected = T::Callable {
+            receiver: None,
             parameters: vec![T::TypeParameter(parameter)],
             result: Box::new(T::List(Box::new(T::TypeParameter(parameter)))),
         };
         let callback = |parameters, result| T::Callable {
+            receiver: None,
             parameters,
             result: Box::new(result),
         };
@@ -815,6 +872,7 @@ mod tests {
             );
         }
         let optional = T::Callable {
+            receiver: None,
             parameters: vec![T::Optional(Box::new(T::TypeParameter(parameter)))],
             result: Box::new(T::Unit),
         };
@@ -967,9 +1025,7 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "linker/native_enum_tests.rs"]
 mod native_enum_tests;
 
 #[cfg(test)]
-#[path = "linker/relocation_tests.rs"]
 mod relocation_tests;

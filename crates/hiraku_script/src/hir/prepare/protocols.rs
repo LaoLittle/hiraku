@@ -428,7 +428,14 @@ pub(crate) fn canonical(ty: &TypeExpr) -> TypeExpr {
             | TypeExprKind::Applied {
                 arguments: types, ..
             } => types.iter_mut().for_each(clear),
-            TypeExprKind::Function { parameters, result } => {
+            TypeExprKind::Function {
+                receiver,
+                parameters,
+                result,
+            } => {
+                if let Some(receiver) = receiver {
+                    clear(receiver);
+                }
                 parameters.iter_mut().for_each(clear);
                 clear(result);
             }

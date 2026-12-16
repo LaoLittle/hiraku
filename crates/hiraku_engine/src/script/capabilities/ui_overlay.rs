@@ -278,6 +278,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
             hiraku_script::FunctionSignature {
                 receiver: None,
                 parameters: vec![ScriptType::Callable {
+                    receiver: None,
                     parameters: Vec::new(),
                     result: Box::new(ui_node.clone()),
                 }],
@@ -294,6 +295,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
                 receiver: None,
                 parameters: vec![
                     ScriptType::Callable {
+                        receiver: None,
                         parameters: vec![props.clone()],
                         result: Box::new(ui_node),
                     },

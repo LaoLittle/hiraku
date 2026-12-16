@@ -313,6 +313,7 @@ pub(crate) enum StoryControl {
         closure: Value,
     },
     AddChoiceOption {
+        builder: u64,
         label: String,
         closure: Value,
     },
@@ -454,6 +455,7 @@ fn is_callable(value: &Value) -> bool {
 #[hks(name = "ActorIdentity", handle_type = ACTOR_HANDLE_TYPE)]
 pub(crate) struct ActorIdentity(pub(crate) u64);
 
+pub(crate) const CHOICE_BUILDER_HANDLE_TYPE: u32 = 0x43424c44;
 pub(crate) const CHOICE_OPTION_HANDLE_TYPE: u32 = 0x434f5054;
 #[derive(Clone, Copy, hiraku_script::HksHandle)]
 #[hks(name = "ChoiceOption", handle_type = CHOICE_OPTION_HANDLE_TYPE)]

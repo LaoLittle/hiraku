@@ -276,11 +276,9 @@ pub(super) fn decode_bool(payload: Option<HsonValue>) -> Result<bool, StorageErr
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "profile_cache_tests.rs"]
 mod cache_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "profile_budget_tests.rs"]
 mod budget_tests;
 
 #[cfg(test)]

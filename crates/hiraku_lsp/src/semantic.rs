@@ -212,8 +212,21 @@ pub fn type_name(ty: &T, symbols: &SymbolManifest) -> String {
             type_name(value, symbols)
         ),
         T::TupleOf(types) => format!("({})", list(types)),
-        T::Callable { parameters, result } => {
-            format!("({}) -> {}", list(parameters), type_name(result, symbols))
+        T::Callable {
+            receiver,
+            parameters,
+            result,
+        } => {
+            if let Some(receiver) = receiver {
+                format!(
+                    "{}.({}) -> {}",
+                    type_name(receiver, symbols),
+                    list(parameters),
+                    type_name(result, symbols)
+                )
+            } else {
+                format!("({}) -> {}", list(parameters), type_name(result, symbols))
+            }
         }
         T::Union(types) => types
             .iter()
@@ -318,6 +331,7 @@ mod tests {
     fn optional_callable_and_nested_optional_type_names_are_unambiguous() {
         let symbols = SymbolManifest::default();
         let callable = T::Callable {
+            receiver: None,
             parameters: vec![T::Int],
             result: Box::new(T::Unit),
         };

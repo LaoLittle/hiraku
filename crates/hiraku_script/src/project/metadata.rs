@@ -145,9 +145,19 @@ impl Budget {
                     admitted.charge(types.len(), slice_bytes::<TypeExpr>(types.len()))?;
                     pending.extend(types);
                 }
-                TypeExprKind::Function { parameters, result } => {
-                    let children = parameters.len().saturating_add(1);
+                TypeExprKind::Function {
+                    receiver,
+                    parameters,
+                    result,
+                } => {
+                    let children = parameters
+                        .len()
+                        .saturating_add(1)
+                        .saturating_add(usize::from(receiver.is_some()));
                     admitted.charge(children, slice_bytes::<TypeExpr>(children))?;
+                    if let Some(receiver) = receiver {
+                        pending.push(receiver);
+                    }
                     pending.extend(parameters);
                     pending.push(result);
                 }

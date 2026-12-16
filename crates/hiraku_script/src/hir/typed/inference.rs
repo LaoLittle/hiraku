@@ -58,6 +58,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             current_function: self.current_function,
             return_context: self.return_context,
             loop_depth: self.loop_depth,
+            implicit_receiver: self.implicit_receiver,
             refinements: self.refinements,
             errors: self.errors,
             numeric_hints: self.numeric_hints,
@@ -435,7 +436,18 @@ pub(super) fn check_type_with<'a>(
             return Err(vec![work_error(span)]);
         }
         let (children, bytes, overhead) = match ty {
-            ScriptType::Callable { parameters, .. } => (parameters.len().saturating_add(1), 0, 0),
+            ScriptType::Callable {
+                receiver,
+                parameters,
+                ..
+            } => (
+                parameters
+                    .len()
+                    .saturating_add(1)
+                    .saturating_add(usize::from(receiver.is_some())),
+                0,
+                0,
+            ),
             ScriptType::TupleOf(types) | ScriptType::Union(types) => (types.len(), 0, 0),
             ScriptType::Optional(_) | ScriptType::List(_) => (1, 0, 0),
             ScriptType::Enum {
@@ -512,7 +524,14 @@ pub(super) fn check_type_with<'a>(
         *work += cost;
         let next = depth + 1;
         match ty {
-            ScriptType::Callable { parameters, result } => {
+            ScriptType::Callable {
+                receiver,
+                parameters,
+                result,
+            } => {
+                if let Some(receiver) = receiver {
+                    pending.push((receiver, next, replace));
+                }
                 pending.extend(parameters.iter().map(|ty| (ty, next, replace)));
                 pending.push((result, next, replace));
             }

@@ -2500,6 +2500,7 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
             hiraku_script::FunctionSignature {
                 receiver: Some(ui_node_ty.clone()),
                 parameters: vec![ScriptType::Callable {
+                    receiver: None,
                     parameters: Vec::new(),
                     result: Box::new(ui_node_ty.clone()),
                 }],
@@ -2515,6 +2516,7 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
             hiraku_script::FunctionSignature {
                 receiver: Some(ui_node_ty.clone()),
                 parameters: vec![ScriptType::Callable {
+                    receiver: None,
                     parameters: vec![overlay_p],
                     result: Box::new(ui_node_ty.clone()),
                 }],
@@ -2547,7 +2549,9 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
             hiraku_script::FunctionSignature {
                 receiver: None,
                 parameters: vec![ScriptType::Callable {
+                    receiver: None,
                     parameters: vec![ScriptType::Callable {
+                        receiver: None,
                         parameters: vec![open_r.clone()],
                         result: Box::new(ScriptType::Unit),
                     }],
@@ -2565,7 +2569,9 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
             hiraku_script::FunctionSignature {
                 receiver: None,
                 parameters: vec![ScriptType::Callable {
+                    receiver: None,
                     parameters: vec![ScriptType::Callable {
+                        receiver: None,
                         parameters: Vec::new(),
                         result: Box::new(ScriptType::Unit),
                     }],
@@ -2584,9 +2590,11 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
                 receiver: None,
                 parameters: vec![
                     ScriptType::Callable {
+                        receiver: None,
                         parameters: vec![
                             open_p.clone(),
                             ScriptType::Callable {
+                                receiver: None,
                                 parameters: vec![open_r],
                                 result: Box::new(ScriptType::Unit),
                             },
@@ -2611,9 +2619,11 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
                 receiver: None,
                 parameters: vec![
                     ScriptType::Callable {
+                        receiver: None,
                         parameters: vec![
                             open_p.clone(),
                             ScriptType::Callable {
+                                receiver: None,
                                 parameters: Vec::new(),
                                 result: Box::new(ScriptType::Unit),
                             },
@@ -2747,6 +2757,7 @@ pub(super) fn registry_with_models(values: &UiContext, expose: impl Fn(&str) -> 
                 parameters: vec![
                     ScriptType::Any,
                     ScriptType::Optional(Box::new(ScriptType::Callable {
+                        receiver: None,
                         parameters: Vec::new(),
                         result: Box::new(ScriptType::Unit),
                     })),

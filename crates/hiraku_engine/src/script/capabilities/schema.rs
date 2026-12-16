@@ -221,7 +221,9 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
             hiraku_script::FunctionSignature {
                 receiver: None,
                 parameters: vec![ScriptType::Callable {
+                    receiver: None,
                     parameters: vec![ScriptType::Callable {
+                        receiver: None,
                         parameters: vec![open_r.clone()],
                         result: Box::new(ScriptType::Unit),
                     }],
@@ -240,7 +242,9 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
             hiraku_script::FunctionSignature {
                 receiver: None,
                 parameters: vec![ScriptType::Callable {
+                    receiver: None,
                     parameters: vec![ScriptType::Callable {
+                        receiver: None,
                         parameters: Vec::new(),
                         result: Box::new(ScriptType::Unit),
                     }],
@@ -260,9 +264,11 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
                 receiver: None,
                 parameters: vec![
                     ScriptType::Callable {
+                        receiver: None,
                         parameters: vec![
                             open_p.clone(),
                             ScriptType::Callable {
+                                receiver: None,
                                 parameters: vec![open_r.clone()],
                                 result: Box::new(ScriptType::Unit),
                             },
@@ -288,9 +294,11 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
                 receiver: None,
                 parameters: vec![
                     ScriptType::Callable {
+                        receiver: None,
                         parameters: vec![
                             open_p.clone(),
                             ScriptType::Callable {
+                                receiver: None,
                                 parameters: Vec::new(),
                                 result: Box::new(ScriptType::Unit),
                             },
@@ -401,6 +409,12 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
             )
             .expect("task closure signature must target its registered builtin");
     }
+    let builder_type = registry.define_type("ChoiceBuilder");
+    let choice_builder_lambda = ScriptType::Callable {
+        receiver: Some(Box::new(ScriptType::Named(builder_type))),
+        parameters: Vec::new(),
+        result: Box::new(ScriptType::Unit),
+    };
     let choice = registry
         .register_raw_fn(
             "choice",
@@ -413,23 +427,33 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
             choice,
             hiraku_script::FunctionSignature {
                 receiver: None,
-                // Both choice { ... } and choice("prompt") { ... } are
-                // accepted; the prompt is translatable text. The host validates
-                // their shapes before collecting options.
-                parameters: vec![],
-                variadic: Some(ScriptType::Union(vec![ScriptType::TextTemplate, ScriptType::Function])),
+                parameters: vec![choice_builder_lambda.clone()],
+                variadic: None,
                 result: ScriptType::Int,
                 auto_bounds: Vec::new(),
             },
         )
         .expect("choice has a typed selection result");
+    registry
+        .add_overload(
+            choice,
+            hiraku_script::FunctionSignature {
+                receiver: None,
+                parameters: vec![ScriptType::TextTemplate, choice_builder_lambda],
+                variadic: None,
+                result: ScriptType::Int,
+                auto_bounds: Vec::new(),
+            },
+        )
+        .expect("choice(prompt) { ... } overload must register cleanly");
     let option = registry
-        .register_raw_fn(
+        .register_selector_raw_fn(
+            "ChoiceBuilder",
             "option",
             hiraku_script::NativeEffect::Control,
             async_capability_placeholder,
         )
-        .expect("built-in `option` registration must be unique");
+        .expect("built-in `ChoiceBuilder.option` registration must be unique");
     let option_type = registry
         .manifest()
         .symbols()
@@ -439,8 +463,15 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
         .set_signature(
             option,
             hiraku_script::FunctionSignature {
-                receiver: None,
-                parameters: vec![ScriptType::TextTemplate, ScriptType::Function],
+                receiver: Some(ScriptType::Named(builder_type)),
+                parameters: vec![
+                    ScriptType::TextTemplate,
+                    ScriptType::Callable {
+                        receiver: None,
+                        parameters: Vec::new(),
+                        result: Box::new(ScriptType::Unit),
+                    },
+                ],
                 variadic: None,
                 result: ScriptType::Named(option_type),
                 auto_bounds: Vec::new(),
@@ -490,8 +521,8 @@ impl StoryControlBuiltins {
                 .resolve("choice")
                 .expect("choice builtin is registered"),
             option: manifest
-                .resolve("option")
-                .expect("option builtin is registered"),
+                .resolve_selector("ChoiceBuilder", "option")
+                .expect("ChoiceBuilder.option builtin is registered"),
             open_ui: manifest
                 .resolve_selector("ui", "open")
                 .expect("ui.open builtin is registered"),

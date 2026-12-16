@@ -1752,5 +1752,4 @@ mod tests {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "command_runtime/button_result_tests.rs"]
 mod button_result_tests;

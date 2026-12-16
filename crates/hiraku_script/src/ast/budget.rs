@@ -325,7 +325,14 @@ impl<'a> Admission<'a> {
                     TypeExprKind::Tuple(values) | TypeExprKind::Union(values) => {
                         many!(Type, values);
                     }
-                    TypeExprKind::Function { parameters, result } => {
+                    TypeExprKind::Function {
+                        receiver,
+                        parameters,
+                        result,
+                    } => {
+                        if let Some(receiver) = receiver {
+                            push!(Type, receiver);
+                        }
                         many!(Type, parameters);
                         push!(Type, result);
                     }

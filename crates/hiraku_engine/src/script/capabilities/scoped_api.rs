@@ -188,25 +188,35 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>, ui_node:
     let patch = InputPatch::hks_script_type(registry);
     let role = UiRole::hks_script_type(registry);
     let result = ScriptType::TypeParameter(registry.define_type("__scope_result"));
-    let body = ScriptType::Callable { parameters: Vec::new(), result: Box::new(result.clone()) };
+    let body = ScriptType::Callable {
+        receiver: None,
+        parameters: Vec::new(),
+        result: Box::new(result.clone()),
+    };
     let modal_r = ScriptType::TypeParameter(registry.define_type("__role_modal_R"));
     let ui_fn_no_args = ScriptType::Callable {
+        receiver: None,
         parameters: Vec::new(),
         result: Box::new(ui_node.clone()),
     };
     let ui_fn_loading = ScriptType::Callable {
+        receiver: None,
         parameters: vec![ScriptType::Float],
         result: Box::new(ui_node.clone()),
     };
     let ui_fn_modal = ScriptType::Callable {
+        receiver: None,
         parameters: vec![ScriptType::Callable {
+            receiver: None,
             parameters: vec![modal_r],
             result: Box::new(ScriptType::Unit),
         }],
         result: Box::new(ui_node.clone()),
     };
     let ui_fn_modal_unit = ScriptType::Callable {
+        receiver: None,
         parameters: vec![ScriptType::Callable {
+            receiver: None,
             parameters: Vec::new(),
             result: Box::new(ScriptType::Unit),
         }],

@@ -37,7 +37,7 @@ impl StoryRuntime {
             },
             BoundaryKind::Choice => {
                 let ChoiceBuildState::AwaitingSelection { prompt, options } =
-                    self.choice.as_ref()?
+                    &self.choices.last()?.state
                 else {
                     return None;
                 };
@@ -55,7 +55,9 @@ impl StoryRuntime {
     }
 
     pub(crate) fn accepts_choice_response(&self, value: &Value) -> bool {
-        let Some(ChoiceBuildState::AwaitingSelection { options, .. }) = &self.choice else {
+        let Some(ChoiceBuildState::AwaitingSelection { options, .. }) =
+            self.choices.last().map(|frame| &frame.state)
+        else {
             return true;
         };
         let Value::Int(index) = value else {
@@ -103,20 +105,26 @@ impl StoryRuntime {
             .ok_or(StoryRuntimeError::NotBlocked)?;
         match boundary.continuation {
             BoundaryContinuation::Choice => {
-                if !self.execution.is_waiting_for_host(ExecutionId::MAIN) {
+                let Some(frame) = self.choices.last_mut() else {
+                    return Err(StoryRuntimeError::InvalidChoice);
+                };
+                if !self.execution.is_waiting_for_host(frame.caller) {
                     return Err(StoryRuntimeError::NotBlocked);
                 }
                 let Value::Int(selected) = value else {
                     return Err(StoryRuntimeError::InvalidChoice);
                 };
-                let Some(ChoiceBuildState::AwaitingSelection { options, .. }) = &self.choice else {
+                let ChoiceBuildState::AwaitingSelection { options, .. } = &frame.state else {
                     return Err(StoryRuntimeError::InvalidChoice);
                 };
                 let selected = selected as usize;
-                let task = self
-                    .execution
-                    .spawn(&options[selected].body, ExecutionMode::Interactive)?;
-                self.choice = Some(ChoiceBuildState::RunningBranch { task, selected });
+                let body = options
+                    .get(selected)
+                    .ok_or(StoryRuntimeError::InvalidChoice)?
+                    .body
+                    .clone();
+                let task = self.execution.spawn(&body, ExecutionMode::Interactive)?;
+                frame.state = ChoiceBuildState::RunningBranch { task, selected };
             }
             BoundaryContinuation::Resume(execution) => {
                 self.execution.resume(execution, value)?;
@@ -149,13 +157,16 @@ impl StoryRuntime {
 
     fn foreground_execution(&self, execution: ExecutionId, depth: usize) -> bool {
         execution.is_main()
-            || matches!(self.choice, Some(ChoiceBuildState::RunningBranch { task, .. }) if task == execution)
+            || self.is_choice_branch(execution)
             || (depth > 0
-                && self.task_waiters.get(&execution).is_some_and(|waiters| {
+                && (self.task_waiters.get(&execution).is_some_and(|waiters| {
                     waiters
                         .iter()
                         .any(|waiter| self.foreground_execution(*waiter, depth - 1))
-                }))
+                }) || self.plans.iter().any(|(parent, plan)| {
+                    plan.child_tasks.contains(&execution)
+                        && self.foreground_execution(*parent, depth - 1)
+                })))
     }
 
     pub(crate) fn is_foreground_effect_request(&self, request: ScriptRequestId) -> bool {
@@ -165,8 +176,13 @@ impl StoryRuntime {
         let Some((task, _)) = self.effect_routes.get(instance) else {
             return false;
         };
-        let depth = self.task_waiters.len() + 1;
-        self.foreground_execution(*task, depth) && self.task_waiters.contains_key(task)
+        let depth = self.task_waiters.len() + self.plans.len() + 1;
+        self.foreground_execution(*task, depth)
+            && (self.task_waiters.contains_key(task)
+                || self
+                    .plans
+                    .values()
+                    .any(|plan| plan.child_tasks.contains(task)))
             || self
                 .effect_operations
                 .get(instance)
@@ -343,7 +359,10 @@ impl StoryRuntime {
             .as_ref()
             .ok_or(StoryRuntimeError::NotBlocked)?;
         let suspended = match boundary.continuation {
-            BoundaryContinuation::Choice => self.execution.is_waiting_for_host(ExecutionId::MAIN),
+            BoundaryContinuation::Choice => self.choices.last().is_some_and(|frame| {
+                matches!(frame.state, ChoiceBuildState::AwaitingSelection { .. })
+                    && self.execution.is_waiting_for_host(frame.caller)
+            }),
             BoundaryContinuation::Resume(execution) => {
                 self.execution.is_waiting_for_host(execution)
             }

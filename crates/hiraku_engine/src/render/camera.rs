@@ -21,7 +21,6 @@ const CAMERA_SCOPES: [CameraEffectScope; 4] = [
 ];
 
 #[cfg(test)]
-#[path = "camera_tests.rs"]
 mod virtual_camera_tests;
 
 /// Static background artwork and background-only effects such as rain or fog.
@@ -73,7 +72,6 @@ pub struct WorldCamera3d {
     orthographic_height: f32,
 }
 
-#[path = "camera_shake.rs"]
 mod shake;
 pub use shake::{CameraShakeSpec, CameraShakeState};
 pub(crate) use shake::{CameraShake, animate_camera_shake};

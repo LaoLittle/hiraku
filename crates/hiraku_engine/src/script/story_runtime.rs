@@ -89,10 +89,22 @@ struct OperationState {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct PendingPlanSpawn {
+    mode: PlanMode,
+    closure: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct SessionPlan {
     mode: PlanMode,
     batches: VecDeque<(Vec<StoryRuntimeEvent>, bool, Option<u64>)>,
     waiting_on: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waiting_on_task: Option<ExecutionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_spawn: Option<PendingPlanSpawn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    child_tasks: Vec<ExecutionId>,
     motion_revisions: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     clip_motion_revisions: BTreeMap<String, u64>,
@@ -108,6 +120,9 @@ impl SessionPlan {
             mode,
             batches: VecDeque::new(),
             waiting_on: None,
+            waiting_on_task: None,
+            pending_spawn: None,
+            child_tasks: Vec::new(),
             motion_revisions: BTreeMap::new(),
             clip_motion_revisions: BTreeMap::new(),
             placement_revisions: BTreeMap::new(),
@@ -247,7 +262,7 @@ pub(crate) struct StoryRuntime {
     deferred_task_completions: BTreeMap<ExecutionId, Value>,
     completed_groups: std::collections::BTreeSet<ExecutionId>,
     task_waiters: BTreeMap<ExecutionId, Vec<ExecutionId>>,
-    choice: Option<ChoiceBuildState>,
+    choices: Vec<ChoiceFrame>,
     boundary: Option<PendingBoundary>,
     // Transient, request-owned decoded data; never part of a saved execution.
     prepared_ui_reply: Option<PreparedUiReply>,
@@ -283,6 +298,12 @@ struct ChoiceOption {
     enabled: bool,
     parameters: Option<crate::state::StoredValue>,
     body: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ChoiceFrame {
+    caller: ExecutionId,
+    state: ChoiceBuildState,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -354,7 +375,8 @@ pub struct StoryRuntimeSnapshot {
     #[serde(default)]
     completed_groups: std::collections::BTreeSet<ExecutionId>,
     task_waiters: BTreeMap<ExecutionId, Vec<ExecutionId>>,
-    choice: Option<ChoiceBuildState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    choices: Vec<ChoiceFrame>,
     boundary: Option<PendingBoundary>,
     navigation: Option<PendingNavigation>,
     #[serde(default)]
@@ -454,20 +476,36 @@ impl StoryRuntime {
         self.effect_origins.get(&instance).map(String::as_str)
     }
 
+    pub(super) fn is_choice_branch(&self, task: ExecutionId) -> bool {
+        self.choices.iter().any(|frame| {
+            matches!(frame.state, ChoiceBuildState::RunningBranch { task: branch, .. } if branch == task)
+        })
+    }
+
+    pub(super) fn is_active_choice_branch(&self, task: ExecutionId) -> bool {
+        self.choices.last().is_some_and(|frame| {
+            matches!(frame.state, ChoiceBuildState::RunningBranch { task: branch, .. } if branch == task)
+        })
+    }
+
     pub(crate) fn entry_path(&self) -> Option<&str> { self.execution.entry_path() }
     pub(crate) fn current_script(&self) -> Option<&str> {
-        if let Some(ChoiceBuildState::RunningBranch { task, .. }) = self.choice
-            && let Some(path) = self.execution.script_for_execution(task)
-        {
-            return Some(path);
+        for frame in self.choices.iter().rev() {
+            if let ChoiceBuildState::RunningBranch { task, .. } = frame.state
+                && let Some(path) = self.execution.script_for_execution(task)
+            {
+                return Some(path);
+            }
         }
         self.execution.current_script()
     }
     pub(crate) fn current_line(&self) -> Option<usize> {
-        if let Some(ChoiceBuildState::RunningBranch { task, .. }) = self.choice
-            && let Some(line) = self.execution.current_source_line_for_execution(task)
-        {
-            return Some(line);
+        for frame in self.choices.iter().rev() {
+            if let ChoiceBuildState::RunningBranch { task, .. } = frame.state
+                && let Some(line) = self.execution.current_source_line_for_execution(task)
+            {
+                return Some(line);
+            }
         }
         self.execution
             .current_source_line_for_execution(ExecutionId::MAIN)
@@ -513,7 +551,7 @@ impl StoryRuntime {
             deferred_task_completions: BTreeMap::new(),
             completed_groups: Default::default(),
             task_waiters: BTreeMap::new(),
-            choice: None,
+            choices: Vec::new(),
             boundary: None,
             prepared_ui_reply: None,
             navigation: None,
@@ -684,7 +722,7 @@ impl StoryRuntime {
         self.deferred_task_completions.clear();
         self.completed_groups.clear();
         self.task_waiters.clear();
-        self.choice = None;
+        self.choices.clear();
         self.host.drain_submissions();
         self.host.cancel_scopes(None);
         self.host.reset_mounted_ui();
@@ -718,6 +756,11 @@ impl StoryRuntime {
         let Some(plan) = self.plans.remove(&task) else {
             return Ok(());
         };
+        for child in plan.child_tasks {
+            if self.plans.contains_key(&child) {
+                self.cancel_sequence_plan(child)?;
+            }
+        }
         let mut operations = std::collections::BTreeSet::new();
         for (events, _, _) in plan.batches {
             for event in events {
@@ -1040,9 +1083,7 @@ impl StoryRuntimeError {
 mod tests;
 
 #[cfg(test)]
-#[path = "story_runtime/budget_tests.rs"]
 mod budget_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "story_runtime/native_io_tests.rs"]
 mod native_io_tests;

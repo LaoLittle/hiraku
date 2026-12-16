@@ -3,11 +3,8 @@
 //! no receiver; values retain their native representation.
 use super::LoweringError;
 use crate::{Program, Stmt, TypeExprKind};
-#[path = "constants.rs"]
 mod constants;
-#[path = "protocols.rs"]
 mod protocols;
-#[path = "type_context.rs"]
 mod type_context;
 
 pub(crate) fn admit_native_symbols<'a>(

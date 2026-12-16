@@ -4,13 +4,13 @@ use hiraku_script::Value;
 use std::collections::BTreeMap;
 
 use crate::script::capabilities::{
-    CHOICE_OPTION_HANDLE_TYPE, NativeSubmission, StoryCallOutcome, StoryControl, StoryEffect,
-    StoryHostError,
+    CHOICE_BUILDER_HANDLE_TYPE, CHOICE_OPTION_HANDLE_TYPE, NativeSubmission, StoryCallOutcome,
+    StoryControl, StoryEffect, StoryHostError,
 };
-use crate::script::execution_runtime::{ExecutionEvent, ExecutionId};
+use crate::script::execution_runtime::{ExecutionEvent, ExecutionId, ExecutionMode};
 use crate::script::story_runtime::{
-    ChoiceBuildState, ChoiceOption, ClickFinish, EffectInstanceId, OperationState, PlanMode, SessionPlan, StoryRuntime,
-    StoryRuntimeError, StoryRuntimeEvent, animation_effect,
+    ChoiceBuildState, ChoiceFrame, ChoiceOption, ClickFinish, EffectInstanceId, OperationState,
+    PlanMode, SessionPlan, StoryRuntime, StoryRuntimeError, StoryRuntimeEvent, animation_effect,
 };
 
 impl StoryRuntime {
@@ -385,8 +385,7 @@ impl StoryRuntime {
                 StoryCallOutcome::Control(StoryControl::ScopeEntered) => {}
                 StoryCallOutcome::PendingStorage => return Ok(None),
                 StoryCallOutcome::Control(StoryControl::Navigate(mut request)) => {
-                    if matches!(self.choice, Some(ChoiceBuildState::RunningBranch { task: branch, .. }) if branch == task)
-                    {
+                    if self.is_choice_branch(task) {
                         request.preload.get_or_insert(false);
                     }
                     let event = StoryRuntimeEvent::Effect(StoryEffect::Navigate(request));
@@ -396,16 +395,85 @@ impl StoryRuntime {
                 StoryCallOutcome::Return(value) => {
                     self.execution.resume(task, value)?;
                 }
-                StoryCallOutcome::Control(StoryControl::AddChoiceOption { label, closure }) => {
+                StoryCallOutcome::Control(StoryControl::SpawnTask { kind, closure })
+                    if self.is_active_choice_branch(task) =>
+                {
+                    let mode = Self::plan_mode_for(kind);
+                    let child = self.build_plan(task, mode, &closure)?;
+                    self.execution
+                        .resume(task, Value::Task(child.task_handle()))?;
+                    if self.has_pending_native_io() {
+                        return Ok(None);
+                    }
+                }
+                StoryCallOutcome::Control(StoryControl::BeginChoice { prompt, closure })
+                    if self.is_active_choice_branch(task) =>
+                {
+                    let builder_handle = Value::Handle {
+                        type_id: CHOICE_BUILDER_HANDLE_TYPE,
+                        id: self.execution.next_execution_handle(),
+                    };
+                    let builder_task = self.execution.spawn_with_args(
+                        &closure,
+                        vec![builder_handle],
+                        ExecutionMode::Interactive,
+                    )?;
+                    self.choices.push(ChoiceFrame {
+                        caller: task,
+                        state: ChoiceBuildState::Collecting {
+                            builder_task,
+                            prompt,
+                            options: Vec::new(),
+                        },
+                    });
+                }
+                StoryCallOutcome::Control(StoryControl::RandomInt { min, max })
+                    if self.is_active_choice_branch(task) =>
+                {
+                    self.pending
+                        .push_back((task, StoryRuntimeEvent::RandomInt { min, max }));
+                    return self.pop_pending();
+                }
+                StoryCallOutcome::Control(StoryControl::OpenUi {
+                    target,
+                    origin,
+                    arguments,
+                }) if self.is_active_choice_branch(task) => {
+                    let arguments = arguments
+                        .iter()
+                        .map(|value| {
+                            self.execution
+                                .encode_ui_payload(value)
+                                .map_err(StoryHostError::Native)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.pending.push_back((
+                        task,
+                        StoryRuntimeEvent::OpenUi {
+                            target,
+                            origin,
+                            arguments,
+                        },
+                    ));
+                    return self.pop_pending();
+                }
+                StoryCallOutcome::Control(StoryControl::AddChoiceOption {
+                    builder,
+                    label,
+                    closure,
+                }) => {
                     let Some(ChoiceBuildState::Collecting {
                         options,
                         builder_task,
                         ..
-                    }) = &mut self.choice
+                    }) = self.choices.last_mut().map(|frame| &mut frame.state)
                     else {
                         return Err(StoryRuntimeError::InvalidChoice);
                     };
-                    if *builder_task != task || task.task_handle() > u32::MAX as u64 {
+                    if *builder_task != task
+                        || builder != builder_task.task_handle()
+                        || task.task_handle() > u32::MAX as u64
+                    {
                         return Err(StoryRuntimeError::InvalidChoice);
                     }
                     let id = (task.task_handle() << 32) | options.len() as u64;
@@ -428,7 +496,7 @@ impl StoryRuntime {
                         options,
                         builder_task,
                         ..
-                    }) = &mut self.choice
+                    }) = self.choices.last_mut().map(|frame| &mut frame.state)
                     else {
                         return Err(StoryRuntimeError::InvalidChoice);
                     };
@@ -452,7 +520,7 @@ impl StoryRuntime {
                         options,
                         builder_task,
                         ..
-                    }) = &mut self.choice
+                    }) = self.choices.last_mut().map(|frame| &mut frame.state)
                     else {
                         return Err(StoryRuntimeError::InvalidChoice);
                     };
@@ -513,11 +581,12 @@ impl StoryRuntime {
                     self.deferred_task_completions.insert(task, value);
                     return Ok(None);
                 }
-                if let Some(ChoiceBuildState::Collecting {
-                    builder_task,
-                    prompt,
-                    options,
-                }) = &self.choice
+                if let Some(frame) = self.choices.last_mut()
+                    && let ChoiceBuildState::Collecting {
+                        builder_task,
+                        prompt,
+                        options,
+                    } = &frame.state
                     && *builder_task == task
                 {
                     self.completed_groups.insert(task);
@@ -529,10 +598,10 @@ impl StoryRuntime {
                         .iter()
                         .map(|option| option.parameters.clone())
                         .collect();
-                    self.choice = Some(ChoiceBuildState::AwaitingSelection {
+                    frame.state = ChoiceBuildState::AwaitingSelection {
                         prompt: prompt.clone(),
                         options,
-                    });
+                    };
                     return Ok(Some(StoryRuntimeEvent::Choice {
                         parameters,
                         enabled,
@@ -543,13 +612,14 @@ impl StoryRuntime {
                 if let Some(ChoiceBuildState::RunningBranch {
                     task: branch,
                     selected,
-                }) = self.choice
-                    && branch == task
+                }) = self.choices.last().map(|frame| &frame.state)
+                    && *branch == task
                 {
+                    let selected = *selected;
+                    let frame = self.choices.pop().expect("checked top choice frame");
                     self.completed_groups.insert(task);
-                    self.choice = None;
                     self.execution
-                        .resume(ExecutionId::MAIN, Value::Int(selected as i64))?;
+                        .resume(frame.caller, Value::Int(selected as i64))?;
                     return Ok(None);
                 }
                 self.complete_group(task, value)?;

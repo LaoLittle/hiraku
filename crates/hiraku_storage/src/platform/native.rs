@@ -370,5 +370,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "read_budget_tests.rs"]
 mod read_budget_tests;

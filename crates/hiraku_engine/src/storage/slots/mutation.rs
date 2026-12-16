@@ -324,7 +324,6 @@ pub(super) fn publish_blocking(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "slot_transfer_tests.rs"]
 mod transfer_tests;
 
 #[cfg(all(test, target_arch = "wasm32"))]

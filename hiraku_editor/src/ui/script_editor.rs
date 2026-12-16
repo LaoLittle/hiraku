@@ -1325,12 +1325,25 @@ fn format_script_type(ty: &ScriptType, syms: &SymbolManifest) -> String {
                 .collect();
             parts.join(" | ")
         }
-        ScriptType::Callable { parameters, result } => {
+        ScriptType::Callable {
+            receiver,
+            parameters,
+            result,
+        } => {
             let params: Vec<String> = parameters
                 .iter()
                 .map(|t| format_script_type(t, syms))
                 .collect();
-            format!("({}) -> {}", params.join(", "), format_script_type(result, syms))
+            let ret = format_script_type(result, syms);
+            if let Some(receiver) = receiver {
+                format!(
+                    "{}.({}) -> {ret}",
+                    format_script_type(receiver, syms),
+                    params.join(", ")
+                )
+            } else {
+                format!("({}) -> {ret}", params.join(", "))
+            }
         }
         ScriptType::Enum { name, arguments, .. } | ScriptType::Struct { name, arguments, .. } => {
             let base = syms.resolve(*name).unwrap_or("Type");
@@ -1416,6 +1429,30 @@ fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
                 kind: CompletionKind::Function,
                 documentation: None,
             });
+        }
+        for selector in api.manifest.selectors() {
+            if selector.starts_with("intrinsics") || selector.contains('#') {
+                continue;
+            }
+            if let Some(methods) = api.manifest.selectors_for(selector) {
+                for (method, id) in methods {
+                    if method.contains('#') || method.contains("::") {
+                        continue;
+                    }
+                    let qualified = format!("{selector}.{method}");
+                    let detail = api
+                        .manifest
+                        .signature(id)
+                        .map(|sig| format_native_signature(&qualified, sig, syms))
+                        .unwrap_or_else(|| format!("fn {qualified}(...)"));
+                    map.entry(qualified.clone()).or_insert(CompletionSymbol {
+                        name: qualified,
+                        detail,
+                        kind: CompletionKind::Function,
+                        documentation: None,
+                    });
+                }
+            }
         }
     }
 

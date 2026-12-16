@@ -5,7 +5,6 @@ use crate::{
     NumberUnit, ResolvedFunction, Span, SymbolId,
 };
 
-#[path = "mir/inline.rs"]
 mod inline;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -487,8 +486,18 @@ impl<'types> MirBuilder<'types> {
 
     fn closure_signature(&self, expression: &HirExpr<'_>) -> crate::FunctionSignature {
         let (parameters, result) = match self.types.get(expression.ty) {
-            Some(crate::ScriptType::Callable { parameters, result }) => {
-                (parameters.clone(), result.as_ref().clone())
+            Some(crate::ScriptType::Callable {
+                receiver,
+                parameters,
+                result,
+            }) => {
+                let mut full_parameters =
+                    Vec::with_capacity(usize::from(receiver.is_some()) + parameters.len());
+                if let Some(receiver) = receiver {
+                    full_parameters.push(receiver.as_ref().clone());
+                }
+                full_parameters.extend(parameters.iter().cloned());
+                (full_parameters, result.as_ref().clone())
             }
             // Native trailing blocks currently have an erased Function type,
             // but always have zero parameters.

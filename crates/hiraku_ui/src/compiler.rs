@@ -413,6 +413,7 @@ impl<'h> Lower<'_, 'h> {
                                 .expect("property result")
                                 .clone();
                             let ty = self.program.types.intern(ScriptType::Callable {
+                                receiver: None,
                                 parameters: vec![],
                                 result: Box::new(result),
                             });

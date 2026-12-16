@@ -8,13 +8,21 @@ use crate::{redraw::Redraw, script::story::ScriptRuntimeState, state::SceneShare
 use super::{DialogueState, VoiceState, clock::SceneClock, playback::FastForward};
 
 #[cfg(target_vendor = "apple")]
-#[path = "speech/apple.rs"] mod platform;
+mod apple;
+#[cfg(target_vendor = "apple")]
+use apple as platform;
 #[cfg(windows)]
-#[path = "speech/windows.rs"] mod platform;
+mod windows;
+#[cfg(windows)]
+use windows as platform;
 #[cfg(target_os = "linux")]
-#[path = "speech/linux.rs"] mod platform;
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as platform;
 #[cfg(target_arch = "wasm32")]
-#[path = "speech/web.rs"] mod platform;
+mod web;
+#[cfg(target_arch = "wasm32")]
+use web as platform;
 
 /// Plain spoken alternative; an empty text selects the formatted printer's
 /// pronunciation. The language is a BCP-47 tag, independent of UI language.

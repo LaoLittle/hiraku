@@ -142,8 +142,15 @@ impl<'a, 'hir> Validator<'a, 'hir> {
 
     fn children_contain_builder(&self, ty: &ScriptType) -> bool {
         match ty {
-            ScriptType::Callable { parameters, result } => {
-                parameters.iter().any(|ty| self.contains_builder(ty))
+            ScriptType::Callable {
+                receiver,
+                parameters,
+                result,
+            } => {
+                receiver
+                    .as_deref()
+                    .is_some_and(|ty| self.contains_builder(ty))
+                    || parameters.iter().any(|ty| self.contains_builder(ty))
                     || self.contains_builder(result)
             }
             ScriptType::TupleOf(types) | ScriptType::Union(types) => {
@@ -463,7 +470,21 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                 })
             }
             ResolvedFunction::Dynamic => match self.ty(callee.ty) {
-                ScriptType::Callable { parameters, .. } => parameters.get(index),
+                ScriptType::Callable {
+                    receiver,
+                    parameters,
+                    ..
+                } => {
+                    if let Some(receiver) = receiver {
+                        if index == 0 {
+                            Some(receiver)
+                        } else {
+                            parameters.get(index - 1)
+                        }
+                    } else {
+                        parameters.get(index)
+                    }
+                }
                 _ => None,
             },
         }
@@ -910,5 +931,4 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "lifecycle/native_tests.rs"]
 mod native_tests;

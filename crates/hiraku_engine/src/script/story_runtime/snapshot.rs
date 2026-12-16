@@ -6,7 +6,8 @@ use crate::script::capabilities::{StoryEffect, StoryNativeHost};
 use crate::script::execution_runtime::ExecutionRuntime;
 use crate::script::story::ScriptRequestId;
 use crate::script::story_runtime::{
-    NativeIo, StoryRuntime, StoryRuntimeError, StoryRuntimeEvent, StoryRuntimeSnapshot,
+    ChoiceBuildState, NativeIo, StoryRuntime, StoryRuntimeError, StoryRuntimeEvent,
+    StoryRuntimeSnapshot,
 };
 
 impl StoryRuntime {
@@ -54,7 +55,7 @@ impl StoryRuntime {
             deferred_task_completions: self.deferred_task_completions.clone(),
             completed_groups: self.completed_groups.clone(),
             task_waiters: self.task_waiters.clone(),
-            choice: self.choice.clone(),
+            choices: self.choices.clone(),
             boundary: self.boundary.clone().map(|mut boundary| {
                 boundary.request = None;
                 boundary
@@ -126,7 +127,7 @@ impl StoryRuntime {
                 }
             }
         }
-        for plan in snapshot.plans.values() {
+        for (task, plan) in &snapshot.plans {
             if plan
                 .waiting_on
                 .is_some_and(|id| !snapshot.operations.contains_key(&id))
@@ -136,6 +137,30 @@ impl StoryRuntime {
             {
                 return Err(StoryRuntimeError::InvalidSnapshot(
                     "plan dependency has no operation",
+                ));
+            }
+            if plan.pending_spawn.is_some() && !execution.is_waiting_for_host(*task) {
+                return Err(StoryRuntimeError::InvalidSnapshot(
+                    "pending nested plan spawn has no suspended owner",
+                ));
+            }
+            if let Some(child) = plan.waiting_on_task
+                && (!execution.is_waiting_for_host(*task)
+                    || (!snapshot.plans.contains_key(&child)
+                        && !snapshot.completed_groups.contains(&child)
+                        && execution.mode(child).is_none()))
+            {
+                return Err(StoryRuntimeError::InvalidSnapshot(
+                    "plan task dependency is unknown",
+                ));
+            }
+            if plan.child_tasks.iter().any(|child| {
+                !snapshot.plans.contains_key(child)
+                    && !snapshot.completed_groups.contains(child)
+                    && execution.mode(*child).is_none()
+            }) {
+                return Err(StoryRuntimeError::InvalidSnapshot(
+                    "plan child task is unknown",
                 ));
             }
             for (events, _, _) in &plan.batches {
@@ -229,6 +254,44 @@ impl StoryRuntime {
             return Err(StoryRuntimeError::InvalidSnapshot(
                 "invalid operation completion route",
             ));
+        }
+        for (index, frame) in snapshot.choices.iter().enumerate() {
+            if !execution.is_waiting_for_host(frame.caller) {
+                return Err(StoryRuntimeError::InvalidSnapshot(
+                    "choice frame caller is not suspended",
+                ));
+            }
+            if index + 1 < snapshot.choices.len() {
+                let ChoiceBuildState::RunningBranch { task, .. } = frame.state else {
+                    return Err(StoryRuntimeError::InvalidSnapshot(
+                        "outer choice frame must be running a branch",
+                    ));
+                };
+                if snapshot.choices[index + 1].caller != task {
+                    return Err(StoryRuntimeError::InvalidSnapshot(
+                        "nested choice caller does not match enclosing branch",
+                    ));
+                }
+            } else {
+                match &frame.state {
+                    ChoiceBuildState::Collecting { builder_task, .. }
+                        if execution.mode(*builder_task).is_none() =>
+                    {
+                        return Err(StoryRuntimeError::InvalidSnapshot(
+                            "choice builder task is missing",
+                        ));
+                    }
+                    ChoiceBuildState::RunningBranch { task, .. }
+                        if execution.mode(*task).is_none()
+                            && !snapshot.deferred_task_completions.contains_key(task) =>
+                    {
+                        return Err(StoryRuntimeError::InvalidSnapshot(
+                            "choice branch task is missing",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
         }
         if let Some(instance) = snapshot.committed_storage_save
             && !snapshot
@@ -324,7 +387,7 @@ impl StoryRuntime {
             deferred_task_completions: snapshot.deferred_task_completions,
             completed_groups: snapshot.completed_groups,
             task_waiters: snapshot.task_waiters,
-            choice: snapshot.choice,
+            choices: snapshot.choices,
             boundary: snapshot.boundary.map(|mut boundary| {
                 boundary.request = None;
                 boundary

@@ -306,7 +306,14 @@ fn intern_type<'a>(ty: &'a TypeExpr, work: &mut Vec<SymbolWork<'a>>) {
                 work.push(SymbolWork::Type(value));
             }
         }
-        TypeExprKind::Function { parameters, result } => {
+        TypeExprKind::Function {
+            receiver,
+            parameters,
+            result,
+        } => {
+            if let Some(receiver) = receiver {
+                work.push(SymbolWork::Type(receiver));
+            }
             for parameter in parameters {
                 work.push(SymbolWork::Type(parameter));
             }

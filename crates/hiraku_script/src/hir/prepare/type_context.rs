@@ -123,7 +123,17 @@ impl<'budget> TypeContext<'budget> {
                 TypeExprKind::Member { name, .. } => (1, name.len()),
                 TypeExprKind::Qualified { .. } => (2, 0),
                 TypeExprKind::Tuple(types) | TypeExprKind::Union(types) => (types.len(), 0),
-                TypeExprKind::Function { parameters, .. } => (parameters.len().saturating_add(1), 0),
+                TypeExprKind::Function {
+                    receiver,
+                    parameters,
+                    ..
+                } => (
+                    parameters
+                        .len()
+                        .saturating_add(1)
+                        .saturating_add(usize::from(receiver.is_some())),
+                    0,
+                ),
                 TypeExprKind::Nullable(_) | TypeExprKind::List(_) => (1, 0),
                 TypeExprKind::Record(fields) => (fields.len(), fields.iter().fold(0usize, |bytes, field| bytes.saturating_add(field.name.len()))),
                 TypeExprKind::Unit => (0, 0),
@@ -136,7 +146,17 @@ impl<'budget> TypeContext<'budget> {
                 TypeExprKind::Member { object, .. } => pending.push((object, next)),
                 TypeExprKind::Qualified { owner, protocol } => { pending.push((owner, next)); pending.push((protocol, next)); }
                 TypeExprKind::Tuple(types) | TypeExprKind::Union(types) | TypeExprKind::Applied { arguments: types, .. } => pending.extend(types.iter().map(|ty| (ty, next))),
-                TypeExprKind::Function { parameters, result } => { pending.extend(parameters.iter().map(|ty| (ty, next))); pending.push((result, next)); }
+                TypeExprKind::Function {
+                    receiver,
+                    parameters,
+                    result,
+                } => {
+                    if let Some(receiver) = receiver {
+                        pending.push((receiver, next));
+                    }
+                    pending.extend(parameters.iter().map(|ty| (ty, next)));
+                    pending.push((result, next));
+                }
                 TypeExprKind::Nullable(ty) | TypeExprKind::List(ty) => pending.push((ty, next)),
                 TypeExprKind::Record(fields) => pending.extend(fields.iter().map(|field| (&field.ty, next))),
                 _ => {}
@@ -247,7 +267,14 @@ impl<'budget> TypeContext<'budget> {
                     *ty = self.normalize(ty, active, errors, false);
                 }
             }
-            TypeExprKind::Function { parameters, result } => {
+            TypeExprKind::Function {
+                receiver,
+                parameters,
+                result,
+            } => {
+                if let Some(receiver) = receiver {
+                    **receiver = self.normalize(receiver, active, errors, false);
+                }
                 for ty in parameters {
                     *ty = self.normalize(ty, active, errors, false);
                 }

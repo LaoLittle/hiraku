@@ -474,8 +474,21 @@ pub fn complete_tree_in_module(
         return Vec::new();
     }
 
+    let implicit_receiver =
+        enclosing_implicit_receiver_type(tree, &tokens, byte_offset, symbols);
+
     let qualifier = raw_qualifier.map(|q| {
+        if q == "self"
+            && let Some(recv) = &implicit_receiver
+        {
+            return recv.clone();
+        }
         if let Some((first, rest)) = q.split_once('.') {
+            if first == "self"
+                && let Some(recv) = &implicit_receiver
+            {
+                return format!("{recv}.{rest}");
+            }
             if let Some(target) = bindings.aliases.get(first) {
                 return format!("{target}.{rest}");
             }
@@ -493,7 +506,25 @@ pub fn complete_tree_in_module(
                 add_path(&mut candidates, name, symbol, prefix, replacement);
             }
         }
+        collect_local_type_members(tree, qualifier, &mut candidates, prefix, replacement);
     } else {
+        if let Some(receiver_type) = &implicit_receiver {
+            add(
+                &mut candidates,
+                "self",
+                CompletionKind::Variable,
+                receiver_type,
+                prefix,
+                replacement,
+            );
+            let recv_dot = format!("{receiver_type}.");
+            for symbol in symbols {
+                if let Some(member) = symbol.name.strip_prefix(&recv_dot) {
+                    add_path(&mut candidates, member, symbol, prefix, replacement);
+                }
+            }
+            collect_local_type_members(tree, receiver_type, &mut candidates, prefix, replacement);
+        }
         let destructured_lookup: Vec<(&str, String)> = bindings
             .destructured
             .iter()
@@ -586,6 +617,270 @@ pub fn complete_tree_in_module(
     let mut out: Vec<CompletionItem> = candidates.into_values().collect();
     out.extend(auto_imports);
     out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EnclosingBlockKind {
+    ControlFlow,
+    TypeOrFunctionDecl,
+    TrailingCall(Option<String>),
+}
+
+/// Resolves the implicit receiver type name (e.g. `"ChoiceBuilder"` or `"Builder"`) when
+/// `byte_offset` lies directly inside a receiver-lambda trailing block (skipping control-flow
+/// blocks like `if`/`while`, and stopping at non-receiver closures to preserve isolation).
+pub(crate) fn enclosing_implicit_receiver_type(
+    tree: &SyntaxTree,
+    tokens: &[&SyntaxToken],
+    byte_offset: usize,
+    symbols: &[CompletionSymbol],
+) -> Option<String> {
+    let before = tokens.partition_point(|token| token.span.start < byte_offset);
+    let mut stack: Vec<EnclosingBlockKind> = Vec::new();
+    for (idx, token) in tokens[..before].iter().enumerate() {
+        match token.kind {
+            TokenKind::OpenBrace => {
+                stack.push(classify_open_brace(tree, tokens, idx));
+            }
+            TokenKind::CloseBrace => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    for frame in stack.iter().rev() {
+        match frame {
+            EnclosingBlockKind::ControlFlow => continue,
+            EnclosingBlockKind::TypeOrFunctionDecl => return None,
+            EnclosingBlockKind::TrailingCall(Some(callee)) => {
+                return trailing_receiver_type_for_callee(tree, callee, symbols);
+            }
+            EnclosingBlockKind::TrailingCall(None) => return None,
+        }
+    }
+    None
+}
+
+fn classify_open_brace(
+    tree: &SyntaxTree,
+    tokens: &[&SyntaxToken],
+    open_idx: usize,
+) -> EnclosingBlockKind {
+    let Some(mut prev) = open_idx.checked_sub(1) else {
+        return EnclosingBlockKind::TrailingCall(None);
+    };
+    // Record literal `.{ ... }`
+    if tokens[prev].kind == TokenKind::Dot {
+        return EnclosingBlockKind::TrailingCall(None);
+    }
+    // Check if the brace opens a control-flow or declaration header by walking back to the start
+    // of the statement/header on this brace depth.
+    let mut scan = prev;
+    let mut paren_depth = 0usize;
+    let mut saw_return_arrow = false;
+    loop {
+        match tokens[scan].kind {
+            TokenKind::CloseParen => paren_depth += 1,
+            TokenKind::OpenParen => paren_depth = paren_depth.saturating_sub(1),
+            TokenKind::Gt if paren_depth == 0 && scan > 0 && tokens[scan - 1].kind == TokenKind::Minus => {
+                saw_return_arrow = true;
+            }
+            TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::Semi if paren_depth == 0 => {
+                break;
+            }
+            TokenKind::Ident if paren_depth == 0 => {
+                let word = tree.token_text(tokens[scan]);
+                match word {
+                    "if" | "else" | "while" | "when" => return EnclosingBlockKind::ControlFlow,
+                    "fn" | "struct" | "enum" | "extend" | "protocol" => {
+                        return EnclosingBlockKind::TypeOrFunctionDecl;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if scan == 0 {
+            break;
+        }
+        scan -= 1;
+    }
+    if saw_return_arrow {
+        return EnclosingBlockKind::TypeOrFunctionDecl;
+    }
+    // Skip balanced call argument list `callee(...) {`
+    if tokens[prev].kind == TokenKind::CloseParen {
+        let mut depth = 1usize;
+        while prev > 0 && depth > 0 {
+            prev -= 1;
+            match tokens[prev].kind {
+                TokenKind::CloseParen => depth += 1,
+                TokenKind::OpenParen => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth != 0 || prev == 0 {
+            return EnclosingBlockKind::TrailingCall(None);
+        }
+        prev -= 1;
+    }
+    if tokens[prev].kind == TokenKind::Ident {
+        let word = tree.token_text(tokens[prev]);
+        if matches!(word, "if" | "else" | "while" | "when") {
+            return EnclosingBlockKind::ControlFlow;
+        }
+        return EnclosingBlockKind::TrailingCall(Some(word.to_string()));
+    }
+    EnclosingBlockKind::TrailingCall(None)
+}
+
+fn type_expr_head(ty: &hiraku_script::TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeExprKind::Named(name) | TypeExprKind::Applied { name, .. } => Some(name.clone()),
+        TypeExprKind::Member { name, .. } => Some(name.clone()),
+        TypeExprKind::Nullable(inner) => type_expr_head(inner),
+        _ => None,
+    }
+}
+
+fn extract_receiver_type_from_detail(detail: &str) -> Option<String> {
+    // Extract the outer parameter list of `fn name(...) -> Ret`.
+    let open = detail.find('(')?;
+    let bytes = detail.as_bytes();
+    let mut depth = 0usize;
+    let mut close = None;
+    for (idx, &b) in bytes[open..].iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(open + idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let params = &detail[open + 1..close?];
+    // Split top-level parameters by comma and inspect the last parameter.
+    let mut last_start = 0usize;
+    let mut pdepth = 0usize;
+    let mut adepth = 0usize;
+    for (idx, ch) in params.char_indices() {
+        match ch {
+            '(' => pdepth += 1,
+            ')' => pdepth = pdepth.saturating_sub(1),
+            '<' => adepth += 1,
+            '>' => adepth = adepth.saturating_sub(1),
+            ',' if pdepth == 0 && adepth == 0 => last_start = idx + 1,
+            _ => {}
+        }
+    }
+    let last_param = params[last_start..].trim();
+    // Strip optional `paramName:` label.
+    let ty_part = last_param
+        .split_once(':')
+        .map_or(last_param, |(_, rhs)| rhs.trim());
+    // Look for `ReceiverType.(...) -> ...`.
+    let (recv_part, rest) = ty_part.split_once(".(")?;
+    if !rest.contains("->") {
+        return None;
+    }
+    let head = recv_part.trim().split('<').next()?.rsplit('.').next()?.trim();
+    if head.is_empty()
+        || !head
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(head.to_string())
+}
+
+fn trailing_receiver_type_for_callee(
+    tree: &SyntaxTree,
+    callee: &str,
+    symbols: &[CompletionSymbol],
+) -> Option<String> {
+    if let Some(ast) = &tree.ast {
+        for stmt in &ast.statements {
+            if let Stmt::Function {
+                name, parameters, ..
+            } = stmt
+                && name == callee
+                && let Some(last) = parameters.last()
+                && let Some(ty) = &last.ty
+                && let TypeExprKind::Function {
+                    receiver: Some(recv),
+                    ..
+                } = &ty.kind
+            {
+                return type_expr_head(recv);
+            }
+        }
+    }
+    for symbol in symbols {
+        if symbol.name == callee
+            && let Some(recv) = extract_receiver_type_from_detail(&symbol.detail)
+        {
+            return Some(recv);
+        }
+    }
+    None
+}
+
+fn collect_local_type_members(
+    tree: &SyntaxTree,
+    type_name: &str,
+    candidates: &mut BTreeMap<String, CompletionItem>,
+    prefix: &str,
+    replacement: Span,
+) {
+    let Some(ast) = &tree.ast else {
+        return;
+    };
+    let source = tree.source.as_ref();
+    for stmt in &ast.statements {
+        match stmt {
+            Stmt::Struct { name, ty, .. } if name == type_name => {
+                if let TypeExprKind::Record(fields) = &ty.kind {
+                    for field in fields {
+                        let detail = format_header_detail(source, field.span.start, field.span.end);
+                        add(
+                            candidates,
+                            &field.name,
+                            CompletionKind::Field,
+                            &detail,
+                            prefix,
+                            replacement,
+                        );
+                    }
+                }
+            }
+            Stmt::Extend {
+                target, methods, ..
+            } if type_expr_head(target).as_deref() == Some(type_name) => {
+                for method in methods {
+                    if let Stmt::Function {
+                        name, span, body, ..
+                    } = method
+                    {
+                        let detail = format_header_detail(source, span.start, body.span.start);
+                        add(
+                            candidates,
+                            name,
+                            CompletionKind::Function,
+                            &detail,
+                            prefix,
+                            replacement,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 const KEYWORDS: &[&str] = &[
@@ -1631,5 +1926,72 @@ mod tests {
             complete(&src.replacen('|', "", 1), cur, &symbols)
         };
         assert_eq!(names(&chained), ["scale"]);
+    }
+
+    #[test]
+    fn completes_and_hovers_implicit_receiver_members_with_isolation() {
+        let symbols = vec![
+            CompletionSymbol {
+                name: "choice".into(),
+                detail: "fn choice(TextTemplate, ChoiceBuilder.() -> ()) -> Int".into(),
+                kind: CompletionKind::Function,
+                documentation: Some("Present a player choice.".into()),
+            },
+            CompletionSymbol {
+                name: "ChoiceBuilder.option".into(),
+                detail: "fn ChoiceBuilder.option(TextTemplate, () -> ()) -> ChoiceOption".into(),
+                kind: CompletionKind::Function,
+                documentation: Some("Declare a choice option.".into()),
+            },
+        ];
+
+        // Inside `choice("...") { op| }` -> suggests `option`.
+        let inside_choice = {
+            let src = "choice(\"Where?\") { op| }";
+            let cur = src.find('|').unwrap();
+            complete(&src.replacen('|', "", 1), cur, &symbols)
+        };
+        assert!(
+            names(&inside_choice).contains(&"option"),
+            "expected `option` inside choice block, got: {:?}",
+            names(&inside_choice)
+        );
+
+        // Inside `choice { if flag { op| } }` -> still suggests `option`.
+        let inside_if = {
+            let src = "choice { if flag { op| } }";
+            let cur = src.find('|').unwrap();
+            complete(&src.replacen('|', "", 1), cur, &symbols)
+        };
+        assert!(
+            names(&inside_if).contains(&"option"),
+            "expected `option` inside control-flow within choice, got: {:?}",
+            names(&inside_if)
+        );
+
+        // Inside `choice { option("A") { op| } }` -> does NOT leak `option` into non-receiver body.
+        let inside_option_body = {
+            let src = "choice { option(\"A\") { op| } }";
+            let cur = src.find('|').unwrap();
+            complete(&src.replacen('|', "", 1), cur, &symbols)
+        };
+        assert!(
+            !names(&inside_option_body).contains(&"option"),
+            "must NOT leak `option` into option body, got: {:?}",
+            names(&inside_option_body)
+        );
+
+        // Hover on `option` inside `choice { option("A") {} }` resolves `ChoiceBuilder.option`.
+        let src = "choice { option(\"A\") {} }";
+        let tree = SyntaxTree::parse(src);
+        let opt_offset = src.find("option").unwrap() + 2;
+        let hover = crate::hover::hover_in_tree(&tree, opt_offset, &symbols, None)
+            .expect("expected hover info for implicit receiver method `option`");
+        assert!(
+            hover.signature.contains("ChoiceBuilder.option"),
+            "unexpected hover signature: {}",
+            hover.signature
+        );
+        assert_eq!(hover.documentation.as_deref(), Some("Declare a choice option."));
     }
 }

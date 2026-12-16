@@ -622,3 +622,486 @@ choice {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nested_choices_unwind_return_values_and_survive_snapshot_restore() {
+    let code = compile_story_bytecode(
+        "nested_choice.hks",
+        r#"
+            let outer = choice("Outer?") {
+                option("Stay") {
+                    log("outer-stay")
+                }
+                option("Deeper") {
+                    log("outer-deeper-before")
+                    let inner = choice("Inner?") {
+                        option("Left") {
+                            log("inner-left")
+                            "inner dialogue"
+                        }
+                        option("Right") {
+                            log("inner-right")
+                        }
+                    }
+                    log("inner-picked:" + inner.toString())
+                }
+            }
+            log("outer-picked:" + outer.toString())
+        "#,
+    )
+    .expect("compile nested choice");
+    let mut story = StoryRuntime::new(code.clone()).expect("start story");
+
+    let Some(StoryRuntimeEvent::Choice { prompt, options, .. }) = story.step().unwrap() else {
+        panic!("expected outer choice");
+    };
+    assert_eq!(prompt, "Outer?");
+    assert_eq!(options, vec!["Stay", "Deeper"]);
+    story.resume(Value::Int(1)).expect("select Deeper");
+
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+            "outer-deeper-before".into()
+        )))
+    );
+
+    let Some(StoryRuntimeEvent::Choice { prompt, options, .. }) = story.step().unwrap() else {
+        panic!("expected inner choice");
+    };
+    assert_eq!(prompt, "Inner?");
+    assert_eq!(options, vec!["Left", "Right"]);
+
+    // Snapshot & restore while awaiting the inner choice selection.
+    let mut restored_at_inner_choice =
+        StoryRuntime::restore(code.clone(), story.snapshot().expect("snapshot inner choice"))
+            .expect("restore inner choice");
+    assert!(matches!(
+        restored_at_inner_choice.restored_boundary_event(),
+        Some(StoryRuntimeEvent::Choice { ref prompt, .. }) if prompt == "Inner?"
+    ));
+
+    // Advance original into the inner branch, then snapshot mid-branch at dialogue wait.
+    story.resume(Value::Int(0)).expect("select Left");
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+            "inner-left".into()
+        )))
+    );
+    assert!(matches!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Say { ref text, .. })) if text == "inner dialogue"
+    ));
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Wait(StoryWait::DialogueAdvance))
+    );
+    let mut restored_mid_branch =
+        StoryRuntime::restore(code, story.snapshot().expect("snapshot mid inner branch"))
+            .expect("restore mid inner branch");
+
+    // Both live and mid-branch-restored unwind cleanly through inner -> outer -> MAIN.
+    for runtime in [&mut story, &mut restored_mid_branch] {
+        runtime.resume(Value::Unit).expect("advance inner dialogue");
+        assert_eq!(
+            runtime.step().unwrap(),
+            Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+                "inner-picked:0".into()
+            )))
+        );
+        assert_eq!(
+            runtime.step().unwrap(),
+            Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+                "outer-picked:1".into()
+            )))
+        );
+        assert_eq!(
+            runtime.step().unwrap(),
+            Some(StoryRuntimeEvent::Completed(Value::Unit))
+        );
+    }
+
+    // Restored-at-inner-choice can take the alternate branch cleanly.
+    restored_at_inner_choice
+        .resume(Value::Int(1))
+        .expect("select Right");
+    assert_eq!(
+        restored_at_inner_choice.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+            "inner-right".into()
+        )))
+    );
+    assert_eq!(
+        restored_at_inner_choice.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+            "inner-picked:1".into()
+        )))
+    );
+    assert_eq!(
+        restored_at_inner_choice.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+            "outer-picked:1".into()
+        )))
+    );
+    assert_eq!(
+        restored_at_inner_choice.step().unwrap(),
+        Some(StoryRuntimeEvent::Completed(Value::Unit))
+    );
+}
+
+#[test]
+fn choice_branch_supports_par_seq_and_random_int() {
+    let code = compile_story_bytecode(
+        "choice_with_par_seq.hks",
+        r#"
+            choice("Go?") {
+                option("Yes") {
+                    let roll = randomInt(1, 5)
+                    log("roll:" + roll.toString())
+                    par {
+                        delay().time(100ms)
+                        delay().time(200ms)
+                    }.await()
+                    log("after-par")
+                }
+            }
+            log("done")
+        "#,
+    )
+    .expect("compile choice with par/seq/randomInt");
+    let mut story = StoryRuntime::new(code).expect("start story");
+
+    assert!(matches!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Choice { .. })
+    ));
+    story.resume(Value::Int(0)).expect("pick Yes");
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::RandomInt { min: 1, max: 5 })
+    );
+    story.resume(Value::Int(3)).expect("supply roll");
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log("roll:3".into())))
+    );
+    let Some(StoryRuntimeEvent::TaskEffect {
+        instance: d1,
+        effect: StoryEffect::Delay { .. },
+        ..
+    }) = story.step().unwrap()
+    else {
+        panic!("expected first parallel delay");
+    };
+    let Some(StoryRuntimeEvent::TaskEffect {
+        instance: d2,
+        effect: StoryEffect::Delay { .. },
+        ..
+    }) = story.step().unwrap()
+    else {
+        panic!("expected second parallel delay");
+    };
+    assert_eq!(story.step().unwrap(), None);
+    story.complete_task_effect(d1).unwrap();
+    assert_eq!(story.step().unwrap(), None);
+    story.complete_task_effect(d2).unwrap();
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+            "after-par".into()
+        )))
+    );
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log("done".into())))
+    );
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Completed(Value::Unit))
+    );
+}
+
+#[test]
+fn nested_par_containing_seqs_runs_concurrently_and_joins_all_children() {
+    let code = compile_story_bytecode(
+        "par_of_seqs.hks",
+        r#"
+            par {
+                seq {
+                    delay().time(100ms)
+                    log("seq1-mid")
+                    delay().time(200ms)
+                }
+                seq {
+                    delay().time(300ms)
+                    log("seq2-mid")
+                }
+            }.await()
+            log("all-joined")
+        "#,
+    )
+    .expect("compile par of seqs");
+    let mut story = StoryRuntime::new(code).expect("start story");
+
+    // Both seqs start their first delay concurrently.
+    let Some(StoryRuntimeEvent::TaskEffect {
+        instance: s1_a,
+        effect: StoryEffect::Delay { duration: d1_a, .. },
+        ..
+    }) = story.step().unwrap()
+    else {
+        panic!("expected seq1 first delay");
+    };
+    let Some(StoryRuntimeEvent::TaskEffect {
+        instance: s2_a,
+        effect: StoryEffect::Delay { duration: d2_a, .. },
+        ..
+    }) = story.step().unwrap()
+    else {
+        panic!("expected seq2 first delay");
+    };
+    assert!((d1_a.as_secs_f32() - 0.1).abs() < 1e-4);
+    assert!((d2_a.as_secs_f32() - 0.3).abs() < 1e-4);
+    assert_eq!(story.step().unwrap(), None);
+
+    // Completing seq2 first should NOT complete the outer par because seq1 is still running.
+    story.complete_task_effect(s2_a).unwrap();
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+            "seq2-mid".into()
+        )))
+    );
+    assert_eq!(story.step().unwrap(), None);
+
+    // Completing seq1's first delay advances seq1 to its log and second delay.
+    story.complete_task_effect(s1_a).unwrap();
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+            "seq1-mid".into()
+        )))
+    );
+    let Some(StoryRuntimeEvent::TaskEffect {
+        instance: s1_b,
+        effect: StoryEffect::Delay { duration: d1_b, .. },
+        ..
+    }) = story.step().unwrap()
+    else {
+        panic!("expected seq1 second delay");
+    };
+    assert!((d1_b.as_secs_f32() - 0.2).abs() < 1e-4);
+    assert_eq!(story.step().unwrap(), None);
+
+    // Completing seq1's final delay joins the outer par and resumes MAIN in the same step.
+    story.complete_task_effect(s1_b).unwrap();
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+            "all-joined".into()
+        )))
+    );
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Completed(Value::Unit))
+    );
+}
+
+#[test]
+fn nested_seq_containing_par_waits_before_and_after_parallel_block() {
+    let code = compile_story_bytecode(
+        "seq_of_par.hks",
+        r#"
+            seq {
+                delay().time(100ms)
+                par {
+                    delay().time(200ms)
+                    delay().time(300ms)
+                }
+                delay().time(400ms)
+            }.await()
+            log("finished")
+        "#,
+    )
+    .expect("compile seq of par");
+    let mut story = StoryRuntime::new(code.clone()).expect("start story");
+
+    // Step 1: ONLY the leading 0.1s delay runs first (par must NOT start early).
+    let Some(StoryRuntimeEvent::TaskEffect {
+        instance: first,
+        effect: StoryEffect::Delay { duration, .. },
+        ..
+    }) = story.step().unwrap()
+    else {
+        panic!("expected leading delay");
+    };
+    assert!((duration.as_secs_f32() - 0.1).abs() < 1e-4);
+    assert_eq!(story.step().unwrap(), None);
+
+    // Verify snapshot/restore works while pending_spawn is buffered!
+    let mut story = StoryRuntime::restore(code.clone(), story.snapshot().expect("snapshot pending_spawn"))
+        .expect("restore pending_spawn");
+    // Drain reissued TaskEffect for `first`
+    let Some(StoryRuntimeEvent::TaskEffect {
+        instance: reissued_first, ..
+    }) = story.step().unwrap()
+    else {
+        panic!("expected reissued leading delay");
+    };
+    assert_eq!(reissued_first, first);
+    assert_eq!(story.step().unwrap(), None);
+
+    // Step 2: Completing 0.1s launches BOTH parallel delays (0.2s & 0.3s) concurrently, NOT 0.4s yet.
+    story.complete_task_effect(first).unwrap();
+    let Some(StoryRuntimeEvent::TaskEffect {
+        instance: p1,
+        effect: StoryEffect::Delay { duration: dp1, .. },
+        ..
+    }) = story.step().unwrap()
+    else {
+        panic!("expected par delay 1");
+    };
+    let Some(StoryRuntimeEvent::TaskEffect {
+        instance: p2,
+        effect: StoryEffect::Delay { duration: dp2, .. },
+        ..
+    }) = story.step().unwrap()
+    else {
+        panic!("expected par delay 2");
+    };
+    assert!((dp1.as_secs_f32() - 0.2).abs() < 1e-4);
+    assert!((dp2.as_secs_f32() - 0.3).abs() < 1e-4);
+    assert_eq!(story.step().unwrap(), None);
+
+    // Completing only one parallel delay must NOT start the trailing 0.4s delay.
+    story.complete_task_effect(p1).unwrap();
+    assert_eq!(story.step().unwrap(), None);
+
+    // Step 3: Completing the second parallel delay starts the trailing 0.4s delay.
+    story.complete_task_effect(p2).unwrap();
+    let Some(StoryRuntimeEvent::TaskEffect {
+        instance: last,
+        effect: StoryEffect::Delay { duration: d_last, .. },
+        ..
+    }) = story.step().unwrap()
+    else {
+        panic!("expected trailing delay");
+    };
+    assert!((d_last.as_secs_f32() - 0.4).abs() < 1e-4);
+    assert_eq!(story.step().unwrap(), None);
+
+    // Step 4: Completing 0.4s completes outer seq and resumes MAIN.
+    story.complete_task_effect(last).unwrap();
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+            "finished".into()
+        )))
+    );
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Completed(Value::Unit))
+    );
+}
+
+#[test]
+fn choice_inside_par_is_rejected_with_unsupported_task_control() {
+    let code = compile_story_bytecode(
+        "choice_in_par.hks",
+        r#"
+            par {
+                choice("Bad") {
+                    option("A") {}
+                }
+            }.await()
+        "#,
+    )
+    .expect("compile choice in par");
+    let mut story = StoryRuntime::new(code).expect("start story");
+    let err = story.step().expect_err("choice inside par must be rejected");
+    assert!(
+        matches!(
+            err,
+            StoryRuntimeError::UnsupportedTaskControl(StoryControl::BeginChoice { .. })
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn choice_builder_receiver_lambda_rejects_misplaced_option_at_compile_time_and_supports_helpers() {
+    // 1. Bare `option` outside `choice` fails at compile time.
+    let err = compile_story_bytecode("bare_option.hks", r#"option("Lonely") {}"#)
+        .expect_err("option outside choice must fail compilation");
+    assert!(
+        err.contains("unknown identifier `option`"),
+        "unexpected compile error: {err}"
+    );
+
+    // 2. Direct `option` inside another `option`'s body without a nested `choice` fails at compile time.
+    let err = compile_story_bytecode(
+        "leaked_option.hks",
+        r#"
+            choice("Outer") {
+                option("A") {
+                    option("B") {}
+                }
+            }
+        "#,
+    )
+    .expect_err("option inside option body must not inherit outer ChoiceBuilder");
+    assert!(
+        err.contains("unknown identifier `option`"),
+        "unexpected compile error: {err}"
+    );
+
+    // 3. Passing explicit `self: ChoiceBuilder` or a `ChoiceBuilder.() -> Unit` helper works!
+    let code = compile_story_bytecode(
+        "choice_builder_helper.hks",
+        r#"
+            fn addBonus(b: ChoiceBuilder) {
+                b.option("Bonus") {
+                    log("picked-bonus")
+                }
+            }
+
+            fn commonOptions(body: ChoiceBuilder.() -> Unit) {
+                choice("Pick") {
+                    option("Base") {
+                        log("picked-base")
+                    }
+                    addBonus(self)
+                    body()
+                }
+            }
+
+            commonOptions {
+                option("Extra") {
+                    log("picked-extra")
+                }
+            }
+        "#,
+    )
+    .expect("compile ChoiceBuilder helper");
+    let mut story = StoryRuntime::new(code).expect("start story");
+    let Some(StoryRuntimeEvent::Choice {
+        prompt, options, ..
+    }) = story.step().unwrap()
+    else {
+        panic!("expected choice event");
+    };
+    assert_eq!(prompt, "Pick");
+    assert_eq!(options, vec!["Base", "Bonus", "Extra"]);
+    story.resume(Value::Int(2)).expect("pick Extra");
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Effect(StoryEffect::Log(
+            "picked-extra".into()
+        )))
+    );
+    assert_eq!(
+        story.step().unwrap(),
+        Some(StoryRuntimeEvent::Completed(Value::Unit))
+    );
+}

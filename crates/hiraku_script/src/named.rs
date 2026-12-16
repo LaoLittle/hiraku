@@ -999,7 +999,14 @@ impl<'a> Scope<'a> {
                     self.ty(value);
                 }
             }
-            TypeExprKind::Function { parameters, result } => {
+            TypeExprKind::Function {
+                receiver,
+                parameters,
+                result,
+            } => {
+                if let Some(receiver) = receiver {
+                    self.ty(receiver);
+                }
                 for parameter in parameters {
                     self.ty(parameter);
                 }
