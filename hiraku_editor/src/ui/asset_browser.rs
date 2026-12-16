@@ -302,26 +302,6 @@ pub fn asset_browser_panel_scene() -> impl Scene {
                     flex_shrink: 0.0,
                 }
                 Children [
-                    @FeathersButton {
-                        @caption: bsn! {
-                            Node {
-                                display: Display::Flex,
-                                flex_direction: FlexDirection::Row,
-                                align_items: AlignItems::Center,
-                                column_gap: px(4),
-                            }
-                            Pickable::IGNORE
-                            Children [
-                                @{icons::button_icon(Icon::FolderPlus, 11.5)}
-                                --
-                                @caption("+ Folder")
-                            ]
-                        },
-                        @variant: ButtonVariant::Normal,
-                    }
-                    Tooltip("Import Folder Recursively (All Supported Assets)")
-                    on(on_import_folder_clicked)
-                    --
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::RefreshCw, 12.0)} },
                         @variant: ButtonVariant::Plain,
@@ -1138,19 +1118,6 @@ fn on_import_icon_clicked(
             &["png", "ico", "icns", "webp", "jpg", "jpeg"],
         )],
         purpose: FileDialogPurpose::AssetImportIcon,
-    });
-}
-
-fn on_import_folder_clicked(
-    _: On<Activate>,
-    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
-) {
-    file_dialog.write(OpenFileDialogRequest {
-        title: "Import Asset Folder Recursively".to_string(),
-        mode: FileDialogMode::PickFolder,
-        initial_dir: None,
-        filters: Vec::new(),
-        purpose: FileDialogPurpose::AssetImportFolder,
     });
 }
 

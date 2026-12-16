@@ -190,7 +190,7 @@ enum UiTimingTarget {
 
 #[derive(Clone, Debug)]
 struct UiDraft {
-    overlay_order: i32,
+    overlay_order: Option<i32>,
     horizontal_focus: bool,
     confirm_on_faces: bool,
     allowed_overlays: Vec<String>,
@@ -258,7 +258,7 @@ struct UiDraft {
 impl UiDraft {
     fn new(kind: UiDraftKind, content: Option<UiVoidCallable>) -> Self {
         Self {
-            overlay_order: 10,
+            overlay_order: None,
             horizontal_focus: false,
             confirm_on_faces: false,
             allowed_overlays: Vec::new(),

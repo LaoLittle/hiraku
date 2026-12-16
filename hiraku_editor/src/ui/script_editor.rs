@@ -15,10 +15,7 @@ use bevy::{
     clipboard::{Clipboard, ClipboardRead},
     feathers::{
         constants::{fonts, size},
-        controls::{
-            FeathersButton, FeathersTextInput, FeathersTextInputContainer, FeathersToolButton,
-        },
-        display::caption,
+        controls::{FeathersTextInput, FeathersTextInputContainer, FeathersToolButton},
     },
     input::{
         ButtonState,
@@ -38,7 +35,7 @@ use bevy::{
 use hiraku_lsp::{
     CompletionItem, CompletionKind, CompletionSymbol, Diagnostic, DocumentHighlight,
     DocumentHighlightKind, DocumentKind, HighlightKind, HighlightToken, HoverInfo, LanguageService,
-    Severity, highlight_range,
+    NavigationLocation, Severity, highlight_range,
 };
 use hiraku_script::{FunctionSignature, ScriptType, SymbolManifest, format::FormatOptions};
 
@@ -141,9 +138,6 @@ struct CodeEditorTabCloseBtn {
 }
 
 #[derive(Component, Default, Clone, Copy)]
-struct CodeEditorFormatBtn;
-
-#[derive(Component, Default, Clone, Copy)]
 struct CodeEditorDiagPillBtn;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -207,6 +201,8 @@ enum FileContextAction {
     NewFolderInFolder(String),
     RenameFolder(String),
     DeleteFolder(String),
+    JumpToLocation(NavigationLocation),
+    FormatActiveDocument,
 }
 
 // ---------------------------------------------------------------------------
@@ -273,6 +269,21 @@ struct FileContextMenuState {
     target_path: String,
     is_folder: bool,
     pos_logical: Vec2,
+}
+
+#[derive(Clone, Debug)]
+struct CodeContextMenuState {
+    pos_logical: Vec2,
+    active_file: String,
+    definition: Option<NavigationLocation>,
+    references: Vec<NavigationLocation>,
+    can_format: bool,
+}
+
+#[derive(Clone, Debug)]
+enum ScriptContextMenuState {
+    FileTree(FileContextMenuState),
+    CodeEditor(CodeContextMenuState),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -352,7 +363,7 @@ pub struct ScriptEditorState {
     explorer_filter: String,
     collapsed_folders: BTreeSet<String>,
     selected_folder: Option<String>,
-    context_menu: Option<FileContextMenuState>,
+    context_menu: Option<ScriptContextMenuState>,
 
     /// Measured monospace character advance in logical px (calibrated from `TextLayoutInfo`).
     cell_width: f32,
@@ -1006,7 +1017,7 @@ pub fn script_workspace_scene() -> impl Scene {
                         Node {
                             height: px(20),
                             padding: UiRect::horizontal(px(7)),
-                            display: Display::Flex,
+                            display: Display::None,
                             flex_direction: FlexDirection::Row,
                             align_items: AlignItems::Center,
                             border: UiRect::all(px(1)),
@@ -1019,7 +1030,7 @@ pub fn script_workspace_scene() -> impl Scene {
                         Tooltip("Jump to Next Diagnostic")
                         on(on_diag_pill_press)
                         Children [
-                            Text("OK")
+                            Text("")
                             CodeEditorDiagPillText
                             TextFont {
                                 font: FontSourceTemplate::Handle(fonts::MONO),
@@ -1027,18 +1038,6 @@ pub fn script_workspace_scene() -> impl Scene {
                             }
                             TextColor({colors::TEXT_MUTED})
                             Pickable::IGNORE
-                        ]
-                        --
-                        @FeathersButton
-                        CodeEditorFormatBtn
-                        Node { height: px(21), padding: UiRect::horizontal(px(8)), column_gap: px(4) }
-                        EntityCursor::System(SystemCursorIcon::Pointer)
-                        Tooltip("Format Document (Cmd+Shift+F)")
-                        on(on_format_document_clicked)
-                        Children [
-                            @{icons::button_icon(Icon::Sparkles, 11.5)}
-                            --
-                            @caption("Format")
                         ]
                     ]
                 ]
@@ -1966,11 +1965,11 @@ fn on_folder_row_press(
         press.propagate(false);
     } else if press.button == PointerButton::Secondary {
         state.selected_folder = Some(row.folder_path.clone());
-        state.context_menu = Some(FileContextMenuState {
+        state.context_menu = Some(ScriptContextMenuState::FileTree(FileContextMenuState {
             target_path: row.folder_path.clone(),
             is_folder: true,
             pos_logical: press.pointer.position,
-        });
+        }));
         state.context_menu_dirty = true;
         press.propagate(false);
     }
@@ -2016,24 +2015,70 @@ fn on_file_row_press(
         state.context_menu_dirty = true;
         press.propagate(false);
     } else if press.button == PointerButton::Secondary {
-        state.context_menu = Some(FileContextMenuState {
+        state.context_menu = Some(ScriptContextMenuState::FileTree(FileContextMenuState {
             target_path: row.file_path.clone(),
             is_folder: false,
             pos_logical: press.pointer.position,
-        });
+        }));
         state.context_menu_dirty = true;
         press.propagate(false);
     }
 }
 
+fn jump_to_navigation_location(
+    state: &mut ScriptEditorState,
+    project: &mut EditorProject,
+    loc: &NavigationLocation,
+) {
+    state.open_file(project, &loc.path, Some(loc.line));
+    if project.documents.contains_key(&loc.path) {
+        project.open_script(&loc.path);
+    }
+    if let Some(entry) = state.buffers.get_mut(&loc.path) {
+        let target = clamp_to_char_boundary(entry.buffer.text(), loc.span.start);
+        entry.buffer.set_cursor(target, false);
+        let (line, _) = entry.buffer.offset_to_line_col(target);
+        entry.scroll_y = (line as f32 * CODE_LINE_HEIGHT - 120.0).max(0.0);
+    }
+    state.reset_caret_blink();
+    state.completion.close();
+    state.hover.clear();
+    state.content_dirty = true;
+    state.overlay_dirty = true;
+    state.tabs_dirty = true;
+    state.tree_dirty = true;
+}
+
+fn on_context_menu_row_over(
+    over: On<PointerOver>,
+    mut q_bg: Query<&mut BackgroundColor, With<FileContextAction>>,
+) {
+    if let Ok(mut bg) = q_bg.get_mut(over.event_target()) {
+        bg.0 = colors::ROW_HOVER;
+    }
+}
+
+fn on_context_menu_row_out(
+    out: On<PointerOut>,
+    mut q_bg: Query<&mut BackgroundColor, With<FileContextAction>>,
+) {
+    if let Ok(mut bg) = q_bg.get_mut(out.event_target()) {
+        bg.0 = Color::NONE;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn on_context_menu_action_press(
     mut press: On<PointerPress>,
     q: Query<&FileContextAction>,
+    q_surface: Query<Entity, With<CodeEditorSurface>>,
     mut project: ResMut<EditorProject>,
     mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
     mut state: ResMut<ScriptEditorState>,
     mut create_modal: ResMut<CreateModalState>,
     mut rename_modal: ResMut<RenameModalState>,
+    mut focus: ResMut<InputFocus>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if press.button != PointerButton::Primary {
         return;
@@ -2087,9 +2132,22 @@ fn on_context_menu_action_press(
                 }
             }
         }
+        FileContextAction::JumpToLocation(loc) => {
+            jump_to_navigation_location(&mut state, &mut project, &loc);
+            if let Ok(surface) = q_surface.single() {
+                focus.set(surface, FocusCause::Pressed);
+            }
+        }
+        FileContextAction::FormatActiveDocument => {
+            format_active_code_buffer(&mut state, &mut project);
+            if let Ok(surface) = q_surface.single() {
+                focus.set(surface, FocusCause::Pressed);
+            }
+        }
     }
     state.context_menu = None;
     state.context_menu_dirty = true;
+    redraw.write(RequestRedraw);
     press.propagate(false);
 }
 
@@ -2469,10 +2527,89 @@ fn spawn_tree_node(
     }
 }
 
+fn format_compact_location(active_file: &str, loc: &NavigationLocation) -> String {
+    if loc.path == active_file {
+        format!("Ln {}", loc.line)
+    } else {
+        let name = loc.path.rsplit('/').next().unwrap_or(&loc.path);
+        format!("{name}:{}", loc.line)
+    }
+}
+
+fn spawn_context_menu_row(
+    commands: &mut Commands,
+    popup_ent: Entity,
+    ic: Icon,
+    label: String,
+    hint: Option<String>,
+    col: Color,
+    action: FileContextAction,
+) {
+    let hint_text = hint.unwrap_or_default();
+    let has_hint = !hint_text.is_empty();
+    let btn = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                height: px(25),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect::horizontal(px(8)),
+                column_gap: px(12),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            action
+            BackgroundColor({Color::NONE})
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_context_menu_row_over)
+            on(on_context_menu_row_out)
+            on(on_context_menu_action_press)
+            Children [
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(7),
+                }
+                Pickable::IGNORE
+                Children [
+                    @{icons::icon(ic, 12.0, col)}
+                    --
+                    Text({label})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.5),
+                    }
+                    TextColor({col})
+                    Pickable::IGNORE
+                ]
+            ]
+        })
+        .id();
+    if has_hint {
+        let hint_ent = commands
+            .spawn_scene(bsn! {
+                Text({hint_text})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(10.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+                Pickable::IGNORE
+            })
+            .id();
+        commands.entity(btn).add_child(hint_ent);
+    }
+    commands.entity(popup_ent).add_child(btn);
+}
+
 fn rebuild_file_context_menu(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
     project: Res<EditorProject>,
     mut state: ResMut<ScriptEditorState>,
+    q_root: Query<(&ComputedNode, &UiGlobalTransform), With<ScriptWorkspaceRoot>>,
     mut q_popup: Query<(Entity, &mut Node), With<FileContextMenuPopup>>,
     mut commands: Commands,
 ) {
@@ -2493,102 +2630,305 @@ fn rebuild_file_context_menu(
         return;
     };
     node.display = Display::Flex;
-    node.left = px((menu.pos_logical.x - 4.0).max(8.0));
-    node.top = px((menu.pos_logical.y - 36.0).max(8.0));
 
-    let items: Vec<(Icon, &str, Color, FileContextAction)> = if menu.is_folder {
-        let mut v = vec![
+    let (root_left, root_top, root_w, root_h) = q_root
+        .single()
+        .map(|(c, tf)| {
+            let inv = c.inverse_scale_factor();
+            let size = c.size() * inv;
+            let (_, _, center_phys) = tf.to_scale_angle_translation();
+            let center = center_phys * inv;
             (
-                Icon::FilePlus,
-                "New Script",
-                colors::TEXT_PRIMARY,
-                FileContextAction::NewFileInFolder(menu.target_path.clone()),
-            ),
-            (
-                Icon::FolderPlus,
-                "New Subfolder",
-                colors::TEXT_PRIMARY,
-                FileContextAction::NewFolderInFolder(menu.target_path.clone()),
-            ),
-        ];
-        if menu.target_path.starts_with("scripts/") && menu.target_path != "scripts" {
-            v.push((
-                Icon::Pencil,
-                "Rename Folder",
-                colors::TEXT_PRIMARY,
-                FileContextAction::RenameFolder(menu.target_path.clone()),
-            ));
-            v.push((
-                Icon::Trash2,
-                "Delete Folder",
-                colors::ERROR_RED,
-                FileContextAction::DeleteFolder(menu.target_path.clone()),
-            ));
-        }
-        v
-    } else {
-        let is_hks = project.documents.contains_key(&menu.target_path);
-        let mut v = vec![(
-            Icon::FileCode,
-            "Open",
-            colors::TEXT_PRIMARY,
-            FileContextAction::OpenFile(menu.target_path.clone()),
-        )];
-        if is_hks {
-            v.push((
-                Icon::Workflow,
-                "Open in Story Tab",
-                colors::TEXT_PRIMARY,
-                FileContextAction::OpenInStory(menu.target_path.clone()),
-            ));
-            v.push((
-                Icon::Pencil,
-                "Rename",
-                colors::TEXT_PRIMARY,
-                FileContextAction::RenameFile(menu.target_path.clone()),
-            ));
-            v.push((
-                Icon::Trash2,
-                "Delete",
-                colors::ERROR_RED,
-                FileContextAction::DeleteFile(menu.target_path.clone()),
-            ));
-        }
-        v
-    };
+                center.x - size.x * 0.5,
+                center.y - size.y * 0.5,
+                size.x,
+                size.y,
+            )
+        })
+        .unwrap_or((0.0, 36.0, 1280.0, 720.0));
 
-    for (ic, label, col, action) in items {
-        let lbl = label.to_string();
-        let btn = commands
-            .spawn_scene(bsn! {
-                Node {
-                    width: percent(100),
-                    height: px(24),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    padding: UiRect::horizontal(px(8)),
-                    column_gap: px(7),
-                    border_radius: BorderRadius::all(px(4)),
+    match menu {
+        ScriptContextMenuState::FileTree(file_menu) => {
+            node.min_width = px(164);
+            node.max_width = Val::Auto;
+            let items: Vec<(Icon, &str, Color, FileContextAction)> = if file_menu.is_folder {
+                let mut v = vec![
+                    (
+                        Icon::FilePlus,
+                        "New Script",
+                        colors::TEXT_PRIMARY,
+                        FileContextAction::NewFileInFolder(file_menu.target_path.clone()),
+                    ),
+                    (
+                        Icon::FolderPlus,
+                        "New Subfolder",
+                        colors::TEXT_PRIMARY,
+                        FileContextAction::NewFolderInFolder(file_menu.target_path.clone()),
+                    ),
+                ];
+                if file_menu.target_path.starts_with("scripts/")
+                    && file_menu.target_path != "scripts"
+                {
+                    v.push((
+                        Icon::Pencil,
+                        "Rename Folder",
+                        colors::TEXT_PRIMARY,
+                        FileContextAction::RenameFolder(file_menu.target_path.clone()),
+                    ));
+                    v.push((
+                        Icon::Trash2,
+                        "Delete Folder",
+                        colors::ERROR_RED,
+                        FileContextAction::DeleteFolder(file_menu.target_path.clone()),
+                    ));
                 }
-                action
-                BackgroundColor({Color::NONE})
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_context_menu_action_press)
-                Children [
-                    @{icons::icon(ic, 12.0, col)}
-                    --
-                    Text({lbl})
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(11.5),
-                    }
-                    TextColor({col})
-                    Pickable::IGNORE
-                ]
-            })
-            .id();
-        commands.entity(popup_ent).add_child(btn);
+                v
+            } else {
+                let is_hks = project.documents.contains_key(&file_menu.target_path);
+                let mut v = vec![(
+                    Icon::FileCode,
+                    "Open",
+                    colors::TEXT_PRIMARY,
+                    FileContextAction::OpenFile(file_menu.target_path.clone()),
+                )];
+                if is_hks {
+                    v.push((
+                        Icon::Workflow,
+                        "Open in Story Tab",
+                        colors::TEXT_PRIMARY,
+                        FileContextAction::OpenInStory(file_menu.target_path.clone()),
+                    ));
+                    v.push((
+                        Icon::Pencil,
+                        "Rename",
+                        colors::TEXT_PRIMARY,
+                        FileContextAction::RenameFile(file_menu.target_path.clone()),
+                    ));
+                    v.push((
+                        Icon::Trash2,
+                        "Delete",
+                        colors::ERROR_RED,
+                        FileContextAction::DeleteFile(file_menu.target_path.clone()),
+                    ));
+                }
+                v
+            };
+
+            let est_w = 188.0;
+            let est_h = items.len() as f32 * 27.0 + 12.0;
+            let rel_x = (file_menu.pos_logical.x - root_left).clamp(8.0, (root_w - est_w - 8.0).max(8.0));
+            let rel_y = (file_menu.pos_logical.y - root_top).clamp(8.0, (root_h - est_h - 8.0).max(8.0));
+            node.left = px(rel_x);
+            node.top = px(rel_y);
+
+            for (ic, label, col, action) in items {
+                spawn_context_menu_row(
+                    &mut commands,
+                    popup_ent,
+                    ic,
+                    label.to_string(),
+                    None,
+                    col,
+                    action,
+                );
+            }
+        }
+        ScriptContextMenuState::CodeEditor(code_menu) => {
+            const MAX_REFS_SHOWN: usize = 8;
+            let has_nav = code_menu.definition.is_some() || !code_menu.references.is_empty();
+            let multi_refs = code_menu.references.len() > 1;
+            let visible_refs = code_menu.references.len().min(MAX_REFS_SHOWN);
+            let est_w = if multi_refs { 320.0 } else { 236.0 };
+            let mut est_h = 12.0;
+            if code_menu.definition.is_some() {
+                est_h += 27.0;
+            }
+            if code_menu.references.len() == 1 {
+                est_h += 27.0;
+            } else if multi_refs {
+                est_h += 20.0 + visible_refs as f32 * 36.0;
+                if code_menu.references.len() > MAX_REFS_SHOWN {
+                    est_h += 20.0;
+                }
+            }
+            if has_nav && code_menu.can_format {
+                est_h += 9.0;
+            }
+            if code_menu.can_format {
+                est_h += 27.0;
+            }
+
+            node.min_width = px(if multi_refs { 280.0 } else { 216.0 });
+            node.max_width = px(380.0);
+            let rel_x = (code_menu.pos_logical.x - root_left)
+                .clamp(8.0, (root_w - est_w - 8.0).max(8.0));
+            let rel_y = (code_menu.pos_logical.y - root_top)
+                .clamp(8.0, (root_h - est_h - 8.0).max(8.0));
+            node.left = px(rel_x);
+            node.top = px(rel_y);
+
+            if let Some(def) = code_menu.definition {
+                let badge = format!(
+                    "{}  F12",
+                    format_compact_location(&code_menu.active_file, &def)
+                );
+                spawn_context_menu_row(
+                    &mut commands,
+                    popup_ent,
+                    Icon::ArrowRight,
+                    "Go to Definition".to_string(),
+                    Some(badge),
+                    colors::TEXT_PRIMARY,
+                    FileContextAction::JumpToLocation(def),
+                );
+            }
+
+            if code_menu.references.len() == 1 {
+                let r = code_menu.references[0].clone();
+                let badge = format_compact_location(&code_menu.active_file, &r);
+                spawn_context_menu_row(
+                    &mut commands,
+                    popup_ent,
+                    Icon::Search,
+                    "Go to Reference".to_string(),
+                    Some(badge),
+                    colors::TEXT_PRIMARY,
+                    FileContextAction::JumpToLocation(r),
+                );
+            } else if code_menu.references.len() > 1 {
+                let header_label = format!("References ({})", code_menu.references.len());
+                let header = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            padding: UiRect::axes(px(8), px(3)),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(5),
+                        }
+                        Pickable::IGNORE
+                        Children [
+                            @{icons::icon(Icon::Search, 10.5, colors::TEXT_MUTED)}
+                            --
+                            Text({header_label})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(10.0),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(popup_ent).add_child(header);
+
+                for r in code_menu.references.iter().take(MAX_REFS_SHOWN) {
+                    let loc_label = format_compact_location(&code_menu.active_file, r);
+                    let preview = if r.preview.chars().count() > 42 {
+                        let cut: String = r.preview.chars().take(41).collect();
+                        format!("{cut}…")
+                    } else {
+                        r.preview.clone()
+                    };
+                    let action = FileContextAction::JumpToLocation(r.clone());
+                    let row = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                width: percent(100),
+                                display: Display::Flex,
+                                flex_direction: FlexDirection::Column,
+                                padding: UiRect::axes(px(8), px(3)),
+                                row_gap: px(1),
+                                border_radius: BorderRadius::all(px(4)),
+                            }
+                            action
+                            BackgroundColor({Color::NONE})
+                            EntityCursor::System(SystemCursorIcon::Pointer)
+                            on(on_context_menu_row_over)
+                            on(on_context_menu_row_out)
+                            on(on_context_menu_action_press)
+                            Children [
+                                Text({loc_label})
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::MONO),
+                                    font_size: FontSize::Px(10.5),
+                                }
+                                TextColor({colors::GRAPH_NODE_SELECTED_BORDER})
+                                Pickable::IGNORE
+                                --
+                                Text({preview})
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::MONO),
+                                    font_size: FontSize::Px(10.5),
+                                }
+                                TextColor({colors::TEXT_MUTED})
+                                Pickable::IGNORE
+                            ]
+                        })
+                        .id();
+                    commands.entity(popup_ent).add_child(row);
+                }
+
+                if code_menu.references.len() > MAX_REFS_SHOWN {
+                    let more = format!(
+                        "… and {} more references",
+                        code_menu.references.len() - MAX_REFS_SHOWN
+                    );
+                    let more_ent = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                width: percent(100),
+                                padding: UiRect::axes(px(8), px(2)),
+                            }
+                            Pickable::IGNORE
+                            Children [
+                                Text({more})
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                    font_size: FontSize::Px(10.0),
+                                }
+                                TextColor({colors::TEXT_MUTED})
+                                Pickable::IGNORE
+                            ]
+                        })
+                        .id();
+                    commands.entity(popup_ent).add_child(more_ent);
+                }
+            }
+
+            if has_nav && code_menu.can_format {
+                let sep = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            height: px(1),
+                            margin: UiRect::vertical(px(3)),
+                        }
+                        BackgroundColor({colors::PANEL_BORDER})
+                        Pickable::IGNORE
+                    })
+                    .id();
+                commands.entity(popup_ent).add_child(sep);
+            }
+
+            if code_menu.can_format {
+                let shortcut = if cfg!(target_os = "macos") {
+                    "⌘⇧F"
+                } else {
+                    "Ctrl+Shift+F"
+                };
+                spawn_context_menu_row(
+                    &mut commands,
+                    popup_ent,
+                    Icon::Sparkles,
+                    "Format Document".to_string(),
+                    Some(shortcut.to_string()),
+                    colors::TEXT_PRIMARY,
+                    FileContextAction::FormatActiveDocument,
+                );
+            }
+        }
     }
 }
 
@@ -2633,14 +2973,6 @@ fn on_code_tab_close_press(
         state.close_tab(&path);
         press.propagate(false);
     }
-}
-
-fn on_format_document_clicked(
-    _: On<Activate>,
-    mut project: ResMut<EditorProject>,
-    mut state: ResMut<ScriptEditorState>,
-) {
-    format_active_code_buffer(&mut state, &mut project);
 }
 
 fn on_diag_pill_press(
@@ -3097,10 +3429,85 @@ fn on_code_surface_press(
     q_surface: Query<Entity, With<CodeEditorSurface>>,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
     q_line_layouts: Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
+    mut project: ResMut<EditorProject>,
     mut focus: ResMut<InputFocus>,
     mut state: ResMut<ScriptEditorState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    let Ok(surface_ent) = q_surface.single() else {
+        return;
+    };
+    let Ok((vp_computed, vp_tf)) = q_vp.single() else {
+        return;
+    };
+    let pos = press.pointer.position;
+
+    if press.button == PointerButton::Secondary {
+        focus.set(surface_ent, FocusCause::Pressed);
+        let cell_w = state.cell_width;
+        if let Some(active_path) = state.active_file.clone() {
+            let mut clicked_offset = None;
+            {
+                let state_ref = &mut *state;
+                let pool = &state_ref.viewport_pool;
+                if let Some(entry) = state_ref.buffers.get_mut(&active_path) {
+                    let offset = pointer_to_code_offset(
+                        pos,
+                        vp_computed,
+                        vp_tf,
+                        entry,
+                        pool,
+                        &q_line_layouts,
+                        cell_w,
+                    );
+                    let keep_selection = entry
+                        .buffer
+                        .selection_range()
+                        .is_some_and(|sel| offset >= sel.start && offset <= sel.end);
+                    if !keep_selection {
+                        entry.buffer.set_cursor(offset, false);
+                    }
+                    clicked_offset = Some(offset);
+                }
+            }
+            if let Some(offset) = clicked_offset {
+                state.ensure_active_lsp_synced();
+                let is_hks = state
+                    .buffers
+                    .get(&active_path)
+                    .is_some_and(|b| b.kind == DocumentKind::Hks);
+                let definition = if is_hks {
+                    state.service.goto_definition(&active_path, offset)
+                } else {
+                    None
+                };
+                let references = if is_hks {
+                    state.service.find_references(&active_path, offset)
+                } else {
+                    Vec::new()
+                };
+                state.context_menu = Some(ScriptContextMenuState::CodeEditor(
+                    CodeContextMenuState {
+                        pos_logical: pos,
+                        active_file: active_path,
+                        definition,
+                        references,
+                        can_format: true,
+                    },
+                ));
+                state.context_menu_dirty = true;
+                state.completion.close();
+                state.hover.clear();
+                state.reset_caret_blink();
+                state.overlay_dirty = true;
+                state.completion_dirty = true;
+                redraw.write(RequestRedraw);
+            }
+        }
+        press.propagate(false);
+        return;
+    }
+
     if state.context_menu.is_some() {
         state.context_menu = None;
         state.context_menu_dirty = true;
@@ -3108,17 +3515,15 @@ fn on_code_surface_press(
     if press.button != PointerButton::Primary {
         return;
     }
-    let Ok(surface_ent) = q_surface.single() else {
-        return;
-    };
     focus.set(surface_ent, FocusCause::Pressed);
 
-    let Ok((vp_computed, vp_tf)) = q_vp.single() else {
-        return;
-    };
-    let pos = press.pointer.position;
     let now = time.elapsed_secs_f64();
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let cmd_click = if cfg!(target_os = "macos") {
+        keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight])
+    } else {
+        keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+    };
 
     // Proper multi-click detection: require both time <= 380ms AND distance <= 6px!
     if now - state.last_click_secs <= 0.38 && pos.distance(state.last_click_pos) <= 6.0 {
@@ -3130,6 +3535,36 @@ fn on_code_surface_press(
     state.last_click_pos = pos;
     let streak = state.click_streak;
     let cell_w = state.cell_width;
+
+    // Cmd/Ctrl + Click performs quick Go to Definition on HKS symbols/modules.
+    if cmd_click && !shift && streak == 1
+        && let Some(active_path) = state.active_file.clone()
+        && state
+            .buffers
+            .get(&active_path)
+            .is_some_and(|b| b.kind == DocumentKind::Hks)
+    {
+        let offset = {
+            let state_ref = &*state;
+            let entry = &state_ref.buffers[&active_path];
+            pointer_to_code_offset(
+                pos,
+                vp_computed,
+                vp_tf,
+                entry,
+                &state_ref.viewport_pool,
+                &q_line_layouts,
+                cell_w,
+            )
+        };
+        state.ensure_active_lsp_synced();
+        if let Some(loc) = state.service.goto_definition(&active_path, offset) {
+            jump_to_navigation_location(&mut state, &mut project, &loc);
+            redraw.write(RequestRedraw);
+            press.propagate(false);
+            return;
+        }
+    }
 
     let mut select_mode = MouseSelectMode::Char;
     if let Some(active_path) = state.active_file.clone() {
@@ -3712,6 +4147,24 @@ fn handle_code_editor_keyboard_and_ime(
             continue;
         }
 
+        // Go to Definition shortcut: F12
+        if !cmd && !alt && !shift && ev.key_code == KeyCode::F12 {
+            if let Some(active_path) = state.active_file.clone()
+                && state
+                    .buffers
+                    .get(&active_path)
+                    .is_some_and(|b| b.kind == DocumentKind::Hks)
+            {
+                let cursor = state.buffers[&active_path].buffer.cursor;
+                state.ensure_active_lsp_synced();
+                if let Some(loc) = state.service.goto_definition(&active_path, cursor) {
+                    jump_to_navigation_location(&mut state, &mut project, &loc);
+                    redraw.write(RequestRedraw);
+                }
+            }
+            continue;
+        }
+
         // Save shortcut: Cmd/Ctrl + S (flush debounced .hks edits & save standalone `.hson`)
         if cmd && ev.key_code == KeyCode::KeyS {
             state.flush_pending_edits(&mut project);
@@ -3928,6 +4381,12 @@ fn handle_code_editor_keyboard_and_ime(
                 }
             }
             KeyCode::Escape => {
+                if state.context_menu.is_some() {
+                    state.context_menu = None;
+                    state.context_menu_dirty = true;
+                    redraw.write(RequestRedraw);
+                    continue;
+                }
                 if let Some((_, entry)) = state.active_entry_mut() {
                     if !entry.buffer.is_collapsed() {
                         let cur = entry.buffer.cursor;
@@ -5855,6 +6314,7 @@ fn sync_code_editor_status_bar(
             Without<CodeEditorDiagPillText>,
         ),
     >,
+    mut q_pill_btn: Query<&mut Node, With<CodeEditorDiagPillBtn>>,
     mut q_pill: Query<
         (&mut Text, &mut TextColor),
         (
@@ -5946,20 +6406,30 @@ fn sync_code_editor_status_bar(
 
     if let Ok((mut pill_text, mut pill_col)) = q_pill.single_mut() {
         let (errs, warns) = diag_error_warn_counts(&entry.diagnostics);
-        let (desired, col) = if errs > 0 && warns > 0 {
-            (format!("{errs} err · {warns} warn"), colors::ERROR_RED)
-        } else if errs > 0 {
-            (format!("{errs} err"), colors::ERROR_RED)
-        } else if warns > 0 {
-            (format!("{warns} warn"), colors::PAUSE_AMBER)
+        if errs == 0 && warns == 0 {
+            if let Ok(mut btn_node) = q_pill_btn.single_mut() {
+                btn_node.display = Display::None;
+            }
+            if !pill_text.0.is_empty() {
+                pill_text.0.clear();
+            }
         } else {
-            ("OK".to_string(), colors::PLAY_GREEN)
-        };
-        if pill_text.0 != desired {
-            pill_text.0 = desired;
-        }
-        if pill_col.0 != col {
-            pill_col.0 = col;
+            if let Ok(mut btn_node) = q_pill_btn.single_mut() {
+                btn_node.display = Display::Flex;
+            }
+            let (desired, col) = if errs > 0 && warns > 0 {
+                (format!("{errs} err · {warns} warn"), colors::ERROR_RED)
+            } else if errs > 0 {
+                (format!("{errs} err"), colors::ERROR_RED)
+            } else {
+                (format!("{warns} warn"), colors::PAUSE_AMBER)
+            };
+            if pill_text.0 != desired {
+                pill_text.0 = desired;
+            }
+            if pill_col.0 != col {
+                pill_col.0 = col;
+            }
         }
     }
 }
@@ -6375,5 +6845,65 @@ panic(\"fatal\")
         check(&mut svc, "read", "fn read<T: Deserialize>", "profile storage");
         check(&mut svc, "screen", "fn screen(content: () -> Unit)", "UI root");
         check(&mut svc, "panic", "fn panic(message: String)", "Aborts script execution");
+    }
+
+    #[test]
+    fn context_menu_navigation_and_jump_work_across_project_scripts() {
+        let mut project = EditorProject::load_embedded_demo();
+        let entry_path = project.documents.keys().next().cloned().unwrap();
+        let helper_path = "scripts/nav_helpers.hks".to_string();
+        let helper_src = "global fn showBanner(title: String) {\n    say(\"Sys\", title)\n}\n";
+        let main_src = "let .{ showBanner } = @nav_helpers\nshowBanner(\"Hello\")\n@nav_helpers.showBanner(\"World\")\n";
+        project.documents.get_mut(&entry_path).unwrap().source = main_src.to_string();
+        let mut helper_doc = project.documents[&entry_path].clone();
+        helper_doc.path = helper_path.clone();
+        helper_doc.source = helper_src.to_string();
+        project.documents.insert(helper_path.clone(), helper_doc);
+
+        let mut state = ScriptEditorState::default();
+        state.service.set_host_symbols(build_host_completion_symbols());
+        state.host_symbols_loaded = true;
+        for (p, d) in &project.documents {
+            state.service.set_project_module_source(
+                p,
+                canonical_module_name(p).as_deref(),
+                &d.source,
+            );
+        }
+        state.open_file(&project, &entry_path, None);
+
+        // 1. Go to Definition from `showBanner("Hello")` jumps into `scripts/nav_helpers.hks:1`.
+        let call_off = main_src.find("showBanner(\"Hello\")").unwrap() + 2;
+        let def = state
+            .service
+            .goto_definition(&entry_path, call_off)
+            .expect("cross-file definition for showBanner");
+        assert_eq!(def.path, helper_path);
+        assert_eq!(def.line, 1);
+
+        jump_to_navigation_location(&mut state, &mut project, &def);
+        assert_eq!(state.active_file.as_deref(), Some(helper_path.as_str()));
+        let (_, helper_buf) = state.active_entry().unwrap();
+        assert_eq!(helper_buf.buffer.cursor, def.span.start);
+
+        // 2. Find References from `global fn showBanner` in `nav_helpers.hks` finds all 3 sites in `entry_path`.
+        let refs = state.service.find_references(&helper_path, def.span.start + 1);
+        assert_eq!(refs.len(), 3, "expected 3 references, got {refs:?}");
+        assert!(refs.iter().all(|r| r.path == entry_path));
+
+        // 3. Jumping to a reference switches back to `entry_path` at the exact byte offset.
+        jump_to_navigation_location(&mut state, &mut project, &refs[1]);
+        assert_eq!(state.active_file.as_deref(), Some(entry_path.as_str()));
+        let (_, main_buf) = state.active_entry().unwrap();
+        assert_eq!(main_buf.buffer.cursor, refs[1].span.start);
+    }
+
+    #[test]
+    fn script_editor_systems_have_no_query_conflicts() {
+        let mut world = World::new();
+        IntoSystem::into_system(rebuild_file_context_menu).initialize(&mut world);
+        IntoSystem::into_system(sync_code_editor_status_bar).initialize(&mut world);
+        IntoSystem::into_system(on_code_surface_press).initialize(&mut world);
+        IntoSystem::into_system(on_context_menu_action_press).initialize(&mut world);
     }
 }

@@ -4,6 +4,7 @@ pub mod analysis;
 pub mod completion;
 pub mod highlight;
 pub mod hover;
+pub mod navigation;
 pub mod semantic;
 pub mod service;
 
@@ -11,6 +12,7 @@ pub use analysis::{Analysis, Diagnostic, Severity};
 pub use completion::{CompletionItem, CompletionKind, CompletionSymbol, TextEdit};
 pub use highlight::{HighlightKind, HighlightToken, highlight_range};
 pub use hover::{HoverInfo, extract_doc_comment, extract_module_doc, hover_in_tree};
+pub use navigation::NavigationLocation;
 pub use service::{
     DocumentHighlight, DocumentHighlightKind, DocumentKind, DocumentSnapshot, DocumentSymbol,
     FoldingRange, LanguageService, SymbolKind, document_highlights_in_tree,

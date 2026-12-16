@@ -2,6 +2,7 @@
 //! (both desktop and `wasm32`) without any JSON-RPC serialization or stdio transport.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use hiraku_script::{
     Stmt,
@@ -17,6 +18,7 @@ use crate::{
     completion::{self, CompletionItem, CompletionKind, CompletionSymbol},
     highlight::{self, HighlightToken},
     hover::{self, HoverInfo},
+    navigation::{self, NavigationLocation, ProjectTreeProvider},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,6 +96,10 @@ pub struct LanguageService {
     host_symbols: Vec<CompletionSymbol>,
     /// Per-file exported symbols + foldhash source fingerprint indexed by project-relative path.
     module_exports: BTreeMap<String, (u64, Vec<CompletionSymbol>)>,
+    /// Per-file canonical module name + raw source text for cross-file Go to Definition / Find References.
+    module_sources: BTreeMap<String, (Option<String>, Arc<str>)>,
+    /// Reverse index from canonical module name (e.g. `"common.helpers"`) to project-relative path.
+    module_paths: BTreeMap<String, String>,
     /// Merged `host_symbols` + `module_exports`, rebuilt lazily when dirty.
     merged_symbols: Vec<CompletionSymbol>,
     symbols_dirty: bool,
@@ -167,6 +173,28 @@ impl LanguageService {
         let tree = SyntaxTree::parse(source);
         let exports = build_module_exports_from_tree(path, canonical_module, &tree);
         self.insert_module_exports(path, fp, exports);
+        self.record_module_source(path, canonical_module, tree.source.clone());
+    }
+
+    fn record_module_source(
+        &mut self,
+        path: &str,
+        canonical_module: Option<&str>,
+        source: Arc<str>,
+    ) {
+        if let Some((Some(prev_mod), _)) = self.module_sources.get(path)
+            && self.module_paths.get(prev_mod).map(String::as_str) == Some(path)
+        {
+            let prev = prev_mod.clone();
+            self.module_paths.remove(&prev);
+        }
+        if let Some(m) = canonical_module {
+            self.module_paths.insert(m.to_string(), path.to_string());
+        }
+        self.module_sources.insert(
+            path.to_string(),
+            (canonical_module.map(str::to_string), source),
+        );
     }
 
     fn insert_module_exports(
@@ -190,6 +218,10 @@ impl LanguageService {
     pub fn retain_project_modules(&mut self, mut keep: impl FnMut(&str) -> bool) {
         let prev_len = self.module_exports.len();
         self.module_exports.retain(|path, _| keep(path));
+        self.module_sources
+            .retain(|path, _| self.module_exports.contains_key(path));
+        self.module_paths
+            .retain(|_, path| self.module_exports.contains_key(path));
         if self.module_exports.len() != prev_len {
             self.symbols_dirty = true;
         }
@@ -197,6 +229,11 @@ impl LanguageService {
 
     /// Removes a deleted project module from the cross-module symbol index.
     pub fn remove_project_module(&mut self, path: &str) {
+        if let Some((Some(prev_mod), _)) = self.module_sources.remove(path)
+            && self.module_paths.get(&prev_mod).map(String::as_str) == Some(path)
+        {
+            self.module_paths.remove(&prev_mod);
+        }
         if self.module_exports.remove(path).is_some() {
             self.symbols_dirty = true;
         }
@@ -204,6 +241,8 @@ impl LanguageService {
 
     /// Clears all indexed project modules (e.g. when switching projects).
     pub fn clear_project_modules(&mut self) {
+        self.module_sources.clear();
+        self.module_paths.clear();
         if !self.module_exports.is_empty() {
             self.module_exports.clear();
             self.symbols_dirty = true;
@@ -274,6 +313,7 @@ impl LanguageService {
                 let fp = fast_source_fingerprint(canonical_module, source);
                 let exports = build_module_exports_from_tree(uri, canonical_module, &tree);
                 self.insert_module_exports(uri, fp, exports);
+                self.record_module_source(uri, canonical_module, tree.source.clone());
                 let snapshot = DocumentSnapshot {
                     diagnostics: analysis::diagnostics(&tree),
                     highlights: highlight::highlight_tree(&tree),
@@ -339,6 +379,28 @@ impl LanguageService {
             .get(uri)
             .map(|doc| doc.snapshot.symbols.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Resolves the definition location for the symbol, module reference (`@mod`),
+    /// imported member, or local identifier under `byte_offset` in an open `.hks` document.
+    pub fn goto_definition(&self, uri: &str, byte_offset: usize) -> Option<NavigationLocation> {
+        let doc = self.documents.get(uri)?;
+        if doc.kind != DocumentKind::Hks {
+            return None;
+        }
+        navigation::goto_definition(self, uri, byte_offset)
+    }
+
+    /// Finds all same-file and cross-module references to the symbol or module at `byte_offset`
+    /// in an open `.hks` document (excluding the exact token under the cursor).
+    pub fn find_references(&self, uri: &str, byte_offset: usize) -> Vec<NavigationLocation> {
+        let Some(doc) = self.documents.get(uri) else {
+            return Vec::new();
+        };
+        if doc.kind != DocumentKind::Hks {
+            return Vec::new();
+        }
+        navigation::find_references(self, uri, byte_offset)
     }
 
     /// Computes occurrence highlights for the module, function, method, or identifier at
@@ -420,6 +482,64 @@ impl LanguageService {
             self.merged_symbols.extend(exports.iter().cloned());
         }
         self.symbols_dirty = false;
+    }
+}
+
+impl ProjectTreeProvider for LanguageService {
+    fn open_tree(&self, path: &str) -> Option<(Option<&str>, &SyntaxTree)> {
+        let doc = self.documents.get(path)?;
+        if doc.kind != DocumentKind::Hks {
+            return None;
+        }
+        Some((doc.canonical_module.as_deref(), &doc.tree))
+    }
+
+    fn resolve_module_path(&self, canonical_module: &str) -> Option<String> {
+        let lookup = |candidate: &str| -> Option<String> {
+            if let Some(path) = self.module_paths.get(candidate) {
+                return Some(path.clone());
+            }
+            for (path, doc) in &self.documents {
+                if doc.canonical_module.as_deref() == Some(candidate) {
+                    return Some(path.clone());
+                }
+            }
+            None
+        };
+        if let Some(found) = lookup(canonical_module) {
+            return Some(found);
+        }
+        if let Some(stripped) = canonical_module.strip_prefix("scripts.") {
+            if let Some(found) = lookup(stripped) {
+                return Some(found);
+            }
+        } else if !canonical_module.is_empty() {
+            let prefixed = format!("scripts.{canonical_module}");
+            if let Some(found) = lookup(&prefixed) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn module_source(&self, path: &str) -> Option<(Option<&str>, Arc<str>)> {
+        if let Some(doc) = self.documents.get(path)
+            && doc.kind == DocumentKind::Hks
+        {
+            return Some((doc.canonical_module.as_deref(), doc.tree.source.clone()));
+        }
+        let (cmod, src) = self.module_sources.get(path)?;
+        Some((cmod.as_deref(), src.clone()))
+    }
+
+    fn all_project_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self.module_sources.keys().cloned().collect();
+        for (path, doc) in &self.documents {
+            if doc.kind == DocumentKind::Hks && !self.module_sources.contains_key(path) {
+                paths.push(path.clone());
+            }
+        }
+        paths
     }
 }
 
@@ -1182,5 +1302,71 @@ helper()
         assert!(svc.document_highlights("scripts/a.hks", comment_off).is_empty());
         let string_off = src.find("\"showMenu").unwrap() + 4;
         assert!(svc.document_highlights("scripts/a.hks", string_off).is_empty());
+    }
+
+    #[test]
+    fn goto_definition_and_find_references_work_within_and_across_modules() {
+        let mut svc = LanguageService::new();
+        let common_src = "global fn fadeIn(ms: Int) {\n    let localStep = ms\n    log(localStep)\n}\n";
+        let main_src = concat!(
+            "let .{ fadeIn } = @common\n",
+            "let modAlias = @common\n",
+            "fn localHelper() {}\n",
+            "localHelper()\n",
+            "fadeIn(300)\n",
+            "modAlias.fadeIn(500)\n",
+            "@common.fadeIn(800)\n",
+        );
+
+        svc.set_project_module_source("scripts/common.hks", Some("common"), common_src);
+        svc.update_for_editor("scripts/main.hks", DocumentKind::Hks, Some("main"), main_src);
+
+        // 1. Go to Definition on imported `fadeIn(300)` jumps to `scripts/common.hks` line 1.
+        let call_off = main_src.find("fadeIn(300)").unwrap() + 2;
+        let def = svc
+            .goto_definition("scripts/main.hks", call_off)
+            .expect("expected cross-file definition for fadeIn");
+        assert_eq!(def.path, "scripts/common.hks");
+        assert_eq!(def.line, 1);
+
+        // 2. Go to Definition on `@common` jumps to `scripts/common.hks`.
+        let mod_off = main_src.find("@common").unwrap() + 2;
+        let mod_def = svc
+            .goto_definition("scripts/main.hks", mod_off)
+            .expect("expected module definition for @common");
+        assert_eq!(mod_def.path, "scripts/common.hks");
+        assert_eq!(mod_def.line, 1);
+
+        // 3. Go to Definition on local `localHelper()` jumps to line 3 in same file.
+        let local_call = main_src.rfind("localHelper()").unwrap() + 2;
+        let local_def = svc
+            .goto_definition("scripts/main.hks", local_call)
+            .expect("expected same-file definition for localHelper");
+        assert_eq!(local_def.path, "scripts/main.hks");
+        assert_eq!(local_def.line, 3);
+
+        // 4. Find References from `global fn fadeIn` in `common.hks` finds all 4 sites in `main.hks`
+        //    (`let .{ fadeIn }`, `fadeIn(300)`, `modAlias.fadeIn(500)`, `@common.fadeIn(800)`).
+        svc.update_for_editor(
+            "scripts/common.hks",
+            DocumentKind::Hks,
+            Some("common"),
+            common_src,
+        );
+        let def_off = common_src.find("fadeIn").unwrap() + 2;
+        let refs = svc.find_references("scripts/common.hks", def_off);
+        assert_eq!(
+            refs.len(),
+            4,
+            "expected 4 cross-file references to fadeIn, got: {refs:?}"
+        );
+        assert!(refs.iter().all(|r| r.path == "scripts/main.hks"));
+
+        // 5. Find References on local `localStep` inside `common.hks` finds the read on line 3.
+        let local_var_off = common_src.find("localStep").unwrap() + 2;
+        let local_refs = svc.find_references("scripts/common.hks", local_var_off);
+        assert_eq!(local_refs.len(), 1);
+        assert_eq!(local_refs[0].path, "scripts/common.hks");
+        assert_eq!(local_refs[0].line, 3);
     }
 }

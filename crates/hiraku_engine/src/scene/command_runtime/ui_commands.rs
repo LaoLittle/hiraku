@@ -187,10 +187,11 @@ pub(super) fn dispatch_ui_command(
             }
             let spawned =
                 spawn_screen_ui(commands, asset_server, ui_fonts, ui_style, &screen, false);
+            let order = screen.effective_overlay_order(printer);
             commands.entity(spawned.root).insert((
                 Visibility::Inherited,
-                GlobalZIndex(SCREEN_ACTIVE_Z.saturating_add(screen.overlay_order)),
-                crate::scene::screen_ui::OverlayOrder(screen.overlay_order),
+                GlobalZIndex(SCREEN_ACTIVE_Z.saturating_add(order)),
+                crate::scene::screen_ui::OverlayOrder(order),
                 crate::render::ui_quad::UiImageAssets(spawned.image_handles),
             ));
             if printer {
@@ -445,5 +446,145 @@ mod tests {
         assert_eq!(app.world().resource::<OverlayUiState>().roots[printer::DIALOGUE_OVERLAY], root);
         assert!(app.world().resource::<Messages<ScriptResponseMessage>>().is_empty());
         assert_eq!(app.world().get::<Text>(text).unwrap().0, "buffered text");
+    }
+
+    #[test]
+    fn mounted_overlay_layers_above_dialogue_even_when_mounted_first() {
+        let mut world = World::new();
+        let asset_server = {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()));
+            app.world().resource::<AssetServer>().clone()
+        };
+        world.insert_resource(asset_server);
+        world.insert_resource(Assets::<Image>::default());
+        world.insert_resource(crate::scene::UiFonts {
+            regular: Handle::default(),
+            _fonts: Vec::new(),
+        });
+        world.insert_resource(crate::scene::UiStyle {
+            line_size: 28.0,
+            speaker_color: Color::WHITE,
+            line_color: Color::WHITE,
+            choice_panel_bg: Color::BLACK,
+            choice_button_bg: Color::BLACK,
+            choice_button_hovered: Color::BLACK,
+            choice_button_pressed: Color::BLACK,
+            choice_button_border: Color::WHITE,
+            choice_text_color: Color::WHITE,
+        });
+
+        let eval = |src: &str| {
+            crate::script::ui::evaluate_ui_component_named_with_args(
+                "memory://overlay.hks",
+                src,
+                crate::script::ui::UiContext::default(),
+                &crate::texture::TextureCatalog::default(),
+                &crate::glossary::TermCatalog::default(),
+                &[crate::state::StoredValue::Map(BTreeMap::new())],
+            )
+            .expect("valid ui screen")
+        };
+
+        let quickmenu = eval("canvas { text(\"quickmenu\") }");
+        let dialogue = eval("canvas { text(\"dialogue\") }");
+        let explicit_under = eval("canvas { text(\"under\") }.overlayOrder(-2)");
+
+        assert_eq!(quickmenu.effective_overlay_order(false), crate::ui::DEFAULT_MOUNTED_OVERLAY_ORDER);
+        assert_eq!(dialogue.effective_overlay_order(true), crate::ui::DEFAULT_DIALOGUE_OVERLAY_ORDER);
+        assert_eq!(explicit_under.effective_overlay_order(false), -2);
+
+        let mut overlay_state = OverlayUiState::default();
+        let mut screen_state = ScreenUiState::default();
+        let mut preview = crate::scene::save_preview::SavePreview::default();
+        let mut scene = SceneSharedState::default();
+        let canvas = crate::HirakuCanvas {
+            image: Handle::default(),
+            size: UVec2::new(1920, 1080),
+        };
+
+        // Mount quickmenu FIRST, then mount DIALOGUE_OVERLAY AFTER it.
+        {
+            let asset_server = world.resource::<AssetServer>().clone();
+            let ui_fonts = world.resource::<crate::scene::UiFonts>().clone();
+            let ui_style = world.resource::<crate::scene::UiStyle>().clone();
+            let images = Assets::<Image>::default();
+            let mut commands = world.commands();
+            dispatch_ui_command(
+                UiCommand::ShowOverlay {
+                    name: "ui.quickmenu::main".into(),
+                    screen: quickmenu,
+                    lifetime: None,
+                    done: None,
+                },
+                &mut commands,
+                &asset_server,
+                &images,
+                &ui_fonts,
+                &ui_style,
+                &mut screen_state,
+                &mut overlay_state,
+                &canvas,
+                &mut preview,
+                &mut scene,
+            );
+            dispatch_ui_command(
+                UiCommand::ShowOverlay {
+                    name: crate::scene::screen_ui::printer_visibility::DIALOGUE_OVERLAY.into(),
+                    screen: dialogue,
+                    lifetime: None,
+                    done: None,
+                },
+                &mut commands,
+                &asset_server,
+                &images,
+                &ui_fonts,
+                &ui_style,
+                &mut screen_state,
+                &mut overlay_state,
+                &canvas,
+                &mut preview,
+                &mut scene,
+            );
+            dispatch_ui_command(
+                UiCommand::ShowOverlay {
+                    name: "ui.under::main".into(),
+                    screen: explicit_under,
+                    lifetime: None,
+                    done: None,
+                },
+                &mut commands,
+                &asset_server,
+                &images,
+                &ui_fonts,
+                &ui_style,
+                &mut screen_state,
+                &mut overlay_state,
+                &canvas,
+                &mut preview,
+                &mut scene,
+            );
+        }
+        world.flush();
+
+        let qm_root = overlay_state.roots["ui.quickmenu::main"];
+        let dlg_root = overlay_state.roots[crate::scene::screen_ui::printer_visibility::DIALOGUE_OVERLAY];
+        let under_root = overlay_state.roots["ui.under::main"];
+        let qm_z = world.get::<GlobalZIndex>(qm_root).unwrap().0;
+        let dlg_z = world.get::<GlobalZIndex>(dlg_root).unwrap().0;
+        let under_z = world.get::<GlobalZIndex>(under_root).unwrap().0;
+
+        assert!(
+            qm_z > dlg_z,
+            "mounted overlay ({qm_z}) must render above dialogue ({dlg_z})"
+        );
+        assert!(
+            qm_z < SCREEN_MODAL_ACTIVE_Z,
+            "mounted overlay ({qm_z}) must remain below modal screens ({SCREEN_MODAL_ACTIVE_Z})"
+        );
+        assert!(
+            under_z < dlg_z,
+            "explicit negative overlayOrder ({under_z}) must stay below dialogue ({dlg_z})"
+        );
     }
 }

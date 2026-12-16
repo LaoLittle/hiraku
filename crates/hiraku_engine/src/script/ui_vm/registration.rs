@@ -1120,7 +1120,7 @@ mod native_ui {
                 "overlayOrder requires a screen or canvas root",
             ));
         }
-        draft.overlay_order = order;
+        draft.overlay_order = Some(order);
         Ok(node)
     }
 

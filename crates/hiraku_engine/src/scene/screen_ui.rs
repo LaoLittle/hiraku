@@ -731,7 +731,7 @@ pub(crate) fn recompose_screen_ui(
             screen_root_node(),
             BackgroundColor(Color::NONE),
             AllowedOverlays(screen.allowed_overlays.clone()),
-            OverlayOrder(screen.overlay_order),
+            OverlayOrder(screen.effective_overlay_order(printer.is_some())),
         ));
     }
 }
@@ -790,7 +790,9 @@ pub(crate) fn sync_allowed_overlays(
             let z = if admitted {
                 SCREEN_MODAL_ACTIVE_Z + state.stack.len() as i32 * 3 + 1
             } else {
-                SCREEN_ACTIVE_Z.saturating_add(order.map_or(10, |order| order.0))
+                SCREEN_ACTIVE_Z.saturating_add(
+                    order.map_or(crate::ui::DEFAULT_MOUNTED_OVERLAY_ORDER, |order| order.0),
+                )
             };
             if layer.0 != z {
                 layer.0 = z;

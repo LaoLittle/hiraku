@@ -817,13 +817,16 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                         }
                         TextColor({colors::TEXT_PRIMARY})
                         --
-                        Text("0 issues")
+                        Node {
+                            display: Display::None,
+                        }
+                        Text("")
                         UiDiagBadgeLabel
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::MONO),
                             font_size: FontSize::Px(10.5),
                         }
-                        TextColor({colors::PLAY_GREEN})
+                        TextColor({colors::ERROR_RED})
                     ]
                     --
                     Node {
@@ -2798,12 +2801,15 @@ struct UiEditorHeaderLabels<'w, 's> {
     diag: Query<
         'w,
         's,
-        (&'static mut Text, &'static mut TextColor),
+        (&'static mut Node, &'static mut Text, &'static mut TextColor),
         (
             With<UiDiagBadgeLabel>,
             Without<UiCenterHeaderLabel>,
             Without<UiZoomLabel>,
             Without<UiModeToggleLabel>,
+            Without<UiCanvasStageRoot>,
+            Without<UiVisualViewport>,
+            Without<UiCodePane>,
         ),
     >,
     zoom: Query<
@@ -2855,6 +2861,7 @@ fn rebuild_ui_editor_views(
             With<UiCanvasStageRoot>,
             Without<UiVisualViewport>,
             Without<UiCodePane>,
+            Without<UiDiagBadgeLabel>,
         ),
     >,
     q_visual_vp: Query<
@@ -2863,6 +2870,7 @@ fn rebuild_ui_editor_views(
             With<UiVisualViewport>,
             Without<UiCanvasStageRoot>,
             Without<UiCodePane>,
+            Without<UiDiagBadgeLabel>,
         ),
     >,
     mut q_code_pane: Query<
@@ -2871,6 +2879,7 @@ fn rebuild_ui_editor_views(
             With<UiCodePane>,
             Without<UiVisualViewport>,
             Without<UiCanvasStageRoot>,
+            Without<UiDiagBadgeLabel>,
         ),
     >,
     mut labels: UiEditorHeaderLabels,
@@ -2911,12 +2920,15 @@ fn rebuild_ui_editor_views(
             project.canvas_size.0, project.canvas_size.1
         );
     }
-    if let Ok((mut diag_txt, mut diag_col)) = labels.diag.single_mut() {
+    if let Ok((mut diag_node, mut diag_txt, mut diag_col)) = labels.diag.single_mut() {
         let n = state.diagnostics.len();
         if n == 0 {
-            diag_txt.0 = "0 issues".to_string();
-            diag_col.0 = colors::PLAY_GREEN;
+            diag_node.display = Display::None;
+            if !diag_txt.0.is_empty() {
+                diag_txt.0.clear();
+            }
         } else {
+            diag_node.display = Display::Flex;
             diag_txt.0 = format!("{n} issue(s)");
             diag_col.0 = colors::ERROR_RED;
         }
@@ -3381,6 +3393,7 @@ fn rebuild_center_canvas(
             With<UiCanvasStageRoot>,
             Without<UiVisualViewport>,
             Without<UiCodePane>,
+            Without<UiDiagBadgeLabel>,
         ),
     >,
     cw: f32,
@@ -5884,5 +5897,12 @@ global fn view(close: Fn() -> Unit) -> UiNode {
             .expect("custom Extra gallery + Title wiring + all onClick presets must pass engine validation");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ui_editor_systems_have_no_query_conflicts() {
+        let mut world = World::new();
+        let mut sys = IntoSystem::into_system(rebuild_ui_editor_views);
+        sys.initialize(&mut world);
     }
 }

@@ -203,8 +203,8 @@ pub(crate) struct UiPhaseAnimation {
 pub(crate) struct ScreenSpec {
     #[serde(default)]
     pub(crate) layout: ScreenLayout,
-    #[serde(default = "default_overlay_order")]
-    pub(crate) overlay_order: i32,
+    #[serde(default)]
+    pub(crate) overlay_order: Option<i32>,
     /// An authored single row: left/right in document order, without wrapping.
     #[serde(default)]
     pub(crate) horizontal_focus: bool,
@@ -285,8 +285,22 @@ pub(crate) struct ScreenSpec {
     pub(crate) children: Vec<ScreenNode>,
 }
 
-fn default_overlay_order() -> i32 {
-    10
+pub(crate) const DEFAULT_DIALOGUE_OVERLAY_ORDER: i32 = 0;
+pub(crate) const DEFAULT_MOUNTED_OVERLAY_ORDER: i32 = 10;
+
+impl ScreenSpec {
+    /// Resolves the effective overlay z-offset relative to `SCREEN_ACTIVE_Z`.
+    ///
+    /// When a script does not explicitly call `.overlayOrder(...)`, the dialogue printer
+    /// (`__role.dialogue`) sits at the base HUD layer (`0`) while mounted overlays such as
+    /// touch quickmenus sit above it (`10`), independent of entity spawn order.
+    pub(crate) fn effective_overlay_order(&self, is_printer: bool) -> i32 {
+        self.overlay_order.unwrap_or(if is_printer {
+            DEFAULT_DIALOGUE_OVERLAY_ORDER
+        } else {
+            DEFAULT_MOUNTED_OVERLAY_ORDER
+        })
+    }
 }
 
 /// A single displayable in an HKS screen tree.
