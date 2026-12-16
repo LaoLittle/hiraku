@@ -105,11 +105,46 @@ impl CharacterGroup {
 
 pub(crate) fn install(app: &mut App) {
     app.init_asset::<source::AtlasSource>()
-        .init_asset_loader::<source::AtlasSourceLoader>();
+        .init_asset_loader::<source::AtlasSourceLoader>()
+        .init_resource::<super::actor_video::OffscreenLayerPool>()
+        .init_resource::<super::actor_video::VideoActorRuntime>()
+        .init_resource::<super::actor_gltf::GltfActorRuntime>()
+        .init_resource::<super::actor_layered_motion::LayeredMotionRuntime>();
     if !app.is_plugin_added::<Sprite3dPlugin>() {
         app.add_plugins(Sprite3dPlugin);
     }
     install_runtime_systems(app);
+    app.add_systems(
+        Update,
+        (
+            super::actor_video::sync_video_actors
+                .before(hiraku_video::VideoPlaybackSystems)
+                .run_if(resource_exists::<hiraku_video::VideoPlayer>)
+                .run_if(resource_exists::<AssetServer>),
+            (
+                super::actor_layered_motion::animate_layered_actor_motions,
+                super::actor_dispatch::apply_layered_expression_steps
+                    .run_if(resource_exists::<AssetServer>)
+                    .run_if(resource_exists::<crate::character::CharacterCatalog>),
+            )
+                .chain()
+                .after(super::actor_motion::animate),
+        )
+            .in_set(crate::RuntimePhase::Animate)
+            .run_if(crate::runtime_initialized)
+            .run_if(super::clock::foreground),
+    );
+    app.add_systems(
+        PostUpdate,
+        super::actor_gltf::sync_gltf_actors
+            .in_set(crate::RuntimePhase::Reconcile)
+            .before(bevy::app::AnimationSystems)
+            .before(compose_groups)
+            .run_if(resource_exists::<AssetServer>)
+            .run_if(resource_exists::<Assets<Mesh>>)
+            .run_if(crate::runtime_initialized)
+            .run_if(super::clock::foreground),
+    );
 }
 
 fn install_runtime_systems(app: &mut App) {
@@ -353,6 +388,10 @@ fn advance_group_fades(
                 if let Some(motion) = shared.0.actor_motions.get_mut(actor) {
                     super::actor_motion::finish(motion, &mut animations);
                 }
+                if let Some(clip_motion) = shared.0.actor_clip_motions.get_mut(actor) {
+                    clip_motion.stop();
+                    complete_missing_animation(&mut animations, clip_motion.animation_id.take());
+                }
                 commands.queue(move |world: &mut World| super::character::finish_hidden_parts(world, root));
             }
         }
@@ -364,6 +403,7 @@ fn compose_groups(
     shared: Res<super::SceneSharedState>,
     stage: Res<StageState>,
     spatial: Option<Res<crate::stage::runtime::StageRuntime>>,
+    layered_motions: Option<Res<super::actor_layered_motion::LayeredMotionRuntime>>,
     mut images: ResMut<Assets<Image>>,
     mut cpu: source::AtlasSources,
     device: Option<Res<bevy::render::renderer::RenderDevice>>,
@@ -594,6 +634,13 @@ fn compose_groups(
         // Rotate the composed surface, not each part: mask coordinates and
         // premultiplied composition remain in their shared unrotated plane.
         let mut transform = composite_transform(center, placement.map(|p| p.current));
+        if let Some(sample) = layered_motions.as_deref().map(|r| r.sample(&identity.actor_id)) {
+            if sample.offset != Vec2::ZERO || (sample.scale_factor - 1.0).abs() > 1e-5 {
+                let rot_offset = transform.rotation * sample.offset.extend(0.0);
+                transform.translation += rot_offset;
+                transform.scale *= Vec3::splat(sample.scale_factor);
+            }
+        }
         if let Some(anchor) = shared
             .0
             .spatial_stage

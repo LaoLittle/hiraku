@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use hiraku_script::{Value, native::{NativeError, NativeRegistry}};
+use crate::script::actor_motion::ActorClipMotionKind;
 use crate::script::animation::{AnimationSpec, Easing};
 use crate::script::capabilities::{StoryHostContext, ActorIdentity, StoryEffect, duration, native_api};
 use hiraku_script::ScriptDuration;
@@ -35,6 +36,8 @@ pub(crate) struct ActorPatch {
     period_x: f64,
     period_y: f64,
     stopping: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clip_motion: Option<(ActorClipMotionKind, Option<String>)>,
     time: Option<std::time::Duration>,
     easing: Option<Easing>,
 }
@@ -67,7 +70,7 @@ pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
 
 }
 fn apply_patch(context: &mut StoryHostContext, actor: ActorIdentity, patch: ActorPatch) -> Result<(), NativeError> {
-    let ActorPatch { expressions, position, scale, focus, blur, tint, color_grade, rotation, depth, clip, dissolve_mask, dissolve_softness, showing, hiding, offset, oscillation, jitter, jitter_interval, period_x, period_y, stopping, time, easing } = patch;
+    let ActorPatch { expressions, position, scale, focus, blur, tint, color_grade, rotation, depth, clip, dissolve_mask, dissolve_softness, showing, hiding, offset, oscillation, jitter, jitter_interval, period_x, period_y, stopping, clip_motion, time, easing } = patch;
     let seconds = time.map(|value| value.as_secs_f64());
     // Validate the complete detached patch before touching presentation state.
     if position.is_some_and(|value| !value.resolve_for(context.canvas_size()).into_iter().all(f32::is_finite))
@@ -110,7 +113,13 @@ fn apply_patch(context: &mut StoryHostContext, actor: ActorIdentity, patch: Acto
             "Actor.blur requires a finite, non-negative radius",
         ));
     }
-    let appearance_only = (blur.is_some() || tint.is_some() || color_grade.is_some())
+    if let Some((kind, ref motion_name)) = clip_motion
+        && matches!(kind, ActorClipMotionKind::Loop | ActorClipMotionKind::OneShot)
+        && motion_name.as_deref().is_none_or(|s| s.trim().is_empty())
+    {
+        return Err(NativeError::message("Actor motion name must not be empty"));
+    }
+    let appearance_only = (blur.is_some() || tint.is_some() || color_grade.is_some() || clip_motion.is_some())
         && expressions.is_empty()
         && position.is_none()
         && scale.is_none()
@@ -233,12 +242,26 @@ fn apply_patch(context: &mut StoryHostContext, actor: ActorIdentity, patch: Acto
     }
     context
         .commit_actor(actor.0)
-        .map_err(|error| NativeError::message(error.to_string()))
+        .map_err(|error| NativeError::message(error.to_string()))?;
+    if hiding != Some(true)
+        && let Some((kind, motion_name)) = clip_motion
+    {
+        context
+            .push_actor_clip_motion(
+                actor.0,
+                kind,
+                motion_name,
+                time,
+                easing.unwrap_or_default(),
+            )
+            .map_err(|error| NativeError::message(error.to_string()))?;
+    }
+    Ok(())
 }
 
 #[hiraku_script::hks_module(effect = effect)]
 mod api {
-    use crate::script::capabilities::actor_patch::{ActorBuilder, ActorIdentity, ActorOperation, ActorPatch, ActorPlacement, Easing, NativeError, Point, ScriptDuration, StoryHostContext, Value, apply_patch, duration, native_api, patch};
+    use crate::script::capabilities::actor_patch::{ActorBuilder, ActorClipMotionKind, ActorIdentity, ActorOperation, ActorPatch, ActorPlacement, Easing, NativeError, Point, ScriptDuration, StoryHostContext, Value, apply_patch, duration, native_api, patch};
     use crate::script::capabilities::{duration_seconds, NativeSubmission};
     use hiraku_script::TextTemplate;
     #[hks(name = "intrinsics.engine.actorBuilder")]
@@ -293,7 +316,33 @@ mod api {
     #[hks(name = "jitter", selector = "ActorBuilder", receiver)]
     fn actor_modifier_16(context: &mut StoryHostContext, b: ActorBuilder, value: Point, interval: ScriptDuration) -> Result<ActorBuilder, NativeError> { let interval = duration_seconds(interval)?; if interval <= 0.0 { return Err(NativeError::message("actor interval must be positive")); } let Point::Absolute(x, y) = value else { return Err(NativeError::message("actor motion requires .pos(x, y)")); }; if [x, y].iter().any(|v| !v.is_finite() || v.abs() > 100000.0) { return Err(NativeError::message("invalid actor motion coordinates")); } let p = patch(context, b)?; p.offset = None; p.oscillation = None; p.jitter = None; p.stopping = false; p.jitter = Some(value);p.jitter_interval = interval; Ok(b) }
     #[hks(name = "stopMotion", selector = "ActorBuilder", receiver)]
-    fn actor_modifier_17(context: &mut StoryHostContext, b: ActorBuilder) -> Result<ActorBuilder, NativeError> { let p = patch(context, b)?; p.offset = None; p.oscillation = None; p.jitter = None; p.stopping = true; Ok(b) }
+    fn actor_modifier_17(context: &mut StoryHostContext, b: ActorBuilder) -> Result<ActorBuilder, NativeError> { let p = patch(context, b)?; p.offset = None; p.oscillation = None; p.jitter = None; p.clip_motion = None; p.stopping = true; Ok(b) }
+    #[hks(name = "motion", selector = "ActorBuilder", receiver)]
+    fn actor_modifier_motion(context: &mut StoryHostContext, b: ActorBuilder, name: String) -> Result<ActorBuilder, NativeError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(NativeError::message("Actor.motion requires a non-empty motion name"));
+        }
+        let p = patch(context, b)?;
+        p.clip_motion = Some((ActorClipMotionKind::Loop, Some(trimmed.to_string())));
+        Ok(b)
+    }
+    #[hks(name = "play", selector = "ActorBuilder", receiver)]
+    fn actor_modifier_play(context: &mut StoryHostContext, b: ActorBuilder, name: String) -> Result<ActorBuilder, NativeError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(NativeError::message("Actor.play requires a non-empty motion name"));
+        }
+        let p = patch(context, b)?;
+        p.clip_motion = Some((ActorClipMotionKind::OneShot, Some(trimmed.to_string())));
+        Ok(b)
+    }
+    #[hks(name = "clearMotion", selector = "ActorBuilder", receiver)]
+    fn actor_modifier_clear_motion(context: &mut StoryHostContext, b: ActorBuilder) -> Result<ActorBuilder, NativeError> {
+        let p = patch(context, b)?;
+        p.clip_motion = Some((ActorClipMotionKind::Clear, None));
+        Ok(b)
+    }
     #[hks(name = "commit", selector = "ActorBuilder", receiver, statement_commit)]
     fn commit(context: &mut StoryHostContext, b: ActorBuilder) -> Result<ActorOperation, NativeError> {
         let (actor, _, patch) = context.actors.patches.pending.remove(&b.0).ok_or_else(|| NativeError::message("actor builder already committed"))?;
@@ -459,5 +508,167 @@ mod tests {
             r#".{HideCharacter: .{actor_id: "cat", duration: .{secs: 0, nanos: 400000000}}}"#,
         ).expect("restore hide saved before visibility easing");
         assert_eq!(restored, effect);
+    }
+
+    #[test]
+    fn actor_motion_and_play_emit_typed_clip_effects_and_preserve_stop_motion_compat() {
+        let code = compile_story_bytecode(
+            "actor_clip_motion.hks",
+            r#"
+            let hero = char("hero")
+            hero.at(.center).motion("idle").show()
+            hero.motion("thinking").time(0s).await()
+            hero.play("nod").time(250ms).await()
+            hero.clearMotion().time(120ms)
+            hero.stopMotion()
+            "#,
+        )
+        .expect("compile unified actor motion & play API");
+        let mut runtime = StoryRuntime::new(code).expect("runtime");
+
+        // 1) `hero.at(.center).motion("idle").show()` -> ShowCharacter then ActorClipMotion(Loop, None)
+        let Some(StoryRuntimeEvent::TaskEffect {
+            instance: show_inst,
+            effect: StoryEffect::ShowCharacter { actor_id, .. },
+            ..
+        }) = runtime.step().expect("step show")
+        else {
+            panic!("expected ShowCharacter first");
+        };
+        assert_eq!(actor_id, "hero");
+        let Some(StoryRuntimeEvent::TaskEffect {
+            instance: idle_inst,
+            effect:
+                StoryEffect::ActorClipMotion {
+                    actor_id,
+                    character_name,
+                    motion,
+                    kind,
+                    duration,
+                    ..
+                },
+            ..
+        }) = runtime.step().expect("step initial motion")
+        else {
+            panic!("expected ActorClipMotion after ShowCharacter");
+        };
+        assert_eq!(actor_id, "hero");
+        assert_eq!(character_name, "hero");
+        assert_eq!(motion.as_deref(), Some("idle"));
+        assert_eq!(kind, ActorClipMotionKind::Loop);
+        assert_eq!(duration, None);
+        runtime.complete_task_effect(show_inst).unwrap();
+        runtime.complete_task_effect(idle_inst).unwrap();
+
+        // 2) `hero.motion("thinking").time(0s).await()` -> instant cut (`Some(0s)`) without `!actor.dirty` error
+        let Some(StoryRuntimeEvent::TaskEffect {
+            instance: cut_inst,
+            effect:
+                StoryEffect::ActorClipMotion {
+                    motion,
+                    kind,
+                    duration,
+                    ..
+                },
+            ..
+        }) = runtime.step().expect("step instant motion cut")
+        else {
+            panic!("expected instant cut ActorClipMotion");
+        };
+        assert_eq!(motion.as_deref(), Some("thinking"));
+        assert_eq!(kind, ActorClipMotionKind::Loop);
+        assert_eq!(duration, Some(std::time::Duration::ZERO));
+        assert!(
+            runtime.step().expect("awaiting transition").is_none(),
+            ".await() must wait until transition completes"
+        );
+        runtime.complete_task_effect(cut_inst).unwrap();
+
+        // 3) `hero.play("nod").time(250ms).await()` -> finite one-shot clip
+        let Some(StoryRuntimeEvent::TaskEffect {
+            instance: play_inst,
+            effect:
+                StoryEffect::ActorClipMotion {
+                    motion,
+                    kind,
+                    duration,
+                    ..
+                },
+            ..
+        }) = runtime.step().expect("step one-shot play")
+        else {
+            panic!("expected one-shot ActorClipMotion");
+        };
+        assert_eq!(motion.as_deref(), Some("nod"));
+        assert_eq!(kind, ActorClipMotionKind::OneShot);
+        assert_eq!(duration, Some(std::time::Duration::from_millis(250)));
+        runtime.complete_task_effect(play_inst).unwrap();
+
+        // 4) `hero.clearMotion().time(120ms)` -> Clear clip motion
+        let Some(StoryRuntimeEvent::TaskEffect {
+            instance: clear_inst,
+            effect:
+                StoryEffect::ActorClipMotion {
+                    motion,
+                    kind,
+                    duration,
+                    ..
+                },
+            ..
+        }) = runtime.step().expect("step clearMotion")
+        else {
+            panic!("expected clear ActorClipMotion");
+        };
+        assert!(motion.is_none());
+        assert_eq!(kind, ActorClipMotionKind::Clear);
+        assert_eq!(duration, Some(std::time::Duration::from_millis(120)));
+        runtime.complete_task_effect(clear_inst).unwrap();
+
+        // 5) `hero.stopMotion()` -> backward-compatible StopActorMotion
+        let Some(StoryRuntimeEvent::TaskEffect {
+            effect: StoryEffect::StopActorMotion { actor_id },
+            ..
+        }) = runtime.step().expect("step stopMotion")
+        else {
+            panic!("expected StopActorMotion");
+        };
+        assert_eq!(actor_id, "hero");
+    }
+
+    #[test]
+    fn scene_snapshot_persists_actor_clip_motions_and_omits_when_empty() {
+        use crate::script::actor_motion::ActorClipMotionState;
+        use crate::state::SceneSnapshot;
+
+        let default_snap = SceneSnapshot::default();
+        let encoded_empty = hiraku_script::hson::to_string(&default_snap).expect("encode default");
+        assert!(
+            !encoded_empty.contains("actor_clip_motions"),
+            "empty actor_clip_motions must be omitted for legacy snapshot parity"
+        );
+        let decoded_legacy: SceneSnapshot =
+            hiraku_script::hson::from_str(&encoded_empty).expect("decode legacy snapshot");
+        assert!(decoded_legacy.actor_clip_motions.is_empty());
+
+        let mut snap = SceneSnapshot::default();
+        let mut state = ActorClipMotionState::default();
+        state.apply_command(
+            3,
+            "hero".into(),
+            Some("idle".into()),
+            ActorClipMotionKind::Loop,
+        );
+        state.finish_transition_or_one_shot();
+        snap.actor_clip_motions.insert("hero".into(), state);
+
+        let encoded = hiraku_script::hson::to_string(&snap).expect("encode clip motion snapshot");
+        let restored: SceneSnapshot =
+            hiraku_script::hson::from_str(&encoded).expect("decode clip motion snapshot");
+        assert_eq!(
+            restored.actor_clip_motions["hero"].motion.as_deref(),
+            Some("idle")
+        );
+        assert_eq!(restored.actor_clip_motions["hero"].revision, 3);
+        assert!(restored.actor_clip_motions["hero"].finished);
     }
 }

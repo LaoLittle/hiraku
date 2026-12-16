@@ -182,6 +182,7 @@ pub(crate) fn suppress_transition(command: &mut crate::script::story::ScriptComm
         S::Stage(G::Spatial(V::Camera { animation, .. } | V::Shake { animation, .. } | V::View { animation, .. }))
         | S::Character(A::Tint { animation, .. } | A::Blur { animation, .. }) => animation.seconds = 0.0,
         S::Character(A::Motion { transition, .. }) => transition.animation.seconds = 0.0,
+        S::Character(A::ClipMotion { duration, .. }) => *duration = Some(Duration::ZERO),
         S::Character(A::Show { fade, dissolve, placement_animation, .. }) => {
             *fade = None; *dissolve = None;
             if let Some(animation) = placement_animation { animation.seconds = 0.0; }

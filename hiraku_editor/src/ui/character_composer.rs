@@ -25,21 +25,36 @@ use bevy::{
     window::{RequestRedraw, SystemCursorIcon},
 };
 
+use hiraku_engine::authoring::{GltfAssetSummary, inspect_gltf_asset};
+
 use crate::icons::{self, Icon};
 use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
 use crate::model::{
     EditorProject,
+    asset_import::{list_project_gltf_models, list_project_video_clips},
     character_doc::{
-        CharacterDocument, CharacterExpressionDoc, CharacterPartDoc, PartBlendMode,
-        PartMaskCoverage, PartMaskDoc, PartMaskKind,
+        ActorKind, CharacterDocument, CharacterExpressionDoc, CharacterGltfPoseDoc,
+        CharacterMotionDoc, CharacterPartDoc, CharacterTransitionDoc, CharacterVideoPoseDoc,
+        PartBlendMode, PartMaskCoverage, PartMaskDoc, PartMaskKind,
     },
 };
 use crate::theme::colors;
 use crate::ui::character_preview::{CharLayersScrollArea, CharacterPreviewState};
+use crate::ui::file_dialog::{
+    FileDialogFilter, FileDialogMode, FileDialogPurpose, OpenFileDialogRequest,
+};
 use crate::ui::multi_window::{DetachablePanel, MultiWindowManager};
 
 const MAX_VISIBLE_COMPOSER_CHIPS: usize = 96;
 const MAX_QUICK_TEXTURE_CHIPS: usize = 12;
+
+/// Disambiguates composer-triggered file picker flows that share `FileDialogPurpose::CharacterPreviewImport`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerDialogAction {
+    ImportGltfModel,
+    ImportVideoMotionClip,
+    ImportTransitionVideoClip,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CharRightMode {
@@ -53,6 +68,7 @@ pub enum CharComposerTab {
     #[default]
     Parts,
     Expressions,
+    Motions,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -118,7 +134,9 @@ pub struct CharacterComposerState {
     pub composer_tab: CharComposerTab,
     pub new_char_open: bool,
     pub new_char_name: String,
+    pub new_char_kind: ActorKind,
     pub pending_seed_new_char: bool,
+    pub(crate) pending_dialog: Option<ComposerDialogAction>,
 
     pub loaded_char_id: Option<String>,
     pub loaded_char_rel: Option<String>,
@@ -163,6 +181,52 @@ pub struct CharacterComposerState {
     pub expr_members_search: String,
     pub expr_parts_slot_filter: Option<String>,
 
+    // Shared Motions & Transitions form state
+    pub default_fade_input: String,
+    pub pending_seed_fade: bool,
+    pub editing_motion_id: Option<String>,
+    pub motion_id: String,
+    pub motion_clip: String,
+    pub motion_looped: bool,
+    pub motion_speed: String,
+    pub motion_layout: Option<String>,
+    pub pending_seed_motion: bool,
+
+    pub trans_from: String,
+    pub trans_to: String,
+    pub trans_clip: String,
+    pub trans_entry_fade: String,
+    pub trans_exit_fade: String,
+    pub pending_seed_transition: bool,
+
+    // Video Poses form state
+    pub video_pose_name: String,
+    pub video_pose_clip: String,
+    pub video_pose_motion: String,
+    pub pending_seed_video_pose: bool,
+
+    // 3D glTF Model, Camera & Morph Poses form state
+    pub gltf_model_input: String,
+    pub pending_seed_gltf_model: bool,
+    pub gltf_cam_dist: String,
+    pub gltf_cam_fov: String,
+    pub gltf_cam_look_x: String,
+    pub gltf_cam_look_y: String,
+    pub gltf_cam_look_z: String,
+    pub gltf_cam_off_x: String,
+    pub gltf_cam_off_y: String,
+    pub gltf_cam_res_w: String,
+    pub gltf_cam_res_h: String,
+    pub gltf_cam_light: String,
+    pub pending_seed_gltf_cam: bool,
+    pub gltf_summary: Option<GltfAssetSummary>,
+    pub gltf_summary_error: Option<String>,
+    pub gltf_summary_for_model: Option<String>,
+    pub gltf_new_pose_name: String,
+    pub pending_seed_gltf_pose: bool,
+    pub gltf_selected_pose: Option<String>,
+    pub gltf_morph_search: String,
+
     pub ui_dirty: bool,
     pub last_project_rev: u64,
 }
@@ -174,7 +238,9 @@ impl Default for CharacterComposerState {
             composer_tab: CharComposerTab::Parts,
             new_char_open: false,
             new_char_name: String::new(),
+            new_char_kind: ActorKind::Layered2d,
             pending_seed_new_char: false,
+            pending_dialog: None,
             loaded_char_id: None,
             loaded_char_rel: None,
             doc: None,
@@ -213,6 +279,45 @@ impl Default for CharacterComposerState {
             exprs_search: String::new(),
             expr_members_search: String::new(),
             expr_parts_slot_filter: None,
+            default_fade_input: String::new(),
+            pending_seed_fade: false,
+            editing_motion_id: None,
+            motion_id: String::new(),
+            motion_clip: String::new(),
+            motion_looped: true,
+            motion_speed: "1".to_string(),
+            motion_layout: None,
+            pending_seed_motion: false,
+            trans_from: "*".to_string(),
+            trans_to: String::new(),
+            trans_clip: String::new(),
+            trans_entry_fade: String::new(),
+            trans_exit_fade: String::new(),
+            pending_seed_transition: false,
+            video_pose_name: String::new(),
+            video_pose_clip: String::new(),
+            video_pose_motion: String::new(),
+            pending_seed_video_pose: false,
+            gltf_model_input: String::new(),
+            pending_seed_gltf_model: false,
+            gltf_cam_dist: "2.2".to_string(),
+            gltf_cam_fov: "35".to_string(),
+            gltf_cam_look_x: "0".to_string(),
+            gltf_cam_look_y: "1".to_string(),
+            gltf_cam_look_z: "0".to_string(),
+            gltf_cam_off_x: "0".to_string(),
+            gltf_cam_off_y: "0".to_string(),
+            gltf_cam_res_w: "1024".to_string(),
+            gltf_cam_res_h: "1024".to_string(),
+            gltf_cam_light: "1".to_string(),
+            pending_seed_gltf_cam: false,
+            gltf_summary: None,
+            gltf_summary_error: None,
+            gltf_summary_for_model: None,
+            gltf_new_pose_name: String::new(),
+            pending_seed_gltf_pose: false,
+            gltf_selected_pose: None,
+            gltf_morph_search: String::new(),
             ui_dirty: true,
             last_project_rev: u64::MAX,
         }
@@ -309,6 +414,154 @@ impl CharacterComposerState {
         })
     }
 
+    fn reset_motion_form(&mut self) {
+        self.editing_motion_id = None;
+        self.motion_id.clear();
+        self.motion_clip.clear();
+        self.motion_looped = true;
+        self.motion_speed = "1".to_string();
+        self.motion_layout = None;
+        self.pending_seed_motion = true;
+    }
+
+    fn load_motion_into_form(&mut self, id: &str, motion: &CharacterMotionDoc) {
+        self.editing_motion_id = Some(id.to_string());
+        self.motion_id = id.to_string();
+        self.motion_clip = motion.clip.clone();
+        self.motion_looped = motion.looped;
+        self.motion_speed = format!("{}", motion.speed);
+        self.motion_layout = motion.layout.clone();
+        self.pending_seed_motion = true;
+    }
+
+    fn sync_mode_forms_from_doc(&mut self, project: &EditorProject) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        self.default_fade_input = doc
+            .default_fade_ms
+            .map(|ms| ms.to_string())
+            .unwrap_or_default();
+        self.pending_seed_fade = true;
+
+        self.gltf_model_input = doc.gltf.model.clone();
+        self.pending_seed_gltf_model = true;
+
+        let cam = &doc.gltf.camera;
+        self.gltf_cam_dist = format!("{}", cam.distance);
+        self.gltf_cam_fov = format!("{}", cam.fov_deg);
+        self.gltf_cam_look_x = format!("{}", cam.look_at[0]);
+        self.gltf_cam_look_y = format!("{}", cam.look_at[1]);
+        self.gltf_cam_look_z = format!("{}", cam.look_at[2]);
+        self.gltf_cam_off_x = format!("{}", cam.offset[0]);
+        self.gltf_cam_off_y = format!("{}", cam.offset[1]);
+        self.gltf_cam_res_w = cam.resolution[0].to_string();
+        self.gltf_cam_res_h = cam.resolution[1].to_string();
+        self.gltf_cam_light = format!("{}", cam.light_intensity);
+        self.pending_seed_gltf_cam = true;
+
+        let doc_kind = doc.kind;
+        self.gltf_selected_pose = doc.gltf.poses.keys().next().cloned();
+        self.reset_motion_form();
+        self.trans_from = "*".to_string();
+        self.trans_to.clear();
+        self.trans_clip.clear();
+        self.trans_entry_fade.clear();
+        self.trans_exit_fade.clear();
+        self.pending_seed_transition = true;
+
+        self.video_pose_name.clear();
+        self.video_pose_clip.clear();
+        self.video_pose_motion.clear();
+        self.pending_seed_video_pose = true;
+
+        if doc_kind == ActorKind::Video && self.composer_tab == CharComposerTab::Parts {
+            self.composer_tab = CharComposerTab::Motions;
+        }
+        self.inspect_active_gltf_model(project, false);
+    }
+
+    fn inspect_active_gltf_model(&mut self, project: &EditorProject, force: bool) {
+        let model_rel = self
+            .doc
+            .as_ref()
+            .filter(|d| d.kind == ActorKind::Gltf)
+            .map(|d| d.gltf.model.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let Some(rel) = model_rel else {
+            self.gltf_summary = None;
+            self.gltf_summary_error = None;
+            self.gltf_summary_for_model = None;
+            return;
+        };
+
+        if !force && self.gltf_summary_for_model.as_deref() == Some(rel.as_str()) {
+            return;
+        }
+        self.gltf_summary_for_model = Some(rel.clone());
+        let path = project.root.join(&rel);
+        match std::fs::read(&path) {
+            Ok(bytes) => match inspect_gltf_asset(&bytes) {
+                Ok(summary) => {
+                    self.gltf_summary = Some(summary);
+                    self.gltf_summary_error = None;
+                }
+                Err(err) => {
+                    self.gltf_summary = None;
+                    self.gltf_summary_error = Some(err);
+                }
+            },
+            Err(err) => {
+                self.gltf_summary = None;
+                self.gltf_summary_error = Some(format!("Cannot read `{rel}`: {err}"));
+            }
+        }
+    }
+
+    pub(crate) fn apply_imported_gltf_model(
+        &mut self,
+        project: &mut EditorProject,
+        preview: &mut CharacterPreviewState,
+        rel_path: String,
+    ) {
+        if let Some(doc) = self.doc.as_mut() {
+            doc.kind = ActorKind::Gltf;
+            doc.gltf.model = rel_path.clone();
+            self.gltf_model_input = rel_path.clone();
+            self.pending_seed_gltf_model = true;
+            self.inspect_active_gltf_model(project, true);
+            self.save_and_refresh(
+                project,
+                preview,
+                format!("Bound 3D glTF model `{rel_path}`"),
+            );
+        }
+    }
+
+    pub(crate) fn apply_imported_video_clip(
+        &mut self,
+        rel_path: String,
+        for_transition: bool,
+    ) {
+        if for_transition {
+            self.trans_clip = rel_path;
+            self.pending_seed_transition = true;
+        } else {
+            if self.motion_id.trim().is_empty() {
+                let stem = std::path::Path::new(&rel_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("idle")
+                    .to_string();
+                self.motion_id = stem;
+            }
+            self.motion_clip = rel_path;
+            self.pending_seed_motion = true;
+        }
+        self.ui_dirty = true;
+    }
+
     fn load_for_character(&mut self, project: &EditorProject, char_id: &str) {
         if let Some(rel) = CharacterDocument::find_character_file(&project.root, char_id)
             && let Ok(text) = std::fs::read_to_string(project.root.join(&rel))
@@ -329,6 +582,7 @@ impl CharacterComposerState {
             self.expr_rename_input = first_expr.unwrap_or_default();
             self.pending_seed_expr_rename = true;
             self.doc = Some(doc);
+            self.sync_mode_forms_from_doc(project);
             self.ui_dirty = true;
             return;
         }
@@ -339,6 +593,10 @@ impl CharacterComposerState {
         self.selected_expr = None;
         self.expr_rename_input.clear();
         self.pending_seed_expr_rename = true;
+        self.gltf_summary = None;
+        self.gltf_summary_error = None;
+        self.gltf_summary_for_model = None;
+        self.gltf_selected_pose = None;
         self.ui_dirty = true;
     }
 
@@ -355,6 +613,9 @@ impl CharacterComposerState {
             Ok(rel) => {
                 self.loaded_char_rel = Some(rel.clone());
                 self.loaded_char_id = Some(doc.name.clone());
+                if let Err(warn) = doc.validate_in_project(&project.root) {
+                    project.log_warn(format!("Character validation note: {warn}"));
+                }
                 project.refresh_single_character(&rel);
                 preview.reload_catalog_keep_images();
                 project.log_info(log_msg);
@@ -439,6 +700,34 @@ enum ComposerInputKind {
     ExprRename,
     ExprsSearch,
     ExprMembersSearch,
+    // Multi-mode Motions & Transitions inputs
+    DefaultFadeMs,
+    MotionId,
+    MotionClip,
+    MotionSpeed,
+    TransFrom,
+    TransTo,
+    TransClip,
+    TransEntryFade,
+    TransExitFade,
+    // Video Poses inputs
+    VideoPoseName,
+    VideoPoseClip,
+    VideoPoseMotion,
+    // 3D glTF inputs
+    GltfModelPath,
+    GltfCamDist,
+    GltfCamFov,
+    GltfCamLookX,
+    GltfCamLookY,
+    GltfCamLookZ,
+    GltfCamOffX,
+    GltfCamOffY,
+    GltfCamResW,
+    GltfCamResH,
+    GltfCamLight,
+    GltfPoseName,
+    GltfMorphSearch,
 }
 
 #[derive(Component, Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -453,6 +742,11 @@ enum ComposerDynamicLabel {
     PartMaskKind,
     PartMaskVisible,
     PartMaskCoverage,
+    Tab1Label,
+    Tab2Label,
+    MotionLooped,
+    MotionLayout,
+    GltfInspectStatus,
 }
 
 #[derive(Component, Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,8 +754,15 @@ enum ComposerConditionalSection {
     #[default]
     NewBar,
     ComposerRoot,
+    Tab1Btn,
     PartsPane,
     ExprsPane,
+    GltfModelPane,
+    GltfPosesPane,
+    VideoPosesPane,
+    MotionsPane,
+    VideoMotionImportRow,
+    VideoTransImportRow,
     PartTexQuickRow,
     PartRectRow,
     PartMaskFieldsRow,
@@ -469,38 +770,50 @@ enum ComposerConditionalSection {
     ExprSelectedControls,
 }
 
-#[derive(Component, Default, Clone, Copy, PartialEq, Eq)]
-struct CharRightModeTab(CharRightMode);
+/// Unified tab/pill visual highlight component so one mutable `(BackgroundColor, BorderColor)`
+/// query drives all mode/tab pills without Bevy ECS `B0001` query conflicts.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+enum ComposerTabVisual {
+    RightMode(CharRightMode),
+    ComposerTab(CharComposerTab),
+    ActorMode(ActorKind),
+    NewCharKind(ActorKind),
+}
 
-#[derive(Component, Default, Clone, Copy, PartialEq, Eq)]
-struct CharComposerTabBtn(CharComposerTab);
+impl Default for ComposerTabVisual {
+    fn default() -> Self {
+        Self::RightMode(CharRightMode::Layers)
+    }
+}
+
+#[derive(Component, Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum ComposerDynamicContainer {
+    #[default]
+    SlotsList,
+    PartTexQuickList,
+    PartSlotList,
+    PartsSlotFilterList,
+    PartsList,
+    ExprsList,
+    ExprDetailBody,
+    GltfModelQuickList,
+    GltfPosesList,
+    GltfPoseDetailBody,
+    VideoPosesList,
+    VideoPoseClipQuickList,
+    MotionsClipQuickList,
+    MotionsList,
+    TransFromQuickList,
+    TransToQuickList,
+    TransClipQuickList,
+    TransitionsList,
+}
 
 #[derive(Component, Default, Clone, Copy)]
 struct CharComposerScrollArea;
 
 #[derive(Component, Default, Clone, Copy)]
 struct CharComposerScrollContent;
-
-#[derive(Component, Default, Clone, Copy)]
-struct CharSlotsList;
-
-#[derive(Component, Default, Clone, Copy)]
-struct CharPartTexQuickList;
-
-#[derive(Component, Default, Clone, Copy)]
-struct CharPartSlotList;
-
-#[derive(Component, Default, Clone, Copy)]
-struct CharPartsSlotFilterList;
-
-#[derive(Component, Default, Clone, Copy)]
-struct CharPartsList;
-
-#[derive(Component, Default, Clone, Copy)]
-struct CharExprsList;
-
-#[derive(Component, Default, Clone, Copy)]
-struct CharExprDetailBody;
 
 #[derive(Component, Clone, Default)]
 struct RemoveSlotAction(String);
@@ -555,6 +868,67 @@ struct ToggleExprNestedAction {
     expr: String,
     nested: String,
 }
+
+// Multi-mode actor actions
+#[derive(Component, Clone, Default)]
+struct PickGltfModelAction(String);
+
+#[derive(Component, Default, Clone, Copy)]
+struct ApplyGltfCamPresetAction {
+    distance: f32,
+    fov_deg: f32,
+    look_y: f32,
+}
+
+#[derive(Component, Clone, Default)]
+struct SelectGltfPoseAction(String);
+
+#[derive(Component, Clone, Default)]
+struct DeleteGltfPoseAction(String);
+
+#[derive(Component, Default, Clone)]
+struct SetGltfMorphWeightAction {
+    pose: String,
+    morph: String,
+    weight: f32,
+}
+
+#[derive(Component, Default, Clone)]
+struct ToggleGltfNodeVisibilityAction {
+    pose: String,
+    node: String,
+    hide: bool,
+}
+
+#[derive(Component, Clone, Default)]
+struct PickVideoPoseClipAction(String);
+
+#[derive(Component, Clone, Default)]
+struct DeleteVideoPoseAction(String);
+
+#[derive(Component, Clone, Default)]
+struct PickMotionClipAction(String);
+
+#[derive(Component, Clone, Default)]
+struct SelectMotionForEditAction(String);
+
+#[derive(Component, Clone, Default)]
+struct ToggleDefaultMotionAction(String);
+
+#[derive(Component, Clone, Default)]
+struct DeleteMotionAction(String);
+
+#[derive(Component, Clone, Default)]
+struct PickTransFromAction(String);
+
+#[derive(Component, Clone, Default)]
+struct PickTransToAction(String);
+
+#[derive(Component, Clone, Default)]
+struct PickTransClipAction(String);
+
+#[derive(Component, Default, Clone, Copy)]
+struct DeleteTransitionAction(usize);
 
 pub fn register_character_composer(app: &mut App) {
     app.init_resource::<CharacterComposerState>().add_systems(
@@ -651,12 +1025,28 @@ pub fn char_new_bar_scene() -> impl Scene {
         BackgroundColor({colors::TOOLBAR_BG})
         BorderColor::all(colors::PANEL_BORDER)
         Children [
-            Text("New Character ID")
+            Text("New Character ID & Actor Mode")
             TextFont {
                 font: FontSourceTemplate::Handle(fonts::BOLD),
                 font_size: FontSize::Px(10.5),
             }
             TextColor({colors::TEXT_MUTED})
+            --
+            // Mode pills for new character creation
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(4),
+            }
+            Children [
+                @{new_char_kind_pill_scene(ActorKind::Layered2d, "Layered 2D")}
+                --
+                @{new_char_kind_pill_scene(ActorKind::Video, "Video")}
+                --
+                @{new_char_kind_pill_scene(ActorKind::Gltf, "3D glTF")}
+            ]
             --
             Node {
                 width: percent(100),
@@ -678,6 +1068,64 @@ pub fn char_new_bar_scene() -> impl Scene {
     }
 }
 
+fn new_char_kind_pill_scene(kind: ActorKind, label: &'static str) -> impl Scene {
+    bsn! {
+        Node {
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            height: px(22),
+            display: Display::Flex,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(4)),
+        }
+        ComposerTabVisual::NewCharKind(kind)
+        BackgroundColor({Color::NONE})
+        BorderColor::all(colors::PANEL_BORDER)
+        EntityCursor::System(SystemCursorIcon::Pointer)
+        on(on_new_char_kind_press)
+        Children [
+            Text(label)
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::BOLD),
+                font_size: FontSize::Px(10.0),
+            }
+            TextColor({colors::TEXT_PRIMARY})
+            Pickable::IGNORE
+        ]
+    }
+}
+
+fn actor_mode_pill_scene(kind: ActorKind, label: &'static str) -> impl Scene {
+    bsn! {
+        Node {
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            height: px(22),
+            display: Display::Flex,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(4)),
+        }
+        ComposerTabVisual::ActorMode(kind)
+        BackgroundColor({Color::NONE})
+        BorderColor::all(colors::PANEL_BORDER)
+        EntityCursor::System(SystemCursorIcon::Pointer)
+        on(on_actor_mode_press)
+        Children [
+            Text(label)
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::BOLD),
+                font_size: FontSize::Px(10.0),
+            }
+            TextColor({colors::TEXT_PRIMARY})
+            Pickable::IGNORE
+        ]
+    }
+}
+
 /// Right-pane header mode switcher (`Layers` | `Compose`).
 pub fn char_right_mode_tabs_scene() -> impl Scene {
     bsn! {
@@ -694,7 +1142,7 @@ pub fn char_right_mode_tabs_scene() -> impl Scene {
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(4)),
             }
-            CharRightModeTab(CharRightMode::Layers)
+            ComposerTabVisual::RightMode(CharRightMode::Layers)
             BackgroundColor({colors::TAB_ACTIVE_BG})
             BorderColor::all(colors::TAB_ACTIVE_BORDER)
             EntityCursor::System(SystemCursorIcon::Pointer)
@@ -714,7 +1162,7 @@ pub fn char_right_mode_tabs_scene() -> impl Scene {
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(4)),
             }
-            CharRightModeTab(CharRightMode::Composer)
+            ComposerTabVisual::RightMode(CharRightMode::Composer)
             BackgroundColor({Color::NONE})
             BorderColor::all(Color::NONE)
             EntityCursor::System(SystemCursorIcon::Pointer)
@@ -747,7 +1195,42 @@ pub fn char_composer_panel_scene() -> impl Scene {
         }
         ComposerConditionalSection::ComposerRoot
         Children [
-            // Sub-tab bar: Parts | Expressions
+            // Actor Mode selector bar: Layered 2D | Video | 3D glTF
+            Node {
+                width: percent(100),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::axes(px(8), px(6)),
+                row_gap: px(4),
+                border: UiRect::bottom(px(1)),
+            }
+            BackgroundColor({colors::PANEL_HEADER_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Text("ACTOR MODE")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(9.5),
+                }
+                TextColor({colors::TEXT_MUTED})
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(4),
+                }
+                Children [
+                    @{actor_mode_pill_scene(ActorKind::Layered2d, "Layered 2D")}
+                    --
+                    @{actor_mode_pill_scene(ActorKind::Video, "Video")}
+                    --
+                    @{actor_mode_pill_scene(ActorKind::Gltf, "3D glTF")}
+                ]
+            ]
+            --
+            // Sub-tab bar: Tab 1 (Slots & Parts / Model & Cam) | Tab 2 (Expressions / Poses / Morph Poses) | Motions
             Node {
                 width: percent(100),
                 flex_shrink: 0.0,
@@ -770,16 +1253,18 @@ pub fn char_composer_panel_scene() -> impl Scene {
                     border: UiRect::all(px(1)),
                     border_radius: BorderRadius::all(px(4)),
                 }
-                CharComposerTabBtn(CharComposerTab::Parts)
+                ComposerConditionalSection::Tab1Btn
+                ComposerTabVisual::ComposerTab(CharComposerTab::Parts)
                 BackgroundColor({colors::TAB_ACTIVE_BG})
                 BorderColor::all(colors::TAB_ACTIVE_BORDER)
                 EntityCursor::System(SystemCursorIcon::Pointer)
                 on(on_composer_tab_press)
                 Children [
                     Text("Slots & Parts")
+                    ComposerDynamicLabel::Tab1Label
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::BOLD),
-                        font_size: FontSize::Px(11.0),
+                        font_size: FontSize::Px(10.5),
                     }
                     TextColor({colors::TEXT_PRIMARY})
                     Pickable::IGNORE
@@ -795,16 +1280,42 @@ pub fn char_composer_panel_scene() -> impl Scene {
                     border: UiRect::all(px(1)),
                     border_radius: BorderRadius::all(px(4)),
                 }
-                CharComposerTabBtn(CharComposerTab::Expressions)
+                ComposerTabVisual::ComposerTab(CharComposerTab::Expressions)
                 BackgroundColor({Color::NONE})
                 BorderColor::all(colors::PANEL_BORDER)
                 EntityCursor::System(SystemCursorIcon::Pointer)
                 on(on_composer_tab_press)
                 Children [
                     Text("Expressions")
+                    ComposerDynamicLabel::Tab2Label
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::BOLD),
-                        font_size: FontSize::Px(11.0),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+                --
+                Node {
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    height: px(24),
+                    display: Display::Flex,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                ComposerTabVisual::ComposerTab(CharComposerTab::Motions)
+                BackgroundColor({Color::NONE})
+                BorderColor::all(colors::PANEL_BORDER)
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_composer_tab_press)
+                Children [
+                    Text("Motions")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(10.5),
                     }
                     TextColor({colors::TEXT_PRIMARY})
                     Pickable::IGNORE
@@ -888,7 +1399,7 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                 column_gap: px(4),
                                 row_gap: px(4),
                             }
-                            CharSlotsList
+                            ComposerDynamicContainer::SlotsList
                             --
                             Node {
                                 width: percent(100),
@@ -1037,7 +1548,7 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                     column_gap: px(3),
                                     row_gap: px(3),
                                 }
-                                CharPartTexQuickList
+                                ComposerDynamicContainer::PartTexQuickList
                                 --
                                 Node {
                                     width: percent(100),
@@ -1064,7 +1575,7 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                 column_gap: px(4),
                                 row_gap: px(4),
                             }
-                            CharPartSlotList
+                            ComposerDynamicContainer::PartSlotList
                             --
                             // Offset X / Y / Layer Z
                             Node {
@@ -1339,7 +1850,7 @@ pub fn char_composer_panel_scene() -> impl Scene {
                                 column_gap: px(3),
                                 row_gap: px(3),
                             }
-                            CharPartsSlotFilterList
+                            ComposerDynamicContainer::PartsSlotFilterList
                         ]
                         --
                         // Existing parts list
@@ -1349,7 +1860,7 @@ pub fn char_composer_panel_scene() -> impl Scene {
                             flex_direction: FlexDirection::Column,
                             row_gap: px(4),
                         }
-                        CharPartsList
+                        ComposerDynamicContainer::PartsList
                     ]
                     --
                     // ---------------------------------------------------------
@@ -1439,7 +1950,7 @@ pub fn char_composer_panel_scene() -> impl Scene {
                             column_gap: px(4),
                             row_gap: px(4),
                         }
-                        CharExprsList
+                        ComposerDynamicContainer::ExprsList
                         --
                         // Selected expression static rename/dup + members search bar
                         Node {
@@ -1495,10 +2006,733 @@ pub fn char_composer_panel_scene() -> impl Scene {
                             flex_direction: FlexDirection::Column,
                             row_gap: px(8),
                         }
-                        CharExprDetailBody
+                        ComposerDynamicContainer::ExprDetailBody
                     ]
+                    --
+                    @{gltf_model_pane_scene()}
+                    --
+                    @{gltf_poses_pane_scene()}
+                    --
+                    @{video_poses_pane_scene()}
+                    --
+                    @{motions_pane_scene()}
                 ]
             ]
+        ]
+    }
+}
+
+fn gltf_model_pane_scene() -> impl Scene {
+    bsn! {
+        Node {
+            width: percent(100),
+            display: Display::None,
+            flex_direction: FlexDirection::Column,
+            row_gap: px(10),
+        }
+        ComposerConditionalSection::GltfModelPane
+        Children [
+            // 3D glTF Model file card
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(8)),
+                row_gap: px(6),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+            }
+            BackgroundColor({colors::TOOLBAR_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                }
+                Children [
+                    Text("3D GLTF MODEL (.GLB / .GLTF)")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @caption("+ Import .glb") },
+                        @variant: ButtonVariant::Normal,
+                    }
+                    Tooltip("Import a .glb or .gltf model (with external sidecars) into models/")
+                    on(on_import_gltf_model_clicked)
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                }
+                Children [
+                    @{compact_input_scene(ComposerInputKind::GltfModelPath, None)}
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Apply") },
+                        @variant: ButtonVariant::Primary,
+                    }
+                    on(on_apply_gltf_model_clicked)
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(3),
+                    row_gap: px(3),
+                }
+                ComposerDynamicContainer::GltfModelQuickList
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: px(6),
+                }
+                Children [
+                    Text("No glTF model inspected yet.")
+                    ComposerDynamicLabel::GltfInspectStatus
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    @FeathersToolButton {
+                        @caption: bsn! { @caption("Re-Inspect") },
+                        @variant: ButtonVariant::Plain,
+                    }
+                    Tooltip("Re-scan the .glb/.gltf file for morph targets, animation clips, and mesh nodes")
+                    on(on_reinspect_gltf_clicked)
+                ]
+            ]
+            --
+            // 3D Camera Framing card
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(8)),
+                row_gap: px(6),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+            }
+            BackgroundColor({colors::TOOLBAR_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Text("3D CAMERA FRAMING")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(10.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+                --
+                // Framing presets
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(4),
+                }
+                Children [
+                    @{gltf_cam_preset_btn("Full Body", 2.35, 35.0, 0.70)}
+                    --
+                    @{gltf_cam_preset_btn("Bust / Waist", 1.50, 30.0, 0.98)}
+                    --
+                    @{gltf_cam_preset_btn("Close-Up", 1.05, 28.0, 1.12)}
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                }
+                Children [
+                    @{mini_label("Dist")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::GltfCamDist, None)}
+                    --
+                    @{mini_label("FOV")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::GltfCamFov, None)}
+                    --
+                    @{mini_label("Light")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::GltfCamLight, Some(44.0))}
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                }
+                Children [
+                    @{mini_label("Look")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::GltfCamLookX, None)}
+                    --
+                    @{compact_input_scene(ComposerInputKind::GltfCamLookY, None)}
+                    --
+                    @{compact_input_scene(ComposerInputKind::GltfCamLookZ, None)}
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                }
+                Children [
+                    @{mini_label("Off")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::GltfCamOffX, None)}
+                    --
+                    @{compact_input_scene(ComposerInputKind::GltfCamOffY, None)}
+                    --
+                    @{mini_label("Res")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::GltfCamResW, Some(48.0))}
+                    --
+                    @{compact_input_scene(ComposerInputKind::GltfCamResH, Some(48.0))}
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    justify_content: JustifyContent::FlexEnd,
+                }
+                Children [
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Apply Camera") },
+                        @variant: ButtonVariant::Primary,
+                    }
+                    on(on_apply_gltf_camera_clicked)
+                ]
+            ]
+        ]
+    }
+}
+
+fn gltf_cam_preset_btn(label: &'static str, distance: f32, fov_deg: f32, look_y: f32) -> impl Scene {
+    bsn! {
+        Node {
+            flex_grow: 1.0,
+            flex_basis: px(0),
+            height: px(22),
+            display: Display::Flex,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(4)),
+        }
+        ApplyGltfCamPresetAction { distance, fov_deg, look_y }
+        BackgroundColor({colors::PANEL_BG})
+        BorderColor::all(colors::PANEL_BORDER)
+        EntityCursor::System(SystemCursorIcon::Pointer)
+        on(on_apply_gltf_cam_preset_press)
+        Children [
+            Text(label)
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                font_size: FontSize::Px(9.5),
+            }
+            TextColor({colors::TEXT_PRIMARY})
+            Pickable::IGNORE
+        ]
+    }
+}
+
+fn gltf_poses_pane_scene() -> impl Scene {
+    bsn! {
+        Node {
+            width: percent(100),
+            display: Display::None,
+            flex_direction: FlexDirection::Column,
+            row_gap: px(8),
+        }
+        ComposerConditionalSection::GltfPosesPane
+        Children [
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(4),
+            }
+            Children [
+                @{compact_input_scene(ComposerInputKind::GltfPoseName, None)}
+                --
+                @FeathersButton {
+                    @caption: bsn! { @caption("+ 3D Pose") },
+                    @variant: ButtonVariant::Primary,
+                }
+                on(on_add_gltf_pose_clicked)
+            ]
+            --
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(4),
+            }
+            ComposerDynamicContainer::GltfPosesList
+            --
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(5),
+            }
+            Children [
+                @{icons::icon(Icon::Search, 11.5, colors::TEXT_MUTED)}
+                --
+                @{compact_input_scene(ComposerInputKind::GltfMorphSearch, None)}
+            ]
+            --
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(6),
+            }
+            ComposerDynamicContainer::GltfPoseDetailBody
+        ]
+    }
+}
+
+fn video_poses_pane_scene() -> impl Scene {
+    bsn! {
+        Node {
+            width: percent(100),
+            display: Display::None,
+            flex_direction: FlexDirection::Column,
+            row_gap: px(8),
+        }
+        ComposerConditionalSection::VideoPosesPane
+        Children [
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(8)),
+                row_gap: px(6),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+            }
+            BackgroundColor({colors::TOOLBAR_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Text("ADD / EDIT VIDEO POSE VARIANT")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(10.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(6),
+                }
+                Children [
+                    @{mini_label("Pose")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::VideoPoseName, None)}
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(6),
+                }
+                Children [
+                    @{mini_label("Clip")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::VideoPoseClip, None)}
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(3),
+                    row_gap: px(3),
+                }
+                ComposerDynamicContainer::VideoPoseClipQuickList
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(6),
+                }
+                Children [
+                    @{mini_label("Motion")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::VideoPoseMotion, None)}
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Save Pose") },
+                        @variant: ButtonVariant::Primary,
+                    }
+                    on(on_save_video_pose_clicked)
+                ]
+            ]
+            --
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(4),
+            }
+            ComposerDynamicContainer::VideoPosesList
+        ]
+    }
+}
+
+fn motions_pane_scene() -> impl Scene {
+    bsn! {
+        Node {
+            width: percent(100),
+            display: Display::None,
+            flex_direction: FlexDirection::Column,
+            row_gap: px(10),
+        }
+        ComposerConditionalSection::MotionsPane
+        Children [
+            // Default Fade settings row
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+            }
+            Children [
+                @{mini_label("Default Fade (ms)")}
+                --
+                @{compact_input_scene(ComposerInputKind::DefaultFadeMs, Some(64.0))}
+                --
+                @FeathersButton {
+                    @caption: bsn! { @caption("Apply") },
+                    @variant: ButtonVariant::Normal,
+                }
+                on(on_apply_default_fade_clicked)
+            ]
+            --
+            // Add / Edit Motion card
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(8)),
+                row_gap: px(6),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+            }
+            BackgroundColor({colors::TOOLBAR_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                }
+                Children [
+                    Text("ADD / EDIT MOTION")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    Node {
+                        display: Display::None,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                    }
+                    ComposerConditionalSection::VideoMotionImportRow
+                    Children [
+                        @FeathersToolButton {
+                            @caption: bsn! { @caption("+ Import Video Clip") },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        Tooltip("Import a .webm or .mp4 clip into movies/actors/")
+                        on(on_import_video_motion_clip_clicked)
+                    ]
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(5),
+                }
+                Children [
+                    @{mini_label("ID")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::MotionId, Some(92.0))}
+                    --
+                    @{mini_label("Clip")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::MotionClip, None)}
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(3),
+                    row_gap: px(3),
+                }
+                ComposerDynamicContainer::MotionsClipQuickList
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: px(4),
+                }
+                Children [
+                    Node {
+                        height: px(22),
+                        padding: UiRect::horizontal(px(6)),
+                        display: Display::Flex,
+                        align_items: AlignItems::Center,
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BackgroundColor({colors::PANEL_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_toggle_motion_looped_press)
+                    Children [
+                        Text("Loop: On")
+                        ComposerDynamicLabel::MotionLooped
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(9.5),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    @{mini_label("Spd")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::MotionSpeed, Some(42.0))}
+                    --
+                    Node {
+                        height: px(22),
+                        padding: UiRect::horizontal(px(6)),
+                        display: Display::Flex,
+                        align_items: AlignItems::Center,
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BackgroundColor({colors::PANEL_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    Tooltip("Cycle packed alpha-matte video layout: Auto / Vertical / Horizontal")
+                    on(on_cycle_motion_layout_press)
+                    Children [
+                        Text("Matte: Auto")
+                        ComposerDynamicLabel::MotionLayout
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(9.5),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("Save") },
+                        @variant: ButtonVariant::Primary,
+                    }
+                    on(on_save_motion_clicked)
+                ]
+            ]
+            --
+            // Declared Motions List
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(4),
+            }
+            ComposerDynamicContainer::MotionsList
+            --
+            // Transitions (From -> To -> Clip) card
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(8)),
+                row_gap: px(6),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+            }
+            BackgroundColor({colors::TOOLBAR_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            Children [
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                }
+                Children [
+                    Text("TRANSITIONS (FROM -> TO -> CLIP)")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    --
+                    Node {
+                        display: Display::None,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                    }
+                    ComposerConditionalSection::VideoTransImportRow
+                    Children [
+                        @FeathersToolButton {
+                            @caption: bsn! { @caption("+ Import Clip") },
+                            @variant: ButtonVariant::Normal,
+                        }
+                        Tooltip("Import a transition video clip into movies/actors/")
+                        on(on_import_transition_video_clip_clicked)
+                    ]
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                }
+                Children [
+                    @{mini_label("From")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::TransFrom, None)}
+                    --
+                    @{mini_label("To")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::TransTo, None)}
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(3),
+                    row_gap: px(3),
+                }
+                ComposerDynamicContainer::TransFromQuickList
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(3),
+                    row_gap: px(3),
+                }
+                ComposerDynamicContainer::TransToQuickList
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                }
+                Children [
+                    @{mini_label("Clip")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::TransClip, None)}
+                ]
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(3),
+                    row_gap: px(3),
+                }
+                ComposerDynamicContainer::TransClipQuickList
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                }
+                Children [
+                    @{mini_label("In ms")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::TransEntryFade, Some(48.0))}
+                    --
+                    @{mini_label("Out ms")}
+                    --
+                    @{compact_input_scene(ComposerInputKind::TransExitFade, Some(48.0))}
+                    --
+                    @FeathersButton {
+                        @caption: bsn! { @caption("+ Rule") },
+                        @variant: ButtonVariant::Primary,
+                    }
+                    on(on_add_transition_clicked)
+                ]
+            ]
+            --
+            // Declared Transitions List
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(4),
+            }
+            ComposerDynamicContainer::TransitionsList
         ]
     }
 }
@@ -1563,6 +2797,93 @@ fn on_composer_input_changed(
                 composer.ui_dirty = true;
             }
         }
+        ComposerInputKind::DefaultFadeMs => composer.default_fade_input = next,
+        ComposerInputKind::MotionId => composer.motion_id = next,
+        ComposerInputKind::MotionClip => composer.motion_clip = next,
+        ComposerInputKind::MotionSpeed => composer.motion_speed = next,
+        ComposerInputKind::TransFrom => composer.trans_from = next,
+        ComposerInputKind::TransTo => composer.trans_to = next,
+        ComposerInputKind::TransClip => composer.trans_clip = next,
+        ComposerInputKind::TransEntryFade => composer.trans_entry_fade = next,
+        ComposerInputKind::TransExitFade => composer.trans_exit_fade = next,
+        ComposerInputKind::VideoPoseName => composer.video_pose_name = next,
+        ComposerInputKind::VideoPoseClip => composer.video_pose_clip = next,
+        ComposerInputKind::VideoPoseMotion => composer.video_pose_motion = next,
+        ComposerInputKind::GltfModelPath => composer.gltf_model_input = next,
+        ComposerInputKind::GltfCamDist => composer.gltf_cam_dist = next,
+        ComposerInputKind::GltfCamFov => composer.gltf_cam_fov = next,
+        ComposerInputKind::GltfCamLookX => composer.gltf_cam_look_x = next,
+        ComposerInputKind::GltfCamLookY => composer.gltf_cam_look_y = next,
+        ComposerInputKind::GltfCamLookZ => composer.gltf_cam_look_z = next,
+        ComposerInputKind::GltfCamOffX => composer.gltf_cam_off_x = next,
+        ComposerInputKind::GltfCamOffY => composer.gltf_cam_off_y = next,
+        ComposerInputKind::GltfCamResW => composer.gltf_cam_res_w = next,
+        ComposerInputKind::GltfCamResH => composer.gltf_cam_res_h = next,
+        ComposerInputKind::GltfCamLight => composer.gltf_cam_light = next,
+        ComposerInputKind::GltfPoseName => composer.gltf_new_pose_name = next,
+        ComposerInputKind::GltfMorphSearch => {
+            if composer.gltf_morph_search != next {
+                composer.gltf_morph_search = next;
+                composer.ui_dirty = true;
+            }
+        }
+    }
+}
+
+fn on_new_char_kind_press(
+    mut press: On<PointerPress>,
+    q_tabs: Query<&ComposerTabVisual>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(ComposerTabVisual::NewCharKind(kind)) = q_tabs.get(press.event_target()) {
+        composer.new_char_kind = *kind;
+        composer.ui_dirty = true;
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_actor_mode_press(
+    mut press: On<PointerPress>,
+    q_tabs: Query<&ComposerTabVisual>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(ComposerTabVisual::ActorMode(kind)) = q_tabs.get(press.event_target()) {
+        let target_kind = *kind;
+        let changed = composer
+            .doc
+            .as_mut()
+            .is_some_and(|doc| {
+                if doc.kind == target_kind {
+                    false
+                } else {
+                    doc.kind = target_kind;
+                    true
+                }
+            });
+        if changed {
+            if target_kind == ActorKind::Video && composer.composer_tab == CharComposerTab::Parts {
+                composer.composer_tab = CharComposerTab::Motions;
+            }
+            composer.sync_mode_forms_from_doc(&project);
+            composer.save_and_refresh(
+                &mut project,
+                &mut preview,
+                format!("Switched actor mode to {}", target_kind.label()),
+            );
+        }
+        press.propagate(false);
+        redraw.write(RequestRedraw);
     }
 }
 
@@ -1596,7 +2917,8 @@ fn on_create_char_clicked(
     } else {
         raw.to_string()
     };
-    let doc = CharacterDocument::new_empty(name.clone());
+    let kind = composer.new_char_kind;
+    let doc = CharacterDocument::new_with_kind(name.clone(), kind);
     match doc.save_to_project(&project.root, None) {
         Ok(rel) => {
             composer.new_char_open = false;
@@ -1605,18 +2927,26 @@ fn on_create_char_clicked(
             composer.loaded_char_rel = Some(rel.clone());
             composer.doc = Some(doc);
             composer.right_mode = CharRightMode::Composer;
-            composer.composer_tab = CharComposerTab::Parts;
+            composer.composer_tab = match kind {
+                ActorKind::Video => CharComposerTab::Motions,
+                ActorKind::Layered2d | ActorKind::Gltf => CharComposerTab::Parts,
+            };
             composer.reset_part_form("body".to_string());
             composer.selected_expr = None;
             composer.expr_rename_input.clear();
             composer.pending_seed_expr_rename = true;
+            composer.sync_mode_forms_from_doc(&project);
             composer.ui_dirty = true;
 
             project.refresh_single_character(&rel);
             preview.selected_character = Some(name.clone());
             preview.selected_poses.clear();
+            preview.selected_motion = None;
             preview.reload_catalog_keep_images();
-            project.log_info(format!("Created character `{name}` ({rel})"));
+            project.log_info(format!(
+                "Created {} character `{name}` ({rel})",
+                kind.label()
+            ));
             redraw.write(RequestRedraw);
         }
         Err(err) => {
@@ -1627,15 +2957,15 @@ fn on_create_char_clicked(
 
 fn on_right_mode_press(
     mut press: On<PointerPress>,
-    q_tabs: Query<&CharRightModeTab>,
+    q_tabs: Query<&ComposerTabVisual>,
     mut composer: ResMut<CharacterComposerState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if press.button != PointerButton::Primary {
         return;
     }
-    if let Ok(tab) = q_tabs.get(press.event_target()) {
-        composer.right_mode = tab.0;
+    if let Ok(ComposerTabVisual::RightMode(mode)) = q_tabs.get(press.event_target()) {
+        composer.right_mode = *mode;
         composer.ui_dirty = true;
         press.propagate(false);
         redraw.write(RequestRedraw);
@@ -1644,15 +2974,15 @@ fn on_right_mode_press(
 
 fn on_composer_tab_press(
     mut press: On<PointerPress>,
-    q_tabs: Query<&CharComposerTabBtn>,
+    q_tabs: Query<&ComposerTabVisual>,
     mut composer: ResMut<CharacterComposerState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if press.button != PointerButton::Primary {
         return;
     }
-    if let Ok(tab) = q_tabs.get(press.event_target()) {
-        composer.composer_tab = tab.0;
+    if let Ok(ComposerTabVisual::ComposerTab(tab)) = q_tabs.get(press.event_target()) {
+        composer.composer_tab = *tab;
         composer.ui_dirty = true;
         press.propagate(false);
         redraw.write(RequestRedraw);
@@ -2463,6 +3793,758 @@ fn on_toggle_expr_nested_press(
 }
 
 // ---------------------------------------------------------------------------
+// Multi-Mode Actor Observers (3D glTF, Video Poses, Motions & Transitions)
+// ---------------------------------------------------------------------------
+
+fn on_import_gltf_model_clicked(
+    _: On<Activate>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    composer.pending_dialog = Some(ComposerDialogAction::ImportGltfModel);
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import 3D glTF Model (.glb / .gltf)".to_string(),
+        mode: FileDialogMode::OpenFiles,
+        initial_dir: None,
+        filters: vec![FileDialogFilter::new(
+            "3D glTF Model (.glb, .gltf)",
+            &["glb", "gltf"],
+        )],
+        purpose: FileDialogPurpose::CharacterPreviewImport,
+    });
+}
+
+fn on_apply_gltf_model_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    let model = composer.gltf_model_input.trim().to_string();
+    if let Some(doc) = composer.doc.as_mut() {
+        doc.gltf.model = model.clone();
+        composer.inspect_active_gltf_model(&project, true);
+        composer.save_and_refresh(
+            &mut project,
+            &mut preview,
+            format!("Updated 3D model path to `{model}`"),
+        );
+    }
+}
+
+fn on_pick_gltf_model_press(
+    mut press: On<PointerPress>,
+    q: Query<&PickGltfModelAction>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        let model = act.0.clone();
+        composer.gltf_model_input = model.clone();
+        composer.pending_seed_gltf_model = true;
+        if let Some(doc) = composer.doc.as_mut() {
+            doc.gltf.model = model.clone();
+            composer.inspect_active_gltf_model(&project, true);
+            composer.save_and_refresh(
+                &mut project,
+                &mut preview,
+                format!("Selected 3D glTF model `{model}`"),
+            );
+        }
+        press.propagate(false);
+    }
+}
+
+fn on_reinspect_gltf_clicked(
+    _: On<Activate>,
+    project: Res<EditorProject>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    composer.inspect_active_gltf_model(&project, true);
+    composer.ui_dirty = true;
+    redraw.write(RequestRedraw);
+}
+
+fn on_apply_gltf_cam_preset_press(
+    mut press: On<PointerPress>,
+    q: Query<&ApplyGltfCamPresetAction>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(preset) = q.get(press.event_target()) {
+        let preset = *preset;
+        if let Some(doc) = composer.doc.as_mut() {
+            doc.gltf.camera.distance = preset.distance;
+            doc.gltf.camera.fov_deg = preset.fov_deg;
+            doc.gltf.camera.look_at[1] = preset.look_y;
+            composer.gltf_cam_dist = format!("{}", preset.distance);
+            composer.gltf_cam_fov = format!("{}", preset.fov_deg);
+            composer.gltf_cam_look_y = format!("{}", preset.look_y);
+            composer.pending_seed_gltf_cam = true;
+            composer.save_and_refresh(
+                &mut project,
+                &mut preview,
+                format!(
+                    "Applied 3D camera framing (dist={}, fov={})",
+                    preset.distance, preset.fov_deg
+                ),
+            );
+        }
+        press.propagate(false);
+    }
+}
+
+fn on_apply_gltf_camera_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    let dist = composer
+        .gltf_cam_dist
+        .trim()
+        .parse::<f32>()
+        .unwrap_or(2.2)
+        .clamp(0.1, 100.0);
+    let fov = composer
+        .gltf_cam_fov
+        .trim()
+        .parse::<f32>()
+        .unwrap_or(35.0)
+        .clamp(5.0, 120.0);
+    let lx = composer.gltf_cam_look_x.trim().parse::<f32>().unwrap_or(0.0);
+    let ly = composer.gltf_cam_look_y.trim().parse::<f32>().unwrap_or(1.0);
+    let lz = composer.gltf_cam_look_z.trim().parse::<f32>().unwrap_or(0.0);
+    let ox = composer.gltf_cam_off_x.trim().parse::<f32>().unwrap_or(0.0);
+    let oy = composer.gltf_cam_off_y.trim().parse::<f32>().unwrap_or(0.0);
+    let rw = composer
+        .gltf_cam_res_w
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(1024)
+        .clamp(64, 4096);
+    let rh = composer
+        .gltf_cam_res_h
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(1024)
+        .clamp(64, 4096);
+    let light = composer
+        .gltf_cam_light
+        .trim()
+        .parse::<f32>()
+        .unwrap_or(1.0)
+        .clamp(0.0, 20.0);
+
+    if let Some(doc) = composer.doc.as_mut() {
+        doc.gltf.camera.distance = dist;
+        doc.gltf.camera.fov_deg = fov;
+        doc.gltf.camera.look_at = [lx, ly, lz];
+        doc.gltf.camera.offset = [ox, oy];
+        doc.gltf.camera.resolution = [rw, rh];
+        doc.gltf.camera.light_intensity = light;
+        composer.save_and_refresh(
+            &mut project,
+            &mut preview,
+            format!("Updated 3D camera ({rw}×{rh}, dist={dist}, fov={fov}°)"),
+        );
+    }
+}
+
+fn on_add_gltf_pose_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    let name = composer.gltf_new_pose_name.trim().to_string();
+    if name.is_empty() {
+        return;
+    }
+    if let Some(doc) = composer.doc.as_mut() {
+        if !doc.gltf.poses.contains_key(&name) {
+            doc.upsert_gltf_pose(name.clone(), CharacterGltfPoseDoc::default());
+        }
+        composer.gltf_selected_pose = Some(name.clone());
+        composer.gltf_new_pose_name.clear();
+        composer.pending_seed_gltf_pose = true;
+        preview.selected_poses = vec![name.clone()];
+        composer.save_and_refresh(
+            &mut project,
+            &mut preview,
+            format!("Created 3D glTF pose `{name}`"),
+        );
+    }
+}
+
+fn on_select_gltf_pose_press(
+    mut press: On<PointerPress>,
+    q: Query<&SelectGltfPoseAction>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        composer.gltf_selected_pose = Some(act.0.clone());
+        composer.ui_dirty = true;
+        preview.selected_poses = vec![act.0.clone()];
+        preview.mark_render_dirty();
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_delete_gltf_pose_press(
+    mut press: On<PointerPress>,
+    q: Query<&DeleteGltfPoseAction>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        let name = act.0.clone();
+        if composer.doc.as_mut().is_some_and(|d| d.remove_gltf_pose(&name)) {
+            if composer.gltf_selected_pose.as_deref() == Some(name.as_str()) {
+                composer.gltf_selected_pose = composer
+                    .doc
+                    .as_ref()
+                    .and_then(|d| d.gltf.poses.keys().next().cloned());
+            }
+            preview.selected_poses.retain(|p| p != &name);
+            composer.save_and_refresh(
+                &mut project,
+                &mut preview,
+                format!("Removed 3D glTF pose `{name}`"),
+            );
+        }
+        press.propagate(false);
+    }
+}
+
+fn on_set_gltf_morph_weight_press(
+    mut press: On<PointerPress>,
+    q: Query<&SetGltfMorphWeightAction>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        let pose = act.pose.clone();
+        let morph = act.morph.clone();
+        let weight = act.weight;
+        if composer
+            .doc
+            .as_mut()
+            .is_some_and(|d| d.set_gltf_pose_morph(&pose, &morph, weight))
+        {
+            preview.selected_poses = vec![pose.clone()];
+            composer.save_and_refresh(
+                &mut project,
+                &mut preview,
+                format!("Set morph `{morph}` = {weight:.2} on pose `{pose}`"),
+            );
+        }
+        press.propagate(false);
+    }
+}
+
+fn on_toggle_gltf_node_visibility_press(
+    mut press: On<PointerPress>,
+    q: Query<&ToggleGltfNodeVisibilityAction>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        let pose = act.pose.clone();
+        let node = act.node.clone();
+        let hide = act.hide;
+        if composer
+            .doc
+            .as_mut()
+            .is_some_and(|d| d.toggle_gltf_pose_node(&pose, &node, hide))
+        {
+            preview.selected_poses = vec![pose.clone()];
+            composer.save_and_refresh(
+                &mut project,
+                &mut preview,
+                format!("Updated node visibility for `{node}` on pose `{pose}`"),
+            );
+        }
+        press.propagate(false);
+    }
+}
+
+fn on_pick_video_pose_clip_press(
+    mut press: On<PointerPress>,
+    q: Query<&PickVideoPoseClipAction>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        composer.video_pose_clip = act.0.clone();
+        if composer.video_pose_name.trim().is_empty() {
+            let stem = std::path::Path::new(&act.0)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("default")
+                .to_string();
+            composer.video_pose_name = stem;
+        }
+        composer.pending_seed_video_pose = true;
+        composer.ui_dirty = true;
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_save_video_pose_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    let name = composer.video_pose_name.trim().to_string();
+    if name.is_empty() {
+        project.log_warn("Enter a pose name before saving a Video pose");
+        return;
+    }
+    let clip = {
+        let s = composer.video_pose_clip.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    };
+    let motion = {
+        let s = composer.video_pose_motion.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    };
+    if let Some(doc) = composer.doc.as_mut() {
+        doc.upsert_video_pose(
+            name.clone(),
+            CharacterVideoPoseDoc {
+                slot: None,
+                clip,
+                motion,
+            },
+        );
+        composer.video_pose_name.clear();
+        composer.video_pose_clip.clear();
+        composer.video_pose_motion.clear();
+        composer.pending_seed_video_pose = true;
+        composer.save_and_refresh(
+            &mut project,
+            &mut preview,
+            format!("Saved video pose `{name}`"),
+        );
+    }
+}
+
+fn on_delete_video_pose_press(
+    mut press: On<PointerPress>,
+    q: Query<&DeleteVideoPoseAction>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        let name = act.0.clone();
+        if composer.doc.as_mut().is_some_and(|d| d.remove_video_pose(&name)) {
+            preview.selected_poses.retain(|p| p != &name);
+            composer.save_and_refresh(
+                &mut project,
+                &mut preview,
+                format!("Removed video pose `{name}`"),
+            );
+        }
+        press.propagate(false);
+    }
+}
+
+fn on_apply_default_fade_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    let raw = composer.default_fade_input.trim();
+    let parsed = if raw.is_empty() {
+        None
+    } else if let Ok(ms) = raw.parse::<u32>() {
+        Some(ms)
+    } else {
+        project.log_warn("Enter a non-negative integer in milliseconds for Default Fade");
+        return;
+    };
+    if let Some(doc) = composer.doc.as_mut() {
+        doc.default_fade_ms = parsed;
+        composer.save_and_refresh(
+            &mut project,
+            &mut preview,
+            match parsed {
+                Some(ms) => format!("Set default_fade_ms = {ms}ms"),
+                None => "Cleared default_fade_ms".to_string(),
+            },
+        );
+    }
+}
+
+fn on_import_video_motion_clip_clicked(
+    _: On<Activate>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    composer.pending_dialog = Some(ComposerDialogAction::ImportVideoMotionClip);
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Actor Video Clip (.webm / .mp4)".to_string(),
+        mode: FileDialogMode::OpenFiles,
+        initial_dir: None,
+        filters: vec![FileDialogFilter::new(
+            "Video Clip (.webm, .mp4)",
+            &["webm", "mp4", "m4v", "mov"],
+        )],
+        purpose: FileDialogPurpose::CharacterPreviewImport,
+    });
+}
+
+fn on_import_transition_video_clip_clicked(
+    _: On<Activate>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut file_dialog: MessageWriter<OpenFileDialogRequest>,
+) {
+    composer.pending_dialog = Some(ComposerDialogAction::ImportTransitionVideoClip);
+    file_dialog.write(OpenFileDialogRequest {
+        title: "Import Transition Video Clip (.webm / .mp4)".to_string(),
+        mode: FileDialogMode::OpenFiles,
+        initial_dir: None,
+        filters: vec![FileDialogFilter::new(
+            "Video Clip (.webm, .mp4)",
+            &["webm", "mp4", "m4v", "mov"],
+        )],
+        purpose: FileDialogPurpose::CharacterPreviewImport,
+    });
+}
+
+fn on_pick_motion_clip_press(
+    mut press: On<PointerPress>,
+    q: Query<&PickMotionClipAction>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        composer.motion_clip = act.0.clone();
+        if composer.motion_id.trim().is_empty() {
+            let suggested = std::path::Path::new(&act.0)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&act.0)
+                .to_string();
+            composer.motion_id = suggested;
+        }
+        composer.pending_seed_motion = true;
+        composer.ui_dirty = true;
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_toggle_motion_looped_press(
+    mut press: On<PointerPress>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    composer.motion_looped = !composer.motion_looped;
+    composer.ui_dirty = true;
+    press.propagate(false);
+    redraw.write(RequestRedraw);
+}
+
+fn on_cycle_motion_layout_press(
+    mut press: On<PointerPress>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    composer.motion_layout = match composer.motion_layout.as_deref() {
+        None => Some("vertical".to_string()),
+        Some("vertical") => Some("horizontal".to_string()),
+        _ => None,
+    };
+    composer.ui_dirty = true;
+    press.propagate(false);
+    redraw.write(RequestRedraw);
+}
+
+fn on_save_motion_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    let id = composer.motion_id.trim().to_string();
+    let clip = composer.motion_clip.trim().to_string();
+    if id.is_empty() {
+        project.log_warn("Enter a motion ID before saving");
+        return;
+    }
+    let resolved_clip = if clip.is_empty() { id.clone() } else { clip };
+    let speed = composer
+        .motion_speed
+        .trim()
+        .parse::<f32>()
+        .unwrap_or(1.0)
+        .clamp(0.05, 10.0);
+    let looped = composer.motion_looped;
+    let layout = composer.motion_layout.clone();
+
+    if let Some(doc) = composer.doc.as_mut() {
+        let mut motion = doc.motions.get(&id).cloned().unwrap_or_default();
+        motion.clip = resolved_clip;
+        motion.looped = looped;
+        motion.speed = speed;
+        motion.layout = layout;
+        doc.upsert_motion(id.clone(), motion);
+        if doc.default_motion.is_none() && doc.motions.len() == 1 {
+            doc.default_motion = Some(id.clone());
+        }
+        composer.editing_motion_id = Some(id.clone());
+        composer.save_and_refresh(
+            &mut project,
+            &mut preview,
+            format!("Saved motion `{id}`"),
+        );
+    }
+}
+
+fn on_select_motion_for_edit_press(
+    mut press: On<PointerPress>,
+    q: Query<&SelectMotionForEditAction>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target())
+        && let Some(doc) = composer.doc.as_ref()
+        && let Some(motion) = doc.motions.get(&act.0).cloned()
+    {
+        composer.load_motion_into_form(&act.0, &motion);
+        composer.ui_dirty = true;
+        preview.selected_motion = Some(act.0.clone());
+        preview.mark_render_dirty();
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_toggle_default_motion_press(
+    mut press: On<PointerPress>,
+    q: Query<&ToggleDefaultMotionAction>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        let id = act.0.clone();
+        if composer
+            .doc
+            .as_mut()
+            .is_some_and(|d| d.toggle_default_motion(&id))
+        {
+            composer.save_and_refresh(
+                &mut project,
+                &mut preview,
+                format!("Updated default_motion for `{id}`"),
+            );
+        }
+        press.propagate(false);
+    }
+}
+
+fn on_delete_motion_press(
+    mut press: On<PointerPress>,
+    q: Query<&DeleteMotionAction>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        let id = act.0.clone();
+        if composer.doc.as_mut().is_some_and(|d| d.remove_motion(&id)) {
+            if composer.editing_motion_id.as_deref() == Some(id.as_str()) {
+                composer.reset_motion_form();
+            }
+            if preview.selected_motion.as_deref() == Some(id.as_str()) {
+                preview.selected_motion = None;
+            }
+            composer.save_and_refresh(
+                &mut project,
+                &mut preview,
+                format!("Removed motion `{id}`"),
+            );
+        }
+        press.propagate(false);
+    }
+}
+
+fn on_pick_trans_from_press(
+    mut press: On<PointerPress>,
+    q: Query<&PickTransFromAction>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        composer.trans_from = act.0.clone();
+        composer.pending_seed_transition = true;
+        composer.ui_dirty = true;
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_pick_trans_to_press(
+    mut press: On<PointerPress>,
+    q: Query<&PickTransToAction>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        composer.trans_to = act.0.clone();
+        composer.pending_seed_transition = true;
+        composer.ui_dirty = true;
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_pick_trans_clip_press(
+    mut press: On<PointerPress>,
+    q: Query<&PickTransClipAction>,
+    mut composer: ResMut<CharacterComposerState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        composer.trans_clip = act.0.clone();
+        composer.pending_seed_transition = true;
+        composer.ui_dirty = true;
+        press.propagate(false);
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_add_transition_clicked(
+    _: On<Activate>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    let from = composer.trans_from.trim().to_string();
+    let to = composer.trans_to.trim().to_string();
+    let clip = composer.trans_clip.trim().to_string();
+    if from.is_empty() || to.is_empty() || clip.is_empty() {
+        project.log_warn("Fill From, To, and Clip before adding a transition rule");
+        return;
+    }
+    let entry_fade_ms = composer.trans_entry_fade.trim().parse::<u32>().ok();
+    let exit_fade_ms = composer.trans_exit_fade.trim().parse::<u32>().ok();
+    let rule = CharacterTransitionDoc {
+        from: from.clone(),
+        to: to.clone(),
+        clip,
+        entry_fade_ms,
+        exit_fade_ms,
+    };
+    if composer.doc.as_mut().is_some_and(|d| d.add_transition(rule)) {
+        composer.trans_clip.clear();
+        composer.trans_entry_fade.clear();
+        composer.trans_exit_fade.clear();
+        composer.pending_seed_transition = true;
+        composer.save_and_refresh(
+            &mut project,
+            &mut preview,
+            format!("Added transition `{from}` -> `{to}`"),
+        );
+    }
+}
+
+fn on_delete_transition_press(
+    mut press: On<PointerPress>,
+    q: Query<&DeleteTransitionAction>,
+    mut project: ResMut<EditorProject>,
+    mut preview: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(act) = q.get(press.event_target()) {
+        let idx = act.0;
+        if composer
+            .doc
+            .as_mut()
+            .is_some_and(|d| d.remove_transition(idx))
+        {
+            composer.save_and_refresh(
+                &mut project,
+                &mut preview,
+                format!("Removed transition rule #{idx}"),
+            );
+        }
+        press.propagate(false);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Systems
 // ---------------------------------------------------------------------------
 
@@ -2548,7 +4630,14 @@ fn seed_composer_inputs(
         || composer.pending_seed_slot
         || composer.pending_seed_part
         || composer.pending_seed_expr
-        || composer.pending_seed_expr_rename;
+        || composer.pending_seed_expr_rename
+        || composer.pending_seed_fade
+        || composer.pending_seed_motion
+        || composer.pending_seed_transition
+        || composer.pending_seed_video_pose
+        || composer.pending_seed_gltf_model
+        || composer.pending_seed_gltf_cam
+        || composer.pending_seed_gltf_pose;
     if !any_pending {
         return;
     }
@@ -2614,6 +4703,78 @@ fn seed_composer_inputs(
             ComposerInputKind::ExprRename if composer.pending_seed_expr_rename => {
                 seed(&mut ed, &composer.expr_rename_input);
             }
+            ComposerInputKind::DefaultFadeMs if composer.pending_seed_fade => {
+                seed(&mut ed, &composer.default_fade_input);
+            }
+            ComposerInputKind::MotionId if composer.pending_seed_motion => {
+                seed(&mut ed, &composer.motion_id);
+            }
+            ComposerInputKind::MotionClip if composer.pending_seed_motion => {
+                seed(&mut ed, &composer.motion_clip);
+            }
+            ComposerInputKind::MotionSpeed if composer.pending_seed_motion => {
+                seed(&mut ed, &composer.motion_speed);
+            }
+            ComposerInputKind::TransFrom if composer.pending_seed_transition => {
+                seed(&mut ed, &composer.trans_from);
+            }
+            ComposerInputKind::TransTo if composer.pending_seed_transition => {
+                seed(&mut ed, &composer.trans_to);
+            }
+            ComposerInputKind::TransClip if composer.pending_seed_transition => {
+                seed(&mut ed, &composer.trans_clip);
+            }
+            ComposerInputKind::TransEntryFade if composer.pending_seed_transition => {
+                seed(&mut ed, &composer.trans_entry_fade);
+            }
+            ComposerInputKind::TransExitFade if composer.pending_seed_transition => {
+                seed(&mut ed, &composer.trans_exit_fade);
+            }
+            ComposerInputKind::VideoPoseName if composer.pending_seed_video_pose => {
+                seed(&mut ed, &composer.video_pose_name);
+            }
+            ComposerInputKind::VideoPoseClip if composer.pending_seed_video_pose => {
+                seed(&mut ed, &composer.video_pose_clip);
+            }
+            ComposerInputKind::VideoPoseMotion if composer.pending_seed_video_pose => {
+                seed(&mut ed, &composer.video_pose_motion);
+            }
+            ComposerInputKind::GltfModelPath if composer.pending_seed_gltf_model => {
+                seed(&mut ed, &composer.gltf_model_input);
+            }
+            ComposerInputKind::GltfCamDist if composer.pending_seed_gltf_cam => {
+                seed(&mut ed, &composer.gltf_cam_dist);
+            }
+            ComposerInputKind::GltfCamFov if composer.pending_seed_gltf_cam => {
+                seed(&mut ed, &composer.gltf_cam_fov);
+            }
+            ComposerInputKind::GltfCamLookX if composer.pending_seed_gltf_cam => {
+                seed(&mut ed, &composer.gltf_cam_look_x);
+            }
+            ComposerInputKind::GltfCamLookY if composer.pending_seed_gltf_cam => {
+                seed(&mut ed, &composer.gltf_cam_look_y);
+            }
+            ComposerInputKind::GltfCamLookZ if composer.pending_seed_gltf_cam => {
+                seed(&mut ed, &composer.gltf_cam_look_z);
+            }
+            ComposerInputKind::GltfCamOffX if composer.pending_seed_gltf_cam => {
+                seed(&mut ed, &composer.gltf_cam_off_x);
+            }
+            ComposerInputKind::GltfCamOffY if composer.pending_seed_gltf_cam => {
+                seed(&mut ed, &composer.gltf_cam_off_y);
+            }
+            ComposerInputKind::GltfCamResW if composer.pending_seed_gltf_cam => {
+                seed(&mut ed, &composer.gltf_cam_res_w);
+            }
+            ComposerInputKind::GltfCamResH if composer.pending_seed_gltf_cam => {
+                seed(&mut ed, &composer.gltf_cam_res_h);
+            }
+            ComposerInputKind::GltfCamLight if composer.pending_seed_gltf_cam => {
+                seed(&mut ed, &composer.gltf_cam_light);
+            }
+            ComposerInputKind::GltfPoseName if composer.pending_seed_gltf_pose => {
+                seed(&mut ed, &composer.gltf_new_pose_name);
+            }
             _ => {}
         }
     }
@@ -2623,6 +4784,13 @@ fn seed_composer_inputs(
     composer.pending_seed_part = false;
     composer.pending_seed_expr = false;
     composer.pending_seed_expr_rename = false;
+    composer.pending_seed_fade = false;
+    composer.pending_seed_motion = false;
+    composer.pending_seed_transition = false;
+    composer.pending_seed_video_pose = false;
+    composer.pending_seed_gltf_model = false;
+    composer.pending_seed_gltf_cam = false;
+    composer.pending_seed_gltf_pose = false;
 }
 
 #[derive(SystemParam)]
@@ -2640,34 +4808,17 @@ struct ComposerUiQueries<'w, 's> {
         &'static mut Node,
         (With<CharLayersScrollArea>, Without<ComposerConditionalSection>),
     >,
-    right_tabs: Query<
+    tabs_visual: Query<
         'w,
         's,
         (
-            &'static CharRightModeTab,
+            &'static ComposerTabVisual,
             &'static mut BackgroundColor,
             &'static mut BorderColor,
         ),
-        Without<CharComposerTabBtn>,
-    >,
-    sub_tabs: Query<
-        'w,
-        's,
-        (
-            &'static CharComposerTabBtn,
-            &'static mut BackgroundColor,
-            &'static mut BorderColor,
-        ),
-        Without<CharRightModeTab>,
     >,
     labels: Query<'w, 's, (&'static ComposerDynamicLabel, &'static mut Text)>,
-    slots_list: Query<'w, 's, Entity, With<CharSlotsList>>,
-    tex_quick: Query<'w, 's, Entity, With<CharPartTexQuickList>>,
-    part_slot_list: Query<'w, 's, Entity, With<CharPartSlotList>>,
-    parts_slot_filter: Query<'w, 's, Entity, With<CharPartsSlotFilterList>>,
-    parts_list: Query<'w, 's, Entity, With<CharPartsList>>,
-    exprs_list: Query<'w, 's, Entity, With<CharExprsList>>,
-    expr_detail: Query<'w, 's, Entity, With<CharExprDetailBody>>,
+    containers: Query<'w, 's, (Entity, &'static ComposerDynamicContainer)>,
 }
 
 fn rebuild_character_composer_ui(
@@ -2684,6 +4835,14 @@ fn rebuild_character_composer_ui(
     redraw.write(RequestRedraw);
 
     let in_composer = composer.right_mode == CharRightMode::Composer;
+    let active_kind = composer
+        .doc
+        .as_ref()
+        .map(|d| d.kind)
+        .unwrap_or(ActorKind::Layered2d);
+    if active_kind == ActorKind::Video && composer.composer_tab == CharComposerTab::Parts {
+        composer.composer_tab = CharComposerTab::Motions;
+    }
     let has_editing_part = composer
         .editing_part_id
         .as_deref()
@@ -2707,10 +4866,31 @@ fn rebuild_character_composer_ui(
         let show = match section {
             ComposerConditionalSection::NewBar => composer.new_char_open,
             ComposerConditionalSection::ComposerRoot => in_composer,
-            ComposerConditionalSection::PartsPane => composer.composer_tab == CharComposerTab::Parts,
-            ComposerConditionalSection::ExprsPane => {
-                composer.composer_tab == CharComposerTab::Expressions
+            ComposerConditionalSection::Tab1Btn => active_kind != ActorKind::Video,
+            ComposerConditionalSection::PartsPane => {
+                active_kind == ActorKind::Layered2d
+                    && composer.composer_tab == CharComposerTab::Parts
             }
+            ComposerConditionalSection::ExprsPane => {
+                active_kind == ActorKind::Layered2d
+                    && composer.composer_tab == CharComposerTab::Expressions
+            }
+            ComposerConditionalSection::GltfModelPane => {
+                active_kind == ActorKind::Gltf && composer.composer_tab == CharComposerTab::Parts
+            }
+            ComposerConditionalSection::GltfPosesPane => {
+                active_kind == ActorKind::Gltf
+                    && composer.composer_tab == CharComposerTab::Expressions
+            }
+            ComposerConditionalSection::VideoPosesPane => {
+                active_kind == ActorKind::Video
+                    && composer.composer_tab == CharComposerTab::Expressions
+            }
+            ComposerConditionalSection::MotionsPane => {
+                composer.composer_tab == CharComposerTab::Motions
+            }
+            ComposerConditionalSection::VideoMotionImportRow
+            | ComposerConditionalSection::VideoTransImportRow => active_kind == ActorKind::Video,
             ComposerConditionalSection::PartTexQuickRow => {
                 composer.part_source_mode == PartSourceMode::Texture
             }
@@ -2724,8 +4904,15 @@ fn rebuild_character_composer_ui(
         node.display = if show { Display::Flex } else { Display::None };
     }
 
-    for (tab, mut bg, mut border) in &mut ui.right_tabs {
-        let active = tab.0 == composer.right_mode;
+    for (&visual, mut bg, mut border) in &mut ui.tabs_visual {
+        let (active, inactive_border) = match visual {
+            ComposerTabVisual::RightMode(m) => (m == composer.right_mode, Color::NONE),
+            ComposerTabVisual::ComposerTab(t) => (t == composer.composer_tab, colors::PANEL_BORDER),
+            ComposerTabVisual::ActorMode(k) => (k == active_kind, colors::PANEL_BORDER),
+            ComposerTabVisual::NewCharKind(k) => {
+                (k == composer.new_char_kind, colors::PANEL_BORDER)
+            }
+        };
         bg.0 = if active {
             colors::TAB_ACTIVE_BG
         } else {
@@ -2734,20 +4921,7 @@ fn rebuild_character_composer_ui(
         *border = BorderColor::all(if active {
             colors::TAB_ACTIVE_BORDER
         } else {
-            Color::NONE
-        });
-    }
-    for (tab, mut bg, mut border) in &mut ui.sub_tabs {
-        let active = tab.0 == composer.composer_tab;
-        bg.0 = if active {
-            colors::TAB_ACTIVE_BG
-        } else {
-            Color::NONE
-        };
-        *border = BorderColor::all(if active {
-            colors::TAB_ACTIVE_BORDER
-        } else {
-            colors::PANEL_BORDER
+            inactive_border
         });
     }
 
@@ -2774,6 +4948,41 @@ fn rebuild_character_composer_ui(
                 None => "Cov: Default".to_string(),
                 Some(cov) => format!("Cov: {}", cov.label()),
             },
+            ComposerDynamicLabel::Tab1Label => match active_kind {
+                ActorKind::Gltf => "Model & Cam".to_string(),
+                ActorKind::Layered2d | ActorKind::Video => "Slots & Parts".to_string(),
+            },
+            ComposerDynamicLabel::Tab2Label => match active_kind {
+                ActorKind::Layered2d => "Expressions".to_string(),
+                ActorKind::Video => "Poses".to_string(),
+                ActorKind::Gltf => "Morph Poses".to_string(),
+            },
+            ComposerDynamicLabel::MotionLooped => {
+                if composer.motion_looped {
+                    "Loop: On".to_string()
+                } else {
+                    "Loop: Off".to_string()
+                }
+            }
+            ComposerDynamicLabel::MotionLayout => match composer.motion_layout.as_deref() {
+                Some("vertical") => "Matte: Vert".to_string(),
+                Some("horizontal") => "Matte: Horiz".to_string(),
+                _ => "Matte: Auto".to_string(),
+            },
+            ComposerDynamicLabel::GltfInspectStatus => {
+                if let Some(ref sum) = composer.gltf_summary {
+                    format!(
+                        "{} clips · {} morphs · {} nodes",
+                        sum.animation_clips.len(),
+                        sum.morph_target_names.len(),
+                        sum.mesh_nodes.len()
+                    )
+                } else if let Some(ref err) = composer.gltf_summary_error {
+                    format!("Inspect error: {err}")
+                } else {
+                    "Import or pick a .glb/.gltf model.".to_string()
+                }
+            }
         };
     }
 
@@ -2781,24 +4990,21 @@ fn rebuild_character_composer_ui(
         return;
     }
 
-    for ent in ui
-        .slots_list
-        .iter()
-        .chain(ui.tex_quick.iter())
-        .chain(ui.part_slot_list.iter())
-        .chain(ui.parts_slot_filter.iter())
-        .chain(ui.parts_list.iter())
-        .chain(ui.exprs_list.iter())
-        .chain(ui.expr_detail.iter())
-    {
+    let container_of = |target: ComposerDynamicContainer| -> Option<Entity> {
+        ui.containers
+            .iter()
+            .find_map(|(e, &k)| (k == target).then_some(e))
+    };
+
+    for (ent, _) in &ui.containers {
         commands.entity(ent).despawn_children();
     }
 
     let Some(doc) = composer.doc.as_ref() else {
-        if let Ok(parts_ent) = ui.parts_list.single() {
+        if let Some(parts_ent) = container_of(ComposerDynamicContainer::PartsList) {
             let msg = commands
                 .spawn_scene(bsn! {
-                    Text("Select or create a character to compose parts & expressions.")
+                    Text("Select or create a character to compose parts, poses, and motions.")
                     TextFont {
                         font: FontSourceTemplate::Handle(fonts::REGULAR),
                         font_size: FontSize::Px(11.0),
@@ -2812,7 +5018,7 @@ fn rebuild_character_composer_ui(
     };
 
     // 1. Slots chips
-    if let Ok(slots_ent) = ui.slots_list.single() {
+    if let Some(slots_ent) = container_of(ComposerDynamicContainer::SlotsList) {
         for slot in &doc.slots {
             let label = slot.clone();
             let remove_id = slot.clone();
@@ -2854,7 +5060,7 @@ fn rebuild_character_composer_ui(
 
     // 2. Quick texture picker chips (top-K borrowed matches via AssetCatalogIndex, zero full clone)
     if composer.part_source_mode == PartSourceMode::Texture
-        && let Ok(tex_ent) = ui.tex_quick.single()
+        && let Some(tex_ent) = container_of(ComposerDynamicContainer::PartTexQuickList)
     {
         for tex_id in project
             .assets
@@ -2891,7 +5097,7 @@ fn rebuild_character_composer_ui(
     }
 
     // 3. Part slot selector pills (None + declared slots)
-    if let Ok(slot_pick_ent) = ui.part_slot_list.single() {
+    if let Some(slot_pick_ent) = container_of(ComposerDynamicContainer::PartSlotList) {
         let none_active = composer.part_slot.trim().is_empty();
         let none_chip = commands
             .spawn_scene(bsn! {
@@ -2950,7 +5156,7 @@ fn rebuild_character_composer_ui(
     }
 
     // 4. Parts slot filter pills + filtered/capped parts list
-    if let Ok(filter_ent) = ui.parts_slot_filter.single() {
+    if let Some(filter_ent) = container_of(ComposerDynamicContainer::PartsSlotFilterList) {
         let all_active = composer.parts_slot_filter.is_none();
         let all_chip = commands
             .spawn_scene(bsn! {
@@ -3007,7 +5213,7 @@ fn rebuild_character_composer_ui(
         }
     }
 
-    if let Ok(parts_ent) = ui.parts_list.single() {
+    if let Some(parts_ent) = container_of(ComposerDynamicContainer::PartsList) {
         let needle = composer.parts_search.trim().to_ascii_lowercase();
         let matching_parts: Vec<(&String, &CharacterPartDoc)> = doc
             .parts
@@ -3181,7 +5387,7 @@ fn rebuild_character_composer_ui(
     }
 
     // 5. Expressions list chips (filtered + capped at 48, selected expression prioritized)
-    if let Ok(exprs_ent) = ui.exprs_list.single() {
+    if let Some(exprs_ent) = container_of(ComposerDynamicContainer::ExprsList) {
         let needle = composer.exprs_search.trim().to_ascii_lowercase();
         let matching: Vec<&String> = doc
             .expressions
@@ -3260,7 +5466,7 @@ fn rebuild_character_composer_ui(
     }
 
     // 6. Selected expression detail editor (Basis + Default + Slot Clear + Parts + Sub-Expressions)
-    if let Ok(detail_ent) = ui.expr_detail.single()
+    if let Some(detail_ent) = container_of(ComposerDynamicContainer::ExprDetailBody)
         && let Some(sel_name) = composer.selected_expr.as_deref()
         && let Some(expr) = doc.expressions.get(sel_name)
     {
@@ -3737,6 +5943,911 @@ fn rebuild_character_composer_ui(
                     .id();
                 commands.entity(detail_ent).add_child(hint);
             }
+        }
+    }
+
+    // 7. 3D glTF Model Quick-Picks & Morph/Node Poses UI
+    if doc.kind == ActorKind::Gltf {
+        rebuild_gltf_composer_ui(
+            &mut commands,
+            &project,
+            &composer,
+            doc,
+            container_of(ComposerDynamicContainer::GltfModelQuickList),
+            container_of(ComposerDynamicContainer::GltfPosesList),
+            container_of(ComposerDynamicContainer::GltfPoseDetailBody),
+        );
+    }
+
+    // 8. Video Poses UI
+    if doc.kind == ActorKind::Video {
+        rebuild_video_poses_composer_ui(
+            &mut commands,
+            &project,
+            &composer,
+            doc,
+            container_of(ComposerDynamicContainer::VideoPoseClipQuickList),
+            container_of(ComposerDynamicContainer::VideoPosesList),
+        );
+    }
+
+    // 9. Motions & Transitions UI (shared across Layered2d, Video, and 3D glTF)
+    rebuild_motions_composer_ui(
+        &mut commands,
+        &project,
+        &composer,
+        doc,
+        container_of(ComposerDynamicContainer::MotionsClipQuickList),
+        container_of(ComposerDynamicContainer::MotionsList),
+        container_of(ComposerDynamicContainer::TransFromQuickList),
+        container_of(ComposerDynamicContainer::TransToQuickList),
+        container_of(ComposerDynamicContainer::TransClipQuickList),
+        container_of(ComposerDynamicContainer::TransitionsList),
+    );
+}
+
+fn rebuild_gltf_composer_ui(
+    commands: &mut Commands,
+    project: &EditorProject,
+    composer: &CharacterComposerState,
+    doc: &CharacterDocument,
+    model_quick_ent: Option<Entity>,
+    poses_list_ent: Option<Entity>,
+    pose_detail_ent: Option<Entity>,
+) {
+    if let Some(ent) = model_quick_ent {
+        for model_rel in list_project_gltf_models(&project.root).into_iter().take(12) {
+            let active = doc.gltf.model == model_rel;
+            let label = model_rel.clone();
+            let chip = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(5), px(2)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    PickGltfModelAction({model_rel})
+                    BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
+                    BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_pick_gltf_model_press)
+                    Children [
+                        Text({label})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(9.5),
+                        }
+                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(ent).add_child(chip);
+        }
+    }
+
+    if let Some(ent) = poses_list_ent {
+        for pose_name in doc.gltf.poses.keys().take(MAX_VISIBLE_COMPOSER_CHIPS) {
+            let selected = composer.gltf_selected_pose.as_deref() == Some(pose_name.as_str());
+            let in_basis = doc.basis.iter().any(|b| b == pose_name);
+            let is_default = doc.default_expression.as_deref() == Some(pose_name.as_str());
+            let label = match (in_basis, is_default) {
+                (true, true) => format!("★◆ {pose_name}"),
+                (true, false) => format!("★ {pose_name}"),
+                (false, true) => format!("◆ {pose_name}"),
+                (false, false) => pose_name.clone(),
+            };
+            let sel_id = pose_name.clone();
+            let del_id = pose_name.clone();
+            let chip = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                        padding: UiRect::axes(px(7), px(3)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    SelectGltfPoseAction({sel_id})
+                    BackgroundColor({if selected { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG.with_alpha(0.5) }})
+                    BorderColor::all(if selected { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_select_gltf_pose_press)
+                    Children [
+                        Text({label})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(10.5),
+                        }
+                        TextColor({if selected { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                        Pickable::IGNORE
+                        --
+                        Node { padding: UiRect::horizontal(px(2)) }
+                        DeleteGltfPoseAction({del_id})
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_delete_gltf_pose_press)
+                        Children [
+                            @{icons::icon(Icon::X, 10.0, colors::TEXT_MUTED)}
+                        ]
+                    ]
+                })
+                .id();
+            commands.entity(ent).add_child(chip);
+        }
+    }
+
+    if let Some(detail_ent) = pose_detail_ent
+        && let Some(sel_pose_name) = composer.gltf_selected_pose.as_deref()
+        && let Some(pose) = doc.gltf.poses.get(sel_pose_name)
+    {
+        let in_basis = doc.basis.iter().any(|b| b == sel_pose_name);
+        let is_default = doc.default_expression.as_deref() == Some(sel_pose_name);
+        let header = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: px(4),
+                    row_gap: px(4),
+                    padding: UiRect::axes(px(8), px(6)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(5)),
+                }
+                BackgroundColor({colors::TOOLBAR_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                Children [
+                    Text({format!("3D Pose: {sel_pose_name}")})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    --
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        column_gap: px(4),
+                    }
+                    Children [
+                        Node {
+                            padding: UiRect::axes(px(6), px(2)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        ToggleExprBasisAction({sel_pose_name.to_string()})
+                        BackgroundColor({if in_basis { colors::TAB_ACTIVE_BG } else { Color::NONE }})
+                        BorderColor::all(if in_basis { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_toggle_expr_basis_press)
+                        Children [
+                            Text({if in_basis { "★ Basis" } else { "Set Basis" }})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(9.5),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                            Pickable::IGNORE
+                        ]
+                        --
+                        Node {
+                            padding: UiRect::axes(px(6), px(2)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        ToggleExprDefaultAction({sel_pose_name.to_string()})
+                        BackgroundColor({if is_default { colors::TAB_ACTIVE_BG } else { Color::NONE }})
+                        BorderColor::all(if is_default { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_toggle_expr_default_press)
+                        Children [
+                            Text({if is_default { "◆ Default" } else { "Set Default" }})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(9.5),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                            Pickable::IGNORE
+                        ]
+                    ]
+                ]
+            })
+            .id();
+        commands.entity(detail_ent).add_child(header);
+
+        // Morph Targets list (active morphs pinned first, then discovered model morphs)
+        let mut morph_names: Vec<String> = pose.morphs.keys().cloned().collect();
+        if let Some(ref sum) = composer.gltf_summary {
+            for name in &sum.morph_target_names {
+                if !morph_names.iter().any(|m| m == name) {
+                    morph_names.push(name.clone());
+                }
+            }
+        }
+        let needle = composer.gltf_morph_search.trim().to_ascii_lowercase();
+        let filtered_morphs: Vec<String> = morph_names
+            .into_iter()
+            .filter(|m| needle.is_empty() || m.to_ascii_lowercase().contains(&needle))
+            .collect();
+
+        let morph_hdr = commands
+            .spawn_scene(bsn! {
+                Text({format!("MORPH TARGETS ({} active / {} shown)", pose.morphs.len(), filtered_morphs.len())})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(10.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+            })
+            .id();
+        commands.entity(detail_ent).add_child(morph_hdr);
+
+        if filtered_morphs.is_empty() {
+            let note = commands
+                .spawn_scene(bsn! {
+                    Text("No morph targets discovered. Select a .glb/.gltf model in Model & Cam tab.")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                })
+                .id();
+            commands.entity(detail_ent).add_child(note);
+        } else {
+            let weights: &[(f32, &str)] = &[
+                (0.0, "0"),
+                (0.25, ".25"),
+                (0.5, ".5"),
+                (0.75, ".75"),
+                (1.0, "1"),
+            ];
+            for morph in filtered_morphs.iter().take(MAX_VISIBLE_COMPOSER_CHIPS) {
+                let current_w = pose.morphs.get(morph).copied().unwrap_or(0.0);
+                let active_row = current_w > 0.001;
+                let row = commands
+                    .spawn(Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        column_gap: px(4),
+                        padding: UiRect::axes(px(6), px(3)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                        ..default()
+                    })
+                    .insert((
+                        BackgroundColor(if active_row {
+                            colors::TAB_ACTIVE_BG.with_alpha(0.35)
+                        } else {
+                            colors::GRAPH_PORT_BG.with_alpha(0.35)
+                        }),
+                        BorderColor::all(if active_row {
+                            colors::TAB_ACTIVE_BORDER
+                        } else {
+                            colors::PANEL_BORDER
+                        }),
+                    ))
+                    .id();
+                let name_ent = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            flex_grow: 1.0,
+                            min_width: px(0),
+                            overflow: Overflow::clip(),
+                        }
+                        Children [
+                            Text({format!("{morph} ({current_w:.2})")})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(9.5),
+                            }
+                            TextColor({if active_row { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                            TextLayout { linebreak: LineBreak::NoWrap }
+                        ]
+                    })
+                    .id();
+                commands.entity(row).add_child(name_ent);
+
+                let btns = commands
+                    .spawn(Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        column_gap: px(2),
+                        flex_shrink: 0.0,
+                        ..default()
+                    })
+                    .id();
+                for &(w, lbl) in weights {
+                    let is_sel = (current_w - w).abs() < 0.06;
+                    let btn = commands
+                        .spawn_scene(bsn! {
+                            Node {
+                                padding: UiRect::axes(px(4), px(1)),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(3)),
+                            }
+                            SetGltfMorphWeightAction {
+                                pose: {sel_pose_name.to_string()},
+                                morph: {morph.clone()},
+                                weight: w,
+                            }
+                            BackgroundColor({if is_sel { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
+                            BorderColor::all(if is_sel { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                            EntityCursor::System(SystemCursorIcon::Pointer)
+                            on(on_set_gltf_morph_weight_press)
+                            Children [
+                                Text(lbl)
+                                TextFont {
+                                    font: FontSourceTemplate::Handle(fonts::MONO),
+                                    font_size: FontSize::Px(9.0),
+                                }
+                                TextColor({if is_sel { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                                Pickable::IGNORE
+                            ]
+                        })
+                        .id();
+                    commands.entity(btns).add_child(btn);
+                }
+                commands.entity(row).add_child(btns);
+                commands.entity(detail_ent).add_child(row);
+            }
+            if filtered_morphs.len() > MAX_VISIBLE_COMPOSER_CHIPS {
+                let extra = filtered_morphs.len() - MAX_VISIBLE_COMPOSER_CHIPS;
+                let hint = commands
+                    .spawn_scene(bsn! {
+                        Text({format!("+{extra} more morphs — search above to narrow")})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(9.5),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                    })
+                    .id();
+                commands.entity(detail_ent).add_child(hint);
+            }
+        }
+
+        // Mesh Node visibility toggles
+        let mut node_names: Vec<String> = Vec::new();
+        for n in pose.hide_nodes.iter().chain(pose.show_nodes.iter()) {
+            if !node_names.iter().any(|x| x == n) {
+                node_names.push(n.clone());
+            }
+        }
+        if let Some(ref sum) = composer.gltf_summary {
+            for n in &sum.mesh_nodes {
+                if !node_names.iter().any(|x| x == n) {
+                    node_names.push(n.clone());
+                }
+            }
+        }
+        if !node_names.is_empty() {
+            let node_hdr = commands
+                .spawn_scene(bsn! {
+                    Text({format!("MESH NODES ({} hidden / {} shown)", pose.hide_nodes.len(), pose.show_nodes.len())})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                })
+                .id();
+            commands.entity(detail_ent).add_child(node_hdr);
+
+            let wrap = commands
+                .spawn(Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(4),
+                    row_gap: px(4),
+                    ..default()
+                })
+                .id();
+            for node in node_names.into_iter().take(48) {
+                let is_hidden = pose.hide_nodes.iter().any(|n| n == &node);
+                let is_shown = pose.show_nodes.iter().any(|n| n == &node);
+                let (prefix, next_hide) = if is_hidden {
+                    ("Hide:", false)
+                } else if is_shown {
+                    ("Show:", true)
+                } else {
+                    ("Auto:", true)
+                };
+                let label = format!("{prefix} {node}");
+                let chip = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            padding: UiRect::axes(px(5), px(2)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(3)),
+                        }
+                        ToggleGltfNodeVisibilityAction {
+                            pose: {sel_pose_name.to_string()},
+                            node: {node},
+                            hide: next_hide,
+                        }
+                        BackgroundColor({if is_hidden { colors::ERROR_RED.with_alpha(0.25) } else if is_shown { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
+                        BorderColor::all(if is_hidden { colors::ERROR_RED } else if is_shown { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_toggle_gltf_node_visibility_press)
+                        Children [
+                            Text({label})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(9.5),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(wrap).add_child(chip);
+            }
+            commands.entity(detail_ent).add_child(wrap);
+        }
+    }
+}
+
+fn rebuild_video_poses_composer_ui(
+    commands: &mut Commands,
+    project: &EditorProject,
+    composer: &CharacterComposerState,
+    doc: &CharacterDocument,
+    clip_quick_ent: Option<Entity>,
+    poses_list_ent: Option<Entity>,
+) {
+    if let Some(ent) = clip_quick_ent {
+        for clip in list_project_video_clips(&project.root).into_iter().take(12) {
+            let active = composer.video_pose_clip == clip;
+            let label = clip.clone();
+            let chip = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(5), px(2)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    PickVideoPoseClipAction({clip})
+                    BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
+                    BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_pick_video_pose_clip_press)
+                    Children [
+                        Text({label})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(9.0),
+                        }
+                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(ent).add_child(chip);
+        }
+    }
+
+    if let Some(ent) = poses_list_ent {
+        let hdr = commands
+            .spawn_scene(bsn! {
+                Text({format!("VIDEO POSES ({})", doc.video.poses.len())})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(10.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+            })
+            .id();
+        commands.entity(ent).add_child(hdr);
+
+        for (pose_name, pose) in &doc.video.poses {
+            let del_id = pose_name.clone();
+            let meta = match (&pose.clip, &pose.motion) {
+                (Some(c), Some(m)) => format!("clip: {c} · motion: {m}"),
+                (Some(c), None) => format!("clip: {c}"),
+                (None, Some(m)) => format!("motion: {m}"),
+                (None, None) => "empty pose".to_string(),
+            };
+            let row = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        padding: UiRect::axes(px(7), px(4)),
+                        column_gap: px(4),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.45)})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        Node {
+                            flex_grow: 1.0,
+                            min_width: px(0),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(1),
+                            overflow: Overflow::clip(),
+                        }
+                        Children [
+                            Text({pose_name.clone()})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(10.5),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                            --
+                            Text({meta})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(9.5),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                        ]
+                        --
+                        Node { padding: UiRect::all(px(2)) }
+                        DeleteVideoPoseAction({del_id})
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_delete_video_pose_press)
+                        Children [
+                            @{icons::icon(Icon::Trash2, 11.0, colors::ERROR_RED.with_alpha(0.85))}
+                        ]
+                    ]
+                })
+                .id();
+            commands.entity(ent).add_child(row);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_motions_composer_ui(
+    commands: &mut Commands,
+    project: &EditorProject,
+    composer: &CharacterComposerState,
+    doc: &CharacterDocument,
+    clip_quick_ent: Option<Entity>,
+    motions_list_ent: Option<Entity>,
+    trans_from_ent: Option<Entity>,
+    trans_to_ent: Option<Entity>,
+    trans_clip_ent: Option<Entity>,
+    transitions_list_ent: Option<Entity>,
+) {
+    // Suggested clip chips depend on ActorKind
+    let clip_suggestions: Vec<String> = match doc.kind {
+        ActorKind::Layered2d => vec!["breathe".to_string(), "bob".to_string()],
+        ActorKind::Video => list_project_video_clips(&project.root)
+            .into_iter()
+            .take(12)
+            .collect(),
+        ActorKind::Gltf => composer
+            .gltf_summary
+            .as_ref()
+            .map(|s| s.animation_clips.iter().take(24).cloned().collect())
+            .unwrap_or_default(),
+    };
+
+    if let Some(ent) = clip_quick_ent {
+        for clip in &clip_suggestions {
+            let active = composer.motion_clip == *clip;
+            let label = clip.clone();
+            let chip = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(5), px(2)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    PickMotionClipAction({clip.clone()})
+                    BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
+                    BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_pick_motion_clip_press)
+                    Children [
+                        Text({label})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(9.0),
+                        }
+                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(ent).add_child(chip);
+        }
+    }
+
+    if let Some(ent) = motions_list_ent {
+        let hdr = commands
+            .spawn_scene(bsn! {
+                Text({format!("MOTIONS ({})", doc.motions.len())})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(10.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+            })
+            .id();
+        commands.entity(ent).add_child(hdr);
+
+        for (id, motion) in &doc.motions {
+            let selected = composer.editing_motion_id.as_deref() == Some(id.as_str());
+            let is_default = doc.default_motion.as_deref() == Some(id.as_str());
+            let title = if is_default {
+                format!("★ {id}")
+            } else {
+                id.clone()
+            };
+            let loop_txt = if motion.looped { "loop" } else { "once" };
+            let meta = format!("{} · {} · {:.2}x", motion.clip, loop_txt, motion.speed);
+            let row = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        padding: UiRect::axes(px(7), px(4)),
+                        column_gap: px(4),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    SelectMotionForEditAction({id.clone()})
+                    BackgroundColor({if selected { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG.with_alpha(0.45) }})
+                    BorderColor::all(if selected { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_select_motion_for_edit_press)
+                    Children [
+                        Node {
+                            flex_grow: 1.0,
+                            min_width: px(0),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(1),
+                            overflow: Overflow::clip(),
+                        }
+                        Pickable::IGNORE
+                        Children [
+                            Text({title})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(10.5),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                            --
+                            Text({meta})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(9.5),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                        ]
+                        --
+                        Node {
+                            padding: UiRect::axes(px(5), px(2)),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(3)),
+                        }
+                        ToggleDefaultMotionAction({id.clone()})
+                        BackgroundColor({if is_default { colors::TAB_ACTIVE_BG } else { Color::NONE }})
+                        BorderColor::all(if is_default { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        Tooltip("Set or clear as default_motion")
+                        on(on_toggle_default_motion_press)
+                        Children [
+                            Text({if is_default { "★ Def" } else { "Default" }})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(9.0),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                            Pickable::IGNORE
+                        ]
+                        --
+                        Node { padding: UiRect::all(px(2)) }
+                        DeleteMotionAction({id.clone()})
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_delete_motion_press)
+                        Children [
+                            @{icons::icon(Icon::Trash2, 11.0, colors::ERROR_RED.with_alpha(0.85))}
+                        ]
+                    ]
+                })
+                .id();
+            commands.entity(ent).add_child(row);
+        }
+    }
+
+    // Transition From / To / Clip quick-picks
+    let mut state_options = vec!["*".to_string()];
+    for m_id in doc.motions.keys() {
+        state_options.push(m_id.clone());
+    }
+    if let Some(ent) = trans_from_ent {
+        let lbl = commands.spawn_scene(mini_label("From:")).id();
+        commands.entity(ent).add_child(lbl);
+        for opt in &state_options {
+            let active = composer.trans_from == *opt;
+            let chip = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(5), px(1)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    PickTransFromAction({opt.clone()})
+                    BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
+                    BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_pick_trans_from_press)
+                    Children [
+                        Text({opt.clone()})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(9.0),
+                        }
+                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(ent).add_child(chip);
+        }
+    }
+    if let Some(ent) = trans_to_ent {
+        let lbl = commands.spawn_scene(mini_label("To:")).id();
+        commands.entity(ent).add_child(lbl);
+        for opt in &state_options {
+            let active = composer.trans_to == *opt;
+            let chip = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(5), px(1)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    PickTransToAction({opt.clone()})
+                    BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
+                    BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_pick_trans_to_press)
+                    Children [
+                        Text({opt.clone()})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(9.0),
+                        }
+                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(ent).add_child(chip);
+        }
+    }
+    if let Some(ent) = trans_clip_ent {
+        for clip in &clip_suggestions {
+            let active = composer.trans_clip == *clip;
+            let chip = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(5), px(1)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    PickTransClipAction({clip.clone()})
+                    BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::PANEL_BG }})
+                    BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_pick_trans_clip_press)
+                    Children [
+                        Text({clip.clone()})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(9.0),
+                        }
+                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(ent).add_child(chip);
+        }
+    }
+
+    if let Some(ent) = transitions_list_ent {
+        let hdr = commands
+            .spawn_scene(bsn! {
+                Text({format!("TRANSITION RULES ({})", doc.transitions.len())})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(10.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+            })
+            .id();
+        commands.entity(ent).add_child(hdr);
+
+        for (idx, rule) in doc.transitions.iter().enumerate() {
+            let route = format!("{} -> {}", rule.from, rule.to);
+            let mut fade_parts = Vec::new();
+            if let Some(ms) = rule.entry_fade_ms {
+                fade_parts.push(format!("in:{ms}ms"));
+            }
+            if let Some(ms) = rule.exit_fade_ms {
+                fade_parts.push(format!("out:{ms}ms"));
+            }
+            let meta = if fade_parts.is_empty() {
+                rule.clip.clone()
+            } else {
+                format!("{} ({})", rule.clip, fade_parts.join(", "))
+            };
+            let row = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        padding: UiRect::axes(px(7), px(4)),
+                        column_gap: px(4),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.45)})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        Node {
+                            flex_grow: 1.0,
+                            min_width: px(0),
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(1),
+                            overflow: Overflow::clip(),
+                        }
+                        Children [
+                            Text({route})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(10.5),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                            --
+                            Text({meta})
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::MONO),
+                                font_size: FontSize::Px(9.5),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                        ]
+                        --
+                        Node { padding: UiRect::all(px(2)) }
+                        DeleteTransitionAction(idx)
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_delete_transition_press)
+                        Children [
+                            @{icons::icon(Icon::Trash2, 11.0, colors::ERROR_RED.with_alpha(0.85))}
+                        ]
+                    ]
+                })
+                .id();
+            commands.entity(ent).add_child(row);
         }
     }
 }

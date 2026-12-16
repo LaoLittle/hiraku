@@ -236,5 +236,116 @@ impl ActorMotion {
     }
 }
 
+const fn default_clip_motion_speed() -> f32 {
+    1.0
+}
+
+/// Kind of data-driven actor clip/preset motion requested by `.motion(name)`, `.play(name)`, or `.clearMotion()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ActorClipMotionKind {
+    /// Persistent looping motion state (`.motion(name)`).
+    /// Awaits only the transition/cross-dissolve into the target loop, never blocking forever.
+    #[default]
+    Loop,
+    /// Finite one-shot motion/clip playback (`.play(name)`).
+    /// Awaits completion of the one-shot clip, then settles (returning to `motion` if active).
+    OneShot,
+    /// Fades out / clears any active clip motion without disturbing 2D offset/jitter (`.clearMotion()`).
+    Clear,
+}
+
+/// Persistent snapshot state for an actor's active data-driven motion (`Layered2d`, `Video`, or `Gltf`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActorClipMotionState {
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub character_name: String,
+    /// Active persistent looping motion name set via `.motion(name)` (or character `default_motion`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<String>,
+    /// Active finite one-shot motion name set via `.play(name)` while still playing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_shot: Option<String>,
+    /// Playback elapsed time in seconds within the current motion clip.
+    #[serde(default)]
+    pub elapsed: f32,
+    #[serde(default = "default_clip_motion_speed")]
+    pub speed: f32,
+    #[serde(default)]
+    pub finished: bool,
+    #[serde(skip)]
+    pub(crate) animation_id: Option<crate::script::story::AnimationId>,
+}
+
+impl Default for ActorClipMotionState {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            character_name: String::new(),
+            motion: None,
+            one_shot: None,
+            elapsed: 0.0,
+            speed: 1.0,
+            finished: true,
+            animation_id: None,
+        }
+    }
+}
+
+impl ActorClipMotionState {
+    pub(crate) fn apply_command(
+        &mut self,
+        revision: u64,
+        character_name: String,
+        name: Option<String>,
+        kind: ActorClipMotionKind,
+    ) {
+        self.revision = revision;
+        if !character_name.is_empty() {
+            self.character_name = character_name;
+        }
+        match kind {
+            ActorClipMotionKind::Loop => {
+                self.motion = name;
+                self.one_shot = None;
+                self.elapsed = 0.0;
+                self.finished = false;
+            }
+            ActorClipMotionKind::OneShot => {
+                self.one_shot = name;
+                self.elapsed = 0.0;
+                self.finished = false;
+            }
+            ActorClipMotionKind::Clear => {
+                self.motion = None;
+                self.one_shot = None;
+                self.elapsed = 0.0;
+                self.finished = false;
+            }
+        }
+    }
+
+    pub(crate) fn finish_transition_or_one_shot(&mut self) {
+        if self.one_shot.is_some() {
+            self.one_shot = None;
+            self.elapsed = 0.0;
+        }
+        self.finished = true;
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.motion = None;
+        self.one_shot = None;
+        self.elapsed = 0.0;
+        self.finished = true;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn active_motion(&self) -> Option<&str> {
+        self.one_shot.as_deref().or(self.motion.as_deref())
+    }
+}
+
 #[cfg(test)]
 mod tests ;

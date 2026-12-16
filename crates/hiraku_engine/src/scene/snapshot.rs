@@ -47,6 +47,7 @@ pub(crate) struct SnapshotChanges<'w, 's> {
 pub(crate) fn sync_scene_snapshot(
     mut shared_state: ResMut<SceneSharedState>,
     stage: Res<StageState>,
+    gltf_actors: Option<Res<super::actor_gltf::GltfActorRuntime>>,
     movie_waits: Res<PendingMovieWaits>,
     video_player: Res<VideoPlayer>,
     placements: Query<(&CharacterRoot, &super::character::ActorPlacement, Option<&super::character_composite::CharacterGroup>)>,
@@ -251,6 +252,22 @@ pub(crate) fn sync_scene_snapshot(
         }
         changes.dirty.character_metadata = false;
     }
+    if let Some(gltf_rt) = gltf_actors.as_deref() {
+        for (actor_id, entry) in &gltf_rt.actors {
+            let elapsed = entry.skeletal.primary_elapsed();
+            let current_motion = entry.skeletal.current_motion().map(str::to_owned);
+            if let Some(saved) = snapshot.actor_clip_motions.get_mut(actor_id) {
+                if (saved.elapsed - elapsed).abs() > 0.05 {
+                    saved.elapsed = elapsed;
+                    wrote = true;
+                }
+                if current_motion.is_some() && saved.motion != current_motion && saved.one_shot.is_none() {
+                    saved.motion = current_motion;
+                    wrote = true;
+                }
+            }
+        }
+    }
 
     // Restoring an intro + loop track is a two-phase operation: the snapshot is
     // accepted first and the audio entity is spawned by `reconcile_restored_bgm`
@@ -375,6 +392,7 @@ pub(super) fn restore_scene_snapshot(
         for entity in entities {
             world.despawn(entity);
         }
+        super::actor_dispatch::clear_multi_mode_actors_world(world);
     });
     let mut input_mode = snapshot.input_mode;
     input_mode.clamp_playback();

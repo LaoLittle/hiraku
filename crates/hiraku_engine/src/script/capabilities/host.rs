@@ -91,6 +91,24 @@ impl StoryNativeHost {
             .any(|actor| actor.display_instance == display && actor.motion_revision == revision)
     }
 
+    pub(crate) fn actor_clip_motion_revision(&self, display: &str) -> Option<u64> {
+        self.context
+            .actors
+            .presentations
+            .values()
+            .filter(|actor| actor.display_instance == display)
+            .map(|actor| actor.clip_motion_revision)
+            .max()
+    }
+
+    pub(crate) fn actor_clip_motion_is_current(&self, display: &str, revision: u64) -> bool {
+        self.context
+            .actors
+            .presentations
+            .values()
+            .any(|actor| actor.display_instance == display && actor.clip_motion_revision == revision)
+    }
+
     pub(crate) fn actor_placement_revision(&self, display: &str) -> Option<u64> {
         self.context
             .actors
@@ -511,6 +529,10 @@ pub(crate) fn recorded_operation_kind(kinds: &[(u64, u32)], id: u64) -> Option<u
     (kind != 0).then_some(kind)
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ActorPresentation {
     pub(crate) rotation: f32,
@@ -519,6 +541,8 @@ pub(crate) struct ActorPresentation {
     pub(crate) name: String,
     pub(crate) instance: String,
     pub(crate) motion_revision: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub(crate) clip_motion_revision: u64,
     #[serde(default)]
     pub(crate) placement_revision: u64,
     pub(crate) pending_offset: Option<crate::script::actor_motion::ActorOffset>,
@@ -745,6 +769,58 @@ impl StoryHostContext {
         Ok(())
     }
 
+    pub(crate) fn push_actor_clip_motion(
+        &mut self,
+        handle: u64,
+        kind: crate::script::actor_motion::ActorClipMotionKind,
+        motion: Option<String>,
+        duration: Option<Duration>,
+        easing: Easing,
+    ) -> Result<(), StoryHostError> {
+        let next_revision = self
+            .actors
+            .presentations
+            .values()
+            .map(|actor| actor.clip_motion_revision)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(StoryHostError::InvalidArguments(
+                "actor clip motion revisions exhausted",
+            ))?;
+        let (display, character_name, visible) = {
+            let actor = self.actors.actor_mut(handle)?;
+            (
+                actor.display_instance.clone(),
+                actor.name.clone(),
+                actor.visible,
+            )
+        };
+        for actor in self
+            .actors
+            .presentations
+            .values_mut()
+            .filter(|actor| actor.display_instance == display)
+        {
+            actor.clip_motion_revision = next_revision;
+        }
+        let duration = if visible {
+            duration
+        } else {
+            Some(Duration::ZERO)
+        };
+        self.push_effect(StoryEffect::ActorClipMotion {
+            actor_id: display,
+            character_name,
+            revision: next_revision,
+            motion,
+            kind,
+            duration,
+            easing,
+        });
+        Ok(())
+    }
+
     pub(crate) fn commit_camera(&mut self, handle: u64) -> Result<CameraOperation, NativeError> {
         let pending = self
             .camera
@@ -777,6 +853,7 @@ fn pending_actor(name: &str) -> ActorPresentation {
         instance: name.to_string(),
         display_instance: name.to_string(),
         motion_revision: 0,
+        clip_motion_revision: 0,
         placement_revision: 0,
         pending_offset: None,
         expressions: Vec::new(),
@@ -927,6 +1004,14 @@ impl ActorHostState {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| NativeError::message("actor motion revisions exhausted"))?;
+        let clip_motion_revision = self
+            .presentations
+            .values()
+            .map(|actor| actor.clip_motion_revision)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| NativeError::message("actor clip motion revisions exhausted"))?;
         let placement_revision = self
             .presentations
             .values()
@@ -941,6 +1026,9 @@ impl ActorHostState {
             .filter(|actor| display.is_none_or(|id| actor.display_instance == id))
         {
             actor.motion_revision = revision;
+            if actor.clip_motion_revision != 0 {
+                actor.clip_motion_revision = clip_motion_revision;
+            }
             actor.placement_revision = placement_revision;
             actor.pending_offset = None;
         }

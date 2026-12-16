@@ -81,6 +81,17 @@ pub(crate) enum StoryEffect {
         revision: u64,
         transition: crate::script::actor_motion::ActorOffset,
     },
+    ActorClipMotion {
+        actor_id: String,
+        character_name: String,
+        revision: u64,
+        motion: Option<String>,
+        kind: crate::script::actor_motion::ActorClipMotionKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<Duration>,
+        #[serde(default)]
+        easing: Easing,
+    },
     StartActorJitter {
         actor_id: String,
         spec: crate::script::actor_motion::JitterSpec,

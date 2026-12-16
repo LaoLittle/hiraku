@@ -20,7 +20,11 @@ type AudioPlayer = bevy::audio::AudioPlayer<AudioSource>;
 
 use crate::{audio::{AudioCatalog, PreludeLoopAudio, load_audio_catalog}, character::{CharacterBlendMode, CharacterCatalog, CharacterMaskKind, CharacterPartDefinition, load_character_catalog}, effect::{custom::{CustomScreenEffectMaterial, CustomScreenEffectPlayer}, transition::{RuleTransitionMaterial, RuleTransitionPlayer}}, glossary::{TermCatalog, load_term_catalog}, movie::{MovieCatalog, load_movie_catalog}, render::{camera::{CameraShakeState, CameraState, CameraTweenState, WorldCamera, focus_layer, scene_layer, setup_stage_cameras, start_camera_tween, ui_layer}, character_part::{AlphaMaskMaterial, CharacterPartVisual, MultiplyMaterial}, world_sprite::{WorldSprite, WorldSpriteMaterial, world_sprite_render_components}}, script::story::{AnimationCommand, AudioCommand, CameraCommand, CharacterCommand, CharacterEase, DialogueCommand, ResolvedCharacterKeyframe, RuntimeCommand, ScriptBootstrap, ScriptCommand, ScriptRequestId, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, SettingsCommand, StageCommand, StoryRuntime}, state::{AudioSnapshot, ChoiceOption, DialogueSnapshot, ImageLayerSnapshot, SceneSharedState, SceneSnapshot, SpriteSnapshot, StoredValue, TextEffectSnapshot}, storage::{UserSettings, load_save_data, read_user_settings, write_user_settings}, texture::TextureCatalog, ui::{BarNode, ButtonNode, ContainerNode, OverlayUiState, ScreenImageButtonNode, ScreenImageNode, ScreenLayout, ScreenNode, ScreenSpec, ScreenUiButton, ScreenUiButtonText, ScreenUiImageButton, ScreenUiNode, ScreenUiRoot, ScreenUiScrollable, ScreenUiState, ScreenUiToggle, SpacerNode, StaleScreenRoot, TextNode, UiAnimationPlayer, UiEnabledBinding, UiModels, UiProgressBinding, UiReactiveEnabledBinding, UiReactiveProgressBinding, UiReactiveTextBinding, UiReactiveVisibilityBinding, UiTextBinding, UiVisibilityBinding, color_from_rgba}, vfs::VfsResource};
 
+pub(crate) mod actor_dispatch;
+pub(crate) mod actor_gltf;
+pub(crate) mod actor_layered_motion;
 pub(crate) mod actor_motion;
+pub(crate) mod actor_video;
 mod animation_runtime;
 mod audio_runtime;
 mod character;
@@ -72,6 +76,9 @@ pub(crate) use audio_runtime::{
 pub(crate) use character::apply_character_ease;
 pub(crate) use character::{
     animate_character_motion_effects, poll_pending_character_shows, reconcile_restored_characters,
+};
+use actor_dispatch::{
+    dispatch_clip_motion, show_multi_mode_character, stop_actor_clip_motion,
 };
 use character::{
     hide_character_entities, queue_character_show, source_rect_from_corners, source_rect_to_corners,

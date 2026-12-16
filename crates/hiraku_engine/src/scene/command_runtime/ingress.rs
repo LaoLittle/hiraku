@@ -923,6 +923,9 @@ pub(crate) fn drive_story_runtime(
                         | ScriptCommand::Character(CharacterCommand::Motion {
                             animation_id, ..
                         })
+                        | ScriptCommand::Character(CharacterCommand::ClipMotion {
+                            animation_id, ..
+                        })
                         | ScriptCommand::Character(CharacterCommand::Blur {
                             animation_id, ..
                         })

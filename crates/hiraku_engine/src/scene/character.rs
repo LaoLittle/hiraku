@@ -130,6 +130,71 @@ pub(crate) fn reconcile_restored_characters(
             warn!("restored character `{actor_id}` is not present in the character catalog");
             continue;
         };
+        if character.kind != crate::character::CharacterKind::Layered2d {
+            let scale = snapshots.first().map_or(1.0, |snapshot| snapshot.scale);
+            let position = stage
+                .character_positions
+                .get(&actor_id)
+                .copied()
+                .unwrap_or_else(|| {
+                    snapshots
+                        .first()
+                        .map_or(Vec2::ZERO, |s| Vec2::new(s.x, s.y))
+                });
+            let rotation = stage
+                .character_rotations
+                .get(&actor_id)
+                .copied()
+                .unwrap_or(0.0);
+            let focused = snapshots.iter().any(|snapshot| snapshot.focused);
+            let prefix = match character.kind {
+                crate::character::CharacterKind::Gltf => "__gltf_poses:",
+                crate::character::CharacterKind::Video => "__video_poses:",
+                crate::character::CharacterKind::Layered2d => "",
+            };
+            let expressions = snapshots
+                .iter()
+                .find_map(|s| {
+                    s.path
+                        .starts_with(prefix)
+                        .then(|| super::actor_dispatch::decode_pose_path(prefix, &s.path))
+                })
+                .unwrap_or_default();
+            let restored_exit = shared.0.actor_exits.get(&actor_id).copied();
+            let character_cloned = character.clone();
+            let actor_for_exit = actor_id.clone();
+            super::actor_dispatch::show_multi_mode_character(
+                &mut commands,
+                &mut stage,
+                character_cloned,
+                actor_id,
+                expressions,
+                position,
+                scale,
+                rotation,
+                focused,
+                Some(std::time::Duration::ZERO),
+                None,
+                None,
+                None,
+                None,
+                false,
+                true,
+            );
+            if let Some(exit) = restored_exit {
+                commands.queue(move |world: &mut World| {
+                    if let Some(root) = world
+                        .resource::<StageState>()
+                        .character_roots
+                        .get(&actor_for_exit)
+                        .copied()
+                    {
+                        checkpoint::install_exit(world, root, exit);
+                    }
+                });
+            }
+            continue;
+        }
         let parts = character
             .parts
             .iter()
@@ -167,6 +232,12 @@ pub(crate) fn reconcile_restored_characters(
         let focused = snapshots.iter().any(|snapshot| snapshot.focused);
 
         let restored_exit = shared.0.actor_exits.get(&actor_id).copied();
+        let restored_clip = shared
+            .0
+            .actor_clip_motions
+            .get(&actor_id)
+            .and_then(|m| m.active_motion().map(|name| (m.character_name.clone(), name.to_owned())));
+        let actor_for_motion = actor_id.clone();
         let root = queue_character_show(
             &mut commands,
             &asset_server,
@@ -188,6 +259,22 @@ pub(crate) fn reconcile_restored_characters(
             None,
             false,
         );
+        if let Some((char_name, motion_name)) = restored_clip {
+            commands.queue(move |world: &mut World| {
+                super::actor_dispatch::apply_clip_motion_world(
+                    world,
+                    actor_for_motion,
+                    char_name,
+                    0,
+                    Some(motion_name),
+                    crate::script::actor_motion::ActorClipMotionKind::Loop,
+                    Some(Duration::ZERO),
+                    crate::script::animation::Easing::Linear,
+                    None,
+                    false,
+                );
+            });
+        }
         if let Some(exit) = restored_exit {
             commands.queue(move |world: &mut World| checkpoint::install_exit(world, root, exit));
         }

@@ -236,6 +236,8 @@ pub struct SceneSnapshotData {
     pub actor_depths: BTreeMap<String, f32>,
     pub clips: ClipState,
     pub actor_motions: BTreeMap<String, crate::script::actor_motion::ActorMotion>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub actor_clip_motions: BTreeMap<String, crate::script::actor_motion::ActorClipMotionState>,
     #[serde(default)]
     pub actor_blurs: BTreeMap<String, crate::script::actor_blur::ActorBlur>,
     #[serde(default)]

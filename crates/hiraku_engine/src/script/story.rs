@@ -232,6 +232,24 @@ pub(crate) fn script_command_from_effect(
             transition,
             animation_id: None,
         }),
+        StoryEffect::ActorClipMotion {
+            actor_id,
+            character_name,
+            revision,
+            motion,
+            kind,
+            duration,
+            easing,
+        } => ScriptCommand::Character(CharacterCommand::ClipMotion {
+            actor_id,
+            character_name,
+            revision,
+            motion,
+            kind,
+            duration,
+            easing,
+            animation_id: None,
+        }),
         StoryEffect::SaveSlot(_) | StoryEffect::LoadSlot(_) | StoryEffect::DeleteSlot(_) => {
             return Err("storage mutations require their blocking operation boundary".into());
         }

@@ -26,6 +26,18 @@ extend Actor {
     global fn clip(self, value: String?) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).clip(value) }
     /// Selects a pose or expression variant defined in the character's descriptor.
     global fn pose(self, value: String) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).pose(value) }
+    /// Transitions the actor to a persistent looping motion `name` defined in its character descriptor.
+    ///
+    /// Uses a matching transition clip when configured (unless `.time(0s)` requests an instant cut),
+    /// or cross-dissolves smoothly into the target loop. Calling `.await()` waits only for the
+    /// transition or fade into the loop to finish.
+    global fn motion(self, name: String) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).motion(name) }
+    /// Plays a finite one-shot motion or animation clip `name` on this actor.
+    ///
+    /// Chain `.await()` to wait until the one-shot clip finishes playing.
+    global fn play(self, name: String) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).play(name) }
+    /// Fades out and clears any active looping or one-shot clip motion on this actor.
+    global fn clearMotion(self) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).clearMotion() }
     /// Highlights (`true`), dims (`false`), or resets (`null`) actor focus emphasis.
     global fn focus(self, value: Bool?) -> ActorBuilder { intrinsics.engine.actorBuilder(self.identity, self.name).focus(value) }
     /// Applies a Gaussian blur with the given pixel `radius` (`0.0` disables blur).

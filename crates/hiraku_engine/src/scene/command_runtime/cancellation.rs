@@ -73,6 +73,14 @@ pub(super) fn cancel(world: &mut World, request: ScriptRequestId, effect: StoryE
                 grade.animation_id = None;
             }
         }
+        StoryEffect::ActorClipMotion { actor_id, .. } => {
+            if let Some(clip) = world.resource_mut::<SceneSharedState>().0.actor_clip_motions.get_mut(&actor_id)
+                && clip.animation_id.as_ref() == Some(&id)
+            {
+                clip.finish_transition_or_one_shot();
+                clip.animation_id = None;
+            }
+        }
         StoryEffect::ShowCharacter { .. } => {
             for mut group in world.query::<&mut crate::scene::character_composite::CharacterGroup>().iter_mut(world) {
                 group.cancel_animation(&id);

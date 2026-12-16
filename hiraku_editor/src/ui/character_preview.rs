@@ -60,9 +60,14 @@ use crate::icons::{self, Icon};
 use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
 use crate::model::{
     CommandItem, EditorProject,
-    asset_import::{import_character_bundle, refresh_project_after_import},
+    asset_import::{
+        import_character_bundle, import_character_video_clip, import_gltf_model,
+        refresh_project_after_import,
+    },
+    character_doc::{ActorKind, CharacterDocument},
 };
 use crate::theme::colors;
+use crate::ui::character_composer::{CharacterComposerState, ComposerDialogAction};
 
 const MAX_COMPOSITE_DIM: u32 = 1400;
 const MAX_TEXTURE_LIGHTBOX_DIM: u32 = 1024;
@@ -310,6 +315,7 @@ impl DecodedImageCache {
 pub struct CharacterPreviewState {
     pub selected_character: Option<String>,
     pub selected_poses: Vec<String>,
+    pub selected_motion: Option<String>,
     pub selected_pose_category: String,
     pub roster_search: String,
     pub pose_search: String,
@@ -360,6 +366,7 @@ impl Default for CharacterPreviewState {
         Self {
             selected_character: None,
             selected_poses: Vec::new(),
+            selected_motion: None,
             selected_pose_category: "All".to_string(),
             roster_search: String::new(),
             pose_search: String::new(),
@@ -531,6 +538,9 @@ struct SelectPoseCategoryChip(String);
 
 #[derive(Component, Clone)]
 struct TogglePoseChip(String);
+
+#[derive(Component, Clone)]
+struct SelectMotionChip(String);
 
 #[derive(Component, Clone)]
 struct RemovePoseAtIndex(usize);
@@ -1614,8 +1624,10 @@ fn on_cycle_opt_scale(_: On<Activate>, mut state: ResMut<CharacterPreviewState>)
 
 fn on_import_character_clicked(
     _: On<Activate>,
+    mut composer: ResMut<CharacterComposerState>,
     mut file_dialog: MessageWriter<OpenFileDialogRequest>,
 ) {
+    composer.pending_dialog = None;
     file_dialog.write(OpenFileDialogRequest {
         title: "Import Character (.char.hson or .psd)".to_string(),
         mode: FileDialogMode::OpenFiles,
@@ -1632,11 +1644,74 @@ fn handle_character_preview_file_dialog_results(
     mut results: MessageReader<FileDialogResult>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<CharacterPreviewState>,
+    mut composer: ResMut<CharacterComposerState>,
 ) {
     for res in results.read() {
         if res.purpose != FileDialogPurpose::CharacterPreviewImport {
             continue;
         }
+        let pending = composer.pending_dialog.take();
+        if let Some(action) = pending {
+            let char_slug = composer
+                .doc
+                .as_ref()
+                .map(|d| d.name.clone())
+                .or_else(|| state.selected_character.clone());
+            for file in &res.paths {
+                match action {
+                    ComposerDialogAction::ImportGltfModel => {
+                        match import_gltf_model(&project.root, file, None) {
+                            Ok(report) => {
+                                let rel = report
+                                    .asset_ids
+                                    .first()
+                                    .cloned()
+                                    .or_else(|| report.written_files.first().cloned());
+                                refresh_project_after_import(&mut project, &report);
+                                if let Some(rel_path) = rel {
+                                    composer.apply_imported_gltf_model(
+                                        &mut project,
+                                        &mut state,
+                                        rel_path,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                project.log_error(format!("3D glTF model import failed: {err}"));
+                            }
+                        }
+                    }
+                    ComposerDialogAction::ImportVideoMotionClip
+                    | ComposerDialogAction::ImportTransitionVideoClip => {
+                        match import_character_video_clip(
+                            &project.root,
+                            file,
+                            char_slug.as_deref(),
+                        ) {
+                            Ok(report) => {
+                                let rel = report
+                                    .asset_ids
+                                    .first()
+                                    .cloned()
+                                    .or_else(|| report.written_files.first().cloned());
+                                refresh_project_after_import(&mut project, &report);
+                                if let Some(rel_path) = rel {
+                                    composer.apply_imported_video_clip(
+                                        rel_path,
+                                        action == ComposerDialogAction::ImportTransitionVideoClip,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                project.log_error(format!("Video clip import failed: {err}"));
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         let mut imported_last: Option<String> = None;
         for file in &res.paths {
             let import_res = if file
@@ -1664,6 +1739,7 @@ fn handle_character_preview_file_dialog_results(
         if let Some(id) = imported_last {
             state.selected_character = Some(id);
             state.selected_poses.clear();
+            state.selected_motion = None;
             state.auto_pose_checked_for = None;
             state.selected_pose_category = "All".to_string();
         }
@@ -1682,6 +1758,7 @@ fn on_select_character_press(
         if state.selected_character.as_deref() != Some(chip.0.as_str()) {
             state.selected_character = Some(chip.0.clone());
             state.selected_poses.clear();
+            state.selected_motion = None;
             state.auto_pose_checked_for = None;
             state.selected_pose_category = "All".to_string();
             state.pan = Vec2::ZERO;
@@ -1694,6 +1771,26 @@ fn on_select_character_press(
             state.ui_dirty = true;
             state.render_dirty = true;
         }
+        press.propagate(false);
+    }
+}
+
+fn on_select_motion_press(
+    mut press: On<PointerPress>,
+    chips: Query<&SelectMotionChip>,
+    mut state: ResMut<CharacterPreviewState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(chip) = chips.get(press.event_target()) {
+        if state.selected_motion.as_deref() == Some(chip.0.as_str()) {
+            state.selected_motion = None;
+        } else {
+            state.selected_motion = Some(chip.0.clone());
+        }
+        state.ui_dirty = true;
+        state.render_dirty = true;
         press.propagate(false);
     }
 }
@@ -1913,6 +2010,7 @@ fn consume_preview_requests(
                 state.texture_lightbox_open = false;
                 state.selected_character = Some(character_id.clone());
                 state.selected_poses = poses.clone();
+                state.selected_motion = None;
                 state.auto_pose_checked_for = Some(character_id.clone());
                 state.selected_pose_category = "All".to_string();
                 state.pan = Vec2::ZERO;
@@ -2388,6 +2486,7 @@ fn sync_characters_workspace_ui(
             state.invalidate_catalog();
             state.selected_character = None;
             state.selected_poses.clear();
+            state.selected_motion = None;
             state.selected_texture = None;
             state.texture_lightbox_open = false;
         } else {
@@ -2442,6 +2541,11 @@ fn sync_characters_workspace_ui(
     let mut active_pose_groups: Vec<CharacterPoseGroup> = Vec::new();
     let mut active_layers: Vec<CharacterPreviewLayer> = Vec::new();
     let mut active_display_name: Option<String> = None;
+    let mut active_actor_kind = ActorKind::Layered2d;
+    let mut active_actor_doc: Option<CharacterDocument> = None;
+    let mut active_video_info: Option<hiraku_video::VideoStreamInfo> = None;
+    let mut active_gltf_summary: Option<hiraku_engine::authoring::GltfAssetSummary> = None;
+    let mut active_meta_override: Option<String> = None;
 
     if let Some(char_id) = state.selected_character.clone() {
         let poses = state.selected_poses.clone();
@@ -2450,55 +2554,77 @@ fn sync_characters_workspace_ui(
             .ensure_catalog(&project.root, &project.psd_overlay)
             .cloned();
         match catalog_res {
-            Ok(catalog) => match catalog.compose_character(&char_id, &poses) {
-                Ok(mut spec) => {
-                    // When opening a character with empty `basis` (causing all parts across
-                    // shared slots to stack simultaneously), automatically select its first
-                    // real preset pose once so multi-layer characters render cleanly on click.
-                    if state.selected_poses.is_empty()
-                        && state.auto_pose_checked_for.as_deref() != Some(char_id.as_str())
+            Ok(catalog) => {
+                active_actor_kind = catalog
+                    .character_kind(&char_id)
+                    .map(ActorKind::from_hson_str)
+                    .unwrap_or(ActorKind::Layered2d);
+
+                if active_actor_kind != ActorKind::Layered2d {
+                    active_display_name = project
+                        .assets
+                        .engine_catalog
+                        .characters
+                        .iter()
+                        .find(|c| c.id == char_id)
+                        .map(|c| c.display_name.clone())
+                        .or_else(|| Some(char_id.clone()));
+                    if let Some(rel) = CharacterDocument::find_character_file(&project.root, &char_id)
+                        && let Ok(text) = std::fs::read_to_string(project.root.join(&rel))
+                        && let Ok(doc) = CharacterDocument::parse(&text)
                     {
-                        state.auto_pose_checked_for = Some(char_id.clone());
-                        let unique_slots: std::collections::HashSet<&str> = spec
-                            .layers
-                            .iter()
-                            .filter_map(|l| l.slot_name.as_deref())
-                            .collect();
-                        let has_slot_collision =
-                            !unique_slots.is_empty() && spec.layers.len() > unique_slots.len();
-                        if has_slot_collision || spec.layers.len() > 24 {
-                            let default_pose = spec
-                                .pose_groups
-                                .iter()
-                                .flat_map(|g| g.poses.iter())
-                                .find(|p| p.eq_ignore_ascii_case("default"))
-                                .or_else(|| {
-                                    spec.pose_groups
-                                        .iter()
-                                        .filter(|g| !g.category.eq_ignore_ascii_case("clear"))
-                                        .flat_map(|g| g.poses.iter())
-                                        .find(|p| !p.starts_with("clear/"))
-                                })
-                                .cloned();
-                            if let Some(pose_name) = default_pose
-                                && let Ok(composed) =
-                                    catalog.compose_character(&char_id, std::slice::from_ref(&pose_name))
-                            {
-                                state.selected_poses = vec![pose_name];
-                                spec = composed;
-                            }
+                        let pose_names = doc.public_pose_names();
+                        if !pose_names.is_empty() {
+                            active_pose_groups.push(CharacterPoseGroup {
+                                category: match doc.kind {
+                                    ActorKind::Video => "Video Poses".to_string(),
+                                    ActorKind::Gltf => "3D Poses".to_string(),
+                                    ActorKind::Layered2d => "Poses".to_string(),
+                                },
+                                poses: pose_names,
+                            });
                         }
-                    }
-                    active_pose_groups = spec.pose_groups.clone();
-                    active_layers = spec.layers.clone();
-                    active_display_name = Some(spec.display_name.clone());
-                    if state.render_dirty {
-                        match render_character_preview_image(
-                            &spec,
-                            backdrop,
-                            &mut state.image_cache,
-                        ) {
-                            Ok((img, src_size)) => {
+                        if doc.kind == ActorKind::Video {
+                            let active_clip = resolve_active_video_clip_for_preview(
+                                &doc,
+                                state.selected_motion.as_deref(),
+                                &poses,
+                            );
+                            if let Some(ref clip_rel) = active_clip {
+                                let clip_path = project.root.join(clip_rel);
+                                if let Ok(bytes) = std::fs::read(&clip_path) {
+                                    let ext = clip_path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .unwrap_or("webm");
+                                    active_video_info = hiraku_video::inspect_video_stream(
+                                        std::sync::Arc::new(bytes),
+                                        ext,
+                                    )
+                                    .ok();
+                                }
+                            }
+                            let name = active_display_name.as_deref().unwrap_or(&char_id);
+                            active_meta_override = Some(if let Some(ref info) = active_video_info {
+                                format!(
+                                    "{name} · Video · {}×{} {} · {} motions",
+                                    info.width,
+                                    info.height,
+                                    info.video_codec,
+                                    doc.motions.len()
+                                )
+                            } else {
+                                format!(
+                                    "{name} · Video · {} motions · {} transitions",
+                                    doc.motions.len(),
+                                    doc.transitions.len()
+                                )
+                            });
+                            if state.render_dirty {
+                                let (img, src_size) = render_video_actor_preview_image(
+                                    active_video_info.as_ref(),
+                                    backdrop,
+                                );
                                 let out_size = img.size();
                                 let handle = images.add(img);
                                 if let Some(old) = state.composite_handle.replace(handle) {
@@ -2506,19 +2632,117 @@ fn sync_characters_workspace_ui(
                                 }
                                 state.composite_size = out_size;
                                 state.composite_source_size = src_size;
-                                state.composite_layer_count = spec.layers.len();
+                                state.composite_layer_count = 0;
                                 state.status_message = None;
                             }
-                            Err(err) => {
-                                state.status_message = Some(err);
+                        } else if doc.kind == ActorKind::Gltf {
+                            if !doc.gltf.model.trim().is_empty() {
+                                let model_path = project.root.join(doc.gltf.model.trim());
+                                if let Ok(bytes) = std::fs::read(&model_path) {
+                                    active_gltf_summary =
+                                        hiraku_engine::authoring::inspect_gltf_asset(&bytes).ok();
+                                }
                             }
+                            let name = active_display_name.as_deref().unwrap_or(&char_id);
+                            active_meta_override = Some(format!(
+                                "{name} · 3D glTF · dist={:.2} fov={:.0}° · {}×{}",
+                                doc.gltf.camera.distance,
+                                doc.gltf.camera.fov_deg,
+                                doc.gltf.camera.resolution[0],
+                                doc.gltf.camera.resolution[1]
+                            ));
+                            if state.render_dirty {
+                                let (img, src_size) =
+                                    render_gltf_actor_preview_image(&doc, backdrop);
+                                let out_size = img.size();
+                                let handle = images.add(img);
+                                if let Some(old) = state.composite_handle.replace(handle) {
+                                    images.remove(&old);
+                                }
+                                state.composite_size = out_size;
+                                state.composite_source_size = src_size;
+                                state.composite_layer_count = 0;
+                                state.status_message = None;
+                            }
+                        }
+                        active_actor_doc = Some(doc);
+                    } else {
+                        state.status_message = Some(format!(
+                            "Could not read `.char.hson` descriptor for `{char_id}`."
+                        ));
+                    }
+                } else {
+                    match catalog.compose_character(&char_id, &poses) {
+                        Ok(mut spec) => {
+                            // When opening a character with empty `basis` (causing all parts across
+                            // shared slots to stack simultaneously), automatically select its first
+                            // real preset pose once so multi-layer characters render cleanly on click.
+                            if state.selected_poses.is_empty()
+                                && state.auto_pose_checked_for.as_deref() != Some(char_id.as_str())
+                            {
+                                state.auto_pose_checked_for = Some(char_id.clone());
+                                let unique_slots: std::collections::HashSet<&str> = spec
+                                    .layers
+                                    .iter()
+                                    .filter_map(|l| l.slot_name.as_deref())
+                                    .collect();
+                                let has_slot_collision =
+                                    !unique_slots.is_empty() && spec.layers.len() > unique_slots.len();
+                                if has_slot_collision || spec.layers.len() > 24 {
+                                    let default_pose = spec
+                                        .pose_groups
+                                        .iter()
+                                        .flat_map(|g| g.poses.iter())
+                                        .find(|p| p.eq_ignore_ascii_case("default"))
+                                        .or_else(|| {
+                                            spec.pose_groups
+                                                .iter()
+                                                .filter(|g| !g.category.eq_ignore_ascii_case("clear"))
+                                                .flat_map(|g| g.poses.iter())
+                                                .find(|p| !p.starts_with("clear/"))
+                                        })
+                                        .cloned();
+                                    if let Some(pose_name) = default_pose
+                                        && let Ok(composed) =
+                                            catalog.compose_character(&char_id, std::slice::from_ref(&pose_name))
+                                    {
+                                        state.selected_poses = vec![pose_name];
+                                        spec = composed;
+                                    }
+                                }
+                            }
+                            active_pose_groups = spec.pose_groups.clone();
+                            active_layers = spec.layers.clone();
+                            active_display_name = Some(spec.display_name.clone());
+                            if state.render_dirty {
+                                match render_character_preview_image(
+                                    &spec,
+                                    backdrop,
+                                    &mut state.image_cache,
+                                ) {
+                                    Ok((img, src_size)) => {
+                                        let out_size = img.size();
+                                        let handle = images.add(img);
+                                        if let Some(old) = state.composite_handle.replace(handle) {
+                                            images.remove(&old);
+                                        }
+                                        state.composite_size = out_size;
+                                        state.composite_source_size = src_size;
+                                        state.composite_layer_count = spec.layers.len();
+                                        state.status_message = None;
+                                    }
+                                    Err(err) => {
+                                        state.status_message = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            state.status_message = Some(err);
                         }
                     }
                 }
-                Err(err) => {
-                    state.status_message = Some(err);
-                }
-            },
+            }
             Err(err) => {
                 state.status_message = Some(err);
             }
@@ -2534,10 +2758,11 @@ fn sync_characters_workspace_ui(
     state.current_snippet = match state.selected_character.as_deref() {
         Some(char_id) => {
             let bound_var = find_bound_actor_var_in_project(&project, char_id);
-            format_character_hks_chain(
+            format_character_hks_chain_with_motion(
                 char_id,
                 bound_var.as_deref(),
                 &state.selected_poses,
+                state.selected_motion.as_deref(),
                 state.chain_options,
             )
         }
@@ -2588,6 +2813,8 @@ fn sync_characters_workspace_ui(
     if let Ok(mut meta_txt) = labels.meta.single_mut() {
         meta_txt.0 = if let Some(msg) = state.status_message.as_ref() {
             format!("Error: {}", truncate_chars(msg, 48))
+        } else if let Some(override_meta) = active_meta_override {
+            override_meta
         } else if state.composite_source_size.x > 0 {
             let name = active_display_name
                 .as_deref()
@@ -2617,7 +2844,11 @@ fn sync_characters_workspace_ui(
     }
 
     if let Ok(mut hdr) = labels.layers_hdr.single_mut() {
-        hdr.0 = format!("Resolved Active Layers ({})", active_layers.len());
+        hdr.0 = match active_actor_kind {
+            ActorKind::Layered2d => format!("Resolved Active Layers ({})", active_layers.len()),
+            ActorKind::Video => "Video Actor Summary".to_string(),
+            ActorKind::Gltf => "3D glTF Actor Summary".to_string(),
+        };
     }
 
     if let Ok(mut snippet_txt) = labels.snippet.single_mut() {
@@ -2658,10 +2889,38 @@ fn sync_characters_workspace_ui(
         );
     }
 
-    // Rebuild right pane (Resolved Active Layers Inspector)
+    // Rebuild right pane (Resolved Active Layers / Video / 3D glTF Summary Inspector)
     if let Ok(layers_entity) = q_layers_body.single() {
         commands.entity(layers_entity).despawn_children();
-        rebuild_resolved_layers_ui(&mut commands, layers_entity, &active_layers);
+        match active_actor_kind {
+            ActorKind::Layered2d => {
+                rebuild_resolved_layers_ui(&mut commands, layers_entity, &active_layers);
+            }
+            ActorKind::Video => {
+                if let Some(ref doc) = active_actor_doc {
+                    rebuild_video_actor_summary_ui(
+                        &mut commands,
+                        layers_entity,
+                        doc,
+                        state.selected_motion.as_deref(),
+                        &state.selected_poses,
+                        active_video_info.as_ref(),
+                    );
+                }
+            }
+            ActorKind::Gltf => {
+                if let Some(ref doc) = active_actor_doc {
+                    rebuild_gltf_actor_summary_ui(
+                        &mut commands,
+                        layers_entity,
+                        doc,
+                        &state.selected_poses,
+                        state.selected_motion.as_deref(),
+                        active_gltf_summary.as_ref(),
+                    );
+                }
+            }
+        }
     }
 
     state.ui_dirty = false;
@@ -3049,7 +3308,12 @@ fn rebuild_character_selector_ui(
             } else {
                 format!("{} · {}", entry.display_name, entry.id)
             };
-            let pose_count = format!("{}", entry.poses.len());
+            let actor_kind = ActorKind::from_hson_str(&entry.kind);
+            let pose_count = if actor_kind == ActorKind::Layered2d {
+                format!("{}", entry.poses.len())
+            } else {
+                format!("{} · {}", actor_kind.short_badge(), entry.poses.len())
+            };
             let bg = if selected {
                 colors::ROW_SELECTED_BG
             } else {
@@ -3255,6 +3519,68 @@ fn rebuild_character_selector_ui(
             chip.observe(on_remove_pose_chip_press);
             let chip_id = chip.id();
             commands.entity(stack_wrap).add_child(chip_id);
+        }
+    }
+
+    // 2b. Motions selector strip (when selected character declares motions)
+    let active_motions: Vec<String> = state
+        .selected_character
+        .as_deref()
+        .and_then(|cid| {
+            project
+                .assets
+                .engine_catalog
+                .characters
+                .iter()
+                .find(|c| c.id == cid)
+        })
+        .map(|entry| entry.motions.clone())
+        .unwrap_or_default();
+    if !active_motions.is_empty() {
+        spawn_section_header(
+            commands,
+            body_entity,
+            &format!("MOTIONS ({})", active_motions.len()),
+        );
+        let motion_wrap = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    column_gap: px(4),
+                    row_gap: px(4),
+                }
+            })
+            .id();
+        commands.entity(body_entity).add_child(motion_wrap);
+
+        for motion_id in active_motions.into_iter().take(32) {
+            let active = state.selected_motion.as_deref() == Some(motion_id.as_str());
+            let mut chip = commands.spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(7), px(3)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                Children [
+                    Text({motion_id.clone()})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            });
+            chip.insert(SelectMotionChip(motion_id));
+            chip.observe(on_select_motion_press);
+            let chip_id = chip.id();
+            commands.entity(motion_wrap).add_child(chip_id);
         }
     }
 
@@ -3610,6 +3936,430 @@ fn spawn_section_header(commands: &mut Commands, parent: Entity, title: &str) {
         })
         .id();
     commands.entity(parent).add_child(hdr);
+}
+
+fn spawn_actor_summary_card(
+    commands: &mut Commands,
+    parent: Entity,
+    title: impl Into<String>,
+    badge: impl Into<String>,
+    lines: &[String],
+) {
+    let title = title.into();
+    let badge = badge.into();
+    let card = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::axes(px(8), px(6)),
+                row_gap: px(3),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.65)})
+            BorderColor::all(colors::PANEL_BORDER.with_alpha(0.75))
+            Children [
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: px(6),
+                }
+                Children [
+                    Text({title})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: FontSize::Px(10.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    --
+                    Text({badge})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({colors::CALL_CYAN})
+                ]
+            ]
+        })
+        .id();
+    for line in lines {
+        let row = commands
+            .spawn_scene(bsn! {
+                Text({line.clone()})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(9.5),
+                }
+                TextColor({colors::TEXT_MUTED})
+            })
+            .id();
+        commands.entity(card).add_child(row);
+    }
+    commands.entity(parent).add_child(card);
+}
+
+fn resolve_active_video_clip_for_preview(
+    doc: &CharacterDocument,
+    selected_motion: Option<&str>,
+    selected_poses: &[String],
+) -> Option<String> {
+    if let Some(m_id) = selected_motion
+        && let Some(m) = doc.motions.get(m_id)
+        && !m.clip.trim().is_empty()
+    {
+        return Some(m.clip.clone());
+    }
+    for pose in selected_poses.iter().rev() {
+        if let Some(vp) = doc.video.poses.get(pose) {
+            if let Some(ref clip) = vp.clip
+                && !clip.trim().is_empty()
+            {
+                return Some(clip.clone());
+            }
+            if let Some(ref m_id) = vp.motion
+                && let Some(m) = doc.motions.get(m_id)
+                && !m.clip.trim().is_empty()
+            {
+                return Some(m.clip.clone());
+            }
+        }
+    }
+    if let Some(ref def_m) = doc.default_motion
+        && let Some(m) = doc.motions.get(def_m)
+        && !m.clip.trim().is_empty()
+    {
+        return Some(m.clip.clone());
+    }
+    doc.motions
+        .values()
+        .find(|m| !m.clip.trim().is_empty())
+        .map(|m| m.clip.clone())
+}
+
+fn rebuild_video_actor_summary_ui(
+    commands: &mut Commands,
+    parent: Entity,
+    doc: &CharacterDocument,
+    selected_motion: Option<&str>,
+    selected_poses: &[String],
+    video_info: Option<&hiraku_video::VideoStreamInfo>,
+) {
+    let active_clip = resolve_active_video_clip_for_preview(doc, selected_motion, selected_poses);
+    let mut stream_lines = vec![format!(
+        "clip: {}",
+        active_clip.as_deref().unwrap_or("(none)")
+    )];
+    if let Some(info) = video_info {
+        stream_lines.push(format!(
+            "stream: {}×{} · {} ({})",
+            info.width, info.height, info.video_codec, info.container
+        ));
+        if let Some(ref audio) = info.audio_codec {
+            stream_lines.push(format!("audio: {audio} ({}Hz)", info.sample_rate));
+        }
+    } else if active_clip.is_some() {
+        stream_lines.push("stream: clip file not found on disk yet".to_string());
+    }
+    if let Some(ms) = doc.default_fade_ms {
+        stream_lines.push(format!("default_fade_ms: {ms}ms"));
+    }
+    spawn_actor_summary_card(commands, parent, "Video Actor", "VID", &stream_lines);
+
+    if !doc.motions.is_empty() {
+        let lines: Vec<String> = doc
+            .motions
+            .iter()
+            .map(|(id, m)| {
+                let star = if doc.default_motion.as_deref() == Some(id.as_str()) {
+                    "★ "
+                } else {
+                    ""
+                };
+                format!("{star}{id}: {} ({:.2}x)", m.clip, m.speed)
+            })
+            .collect();
+        spawn_actor_summary_card(
+            commands,
+            parent,
+            "Motions",
+            format!("{}", doc.motions.len()),
+            &lines,
+        );
+    }
+
+    if !doc.transitions.is_empty() {
+        let lines: Vec<String> = doc
+            .transitions
+            .iter()
+            .map(|t| format!("{} -> {} : {}", t.from, t.to, t.clip))
+            .collect();
+        spawn_actor_summary_card(
+            commands,
+            parent,
+            "Transitions",
+            format!("{}", doc.transitions.len()),
+            &lines,
+        );
+    }
+}
+
+fn rebuild_gltf_actor_summary_ui(
+    commands: &mut Commands,
+    parent: Entity,
+    doc: &CharacterDocument,
+    selected_poses: &[String],
+    selected_motion: Option<&str>,
+    summary: Option<&hiraku_engine::authoring::GltfAssetSummary>,
+) {
+    let cam = &doc.gltf.camera;
+    let mut model_lines = vec![
+        format!(
+            "model: {}",
+            if doc.gltf.model.is_empty() {
+                "(none)"
+            } else {
+                &doc.gltf.model
+            }
+        ),
+        format!(
+            "camera: dist={:.2} fov={:.0}° res={}×{}",
+            cam.distance, cam.fov_deg, cam.resolution[0], cam.resolution[1]
+        ),
+        format!(
+            "look_at: [{:.2}, {:.2}, {:.2}] · light={:.2}",
+            cam.look_at[0], cam.look_at[1], cam.look_at[2], cam.light_intensity
+        ),
+    ];
+    if let Some(sum) = summary {
+        model_lines.push(format!(
+            "asset: {} clips · {} morphs · {} nodes",
+            sum.animation_clips.len(),
+            sum.morph_target_names.len(),
+            sum.mesh_nodes.len()
+        ));
+    }
+    spawn_actor_summary_card(commands, parent, "3D glTF Actor", "3D", &model_lines);
+
+    // Active pose morphs & node visibility overrides
+    let mut active_morphs: Vec<String> = Vec::new();
+    let mut active_nodes: Vec<String> = Vec::new();
+    for pose_name in doc.basis.iter().chain(selected_poses.iter()) {
+        if let Some(pose) = doc.gltf.poses.get(pose_name) {
+            for (k, v) in &pose.morphs {
+                active_morphs.push(format!("{k} = {v:.2} ({pose_name})"));
+            }
+            for n in &pose.hide_nodes {
+                active_nodes.push(format!("hide: {n} ({pose_name})"));
+            }
+            for n in &pose.show_nodes {
+                active_nodes.push(format!("show: {n} ({pose_name})"));
+            }
+        }
+    }
+    if !active_morphs.is_empty() || !active_nodes.is_empty() {
+        let mut lines = active_morphs;
+        lines.extend(active_nodes);
+        lines.truncate(24);
+        spawn_actor_summary_card(
+            commands,
+            parent,
+            "Active Pose Overrides",
+            format!("{}", lines.len()),
+            &lines,
+        );
+    }
+
+    if !doc.motions.is_empty() {
+        let lines: Vec<String> = doc
+            .motions
+            .iter()
+            .map(|(id, m)| {
+                let mark = if selected_motion == Some(id.as_str()) {
+                    "▶ "
+                } else if doc.default_motion.as_deref() == Some(id.as_str()) {
+                    "★ "
+                } else {
+                    ""
+                };
+                format!("{mark}{id} -> clip `{}` ({:.2}x)", m.clip, m.speed)
+            })
+            .collect();
+        spawn_actor_summary_card(
+            commands,
+            parent,
+            "Animation Motions",
+            format!("{}", doc.motions.len()),
+            &lines,
+        );
+    }
+}
+
+fn draw_rect_outline(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 4],
+) {
+    let put = |buf: &mut [u8], x: i32, y: i32| {
+        if x >= 0 && y >= 0 && (x as u32) < width && (y as u32) < height {
+            let idx = ((y as u32 * width + x as u32) * 4) as usize;
+            let a = color[3] as f32 / 255.0;
+            let inv = 1.0 - a;
+            buf[idx] = (color[0] as f32 * a + buf[idx] as f32 * inv).round() as u8;
+            buf[idx + 1] = (color[1] as f32 * a + buf[idx + 1] as f32 * inv).round() as u8;
+            buf[idx + 2] = (color[2] as f32 * a + buf[idx + 2] as f32 * inv).round() as u8;
+            buf[idx + 3] = 255;
+        }
+    };
+    for x in x0..=x1 {
+        put(rgba, x, y0);
+        put(rgba, x, y1);
+    }
+    for y in y0..=y1 {
+        put(rgba, x0, y);
+        put(rgba, x1, y);
+    }
+}
+
+fn render_video_actor_preview_image(
+    info: Option<&hiraku_video::VideoStreamInfo>,
+    backdrop: PreviewBackdrop,
+) -> (Image, UVec2) {
+    let src_w = info.map(|i| i.width.max(64)).unwrap_or(512);
+    let src_h = info.map(|i| i.height.max(64)).unwrap_or(720);
+    let scale = (560.0 / src_w.max(src_h) as f32).min(1.0);
+    let out_w = ((src_w as f32 * scale).round() as u32).max(160);
+    let out_h = ((src_h as f32 * scale).round() as u32).max(160);
+    let lut = srgb_to_linear_lut();
+    let accum = vec![[0.0f32; 4]; (out_w * out_h) as usize];
+    let mut rgba = finalize_with_backdrop(&accum, out_w, out_h, backdrop, lut);
+    draw_rect_outline(
+        &mut rgba,
+        out_w,
+        out_h,
+        2,
+        2,
+        out_w as i32 - 3,
+        out_h as i32 - 3,
+        [80, 200, 240, 220],
+    );
+    // Safe-frame inner guide (10% inset)
+    let ix = (out_w as f32 * 0.1) as i32;
+    let iy = (out_h as f32 * 0.1) as i32;
+    draw_rect_outline(
+        &mut rgba,
+        out_w,
+        out_h,
+        ix,
+        iy,
+        out_w as i32 - ix,
+        out_h as i32 - iy,
+        [80, 200, 240, 96],
+    );
+    (
+        make_bevy_ui_image(rgba, UVec2::new(out_w, out_h)),
+        UVec2::new(src_w, src_h),
+    )
+}
+
+fn render_gltf_actor_preview_image(
+    doc: &CharacterDocument,
+    backdrop: PreviewBackdrop,
+) -> (Image, UVec2) {
+    let cam = &doc.gltf.camera;
+    let src_w = cam.resolution[0].clamp(64, 4096);
+    let src_h = cam.resolution[1].clamp(64, 4096);
+    let scale = (560.0 / src_w.max(src_h) as f32).min(1.0);
+    let out_w = ((src_w as f32 * scale).round() as u32).max(180);
+    let out_h = ((src_h as f32 * scale).round() as u32).max(180);
+    let lut = srgb_to_linear_lut();
+    let accum = vec![[0.0f32; 4]; (out_w * out_h) as usize];
+    let mut rgba = finalize_with_backdrop(&accum, out_w, out_h, backdrop, lut);
+
+    // Outer render-target frame
+    draw_rect_outline(
+        &mut rgba,
+        out_w,
+        out_h,
+        2,
+        2,
+        out_w as i32 - 3,
+        out_h as i32 - 3,
+        [120, 175, 255, 220],
+    );
+
+    // Project a reference 1.7m tall humanoid silhouette box using `camera.distance`, `fov_deg`, and `look_at[1]`
+    // so adjusting camera framing in the Composer updates the 3D framing guide live!
+    let half_fov_rad = (cam.fov_deg.clamp(10.0, 110.0) * 0.5).to_radians();
+    let visible_world_h = (2.0 * cam.distance.max(0.25) * half_fov_rad.tan()).max(0.2);
+    let px_per_meter = out_h as f32 / visible_world_h;
+    let center_x = out_w as f32 * 0.5 + cam.offset[0] * 0.25;
+    let y_for_world = |world_y: f32| -> i32 {
+        let dy_m = world_y - cam.look_at[1];
+        (out_h as f32 * 0.5 - dy_m * px_per_meter + cam.offset[1] * 0.25).round() as i32
+    };
+
+    // Floor horizon line (y = 0)
+    let floor_y = y_for_world(0.0);
+    draw_rect_outline(
+        &mut rgba,
+        out_w,
+        out_h,
+        12,
+        floor_y,
+        out_w as i32 - 12,
+        floor_y,
+        [140, 150, 170, 120],
+    );
+
+    // Head-to-toe reference silhouette box (width 0.55m, height 1.65m)
+    let body_half_w = (0.28 * px_per_meter).round() as i32;
+    let head_top = y_for_world(1.65);
+    let feet_bot = y_for_world(0.0);
+    draw_rect_outline(
+        &mut rgba,
+        out_w,
+        out_h,
+        center_x as i32 - body_half_w,
+        head_top,
+        center_x as i32 + body_half_w,
+        feet_bot,
+        [100, 220, 180, 190],
+    );
+
+    // Head region (1.40m .. 1.65m)
+    let head_half_w = (0.12 * px_per_meter).round() as i32;
+    let chin_y = y_for_world(1.40);
+    draw_rect_outline(
+        &mut rgba,
+        out_w,
+        out_h,
+        center_x as i32 - head_half_w,
+        head_top,
+        center_x as i32 + head_half_w,
+        chin_y,
+        [245, 200, 100, 220],
+    );
+
+    // LookAt target crosshair at viewport center
+    let cx = out_w as i32 / 2;
+    let cy = out_h as i32 / 2;
+    draw_rect_outline(&mut rgba, out_w, out_h, cx - 10, cy, cx + 10, cy, [255, 130, 130, 200]);
+    draw_rect_outline(&mut rgba, out_w, out_h, cx, cy - 10, cx, cy + 10, [255, 130, 130, 200]);
+
+    (
+        make_bevy_ui_image(rgba, UVec2::new(out_w, out_h)),
+        UVec2::new(src_w, src_h),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -4256,6 +5006,17 @@ pub fn format_character_hks_chain(
     poses: &[String],
     opts: HksChainOptions,
 ) -> String {
+    format_character_hks_chain_with_motion(character_id, bound_var, poses, None, opts)
+}
+
+/// Generates a full fluent HKS chain with optional `.motion(...)`, `.at(...)`, `.scale(...)`, and `.show()`.
+pub fn format_character_hks_chain_with_motion(
+    character_id: &str,
+    bound_var: Option<&str>,
+    poses: &[String],
+    motion: Option<&str>,
+    opts: HksChainOptions,
+) -> String {
     let mut out = match bound_var {
         Some(var) if !var.is_empty() => var.to_string(),
         _ => format!("char(\"{}\")", escape_hks_string(character_id)),
@@ -4263,13 +5024,21 @@ pub fn format_character_hks_chain(
     for pose in poses {
         out.push_str(&format!(".pose(\"{}\")", escape_hks_string(pose)));
     }
+    if let Some(m) = motion.filter(|m| !m.trim().is_empty()) {
+        out.push_str(&format!(".motion(\"{}\")", escape_hks_string(m)));
+    }
     if let Some(slot) = opts.placement.hks_arg() {
         out.push_str(&format!(".at({slot})"));
     }
     if let Some(scale) = opts.scale.hks_value() {
         out.push_str(&format!(".scale({scale})"));
     }
-    if opts.include_show || (poses.is_empty() && opts.placement == HksPlacementPreset::None && opts.scale == HksScalePreset::None) {
+    if opts.include_show
+        || (poses.is_empty()
+            && motion.is_none()
+            && opts.placement == HksPlacementPreset::None
+            && opts.scale == HksScalePreset::None)
+    {
         out.push_str(".show()");
     }
     out

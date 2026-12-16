@@ -4510,4 +4510,41 @@ seq {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn parses_actor_motion_play_and_stop_motion_fluent_chains() {
+        let src = r#"let hero = char("hero")
+char("hero").pose("smile").motion("idle_breathe").show().time(200ms)
+hero.play("wave").await()
+hero.stopMotion()
+"#;
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none(), "unexpected parse error: {err:?}");
+        assert_eq!(items.len(), 4);
+
+        assert_eq!(items[1].kind, CommandKind::Character);
+        assert!(matches!(
+            &items[1].fields,
+            CommandFields::FluentCall { root_callee, modifiers, .. }
+                if root_callee == "char"
+                    && modifiers.iter().any(|m| m.method == "motion" && m.args == vec!["\"idle_breathe\""])
+        ));
+
+        assert_eq!(items[2].kind, CommandKind::Character);
+        assert!(matches!(
+            &items[2].fields,
+            CommandFields::FluentCall { root_callee, receiver_is_var: true, modifiers, .. }
+                if root_callee == "hero"
+                    && modifiers.iter().any(|m| m.method == "play" && m.args == vec!["\"wave\""])
+                    && modifiers.iter().any(|m| m.method == "await")
+        ));
+
+        assert_eq!(items[3].kind, CommandKind::Character);
+        assert!(matches!(
+            &items[3].fields,
+            CommandFields::FluentCall { root_callee, receiver_is_var: true, modifiers, .. }
+                if root_callee == "hero"
+                    && modifiers.iter().any(|m| m.method == "stopMotion")
+        ));
+    }
 }

@@ -162,12 +162,29 @@ pub struct ProjectAssetEntry {
     pub source_path: String,
 }
 
-/// One engine-resolved character definition with its declared pose/expression names.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One engine-resolved character definition with its actor mode, declared pose/expression names,
+/// declared motion IDs, and optional 3D glTF model virtual path.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectCharacterEntry {
     pub id: String,
     pub display_name: String,
+    pub kind: String,
     pub poses: Vec<String>,
+    pub motions: Vec<String>,
+    pub model_path: Option<String>,
+}
+
+impl Default for ProjectCharacterEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            display_name: String::new(),
+            kind: "layered2d".to_string(),
+            poses: Vec::new(),
+            motions: Vec::new(),
+            model_path: None,
+        }
+    }
 }
 
 /// Read-only asset catalog resolved using the exact same loaders as the runtime.
@@ -214,14 +231,19 @@ pub fn project_asset_catalog_with_overlay(
             out.characters = catalog
                 .characters
                 .into_iter()
-                .map(|(id, def)| ProjectCharacterEntry {
-                    id,
-                    display_name: def.name,
-                    poses: def
-                        .expressions
-                        .into_keys()
-                        .filter(|name| !name.starts_with("__"))
-                        .collect(),
+                .map(|(id, def)| {
+                    let kind = def.kind.as_str().to_string();
+                    let poses = def.public_pose_names();
+                    let motions = def.motions.keys().cloned().collect();
+                    let model_path = def.gltf.as_ref().map(|g| g.model.clone());
+                    ProjectCharacterEntry {
+                        id,
+                        display_name: def.name,
+                        kind,
+                        poses,
+                        motions,
+                        model_path,
+                    }
                 })
                 .collect();
         }
@@ -382,6 +404,42 @@ impl AuthoringPreviewCatalog {
 
     pub fn character_ids(&self) -> Vec<String> {
         self.characters.characters.keys().cloned().collect()
+    }
+
+    /// Return the actor mode (`"layered2d"`, `"video"`, or `"gltf"`) for `character_id`.
+    pub fn character_kind(&self, character_id: &str) -> Result<&'static str, String> {
+        let def = self
+            .characters
+            .characters
+            .get(character_id)
+            .ok_or_else(|| format!("character `{character_id}` is not defined"))?;
+        Ok(def.kind.as_str())
+    }
+
+    /// Return sorted motion IDs declared on `character_id`.
+    pub fn character_motions(&self, character_id: &str) -> Result<Vec<String>, String> {
+        let def = self
+            .characters
+            .characters
+            .get(character_id)
+            .ok_or_else(|| format!("character `{character_id}` is not defined"))?;
+        Ok(def.motions.keys().cloned().collect())
+    }
+
+    /// Return the resolved on-disk `.glb`/`.gltf` model path for a `"gltf"` character (`None` for other modes).
+    pub fn character_model_path(
+        &self,
+        character_id: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        let def = self
+            .characters
+            .characters
+            .get(character_id)
+            .ok_or_else(|| format!("character `{character_id}` is not defined"))?;
+        Ok(def
+            .gltf
+            .as_ref()
+            .map(|g| resolve_virtual_image_path(&self.asset_root, &self.overlay, &g.model)))
     }
 
     /// Resolve a character's grouped public pose categories (presets first, then per-slot overrides).
@@ -619,6 +677,7 @@ pub enum AssetHint {
     Texture,
     Character,
     CharacterPose,
+    CharacterMotion,
     Music,
     Sfx,
     Voice,
@@ -719,6 +778,7 @@ fn infer_asset_hint(callee_or_selector: &str, method: Option<&str>, param_index:
     match (callee_or_selector, method, param_index) {
         (_, Some("dissolve"), 0) | (_, Some("mask"), 0) => AssetHint::Texture,
         (_, Some("pose"), 0) => AssetHint::CharacterPose,
+        ("Actor" | "ActorBuilder", Some("motion" | "play"), 0) => AssetHint::CharacterMotion,
         (_, Some("onExpire"), 0) => AssetHint::Script,
         (_, Some("effect"), 0) | ("Stage", Some("setEffect"), 0) => AssetHint::Effect,
         ("Actor", Some("voice"), 0) | ("playback.playGuide", None, 0) => AssetHint::Voice,
@@ -789,6 +849,12 @@ fn infer_fluent_property_meta(
         ("Actor" | "ActorBuilder", "dissolve") => {
             meta("Dissolve Mask", "Timing", false, Singleton, 64)
         }
+        ("Actor" | "ActorBuilder", "motion") => {
+            meta("Motion", "Motion", true, Singleton, 76)
+        }
+        ("Actor" | "ActorBuilder", "play") => {
+            meta("Play Clip", "Motion", false, Sequential, 78)
+        }
         ("Actor" | "ActorBuilder", "oscillate") => {
             meta("Oscillate", "Motion", false, Sequential, 80)
         }
@@ -798,6 +864,9 @@ fn infer_fluent_property_meta(
         }
         ("Actor" | "ActorBuilder", "stopMotion") => {
             meta("Stop Motion", "Motion", false, Sequential, 86)
+        }
+        ("Actor" | "ActorBuilder", "clearMotion") => {
+            meta("Clear Motion", "Motion", false, Sequential, 88)
         }
 
         // Pictures & video layers (`PictureShowBuilder` / `PictureTransformBuilder` / `PictureHideBuilder`)
@@ -1544,6 +1613,571 @@ pub fn fluent_api_schema() -> FluentApiSchema {
     }
 }
 
+/// Summary of animation clips, morph target (blend shape) names, and mesh-bearing node names
+/// extracted from a `.glb` or `.gltf` asset without GPU or Bevy world initialization.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GltfAssetSummary {
+    pub animation_clips: Vec<String>,
+    pub morph_target_names: Vec<String>,
+    pub mesh_nodes: Vec<String>,
+}
+
+/// Inspects raw `.glb` (glTF 2.0 binary container) or `.gltf` (UTF-8 JSON) bytes on the CPU and
+/// extracts declared animation clip names, morph target names, and mesh-bearing node names.
+pub fn inspect_gltf_asset(bytes: &[u8]) -> Result<GltfAssetSummary, String> {
+    const GLB_MAGIC: &[u8; 4] = b"glTF";
+    const GLB_CHUNK_JSON: u32 = 0x4E4F_534A;
+
+    let json_bytes = if bytes.starts_with(GLB_MAGIC) {
+        if bytes.len() < 20 {
+            return Err("truncated GLB header (expected at least 20 bytes)".to_string());
+        }
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if version != 2 {
+            return Err(format!("unsupported GLB version {version} (expected 2)"));
+        }
+        let total_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        if total_len < 20 || total_len > bytes.len() {
+            return Err(format!(
+                "invalid GLB byte length {total_len} for buffer of {} bytes",
+                bytes.len()
+            ));
+        }
+        let chunk0_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let chunk0_type = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        if chunk0_type != GLB_CHUNK_JSON {
+            return Err("GLB first chunk must be a JSON chunk (0x4E4F534A)".to_string());
+        }
+        let chunk0_end = 20usize
+            .checked_add(chunk0_len)
+            .filter(|&end| end <= total_len)
+            .ok_or_else(|| "GLB JSON chunk exceeds container length".to_string())?;
+        &bytes[20..chunk0_end]
+    } else {
+        bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+    };
+
+    let json_str = std::str::from_utf8(json_bytes)
+        .map_err(|err| format!("glTF JSON is not valid UTF-8: {err}"))?;
+    let root = gltf_json::parse(json_str)?;
+    let Some(root_obj) = root.as_object() else {
+        return Err("glTF JSON root must be an object".to_string());
+    };
+
+    if let Some(version) = root_obj
+        .get("asset")
+        .and_then(gltf_json::JsonVal::as_object)
+        .and_then(|asset| asset.get("version"))
+        .and_then(gltf_json::JsonVal::as_str)
+        && !version.trim().starts_with("2.")
+    {
+        return Err(format!(
+            "unsupported glTF asset version `{version}` (expected 2.x)"
+        ));
+    }
+
+    let mut summary = GltfAssetSummary::default();
+    let push_unique = |list: &mut Vec<String>, candidate: &str| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !list.iter().any(|existing| existing == trimmed) {
+            list.push(trimmed.to_string());
+        }
+    };
+
+    // 1) Animation clips (`animations[*].name`, falling back to `Animation{idx}` when unnamed).
+    if let Some(animations) = root_obj
+        .get("animations")
+        .and_then(gltf_json::JsonVal::as_array)
+    {
+        for (idx, anim) in animations.iter().enumerate() {
+            let Some(anim_obj) = anim.as_object() else {
+                continue;
+            };
+            if let Some(name) = anim_obj
+                .get("name")
+                .and_then(gltf_json::JsonVal::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_unique(&mut summary.animation_clips, name);
+            } else {
+                push_unique(&mut summary.animation_clips, &format!("Animation{idx}"));
+            }
+        }
+    }
+
+    // 2) Morph target names (`meshes[*].extras.targetNames`, `primitives[*].extras.targetNames`,
+    //    `primitives[*].targets[*].name`, and `nodes[*].extras.targetNames`).
+    let meshes = root_obj
+        .get("meshes")
+        .and_then(gltf_json::JsonVal::as_array);
+    if let Some(meshes) = meshes {
+        for mesh in meshes {
+            let Some(mesh_obj) = mesh.as_object() else {
+                continue;
+            };
+            let before_count = summary.morph_target_names.len();
+            if let Some(names) = mesh_obj
+                .get("extras")
+                .and_then(gltf_json::JsonVal::as_object)
+                .and_then(|extras| extras.get("targetNames"))
+                .and_then(gltf_json::JsonVal::as_array)
+            {
+                for item in names {
+                    if let Some(name) = item.as_str() {
+                        push_unique(&mut summary.morph_target_names, name);
+                    }
+                }
+            }
+            let mut max_unnamed_targets = 0usize;
+            if let Some(primitives) = mesh_obj
+                .get("primitives")
+                .and_then(gltf_json::JsonVal::as_array)
+            {
+                for prim in primitives {
+                    let Some(prim_obj) = prim.as_object() else {
+                        continue;
+                    };
+                    if let Some(names) = prim_obj
+                        .get("extras")
+                        .and_then(gltf_json::JsonVal::as_object)
+                        .and_then(|extras| extras.get("targetNames"))
+                        .and_then(gltf_json::JsonVal::as_array)
+                    {
+                        for item in names {
+                            if let Some(name) = item.as_str() {
+                                push_unique(&mut summary.morph_target_names, name);
+                            }
+                        }
+                    }
+                    if let Some(targets) = prim_obj
+                        .get("targets")
+                        .and_then(gltf_json::JsonVal::as_array)
+                    {
+                        max_unnamed_targets = max_unnamed_targets.max(targets.len());
+                        for target in targets {
+                            if let Some(name) = target
+                                .as_object()
+                                .and_then(|t| t.get("name"))
+                                .and_then(gltf_json::JsonVal::as_str)
+                            {
+                                push_unique(&mut summary.morph_target_names, name);
+                            }
+                        }
+                    }
+                }
+            }
+            if summary.morph_target_names.len() == before_count && max_unnamed_targets > 0 {
+                for idx in 0..max_unnamed_targets {
+                    push_unique(&mut summary.morph_target_names, &format!("morph_{idx}"));
+                }
+            }
+        }
+    }
+
+    // 3) Mesh-bearing nodes (`nodes[*]` with integer `"mesh"` index) + node-level `extras.targetNames`.
+    if let Some(nodes) = root_obj.get("nodes").and_then(gltf_json::JsonVal::as_array) {
+        for (node_idx, node) in nodes.iter().enumerate() {
+            let Some(node_obj) = node.as_object() else {
+                continue;
+            };
+            if let Some(names) = node_obj
+                .get("extras")
+                .and_then(gltf_json::JsonVal::as_object)
+                .and_then(|extras| extras.get("targetNames"))
+                .and_then(gltf_json::JsonVal::as_array)
+            {
+                for item in names {
+                    if let Some(name) = item.as_str() {
+                        push_unique(&mut summary.morph_target_names, name);
+                    }
+                }
+            }
+            let Some(mesh_idx) = node_obj.get("mesh").and_then(gltf_json::JsonVal::as_usize) else {
+                continue;
+            };
+            let node_name = node_obj
+                .get("name")
+                .and_then(gltf_json::JsonVal::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(name) = node_name {
+                push_unique(&mut summary.mesh_nodes, name);
+            } else if let Some(mesh_name) = meshes
+                .and_then(|list| list.get(mesh_idx))
+                .and_then(gltf_json::JsonVal::as_object)
+                .and_then(|m| m.get("name"))
+                .and_then(gltf_json::JsonVal::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_unique(&mut summary.mesh_nodes, mesh_name);
+            } else {
+                push_unique(&mut summary.mesh_nodes, &format!("Node{node_idx}"));
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+mod gltf_json {
+    const MAX_DEPTH: usize = 128;
+
+    pub(super) struct JsonObj(Vec<(String, JsonVal)>);
+
+    impl JsonObj {
+        pub(super) fn get(&self, key: &str) -> Option<&JsonVal> {
+            self.0.iter().find_map(|(k, v)| (k == key).then_some(v))
+        }
+    }
+
+    pub(super) enum JsonVal {
+        Null,
+        Bool,
+        Number(f64),
+        Str(String),
+        Array(Vec<JsonVal>),
+        Object(JsonObj),
+    }
+
+    impl JsonVal {
+        pub(super) fn as_object(&self) -> Option<&JsonObj> {
+            match self {
+                Self::Object(obj) => Some(obj),
+                _ => None,
+            }
+        }
+
+        pub(super) fn as_array(&self) -> Option<&[JsonVal]> {
+            match self {
+                Self::Array(arr) => Some(arr),
+                _ => None,
+            }
+        }
+
+        pub(super) fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::Str(s) => Some(s),
+                _ => None,
+            }
+        }
+
+        pub(super) fn as_usize(&self) -> Option<usize> {
+            match self {
+                Self::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
+                    let idx = *n as usize;
+                    (idx as f64 == *n).then_some(idx)
+                }
+                _ => None,
+            }
+        }
+    }
+
+    pub(super) fn parse(input: &str) -> Result<JsonVal, String> {
+        let mut parser = Parser {
+            bytes: input.as_bytes(),
+            src: input,
+            pos: 0,
+        };
+        parser.skip_ws();
+        let value = parser.parse_value(0)?;
+        parser.skip_ws();
+        // GLB JSON chunks pad with spaces (`0x20`) or occasional trailing NUL bytes (`0x00`).
+        while parser.pos < parser.bytes.len() && parser.bytes[parser.pos] == 0 {
+            parser.pos += 1;
+            parser.skip_ws();
+        }
+        if parser.pos != parser.bytes.len() {
+            return Err(format!(
+                "unexpected trailing data in glTF JSON at byte {}",
+                parser.pos
+            ));
+        }
+        Ok(value)
+    }
+
+    struct Parser<'a> {
+        bytes: &'a [u8],
+        src: &'a str,
+        pos: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
+            if depth > MAX_DEPTH {
+                return Err("glTF JSON exceeds maximum nesting depth".to_string());
+            }
+            self.skip_ws();
+            let Some(b) = self.peek() else {
+                return Err(format!("unexpected end of glTF JSON at byte {}", self.pos));
+            };
+            match b {
+                b'{' => self.parse_object(depth + 1),
+                b'[' => self.parse_array(depth + 1),
+                b'"' => self.parse_string().map(JsonVal::Str),
+                b't' => {
+                    if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
+                        self.pos += 4;
+                        Ok(JsonVal::Bool)
+                    } else {
+                        Err(format!("invalid literal at byte {}", self.pos))
+                    }
+                }
+                b'f' => {
+                    if self.bytes.get(self.pos..self.pos + 5) == Some(b"false") {
+                        self.pos += 5;
+                        Ok(JsonVal::Bool)
+                    } else {
+                        Err(format!("invalid literal at byte {}", self.pos))
+                    }
+                }
+                b'n' => {
+                    if self.bytes.get(self.pos..self.pos + 4) == Some(b"null") {
+                        self.pos += 4;
+                        Ok(JsonVal::Null)
+                    } else {
+                        Err(format!("invalid literal at byte {}", self.pos))
+                    }
+                }
+                b'-' | b'0'..=b'9' => self.parse_number().map(JsonVal::Number),
+                _ => Err(format!(
+                    "unexpected byte 0x{b:02X} in glTF JSON at offset {}",
+                    self.pos
+                )),
+            }
+        }
+
+        fn parse_object(&mut self, depth: usize) -> Result<JsonVal, String> {
+            self.pos += 1; // '{'
+            self.skip_ws();
+            let mut entries = Vec::new();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(JsonVal::Object(JsonObj(entries)));
+            }
+            loop {
+                self.skip_ws();
+                if self.peek() != Some(b'"') {
+                    return Err(format!("expected JSON object key at byte {}", self.pos));
+                }
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(format!("expected ':' after object key at byte {}", self.pos));
+                }
+                self.pos += 1;
+                let val = self.parse_value(depth)?;
+                entries.push((key, val));
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(JsonVal::Object(JsonObj(entries)));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "expected ',' or '}}' in JSON object at byte {}",
+                            self.pos
+                        ));
+                    }
+                }
+            }
+        }
+
+        fn parse_array(&mut self, depth: usize) -> Result<JsonVal, String> {
+            self.pos += 1; // '['
+            self.skip_ws();
+            let mut items = Vec::new();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(JsonVal::Array(items));
+            }
+            loop {
+                items.push(self.parse_value(depth)?);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                    }
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(JsonVal::Array(items));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "expected ',' or ']' in JSON array at byte {}",
+                            self.pos
+                        ));
+                    }
+                }
+            }
+        }
+
+        fn parse_hex4(&mut self) -> Result<u16, String> {
+            let slice = self
+                .bytes
+                .get(self.pos..self.pos + 4)
+                .ok_or_else(|| "truncated \\uXXXX escape in glTF JSON".to_string())?;
+            let mut val = 0u16;
+            for &b in slice {
+                let digit = match b {
+                    b'0'..=b'9' => (b - b'0') as u16,
+                    b'a'..=b'f' => (b - b'a' + 10) as u16,
+                    b'A'..=b'F' => (b - b'A' + 10) as u16,
+                    _ => return Err("invalid hex digit in \\uXXXX escape".to_string()),
+                };
+                val = (val << 4) | digit;
+            }
+            self.pos += 4;
+            Ok(val)
+        }
+
+        fn parse_string(&mut self) -> Result<String, String> {
+            self.pos += 1; // opening '"'
+            let mut out = String::new();
+            let mut chunk_start = self.pos;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                match b {
+                    b'"' => {
+                        if let Some(seg) = self.src.get(chunk_start..self.pos) {
+                            out.push_str(seg);
+                        }
+                        self.pos += 1;
+                        return Ok(out);
+                    }
+                    b'\\' => {
+                        if let Some(seg) = self.src.get(chunk_start..self.pos) {
+                            out.push_str(seg);
+                        }
+                        self.pos += 1;
+                        let Some(&esc) = self.bytes.get(self.pos) else {
+                            return Err("unterminated escape sequence in glTF JSON".to_string());
+                        };
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000C}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let code = self.parse_hex4()?;
+                                if (0xD800..=0xDBFF).contains(&code) {
+                                    if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                        self.pos += 2;
+                                        let low = self.parse_hex4()?;
+                                        if (0xDC00..=0xDFFF).contains(&low) {
+                                            let combined = 0x10000
+                                                + (((code as u32 - 0xD800) << 10)
+                                                    | (low as u32 - 0xDC00));
+                                            if let Some(ch) = char::from_u32(combined) {
+                                                out.push(ch);
+                                            } else {
+                                                out.push('\u{FFFD}');
+                                            }
+                                        } else {
+                                            out.push('\u{FFFD}');
+                                        }
+                                    } else {
+                                        out.push('\u{FFFD}');
+                                    }
+                                } else if let Some(ch) = char::from_u32(code as u32) {
+                                    out.push(ch);
+                                } else {
+                                    out.push('\u{FFFD}');
+                                }
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "invalid JSON string escape '\\{}'",
+                                    esc as char
+                                ));
+                            }
+                        }
+                        chunk_start = self.pos;
+                    }
+                    0x00..=0x1F => {
+                        return Err("unescaped control character in JSON string".to_string());
+                    }
+                    _ => {
+                        self.pos += 1;
+                    }
+                }
+            }
+            Err("unterminated string in glTF JSON".to_string())
+        }
+
+        fn parse_number(&mut self) -> Result<f64, String> {
+            let start = self.pos;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            match self.peek() {
+                Some(b'0') => {
+                    self.pos += 1;
+                }
+                Some(b'1'..=b'9') => {
+                    self.pos += 1;
+                    while matches!(self.peek(), Some(b'0'..=b'9')) {
+                        self.pos += 1;
+                    }
+                }
+                _ => return Err(format!("invalid JSON number at byte {start}")),
+            }
+            if self.peek() == Some(b'.') {
+                self.pos += 1;
+                if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!("invalid JSON fraction at byte {}", self.pos));
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            if matches!(self.peek(), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+                if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(format!("invalid JSON exponent at byte {}", self.pos));
+                }
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            let raw = self
+                .src
+                .get(start..self.pos)
+                .ok_or_else(|| format!("invalid JSON number slice at byte {start}"))?;
+            raw.parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("invalid or non-finite JSON number `{raw}`"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1917,6 +2551,9 @@ mod tests {
             "Actor",
             &[
                 "pose",
+                "motion",
+                "play",
+                "clearMotion",
                 "show",
                 "hide",
                 "at",
@@ -1945,6 +2582,9 @@ mod tests {
             "ActorBuilder",
             &[
                 "pose",
+                "motion",
+                "play",
+                "clearMotion",
                 "show",
                 "hide",
                 "at",
@@ -2094,6 +2734,10 @@ mod tests {
             };
         assert_method_hint("Actor", "pose", 0, AssetHint::CharacterPose);
         assert_method_hint("ActorBuilder", "pose", 0, AssetHint::CharacterPose);
+        assert_method_hint("Actor", "motion", 0, AssetHint::CharacterMotion);
+        assert_method_hint("ActorBuilder", "motion", 0, AssetHint::CharacterMotion);
+        assert_method_hint("Actor", "play", 0, AssetHint::CharacterMotion);
+        assert_method_hint("ActorBuilder", "play", 0, AssetHint::CharacterMotion);
         assert_method_hint("Actor", "dissolve", 0, AssetHint::Texture);
         assert_method_hint("ActorBuilder", "dissolve", 0, AssetHint::Texture);
         assert_method_hint("Actor", "voice", 0, AssetHint::Voice);
@@ -2400,5 +3044,148 @@ mod tests {
         assert!(all.iter().any(|t| t.texture_id == "hero/body"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspect_gltf_asset_extracts_animations_morphs_and_mesh_nodes_from_gltf_and_glb() {
+        let gltf_json = r#"{
+            "asset": { "version": "2.0" },
+            "meshes": [
+                {
+                    "name": "FaceMesh",
+                    "extras": { "targetNames": ["Blink", "Smile", "Angry"] },
+                    "primitives": [{ "attributes": { "POSITION": 0 } }]
+                },
+                {
+                    "name": "BodyMesh",
+                    "primitives": [{
+                        "attributes": { "POSITION": 1 },
+                        "extras": { "targetNames": ["Smile", "Breathe"] }
+                    }]
+                }
+            ],
+            "nodes": [
+                { "name": "Armature" },
+                { "name": "Head_Face", "mesh": 0 },
+                { "name": "Jacket_Outer", "mesh": 1 }
+            ],
+            "animations": [
+                { "name": "Idle_Loop", "channels": [], "samplers": [] },
+                { "name": "Wave_Right", "channels": [], "samplers": [] },
+                { "channels": [], "samplers": [] }
+            ]
+        }"#;
+
+        // 1) Plain `.gltf` JSON inspection
+        let json_summary = inspect_gltf_asset(gltf_json.as_bytes()).expect("inspect .gltf JSON");
+        assert_eq!(
+            json_summary.animation_clips,
+            vec!["Idle_Loop", "Wave_Right", "Animation2"]
+        );
+        assert_eq!(
+            json_summary.morph_target_names,
+            vec!["Blink", "Smile", "Angry", "Breathe"]
+        );
+        assert_eq!(json_summary.mesh_nodes, vec!["Head_Face", "Jacket_Outer"]);
+
+        // 2) Binary `.glb` container with 4-byte space-padded JSON chunk + synthetic BIN chunk
+        let mut json_chunk = gltf_json.as_bytes().to_vec();
+        while json_chunk.len() % 4 != 0 {
+            json_chunk.push(b' ');
+        }
+        let bin_chunk: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+        let total_len = (12 + 8 + json_chunk.len() + 8 + bin_chunk.len()) as u32;
+        let mut glb = Vec::with_capacity(total_len as usize);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&total_len.to_le_bytes());
+        glb.extend_from_slice(&(json_chunk.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // "JSON"
+        glb.extend_from_slice(&json_chunk);
+        glb.extend_from_slice(&(bin_chunk.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // "BIN\0"
+        glb.extend_from_slice(&bin_chunk);
+
+        let glb_summary = inspect_gltf_asset(&glb).expect("inspect .glb binary");
+        assert_eq!(glb_summary, json_summary);
+
+        // 3) Reject truncated / malformed inputs gracefully without panicking
+        assert!(inspect_gltf_asset(b"glTF\x02\x00").is_err());
+        assert!(inspect_gltf_asset(b"not valid json").is_err());
+    }
+
+    #[test]
+    fn project_asset_catalog_exposes_multi_mode_character_kind_motions_and_model_path() {
+        let mut overlay = crate::vfs::VfsOverlay::default();
+        overlay.insert_text(
+            "settings.hson",
+            r#".{ charactersDir: "characters", texturesDir: "textures" }"#,
+        );
+        overlay.insert_text(
+            "characters/ layered.char.hson".replace(' ', ""),
+            r#".{
+                name: "sprite_actor",
+                parts: .{ base: .{ path: "base.png" } },
+                expressions: .{ calm: ["base"] },
+                motions: .{ breathe: "breathe" },
+            }"#,
+        );
+        overlay.insert_text(
+            "characters/video.char.hson",
+            r#".{
+                name: "video_actor",
+                kind: "video",
+                motions: .{ idle: "movies/idle.webm", salute: .{ clip: "movies/salute.webm", looped: false } },
+                poses: .{ alt: .{ motion: "idle" } },
+            }"#,
+        );
+        overlay.insert_text(
+            "characters/avatar.char.hson",
+            r#".{
+                name: "gltf_actor",
+                kind: "gltf",
+                model: "models/avatar.glb",
+                poses: .{ smile: .{ morphs: .{ "Smile": 1.0 } } },
+                motions: .{ idle: .{ clip: "Idle" }, wave: .{ clip: "Wave", looped: false } },
+            }"#,
+        );
+
+        let missing_root = std::env::temp_dir().join(format!(
+            "hiraku-authoring-multimode-{}",
+            std::process::id()
+        ));
+        let catalog = project_asset_catalog_with_overlay(&missing_root, &overlay);
+        assert!(catalog.warnings.is_empty(), "warnings: {:?}", catalog.warnings);
+        assert_eq!(catalog.characters.len(), 3);
+
+        let gltf_entry = catalog
+            .characters
+            .iter()
+            .find(|c| c.id == "gltf_actor")
+            .expect("gltf_actor");
+        assert_eq!(gltf_entry.kind, "gltf");
+        assert_eq!(gltf_entry.poses, vec!["smile"]);
+        assert_eq!(gltf_entry.motions, vec!["idle", "wave"]);
+        assert_eq!(gltf_entry.model_path.as_deref(), Some("models/avatar.glb"));
+
+        let video_entry = catalog
+            .characters
+            .iter()
+            .find(|c| c.id == "video_actor")
+            .expect("video_actor");
+        assert_eq!(video_entry.kind, "video");
+        assert_eq!(video_entry.poses, vec!["alt"]);
+        assert_eq!(video_entry.motions, vec!["idle", "salute"]);
+        assert_eq!(video_entry.model_path, None);
+
+        let sprite_entry = catalog
+            .characters
+            .iter()
+            .find(|c| c.id == "sprite_actor")
+            .expect("sprite_actor");
+        assert_eq!(sprite_entry.kind, "layered2d");
+        assert_eq!(sprite_entry.poses, vec!["calm"]);
+        assert_eq!(sprite_entry.motions, vec!["breathe"]);
+        assert_eq!(sprite_entry.model_path, None);
     }
 }

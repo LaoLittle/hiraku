@@ -13,7 +13,7 @@ mod shading;
 pub use model::{StageAlpha, StageLight, StageLightKind, StageMaterial};
 pub use shading::StageShading;
 mod clip;
-mod redraw;
+pub(crate) mod redraw;
 pub use clip::ViewClip;
 pub(crate) mod runtime;
 pub(crate) mod views;

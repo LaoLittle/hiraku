@@ -243,6 +243,17 @@ pub(crate) enum CharacterCommand {
         transition: super::actor_motion::ActorOffset,
         animation_id: Option<crate::script::story::AnimationId>,
     },
+    #[allow(dead_code)]
+    ClipMotion {
+        actor_id: String,
+        character_name: String,
+        revision: u64,
+        motion: Option<String>,
+        kind: super::actor_motion::ActorClipMotionKind,
+        duration: Option<Duration>,
+        easing: super::animation::Easing,
+        animation_id: Option<crate::script::story::AnimationId>,
+    },
     Hide {
         actor_id: Option<String>,
         duration: Duration,

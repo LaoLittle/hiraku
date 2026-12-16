@@ -5,13 +5,181 @@
 //! (part composition, nested sub-expressions, slot clears), `basis`, and `default_expression`,
 //! and serializes clean engine-valid `.char.hson` files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use hiraku_script::hson::{self, HsonValue};
+use hiraku_script::hson::{self, HsonMap, HsonValue};
 
 use crate::model::asset_import::{normalize_asset_slug, resolve_project_asset_dirs};
+
+/// Multi-mode actor backend matching `hiraku_engine::character::CharacterKind`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActorKind {
+    #[default]
+    Layered2d,
+    Video,
+    Gltf,
+}
+
+impl ActorKind {
+    pub const ALL: [Self; 3] = [Self::Layered2d, Self::Video, Self::Gltf];
+
+    pub fn as_hson_str(self) -> &'static str {
+        match self {
+            Self::Layered2d => "layered2d",
+            Self::Video => "video",
+            Self::Gltf => "gltf",
+        }
+    }
+
+    pub fn from_hson_str(s: &str) -> Self {
+        let lower = s.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "video" => Self::Video,
+            "gltf" | "gltf3d" | "3d" => Self::Gltf,
+            _ => Self::Layered2d,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Layered2d => "Layered 2D",
+            Self::Video => "Video",
+            Self::Gltf => "3D glTF",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Layered2d => "2D",
+            Self::Video => "VID",
+            Self::Gltf => "3D",
+        }
+    }
+}
+
+/// Named motion entry matching `hiraku_engine::character::CharacterMotionDefinition`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterMotionDoc {
+    /// Layered2d: procedural preset (`"breathe"`, `"bob"`, etc.) or id;
+    /// Video: VFS clip path or movie catalog ID;
+    /// Gltf: skeletal `AnimationClip` name.
+    pub clip: String,
+    pub looped: bool,
+    pub speed: f32,
+    /// Optional Layered2d expression/part frame sequence.
+    pub frames: Vec<String>,
+    pub fps: f32,
+    /// Optional packed alpha-matte video layout (`"vertical"` | `"horizontal"`).
+    pub layout: Option<String>,
+}
+
+impl Default for CharacterMotionDoc {
+    fn default() -> Self {
+        Self {
+            clip: String::new(),
+            looped: true,
+            speed: 1.0,
+            frames: Vec::new(),
+            fps: 12.0,
+            layout: None,
+        }
+    }
+}
+
+/// Data-driven transition clip rule matching `hiraku_engine::character::CharacterTransitionRule`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CharacterTransitionDoc {
+    pub from: String,
+    pub to: String,
+    pub clip: String,
+    pub entry_fade_ms: Option<u32>,
+    pub exit_fade_ms: Option<u32>,
+}
+
+/// Video actor pose variant matching `hiraku_engine::character::CharacterVideoPoseDefinition`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CharacterVideoPoseDoc {
+    pub slot: Option<String>,
+    pub clip: Option<String>,
+    pub motion: Option<String>,
+}
+
+/// Video actor configuration matching `hiraku_engine::character::CharacterVideoConfig`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterVideoDoc {
+    pub scale: f32,
+    pub offset: [f32; 2],
+    pub size: Option<[f32; 2]>,
+    pub poses: BTreeMap<String, CharacterVideoPoseDoc>,
+}
+
+impl Default for CharacterVideoDoc {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            offset: [0.0, 0.0],
+            size: None,
+            poses: BTreeMap::new(),
+        }
+    }
+}
+
+/// 3D glTF camera framing settings matching `hiraku_engine::character::CharacterGltfCamera`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterGltfCameraDoc {
+    pub distance: f32,
+    pub fov_deg: f32,
+    pub look_at: [f32; 3],
+    pub offset: [f32; 2],
+    pub resolution: [u32; 2],
+    pub light_intensity: f32,
+}
+
+impl Default for CharacterGltfCameraDoc {
+    fn default() -> Self {
+        Self {
+            distance: 2.2,
+            fov_deg: 35.0,
+            look_at: [0.0, 1.0, 0.0],
+            offset: [0.0, 0.0],
+            resolution: [1024, 1024],
+            light_intensity: 1.0,
+        }
+    }
+}
+
+/// 3D glTF morph-target & node-visibility pose matching `hiraku_engine::character::CharacterGltfPoseDefinition`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CharacterGltfPoseDoc {
+    pub slot: Option<String>,
+    pub morphs: BTreeMap<String, f32>,
+    pub show_nodes: Vec<String>,
+    pub hide_nodes: Vec<String>,
+}
+
+/// 3D glTF actor configuration matching `hiraku_engine::character::CharacterGltfConfig`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterGltfDoc {
+    pub model: String,
+    pub camera: CharacterGltfCameraDoc,
+    pub poses: BTreeMap<String, CharacterGltfPoseDoc>,
+    pub scale: f32,
+    pub offset: [f32; 2],
+}
+
+impl Default for CharacterGltfDoc {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            camera: CharacterGltfCameraDoc::default(),
+            poses: BTreeMap::new(),
+            scale: 1.0,
+            offset: [0.0, 0.0],
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PartBlendMode {
@@ -224,29 +392,94 @@ pub struct CharacterExpressionDoc {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CharacterDocument {
     pub name: String,
+    pub kind: ActorKind,
     pub slots: Vec<String>,
     pub parts: BTreeMap<String, CharacterPartDoc>,
     pub expressions: BTreeMap<String, CharacterExpressionDoc>,
     pub basis: Vec<String>,
     pub default_expression: Option<String>,
+    pub motions: BTreeMap<String, CharacterMotionDoc>,
+    pub transitions: Vec<CharacterTransitionDoc>,
+    pub default_motion: Option<String>,
+    pub default_fade_ms: Option<u32>,
+    pub video: CharacterVideoDoc,
+    pub gltf: CharacterGltfDoc,
 }
 
 impl CharacterDocument {
-    /// Creates a new blank character definition ready for GUI part & expression composition.
+    /// Creates a new blank character definition ready for GUI composition.
     pub fn new_empty(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            slots: vec![
+        Self::new_with_kind(name, ActorKind::Layered2d)
+    }
+
+    /// Creates a new blank character definition for a specific actor mode.
+    pub fn new_with_kind(name: impl Into<String>, kind: ActorKind) -> Self {
+        let slots = match kind {
+            ActorKind::Layered2d => vec![
                 "body".to_string(),
                 "face".to_string(),
                 "eyes".to_string(),
                 "mouth".to_string(),
             ],
+            ActorKind::Video => Vec::new(),
+            ActorKind::Gltf => vec!["face".to_string(), "outfit".to_string()],
+        };
+        Self {
+            name: name.into(),
+            kind,
+            slots,
             parts: BTreeMap::new(),
             expressions: BTreeMap::new(),
             basis: Vec::new(),
             default_expression: None,
+            motions: BTreeMap::new(),
+            transitions: Vec::new(),
+            default_motion: None,
+            default_fade_ms: None,
+            video: CharacterVideoDoc::default(),
+            gltf: CharacterGltfDoc::default(),
         }
+    }
+
+    /// Returns public (non-`__` prefixed) pose/expression names across all actor modes.
+    pub fn public_pose_names(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for key in self.expressions.keys() {
+            if !key.starts_with("__") {
+                names.insert(key.clone());
+            }
+        }
+        match self.kind {
+            ActorKind::Layered2d => {}
+            ActorKind::Video => {
+                for key in self.video.poses.keys() {
+                    if !key.starts_with("__") {
+                        names.insert(key.clone());
+                    }
+                }
+            }
+            ActorKind::Gltf => {
+                for key in self.gltf.poses.keys() {
+                    if !key.starts_with("__") {
+                        names.insert(key.clone());
+                    }
+                }
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    /// Returns declared motion IDs sorted alphabetically.
+    pub fn motion_names(&self) -> Vec<String> {
+        self.motions.keys().cloned().collect()
+    }
+
+    /// Returns the VFS model path when `kind == ActorKind::Gltf` and non-empty.
+    pub fn model_path(&self) -> Option<String> {
+        (self.kind == ActorKind::Gltf)
+            .then(|| self.gltf.model.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
     }
 
     /// Parses a `.char.hson` file into a structured `CharacterDocument`.
@@ -261,6 +494,12 @@ impl CharacterDocument {
             .and_then(HsonValue::as_str)
             .unwrap_or("character")
             .to_string();
+
+        let kind = map
+            .get("kind")
+            .and_then(HsonValue::as_str)
+            .map(ActorKind::from_hson_str)
+            .unwrap_or(ActorKind::Layered2d);
 
         let mut slots = Vec::new();
         if let Some(HsonValue::Array(arr)) = map.get("slots") {
@@ -383,124 +622,559 @@ impl CharacterDocument {
         };
         let default_expression = map
             .get("default_expression")
+            .or_else(|| map.get("defaultExpression"))
             .and_then(HsonValue::as_str)
             .map(ToString::to_string);
 
+        let default_motion = map
+            .get("default_motion")
+            .or_else(|| map.get("defaultMotion"))
+            .and_then(HsonValue::as_str)
+            .map(ToString::to_string);
+
+        let default_fade_ms = parse_optional_fade_ms(
+            map.get("default_fade").or_else(|| map.get("defaultFade")),
+            map.get("default_fade_ms")
+                .or_else(|| map.get("defaultFadeMs")),
+        );
+
+        let motions = parse_motions(map.get("motions"));
+        let transitions = parse_transitions(map.get("transitions"));
+        let video = parse_video_doc(map, kind, &mut slots);
+        let gltf = parse_gltf_doc(map, kind, &mut slots);
+
         Ok(Self {
             name,
+            kind,
             slots,
             parts,
             expressions,
             basis,
             default_expression,
+            motions,
+            transitions,
+            default_motion,
+            default_fade_ms,
+            video,
+            gltf,
         })
     }
 
     /// Serializes this `CharacterDocument` back into clean, deterministic `.char.hson`.
+    ///
+    /// For `Layered2d` characters without motions/transitions, omits `kind` and all multi-mode
+    /// fields so 100% of existing `.char.hson` files round-trip cleanly.
     pub fn to_hson(&self) -> String {
         let mut out = String::new();
         out.push_str(".{\n");
         out.push_str(&format!("    name: {},\n", quote(&self.name)));
 
-        if !self.slots.is_empty() {
-            let slots_str = self
-                .slots
-                .iter()
-                .map(|s| quote(s))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!("    slots: [{slots_str}],\n"));
-        }
+        match self.kind {
+            ActorKind::Layered2d => {
+                if !self.slots.is_empty() {
+                    let slots_str = self
+                        .slots
+                        .iter()
+                        .map(|s| quote(s))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!("    slots: [{slots_str}],\n"));
+                }
 
-        out.push_str("    parts: .{\n");
-        for (id, part) in &self.parts {
-            let mut fields = Vec::new();
-            if let Some(ref tex) = part.texture
-                && !tex.is_empty()
-            {
-                fields.push(format!("texture: {}", quote(tex)));
-            } else if let Some(ref path) = part.path
-                && !path.is_empty()
-            {
-                fields.push(format!("path: {}", quote(path)));
+                out.push_str("    parts: .{\n");
+                for (id, part) in &self.parts {
+                    let mut fields = Vec::new();
+                    if let Some(ref tex) = part.texture
+                        && !tex.is_empty()
+                    {
+                        fields.push(format!("texture: {}", quote(tex)));
+                    } else if let Some(ref path) = part.path
+                        && !path.is_empty()
+                    {
+                        fields.push(format!("path: {}", quote(path)));
+                    }
+                    if let Some(ref slot) = part.slot {
+                        fields.push(format!("slot: {}", quote(slot)));
+                    }
+                    fields.push(format!(
+                        "offset: ({}, {})",
+                        fmt_num(part.offset[0]),
+                        fmt_num(part.offset[1])
+                    ));
+                    fields.push(format!("layer: {}", fmt_num(part.layer)));
+                    if part.blend != PartBlendMode::Normal {
+                        fields.push(format!("blend: {}", quote(part.blend.as_hson_str())));
+                    }
+                    if part.color != [255, 255, 255, 255] {
+                        fields.push(format!(
+                            "color: [{}, {}, {}, {}]",
+                            part.color[0], part.color[1], part.color[2], part.color[3]
+                        ));
+                    }
+                    if let Some(r) = part.rect {
+                        fields.push(format!(
+                            "rect: [{}, {}, {}, {}]",
+                            fmt_num(r[0]),
+                            fmt_num(r[1]),
+                            fmt_num(r[2]),
+                            fmt_num(r[3])
+                        ));
+                    }
+                    if let Some(mask) = part.mask {
+                        fields.push(format!("mask: {}", mask.to_hson()));
+                    }
+                    out.push_str(&format!("        {}: .{{ {} }},\n", quote(id), fields.join(", ")));
+                }
+                out.push_str("    },\n");
+
+                out.push_str("    expressions: .{\n");
+                for (name, expr) in &self.expressions {
+                    let mut fields = Vec::new();
+                    if let Some(ref slot) = expr.slot {
+                        fields.push(format!("slot: {}", quote(slot)));
+                    }
+                    if !expr.parts.is_empty() || expr.slot.is_some() {
+                        let list = expr
+                            .parts
+                            .iter()
+                            .map(|p| quote(p))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        fields.push(format!("parts: [{list}]"));
+                    }
+                    if !expr.expressions.is_empty() {
+                        let list = expr
+                            .expressions
+                            .iter()
+                            .map(|e| quote(e))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        fields.push(format!("expressions: [{list}]"));
+                    }
+                    out.push_str(&format!(
+                        "        {}: .{{ {} }},\n",
+                        quote(name),
+                        fields.join(", ")
+                    ));
+                }
+                out.push_str("    },\n");
+
+                if !self.basis.is_empty() {
+                    let basis_str = self
+                        .basis
+                        .iter()
+                        .map(|b| quote(b))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!("    basis: [{basis_str}],\n"));
+                }
+                if let Some(ref def_expr) = self.default_expression {
+                    out.push_str(&format!("    default_expression: {},\n", quote(def_expr)));
+                }
+                self.write_motions_and_transitions(&mut out);
             }
-            if let Some(ref slot) = part.slot {
-                fields.push(format!("slot: {}", quote(slot)));
+            ActorKind::Video => {
+                out.push_str(&format!("    kind: {},\n", quote(self.kind.as_hson_str())));
+                if !self.slots.is_empty() {
+                    let slots_str = self
+                        .slots
+                        .iter()
+                        .map(|s| quote(s))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!("    slots: [{slots_str}],\n"));
+                }
+                if (self.video.scale - 1.0).abs() > 1e-4 {
+                    out.push_str(&format!("    scale: {},\n", fmt_num(self.video.scale)));
+                }
+                if self.video.offset[0].abs() > 1e-4 || self.video.offset[1].abs() > 1e-4 {
+                    out.push_str(&format!(
+                        "    offset: ({}, {}),\n",
+                        fmt_num(self.video.offset[0]),
+                        fmt_num(self.video.offset[1])
+                    ));
+                }
+                if let Some(sz) = self.video.size {
+                    out.push_str(&format!(
+                        "    size: ({}, {}),\n",
+                        fmt_num(sz[0]),
+                        fmt_num(sz[1])
+                    ));
+                }
+                if !self.video.poses.is_empty() {
+                    out.push_str("    poses: .{\n");
+                    for (pose_name, pose) in &self.video.poses {
+                        let mut fields = Vec::new();
+                        if let Some(ref slot) = pose.slot
+                            && !slot.trim().is_empty()
+                        {
+                            fields.push(format!("slot: {}", quote(slot)));
+                        }
+                        if let Some(ref clip) = pose.clip
+                            && !clip.trim().is_empty()
+                        {
+                            fields.push(format!("clip: {}", quote(clip)));
+                        }
+                        if let Some(ref motion) = pose.motion
+                            && !motion.trim().is_empty()
+                        {
+                            fields.push(format!("motion: {}", quote(motion)));
+                        }
+                        out.push_str(&format!(
+                            "        {}: .{{ {} }},\n",
+                            quote(pose_name),
+                            fields.join(", ")
+                        ));
+                    }
+                    out.push_str("    },\n");
+                }
+                self.write_motions_and_transitions(&mut out);
+                if !self.basis.is_empty() {
+                    let basis_str = self
+                        .basis
+                        .iter()
+                        .map(|b| quote(b))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!("    basis: [{basis_str}],\n"));
+                }
+                if let Some(ref def_expr) = self.default_expression {
+                    out.push_str(&format!("    default_expression: {},\n", quote(def_expr)));
+                }
             }
-            fields.push(format!(
-                "offset: ({}, {})",
-                fmt_num(part.offset[0]),
-                fmt_num(part.offset[1])
-            ));
-            fields.push(format!("layer: {}", fmt_num(part.layer)));
-            if part.blend != PartBlendMode::Normal {
-                fields.push(format!("blend: {}", quote(part.blend.as_hson_str())));
-            }
-            if part.color != [255, 255, 255, 255] {
-                fields.push(format!(
-                    "color: [{}, {}, {}, {}]",
-                    part.color[0], part.color[1], part.color[2], part.color[3]
+            ActorKind::Gltf => {
+                out.push_str(&format!("    kind: {},\n", quote(self.kind.as_hson_str())));
+                out.push_str(&format!("    model: {},\n", quote(&self.gltf.model)));
+                let cam = &self.gltf.camera;
+                out.push_str("    camera: .{\n");
+                out.push_str(&format!("        distance: {},\n", fmt_num(cam.distance)));
+                out.push_str(&format!("        fov_deg: {},\n", fmt_num(cam.fov_deg)));
+                out.push_str(&format!(
+                    "        look_at: [{}, {}, {}],\n",
+                    fmt_num(cam.look_at[0]),
+                    fmt_num(cam.look_at[1]),
+                    fmt_num(cam.look_at[2])
                 ));
-            }
-            if let Some(r) = part.rect {
-                fields.push(format!(
-                    "rect: [{}, {}, {}, {}]",
-                    fmt_num(r[0]),
-                    fmt_num(r[1]),
-                    fmt_num(r[2]),
-                    fmt_num(r[3])
+                if cam.offset[0].abs() > 1e-4 || cam.offset[1].abs() > 1e-4 {
+                    out.push_str(&format!(
+                        "        offset: ({}, {}),\n",
+                        fmt_num(cam.offset[0]),
+                        fmt_num(cam.offset[1])
+                    ));
+                }
+                out.push_str(&format!(
+                    "        resolution: [{}, {}],\n",
+                    cam.resolution[0], cam.resolution[1]
                 ));
+                if (cam.light_intensity - 1.0).abs() > 1e-4 {
+                    out.push_str(&format!(
+                        "        light_intensity: {},\n",
+                        fmt_num(cam.light_intensity)
+                    ));
+                }
+                out.push_str("    },\n");
+                if (self.gltf.scale - 1.0).abs() > 1e-4 {
+                    out.push_str(&format!("    scale: {},\n", fmt_num(self.gltf.scale)));
+                }
+                if self.gltf.offset[0].abs() > 1e-4 || self.gltf.offset[1].abs() > 1e-4 {
+                    out.push_str(&format!(
+                        "    offset: ({}, {}),\n",
+                        fmt_num(self.gltf.offset[0]),
+                        fmt_num(self.gltf.offset[1])
+                    ));
+                }
+                if !self.slots.is_empty() {
+                    let slots_str = self
+                        .slots
+                        .iter()
+                        .map(|s| quote(s))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!("    slots: [{slots_str}],\n"));
+                }
+                if !self.gltf.poses.is_empty() {
+                    out.push_str("    poses: .{\n");
+                    for (pose_name, pose) in &self.gltf.poses {
+                        let mut fields = Vec::new();
+                        if let Some(ref slot) = pose.slot
+                            && !slot.trim().is_empty()
+                        {
+                            fields.push(format!("slot: {}", quote(slot)));
+                        }
+                        if !pose.morphs.is_empty() {
+                            let morph_entries = pose
+                                .morphs
+                                .iter()
+                                .map(|(k, v)| format!("{}: {}", quote(k), fmt_num(v.clamp(0.0, 1.0))))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            fields.push(format!("morphs: .{{ {morph_entries} }}"));
+                        }
+                        if !pose.show_nodes.is_empty() {
+                            let list = pose
+                                .show_nodes
+                                .iter()
+                                .map(|n| quote(n))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            fields.push(format!("show_nodes: [{list}]"));
+                        }
+                        if !pose.hide_nodes.is_empty() {
+                            let list = pose
+                                .hide_nodes
+                                .iter()
+                                .map(|n| quote(n))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            fields.push(format!("hide_nodes: [{list}]"));
+                        }
+                        out.push_str(&format!(
+                            "        {}: .{{ {} }},\n",
+                            quote(pose_name),
+                            fields.join(", ")
+                        ));
+                    }
+                    out.push_str("    },\n");
+                }
+                self.write_motions_and_transitions(&mut out);
+                if !self.basis.is_empty() {
+                    let basis_str = self
+                        .basis
+                        .iter()
+                        .map(|b| quote(b))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!("    basis: [{basis_str}],\n"));
+                }
+                if let Some(ref def_expr) = self.default_expression {
+                    out.push_str(&format!("    default_expression: {},\n", quote(def_expr)));
+                }
             }
-            if let Some(mask) = part.mask {
-                fields.push(format!("mask: {}", mask.to_hson()));
-            }
-            out.push_str(&format!("        {}: .{{ {} }},\n", quote(id), fields.join(", ")));
-        }
-        out.push_str("    },\n");
-
-        out.push_str("    expressions: .{\n");
-        for (name, expr) in &self.expressions {
-            let mut fields = Vec::new();
-            if let Some(ref slot) = expr.slot {
-                fields.push(format!("slot: {}", quote(slot)));
-            }
-            if !expr.parts.is_empty() || expr.slot.is_some() {
-                let list = expr
-                    .parts
-                    .iter()
-                    .map(|p| quote(p))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                fields.push(format!("parts: [{list}]"));
-            }
-            if !expr.expressions.is_empty() {
-                let list = expr
-                    .expressions
-                    .iter()
-                    .map(|e| quote(e))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                fields.push(format!("expressions: [{list}]"));
-            }
-            out.push_str(&format!("        {}: .{{ {} }},\n", quote(name), fields.join(", ")));
-        }
-        out.push_str("    },\n");
-
-        if !self.basis.is_empty() {
-            let basis_str = self
-                .basis
-                .iter()
-                .map(|b| quote(b))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!("    basis: [{basis_str}],\n"));
-        }
-        if let Some(ref def_expr) = self.default_expression {
-            out.push_str(&format!("    default_expression: {},\n", quote(def_expr)));
         }
 
         out.push_str("}\n");
         out
+    }
+
+    fn write_motions_and_transitions(&self, out: &mut String) {
+        if !self.motions.is_empty() {
+            out.push_str("    motions: .{\n");
+            for (id, m) in &self.motions {
+                let mut fields = Vec::new();
+                if !m.clip.trim().is_empty() {
+                    fields.push(format!("clip: {}", quote(&m.clip)));
+                }
+                fields.push(format!("looped: {}", m.looped));
+                if (m.speed - 1.0).abs() > 1e-4 {
+                    fields.push(format!("speed: {}", fmt_num(m.speed)));
+                }
+                if !m.frames.is_empty() {
+                    let list = m
+                        .frames
+                        .iter()
+                        .map(|f| quote(f))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    fields.push(format!("frames: [{list}]"));
+                    if (m.fps - 12.0).abs() > 1e-4 {
+                        fields.push(format!("fps: {}", fmt_num(m.fps)));
+                    }
+                }
+                if let Some(ref layout) = m.layout
+                    && !layout.trim().is_empty()
+                {
+                    fields.push(format!("layout: {}", quote(layout)));
+                }
+                out.push_str(&format!(
+                    "        {}: .{{ {} }},\n",
+                    quote(id),
+                    fields.join(", ")
+                ));
+            }
+            out.push_str("    },\n");
+        }
+        if !self.transitions.is_empty() {
+            out.push_str("    transitions: [\n");
+            for t in &self.transitions {
+                let mut fields = vec![
+                    format!("from: {}", quote(&t.from)),
+                    format!("to: {}", quote(&t.to)),
+                    format!("clip: {}", quote(&t.clip)),
+                ];
+                if let Some(ms) = t.entry_fade_ms {
+                    fields.push(format!("entry_fade_ms: {ms}"));
+                }
+                if let Some(ms) = t.exit_fade_ms {
+                    fields.push(format!("exit_fade_ms: {ms}"));
+                }
+                out.push_str(&format!("        .{{ {} }},\n", fields.join(", ")));
+            }
+            out.push_str("    ],\n");
+        }
+        if let Some(ref def_motion) = self.default_motion
+            && !def_motion.trim().is_empty()
+        {
+            out.push_str(&format!("    default_motion: {},\n", quote(def_motion)));
+        }
+        if let Some(ms) = self.default_fade_ms {
+            out.push_str(&format!("    default_fade_ms: {ms},\n"));
+        }
+    }
+
+    pub fn upsert_motion(&mut self, id: String, motion: CharacterMotionDoc) {
+        self.motions.insert(id, motion);
+    }
+
+    pub fn remove_motion(&mut self, id: &str) -> bool {
+        if self.motions.remove(id).is_none() {
+            return false;
+        }
+        if self.default_motion.as_deref() == Some(id) {
+            self.default_motion = None;
+        }
+        true
+    }
+
+    pub fn toggle_default_motion(&mut self, id: &str) -> bool {
+        if self.default_motion.as_deref() == Some(id) {
+            self.default_motion = None;
+            return true;
+        }
+        if !self.motions.contains_key(id) {
+            return false;
+        }
+        self.default_motion = Some(id.to_string());
+        true
+    }
+
+    pub fn add_transition(&mut self, rule: CharacterTransitionDoc) -> bool {
+        let from = rule.from.trim();
+        let to = rule.to.trim();
+        let clip = rule.clip.trim();
+        if from.is_empty() || to.is_empty() || clip.is_empty() {
+            return false;
+        }
+        let cleaned = CharacterTransitionDoc {
+            from: from.to_string(),
+            to: to.to_string(),
+            clip: clip.to_string(),
+            entry_fade_ms: rule.entry_fade_ms,
+            exit_fade_ms: rule.exit_fade_ms,
+        };
+        if let Some(existing) = self
+            .transitions
+            .iter_mut()
+            .find(|t| t.from == cleaned.from && t.to == cleaned.to)
+        {
+            *existing = cleaned;
+        } else {
+            self.transitions.push(cleaned);
+        }
+        true
+    }
+
+    pub fn remove_transition(&mut self, index: usize) -> bool {
+        if index < self.transitions.len() {
+            self.transitions.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn upsert_video_pose(&mut self, name: String, pose: CharacterVideoPoseDoc) {
+        if let Some(ref slot) = pose.slot
+            && !slot.trim().is_empty()
+            && !self.slots.iter().any(|s| s == slot)
+        {
+            self.slots.push(slot.clone());
+        }
+        self.video.poses.insert(name, pose);
+    }
+
+    pub fn remove_video_pose(&mut self, name: &str) -> bool {
+        if self.video.poses.remove(name).is_none() {
+            return false;
+        }
+        self.basis.retain(|b| b != name);
+        if self.default_expression.as_deref() == Some(name) {
+            self.default_expression = None;
+        }
+        true
+    }
+
+    pub fn upsert_gltf_pose(&mut self, name: String, pose: CharacterGltfPoseDoc) {
+        if let Some(ref slot) = pose.slot
+            && !slot.trim().is_empty()
+            && !self.slots.iter().any(|s| s == slot)
+        {
+            self.slots.push(slot.clone());
+        }
+        self.gltf.poses.insert(name, pose);
+    }
+
+    pub fn remove_gltf_pose(&mut self, name: &str) -> bool {
+        if self.gltf.poses.remove(name).is_none() {
+            return false;
+        }
+        self.basis.retain(|b| b != name);
+        if self.default_expression.as_deref() == Some(name) {
+            self.default_expression = None;
+        }
+        true
+    }
+
+    pub fn set_gltf_pose_morph(&mut self, pose_name: &str, morph_name: &str, weight: f32) -> bool {
+        let Some(pose) = self.gltf.poses.get_mut(pose_name) else {
+            return false;
+        };
+        let clamped = weight.clamp(0.0, 1.0);
+        if clamped <= 0.0005 {
+            pose.morphs.remove(morph_name);
+        } else {
+            pose.morphs.insert(morph_name.to_string(), clamped);
+        }
+        true
+    }
+
+    pub fn toggle_gltf_pose_node(&mut self, pose_name: &str, node_name: &str, hide: bool) -> bool {
+        let Some(pose) = self.gltf.poses.get_mut(pose_name) else {
+            return false;
+        };
+        if hide {
+            if let Some(pos) = pose.hide_nodes.iter().position(|n| n == node_name) {
+                pose.hide_nodes.remove(pos);
+            } else {
+                pose.show_nodes.retain(|n| n != node_name);
+                pose.hide_nodes.push(node_name.to_string());
+            }
+        } else if let Some(pos) = pose.show_nodes.iter().position(|n| n == node_name) {
+            pose.show_nodes.remove(pos);
+        } else {
+            pose.hide_nodes.retain(|n| n != node_name);
+            pose.show_nodes.push(node_name.to_string());
+        }
+        true
+    }
+
+    /// Validates this character inside `project_root` via `hiraku_engine::authoring` so GUI-authored
+    /// `.char.hson` files are guaranteed to load cleanly at runtime.
+    pub fn validate_in_project(&self, project_root: &Path) -> Result<(), String> {
+        let catalog = hiraku_engine::authoring::project_asset_catalog(project_root);
+        if let Some(err) = catalog
+            .warnings
+            .iter()
+            .find(|w| w.starts_with("characters:"))
+        {
+            return Err(err.clone());
+        }
+        if !catalog.characters.iter().any(|c| c.id == self.name) {
+            return Err(format!(
+                "character `{}` was not found in engine catalog after save",
+                self.name
+            ));
+        }
+        Ok(())
     }
 
     pub fn add_slot(&mut self, slot: &str) -> bool {
@@ -616,8 +1290,15 @@ impl CharacterDocument {
         true
     }
 
+    fn has_pose_key(&self, name: &str) -> bool {
+        self.expressions.contains_key(name)
+            || self.parts.contains_key(name)
+            || self.video.poses.contains_key(name)
+            || self.gltf.poses.contains_key(name)
+    }
+
     pub fn toggle_basis_expression(&mut self, expr_name: &str) -> bool {
-        if !self.expressions.contains_key(expr_name) && !self.parts.contains_key(expr_name) {
+        if !self.has_pose_key(expr_name) {
             return false;
         }
         if let Some(pos) = self.basis.iter().position(|b| b == expr_name) {
@@ -634,7 +1315,7 @@ impl CharacterDocument {
             self.default_expression = None;
             return true;
         }
-        if !self.expressions.contains_key(expr_name) && !self.parts.contains_key(expr_name) {
+        if !self.has_pose_key(expr_name) {
             return false;
         }
         self.default_expression = Some(expr_name.to_string());
@@ -981,6 +1662,338 @@ fn parse_vec2(v: Option<&HsonValue>) -> Option<[f32; 2]> {
         _ => return None,
     };
     Some([as_f32(&items[0])?, as_f32(&items[1])?])
+}
+
+fn parse_vec3(v: Option<&HsonValue>) -> Option<[f32; 3]> {
+    let items = match v? {
+        HsonValue::Array(a) if a.len() == 3 => a,
+        _ => return None,
+    };
+    Some([as_f32(&items[0])?, as_f32(&items[1])?, as_f32(&items[2])?])
+}
+
+fn parse_uvec2(v: Option<&HsonValue>) -> Option<[u32; 2]> {
+    let items = match v? {
+        HsonValue::Array(a) if a.len() == 2 => a,
+        _ => return None,
+    };
+    let x = as_f32(&items[0])?.round().max(1.0) as u32;
+    let y = as_f32(&items[1])?.round().max(1.0) as u32;
+    Some([x, y])
+}
+
+fn parse_duration_ms_value(v: &HsonValue) -> Option<u32> {
+    match v {
+        HsonValue::Integer(i) => Some((*i).max(0) as u32),
+        HsonValue::Unsigned(u) => Some((*u).min(u32::MAX as u64) as u32),
+        HsonValue::Float(f) => Some(((*f).max(0.0) * 1000.0).round() as u32),
+        HsonValue::String(s) => {
+            let trimmed = s.trim();
+            if let Some(ms) = trimmed.strip_suffix("ms") {
+                ms.trim().parse::<f64>().ok().map(|v| v.max(0.0).round() as u32)
+            } else if let Some(sec) = trimmed.strip_suffix('s') {
+                sec.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| (v.max(0.0) * 1000.0).round() as u32)
+            } else {
+                trimmed.parse::<f64>().ok().map(|v| v.max(0.0).round() as u32)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_optional_fade_ms(fade: Option<&HsonValue>, fade_ms: Option<&HsonValue>) -> Option<u32> {
+    if let Some(v) = fade_ms
+        && let Some(ms) = as_f32(v)
+    {
+        return Some(ms.max(0.0).round() as u32);
+    }
+    fade.and_then(parse_duration_ms_value)
+}
+
+fn parse_motion_entry(val: &HsonValue, fallback_id: &str) -> CharacterMotionDoc {
+    match val {
+        HsonValue::String(s) => CharacterMotionDoc {
+            clip: s.clone(),
+            ..Default::default()
+        },
+        HsonValue::Map(m) => {
+            let clip = m
+                .get("clip")
+                .or_else(|| m.get("preset"))
+                .and_then(HsonValue::as_str)
+                .unwrap_or(fallback_id)
+                .to_string();
+            let looped = m
+                .get("looped")
+                .and_then(HsonValue::as_bool)
+                .unwrap_or(true);
+            let speed = m.get("speed").and_then(as_f32).unwrap_or(1.0);
+            let frames = match m.get("frames") {
+                Some(HsonValue::Array(arr)) => arr
+                    .iter()
+                    .filter_map(HsonValue::as_str)
+                    .map(ToString::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let fps = m.get("fps").and_then(as_f32).unwrap_or(12.0);
+            let layout = m
+                .get("layout")
+                .and_then(HsonValue::as_str)
+                .map(ToString::to_string);
+            CharacterMotionDoc {
+                clip,
+                looped,
+                speed,
+                frames,
+                fps,
+                layout,
+            }
+        }
+        _ => CharacterMotionDoc {
+            clip: fallback_id.to_string(),
+            ..Default::default()
+        },
+    }
+}
+
+fn parse_motions(val: Option<&HsonValue>) -> BTreeMap<String, CharacterMotionDoc> {
+    let mut out = BTreeMap::new();
+    match val {
+        Some(HsonValue::Map(mm)) => {
+            for (id, entry) in mm {
+                out.insert(id.clone(), parse_motion_entry(entry, id));
+            }
+        }
+        Some(HsonValue::Array(arr)) => {
+            for entry in arr {
+                if let Some(m) = entry.as_map()
+                    && let Some(id) = m.get("id").and_then(HsonValue::as_str)
+                {
+                    out.insert(id.to_string(), parse_motion_entry(entry, id));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn parse_transitions(val: Option<&HsonValue>) -> Vec<CharacterTransitionDoc> {
+    let mut out = Vec::new();
+    let Some(HsonValue::Array(arr)) = val else {
+        return out;
+    };
+    for item in arr {
+        let Some(m) = item.as_map() else {
+            continue;
+        };
+        let Some(from) = m.get("from").and_then(HsonValue::as_str) else {
+            continue;
+        };
+        let Some(to) = m.get("to").and_then(HsonValue::as_str) else {
+            continue;
+        };
+        let Some(clip) = m.get("clip").and_then(HsonValue::as_str) else {
+            continue;
+        };
+        let entry_fade_ms = parse_optional_fade_ms(
+            m.get("entry_fade").or_else(|| m.get("entryFade")),
+            m.get("entry_fade_ms").or_else(|| m.get("entryFadeMs")),
+        );
+        let exit_fade_ms = parse_optional_fade_ms(
+            m.get("exit_fade").or_else(|| m.get("exitFade")),
+            m.get("exit_fade_ms").or_else(|| m.get("exitFadeMs")),
+        );
+        out.push(CharacterTransitionDoc {
+            from: from.to_string(),
+            to: to.to_string(),
+            clip: clip.to_string(),
+            entry_fade_ms,
+            exit_fade_ms,
+        });
+    }
+    out
+}
+
+fn parse_video_doc(map: &HsonMap, kind: ActorKind, slots: &mut Vec<String>) -> CharacterVideoDoc {
+    let mut doc = CharacterVideoDoc::default();
+    let section = map.get("video").and_then(HsonValue::as_map);
+
+    if let Some(s) = section
+        .and_then(|v| v.get("scale"))
+        .or_else(|| (kind == ActorKind::Video).then(|| map.get("scale")).flatten())
+        .and_then(as_f32)
+    {
+        doc.scale = s;
+    }
+    if let Some(off) = parse_vec2(
+        section
+            .and_then(|v| v.get("offset"))
+            .or_else(|| (kind == ActorKind::Video).then(|| map.get("offset")).flatten()),
+    ) {
+        doc.offset = off;
+    }
+    doc.size = parse_vec2(
+        section
+            .and_then(|v| v.get("size"))
+            .or_else(|| (kind == ActorKind::Video).then(|| map.get("size")).flatten()),
+    );
+
+    let mut parse_poses_map = |poses_map: &HsonMap| {
+        for (pose_name, pval) in poses_map {
+            let entry = match pval {
+                HsonValue::String(s) => CharacterVideoPoseDoc {
+                    slot: None,
+                    clip: Some(s.clone()),
+                    motion: None,
+                },
+                HsonValue::Map(pm) => {
+                    let slot = pm.get("slot").and_then(HsonValue::as_str).map(ToString::to_string);
+                    if let Some(ref s) = slot
+                        && !slots.iter().any(|existing| existing == s)
+                    {
+                        slots.push(s.clone());
+                    }
+                    CharacterVideoPoseDoc {
+                        slot,
+                        clip: pm.get("clip").and_then(HsonValue::as_str).map(ToString::to_string),
+                        motion: pm.get("motion").and_then(HsonValue::as_str).map(ToString::to_string),
+                    }
+                }
+                _ => continue,
+            };
+            doc.poses.insert(pose_name.clone(), entry);
+        }
+    };
+    if kind == ActorKind::Video
+        && let Some(HsonValue::Map(top_poses)) = map.get("poses")
+    {
+        parse_poses_map(top_poses);
+    }
+    if let Some(HsonValue::Map(sec_poses)) = section.and_then(|v| v.get("poses")) {
+        parse_poses_map(sec_poses);
+    }
+    doc
+}
+
+fn parse_gltf_doc(map: &HsonMap, kind: ActorKind, slots: &mut Vec<String>) -> CharacterGltfDoc {
+    let mut doc = CharacterGltfDoc::default();
+    let section = map.get("gltf").and_then(HsonValue::as_map);
+
+    if let Some(model) = section
+        .and_then(|g| g.get("model"))
+        .or_else(|| map.get("model"))
+        .and_then(HsonValue::as_str)
+    {
+        doc.model = model.to_string();
+    }
+    if let Some(s) = section
+        .and_then(|g| g.get("scale"))
+        .or_else(|| (kind == ActorKind::Gltf).then(|| map.get("scale")).flatten())
+        .and_then(as_f32)
+    {
+        doc.scale = s;
+    }
+    if let Some(off) = parse_vec2(
+        section
+            .and_then(|g| g.get("offset"))
+            .or_else(|| (kind == ActorKind::Gltf).then(|| map.get("offset")).flatten()),
+    ) {
+        doc.offset = off;
+    }
+    if let Some(cam_map) = section
+        .and_then(|g| g.get("camera"))
+        .or_else(|| map.get("camera"))
+        .and_then(HsonValue::as_map)
+    {
+        if let Some(d) = cam_map.get("distance").and_then(as_f32) {
+            doc.camera.distance = d;
+        }
+        if let Some(fov) = cam_map
+            .get("fov_deg")
+            .or_else(|| cam_map.get("fovDeg"))
+            .or_else(|| cam_map.get("fov"))
+            .and_then(as_f32)
+        {
+            doc.camera.fov_deg = fov;
+        }
+        if let Some(la) = parse_vec3(cam_map.get("look_at").or_else(|| cam_map.get("lookAt"))) {
+            doc.camera.look_at = la;
+        }
+        if let Some(off) = parse_vec2(cam_map.get("offset")) {
+            doc.camera.offset = off;
+        }
+        if let Some(res) = parse_uvec2(cam_map.get("resolution")) {
+            doc.camera.resolution = res;
+        }
+        if let Some(li) = cam_map
+            .get("light_intensity")
+            .or_else(|| cam_map.get("lightIntensity"))
+            .and_then(as_f32)
+        {
+            doc.camera.light_intensity = li;
+        }
+    }
+
+    let mut parse_poses_map = |poses_map: &HsonMap| {
+        for (pose_name, pval) in poses_map {
+            let Some(pm) = pval.as_map() else {
+                continue;
+            };
+            let slot = pm.get("slot").and_then(HsonValue::as_str).map(ToString::to_string);
+            if let Some(ref s) = slot
+                && !slots.iter().any(|existing| existing == s)
+            {
+                slots.push(s.clone());
+            }
+            let mut morphs = BTreeMap::new();
+            if let Some(HsonValue::Map(mmap)) = pm.get("morphs") {
+                for (mname, mval) in mmap {
+                    if let Some(w) = as_f32(mval) {
+                        morphs.insert(mname.clone(), w.clamp(0.0, 1.0));
+                    }
+                }
+            }
+            let show_nodes = match pm.get("show_nodes").or_else(|| pm.get("showNodes")) {
+                Some(HsonValue::Array(arr)) => arr
+                    .iter()
+                    .filter_map(HsonValue::as_str)
+                    .map(ToString::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let hide_nodes = match pm.get("hide_nodes").or_else(|| pm.get("hideNodes")) {
+                Some(HsonValue::Array(arr)) => arr
+                    .iter()
+                    .filter_map(HsonValue::as_str)
+                    .map(ToString::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            doc.poses.insert(
+                pose_name.clone(),
+                CharacterGltfPoseDoc {
+                    slot,
+                    morphs,
+                    show_nodes,
+                    hide_nodes,
+                },
+            );
+        }
+    };
+    if kind == ActorKind::Gltf
+        && let Some(HsonValue::Map(top_poses)) = map.get("poses")
+    {
+        parse_poses_map(top_poses);
+    }
+    if let Some(HsonValue::Map(sec_poses)) = section.and_then(|g| g.get("poses")) {
+        parse_poses_map(sec_poses);
+    }
+    doc
 }
 
 fn parse_vec4(v: Option<&HsonValue>) -> Option<[f32; 4]> {
@@ -1338,5 +2351,165 @@ mod tests {
             doc.expressions["combo_scene"].expressions,
             vec!["neutral".to_string(), "happy".to_string()]
         );
+    }
+
+    #[test]
+    fn round_trips_multi_mode_layered2d_video_and_gltf_with_engine_validation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_char_doc_multimode_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("characters")).unwrap();
+        fs::create_dir_all(tmp.join("models")).unwrap();
+        fs::create_dir_all(tmp.join("movies/actors")).unwrap();
+        fs::write(
+            tmp.join("settings.hson"),
+            ".{ name: \"MultiModeTest\", canvasSize: (1280, 720), startup: \"startup.hks\" }\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("startup.hks"), "log(\"ok\")\n").unwrap();
+
+        // Synthetic GLB with morph targets & animations
+        let json_str = r#"{"asset":{"version":"2.0"},"nodes":[{"name":"Head","mesh":0},{"name":"Cape","mesh":0}],"meshes":[{"name":"Face","extras":{"targetNames":["expr_smile","expr_blink"]},"primitives":[{"attributes":{"POSITION":0}}]}],"animations":[{"name":"idle_breathe"},{"name":"wave"}]}"#;
+        let mut json_bytes = json_str.as_bytes().to_vec();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let total = 20 + json_bytes.len() as u32;
+        let mut glb = Vec::with_capacity(total as usize);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&total.to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        fs::write(tmp.join("models/hero.glb"), &glb).unwrap();
+
+        let summary = hiraku_engine::authoring::inspect_gltf_asset(&glb).expect("inspect glb");
+        assert_eq!(summary.animation_clips, vec!["idle_breathe", "wave"]);
+        assert_eq!(summary.morph_target_names, vec!["expr_smile", "expr_blink"]);
+        assert_eq!(summary.mesh_nodes, vec!["Head", "Cape"]);
+
+        // 1. Plain Layered2d omits `kind` for 100% backward compatibility
+        let plain_2d = CharacterDocument::new_empty("legacy_2d");
+        let plain_hson = plain_2d.to_hson();
+        assert!(!plain_hson.contains("kind:"), "plain Layered2d must omit kind: {plain_hson}");
+        assert!(!plain_hson.contains("motions:"));
+
+        // 2. 3D glTF character round-trip + engine catalog validation
+        let mut gltf_doc = CharacterDocument::new_with_kind("hero_3d", ActorKind::Gltf);
+        gltf_doc.gltf.model = "models/hero.glb".to_string();
+        gltf_doc.gltf.camera = CharacterGltfCameraDoc {
+            distance: 1.8,
+            fov_deg: 32.0,
+            look_at: [0.0, 0.95, 0.0],
+            offset: [0.0, 12.0],
+            resolution: [1024, 1024],
+            light_intensity: 1.2,
+        };
+        gltf_doc.upsert_gltf_pose(
+            "smile".to_string(),
+            CharacterGltfPoseDoc {
+                slot: Some("face".to_string()),
+                morphs: BTreeMap::from([("expr_smile".to_string(), 0.85)]),
+                show_nodes: vec!["Head".to_string()],
+                hide_nodes: vec!["Cape".to_string()],
+            },
+        );
+        gltf_doc.upsert_motion(
+            "idle".to_string(),
+            CharacterMotionDoc {
+                clip: "idle_breathe".to_string(),
+                looped: true,
+                speed: 1.0,
+                ..Default::default()
+            },
+        );
+        gltf_doc.upsert_motion(
+            "wave".to_string(),
+            CharacterMotionDoc {
+                clip: "wave".to_string(),
+                looped: false,
+                speed: 1.1,
+                ..Default::default()
+            },
+        );
+        gltf_doc.add_transition(CharacterTransitionDoc {
+            from: "idle".to_string(),
+            to: "wave".to_string(),
+            clip: "wave".to_string(),
+            entry_fade_ms: Some(90),
+            exit_fade_ms: Some(120),
+        });
+        gltf_doc.default_motion = Some("idle".to_string());
+        gltf_doc.default_fade_ms = Some(150);
+        let gltf_rel = gltf_doc.save_to_project(&tmp, None).expect("save gltf char");
+        let gltf_parsed =
+            CharacterDocument::parse(&fs::read_to_string(tmp.join(&gltf_rel)).unwrap())
+                .expect("re-parse gltf");
+        assert_eq!(gltf_parsed.kind, ActorKind::Gltf);
+        assert_eq!(gltf_parsed.gltf.model, "models/hero.glb");
+        assert_eq!(gltf_parsed.gltf.camera.fov_deg, 32.0);
+        assert_eq!(gltf_parsed.gltf.poses["smile"].morphs["expr_smile"], 0.85);
+        assert_eq!(gltf_parsed.gltf.poses["smile"].hide_nodes, vec!["Cape"]);
+        assert_eq!(gltf_parsed.transitions.len(), 1);
+        assert_eq!(gltf_parsed.transitions[0].entry_fade_ms, Some(90));
+        assert_eq!(gltf_parsed.default_fade_ms, Some(150));
+
+        // 3. Video character round-trip + engine catalog validation
+        fs::write(tmp.join("movies/actors/idle.webm"), b"stub").unwrap();
+        fs::write(tmp.join("movies/actors/turn.webm"), b"stub").unwrap();
+        let mut vid_doc = CharacterDocument::new_with_kind("holo_vid", ActorKind::Video);
+        vid_doc.upsert_motion(
+            "idle".to_string(),
+            CharacterMotionDoc {
+                clip: "movies/actors/idle.webm".to_string(),
+                looped: true,
+                speed: 1.0,
+                layout: Some("vertical".to_string()),
+                ..Default::default()
+            },
+        );
+        vid_doc.add_transition(CharacterTransitionDoc {
+            from: "idle".to_string(),
+            to: "*".to_string(),
+            clip: "movies/actors/turn.webm".to_string(),
+            entry_fade_ms: Some(80),
+            exit_fade_ms: None,
+        });
+        vid_doc.upsert_video_pose(
+            "alt".to_string(),
+            CharacterVideoPoseDoc {
+                slot: None,
+                clip: Some("movies/actors/idle.webm".to_string()),
+                motion: Some("idle".to_string()),
+            },
+        );
+        vid_doc.default_motion = Some("idle".to_string());
+        vid_doc.default_fade_ms = Some(200);
+        let vid_rel = vid_doc.save_to_project(&tmp, None).expect("save video char");
+        let vid_parsed =
+            CharacterDocument::parse(&fs::read_to_string(tmp.join(&vid_rel)).unwrap())
+                .expect("re-parse video");
+        assert_eq!(vid_parsed.kind, ActorKind::Video);
+        assert_eq!(vid_parsed.motions["idle"].clip, "movies/actors/idle.webm");
+        assert_eq!(vid_parsed.motions["idle"].layout.as_deref(), Some("vertical"));
+        assert_eq!(vid_parsed.transitions[0].to, "*");
+
+        // Validate BOTH characters in hiraku_engine catalog!
+        gltf_doc.validate_in_project(&tmp).expect("gltf valid in engine");
+        vid_doc.validate_in_project(&tmp).expect("video valid in engine");
+        let catalog = hiraku_engine::authoring::project_asset_catalog(&tmp);
+        let g = catalog.characters.iter().find(|c| c.id == "hero_3d").unwrap();
+        assert_eq!(g.kind, "gltf");
+        assert_eq!(g.model_path.as_deref(), Some("models/hero.glb"));
+        assert_eq!(g.poses, vec!["smile".to_string()]);
+        assert_eq!(g.motions, vec!["idle".to_string(), "wave".to_string()]);
+        let v = catalog.characters.iter().find(|c| c.id == "holo_vid").unwrap();
+        assert_eq!(v.kind, "video");
+        assert_eq!(v.motions, vec!["idle".to_string()]);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

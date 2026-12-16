@@ -108,6 +108,8 @@ enum DropdownTarget {
     None,
     BackgroundTransition,
     DialogueSpeaker,
+    CharacterQuickMotion,
+    CharacterQuickPlay,
     FluentRootArg {
         arg_index: usize,
     },
@@ -1376,6 +1378,34 @@ fn rebuild_inspector_on_change(
                         "Await (.await())",
                         FieldBinding::BoolFlag,
                         *awaited,
+                    );
+                    let char_entry = project
+                        .assets
+                        .engine_catalog
+                        .characters
+                        .iter()
+                        .find(|c| c.id.eq_ignore_ascii_case(name.trim()));
+                    let motion_placeholder = match char_entry {
+                        Some(c) if !c.motions.is_empty() => {
+                            format!("Pick motion ({})...", c.motions.len())
+                        }
+                        _ => "Add .motion(...)...".to_string(),
+                    };
+                    spawn_dropdown_trigger_row(
+                        &mut commands,
+                        body_entity,
+                        "Motion",
+                        "",
+                        &motion_placeholder,
+                        DropdownTarget::CharacterQuickMotion,
+                    );
+                    spawn_dropdown_trigger_row(
+                        &mut commands,
+                        body_entity,
+                        "Play Clip",
+                        "",
+                        "Add .play(...) one-shot...",
+                        DropdownTarget::CharacterQuickPlay,
                     );
                     if let Some(builder) = fluent_insertion_builder(&item.fields) {
                         spawn_add_fluent_property_button(&mut commands, body_entity, builder);
@@ -5663,6 +5693,7 @@ fn fluent_param_label(index: usize, param: &FluentParamSchema, single: bool) -> 
             AssetHint::Texture => "Texture".into(),
             AssetHint::Character => "Character".into(),
             AssetHint::CharacterPose => "Pose".into(),
+            AssetHint::CharacterMotion => "Motion".into(),
             AssetHint::Music => "Music".into(),
             AssetHint::Sfx => "SFX".into(),
             AssetHint::Voice => "Voice".into(),
@@ -6209,6 +6240,26 @@ fn build_dropdown_options(
                 })
                 .collect()
         }
+        DropdownTarget::CharacterQuickMotion | DropdownTarget::CharacterQuickPlay => {
+            let actor_id = match draft {
+                CommandFields::Character { name, .. } => {
+                    let t = name.trim();
+                    (!t.is_empty()).then_some(t)
+                }
+                _ => None,
+            };
+            let is_play = matches!(target, DropdownTarget::CharacterQuickPlay);
+            let mut opts = collect_character_motion_options(project, actor_id, "");
+            if !is_play {
+                opts.push(DropdownOption {
+                    selected: false,
+                    label: ".stopMotion()".to_string(),
+                    insert_value: "__stopMotion__".to_string(),
+                    detail: "stop active motion".to_string(),
+                });
+            }
+            opts
+        }
         DropdownTarget::FluentRootArg { arg_index } => {
             let CommandFields::FluentCall {
                 root_callee,
@@ -6589,6 +6640,7 @@ fn short_param_kind_name(param: &FluentParamSchema) -> String {
         FluentParamKind::Duration => "Duration".to_string(),
         FluentParamKind::String { asset_hint } => match asset_hint {
             AssetHint::CharacterPose => "Pose".into(),
+            AssetHint::CharacterMotion => "Motion".into(),
             AssetHint::Texture => "Texture".into(),
             AssetHint::Music => "Music".into(),
             AssetHint::Sfx => "SFX".into(),
@@ -6786,6 +6838,9 @@ fn options_for_param(
                     }
                     out
                 }
+                AssetHint::CharacterMotion => {
+                    collect_character_motion_options(project, actor_char_id, current)
+                }
                 AssetHint::Script => {
                     let active_script = project.active_tab.as_deref().unwrap_or("startup.hks");
                     project
@@ -6809,6 +6864,73 @@ fn options_for_param(
         }
         _ => Vec::new(),
     }
+}
+
+fn collect_character_motion_options(
+    project: &EditorProject,
+    actor_char_id: Option<&str>,
+    current: &str,
+) -> Vec<DropdownOption> {
+    let mut out = Vec::new();
+    let mut matched_kind: Option<&str> = None;
+    for c in &project.assets.engine_catalog.characters {
+        if let Some(target_char) = actor_char_id
+            && !c.id.eq_ignore_ascii_case(target_char)
+            && !c.display_name.eq_ignore_ascii_case(target_char)
+        {
+            continue;
+        }
+        matched_kind = Some(c.kind.as_str());
+        for motion in &c.motions {
+            let quoted = format!("\"{}\"", crate::model::command_list::escape_hks_string(motion));
+            out.push(DropdownOption {
+                selected: current.trim() == quoted,
+                label: motion.clone(),
+                insert_value: quoted,
+                detail: format!("{} ({})", c.id, c.kind),
+            });
+            if out.len() >= 120 {
+                break;
+            }
+        }
+        if out.len() >= 120 {
+            break;
+        }
+    }
+    if out.is_empty() && actor_char_id.is_some() && matched_kind != Some("layered2d") {
+        // Fall back to all project character motions if target actor had none declared yet.
+        for c in &project.assets.engine_catalog.characters {
+            for motion in &c.motions {
+                let quoted = format!("\"{}\"", crate::model::command_list::escape_hks_string(motion));
+                out.push(DropdownOption {
+                    selected: current.trim() == quoted,
+                    label: motion.clone(),
+                    insert_value: quoted,
+                    detail: format!("{} ({})", c.id, c.kind),
+                });
+                if out.len() >= 64 {
+                    break;
+                }
+            }
+        }
+    }
+    if out.is_empty() || matched_kind == Some("layered2d") {
+        for (preset, desc) in [
+            ("breathe", "2D procedural breathing"),
+            ("bob", "2D procedural bobbing"),
+        ] {
+            let quoted = format!("\"{preset}\"");
+            if !out.iter().any(|o| o.insert_value == quoted) {
+                out.push(DropdownOption {
+                    selected: current.trim() == quoted,
+                    label: preset.to_string(),
+                    insert_value: quoted,
+                    detail: desc.to_string(),
+                });
+            }
+        }
+    }
+    out
 }
 
 fn infer_actor_character_id(
@@ -6850,6 +6972,19 @@ fn default_expr_for_kind(
                 .and_then(|c| c.poses.first())
                 .map(|p| format!("\"{}\"", crate::model::command_list::escape_hks_string(p)))
                 .unwrap_or_else(|| "\"\"".into()),
+            AssetHint::CharacterMotion => project
+                .assets
+                .engine_catalog
+                .characters
+                .iter()
+                .find(|c| {
+                    actor_char_id
+                        .map(|t| c.id.eq_ignore_ascii_case(t) || c.display_name.eq_ignore_ascii_case(t))
+                        .unwrap_or(true)
+                })
+                .and_then(|c| c.motions.first())
+                .map(|m| format!("\"{}\"", crate::model::command_list::escape_hks_string(m)))
+                .unwrap_or_else(|| "\"breathe\"".into()),
             AssetHint::Texture => project
                 .assets
                 .matching_texture_ids("", 1)
@@ -7222,6 +7357,28 @@ fn on_dropdown_option_press(
         DropdownTarget::DialogueSpeaker => {
             if let CommandFields::Dialogue { speaker, .. } = draft {
                 *speaker = opt.insert_value;
+            }
+        }
+        DropdownTarget::CharacterQuickMotion | DropdownTarget::CharacterQuickPlay => {
+            let is_play = matches!(target, DropdownTarget::CharacterQuickPlay);
+            if !matches!(draft, CommandFields::FluentCall { .. })
+                && let Some(promoted) = promote_to_fluent_call(draft)
+            {
+                *draft = promoted;
+            }
+            if let CommandFields::FluentCall { modifiers, .. } = draft {
+                let new_mod = if opt.insert_value == "__stopMotion__" {
+                    FluentModifierCall {
+                        method: "stopMotion".to_string(),
+                        args: Vec::new(),
+                    }
+                } else {
+                    FluentModifierCall {
+                        method: if is_play { "play" } else { "motion" }.to_string(),
+                        args: vec![opt.insert_value],
+                    }
+                };
+                insert_fluent_modifier_smart(modifiers, new_mod, false);
             }
         }
         DropdownTarget::FluentRootArg { arg_index } => {

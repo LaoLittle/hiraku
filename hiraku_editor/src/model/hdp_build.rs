@@ -104,14 +104,20 @@ pub fn build_hdp_package(
 
     // 2. Walk `project_root` recursively to detect PSDs & non-standard videos.
     let mut all_project_files = Vec::new();
-    collect_files_recursive(project_root, project_root, &mut all_project_files);
+    let mut has_skipped_junk = false;
+    collect_files_recursive(
+        project_root,
+        project_root,
+        &mut all_project_files,
+        &mut has_skipped_junk,
+    );
     all_project_files.sort();
 
     let mut excluded_psd_files = Vec::new();
     let mut transcoded_videos: Vec<(String, String)> = Vec::new();
     let mut video_rewrites: BTreeMap<String, String> = BTreeMap::new();
     let mut video_cache_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut deferred_movie_descs: Vec<(String, PathBuf)> = Vec::new();
+    let mut deferred_video_descs: Vec<(String, PathBuf)> = Vec::new();
     let mut passthrough_files: Vec<(String, PathBuf)> = Vec::new();
 
     for rel in all_project_files {
@@ -120,8 +126,8 @@ pub fn build_hdp_package(
             continue;
         }
         let abs = project_root.join(&rel);
-        if rel.ends_with(".movie.hson") {
-            deferred_movie_descs.push((rel, abs));
+        if is_video_referencing_descriptor(&rel) {
+            deferred_video_descs.push((rel, abs));
             continue;
         }
         if is_video_path(&rel) {
@@ -161,7 +167,8 @@ pub fn build_hdp_package(
         fs::create_dir_all(parent).map_err(|e| format!("failed to create output dir: {e}"))?;
     }
 
-    let needs_staging = !excluded_psd_files.is_empty()
+    let needs_staging = has_skipped_junk
+        || !excluded_psd_files.is_empty()
         || !psd_sync.virtual_files.is_empty()
         || !transcoded_videos.is_empty();
 
@@ -192,13 +199,13 @@ pub fn build_hdp_package(
                 seen.insert(rel.clone());
                 stage_link_or_copy(abs, &stage_dir.join(rel))?;
             }
-            for (rel, abs) in &deferred_movie_descs {
+            for (rel, abs) in &deferred_video_descs {
                 seen.insert(rel.clone());
                 let dst = stage_dir.join(rel);
                 if video_rewrites.is_empty() {
                     stage_link_or_copy(abs, &dst)?;
                 } else {
-                    let rewritten = rewrite_movie_descriptor(rel, abs, &video_rewrites)?;
+                    let rewritten = rewrite_video_descriptor(rel, abs, &video_rewrites)?;
                     if let Some(parent) = dst.parent() {
                         fs::create_dir_all(parent)
                             .map_err(|e| format!("failed to create staging subdir: {e}"))?;
@@ -264,8 +271,8 @@ pub fn build_hdp_package(
             let bytes = fs::read(&abs).map_err(|e| format!("failed to read `{rel}`: {e}"))?;
             staged_files.insert(rel, bytes);
         }
-        for (rel, abs) in deferred_movie_descs {
-            let text = rewrite_movie_descriptor(&rel, &abs, &video_rewrites)?;
+        for (rel, abs) in deferred_video_descs {
+            let text = rewrite_video_descriptor(&rel, &abs, &video_rewrites)?;
             staged_files.insert(rel, text.into_bytes());
         }
         for (target_rel, cached) in video_cache_paths {
@@ -334,7 +341,36 @@ fn stage_link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn rewrite_movie_descriptor(
+fn is_video_referencing_descriptor(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.ends_with(".movie.hson")
+        || lower.ends_with(".char.hson")
+        || lower.ends_with("/character.hson")
+        || lower == "character.hson"
+}
+
+fn relative_from_dir(base_dir: &str, target_virt: &str) -> Option<String> {
+    let base_parts: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let target_parts: Vec<&str> = target_virt.split('/').filter(|s| !s.is_empty()).collect();
+    if target_parts.is_empty() {
+        return None;
+    }
+    let common = base_parts
+        .iter()
+        .zip(target_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out = Vec::new();
+    for _ in common..base_parts.len() {
+        out.push("..");
+    }
+    for seg in &target_parts[common..] {
+        out.push(seg);
+    }
+    (!out.is_empty()).then(|| out.join("/"))
+}
+
+fn rewrite_video_descriptor(
     rel: &str,
     abs: &Path,
     video_rewrites: &BTreeMap<String, String>,
@@ -361,6 +397,14 @@ fn rewrite_movie_descriptor(
             == parent_dir;
         if text.contains(old_virt) {
             text = text.replace(old_virt, new_virt);
+        }
+        if let (Some(old_rel), Some(new_rel)) = (
+            relative_from_dir(&parent_dir, old_virt),
+            relative_from_dir(&parent_dir, new_virt),
+        ) && old_rel != *old_virt
+            && text.contains(&old_rel)
+        {
+            text = text.replace(&old_rel, &new_rel);
         } else if same_dir && text.contains(old_name) {
             text = text.replace(old_name, new_name);
         }
@@ -473,7 +517,12 @@ pub fn transcode_video_to_av1_opus_cached(
     Err(last_err)
 }
 
-fn collect_files_recursive(root: &Path, dir: &Path, out: &mut Vec<String>) {
+fn collect_files_recursive(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<String>,
+    has_skipped_junk: &mut bool,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -482,10 +531,13 @@ fn collect_files_recursive(root: &Path, dir: &Path, out: &mut Vec<String>) {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str == ".DS_Store" || name_str == "Thumbs.db" || name_str.starts_with('.') {
+            if name_str != ".hiraku-editor.hson" && name_str != ".hiraku-editor-recovery" {
+                *has_skipped_junk = true;
+            }
             continue;
         }
         if path.is_dir() {
-            collect_files_recursive(root, &path, out);
+            collect_files_recursive(root, &path, out, has_skipped_junk);
         } else if let Ok(rel) = path.strip_prefix(root) {
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }
@@ -560,6 +612,101 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hdp_build_packs_models_glb_gltf_bin_and_character_video_clips() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_hdp_build_models_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let project = tmp.join("project");
+        let temp = tmp.join("temp");
+        let build = tmp.join("build");
+        fs::create_dir_all(project.join("models/rig")).unwrap();
+        fs::create_dir_all(project.join("characters/clips")).unwrap();
+        fs::write(project.join("startup.hks"), "log(\"ok\")\n").unwrap();
+
+        // Synthetic 3D glTF / GLB / BIN assets under `models/**`
+        let minimal_glb = build_minimal_synthetic_glb();
+        fs::write(project.join("models/hero.glb"), &minimal_glb).unwrap();
+        fs::write(
+            project.join("models/rig/prop.gltf"),
+            "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"prop.bin\",\"byteLength\":4}]}",
+        )
+        .unwrap();
+        fs::write(project.join("models/rig/prop.bin"), [1u8, 2, 3, 4]).unwrap();
+        fs::write(project.join("models/.DS_Store"), b"junk").unwrap();
+        fs::write(
+            project.join("characters/hero_3d.char.hson"),
+            ".{ name: \"hero_3d\", kind: \"gltf\", model: \"models/hero.glb\" }\n",
+        )
+        .unwrap();
+
+        let clip_mp4 = project.join("characters/clips/idle.mp4");
+        let has_ffmpeg = Command::new("ffmpeg")
+            .args([
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=green:s=64x64:d=0.2:r=10",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                clip_mp4.to_str().unwrap(),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        if has_ffmpeg {
+            fs::write(
+                project.join("characters/hero_vid.char.hson"),
+                ".{ name: \"hero_vid\", kind: \"video\", motions: .{ idle: .{ clip: \"characters/clips/idle.mp4\", looped: true } } }\n",
+            )
+            .unwrap();
+        }
+
+        let report =
+            build_hdp_package(&project, &temp, &build, "Models VN", &HdpBuildOptions::default())
+                .expect("build HDP package with models");
+        let reader = hiraku_hdp::Archive::open(&report.output_path).expect("open HDP");
+        assert_eq!(
+            reader.read_file("models/hero.glb").expect("glb packed"),
+            minimal_glb
+        );
+        assert!(reader.read_file("models/rig/prop.gltf").is_ok(), "gltf packed");
+        assert_eq!(
+            reader.read_file("models/rig/prop.bin").expect("bin packed"),
+            vec![1u8, 2, 3, 4]
+        );
+        assert!(reader.read_file("models/.DS_Store").is_err(), ".DS_Store excluded");
+        if has_ffmpeg {
+            assert!(
+                reader.read_file("characters/clips/idle.webm").is_ok(),
+                "character video clip transcoded & packed"
+            );
+            let char_desc =
+                String::from_utf8(reader.read_file("characters/hero_vid.char.hson").unwrap())
+                    .unwrap();
+            assert!(
+                char_desc.contains("characters/clips/idle.webm"),
+                "character descriptor rewritten to transcoded webm: {char_desc}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn build_minimal_synthetic_glb() -> Vec<u8> {
+        let mut json = b"{\"asset\":{\"version\":\"2.0\"}}".to_vec();
+        while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+        let total_len = 12 + 8 + json.len() as u32;
+        let mut buf = Vec::with_capacity(total_len as usize);
+        buf.extend_from_slice(b"glTF");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&total_len.to_le_bytes());
+        buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&0x4E4F534Au32.to_le_bytes()); // JSON
+        buf.extend_from_slice(&json);
+        buf
     }
 
     fn build_minimal_flat_psd() -> Vec<u8> {

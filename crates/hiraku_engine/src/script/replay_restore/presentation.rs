@@ -65,10 +65,48 @@ impl Presentation {
                 placement_animation,
                 ..
             } => *placement_animation = Some(instant),
-            HideCharacter { duration, .. } | StopBgm { duration } => *duration = std::time::Duration::ZERO,
+            HideCharacter { actor_id, duration, .. } => {
+                *duration = std::time::Duration::ZERO;
+                let target = actor_id.clone();
+                self.effects.retain(|e| {
+                    !matches!(
+                        e,
+                        ActorClipMotion { actor_id: old, .. }
+                            if target.as_deref().is_none_or(|id| id == old)
+                    )
+                });
+            }
+            StopBgm { duration } => *duration = std::time::Duration::ZERO,
             ActorMotion { transition, .. } => {
                 transition.animation = instant;
                 transition.oscillation = None;
+            }
+            ActorClipMotion {
+                actor_id,
+                kind,
+                duration,
+                ..
+            } => {
+                use crate::script::actor_motion::ActorClipMotionKind;
+                match kind {
+                    ActorClipMotionKind::Loop => {
+                        *duration = Some(std::time::Duration::ZERO);
+                        let target = actor_id.clone();
+                        self.effects.retain(|e| {
+                            !matches!(e, ActorClipMotion { actor_id: old, .. } if old == &target)
+                        });
+                    }
+                    ActorClipMotionKind::OneShot => {
+                        return Ok(());
+                    }
+                    ActorClipMotionKind::Clear => {
+                        let target = actor_id.clone();
+                        self.effects.retain(|e| {
+                            !matches!(e, ActorClipMotion { actor_id: old, .. } if old == &target)
+                        });
+                        return Ok(());
+                    }
+                }
             }
             ActorBlur {
                 actor_id, radius, ..
@@ -164,12 +202,17 @@ impl Presentation {
                     Err(format!("picture `{id}` does not exist"))
                 };
             }
+            StopActorMotion { actor_id } => {
+                let target = actor_id.clone();
+                self.effects.retain(|e| {
+                    !matches!(e, ActorClipMotion { actor_id: old, .. } if old == &target)
+                });
+            }
             PostProcess { .. }
             | SceneTitles(_)
             | Clip(_)
             | SetActorDepth { .. }
             | StartActorJitter { .. }
-            | StopActorMotion { .. }
             | DialogueSpeed(_)
             | VoicePaused(_) => (),
             // Input, persistence, transient audio and notifications must not be replayed into ECS.

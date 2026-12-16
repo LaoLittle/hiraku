@@ -392,6 +392,14 @@ impl StageRuntime {
     pub(crate) fn ready(&self, state: &StageSnapshot) -> bool {
         self.id == Some(state.id) && self.path.as_deref() == Some(&state.path) && self.instantiated
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_ready(&mut self, id: u64, path: &str, definition: StageDefinition) {
+        self.id = Some(id);
+        self.path = Some(path.to_owned());
+        self.instantiated = true;
+        self.definition = Some(definition);
+    }
 }
 
 pub(super) fn sync(

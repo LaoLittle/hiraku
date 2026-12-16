@@ -2826,16 +2826,13 @@ impl EditorProject {
             if let Ok(doc) = super::character_doc::CharacterDocument::parse(&source) {
                 let char_id = doc.name.trim().to_string();
                 if !char_id.is_empty() {
-                    let poses: Vec<String> = doc
-                        .expressions
-                        .keys()
-                        .filter(|name| !name.starts_with("__"))
-                        .cloned()
-                        .collect();
                     let entry = hiraku_engine::authoring::ProjectCharacterEntry {
                         id: char_id.clone(),
                         display_name: char_id.clone(),
-                        poses,
+                        kind: doc.kind.as_hson_str().to_string(),
+                        poses: doc.public_pose_names(),
+                        motions: doc.motion_names(),
+                        model_path: doc.model_path(),
                     };
                     if let Some(existing) = self
                         .assets
@@ -3088,6 +3085,32 @@ impl EditorProject {
                                             &id,
                                             &mut static_diags,
                                         );
+                                    }
+                                }
+                                AssetHint::CharacterMotion if has_engine_characters => {
+                                    if let Some(char_id) = resolved_actor_id.as_deref()
+                                        && let Some(entry) = self
+                                            .assets
+                                            .engine_catalog
+                                            .characters
+                                            .iter()
+                                            .find(|c| c.id.eq_ignore_ascii_case(char_id))
+                                    {
+                                        let is_builtin_2d_preset = entry.kind == "layered2d"
+                                            && matches!(id.as_str(), "breathe" | "bob" | "sway" | "idle");
+                                        if !is_builtin_2d_preset
+                                            && !entry.motions.is_empty()
+                                            && !entry.motions.iter().any(|m| m == &id)
+                                        {
+                                            static_diags.push(EditorDiagnostic {
+                                                path: path.clone(),
+                                                line: Some(item.line),
+                                                column: None,
+                                                message: format!(
+                                                    "character `{char_id}` has no motion named `{id}`"
+                                                ),
+                                            });
+                                        }
                                     }
                                 }
                                 AssetHint::Music if has_engine_audio && !self.assets.has_audio_id("bgm", &id) => {

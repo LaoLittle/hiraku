@@ -95,6 +95,8 @@ struct SessionPlan {
     waiting_on: Option<u64>,
     motion_revisions: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    clip_motion_revisions: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     placement_revisions: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     click_group: Option<u64>,
@@ -107,6 +109,7 @@ impl SessionPlan {
             batches: VecDeque::new(),
             waiting_on: None,
             motion_revisions: BTreeMap::new(),
+            clip_motion_revisions: BTreeMap::new(),
             placement_revisions: BTreeMap::new(),
             click_group,
         }
@@ -128,6 +131,9 @@ impl SessionPlan {
                 StoryEffect::ActorMotion { actor_id, revision, .. } => {
                     self.motion_revisions.insert(actor_id.clone(), *revision);
                 }
+                StoryEffect::ActorClipMotion { actor_id, revision, .. } => {
+                    self.clip_motion_revisions.insert(actor_id.clone(), *revision);
+                }
                 StoryEffect::ShowCharacter { actor_id, .. }
                 | StoryEffect::SetActorDepth { id: actor_id, .. } => {
                     if let Some(revision) = host.actor_placement_revision(actor_id) {
@@ -141,6 +147,11 @@ impl SessionPlan {
                     {
                         self.motion_revisions.insert(actor_id.clone(), revision);
                     }
+                    if let Some(revision) = host.actor_clip_motion_revision(actor_id)
+                        && self.clip_motion_revisions.contains_key(actor_id)
+                    {
+                        self.clip_motion_revisions.insert(actor_id.clone(), revision);
+                    }
                     if let Some(revision) = host.actor_placement_revision(actor_id)
                         && self.placement_revisions.contains_key(actor_id)
                     {
@@ -150,6 +161,11 @@ impl SessionPlan {
                 StoryEffect::HideCharacter { actor_id: None, .. } => {
                     for (actor_id, slot) in &mut self.motion_revisions {
                         if let Some(revision) = host.actor_motion_revision(actor_id) {
+                            *slot = revision;
+                        }
+                    }
+                    for (actor_id, slot) in &mut self.clip_motion_revisions {
+                        if let Some(revision) = host.actor_clip_motion_revision(actor_id) {
                             *slot = revision;
                         }
                     }
@@ -188,6 +204,10 @@ impl SessionPlan {
 
     fn motion_revision(&self, actor: &str) -> Option<u64> {
         self.motion_revisions.get(actor).copied()
+    }
+
+    fn clip_motion_revision(&self, actor: &str) -> Option<u64> {
+        self.clip_motion_revisions.get(actor).copied()
     }
 }
 
@@ -683,6 +703,8 @@ impl StoryRuntime {
         plan.mode == PlanMode::Sequence
             && (plan.motion_revisions.iter().any(|(actor_id, &revision)| {
                 !self.host.actor_motion_is_current(actor_id, revision)
+            }) || plan.clip_motion_revisions.iter().any(|(actor_id, &revision)| {
+                !self.host.actor_clip_motion_is_current(actor_id, revision)
             }) || plan.placement_revisions.iter().any(|(actor_id, &revision)| {
                 !self.host.actor_placement_is_current(actor_id, revision)
             }))
@@ -808,14 +830,21 @@ impl StoryRuntime {
         let stale = self.plans.get(&task).is_some_and(|plan| {
             self.plan_is_stale(plan)
                 || (plan.mode == PlanMode::Sequence
-                    && matches!(
+                    && (matches!(
                         &completed,
                         StoryEffect::ActorMotion { actor_id, revision, .. }
                             if !self.host.actor_motion_is_current(
                                 actor_id,
                                 plan.motion_revision(actor_id).unwrap_or(*revision),
                             )
-                    ))
+                    ) || matches!(
+                        &completed,
+                        StoryEffect::ActorClipMotion { actor_id, revision, .. }
+                            if !self.host.actor_clip_motion_is_current(
+                                actor_id,
+                                plan.clip_motion_revision(actor_id).unwrap_or(*revision),
+                            )
+                    )))
         });
         if stale {
             self.cancel_sequence_plan(task)?;
@@ -940,6 +969,7 @@ fn animation_effect(effect: &StoryEffect) -> bool {
             | StoryEffect::ShowCharacter { .. }
             | StoryEffect::HideCharacter { .. }
             | StoryEffect::ActorMotion { .. }
+            | StoryEffect::ActorClipMotion { .. }
             | StoryEffect::ActorBlur { .. }
             | StoryEffect::ActorTint { .. }
             | StoryEffect::ActorColorGrade { .. }

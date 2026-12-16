@@ -28,11 +28,13 @@ const DEFAULT_SOUNDEFFECTS_DIR: &str = "soundeffects";
 const DEFAULT_VOICE_DIR: &str = "voice";
 const DEFAULT_MOVIES_DIR: &str = "movies";
 const DEFAULT_FONTS_DIR: &str = "fonts";
+const DEFAULT_MODELS_DIR: &str = "models";
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "tga"];
 const ICON_EXTENSIONS: &[&str] = &["png", "ico", "icns", "webp", "jpg", "jpeg"];
 const AUDIO_EXTENSIONS: &[&str] = &["ogg", "wav", "flac", "mp3", "opus"];
 const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc"];
+const MODEL_3D_EXTENSIONS: &[&str] = &["glb", "gltf"];
 
 /// Resolved asset subdirectories configured in a project's `settings.hson`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +46,7 @@ pub struct ProjectAssetDirs {
     pub voice: String,
     pub movies: String,
     pub fonts: String,
+    pub models: String,
 }
 
 impl Default for ProjectAssetDirs {
@@ -56,6 +59,7 @@ impl Default for ProjectAssetDirs {
             voice: DEFAULT_VOICE_DIR.to_string(),
             movies: DEFAULT_MOVIES_DIR.to_string(),
             fonts: DEFAULT_FONTS_DIR.to_string(),
+            models: DEFAULT_MODELS_DIR.to_string(),
         }
     }
 }
@@ -140,6 +144,7 @@ pub enum AssetImportKind {
     Voice,
     Font,
     Movie,
+    Model3d,
     Psd,
     Localization,
     Icon,
@@ -155,6 +160,7 @@ impl AssetImportKind {
             Self::Voice => "voice",
             Self::Font => "font",
             Self::Movie => "movie",
+            Self::Model3d => "model",
             Self::Psd => "psd",
             Self::Localization => "localization",
             Self::Icon => "icon",
@@ -251,6 +257,9 @@ pub fn resolve_project_asset_dirs(assets_root: &Path) -> ProjectAssetDirs {
         && let Some(s) = map_str(fonts_map, "path")
     {
         dirs.fonts = normalize_dir_setting(&s, DEFAULT_FONTS_DIR);
+    }
+    if let Some(s) = map_str(&map, "modelsDir") {
+        dirs.models = normalize_dir_setting(&s, DEFAULT_MODELS_DIR);
     }
     dirs
 }
@@ -373,6 +382,9 @@ pub fn import_asset_auto(
     }
     if lower.ends_with(".movie.hson") || has_extension_in(source_path, VIDEO_EXTENSIONS) {
         return import_movie(target_assets_root, source_path);
+    }
+    if has_extension_in(source_path, MODEL_3D_EXTENSIONS) {
+        return import_gltf_model(target_assets_root, source_path, None);
     }
     if has_extension_in(source_path, &["psd"]) {
         return import_psd(
@@ -734,6 +746,48 @@ pub fn import_character_bundle_with_ctx(
         }
     }
 
+    // Copy any 3D glTF `model` or `video` `clip` files referenced by multi-mode `.char.hson`.
+    let char_aux_paths = collect_character_aux_asset_paths(&map);
+    if !char_aux_paths.is_empty() {
+        let src_char_dir = source_char_hson
+            .parent()
+            .ok_or_else(|| "Source character has no parent directory".to_string())?;
+        let src_proj_root = source_ctx.as_ref().map(|(r, _)| r.as_path());
+        for rel_aux in char_aux_paths {
+            let resolved_root = src_proj_root
+                .map(|r| normalize_lexical(&r.join(&rel_aux)))
+                .filter(|p| p.is_file());
+            let resolved_char_rel = normalize_lexical(&src_char_dir.join(&rel_aux));
+            if let Some(src_aux) = resolved_root {
+                let dest_aux = normalize_lexical(&target_assets_root.join(&rel_aux));
+                ensure_within_root(&target_assets_root, &dest_aux)?;
+                copy_file_checked(&src_aux, &dest_aux)?;
+                written_files.insert(rel_to_root(&target_assets_root, &dest_aux)?);
+                if has_extension_in(&src_aux, &["gltf"]) {
+                    copy_gltf_external_sidecars(
+                        &src_aux,
+                        dest_aux.parent().unwrap_or(&target_assets_root),
+                        &target_assets_root,
+                        &mut written_files,
+                    )?;
+                }
+            } else if resolved_char_rel.is_file() {
+                let dest_aux = normalize_lexical(&char_dest_dir.join(&rel_aux));
+                ensure_within_root(&target_assets_root, &dest_aux)?;
+                copy_file_checked(&resolved_char_rel, &dest_aux)?;
+                written_files.insert(rel_to_root(&target_assets_root, &dest_aux)?);
+                if has_extension_in(&resolved_char_rel, &["gltf"]) {
+                    copy_gltf_external_sidecars(
+                        &resolved_char_rel,
+                        dest_aux.parent().unwrap_or(&target_assets_root),
+                        &target_assets_root,
+                        &mut written_files,
+                    )?;
+                }
+            }
+        }
+    }
+
     let dest_char_path = char_dest_dir.join(file_name);
     copy_file_checked(source_char_hson, &dest_char_path)?;
     written_files.insert(rel_to_root(&target_assets_root, &dest_char_path)?);
@@ -1078,6 +1132,230 @@ fn import_movie_with_dirs(
         written_files: written_files.into_iter().collect(),
         warnings,
     })
+}
+
+/// Imports a 3D `.glb` or `.gltf` asset into `<target_assets_root>/<modelsDir>/` (along with any
+/// external `.bin` buffers or texture images referenced by a `.gltf` JSON file).
+/// Returns the project-relative VFS path (e.g. `"models/hero.glb"`) as `asset_ids[0]`.
+pub fn import_gltf_model(
+    target_assets_root: &Path,
+    source_path: &Path,
+    target_subdir: Option<&str>,
+) -> Result<ImportReport, String> {
+    ensure_source_file(source_path)?;
+    let file_name = file_name_str(source_path)?;
+    if !has_extension_in(source_path, MODEL_3D_EXTENSIONS) {
+        return Err(format!(
+            "Unsupported 3D model file `{file_name}` (expected .glb or .gltf)"
+        ));
+    }
+    let target_dirs = resolve_project_asset_dirs(target_assets_root);
+    let models_root = join_asset_dir(target_assets_root, &target_dirs.models);
+    let subdir = target_subdir
+        .map(clean_rel_subdir)
+        .or_else(|| detect_source_subdir(source_path, &[target_dirs.models.as_str(), "models"]))
+        .unwrap_or_default();
+    let dest_dir = if subdir.is_empty() {
+        models_root
+    } else {
+        models_root.join(&subdir)
+    };
+
+    let dest_model = dest_dir.join(file_name);
+    ensure_within_root(target_assets_root, &dest_model)?;
+    copy_file_checked(source_path, &dest_model)?;
+
+    let mut written_files = BTreeSet::<String>::new();
+    let model_virt = rel_to_root(target_assets_root, &dest_model)?;
+    written_files.insert(model_virt.clone());
+
+    if has_extension_in(source_path, &["gltf"]) {
+        copy_gltf_external_sidecars(source_path, &dest_dir, target_assets_root, &mut written_files)?;
+    }
+
+    Ok(ImportReport {
+        kind: AssetImportKind::Model3d,
+        asset_ids: vec![model_virt],
+        written_files: written_files.into_iter().collect(),
+        warnings: Vec::new(),
+    })
+}
+
+/// Imports a character motion/transition video clip (`.webm`, `.mp4`, `.mkv`, `.mov`, `.m4v`,
+/// `.webma`, `.mkva`) into `<target_assets_root>/<moviesDir>/actors/[<character_slug>/]` without
+/// creating a separate standalone fullscreen `.movie.hson` descriptor.
+/// Returns the project-relative VFS clip path (e.g. `"movies/actors/hero/idle.webm"`) in `asset_ids[0]`.
+pub fn import_character_video_clip(
+    target_assets_root: &Path,
+    source_path: &Path,
+    character_slug: Option<&str>,
+) -> Result<ImportReport, String> {
+    ensure_source_file(source_path)?;
+    let file_name = file_name_str(source_path)?;
+    if !has_extension_in(source_path, VIDEO_EXTENSIONS) {
+        return Err(format!(
+            "Unsupported character video clip `{file_name}` (expected .webm, .mp4, .mkv, .mov, .m4v, .webma, or .mkva)"
+        ));
+    }
+    let target_dirs = resolve_project_asset_dirs(target_assets_root);
+    let movies_root = join_asset_dir(target_assets_root, &target_dirs.movies);
+    let slug = character_slug
+        .map(normalize_asset_slug)
+        .filter(|s| !s.is_empty());
+    let dest_dir = match slug {
+        Some(s) => movies_root.join("actors").join(s),
+        None => movies_root.join("actors"),
+    };
+    let dest_video = dest_dir.join(file_name);
+    ensure_within_root(target_assets_root, &dest_video)?;
+    copy_file_checked(source_path, &dest_video)?;
+
+    let mut warnings = Vec::new();
+    inspect_imported_video_warning(&dest_video, &mut warnings);
+    let virt_path = rel_to_root(target_assets_root, &dest_video)?;
+
+    Ok(ImportReport {
+        kind: AssetImportKind::Movie,
+        asset_ids: vec![virt_path.clone()],
+        written_files: vec![virt_path],
+        warnings,
+    })
+}
+
+/// Lists all `.glb` and `.gltf` files inside `<target_assets_root>` (prioritizing `models/`)
+/// as sorted project-relative forward-slash VFS paths.
+pub fn list_project_gltf_models(target_assets_root: &Path) -> Vec<String> {
+    let dirs = resolve_project_asset_dirs(target_assets_root);
+    let mut files = Vec::new();
+    let models_dir = join_asset_dir(target_assets_root, &dirs.models);
+    collect_files_recursive(&models_dir, &mut files);
+    if dirs.models != DEFAULT_MODELS_DIR {
+        collect_files_recursive(&target_assets_root.join(DEFAULT_MODELS_DIR), &mut files);
+    }
+    let mut out = BTreeSet::new();
+    for path in files {
+        if has_extension_in(&path, MODEL_3D_EXTENSIONS)
+            && let Ok(rel) = rel_to_root(target_assets_root, &path)
+        {
+            out.insert(rel);
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Lists all video clip files (`.webm`, `.mp4`, `.mkv`, `.mov`, `.m4v`, `.webma`, `.mkva`) inside
+/// the project's `movies` and `characters` directories as sorted project-relative VFS paths.
+pub fn list_project_video_clips(target_assets_root: &Path) -> Vec<String> {
+    let dirs = resolve_project_asset_dirs(target_assets_root);
+    let mut files = Vec::new();
+    collect_files_recursive(&join_asset_dir(target_assets_root, &dirs.movies), &mut files);
+    collect_files_recursive(
+        &join_asset_dir(target_assets_root, &dirs.characters),
+        &mut files,
+    );
+    let mut out = BTreeSet::new();
+    for path in files {
+        if has_extension_in(&path, VIDEO_EXTENSIONS)
+            && let Ok(rel) = rel_to_root(target_assets_root, &path)
+        {
+            out.insert(rel);
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn copy_gltf_external_sidecars(
+    source_gltf: &Path,
+    dest_dir: &Path,
+    target_assets_root: &Path,
+    written_files: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let Some(src_dir) = source_gltf.parent() else {
+        return Ok(());
+    };
+    let Ok(raw_json) = fs::read_to_string(source_gltf) else {
+        return Ok(());
+    };
+    let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&raw_json) else {
+        return Ok(());
+    };
+    for key in ["buffers", "images"] {
+        let Some(arr) = json_val.get(key).and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        for item in arr {
+            let Some(uri) = item.get("uri").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let trimmed = uri.trim();
+            if trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.contains("://") {
+                continue;
+            }
+            let src_sidecar = normalize_lexical(&src_dir.join(trimmed));
+            if !src_sidecar.is_file() {
+                return Err(format!(
+                    "glTF file `{}` references missing external `{key}` URI `{trimmed}` (resolved `{}`)",
+                    source_gltf.display(),
+                    src_sidecar.display()
+                ));
+            }
+            let dest_sidecar = normalize_lexical(&dest_dir.join(trimmed));
+            ensure_within_root(target_assets_root, &dest_sidecar)?;
+            copy_file_checked(&src_sidecar, &dest_sidecar)?;
+            written_files.insert(rel_to_root(target_assets_root, &dest_sidecar)?);
+        }
+    }
+    Ok(())
+}
+
+fn collect_character_aux_asset_paths(map: &HsonMap) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut consider = |s: String| {
+        let t = s.trim();
+        let lower = t.to_ascii_lowercase();
+        let has_file_ext = MODEL_3D_EXTENSIONS
+            .iter()
+            .chain(VIDEO_EXTENSIONS.iter())
+            .any(|ext| lower.ends_with(&format!(".{ext}")));
+        if has_file_ext {
+            out.insert(t.to_string());
+        }
+    };
+    if let Some(model) = map_str(map, "model") {
+        consider(model);
+    }
+    if let Some(HsonValue::Map(motions)) = map.get("motions") {
+        for val in motions.values() {
+            if let Some(s) = val.as_str() {
+                consider(s.to_string());
+            } else if let HsonValue::Map(mm) = val
+                && let Some(clip) = map_str(mm, "clip").or_else(|| map_str(mm, "video"))
+            {
+                consider(clip);
+            }
+        }
+    }
+    if let Some(HsonValue::Array(transitions)) = map.get("transitions") {
+        for item in transitions {
+            if let HsonValue::Map(tm) = item
+                && let Some(clip) = map_str(tm, "clip")
+            {
+                consider(clip);
+            }
+        }
+    }
+    if let Some(HsonValue::Map(poses)) = map.get("poses") {
+        for val in poses.values() {
+            if let Some(s) = val.as_str() {
+                consider(s.to_string());
+            } else if let HsonValue::Map(pm) = val
+                && let Some(clip) = map_str(pm, "clip").or_else(|| map_str(pm, "video"))
+            {
+                consider(clip);
+            }
+        }
+    }
+    out
 }
 
 fn find_movie_descriptor_path(target_assets_root: &Path, movie_id: &str) -> Option<(PathBuf, HsonMap)> {
@@ -1604,6 +1882,13 @@ where
                 path,
                 is_descriptor: false,
             });
+        } else if has_extension_in(&path, MODEL_3D_EXTENSIONS) {
+            items.push(PlannedItem {
+                priority: 3,
+                kind: AssetImportKind::Model3d,
+                path,
+                is_descriptor: false,
+            });
         } else if has_extension_in(&path, &["psd"]) {
             items.push(PlannedItem {
                 priority: 4,
@@ -1718,6 +2003,19 @@ where
                 )
             }
             AssetImportKind::Font => import_font(target_assets_root, &item.path),
+            AssetImportKind::Model3d => {
+                let explicit_subdir = if detect_source_subdir(
+                    &item.path,
+                    &[ctx.target_dirs.models.as_str(), "models"],
+                )
+                .is_some()
+                {
+                    None
+                } else {
+                    rel_dir_from_folder
+                };
+                import_gltf_model(target_assets_root, &item.path, explicit_subdir.as_deref())
+            }
             AssetImportKind::Psd => {
                 let as_char = options.import_psd_as_character || infer_psd_as_character(&item.path);
                 import_psd(target_assets_root, &item.path, as_char)
@@ -2421,13 +2719,33 @@ fn collect_descriptor_referenced_media(desc_path: &Path, out: &mut HashSet<PathB
         || lower.ends_with(".voice.hson")
         || lower.ends_with(".voices.hson")
         || lower.ends_with(".movie.hson")
-        || lower.ends_with(".font.hson");
+        || lower.ends_with(".font.hson")
+        || lower.ends_with(".gltf");
     if !is_desc {
         return;
     }
     let Some(parent) = desc_path.parent() else {
         return;
     };
+    if lower.ends_with(".gltf") {
+        if let Ok(raw_json) = fs::read_to_string(desc_path)
+            && let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&raw_json)
+        {
+            for key in ["buffers", "images"] {
+                if let Some(arr) = json_val.get(key).and_then(serde_json::Value::as_array) {
+                    for item in arr {
+                        if let Some(uri) = item.get("uri").and_then(serde_json::Value::as_str) {
+                            let t = uri.trim();
+                            if !t.is_empty() && !t.starts_with("data:") && !t.contains("://") {
+                                out.insert(normalize_lexical(&parent.join(t)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     let Ok(raw) = fs::read_to_string(desc_path) else {
         return;
     };
@@ -2460,6 +2778,13 @@ fn collect_descriptor_referenced_media(desc_path: &Path, out: &mut HashSet<PathB
                 {
                     push_rel(&rel);
                 }
+            }
+        }
+        let source_root = detect_source_project_root(desc_path).map(|(r, _)| r);
+        for aux in collect_character_aux_asset_paths(&map) {
+            out.insert(normalize_lexical(&parent.join(&aux)));
+            if let Some(ref root) = source_root {
+                out.insert(normalize_lexical(&root.join(&aux)));
             }
         }
     } else if lower.ends_with(".music.hson")
@@ -3201,6 +3526,64 @@ mod tests {
         assert_eq!(plain_report.asset_ids[0], "movie/fx/opening");
         let plain_desc = fs::read_to_string(assets.join("movies/fx/opening.movie.hson")).unwrap();
         assert!(!plain_desc.contains("layout:"), "plain webm should omit layout: {plain_desc}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn imports_gltf_models_with_sidecars_and_character_video_clips() {
+        let tmp = unique_temp_dir("gltf_and_char_video");
+        let ws = scaffold_new_project(&tmp, "MultiActorAssets", (1920, 1080)).unwrap();
+        let assets = ws.join("project");
+
+        let src_dir = tmp.join("external_assets");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        // 1. Standalone .glb
+        let glb_src = src_dir.join("hero_rig.glb");
+        fs::write(&glb_src, b"glTF\x02\x00\x00\x00\x0C\x00\x00\x00").unwrap();
+        let glb_rep = import_gltf_model(&assets, &glb_src, None).expect("import glb");
+        assert_eq!(glb_rep.kind, AssetImportKind::Model3d);
+        assert_eq!(glb_rep.asset_ids, vec!["models/hero_rig.glb"]);
+        assert!(assets.join("models/hero_rig.glb").is_file());
+
+        // 2. .gltf with external .bin buffer and .png texture sidecar
+        let gltf_src = src_dir.join("npc.gltf");
+        fs::write(src_dir.join("npc.bin"), [10u8, 20, 30, 40]).unwrap();
+        fs::write(src_dir.join("npc_albedo.png"), TINY_PNG).unwrap();
+        fs::write(
+            &gltf_src,
+            r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"npc.bin","byteLength":4}],"images":[{"uri":"npc_albedo.png"}]}"#,
+        )
+        .unwrap();
+        let gltf_rep = import_gltf_model(&assets, &gltf_src, Some("cast")).expect("import gltf");
+        assert_eq!(gltf_rep.asset_ids, vec!["models/cast/npc.gltf"]);
+        assert!(assets.join("models/cast/npc.gltf").is_file());
+        assert!(assets.join("models/cast/npc.bin").is_file());
+        assert!(assets.join("models/cast/npc_albedo.png").is_file());
+
+        let models = list_project_gltf_models(&assets);
+        assert_eq!(
+            models,
+            vec![
+                "models/cast/npc.gltf".to_string(),
+                "models/hero_rig.glb".to_string()
+            ]
+        );
+
+        // 3. Character video clip import
+        let clip_src = src_dir.join("idle_loop.webm");
+        fs::write(&clip_src, b"stub-webm-clip").unwrap();
+        let clip_rep =
+            import_character_video_clip(&assets, &clip_src, Some("Hero")).expect("import clip");
+        assert_eq!(clip_rep.asset_ids, vec!["movies/actors/hero/idle_loop.webm"]);
+        assert!(assets.join("movies/actors/hero/idle_loop.webm").is_file());
+        assert!(
+            !assets.join("movies/actors/hero/idle_loop.movie.hson").exists(),
+            "character video clips must not pollute standalone movie catalog descriptors"
+        );
+        let clips = list_project_video_clips(&assets);
+        assert_eq!(clips, vec!["movies/actors/hero/idle_loop.webm".to_string()]);
 
         let _ = fs::remove_dir_all(&tmp);
     }

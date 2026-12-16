@@ -1,6 +1,6 @@
 mod context;
 pub(crate) use context::SceneCommandContext;
-use crate::scene::{AlphaMaskMaterial, AnimationCommand, AnimationState, AppExit, AudioCommand, BTreeMap, BackgroundLayer, CameraCommand, CameraShakeState, CameraState, CameraTweenState, CharacterCatalog, CharacterCommand, ChoiceUi, DialogueCommand, DialogueHistoryState, DialogueRoot, DialogueState, FrontendState, HintText, ImageLayerSnapshot, LineText, MultiplyMaterial, OverlayUiState, PendingAnimationCancels, PendingAnimationWait, PendingCharacterShows, PendingMovieWaits, PendingWaits, RuntimeCommand, STAGE_Z_BACKGROUND, SceneChoiceState, SceneSharedState, SceneSnapshot, ScreenUiState, ScriptCommand, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, SettingsCommand, SpeakerText, StageCommand, StageState, StoredValue, StoryRuntime, SystemParam, TextureCatalog, UiFonts, UiStyle, UserSettings, VecDeque, VfsResource, VideoPlayer, VisualTween, VoiceState, WorldSprite, WorldSpriteMaterial, actor_motion, adjusted_volume, clear_choice_ui, clear_overlay_ui, clear_screen_ui, complete_missing_animation, dispatch_video_command, finish_all_voices, hide_character_entities, info, pictures, queue_character_show, restore_scene_snapshot, should_clear_stale_screen_before_command, start_camera_tween, warn, world_sprite_render_components, write_user_settings};
+use crate::scene::{AlphaMaskMaterial, AnimationCommand, AnimationState, AppExit, AudioCommand, BTreeMap, BackgroundLayer, CameraCommand, CameraShakeState, CameraState, CameraTweenState, CharacterCatalog, CharacterCommand, ChoiceUi, DialogueCommand, DialogueHistoryState, DialogueRoot, DialogueState, FrontendState, HintText, ImageLayerSnapshot, LineText, MultiplyMaterial, OverlayUiState, PendingAnimationCancels, PendingAnimationWait, PendingCharacterShows, PendingMovieWaits, PendingWaits, RuntimeCommand, STAGE_Z_BACKGROUND, SceneChoiceState, SceneSharedState, SceneSnapshot, ScreenUiState, ScriptCommand, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, SettingsCommand, SpeakerText, StageCommand, StageState, StoredValue, StoryRuntime, SystemParam, TextureCatalog, UiFonts, UiStyle, UserSettings, VecDeque, VfsResource, VideoPlayer, VisualTween, VoiceState, WorldSprite, WorldSpriteMaterial, actor_motion, adjusted_volume, clear_choice_ui, clear_overlay_ui, clear_screen_ui, complete_missing_animation, dispatch_clip_motion, dispatch_video_command, finish_all_voices, hide_character_entities, info, pictures, queue_character_show, restore_scene_snapshot, should_clear_stale_screen_before_command, show_multi_mode_character, start_camera_tween, stop_actor_clip_motion, warn, world_sprite_render_components, write_user_settings};
 use bevy::prelude::*;
 
 mod audio_commands;
@@ -751,6 +751,35 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     motion.stop();
                     complete_missing_animation(&mut animations, motion.animation_id.take());
                 }
+                if let Some(clip_motion) = shared_state.0.actor_clip_motions.get_mut(&actor_id) {
+                    clip_motion.stop();
+                    complete_missing_animation(&mut animations, clip_motion.animation_id.take());
+                }
+                stop_actor_clip_motion(&mut commands, actor_id);
+            }
+            ScriptCommand::Character(CharacterCommand::ClipMotion {
+                actor_id,
+                character_name,
+                revision,
+                motion,
+                kind,
+                duration,
+                easing,
+                animation_id,
+            }) => {
+                dispatch_clip_motion(
+                    &mut commands,
+                    &mut shared_state,
+                    &mut animations,
+                    actor_id,
+                    character_name,
+                    revision,
+                    motion,
+                    kind,
+                    duration,
+                    easing,
+                    animation_id,
+                );
             }
             ScriptCommand::Character(CharacterCommand::Motion {
                 actor_id,
@@ -802,6 +831,12 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 for (id, motion) in &mut shared_state.0.actor_motions {
                     if hidden(id) {
                         actor_motion::finish(motion, &mut animations);
+                    }
+                }
+                for (id, clip_motion) in &mut shared_state.0.actor_clip_motions {
+                    if hidden(id) {
+                        clip_motion.stop();
+                        complete_missing_animation(&mut animations, clip_motion.animation_id.take());
                     }
                 }
             }
@@ -923,6 +958,53 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     fail_runtime(&mut script_runtime, &mut pending_script_commands, "character missing", &format!("character `{character_name}` not found in catalog"));
                     return;
                 };
+                if character.kind != crate::character::CharacterKind::Layered2d {
+                    if character.kind == crate::character::CharacterKind::Gltf
+                        && let Err(message) = character.resolve_gltf_poses(&expressions)
+                    {
+                        fail_runtime(
+                            &mut script_runtime,
+                            &mut pending_script_commands,
+                            "character expression invalid",
+                            &message,
+                        );
+                        return;
+                    }
+                    if let Some(request) = animation_id.map(crate::script::story::AnimationId::request) {
+                        let actor = actor_id.clone();
+                        commands.queue(move |world: &mut World| {
+                            world.resource_mut::<super::effect_wait::SceneEffectOwners>().1.insert(actor, request);
+                        });
+                    }
+                    shared_state.0.actor_exits.remove(&actor_id);
+                    let reveal_from_exit = stage.character_exiting.remove(&actor_id);
+                    stage.character_positions.insert(actor_id.clone(), position);
+                    stage.character_rotations.insert(actor_id.clone(), rotation);
+                    stage
+                        .character_catalog_names
+                        .insert(actor_id.clone(), character_name);
+                    show_multi_mode_character(
+                        &mut commands,
+                        &mut stage,
+                        character,
+                        actor_id,
+                        expressions,
+                        position,
+                        scale,
+                        rotation,
+                        focused,
+                        fade,
+                        animation_id,
+                        placement_animation,
+                        placement_animation_id,
+                        dissolve.map(|(path, softness)| {
+                            (path, softness, render_assets.canvas.size.as_vec2())
+                        }),
+                        reveal_from_exit,
+                        false,
+                    );
+                    continue;
+                }
                 let parts = match character.parts_for_expressions(&expressions) {
                     Ok(parts) => parts,
                     Err(message) => {
@@ -939,11 +1021,13 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                 }
                 shared_state.0.actor_exits.remove(&actor_id);
                 let reveal_from_exit = stage.character_exiting.remove(&actor_id);
+                let was_active = stage.character_active_parts.contains_key(&actor_id);
                 stage.character_positions.insert(actor_id.clone(), position);
                 stage.character_rotations.insert(actor_id.clone(), rotation);
                 stage
                     .character_catalog_names
                     .insert(actor_id.clone(), character_name);
+                let actor_for_default = actor_id.clone();
                 queue_character_show(
                     &mut commands,
                     &asset_server,
@@ -967,6 +1051,26 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
                     }),
                     reveal_from_exit,
                 );
+                if !was_active && character.default_motion.is_some() {
+                    show_multi_mode_character(
+                        &mut commands,
+                        &mut stage,
+                        character,
+                        actor_for_default,
+                        Vec::new(),
+                        position,
+                        scale,
+                        rotation,
+                        focused,
+                        fade,
+                        None,
+                        None,
+                        None,
+                        None,
+                        reveal_from_exit,
+                        false,
+                    );
+                }
             }
             ScriptCommand::Stage(StageCommand::WaitPictureReady { id, done }) => {
                 let Some(picture) = shared_state.0.pictures.get(&id) else {
