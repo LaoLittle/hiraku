@@ -340,6 +340,7 @@ impl<'budget> TypeContext<'budget> {
                 self.expression(condition, errors);
                 self.block(body, errors);
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::TypeAlias { ty, .. } | Stmt::Struct { ty, .. } => *ty = self.resolve(ty, errors),
             Stmt::Property {
                 ty, getter, setter, ..

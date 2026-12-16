@@ -589,6 +589,7 @@ impl<'a, 'b> Scanner<'a, 'b> {
                 self.expression(condition);
                 self.block(body);
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Extend { methods, .. } => {
                 // Static constants execute at initialization; method bodies do not.
                 for method in methods {
@@ -847,7 +848,10 @@ fn statement_span(statement: &Stmt) -> Span {
         | Stmt::Protocol { span, .. } | Stmt::Enum { span, .. }
         | Stmt::Struct { span, .. } | Stmt::TypeAlias { span, .. } | Stmt::Function { span, .. }
         | Stmt::Let { span, .. } | Stmt::LetDestructure { span, .. } | Stmt::Global { span, .. } | Stmt::Assign { span, .. }
-        | Stmt::If { span, .. } | Stmt::While { span, .. } => *span,
+        | Stmt::If { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span } => *span,
         Stmt::Expr(expression) => expression.span,
     }
 }

@@ -255,7 +255,9 @@ fn stmt_uses_domain_api(
         Stmt::Struct { .. }
         | Stmt::Enum { .. }
         | Stmt::TypeAlias { .. }
-        | Stmt::Protocol { .. } => false,
+        | Stmt::Protocol { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. } => false,
     }
 }
 

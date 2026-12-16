@@ -166,6 +166,12 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    Break {
+        span: Span,
+    },
+    Continue {
+        span: Span,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -418,6 +418,7 @@ struct MirBuilder<'types> {
     regions: Vec<MirFunction>,
     current: MirBlockId,
     next_register: u32,
+    loop_stack: Vec<(MirBlockId, MirBlockId)>,
 }
 
 impl<'types> MirBuilder<'types> {
@@ -438,6 +439,7 @@ impl<'types> MirBuilder<'types> {
             regions: Vec::new(),
             current: MirBlockId(0),
             next_register: 0,
+            loop_stack: Vec::new(),
         };
         let result = if matches!(tail, TailMode::Expression)
             && let Some((last, preceding)) = block.statements.split_last()
@@ -653,9 +655,33 @@ impl<'types> MirBuilder<'types> {
                     else_block: exit_id,
                 };
                 self.current = body_id;
+                self.loop_stack.push((condition_id, exit_id));
                 self.lower_block(body, errors);
+                self.loop_stack.pop();
                 self.jump_if_unset(condition_id);
                 self.current = exit_id;
+                None
+            }
+            HirStmtKind::Break => {
+                if let Some(&(_, exit_id)) = self.loop_stack.last() {
+                    self.current_block_mut().terminator = MirTerminator::Jump(exit_id);
+                } else {
+                    errors.push(MirLoweringError {
+                        message: "`break` can only be used inside a `while` loop".to_string(),
+                        span: statement.span,
+                    });
+                }
+                None
+            }
+            HirStmtKind::Continue => {
+                if let Some(&(condition_id, _)) = self.loop_stack.last() {
+                    self.current_block_mut().terminator = MirTerminator::Jump(condition_id);
+                } else {
+                    errors.push(MirLoweringError {
+                        message: "`continue` can only be used inside a `while` loop".to_string(),
+                        span: statement.span,
+                    });
+                }
                 None
             }
         }

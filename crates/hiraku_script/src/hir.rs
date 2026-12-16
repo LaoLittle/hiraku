@@ -288,6 +288,7 @@ fn enqueue_statement<'a>(statement: &'a Stmt, work: &mut Vec<SymbolWork<'a>>) {
             work.push(SymbolWork::Expression(condition));
             work.push(SymbolWork::Block(body));
         }
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
     }
 }
 

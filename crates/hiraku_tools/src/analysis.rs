@@ -770,9 +770,11 @@ fn visit_stmt(stmt: &Stmt, ctx: &ModuleContext, out: &mut Facts) {
             expr(condition, ctx, out);
             block(body, ctx, out);
         }
-        Stmt::TypeAlias { .. } | Stmt::Struct { .. } | Stmt::Enum { .. } => {
-            ()
-        }
+        Stmt::TypeAlias { .. }
+        | Stmt::Struct { .. }
+        | Stmt::Enum { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. } => (),
     }
 }
 fn callable(expr: &Expr, ctx: &ModuleContext) -> String {

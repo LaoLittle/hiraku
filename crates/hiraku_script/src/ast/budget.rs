@@ -56,7 +56,9 @@ impl<'a> Admission<'a> {
                 | Stmt::Global { span, .. }
                 | Stmt::Assign { span, .. }
                 | Stmt::If { span, .. }
-                | Stmt::While { span, .. } => *span,
+                | Stmt::While { span, .. }
+                | Stmt::Break { span }
+                | Stmt::Continue { span } => *span,
             },
             Node::Text(_) | Node::Bound(_) | Node::Witness(_) => Span { start: 0, end: 0 },
         };
@@ -247,6 +249,7 @@ impl<'a> Admission<'a> {
                         push!(Expression, condition);
                         push!(Block, body);
                     }
+                    Stmt::Break { .. } | Stmt::Continue { .. } => {}
                 },
                 Node::Expression(expression) => match &expression.kind {
                     ExprKind::When { value, arms } => {

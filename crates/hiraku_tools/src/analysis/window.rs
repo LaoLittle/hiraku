@@ -148,7 +148,9 @@ fn span(stmt: &Stmt) -> [usize; 2] {
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::If { span, .. }
-        | Stmt::While { span, .. } => *span,
+        | Stmt::While { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span } => *span,
     };
     [span.start, span.end]
 }

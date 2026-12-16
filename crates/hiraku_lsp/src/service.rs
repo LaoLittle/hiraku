@@ -424,8 +424,8 @@ impl LanguageService {
 }
 
 const HIGHLIGHT_IGNORED_KEYWORDS: &[&str] = &[
-    "as", "else", "enum", "extend", "fn", "global", "if", "let", "protocol", "return", "self",
-    "struct", "type", "var", "when", "while", "true", "false", "null",
+    "as", "break", "continue", "else", "enum", "extend", "fn", "global", "if", "let", "protocol",
+    "return", "self", "struct", "type", "var", "when", "while", "true", "false", "null",
 ];
 
 fn is_trivia_tok(kind: TokenKind) -> bool {

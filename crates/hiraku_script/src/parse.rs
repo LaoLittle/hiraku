@@ -775,6 +775,8 @@ impl Parser {
                 "if" => Self::parse_if,
                 "while" => Self::parse_while,
                 "return" => Self::parse_return,
+                "break" => Self::parse_break,
+                "continue" => Self::parse_continue,
                 _ => Self::parse_assignment_statement,
             }
         } else {
@@ -878,6 +880,16 @@ impl Parser {
             .as_ref()
             .map_or(start, |value| Span::join(&start, &value.span));
         Stmt::Return { value, span }
+    }
+
+    fn parse_break(&mut self) -> Stmt {
+        let span = self.advance().span;
+        Stmt::Break { span }
+    }
+
+    fn parse_continue(&mut self) -> Stmt {
+        let span = self.advance().span;
+        Stmt::Continue { span }
     }
 
     fn parse_assignment_statement(&mut self) -> Stmt {
@@ -1674,7 +1686,30 @@ impl Parser {
         let else_block = if matches!(self.current().kind, TokenKind::Ident(ref name) if name == "else")
         {
             self.advance();
-            Some(self.parse_block())
+            self.skip_newlines();
+            if matches!(self.current().kind, TokenKind::Ident(ref name) if name == "if") {
+                if !self.enter_syntax(1, 1) {
+                    let span = Span::join(&start.span, &then_block.span);
+                    return Stmt::If {
+                        condition,
+                        then_block,
+                        else_block: None,
+                        span,
+                    };
+                }
+                let nested_if = self.parse_if();
+                self.leave_syntax();
+                let nested_span = match &nested_if {
+                    Stmt::If { span, .. } => *span,
+                    _ => start.span,
+                };
+                Some(Block {
+                    statements: vec![nested_if],
+                    span: nested_span,
+                })
+            } else {
+                Some(self.parse_block())
+            }
         } else {
             None
         };

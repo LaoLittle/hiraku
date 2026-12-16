@@ -255,6 +255,8 @@ impl<'h> Lower<'_, 'h> {
                     body: self.block(body),
                 }
             }
+            S::Break => S::Break,
+            S::Continue => S::Continue,
         };
         self.arena.alloc(HirStmt {
             kind,

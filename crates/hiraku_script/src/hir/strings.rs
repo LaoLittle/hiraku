@@ -381,6 +381,7 @@ fn patch_stmt<'hir>(
                 body: next_body,
             }
         }
+        HirStmtKind::Break | HirStmtKind::Continue => return stmt,
     };
     arena.alloc(HirStmt {
         kind,

@@ -351,7 +351,7 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                         condition.kind,
                         HirExprKind::Literal(super::HirLiteral::Bool(false))
                     );
-                    if body_continues && !always_false {
+                    if (body_continues || Self::block_has_continue(body)) && !always_false {
                         if incoming
                             .owned
                             .iter()
@@ -364,14 +364,47 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                     !matches!(
                         condition.kind,
                         HirExprKind::Literal(super::HirLiteral::Bool(true))
-                    )
+                    ) || Self::block_has_break(body)
                 }
+                HirStmtKind::Break | HirStmtKind::Continue => false,
             };
             if !continues {
                 return false;
             }
         }
         true
+    }
+
+    fn block_has_break(block: &HirBlock<'hir>) -> bool {
+        block.statements.iter().any(|s| match s.kind {
+            HirStmtKind::Break => true,
+            HirStmtKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                Self::block_has_break(then_block)
+                    || else_block.is_some_and(Self::block_has_break)
+            }
+            HirStmtKind::While { .. } => false,
+            _ => false,
+        })
+    }
+
+    fn block_has_continue(block: &HirBlock<'hir>) -> bool {
+        block.statements.iter().any(|s| match s.kind {
+            HirStmtKind::Continue => true,
+            HirStmtKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                Self::block_has_continue(then_block)
+                    || else_block.is_some_and(Self::block_has_continue)
+            }
+            HirStmtKind::While { .. } => false,
+            _ => false,
+        })
     }
 
     fn place_type(&self, place: &HirPlace<'hir>) -> Option<&'a ScriptType> {

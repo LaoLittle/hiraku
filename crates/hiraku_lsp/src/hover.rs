@@ -242,8 +242,9 @@ fn normalize_doc_string(raw: &str) -> Option<String> {
 }
 
 const HOVER_IGNORED_KEYWORDS: &[&str] = &[
-    "as", "auto", "else", "enum", "extend", "fn", "global", "if", "let", "protocol", "return",
-    "self", "struct", "type", "var", "when", "while", "true", "false", "null", "root", "super",
+    "as", "auto", "break", "continue", "else", "enum", "extend", "fn", "global", "if", "let",
+    "protocol", "return", "self", "struct", "type", "var", "when", "while", "true", "false",
+    "null", "root", "super",
 ];
 
 fn is_trivia(kind: TokenKind) -> bool {

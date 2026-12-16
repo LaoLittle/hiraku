@@ -38,8 +38,8 @@ pub struct HighlightToken {
 }
 
 const KEYWORDS: &[&str] = &[
-    "as", "else", "enum", "extend", "fn", "global", "if", "let", "protocol", "return", "self",
-    "struct", "type", "var", "when", "while",
+    "as", "break", "continue", "else", "enum", "extend", "fn", "global", "if", "let", "protocol",
+    "return", "self", "struct", "type", "var", "when", "while",
 ];
 
 const BOOLEANS: &[&str] = &["true", "false", "null"];

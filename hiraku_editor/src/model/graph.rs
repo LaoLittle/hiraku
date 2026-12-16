@@ -1175,6 +1175,11 @@ struct PendingExit {
     is_call: bool,
 }
 
+struct CfgLoopFrame {
+    loop_node: usize,
+    break_exits: Vec<PendingExit>,
+}
+
 struct ScriptCfgBuilder<'a> {
     script_path: &'a str,
     source: &'a str,
@@ -1189,6 +1194,7 @@ struct ScriptCfgBuilder<'a> {
     choice_counter: usize,
     loop_counter: usize,
     loop_depth: usize,
+    loop_frames: Vec<CfgLoopFrame>,
 }
 
 impl<'a> ScriptCfgBuilder<'a> {
@@ -1212,6 +1218,7 @@ impl<'a> ScriptCfgBuilder<'a> {
             choice_counter: 0,
             loop_counter: 0,
             loop_depth: 0,
+            loop_frames: Vec::new(),
         }
     }
 
@@ -1527,6 +1534,10 @@ impl<'a> ScriptCfgBuilder<'a> {
                     conditional: true,
                     is_call: false,
                 };
+                self.loop_frames.push(CfgLoopFrame {
+                    loop_node,
+                    break_exits: Vec::new(),
+                });
                 if !body.statements.is_empty() {
                     self.loop_depth += 1;
                     let body_exits = self.build_stmts(&body.statements, vec![body_entry]);
@@ -1538,6 +1549,11 @@ impl<'a> ScriptCfgBuilder<'a> {
                         self.connect_exit(back, loop_node);
                     }
                 }
+                let break_exits = self
+                    .loop_frames
+                    .pop()
+                    .map(|frame| frame.break_exits)
+                    .unwrap_or_default();
                 let member_node_ids: Vec<String> = self.nodes[start_node_count..]
                     .iter()
                     .map(|n| n.id.clone())
@@ -1550,7 +1566,7 @@ impl<'a> ScriptCfgBuilder<'a> {
                     member_node_ids,
                 });
 
-                incoming = if is_infinite {
+                let mut after_loop = if is_infinite {
                     Vec::new()
                 } else {
                     vec![PendingExit {
@@ -1561,13 +1577,22 @@ impl<'a> ScriptCfgBuilder<'a> {
                         is_call: false,
                     }]
                 };
+                after_loop.extend(break_exits);
+                incoming = after_loop;
                 idx += 1;
                 continue;
             }
 
             // 2. Accumulate a maximal linear Sequence block until the next control-flow split or terminator.
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum SeqTermination {
+                None,
+                Exit,
+                Break,
+                Continue,
+            }
             let seq_start_idx = idx;
-            let mut seq_terminated = false;
+            let mut seq_termination = SeqTermination::None;
             let mut external_links: Vec<(String, bool)> = Vec::new();
             let mut previews: Vec<String> = Vec::new();
             let mut start_line = usize::MAX;
@@ -1621,8 +1646,16 @@ impl<'a> ScriptCfgBuilder<'a> {
                 }
 
                 idx += 1;
+                if matches!(s, Stmt::Break { .. }) {
+                    seq_termination = SeqTermination::Break;
+                    break;
+                }
+                if matches!(s, Stmt::Continue { .. }) {
+                    seq_termination = SeqTermination::Continue;
+                    break;
+                }
                 if hit_diverging || matches!(s, Stmt::Return { .. }) {
-                    seq_terminated = true;
+                    seq_termination = SeqTermination::Exit;
                     break;
                 }
             }
@@ -1638,6 +1671,7 @@ impl<'a> ScriptCfgBuilder<'a> {
             }
 
             self.seq_counter += 1;
+            let seq_terminated = seq_termination == SeqTermination::Exit;
             let block_kind = if seq_terminated {
                 BasicBlockKind::Exit
             } else {
@@ -1668,16 +1702,42 @@ impl<'a> ScriptCfgBuilder<'a> {
                 self.add_external_portal(seq_node, target_script, is_call, None);
             }
 
-            incoming = if seq_terminated {
-                Vec::new()
-            } else {
-                vec![PendingExit {
+            incoming = match seq_termination {
+                SeqTermination::Exit => Vec::new(),
+                SeqTermination::Break => {
+                    if let Some(frame) = self.loop_frames.last_mut() {
+                        frame.break_exits.push(PendingExit {
+                            from_node: seq_node,
+                            label: "break".to_string(),
+                            condition: None,
+                            conditional: true,
+                            is_call: false,
+                        });
+                    }
+                    Vec::new()
+                }
+                SeqTermination::Continue => {
+                    if let Some(loop_node) = self.loop_frames.last().map(|f| f.loop_node) {
+                        self.connect_exit(
+                            PendingExit {
+                                from_node: seq_node,
+                                label: "continue".to_string(),
+                                condition: None,
+                                conditional: true,
+                                is_call: true,
+                            },
+                            loop_node,
+                        );
+                    }
+                    Vec::new()
+                }
+                SeqTermination::None => vec![PendingExit {
                     from_node: seq_node,
                     label: "next".to_string(),
                     condition: None,
                     conditional: false,
                     is_call: false,
-                }]
+                }],
             };
         }
 
@@ -1805,7 +1865,11 @@ fn is_micro_stmts(stmts: &[Stmt], count: &mut usize) -> bool {
             return false;
         }
         match s {
-            Stmt::While { .. } | Stmt::Return { .. } | Stmt::Function { .. } => return false,
+            Stmt::While { .. }
+            | Stmt::Return { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Function { .. } => return false,
             Stmt::If {
                 then_block,
                 else_block,
@@ -1880,7 +1944,9 @@ fn stmt_byte_span(stmt: &Stmt) -> (usize, usize) {
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::If { span, .. }
-        | Stmt::While { span, .. } => (span.start, span.end),
+        | Stmt::While { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span } => (span.start, span.end),
         Stmt::Expr(e) => (e.span.start, e.span.end),
     }
 }
@@ -1970,6 +2036,8 @@ fn summarize_cfg_stmt(source: &str, stmt: &Stmt) -> Option<String> {
             Some(format!("if {}", truncate_cfg_text(&c, 30)))
         }
         Stmt::Return { .. } => Some("return".to_string()),
+        Stmt::Break { .. } => Some("break".to_string()),
+        Stmt::Continue { .. } => Some("continue".to_string()),
         _ => None,
     }
 }
@@ -2002,26 +2070,36 @@ pub fn compute_auto_layout(graph: &mut StoryGraph, startup_script: &str) {
 struct BlockOutcome {
     can_fallthrough: bool,
     can_return: bool,
+    can_break: bool,
 }
 
 impl BlockOutcome {
     const NORMAL: Self = Self {
         can_fallthrough: true,
         can_return: false,
+        can_break: false,
     };
     const DIVERGE: Self = Self {
         can_fallthrough: false,
         can_return: false,
+        can_break: false,
     };
     const RETURN: Self = Self {
         can_fallthrough: false,
         can_return: true,
+        can_break: false,
+    };
+    const BREAK: Self = Self {
+        can_fallthrough: false,
+        can_return: false,
+        can_break: true,
     };
 
     fn union(self, other: Self) -> Self {
         Self {
             can_fallthrough: self.can_fallthrough || other.can_fallthrough,
             can_return: self.can_return || other.can_return,
+            can_break: self.can_break || other.can_break,
         }
     }
 }
@@ -2073,19 +2151,23 @@ fn analyze_stmts_outcome(
     may_return: &BTreeMap<String, bool>,
 ) -> BlockOutcome {
     let mut can_return = false;
+    let mut can_break = false;
     for stmt in stmts {
         let out = analyze_stmt_outcome(script_path, stmt, may_return);
         can_return |= out.can_return;
+        can_break |= out.can_break;
         if !out.can_fallthrough {
             return BlockOutcome {
                 can_fallthrough: false,
                 can_return,
+                can_break,
             };
         }
     }
     BlockOutcome {
         can_fallthrough: true,
         can_return,
+        can_break,
     }
 }
 
@@ -2096,6 +2178,8 @@ fn analyze_stmt_outcome(
 ) -> BlockOutcome {
     match stmt {
         Stmt::Return { .. } => BlockOutcome::RETURN,
+        Stmt::Break { .. } => BlockOutcome::BREAK,
+        Stmt::Continue { .. } => BlockOutcome::DIVERGE,
         Stmt::Expr(expr) => analyze_expr_outcome(script_path, expr, may_return),
         Stmt::If {
             then_block,
@@ -2111,6 +2195,7 @@ fn analyze_stmt_outcome(
                 None => BlockOutcome {
                     can_fallthrough: true,
                     can_return: then_out.can_return,
+                    can_break: then_out.can_break,
                 },
             }
         }
@@ -2118,16 +2203,12 @@ fn analyze_stmt_outcome(
             condition, body, ..
         } => {
             let body_out = analyze_stmts_outcome(script_path, &body.statements, may_return);
-            if matches!(condition.kind, ExprKind::Bool(true)) {
-                BlockOutcome {
-                    can_fallthrough: false,
-                    can_return: body_out.can_return,
-                }
-            } else {
-                BlockOutcome {
-                    can_fallthrough: true,
-                    can_return: body_out.can_return,
-                }
+            let can_fallthrough =
+                !matches!(condition.kind, ExprKind::Bool(true)) || body_out.can_break;
+            BlockOutcome {
+                can_fallthrough,
+                can_return: body_out.can_return,
+                can_break: false,
             }
         }
         _ => BlockOutcome::NORMAL,
@@ -2288,6 +2369,8 @@ fn collect_unreachable_in_stmts(
 fn describe_diverging_stmt(script_path: &str, stmt: &Stmt) -> String {
     match stmt {
         Stmt::Return { .. } => "`return`".to_string(),
+        Stmt::Break { .. } => "`break`".to_string(),
+        Stmt::Continue { .. } => "`continue`".to_string(),
         Stmt::While { .. } => "infinite `while true` loop".to_string(),
         Stmt::If { .. } => "`if / else` where all branches diverge".to_string(),
         Stmt::Expr(expr) => {
@@ -3586,5 +3669,81 @@ cross.await()
             }),
             "cross-block await link must not pollute Sugiyama CFG edges"
         );
+    }
+
+    #[test]
+    fn cfg_handles_break_continue_and_else_if() {
+        let src = r#"
+var i: Int = 0
+while true {
+    i = i + 1
+    if i == 1 {
+        continue
+    } else if i == 2 {
+        "Hero": "Middle"
+    } else {
+        break
+    }
+}
+"Hero": "After loop"
+"#;
+        let cfg = build_script_cfg_graph("loop_cf.hks", src, true, &BTreeMap::new());
+        let loop_node = cfg
+            .nodes
+            .iter()
+            .find(|n| matches!(n.kind, GraphNodeKind::Block { block_kind: BasicBlockKind::Loop, .. }))
+            .expect("loop node");
+        let branch_node = cfg
+            .nodes
+            .iter()
+            .find(|n| matches!(n.kind, GraphNodeKind::Block { block_kind: BasicBlockKind::Branch, .. }))
+            .expect("branch node");
+        // Flattened `if / else if / else` arms on a single Branch node
+        let labels: Vec<&str> = branch_node
+            .outgoing_ports
+            .iter()
+            .map(|p| p.target_label.as_str())
+            .collect();
+        assert!(labels.contains(&"then"), "missing then port: {labels:?}");
+        assert!(labels.contains(&"else if #1"), "missing else if port: {labels:?}");
+        assert!(labels.contains(&"else"), "missing else port: {labels:?}");
+
+        // Continue block must point back to Loop node with a `continue` edge
+        let has_continue_edge = cfg.nodes.iter().any(|n| {
+            n.outgoing_ports
+                .iter()
+                .any(|p| p.target_label == "continue" && p.target_node_id == loop_node.id)
+        });
+        assert!(has_continue_edge, "expected continue back-edge to loop node");
+
+        // Break block must connect out of the `while true` loop into the post-loop block!
+        let after_loop_node = cfg
+            .nodes
+            .iter()
+            .find(|n| match &n.kind {
+                GraphNodeKind::Block { preview_lines, .. } => {
+                    preview_lines.iter().any(|l| l.contains("After loop"))
+                }
+                _ => false,
+            })
+            .expect("post-loop block reachable via break");
+        let has_break_edge = cfg.nodes.iter().any(|n| {
+            n.outgoing_ports
+                .iter()
+                .any(|p| p.target_label == "break" && p.target_node_id == after_loop_node.id)
+        });
+        assert!(has_break_edge, "expected break edge into post-loop block");
+
+        // `while true` with a `break` must NOT flag the post-loop statement as unreachable
+        let parsed = hiraku_script::parse_program(src).expect("parse");
+        let mut warnings = Vec::new();
+        collect_unreachable_in_stmts(
+            "loop_cf.hks",
+            &CfgLineIndex::new(src),
+            &parsed.statements,
+            &BTreeMap::new(),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "unexpected unreachable warnings: {warnings:?}");
     }
 }

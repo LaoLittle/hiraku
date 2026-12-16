@@ -317,7 +317,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             });
             let ty = match body.statements.last().map(|s| s.kind) {
                 Some(HirStmtKind::Expr(expr)) => self.expression_type(expr).clone(),
-                Some(HirStmtKind::Return(_)) => ScriptType::Never,
+                Some(HirStmtKind::Return(_) | HirStmtKind::Break | HirStmtKind::Continue) => {
+                    ScriptType::Never
+                }
                 _ => ScriptType::Unit,
             };
             if let Some(expected) = expected {

@@ -589,8 +589,8 @@ pub fn complete_tree_in_module(
 }
 
 const KEYWORDS: &[&str] = &[
-    "as", "else", "enum", "extend", "false", "fn", "global", "if", "let", "null", "protocol",
-    "return", "self", "struct", "true", "type", "var", "when", "while",
+    "as", "break", "continue", "else", "enum", "extend", "false", "fn", "global", "if", "let",
+    "null", "protocol", "return", "self", "struct", "true", "type", "var", "when", "while",
 ];
 const TYPES: &[&str] = &[
     "Any",

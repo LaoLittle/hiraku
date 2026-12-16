@@ -949,6 +949,34 @@ fn collect_stmt(
                 collect_stmt(source, line_idx, child, indent + 1, out);
             }
         }
+        Stmt::Break { span } => {
+            out.push(CommandItem {
+                id: 0,
+                indent,
+                kind: CommandKind::ControlFlow,
+                span: span.start..span.end,
+                line: line_idx.line_at(span.start),
+                summary: "Break".to_string(),
+                raw_source: slice(source, span.start..span.end),
+                fields: CommandFields::Raw {
+                    code: "break".to_string(),
+                },
+            });
+        }
+        Stmt::Continue { span } => {
+            out.push(CommandItem {
+                id: 0,
+                indent,
+                kind: CommandKind::ControlFlow,
+                span: span.start..span.end,
+                line: line_idx.line_at(span.start),
+                summary: "Continue".to_string(),
+                raw_source: slice(source, span.start..span.end),
+                fields: CommandFields::Raw {
+                    code: "continue".to_string(),
+                },
+            });
+        }
         Stmt::Function {
             name, body, span, ..
         } => {
@@ -3498,7 +3526,9 @@ fn stmt_span(stmt: &Stmt) -> Range<usize> {
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::If { span, .. }
-        | Stmt::While { span, .. } => span.start..span.end,
+        | Stmt::While { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span } => span.start..span.end,
         Stmt::Expr(e) => e.span.start..e.span.end,
     }
 }

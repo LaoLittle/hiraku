@@ -57,6 +57,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             type_expansions: self.type_expansions,
             current_function: self.current_function,
             return_context: self.return_context,
+            loop_depth: self.loop_depth,
             refinements: self.refinements,
             errors: self.errors,
             numeric_hints: self.numeric_hints,

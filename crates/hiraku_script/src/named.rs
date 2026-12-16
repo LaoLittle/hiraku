@@ -941,6 +941,7 @@ impl<'a> Scope<'a> {
                 self.expr(condition);
                 self.block(body);
             }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
 

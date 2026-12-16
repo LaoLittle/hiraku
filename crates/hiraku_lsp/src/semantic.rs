@@ -85,6 +85,7 @@ impl HirPass for TypedCalls {
                                 pending.push(Node::Expr(condition));
                                 pending.push(Node::Block(body));
                             }
+                            S::Break | S::Continue => {}
                         }
                     }
                 }

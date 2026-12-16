@@ -273,6 +273,8 @@ pub enum HirStmtKind<'hir> {
         condition: &'hir HirExpr<'hir>,
         body: &'hir HirBlock<'hir>,
     },
+    Break,
+    Continue,
 }
 
 /// Recursive lvalue representation. `player.stats.health` is two nested
@@ -634,6 +636,7 @@ struct Lowerer<'hir, 'manifest> {
     type_expansions: Vec<String>,
     current_function: Option<HirFunctionId>,
     return_context: Vec<Option<ScriptType>>,
+    loop_depth: usize,
     refinements: Vec<BTreeMap<HirLocalId, ScriptType>>,
     errors: Vec<LoweringError>,
     numeric_hints: BTreeSet<usize>,
@@ -739,6 +742,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             type_expansions: Vec::new(),
             current_function: None,
             return_context: Vec::new(),
+            loop_depth: 0,
             refinements: Vec::new(),
             errors: Vec::new(),
             numeric_hints: BTreeSet::new(),
@@ -1276,6 +1280,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         let statement_commit = self.functions[function_id.0 as usize].statement_commit;
         self.return_context
             .push((return_type.is_some() || statement_commit).then(|| expected_result.clone()));
+        let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let body = if return_type.is_some()
             && !matches!(expected_result, ScriptType::Unit | ScriptType::Never)
         {
@@ -1307,6 +1312,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         } else {
             self.lower_block(body, false)
         };
+        self.loop_depth = saved_loop_depth;
         self.return_context.pop();
         let inferred_result =
             self.checked_callable_result(body, return_type.as_ref().map(|_| &expected_result));
@@ -1492,6 +1498,23 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         types
     }
 
+    fn block_contains_break(block: &HirBlock<'hir>) -> bool {
+        block.statements.iter().any(|statement| match statement.kind {
+            HirStmtKind::Break => true,
+            HirStmtKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                Self::block_contains_break(then_block)
+                    || else_block.is_some_and(Self::block_contains_break)
+            }
+            // Breaks inside nested loops target the inner loop, not the outer loop.
+            HirStmtKind::While { .. } => false,
+            _ => false,
+        })
+    }
+
     fn block_diverges(&self, block: &HirBlock<'hir>) -> bool {
         block
             .statements
@@ -1511,8 +1534,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     else_block: Some(else_block),
                     ..
                 } => self.block_diverges(then_block) && self.block_diverges(else_block),
-                HirStmtKind::While { condition, .. } => {
+                HirStmtKind::While { condition, body } => {
                     matches!(condition.kind, HirExprKind::Literal(HirLiteral::Bool(true)))
+                        && !Self::block_contains_break(body)
                 }
                 _ => false,
             })
@@ -2018,8 +2042,22 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         condition.span,
                     );
                 }
+                self.loop_depth += 1;
                 let body = self.lower_refined_block(body, truthy);
+                self.loop_depth -= 1;
                 (HirStmtKind::While { condition, body }, *span)
+            }
+            Stmt::Break { span } => {
+                if self.loop_depth == 0 {
+                    self.error("`break` can only be used inside a `while` loop", *span);
+                }
+                (HirStmtKind::Break, *span)
+            }
+            Stmt::Continue { span } => {
+                if self.loop_depth == 0 {
+                    self.error("`continue` can only be used inside a `while` loop", *span);
+                }
+                (HirStmtKind::Continue, *span)
             }
         };
         Some(self.arena.alloc(HirStmt { kind, span }))
@@ -3513,6 +3551,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
             ExprKind::Lambda { parameters, body } => {
                 self.return_context.push(None);
+                let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
                 self.scopes.push(BTreeMap::new());
                 let parameters = parameters
                     .iter()
@@ -3526,6 +3565,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     })
                     .collect::<Vec<_>>();
                 let body = self.lower_value_block(body, false);
+                self.loop_depth = saved_loop_depth;
                 self.return_context.pop();
                 self.scopes.pop();
                 let result = self.checked_callable_result(body, None);
@@ -3555,7 +3595,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             }
             ExprKind::Block(block) => {
                 self.return_context.push(None);
+                let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
                 let block = self.lower_value_block(block, true);
+                self.loop_depth = saved_loop_depth;
                 self.return_context.pop();
                 let result = self.checked_callable_result(block, None);
                 (
@@ -3925,7 +3967,9 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             );
         }
         self.return_context.push(None);
+        let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let block = self.lower_block(block, true);
+        self.loop_depth = saved_loop_depth;
         self.return_context.pop();
         self.alloc_expression(HirExprKind::Block(block), ScriptType::Function, block.span)
     }
@@ -4112,6 +4156,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             let infer_result = result.has_type_parameters();
             self.return_context
                 .push((!infer_result).then(|| (**result).clone()));
+            let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
             for (index, statement) in body.statements.iter().enumerate() {
                 if index + 1 == body.statements.len()
                     && **result != ScriptType::Unit
@@ -4140,6 +4185,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 statements: self.arena.alloc_slice_copy(&statements),
                 span: body.span,
             });
+            self.loop_depth = saved_loop_depth;
             self.return_context.pop();
             let actual_result = if infer_result {
                 self.checked_callable_result(body, None)
@@ -6191,9 +6237,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 }
                 HirStmtKind::While { condition, body } => {
                     self.collect_returns(body, results);
-                    if matches!(condition.kind, HirExprKind::Literal(HirLiteral::Bool(true))) {
+                    if matches!(condition.kind, HirExprKind::Literal(HirLiteral::Bool(true)))
+                        && !Self::block_contains_break(body)
+                    {
                         return false;
                     }
+                }
+                HirStmtKind::Break | HirStmtKind::Continue => {
+                    return false;
                 }
                 HirStmtKind::Expr(value) if self.expression_type(value) == &ScriptType::Never => {
                     return false;
@@ -6897,7 +6948,9 @@ fn statement_span(statement: &Stmt) -> Span {
         | Stmt::Global { span, .. }
         | Stmt::Assign { span, .. }
         | Stmt::If { span, .. }
-        | Stmt::While { span, .. } => *span,
+        | Stmt::While { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span } => *span,
         Stmt::Expr(expression) => expression.span,
     }
 }

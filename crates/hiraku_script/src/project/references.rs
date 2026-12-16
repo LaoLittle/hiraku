@@ -168,6 +168,7 @@ impl Walker<'_> {
                 if let Some(block) = else_block { self.block(block); }
             }
             Stmt::While { condition, body, .. } => { self.expr(condition); self.block(body); }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Assign { target, value, .. } => { self.expr(target); self.expr(value); }
             Stmt::Expr(expr) => self.expr(expr),
         }
