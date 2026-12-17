@@ -2,7 +2,7 @@ use super::ToolError;
 mod window;
 use hiraku_hdp::dependencies::{DEPENDENCY_VERSION, DependencyManifest};
 use hiraku_script::{
-    Block, Expr, ExprKind, Stmt, TypeExprKind,
+    BinaryOp, Block, Expr, ExprKind, Stmt, TypeExprKind,
     ast::ModuleAnchor,
     hson::{self, HsonValue},
     project::canonical_module_name,
@@ -10,11 +10,68 @@ use hiraku_script::{
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
+struct CharacterAssets {
+    all: BTreeSet<String>,
+    parts: BTreeMap<String, BTreeSet<String>>,
+    expressions: BTreeMap<String, BTreeSet<String>>,
+    basis: BTreeSet<String>,
+    motions: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl CharacterAssets {
+    fn pose_images(&self, pose: &str) -> BTreeSet<String> {
+        if let Some(images) = self.expressions.get(pose) {
+            let mut resolved = self.basis.clone();
+            resolved.extend(images.iter().cloned());
+            resolved
+        } else {
+            self.all.clone()
+        }
+    }
+
+    fn default_images(&self) -> BTreeSet<String> {
+        if !self.basis.is_empty() {
+            self.basis.clone()
+        } else {
+            self.all.clone()
+        }
+    }
+
+    fn motion_images(&self, motion: &str) -> BTreeSet<String> {
+        self.motions.get(motion).cloned().unwrap_or_default()
+    }
+}
+
+fn resolve_character_expression(
+    name: &str,
+    parts: &BTreeMap<String, BTreeSet<String>>,
+    raw_expressions: &BTreeMap<String, (Vec<String>, Vec<String>)>,
+    visiting: &mut BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    if !visiting.insert(name.to_owned()) {
+        return;
+    }
+    if let Some((expr_parts, nested)) = raw_expressions.get(name) {
+        for part_id in expr_parts {
+            if let Some(images) = parts.get(part_id) {
+                out.extend(images.iter().cloned());
+            }
+        }
+        for child in nested {
+            resolve_character_expression(child, parts, raw_expressions, visiting, out);
+        }
+    }
+    visiting.remove(name);
+}
+
+#[derive(Default)]
 struct ModuleContext {
     caller_mod: Option<String>,
     all_modules: BTreeSet<String>,
     mod_aliases: BTreeMap<String, String>,
     sym_aliases: BTreeMap<String, String>,
+    actor_bindings: BTreeMap<String, String>,
 }
 
 impl ModuleContext {
@@ -28,9 +85,28 @@ impl ModuleContext {
             all_modules,
             mod_aliases: BTreeMap::new(),
             sym_aliases: BTreeMap::new(),
+            actor_bindings: BTreeMap::new(),
         };
         ctx.collect_bindings(&program.statements);
         ctx
+    }
+
+    fn resolve_actor_binding(&self, expr: &Expr) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Ident(ident) => {
+                if let Some(qual) = self.sym_aliases.get(ident)
+                    && let Some(actor) = self.actor_bindings.get(qual)
+                {
+                    return Some(actor.clone());
+                }
+                self.actor_bindings.get(ident).cloned()
+            }
+            ExprKind::Member { .. } => {
+                let (m, member) = self.resolve_member_target(expr)?;
+                self.actor_bindings.get(&format!("{m}::{member}")).cloned()
+            }
+            _ => None,
+        }
     }
 
     fn collect_bindings(&mut self, stmts: &[Stmt]) {
@@ -176,6 +252,9 @@ struct Facts {
     /// UI data strings (slot IDs, profile keys, labels) are not texture uses.
     ui_art: BTreeSet<String>,
     actors: BTreeSet<String>,
+    actor_poses: BTreeSet<(String, String)>,
+    actor_defaults: BTreeSet<String>,
+    actor_motions: BTreeSet<(String, String)>,
     paths: BTreeSet<String>,
     symbols: BTreeSet<String>,
     dynamic: BTreeSet<String>,
@@ -188,6 +267,9 @@ impl Facts {
         self.strings.extend(other.strings.iter().cloned());
         self.ui_art.extend(other.ui_art.iter().cloned());
         self.actors.extend(other.actors.iter().cloned());
+        self.actor_poses.extend(other.actor_poses.iter().cloned());
+        self.actor_defaults.extend(other.actor_defaults.iter().cloned());
+        self.actor_motions.extend(other.actor_motions.iter().cloned());
         self.paths.extend(other.paths.iter().cloned());
         self.symbols.extend(other.symbols.iter().cloned());
         self.dynamic.extend(other.dynamic.iter().cloned());
@@ -199,7 +281,7 @@ impl Facts {
 /// and are recorded explicitly. Source graphs allow bounded runtime lookahead.
 pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifest, ToolError> {
     let mut textures = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut characters = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut characters = BTreeMap::<String, CharacterAssets>::new();
     for (path, source) in documents
         .iter()
         .filter(|(p, _)| p.ends_with(".texture.hson"))
@@ -264,11 +346,15 @@ pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifes
         let Some(name) = map.get("name").and_then(HsonValue::as_str) else {
             continue;
         };
-        let images = characters.entry(name.into()).or_default();
+        let character = characters.entry(name.into()).or_default();
         if let Some(parts) = map.get("parts").and_then(HsonValue::as_map) {
-            for part in parts.values().filter_map(HsonValue::as_map) {
+            for (part_id, part_val) in parts {
+                let Some(part) = part_val.as_map() else {
+                    continue;
+                };
+                let mut part_images = BTreeSet::new();
                 if let Some(texture) = part.get("texture").and_then(HsonValue::as_str) {
-                    images.extend(
+                    part_images.extend(
                         textures
                             .get(texture)
                             .ok_or_else(|| format!("{path}: unknown texture {texture}"))?
@@ -277,7 +363,113 @@ pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifes
                     );
                 }
                 if let Some(image) = part.get("path").and_then(HsonValue::as_str) {
-                    images.insert(resolve(path, image)?);
+                    part_images.insert(resolve(path, image)?);
+                }
+                character.all.extend(part_images.iter().cloned());
+                character
+                    .parts
+                    .entry(part_id.clone())
+                    .or_default()
+                    .extend(part_images);
+            }
+        }
+        let mut raw_expressions = BTreeMap::<String, (Vec<String>, Vec<String>)>::new();
+        if let Some(expressions) = map.get("expressions").and_then(HsonValue::as_map) {
+            for (expr_name, expr_val) in expressions {
+                match expr_val {
+                    HsonValue::Array(items) => {
+                        let expr_parts = items
+                            .iter()
+                            .filter_map(HsonValue::as_str)
+                            .map(str::to_owned)
+                            .collect();
+                        raw_expressions.insert(expr_name.clone(), (expr_parts, Vec::new()));
+                    }
+                    HsonValue::Map(expr_map) => {
+                        let expr_parts = expr_map
+                            .get("parts")
+                            .and_then(|v| match v {
+                                HsonValue::Array(items) => Some(
+                                    items
+                                        .iter()
+                                        .filter_map(HsonValue::as_str)
+                                        .map(str::to_owned)
+                                        .collect(),
+                                ),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let nested = expr_map
+                            .get("expressions")
+                            .and_then(|v| match v {
+                                HsonValue::Array(items) => Some(
+                                    items
+                                        .iter()
+                                        .filter_map(HsonValue::as_str)
+                                        .map(str::to_owned)
+                                        .collect(),
+                                ),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        raw_expressions.insert(expr_name.clone(), (expr_parts, nested));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for expr_name in raw_expressions.keys() {
+            let mut resolved = BTreeSet::new();
+            let mut visiting = BTreeSet::new();
+            resolve_character_expression(
+                expr_name,
+                &character.parts,
+                &raw_expressions,
+                &mut visiting,
+                &mut resolved,
+            );
+            character.expressions.insert(expr_name.clone(), resolved);
+        }
+        let mut basis_names: Vec<String> = map
+            .get("basis")
+            .and_then(|v| match v {
+                HsonValue::Array(items) => Some(
+                    items
+                        .iter()
+                        .filter_map(HsonValue::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if basis_names.is_empty()
+            && let Some(default_expr) = map
+                .get("default_expression")
+                .or_else(|| map.get("defaultExpression"))
+                .and_then(HsonValue::as_str)
+        {
+            basis_names.push(default_expr.to_owned());
+        }
+        for basis_name in &basis_names {
+            if let Some(images) = character.expressions.get(basis_name) {
+                character.basis.extend(images.iter().cloned());
+            }
+        }
+        if let Some(motions) = map.get("motions").and_then(HsonValue::as_map) {
+            for (motion_name, motion_val) in motions {
+                if let Some(HsonValue::Array(frames)) =
+                    motion_val.as_map().and_then(|m| m.get("frames"))
+                {
+                    let mut images = character.basis.clone();
+                    for frame in frames.iter().filter_map(HsonValue::as_str) {
+                        if let Some(frame_images) = character.expressions.get(frame) {
+                            images.extend(frame_images.iter().cloned());
+                        }
+                    }
+                    if !images.is_empty() {
+                        character.motions.insert(motion_name.clone(), images);
+                    }
                 }
             }
         }
@@ -302,7 +494,7 @@ pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifes
         .filter_map(|path| canonical_module_name(path).ok().map(|m| (path.clone(), m)))
         .collect();
     let all_modules: BTreeSet<String> = mod_by_path.values().cloned().collect();
-    let contexts: BTreeMap<String, ModuleContext> = programs
+    let mut contexts: BTreeMap<String, ModuleContext> = programs
         .iter()
         .map(|(path, prog)| {
             (
@@ -326,6 +518,33 @@ pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifes
         })
         .map(|(path, _)| path.clone())
         .collect();
+    let mut global_actor_bindings = BTreeMap::<String, String>::new();
+    for (path, program) in &programs {
+        let ctx = &contexts[path];
+        let mod_name = mod_by_path.get(path);
+        let is_ui_file = ui_files.contains(path);
+        for stmt in &program.statements {
+            if let Stmt::Global {
+                name,
+                value: Some(value),
+                ..
+            } = stmt
+                && let Some(actor) = extract_actor_ctor(value, ctx)
+            {
+                if let Some(m) = mod_name {
+                    global_actor_bindings.insert(format!("{m}::{name}"), actor.clone());
+                }
+                if !is_ui_file {
+                    global_actor_bindings.insert(name.clone(), actor);
+                }
+            }
+        }
+    }
+    for (path, program) in &programs {
+        let ctx = contexts.get_mut(path).expect("module context");
+        ctx.actor_bindings = global_actor_bindings.clone();
+        collect_local_actor_bindings(&program.statements, ctx);
+    }
     for (path, program) in &programs {
         let ctx = &contexts[path];
         let mod_name = mod_by_path.get(path);
@@ -451,8 +670,23 @@ pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifes
                 images.insert(resolve(&path, image)?);
             }
             for actor in &facts.actors {
-                if let Some(paths) = characters.get(actor) {
-                    images.extend(paths.iter().cloned());
+                if let Some(character) = characters.get(actor) {
+                    images.extend(character.all.iter().cloned());
+                }
+            }
+            for (actor, pose) in &facts.actor_poses {
+                if let Some(character) = characters.get(actor) {
+                    images.extend(character.pose_images(pose));
+                }
+            }
+            for actor in &facts.actor_defaults {
+                if let Some(character) = characters.get(actor) {
+                    images.extend(character.default_images());
+                }
+            }
+            for (actor, motion) in &facts.actor_motions {
+                if let Some(character) = characters.get(actor) {
+                    images.extend(character.motion_images(motion));
                 }
             }
             let mut unresolved = BTreeSet::new();
@@ -463,7 +697,10 @@ pub fn analyze(documents: &BTreeMap<String, String>) -> Result<DependencyManifes
                     .filter(|v| !v.unknown && !v.strings.is_empty())
                 {
                     for name in &value.strings {
-                        if let Some(paths) = textures.get(name).or_else(|| characters.get(name)) {
+                        if let Some(paths) = textures
+                            .get(name)
+                            .or_else(|| characters.get(name).map(|c| &c.all))
+                        {
                             images.extend(paths.iter().cloned());
                         }
                         if is_image(name) && !name.contains("://") {
@@ -825,9 +1062,16 @@ fn expr_with_receiver(value: &Expr, ctx: &ModuleContext, out: &mut Facts, deferr
             expr(value, ctx, out);
             expr(fallback, ctx, out);
         }
-        ExprKind::Binary { left, right, .. } => {
-            expr(left, ctx, out);
-            expr(right, ctx, out);
+        ExprKind::Binary { op, left, right } => {
+            if *op == BinaryOp::Colon
+                && (extract_actor_ctor(left, ctx).is_some()
+                    || ctx.resolve_actor_binding(left).is_some())
+            {
+                expr(right, ctx, out);
+            } else {
+                expr(left, ctx, out);
+                expr(right, ctx, out);
+            }
         }
         ExprKind::Call {
             callee,
@@ -835,6 +1079,70 @@ fn expr_with_receiver(value: &Expr, ctx: &ModuleContext, out: &mut Facts, deferr
             trailing_block,
             ..
         } => {
+            if let Some((actor, methods)) = peel_actor_chain(value, ctx) {
+                let mut poses = Vec::new();
+                let mut motions = Vec::new();
+                let mut has_dynamic_pose = false;
+                let mut has_dynamic_motion = false;
+                let mut has_show = false;
+                let mut has_alias_or_clone = false;
+                for (method, call_name, args, trailing) in methods {
+                    out.calls.push((
+                        call_name,
+                        args.iter().map(|a| value_set(&a.value, ctx)).collect(),
+                    ));
+                    match method {
+                        "pose" => {
+                            if let Some(arg) = args.first() {
+                                if let ExprKind::String { value: s, .. } = &arg.value.kind
+                                    && !s.contains("${")
+                                {
+                                    poses.push(s.clone());
+                                } else {
+                                    has_dynamic_pose = true;
+                                }
+                            } else {
+                                has_dynamic_pose = true;
+                            }
+                        }
+                        "motion" | "play" => {
+                            if let Some(arg) = args.first() {
+                                if let ExprKind::String { value: s, .. } = &arg.value.kind
+                                    && !s.contains("${")
+                                {
+                                    motions.push(s.clone());
+                                } else {
+                                    has_dynamic_motion = true;
+                                }
+                            } else {
+                                has_dynamic_motion = true;
+                            }
+                        }
+                        "show" => has_show = true,
+                        "alias" | "clone" => has_alias_or_clone = true,
+                        _ => {}
+                    }
+                    for a in args {
+                        expr(&a.value, ctx, out);
+                    }
+                    if let Some(b) = trailing {
+                        block(b, ctx, out);
+                    }
+                }
+                if has_alias_or_clone || has_dynamic_pose || has_dynamic_motion {
+                    out.actors.insert(actor);
+                } else if !poses.is_empty() || !motions.is_empty() {
+                    for p in poses {
+                        out.actor_poses.insert((actor.clone(), p));
+                    }
+                    for m in motions {
+                        out.actor_motions.insert((actor.clone(), m));
+                    }
+                } else if has_show {
+                    out.actor_defaults.insert(actor);
+                }
+                return;
+            }
             let name = callable(callee, ctx);
             if name == "char" {
                 if let Some(hiraku_script::Argument {
@@ -896,6 +1204,108 @@ fn expr_with_receiver(value: &Expr, ctx: &ModuleContext, out: &mut Facts, deferr
         ExprKind::Lambda { body, .. } | ExprKind::Block(body) => block(body, ctx, out),
         _ => (),
     }
+}
+
+fn static_char_call_actor(expr: &Expr, ctx: &ModuleContext) -> Option<String> {
+    let ExprKind::Call {
+        callee, arguments, ..
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if callable(callee, ctx) != "char" {
+        return None;
+    }
+    let arg = arguments.first()?;
+    if let ExprKind::String { value, .. } = &arg.value.kind
+        && !value.contains("${")
+    {
+        Some(value.clone())
+    } else {
+        None
+    }
+}
+
+fn extract_actor_ctor(expr: &Expr, ctx: &ModuleContext) -> Option<String> {
+    if let Some(actor) = static_char_call_actor(expr, ctx) {
+        return Some(actor);
+    }
+    if let ExprKind::Call { callee, .. } = &expr.kind
+        && let ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } =
+            &callee.kind
+        && matches!(name.as_str(), "alias" | "clone")
+    {
+        return extract_actor_ctor(object, ctx);
+    }
+    None
+}
+
+fn collect_local_actor_bindings(stmts: &[Stmt], ctx: &mut ModuleContext) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                if let Some(actor) = extract_actor_ctor(value, ctx) {
+                    ctx.actor_bindings.insert(name.clone(), actor);
+                }
+            }
+            Stmt::Function { body, .. } | Stmt::While { body, .. } => {
+                collect_local_actor_bindings(&body.statements, ctx);
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_local_actor_bindings(&then_block.statements, ctx);
+                if let Some(b) = else_block {
+                    collect_local_actor_bindings(&b.statements, ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+type ActorChainMethod<'a> = (
+    &'a str,
+    String,
+    &'a [hiraku_script::Argument],
+    Option<&'a Block>,
+);
+
+fn peel_actor_chain<'a>(
+    expr: &'a Expr,
+    ctx: &ModuleContext,
+) -> Option<(String, Vec<ActorChainMethod<'a>>)> {
+    let mut methods = Vec::new();
+    let mut cur = expr;
+    while let ExprKind::Call {
+        callee,
+        arguments,
+        trailing_block,
+        ..
+    } = &cur.kind
+    {
+        let (object, method) = match &callee.kind {
+            ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
+                (object.as_ref(), name.as_str())
+            }
+            _ => break,
+        };
+        methods.push((
+            method,
+            callable(callee, ctx),
+            arguments.as_slice(),
+            trailing_block.as_ref(),
+        ));
+        cur = object;
+    }
+    if methods.is_empty() {
+        return None;
+    }
+    let actor = static_char_call_actor(cur, ctx).or_else(|| ctx.resolve_actor_binding(cur))?;
+    methods.reverse();
+    Some((actor, methods))
 }
 
 fn image_receiver(expr: &Expr, ctx: &ModuleContext) -> bool {
@@ -1022,5 +1432,69 @@ mod tests {
         let manifest = analyze(&docs).expect("analyze computed reference");
         assert!(manifest.scripts["scene.hks"].is_empty());
         assert!(manifest.conservative["scene.hks"].contains("texture:return:getBackground"));
+    }
+
+    #[test]
+    fn character_pose_and_modifier_chains_narrow_dependencies() {
+        let docs = BTreeMap::from([
+            (
+                "hero.char.hson".into(),
+                r#".{
+                    name: "hero",
+                    parts: .{
+                        body: .{ path: "hero_body.png" },
+                        smile: .{ path: "hero_smile.png" },
+                        angry: .{ path: "hero_angry.png" },
+                        unused: .{ path: "hero_unused.png" }
+                    },
+                    basis: ["base"],
+                    expressions: .{
+                        base: ["body"],
+                        happy: .{ parts: ["smile"] },
+                        mad: .{ parts: ["angry"] }
+                    }
+                }"#
+                .into(),
+            ),
+            (
+                "actors.hks".into(),
+                "global let hero = char(\"hero\")".into(),
+            ),
+            (
+                "scene.hks".into(),
+                r#"
+                let .{ hero } = @actors
+                char("hero").pose("happy").show()
+                char("hero").hide().time(200ms)
+                hero.pose("mad").at(.center).show()
+                hero: "Hello!"
+                "#
+                .into(),
+            ),
+        ]);
+        let manifest = analyze(&docs).expect("analyze narrowed character poses");
+        assert_eq!(
+            manifest.scripts["scene.hks"],
+            BTreeSet::from([
+                "hero_body.png".into(),
+                "hero_smile.png".into(),
+                "hero_angry.png".into(),
+            ])
+        );
+        let nodes = &manifest.windows["scene.hks"].nodes;
+        assert!(
+            nodes.iter().any(|n| n.images
+                == BTreeSet::from(["hero_body.png".into(), "hero_smile.png".into()])),
+            "expected happy pose node to only include body + smile: {nodes:?}"
+        );
+        assert!(
+            nodes.iter().any(|n| n.images
+                == BTreeSet::from(["hero_body.png".into(), "hero_angry.png".into()])),
+            "expected mad pose node via actor binding to only include body + angry: {nodes:?}"
+        );
+        assert!(
+            nodes.iter().all(|n| !n.images.contains("hero_unused.png")),
+            "unused character part should never leak into narrowed scene nodes"
+        );
     }
 }
