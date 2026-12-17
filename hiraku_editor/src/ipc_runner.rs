@@ -1,0 +1,1116 @@
+//! Headless multi-process Engine Runner (`hiraku-editor --engine-ipc ...`).
+//!
+//! Runs `hiraku_engine` in an isolated OS process with no OS window, Editor UI, Hub, LSP, or
+//! Node Graph. Renders `HirakuCanvas` offscreen and performs a zero-copy GPU-to-GPU blit into a
+//! double-buffered `hiraku_ipc::ExportedSharedSurface` pair (`IOSurface` on macOS, DX12 shared
+//! handle on Windows, Vulkan external FD + `SCM_RIGHTS` on Linux, or `ShmFallback` on software
+//! adapters), notifying the Editor Host over local IPC.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::Duration;
+
+use bevy::{
+    app::{AppExit, ScheduleRunnerPlugin},
+    asset::{AssetId, AssetMetaCheck, AssetPlugin},
+    prelude::*,
+    render::{
+        Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
+        render_asset::RenderAssets,
+        render_resource::{CommandEncoderDescriptor, Extent3d, PollType},
+        renderer::{RenderDevice, RenderQueue},
+        texture::GpuImage,
+    },
+    window::{ExitCondition, WindowPlugin},
+    winit::WinitPlugin,
+};
+use hiraku_engine::{
+    HirakuCanvas, HirakuPluginGroup, RuntimeLaunchConfig, RuntimePhase, SceneClock, VfsOverlay,
+    configure_runtime_app,
+    input::{
+        HirakuAction, HirakuActionInput, HirakuHostInput, HirakuPointerId, HirakuPointerInput,
+        HirakuPointerPhase, HirakuScrollInput, HirakuScrollUnit,
+    },
+    runtime_control::{
+        RestartState, RuntimeControl, RuntimeControlStatus, RuntimeExitPolicy, RuntimeExitRequested,
+    },
+};
+use hiraku_ipc::{
+    ExportedSharedSurface, HostToRunner, IPC_PROTOCOL_VERSION, IpcAction, IpcConnection,
+    IpcEndpoint, IpcError, IpcPointerPhase, IpcRestartState, IpcRuntimeControl,
+    IpcRuntimeDiagnostic, IpcRuntimeStatus, IpcScrollUnit, RunnerToHost, SharedPixelFormat,
+    detect_preferred_backend,
+};
+
+/// Command-line launch arguments for headless Engine Runner mode.
+#[derive(Clone, Debug)]
+pub struct EngineRunnerArgs {
+    pub endpoint: String,
+    pub token: String,
+    pub project_dir: PathBuf,
+    pub storage_dir: Option<PathBuf>,
+    pub start_paused: bool,
+}
+
+/// Thread-safe framed IPC sender shared across MainWorld, RenderWorld, and the panic hook.
+#[derive(Clone)]
+struct IpcWriter {
+    conn: Arc<Mutex<IpcConnection>>,
+    disconnected: Arc<AtomicBool>,
+}
+
+impl IpcWriter {
+    fn new(conn: IpcConnection, disconnected: Arc<AtomicBool>) -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(conn)),
+            disconnected,
+        }
+    }
+
+    fn send(&self, msg: &RunnerToHost) -> Result<(), IpcError> {
+        let mut guard = self.conn.lock().map_err(|_| IpcError::Disconnected)?;
+        let res = guard.send_message(msg);
+        if res.is_err() {
+            self.disconnected.store(true, Ordering::Release);
+        }
+        res
+    }
+
+    fn send_best_effort(&self, msg: &RunnerToHost) {
+        if let Ok(mut guard) = self.conn.lock() {
+            let _ = guard.send_message(msg);
+        }
+    }
+
+    fn send_surface_set(
+        &self,
+        msg: &RunnerToHost,
+        slots: &[ExportedSharedSurface; 2],
+    ) -> Result<(), IpcError> {
+        let mut guard = self.conn.lock().map_err(|_| IpcError::Disconnected)?;
+        let res = std::cfg_select! {
+            unix => {{
+                let mut fds = Vec::with_capacity(2);
+                for slot in slots {
+                    if let Some(fd) = slot.export_raw_fd() {
+                        fds.push(fd);
+                    }
+                }
+                if fds.is_empty() {
+                    guard.send_message(msg)
+                } else {
+                    guard.send_message_with_fds(msg, &fds)
+                }
+            }}
+            _ => {{
+                let _ = slots;
+                guard.send_message(msg)
+            }}
+        };
+        if res.is_err() {
+            self.disconnected.store(true, Ordering::Release);
+        }
+        res
+    }
+}
+
+/// Tracks Host frame acknowledgments so the runner never overwrites a slot the Host is reading.
+#[derive(Default)]
+struct SharedAckState {
+    generation: u64,
+    last_published_slot: Option<u8>,
+    last_acked_slot: Option<u8>,
+}
+
+impl SharedAckState {
+    fn reset_for_generation(&mut self, generation: u64) {
+        self.generation = generation;
+        self.last_published_slot = None;
+        self.last_acked_slot = None;
+    }
+
+    fn record_ack(&mut self, generation: u64, slot: u8) {
+        if generation == self.generation && slot < 2 {
+            self.last_acked_slot = Some(slot);
+        }
+    }
+
+    fn mark_published(&mut self, generation: u64, slot: u8) {
+        if generation == self.generation {
+            self.last_published_slot = Some(slot);
+        }
+    }
+
+    fn pick_back_slot(&self, generation: u64, fallback_next: usize) -> usize {
+        if self.generation == generation {
+            if let Some(acked) = self.last_acked_slot
+                && self.last_published_slot != Some(acked)
+                && acked < 2
+            {
+                return acked as usize;
+            }
+            if let Some(published) = self.last_published_slot
+                && published < 2
+            {
+                return 1 - (published as usize);
+            }
+        }
+        fallback_next % 2
+    }
+}
+
+/// Wakes the runner out of paused idle sleep immediately when any IPC message or EOF arrives.
+#[derive(Clone, Default)]
+struct WakeSignal {
+    inner: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl WakeSignal {
+    fn notify(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut woken = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        *woken = true;
+        cvar.notify_all();
+    }
+
+    fn wait_timeout(&self, duration: Duration) {
+        let (lock, cvar) = &*self.inner;
+        let mut woken = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if *woken {
+            *woken = false;
+            return;
+        }
+        let (mut guard, _) = match cvar.wait_timeout(woken, duration) {
+            Ok(res) => res,
+            Err(e) => e.into_inner(),
+        };
+        *guard = false;
+    }
+}
+
+/// Main-world handle to the IPC transport and reader thread state.
+#[derive(Resource)]
+struct RunnerIpcChannel {
+    writer: IpcWriter,
+    rx: Mutex<mpsc::Receiver<HostToRunner>>,
+    disconnected: Arc<AtomicBool>,
+    shutdown_requested: Arc<AtomicBool>,
+    wake: WakeSignal,
+}
+
+/// Main-world simulation pause and single-step state.
+#[derive(Resource)]
+struct RunnerControlState {
+    user_paused: bool,
+    effective_paused: bool,
+    step_frames_remaining: u32,
+    stepping_this_frame: bool,
+    force_render_frames: u32,
+}
+
+impl RunnerControlState {
+    fn new(start_paused: bool) -> Self {
+        Self {
+            user_paused: start_paused,
+            effective_paused: start_paused,
+            step_frames_remaining: 0,
+            stepping_this_frame: false,
+            // Ensure initial frame(s) render and publish to the Host even when `--start-paused`.
+            force_render_frames: 6,
+        }
+    }
+}
+
+/// Marker placed on audio sinks paused by the runner so unpausing never overrides intentionally
+/// paused game audio.
+#[derive(Component)]
+struct RunnerPausedAudio;
+
+/// Render-world copy of the IPC writer and synchronization primitives.
+#[derive(Resource, Clone)]
+struct RenderIpcBridge {
+    writer: IpcWriter,
+    ack_state: Arc<Mutex<SharedAckState>>,
+    ready_sent: Arc<AtomicBool>,
+}
+
+/// Extracted `HirakuCanvas` target descriptor for the current frame.
+#[derive(Resource, Default, Clone)]
+struct ExtractedCanvasTarget {
+    image_id: Option<AssetId<Image>>,
+    should_publish: bool,
+}
+
+/// Persistent double-buffered exported shared GPU surface state inside `RenderApp`.
+#[derive(Resource, Default)]
+struct SharedSurfaceExportState {
+    generation: u64,
+    width: u32,
+    height: u32,
+    slots: Option<[ExportedSharedSurface; 2]>,
+    next_slot: usize,
+    last_published_generation: u64,
+    frame_seq: u64,
+}
+
+/// Runs the headless multi-process Engine Runner until the Host sends `Shutdown` or disconnects.
+pub fn run_engine_ipc_runner(args: EngineRunnerArgs) -> ExitCode {
+    let endpoint = match IpcEndpoint::from_cli_arg(&args.endpoint) {
+        Ok(ep) => ep,
+        Err(err) => {
+            eprintln!("error: invalid `--engine-ipc` endpoint `{}`: {err}", args.endpoint);
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut conn = match connect_with_retry(&endpoint) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: failed to connect to Host IPC `{endpoint}`: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if let Err(err) = perform_hello_handshake(&mut conn, &args.token) {
+        eprintln!("error: IPC handshake failed: {err}");
+        let _ = conn.send_message(&RunnerToHost::Error(format!("IPC handshake failed: {err}")));
+        return ExitCode::from(1);
+    }
+
+    let reader_conn = match conn.try_clone() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: failed to clone IPC connection: {err}");
+            let _ = conn.send_message(&RunnerToHost::Error(format!(
+                "failed to clone IPC connection: {err}"
+            )));
+            return ExitCode::from(1);
+        }
+    };
+
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    let ack_state = Arc::new(Mutex::new(SharedAckState::default()));
+    let wake = WakeSignal::default();
+    let writer = IpcWriter::new(conn, Arc::clone(&disconnected));
+
+    install_ipc_panic_hook(writer.clone());
+
+    let rx = spawn_reader_thread(
+        reader_conn,
+        Arc::clone(&disconnected),
+        Arc::clone(&shutdown_requested),
+        Arc::clone(&ack_state),
+        wake.clone(),
+    );
+
+    let mut launch =
+        RuntimeLaunchConfig::directory(args.project_dir.to_string_lossy().into_owned());
+    if let Some(storage_dir) = args.storage_dir.clone() {
+        launch = launch.with_storage_root(storage_dir);
+    }
+    launch.window_title = "Hiraku Engine Runner".to_string();
+    let asset_root = launch.asset_root.clone();
+
+    let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let mut app = App::new();
+        configure_runtime_app(&mut app, launch);
+
+        app.add_plugins((
+            DefaultPlugins
+                .build()
+                .disable::<WinitPlugin>()
+                .set(AssetPlugin {
+                    file_path: asset_root,
+                    meta_check: AssetMetaCheck::Never,
+                    ..default()
+                })
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: ExitCondition::DontExit,
+                    ..default()
+                }),
+            ScheduleRunnerPlugin::run_loop(Duration::from_millis(8)),
+        ));
+
+        app.insert_resource(RuntimeExitPolicy::NotifyHost);
+        app.add_plugins(HirakuPluginGroup);
+        app.add_plugins(EngineIpcRunnerPlugin {
+            start_paused: args.start_paused,
+            channel: Mutex::new(Some(RunnerIpcChannel {
+                writer: writer.clone(),
+                rx: Mutex::new(rx),
+                disconnected,
+                shutdown_requested,
+                wake,
+            })),
+            render_bridge: RenderIpcBridge {
+                writer,
+                ack_state,
+                ready_sent: Arc::new(AtomicBool::new(false)),
+            },
+        });
+
+        app.run()
+    }));
+
+    match run_result {
+        Ok(AppExit::Success) => ExitCode::SUCCESS,
+        Ok(AppExit::Error(code)) => ExitCode::from(code.get()),
+        Err(_) => ExitCode::from(101),
+    }
+}
+
+fn connect_with_retry(endpoint: &IpcEndpoint) -> Result<IpcConnection, IpcError> {
+    let mut last_err = None;
+    for attempt in 0..20 {
+        match IpcConnection::connect(endpoint) {
+            Ok(conn) => return Ok(conn),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 19 {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or(IpcError::Disconnected))
+}
+
+fn perform_hello_handshake(conn: &mut IpcConnection, expected_token: &str) -> Result<(), String> {
+    conn.set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    conn.set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+
+    let msg: HostToRunner = conn
+        .recv_message()
+        .map_err(|e| format!("while awaiting Host Hello: {e}"))?;
+
+    match msg {
+        HostToRunner::Hello {
+            protocol_version,
+            token,
+        } => {
+            if protocol_version != IPC_PROTOCOL_VERSION {
+                return Err(format!(
+                    "protocol version mismatch: runner expects {IPC_PROTOCOL_VERSION}, host sent {protocol_version}"
+                ));
+            }
+            if token != expected_token {
+                return Err("authentication token mismatch".to_string());
+            }
+        }
+        other => {
+            return Err(format!("expected HostToRunner::Hello, received {other:?}"));
+        }
+    }
+
+    conn.set_read_timeout(None).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn install_ipc_panic_hook(writer: IpcWriter) {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic payload".to_string()
+        };
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let message = format!("Engine runner panicked at {location}: {payload}");
+        writer.send_best_effort(&RunnerToHost::Error(message));
+        prev(info);
+    }));
+}
+
+fn spawn_reader_thread(
+    mut reader_conn: IpcConnection,
+    disconnected: Arc<AtomicBool>,
+    shutdown_requested: Arc<AtomicBool>,
+    ack_state: Arc<Mutex<SharedAckState>>,
+    wake: WakeSignal,
+) -> mpsc::Receiver<HostToRunner> {
+    let (tx, rx) = mpsc::channel::<HostToRunner>();
+    let _ = std::thread::Builder::new()
+        .name("hiraku-ipc-runner-rx".into())
+        .spawn(move || {
+            loop {
+                match reader_conn.recv_message::<HostToRunner>() {
+                    Ok(HostToRunner::AckFrame {
+                        surface_generation,
+                        slot,
+                    }) => {
+                        if let Ok(mut ack) = ack_state.lock() {
+                            ack.record_ack(surface_generation, slot);
+                        }
+                        wake.notify();
+                    }
+                    Ok(HostToRunner::Shutdown) => {
+                        shutdown_requested.store(true, Ordering::Release);
+                        let _ = tx.send(HostToRunner::Shutdown);
+                        wake.notify();
+                        break;
+                    }
+                    Ok(msg) => {
+                        if tx.send(msg).is_err() {
+                            break;
+                        }
+                        wake.notify();
+                    }
+                    Err(_) => {
+                        disconnected.store(true, Ordering::Release);
+                        wake.notify();
+                        break;
+                    }
+                }
+            }
+        });
+    rx
+}
+
+struct EngineIpcRunnerPlugin {
+    start_paused: bool,
+    channel: Mutex<Option<RunnerIpcChannel>>,
+    render_bridge: RenderIpcBridge,
+}
+
+impl Plugin for EngineIpcRunnerPlugin {
+    fn build(&self, app: &mut App) {
+        let channel = self
+            .channel
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .expect("EngineIpcRunnerPlugin must only be built once");
+
+        app.insert_resource(channel)
+            .insert_resource(RunnerControlState::new(self.start_paused))
+            .add_systems(
+                First,
+                drain_host_messages
+                    .in_set(HirakuHostInput)
+                    .before(bevy::time::TimeSystems),
+            )
+            .add_systems(
+                Update,
+                enforce_scene_clock_pause.before(RuntimePhase::Input),
+            )
+            .add_systems(
+                Update,
+                sync_runner_audio_pause.after(RuntimePhase::Animate),
+            )
+            .add_systems(
+                Last,
+                (
+                    publish_runtime_status_and_exit,
+                    idle_sleep_when_paused,
+                )
+                    .chain(),
+            );
+
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app
+                .insert_resource(self.render_bridge.clone())
+                .init_resource::<ExtractedCanvasTarget>()
+                .init_resource::<SharedSurfaceExportState>()
+                .add_systems(RenderStartup, send_runner_ready_on_startup)
+                .add_systems(ExtractSchedule, extract_canvas_target)
+                .add_systems(
+                    Render,
+                    export_canvas_to_shared_surface
+                        .after(RenderSystems::Render)
+                        .before(RenderSystems::Cleanup),
+                );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_host_messages(
+    channel: Res<RunnerIpcChannel>,
+    mut runner: ResMut<RunnerControlState>,
+    mut virtual_time: ResMut<Time<Virtual>>,
+    mut control: MessageWriter<RuntimeControl>,
+    mut pointers: MessageWriter<HirakuPointerInput>,
+    mut scrolls: MessageWriter<HirakuScrollInput>,
+    mut actions: MessageWriter<HirakuActionInput>,
+    mut app_exit: MessageWriter<AppExit>,
+) {
+    if channel.shutdown_requested.load(Ordering::Acquire)
+        || channel.disconnected.load(Ordering::Acquire)
+    {
+        app_exit.write(AppExit::Success);
+        return;
+    }
+
+    let mut received_any = false;
+    if let Ok(rx) = channel.rx.lock() {
+        while let Ok(msg) = rx.try_recv() {
+            received_any = true;
+            match msg {
+                HostToRunner::Hello { .. } | HostToRunner::AckFrame { .. } => {}
+                HostToRunner::RuntimeControl(cmd) => {
+                    control.write(convert_runtime_control(cmd));
+                    runner.force_render_frames = runner.force_render_frames.max(8);
+                }
+                HostToRunner::SetPaused(paused) => {
+                    runner.user_paused = paused;
+                    if !paused {
+                        runner.step_frames_remaining = 0;
+                        runner.force_render_frames = runner.force_render_frames.max(2);
+                    }
+                }
+                HostToRunner::StepFrame => {
+                    if runner.user_paused {
+                        runner.step_frames_remaining =
+                            runner.step_frames_remaining.saturating_add(1);
+                        runner.force_render_frames = runner.force_render_frames.max(2);
+                    }
+                }
+                HostToRunner::PointerInput {
+                    id,
+                    phase,
+                    normalized,
+                } => {
+                    pointers.write(HirakuPointerInput {
+                        pointer: HirakuPointerId::Pointer(id),
+                        uv: Vec2::new(normalized[0], normalized[1]),
+                        phase: match phase {
+                            IpcPointerPhase::Move => HirakuPointerPhase::Move,
+                            IpcPointerPhase::Press => HirakuPointerPhase::Press,
+                            IpcPointerPhase::Release => HirakuPointerPhase::Release,
+                            IpcPointerPhase::Cancel => HirakuPointerPhase::Cancel,
+                        },
+                    });
+                    runner.force_render_frames = runner.force_render_frames.max(2);
+                }
+                HostToRunner::ScrollInput {
+                    unit,
+                    delta,
+                    normalized,
+                } => {
+                    scrolls.write(HirakuScrollInput {
+                        pointer: HirakuPointerId::Pointer(0),
+                        uv: Vec2::new(normalized[0], normalized[1]),
+                        delta: Vec2::new(delta[0], delta[1]),
+                        unit: match unit {
+                            IpcScrollUnit::Line => HirakuScrollUnit::Line,
+                            IpcScrollUnit::Pixel => HirakuScrollUnit::Pixel,
+                        },
+                    });
+                    runner.force_render_frames = runner.force_render_frames.max(2);
+                }
+                HostToRunner::ActionInput(action) => {
+                    actions.write(HirakuActionInput(match action {
+                        IpcAction::NextDialogue => HirakuAction::NextDialogue,
+                        IpcAction::Back => HirakuAction::Back,
+                        IpcAction::Choice(index) => HirakuAction::Choice(index),
+                        IpcAction::FastForwardHeld(held) => HirakuAction::FastForwardHeld(held),
+                    }));
+                    runner.force_render_frames = runner.force_render_frames.max(2);
+                }
+                HostToRunner::Shutdown => {
+                    channel.shutdown_requested.store(true, Ordering::Release);
+                    app_exit.write(AppExit::Success);
+                    return;
+                }
+            }
+        }
+    }
+
+    if runner.user_paused {
+        if runner.step_frames_remaining > 0 {
+            runner.step_frames_remaining -= 1;
+            runner.stepping_this_frame = true;
+            runner.effective_paused = false;
+            virtual_time.set_max_delta(Duration::from_millis(16));
+            virtual_time.unpause();
+        } else {
+            runner.stepping_this_frame = false;
+            runner.effective_paused = true;
+            virtual_time.pause();
+        }
+    } else {
+        runner.stepping_this_frame = false;
+        runner.effective_paused = false;
+        virtual_time.set_max_delta(Duration::from_millis(250));
+        virtual_time.unpause();
+    }
+
+    if received_any && !runner.effective_paused {
+        runner.force_render_frames = runner.force_render_frames.max(2);
+    }
+}
+
+fn convert_runtime_control(cmd: IpcRuntimeControl) -> RuntimeControl {
+    match cmd {
+        IpcRuntimeControl::RestartSavedProject => RuntimeControl::RestartSavedProject,
+        IpcRuntimeControl::SwitchProjectWithStorage { root, storage_root } => {
+            RuntimeControl::SwitchProjectWithStorage { root, storage_root }
+        }
+        IpcRuntimeControl::PlayScript { path } => RuntimeControl::PlayScript { path },
+        IpcRuntimeControl::PlayScriptAtLine { path, line } => {
+            RuntimeControl::PlayScriptAtLine { path, line }
+        }
+        IpcRuntimeControl::RestartWithOverlay {
+            overlay_files,
+            overlay_redirects,
+            entry_script,
+            target_line,
+        } => {
+            let mut overlay = VfsOverlay::default();
+            for (path, bytes) in overlay_files {
+                overlay.insert_bytes(path, bytes);
+            }
+            for (path, target) in overlay_redirects {
+                overlay.redirect_file(path, target);
+            }
+            if target_line.is_some() {
+                RuntimeControl::RestartWithOverlayAtLine {
+                    overlay,
+                    entry_script,
+                    target_line,
+                }
+            } else {
+                RuntimeControl::RestartWithOverlay {
+                    overlay,
+                    entry_script,
+                }
+            }
+        }
+    }
+}
+
+fn enforce_scene_clock_pause(
+    runner: Res<RunnerControlState>,
+    mut clock: Option<ResMut<Time<SceneClock>>>,
+) {
+    if runner.effective_paused
+        && let Some(ref mut clock) = clock
+    {
+        clock.context_mut().paused = true;
+    }
+}
+
+fn sync_runner_audio_pause(
+    mut commands: Commands,
+    runner: Res<RunnerControlState>,
+    mut sinks: Query<(
+        Entity,
+        &mut bevy::audio::PlaybackSettings,
+        Option<&bevy::audio::AudioSink>,
+        Has<RunnerPausedAudio>,
+    )>,
+) {
+    use bevy::audio::AudioSinkPlayback;
+    for (entity, mut settings, sink, owned) in &mut sinks {
+        let already_paused = sink.map_or(settings.paused, AudioSinkPlayback::is_paused);
+        if runner.effective_paused && !already_paused {
+            if let Some(sink) = sink {
+                sink.pause();
+            }
+            settings.paused = true;
+            commands.entity(entity).try_insert(RunnerPausedAudio);
+        } else if !runner.effective_paused && owned {
+            if let Some(sink) = sink {
+                sink.play();
+            }
+            settings.paused = false;
+            commands.entity(entity).try_remove::<RunnerPausedAudio>();
+        }
+    }
+}
+
+fn publish_runtime_status_and_exit(
+    channel: Res<RunnerIpcChannel>,
+    status: Option<Res<RuntimeControlStatus>>,
+    canvas: Option<Res<HirakuCanvas>>,
+    mut runner: ResMut<RunnerControlState>,
+    mut exit_requests: MessageReader<RuntimeExitRequested>,
+    mut app_exit: MessageWriter<AppExit>,
+    mut last_sent: Local<Option<IpcRuntimeStatus>>,
+) {
+    for _ in exit_requests.read() {
+        let _ = channel.writer.send(&RunnerToHost::ExitRequested);
+    }
+
+    if let Some(status) = status.as_deref() {
+        if status.seeking || matches!(status.restart, RestartState::Compiling | RestartState::Applying) {
+            runner.force_render_frames = runner.force_render_frames.max(4);
+        }
+
+        let snapshot = IpcRuntimeStatus {
+            ready: status.ready,
+            restart_state: match status.restart {
+                RestartState::Idle => IpcRestartState::Idle,
+                RestartState::Compiling => IpcRestartState::Compiling,
+                RestartState::Applying => IpcRestartState::Applying,
+                RestartState::Restarted => IpcRestartState::Restarted,
+                RestartState::Failed => IpcRestartState::Failed,
+            },
+            current_script: status.current_script.clone(),
+            current_line: status.current_line,
+            last_error: status.last_error.clone(),
+            diagnostics: status
+                .diagnostics
+                .iter()
+                .map(|d| IpcRuntimeDiagnostic {
+                    path: d.path.clone(),
+                    span: d.span.as_ref().map(|r| [r.start, r.end]),
+                    line: d.line,
+                    column: d.column,
+                    message: d.message.clone(),
+                })
+                .collect(),
+            seek_active: status.seeking,
+            canvas_size: canvas
+                .as_deref()
+                .map_or([0, 0], |c| [c.size.x, c.size.y]),
+            paused: runner.user_paused,
+            pending_count: 0,
+        };
+
+        if last_sent.as_ref() != Some(&snapshot)
+            && channel
+                .writer
+                .send(&RunnerToHost::StatusUpdate(snapshot.clone()))
+                .is_ok()
+        {
+            *last_sent = Some(snapshot);
+        }
+    }
+
+    if channel.shutdown_requested.load(Ordering::Acquire)
+        || channel.disconnected.load(Ordering::Acquire)
+    {
+        app_exit.write(AppExit::Success);
+    }
+}
+
+fn idle_sleep_when_paused(
+    channel: Res<RunnerIpcChannel>,
+    canvas: Option<Res<HirakuCanvas>>,
+    status: Option<Res<RuntimeControlStatus>>,
+    mut runner: ResMut<RunnerControlState>,
+) {
+    runner.force_render_frames = runner.force_render_frames.saturating_sub(1);
+
+    if channel.shutdown_requested.load(Ordering::Acquire)
+        || channel.disconnected.load(Ordering::Acquire)
+    {
+        return;
+    }
+
+    let initialized = canvas.is_some() && status.as_deref().is_some_and(|s| s.ready);
+    let busy = status.as_deref().is_some_and(|s| {
+        s.seeking || matches!(s.restart, RestartState::Compiling | RestartState::Applying)
+    });
+    if initialized && runner.effective_paused && runner.force_render_frames == 0 && !busy {
+        channel.wake.wait_timeout(Duration::from_millis(50));
+    }
+}
+
+fn send_runner_ready_on_startup(
+    render_device: Res<RenderDevice>,
+    bridge: Res<RenderIpcBridge>,
+) {
+    if bridge.ready_sent.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let backend = detect_preferred_backend(render_device.wgpu_device());
+    let _ = bridge.writer.send(&RunnerToHost::Ready {
+        pid: std::process::id(),
+        backend,
+    });
+}
+
+fn extract_canvas_target(
+    canvas: Extract<Option<Res<HirakuCanvas>>>,
+    runner: Extract<Res<RunnerControlState>>,
+    mut extracted: ResMut<ExtractedCanvasTarget>,
+) {
+    if let Some(canvas) = canvas.as_ref() {
+        extracted.image_id = Some(canvas.image.id());
+        extracted.should_publish = !runner.effective_paused
+            || runner.stepping_this_frame
+            || runner.force_render_frames > 0;
+    } else {
+        extracted.image_id = None;
+        extracted.should_publish = false;
+    }
+}
+
+fn export_canvas_to_shared_surface(
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
+    extracted: Res<ExtractedCanvasTarget>,
+    bridge: Res<RenderIpcBridge>,
+    mut state: ResMut<SharedSurfaceExportState>,
+) {
+    if !bridge.ready_sent.swap(true, Ordering::AcqRel) {
+        let backend = detect_preferred_backend(render_device.wgpu_device());
+        let _ = bridge.writer.send(&RunnerToHost::Ready {
+            pid: std::process::id(),
+            backend,
+        });
+    }
+
+    let Some(image_id) = extracted.image_id else {
+        return;
+    };
+    let Some(gpu_image) = gpu_images.get(image_id) else {
+        return;
+    };
+
+    let src_size = gpu_image.texture_descriptor.size;
+    let width = src_size.width;
+    let height = src_size.height;
+    if width == 0 || height == 0 {
+        return;
+    }
+
+    let wgpu_device = render_device.wgpu_device();
+    let needs_recreate = state.slots.is_none() || state.width != width || state.height != height;
+    if needs_recreate {
+        match ExportedSharedSurface::create_double_buffered(
+            wgpu_device,
+            width,
+            height,
+            SharedPixelFormat::Rgba8UnormSrgb,
+        ) {
+            Ok(pair) => {
+                let next_gen = state.generation.wrapping_add(1).max(1);
+                let msg = RunnerToHost::SurfaceSet {
+                    generation: next_gen,
+                    width,
+                    height,
+                    format: SharedPixelFormat::Rgba8UnormSrgb,
+                    slots: [pair[0].handle().clone(), pair[1].handle().clone()],
+                };
+                if let Err(err) = bridge.writer.send_surface_set(&msg, &pair) {
+                    bevy::log::warn!("IPC runner failed to send SurfaceSet: {err}");
+                    return;
+                }
+                state.generation = next_gen;
+                state.width = width;
+                state.height = height;
+                state.slots = Some(pair);
+                state.next_slot = 0;
+                if let Ok(mut ack) = bridge.ack_state.lock() {
+                    ack.reset_for_generation(next_gen);
+                }
+            }
+            Err(err) => {
+                let err_msg = format!(
+                    "failed to allocate {width}x{height} shared GPU surfaces: {err}"
+                );
+                bevy::log::error!("{err_msg}");
+                let _ = bridge.writer.send(&RunnerToHost::Error(err_msg));
+                return;
+            }
+        }
+    }
+
+    let must_publish_initial = state.last_published_generation != state.generation;
+    if !extracted.should_publish && !must_publish_initial {
+        return;
+    }
+
+    let Some(slots) = state.slots.as_ref() else {
+        return;
+    };
+
+    let back_slot = bridge
+        .ack_state
+        .lock()
+        .map(|ack| ack.pick_back_slot(state.generation, state.next_slot))
+        .unwrap_or(state.next_slot % 2);
+    let dst_surface = &slots[back_slot];
+
+    let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("hiraku_ipc_canvas_blit"),
+    });
+    encoder.copy_texture_to_texture(
+        gpu_image.texture.as_image_copy(),
+        dst_surface.texture().as_image_copy(),
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let submission_index = render_queue.submit([encoder.finish()]);
+
+    let _ = render_device.poll(PollType::Wait {
+        submission_index: Some(submission_index),
+        timeout: Some(Duration::from_secs(5)),
+    });
+
+    if let Err(err) = dst_surface.sync_to_shared_memory(wgpu_device, &render_queue) {
+        bevy::log::warn!("IPC runner ShmFallback sync failed: {err}");
+        return;
+    }
+
+    state.frame_seq = state.frame_seq.wrapping_add(1);
+    state.last_published_generation = state.generation;
+    state.next_slot = 1 - back_slot;
+    if let Ok(mut ack) = bridge.ack_state.lock() {
+        ack.mark_published(state.generation, back_slot as u8);
+    }
+
+    let _ = bridge.writer.send(&RunnerToHost::FrameReady {
+        generation: state.generation,
+        slot: back_slot as u8,
+        width,
+        height,
+        frame_seq: state.frame_seq,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use hiraku_ipc::IpcServer;
+
+    #[test]
+    fn shared_ack_state_rotates_slots_and_respects_host_acks() {
+        let mut ack = SharedAckState::default();
+        ack.reset_for_generation(1);
+        assert_eq!(ack.pick_back_slot(1, 0), 0);
+
+        ack.mark_published(1, 0);
+        assert_eq!(ack.pick_back_slot(1, 1), 1);
+
+        ack.mark_published(1, 1);
+        ack.record_ack(1, 0);
+        assert_eq!(ack.pick_back_slot(1, 0), 0);
+
+        // Stale ack for old generation must not override current slot rotation.
+        ack.reset_for_generation(2);
+        ack.record_ack(1, 1);
+        assert_eq!(ack.pick_back_slot(2, 0), 0);
+    }
+
+    #[test]
+    fn convert_runtime_control_rebuilds_vfs_overlay_and_seek_line() {
+        let mut files = BTreeMap::new();
+        files.insert("startup.hks".to_string(), b"log(\"hi\")\n".to_vec());
+        let mut redirects = BTreeMap::new();
+        redirects.insert("textures/bg.png".to_string(), PathBuf::from("/tmp/bg.png"));
+
+        let cmd = convert_runtime_control(IpcRuntimeControl::RestartWithOverlay {
+            overlay_files: files.clone(),
+            overlay_redirects: redirects.clone(),
+            entry_script: Some("startup.hks".into()),
+            target_line: None,
+        });
+        match cmd {
+            RuntimeControl::RestartWithOverlay {
+                overlay,
+                entry_script,
+            } => {
+                assert_eq!(entry_script.as_deref(), Some("startup.hks"));
+                assert_eq!(overlay.files.get("startup.hks"), Some(&b"log(\"hi\")\n".to_vec()));
+                assert_eq!(
+                    overlay.redirects.get("textures/bg.png"),
+                    Some(&PathBuf::from("/tmp/bg.png"))
+                );
+            }
+            other => panic!("expected RestartWithOverlay, got {other:?}"),
+        }
+
+        let seek_cmd = convert_runtime_control(IpcRuntimeControl::RestartWithOverlay {
+            overlay_files: files,
+            overlay_redirects: redirects,
+            entry_script: Some("startup.hks".into()),
+            target_line: Some(12),
+        });
+        match seek_cmd {
+            RuntimeControl::RestartWithOverlayAtLine {
+                overlay,
+                entry_script,
+                target_line,
+            } => {
+                assert_eq!(entry_script.as_deref(), Some("startup.hks"));
+                assert_eq!(target_line, Some(12));
+                assert!(!overlay.is_empty());
+            }
+            other => panic!("expected RestartWithOverlayAtLine, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hello_handshake_validates_protocol_version_and_token() {
+        let server = IpcServer::bind_local().expect("bind local IPC server");
+        let ep = server.endpoint().clone();
+        let token = "secret-token-123".to_string();
+
+        // 1. Valid Hello succeeds.
+        let tok_ok = token.clone();
+        let client_handle = std::thread::spawn(move || {
+            let mut client = IpcConnection::connect(&ep).expect("connect client");
+            perform_hello_handshake(&mut client, &tok_ok)
+        });
+        let mut host = server.accept().expect("accept valid client");
+        host.send_message(&HostToRunner::Hello {
+            protocol_version: IPC_PROTOCOL_VERSION,
+            token: token.clone(),
+        })
+        .expect("send valid hello");
+        assert!(client_handle.join().expect("join").is_ok());
+
+        // 2. Wrong token is rejected.
+        let ep2 = server.endpoint().clone();
+        let tok_bad = token.clone();
+        let client_handle = std::thread::spawn(move || {
+            let mut client = IpcConnection::connect(&ep2).expect("connect client 2");
+            perform_hello_handshake(&mut client, &tok_bad)
+        });
+        let mut host2 = server.accept().expect("accept bad-token client");
+        host2
+            .send_message(&HostToRunner::Hello {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                token: "wrong-token".into(),
+            })
+            .expect("send bad-token hello");
+        assert!(client_handle.join().expect("join").is_err());
+
+        // 3. Protocol version mismatch is rejected.
+        let ep3 = server.endpoint().clone();
+        let client_handle = std::thread::spawn(move || {
+            let mut client = IpcConnection::connect(&ep3).expect("connect client 3");
+            perform_hello_handshake(&mut client, &token)
+        });
+        let mut host3 = server.accept().expect("accept bad-version client");
+        host3
+            .send_message(&HostToRunner::Hello {
+                protocol_version: IPC_PROTOCOL_VERSION + 99,
+                token: "secret-token-123".into(),
+            })
+            .expect("send bad-version hello");
+        assert!(client_handle.join().expect("join").is_err());
+    }
+}

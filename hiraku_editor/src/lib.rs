@@ -8,6 +8,10 @@ rust_i18n::i18n!("locales", fallback = "en");
 pub mod automation;
 pub mod i18n;
 pub mod icons;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ipc_host;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ipc_runner;
 pub mod layout;
 pub mod model;
 pub mod theme;
@@ -24,10 +28,9 @@ use bevy::{
     window::{ExitCondition, WindowPlugin},
     winit::{WinitPlugin, WinitSettings},
 };
-use hiraku_engine::{
-    HirakuPluginGroup, RuntimeLaunchConfig, configure_runtime_app,
-    runtime_control::RuntimeExitPolicy,
-};
+use hiraku_engine::runtime_control::RuntimeExitPolicy;
+#[cfg(target_arch = "wasm32")]
+use hiraku_engine::{HirakuPluginGroup, RuntimeLaunchConfig, configure_runtime_app};
 
 use crate::automation::{AutomationConfig, AutomationPlugin, HeadlessRenderTarget};
 
@@ -146,17 +149,26 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
         active_drag: None,
     };
 
-    let mut launch = RuntimeLaunchConfig::directory(project.root.to_string_lossy().into_owned())
-        .with_storage_root(project.structure.temp_dir.clone());
-    #[cfg(target_arch = "wasm32")]
-    {
-        launch = launch.with_initial_overlay(project.build_vfs_overlay());
-    }
-    launch.window_title = window_title.clone();
-    let asset_root = launch.asset_root.clone();
+    let asset_root = project.root.to_string_lossy().into_owned();
+    #[cfg(not(target_arch = "wasm32"))]
+    let (ipc_project_root, ipc_storage_dir) = (
+        project.root.clone(),
+        Some(project.structure.temp_dir.clone()),
+    );
 
     let mut app = App::new();
-    configure_runtime_app(&mut app, launch);
+    std::cfg_select! {
+        target_arch = "wasm32" => {
+            let mut launch = RuntimeLaunchConfig::directory(asset_root.clone())
+                .with_storage_root(project.structure.temp_dir.clone())
+                .with_initial_overlay(project.build_vfs_overlay());
+            launch.window_title = window_title.clone();
+            configure_runtime_app(&mut app, launch);
+        }
+        _ => {
+            ipc_host::configure_host_app(&mut app, project.root.clone());
+        }
+    }
 
     let initial_resolution = match initial_view_mode {
         AppViewMode::Hub => HUB_WINDOW_SIZE,
@@ -203,10 +215,9 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
                 }),
             FeathersPlugins,
         ))
-        .insert_resource(if cfg!(target_arch = "wasm32") {
-            WinitSettings::game()
-        } else {
-            WinitSettings::desktop_app()
+        .insert_resource(std::cfg_select! {
+            target_arch = "wasm32" => { WinitSettings::game() }
+            _ => { WinitSettings::desktop_app() }
         });
     }
 
@@ -232,8 +243,26 @@ pub fn build_editor_app_with_options(opts: EditorLaunchOptions) -> App {
         .add_plugins(AutomationPlugin);
     }
 
-    // Embedded live Hiraku runtime rendering to `HirakuCanvas`.
-    app.add_plugins(HirakuPluginGroup);
+    // Embedded live Hiraku runtime:
+    // - wasm32: in-process `HirakuPluginGroup` (unchanged).
+    // - native: isolated multi-process `EngineIpcHostPlugin` + standalone preview plugins.
+    std::cfg_select! {
+        target_arch = "wasm32" => {
+            app.add_plugins(HirakuPluginGroup);
+        }
+        _ => {
+            app.add_plugins((
+                hiraku_engine::toon::HirakuToonPlugin,
+                hiraku_video::HirakuVideoPlugin,
+                hiraku_uastc::UastcPlugin,
+                ipc_host::EngineIpcHostPlugin::new(
+                    ipc_project_root,
+                    ipc_storage_dir,
+                    initial_paused,
+                ),
+            ));
+        }
+    }
 
     // Embed GPU shaders & Lucide icon font at crate root so URIs resolve to `embedded://hiraku_editor/...`.
     bevy::asset::embedded_asset!(&mut app, "shaders/connection.wesl");

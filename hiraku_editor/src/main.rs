@@ -1,6 +1,5 @@
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -21,6 +20,10 @@ fn print_usage(bin: &str) {
                --check                Validate project asset catalog and story scripts (headless)\n\
                --headless             Render editor UI offscreen to a GPU texture without opening a native OS window\n\
                --automation-socket <P> Start local JSONL RPC server on Unix socket <P> for GUI automation & screenshots\n\
+               --engine-ipc <ADDR>    Run in headless Engine Runner mode connected to Host IPC endpoint\n\
+               --ipc-token <TOKEN>    Authentication token paired with --engine-ipc\n\
+               --storage-dir <DIR>    Optional persistent storage root for --engine-ipc\n\
+               --start-paused         Start the --engine-ipc runner clock paused\n\
            -h, --help                 Print this help message"
     );
 }
@@ -35,6 +38,10 @@ struct CliArgs {
     run_check: bool,
     headless_render: bool,
     automation_socket: Option<PathBuf>,
+    engine_ipc: Option<String>,
+    ipc_token: Option<String>,
+    storage_dir: Option<PathBuf>,
+    start_paused: bool,
 }
 
 fn parse_canvas_size(raw: &str) -> Option<(u32, u32)> {
@@ -60,6 +67,10 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
     let mut run_check = false;
     let mut headless_render = false;
     let mut automation_socket: Option<PathBuf> = None;
+    let mut engine_ipc: Option<String> = None;
+    let mut ipc_token: Option<String> = None;
+    let mut storage_dir: Option<PathBuf> = None;
+    let mut start_paused = false;
 
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
@@ -124,13 +135,76 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
             automation_socket = Some(PathBuf::from(val));
         } else if let Some(val) = s.strip_prefix("--automation-socket=") {
             automation_socket = Some(PathBuf::from(val));
+        } else if s == "--engine-ipc" {
+            let Some(val) = args.next() else {
+                return Err((2, "error: `--engine-ipc` requires an endpoint address".into()));
+            };
+            engine_ipc = Some(val.to_string_lossy().into_owned());
+        } else if let Some(val) = s.strip_prefix("--engine-ipc=") {
+            engine_ipc = Some(val.to_string());
+        } else if s == "--ipc-token" {
+            let Some(val) = args.next() else {
+                return Err((2, "error: `--ipc-token` requires a token value".into()));
+            };
+            ipc_token = Some(val.to_string_lossy().into_owned());
+        } else if let Some(val) = s.strip_prefix("--ipc-token=") {
+            ipc_token = Some(val.to_string());
+        } else if s == "--storage-dir" {
+            let Some(val) = args.next() else {
+                return Err((2, "error: `--storage-dir` requires a directory path".into()));
+            };
+            storage_dir = Some(PathBuf::from(val));
+        } else if let Some(val) = s.strip_prefix("--storage-dir=") {
+            storage_dir = Some(PathBuf::from(val));
+        } else if s == "--start-paused" {
+            start_paused = true;
         } else if s.starts_with('-') {
             return Err((2, format!("error: unknown option `{s}`")));
         } else if project_dir.is_none() {
-            project_dir = Some(PathBuf::from(OsString::from(arg)));
+            project_dir = Some(PathBuf::from(arg));
         } else {
             return Err((2, format!("error: unexpected positional argument `{s}`")));
         }
+    }
+
+    if engine_ipc.is_some() {
+        if ipc_token.is_none() {
+            return Err((2, "error: `--engine-ipc` requires `--ipc-token <TOKEN>`".into()));
+        }
+        let Some(dir) = project_dir else {
+            return Err((2, "error: `--engine-ipc` requires `--project-dir <DIR>`".into()));
+        };
+        if !dir.is_dir() {
+            return Err((
+                1,
+                format!("error: project directory does not exist: {}", dir.display()),
+            ));
+        }
+        let abs = hiraku_editor::model::canonicalize_clean(&dir);
+        let (resolved_project_dir, resolved_storage_dir) =
+            if let Some(structure) = hiraku_editor::model::ProjectStructure::detect(&abs) {
+                (
+                    structure.assets_dir().to_path_buf(),
+                    storage_dir.or(Some(structure.temp_dir)),
+                )
+            } else {
+                (abs, storage_dir)
+            };
+        return Ok(CliArgs {
+            project_dir: Some(resolved_project_dir),
+            open_script,
+            new_project,
+            project_name,
+            canvas_size,
+            import_assets,
+            run_check,
+            headless_render,
+            automation_socket,
+            engine_ipc,
+            ipc_token,
+            storage_dir: resolved_storage_dir,
+            start_paused,
+        });
     }
 
     let headless = new_project.is_some() || !import_assets.is_empty() || run_check;
@@ -161,6 +235,10 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
             run_check,
             headless_render,
             automation_socket,
+            engine_ipc,
+            ipc_token,
+            storage_dir,
+            start_paused,
         });
     }
 
@@ -174,6 +252,10 @@ fn parse_cli_args() -> Result<CliArgs, (i32, String)> {
         run_check,
         headless_render,
         automation_socket,
+        engine_ipc,
+        ipc_token,
+        storage_dir,
+        start_paused,
     })
 }
 
@@ -263,40 +345,58 @@ fn run_headless(cli: &CliArgs) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = hiraku_editor::run_editor_with_options(hiraku_editor::EditorLaunchOptions::default());
-        return ExitCode::SUCCESS;
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-    let cli = match parse_cli_args() {
-        Ok(cli) => cli,
-        Err((code, msg)) => {
-            if !msg.is_empty() {
-                eprintln!("{msg}");
-            }
-            return ExitCode::from(code as u8);
+    std::cfg_select! {
+        target_arch = "wasm32" => {
+            let _ = hiraku_editor::run_editor_with_options(hiraku_editor::EditorLaunchOptions::default());
+            ExitCode::SUCCESS
         }
-    };
-    if cli.new_project.is_some() || !cli.import_assets.is_empty() || cli.run_check {
-        return match run_headless(&cli) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::from(1)
+        _ => {
+            let cli = match parse_cli_args() {
+                Ok(cli) => cli,
+                Err((code, msg)) => {
+                    if !msg.is_empty() {
+                        eprintln!("{msg}");
+                    }
+                    return ExitCode::from(code as u8);
+                }
+            };
+            if let Some(endpoint) = cli.engine_ipc {
+                let Some(token) = cli.ipc_token else {
+                    eprintln!("error: `--engine-ipc` requires `--ipc-token <TOKEN>`");
+                    return ExitCode::from(2);
+                };
+                let Some(project_dir) = cli.project_dir else {
+                    eprintln!("error: `--engine-ipc` requires `--project-dir <DIR>`");
+                    return ExitCode::from(2);
+                };
+                return hiraku_editor::ipc_runner::run_engine_ipc_runner(
+                    hiraku_editor::ipc_runner::EngineRunnerArgs {
+                        endpoint,
+                        token,
+                        project_dir,
+                        storage_dir: cli.storage_dir,
+                        start_paused: cli.start_paused,
+                    },
+                );
             }
-        };
-    }
-    match hiraku_editor::run_editor_with_options(hiraku_editor::EditorLaunchOptions {
-        project_root: cli.project_dir,
-        initial_script: cli.open_script,
-        headless: cli.headless_render,
-        automation_socket: cli.automation_socket,
-    }) {
-        bevy::prelude::AppExit::Success => ExitCode::SUCCESS,
-        bevy::prelude::AppExit::Error(code) => ExitCode::from(code.get()),
-    }
+            if cli.new_project.is_some() || !cli.import_assets.is_empty() || cli.run_check {
+                return match run_headless(&cli) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
+            match hiraku_editor::run_editor_with_options(hiraku_editor::EditorLaunchOptions {
+                project_root: cli.project_dir,
+                initial_script: cli.open_script,
+                headless: cli.headless_render,
+                automation_socket: cli.automation_socket,
+            }) {
+                bevy::prelude::AppExit::Success => ExitCode::SUCCESS,
+                bevy::prelude::AppExit::Error(code) => ExitCode::from(code.get()),
+            }
+        }
     }
 }

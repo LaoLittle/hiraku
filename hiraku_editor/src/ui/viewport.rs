@@ -9,13 +9,21 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
 
+#[cfg(target_arch = "wasm32")]
+use bevy::{
+    asset::RenderAssetUsages,
+    render::{
+        render_resource::TextureFormat,
+        view::screenshot::{Screenshot, ScreenshotCaptured},
+    },
+};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::{
+    feathers::controls::FeathersButton,
     platform::time::Instant as BevyInstant,
     winit::{EventLoopProxyWrapper, WinitUserEvent},
 };
 use bevy::{
-    asset::RenderAssetUsages,
     feathers::{
         constants::{fonts, size},
         controls::{ButtonVariant, FeathersToolButton},
@@ -25,10 +33,6 @@ use bevy::{
     input_focus::InputFocus,
     picking::{cursor::EntityCursor, pointer::PointerId},
     prelude::*,
-    render::{
-        render_resource::TextureFormat,
-        view::screenshot::{Screenshot, ScreenshotCaptured},
-    },
     text::{EditableText, FontSourceTemplate},
     ui::UiGlobalTransform,
     ui_widgets::Activate,
@@ -46,6 +50,8 @@ use hiraku_engine::{
 };
 
 use crate::icons::{self, Icon};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ipc_host::{EngineProcessState, EngineRestartRequest};
 use crate::layout::{EditorLayoutState, Tooltip};
 use crate::model::EditorProject;
 use crate::theme::colors;
@@ -95,7 +101,16 @@ impl ViewportSeekFreezeState {
             commands.entity(ent).try_despawn();
         }
         if let Some(handle) = self.frozen_frame.take() {
-            images.remove(&handle);
+            // On wasm32, `frozen_frame` is a privately allocated Screenshot image; on native IPC
+            // it borrows the double-buffered front slot handle owned by `EngineIpcHostPlugin`.
+            std::cfg_select! {
+                target_arch = "wasm32" => {
+                    images.remove(&handle);
+                }
+                _ => {
+                    let _ = (images, handle);
+                }
+            }
         }
         self.pending_launch = None;
         self.awaiting_seek_finish = false;
@@ -105,8 +120,9 @@ impl ViewportSeekFreezeState {
         self.seeking_label = None;
     }
 
-    /// Captures the current live `HirakuCanvas` texture (if not already frozen), holds the
-    /// frozen frame on screen, and queues `command` to dispatch immediately after capture.
+    /// Holds the current live `HirakuCanvas` frame on screen and dispatches `command`:
+    /// - On native IPC: pins the double-buffered front slot handle with zero GPU readback.
+    /// - On `wasm32`: captures a GPU `Screenshot` snapshot before launching the seek.
     pub fn begin_seek(
         &mut self,
         commands: &mut Commands,
@@ -142,37 +158,49 @@ impl ViewportSeekFreezeState {
             return;
         };
 
-        let capture_ent = commands
-            .spawn(Screenshot::image(canvas.image.clone()))
-            .observe(
-                |ev: On<ScreenshotCaptured>,
-                 mut freeze: ResMut<ViewportSeekFreezeState>,
-                 mut images: ResMut<Assets<Image>>,
-                 mut redraw: MessageWriter<RequestRedraw>| {
-                    if freeze.capture_entity != Some(ev.entity) {
-                        return;
-                    }
-                    freeze.capture_entity = None;
-                    if let Some(old) = freeze.frozen_frame.take() {
-                        images.remove(&old);
-                    }
-                    let mut frozen = ev.image.clone();
-                    frozen.asset_usage = RenderAssetUsages::RENDER_WORLD;
-                    if frozen.texture_descriptor.format == TextureFormat::Rgba8Unorm {
-                        frozen.texture_descriptor.format = TextureFormat::Rgba8UnormSrgb;
-                    }
-                    freeze.frozen_frame = Some(images.add(frozen));
-                    redraw.write(RequestRedraw);
-                },
-            )
-            .id();
-        self.capture_entity = Some(capture_ent);
-        self.pending_launch = Some(PendingSeekLaunch {
-            command,
-            wait_frames: 0,
-        });
-        self.awaiting_seek_finish = false;
-        redraw.write(RequestRedraw);
+        std::cfg_select! {
+            target_arch = "wasm32" => {
+                let capture_ent = commands
+                    .spawn(Screenshot::image(canvas.image.clone()))
+                    .observe(
+                        |ev: On<ScreenshotCaptured>,
+                         mut freeze: ResMut<ViewportSeekFreezeState>,
+                         mut images: ResMut<Assets<Image>>,
+                         mut redraw: MessageWriter<RequestRedraw>| {
+                            if freeze.capture_entity != Some(ev.entity) {
+                                return;
+                            }
+                            freeze.capture_entity = None;
+                            if let Some(old) = freeze.frozen_frame.take() {
+                                images.remove(&old);
+                            }
+                            let mut frozen = ev.image.clone();
+                            frozen.asset_usage = RenderAssetUsages::RENDER_WORLD;
+                            if frozen.texture_descriptor.format == TextureFormat::Rgba8Unorm {
+                                frozen.texture_descriptor.format = TextureFormat::Rgba8UnormSrgb;
+                            }
+                            freeze.frozen_frame = Some(images.add(frozen));
+                            redraw.write(RequestRedraw);
+                        },
+                    )
+                    .id();
+                self.capture_entity = Some(capture_ent);
+                self.pending_launch = Some(PendingSeekLaunch {
+                    command,
+                    wait_frames: 0,
+                });
+                self.awaiting_seek_finish = false;
+                redraw.write(RequestRedraw);
+            }
+            _ => {
+                // Native IPC: hold the double-buffered front slot handle directly with zero readback.
+                self.frozen_frame = Some(canvas.image.clone());
+                self.pending_launch = None;
+                self.awaiting_seek_finish = true;
+                control.write(command);
+                redraw.write(RequestRedraw);
+            }
+        }
     }
 }
 
@@ -197,6 +225,20 @@ pub struct ViewportScriptBadge;
 #[derive(Component, Default, Clone, Copy)]
 pub struct ViewportExpandIcon;
 
+#[derive(Component, Default, Clone, Copy)]
+pub struct ViewportBackendBadge;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct ViewportBackendBadgePill;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Component, Default, Clone, Copy)]
+pub struct ViewportCrashBanner;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Component, Default, Clone, Copy)]
+pub struct ViewportCrashSummaryText;
+
 pub struct ViewportPlugin;
 
 impl Plugin for ViewportPlugin {
@@ -215,6 +257,18 @@ impl Plugin for ViewportPlugin {
                     .chain(),
             )
             .add_systems(Last, schedule_runtime_redraw_deadline);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        app.add_systems(
+            Update,
+            (sync_viewport_backend_badge, sync_crash_recovery_banner),
+        );
+
+        #[cfg(target_arch = "wasm32")]
+        app.add_systems(
+            Update,
+            apply_editor_pause_to_scene_clock.before(hiraku_engine::RuntimePhase::Input),
+        );
     }
 }
 
@@ -394,6 +448,33 @@ pub fn viewport_panel_scene() -> impl Scene {
                 }
                 Pickable::IGNORE
                 Children [
+                    Node {
+                        padding: UiRect::axes(px(6), px(2)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                        margin: UiRect::right(px(4)),
+                    }
+                    ViewportBackendBadgePill
+                    BackgroundColor({colors::WORKSPACE_BG.with_alpha(0.75)})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Tooltip("Embedded Runtime Backend")
+                    Children [
+                        Text({
+                            std::cfg_select! {
+                                target_arch = "wasm32" => { "In-Process · Web" }
+                                _ => { "IPC · Starting" }
+                            }
+                        })
+                        ViewportBackendBadge
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(10.0),
+                        }
+                        TextColor({colors::TEXT_MUTED})
+                        TextLayout { linebreak: LineBreak::NoWrap }
+                        Pickable::IGNORE
+                    ]
+                    --
                     @FeathersToolButton {
                         @caption: bsn! {
                             @{icons::button_icon(Icon::ExternalLink, 13.0)}
@@ -450,6 +531,8 @@ pub fn viewport_panel_scene() -> impl Scene {
                 on(on_canvas_release)
                 on(on_canvas_cancel)
                 on(on_canvas_scroll)
+                --
+                @crash_recovery_banner_scene()
             ]
         ]
     }
@@ -836,6 +919,225 @@ fn apply_editor_pause_to_scene_clock(
         && playback.paused
     {
         clock.context_mut().paused = true;
+        clock.advance_by(std::time::Duration::ZERO);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crash_recovery_banner_scene() -> impl Scene {
+    bsn! {
+        Node {
+            position_type: PositionType::Absolute,
+            max_width: px(460),
+            display: Display::None,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            padding: UiRect::all(px(18)),
+            row_gap: px(10),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(8)),
+        }
+        ZIndex(20)
+        ViewportCrashBanner
+        BackgroundColor({colors::PANEL_BG.with_alpha(0.96)})
+        BorderColor::all(colors::ERROR_RED.with_alpha(0.75))
+        Pickable::default()
+        Children [
+            Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+            }
+            Pickable::IGNORE
+            Children [
+                @{icons::icon(Icon::TriangleAlert, 18.0, colors::ERROR_RED)}
+                --
+                Text("Engine Process Crashed")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(14.0),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                Pickable::IGNORE
+            ]
+            --
+            Text("The isolated engine process exited unexpectedly.")
+            ViewportCrashSummaryText
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::MONO),
+                font_size: FontSize::Px(11.0),
+            }
+            TextColor({colors::ERROR_RED})
+            TextLayout::new(Justify::Center, LineBreak::WordBoundary)
+            Pickable::IGNORE
+            --
+            Text("Editor workspace and unsaved drafts remain safe.")
+            TextFont {
+                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                font_size: FontSize::Px(11.5),
+            }
+            TextColor({colors::TEXT_MUTED})
+            TextLayout::new(Justify::Center, LineBreak::WordBoundary)
+            Pickable::IGNORE
+            --
+            @FeathersButton {
+                @caption: bsn_list! {
+                    @{icons::button_icon(Icon::RotateCcw, 13.0)}
+                    --
+                    Node { margin: UiRect::left(px(6)) }
+                    Text("Restart Engine")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::BOLD),
+                        font_size: size::COMPACT_FONT,
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                },
+                @variant: ButtonVariant::Primary,
+            }
+            on(on_restart_engine_clicked)
+        ]
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn crash_recovery_banner_scene() -> impl Scene {
+    bsn! {
+        Node {
+            display: Display::None,
+        }
+        Pickable::IGNORE
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn on_restart_engine_clicked(
+    _: On<Activate>,
+    mut restarts: MessageWriter<EngineRestartRequest>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    restarts.write(EngineRestartRequest);
+    redraw.write(RequestRedraw);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_viewport_backend_badge(
+    process_state: Option<Res<EngineProcessState>>,
+    mut q_badge: Query<(&mut Text, &mut TextColor), With<ViewportBackendBadge>>,
+    mut q_pill: Query<(&mut Tooltip, &mut BorderColor), With<ViewportBackendBadgePill>>,
+) {
+    let Some(state) = process_state else {
+        return;
+    };
+    let (label, color, border, tip): (String, Color, Color, &'static str) = match state.as_ref() {
+        EngineProcessState::Starting => (
+            "IPC · Starting".to_string(),
+            colors::TEXT_MUTED,
+            colors::PANEL_BORDER,
+            "Starting isolated Engine process...",
+        ),
+        EngineProcessState::Running { backend, .. } => {
+            let tip = match backend {
+                hiraku_ipc::SharedSurfaceBackend::MacOsIoSurface => {
+                    "Isolated Engine Process — macOS IOSurface (Zero-Copy GPU)"
+                }
+                hiraku_ipc::SharedSurfaceBackend::WindowsDx12SharedHandle => {
+                    "Isolated Engine Process — Windows DX12 Shared Handle (Zero-Copy GPU)"
+                }
+                hiraku_ipc::SharedSurfaceBackend::LinuxVulkanExternalFd => {
+                    "Isolated Engine Process — Linux Vulkan External FD (Zero-Copy GPU)"
+                }
+                hiraku_ipc::SharedSurfaceBackend::ShmFallback => {
+                    "Isolated Engine Process — Shared Memory Fallback"
+                }
+            };
+            (
+                format!("IPC · {}", backend.display_label()),
+                if backend.is_zero_copy() {
+                    colors::CALL_CYAN
+                } else {
+                    colors::PAUSE_AMBER
+                },
+                colors::PANEL_BORDER,
+                tip,
+            )
+        }
+        EngineProcessState::Crashed { .. } => (
+            "IPC · Crashed".to_string(),
+            colors::ERROR_RED,
+            colors::ERROR_RED.with_alpha(0.65),
+            "Engine process crashed — click Restart Engine",
+        ),
+    };
+
+    if let Ok((mut text, mut text_color)) = q_badge.single_mut() {
+        if text.0 != label {
+            text.0 = label;
+        }
+        if text_color.0 != color {
+            text_color.0 = color;
+        }
+    }
+    if let Ok((mut tooltip, mut border_color)) = q_pill.single_mut() {
+        if tooltip.0 != tip {
+            tooltip.0 = tip;
+        }
+        let desired_border = BorderColor::all(border);
+        if *border_color != desired_border {
+            *border_color = desired_border;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_crash_recovery_banner(
+    process_state: Option<Res<EngineProcessState>>,
+    mut q_banner: Query<&mut Node, With<ViewportCrashBanner>>,
+    mut q_summary: Query<&mut Text, With<ViewportCrashSummaryText>>,
+) {
+    let Ok(mut node) = q_banner.single_mut() else {
+        return;
+    };
+    let Some(EngineProcessState::Crashed {
+        exit_code,
+        message,
+        stderr_tail,
+    }) = process_state.as_deref()
+    else {
+        if node.display != Display::None {
+            node.display = Display::None;
+        }
+        return;
+    };
+
+    if node.display != Display::Flex {
+        node.display = Display::Flex;
+    }
+
+    if let Ok(mut summary) = q_summary.single_mut() {
+        let mut text = if let Some(code) = exit_code {
+            format!("Exit code {code}: {message}")
+        } else {
+            message.clone()
+        };
+        if let Some(tail_last) = stderr_tail.last()
+            && !text.contains(tail_last.as_str())
+        {
+            text.push('\n');
+            text.push_str(tail_last);
+        }
+        if text.len() > 280 {
+            let mut end = 277;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+            text.push_str("...");
+        }
+        if summary.0 != text {
+            summary.0 = text;
+        }
     }
 }
 

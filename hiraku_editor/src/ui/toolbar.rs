@@ -31,13 +31,14 @@ use hiraku_engine::{
     runtime_control::{RestartState, RuntimeControl, RuntimeControlStatus},
 };
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg(not(target_arch = "wasm32"))]
 use hiraku_hdp::{
     CompressionMethod, CompressionOptions, EncryptionOptions, HdpKey, PackOptions,
 };
 
 use crate::i18n::LocalizedText;
 use crate::icons::{self, Icon};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::ipc_host::{EngineProcessState, EngineRestartRequest, EngineStepFrameRequest};
 use crate::layout::{EditorLayoutState, Tooltip, UnsavedLeaveGuard, WorkbenchWorkspaceTab};
 use crate::model::EditorProject;
 use crate::theme::colors;
@@ -70,7 +71,13 @@ struct RedoButtonIcon;
 pub struct SearchInputField;
 
 #[derive(Component, Default, Clone, Copy)]
+pub struct PlayPauseButton;
+
+#[derive(Component, Default, Clone, Copy)]
 pub struct PlayPauseIcon;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct StepPlaybackButton;
 
 #[derive(Component, Default, Clone, Copy)]
 pub struct SaveDirtyDot;
@@ -1132,13 +1139,15 @@ pub fn toolbar_scene() -> impl Scene {
                         },
                         @variant: ButtonVariant::Primary,
                     }
-                    Tooltip("Play / Pause Preview")
+                    PlayPauseButton
+                    Tooltip("Pause Preview")
                     on(on_play_pause_clicked)
                     --
                     @FeathersToolButton {
                         @caption: bsn! { @{icons::button_icon(Icon::StepForward, 13.5)} },
                         @variant: ButtonVariant::Normal,
                     }
+                    StepPlaybackButton
                     Tooltip("Step Next Dialogue")
                     on(on_step_clicked)
                     --
@@ -1290,6 +1299,7 @@ fn on_play_pause_clicked(
     _: On<Activate>,
     mut playback: ResMut<ViewportPlaybackState>,
     mut project: ResMut<EditorProject>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
     playback.paused = !playback.paused;
     if playback.paused {
@@ -1297,15 +1307,35 @@ fn on_play_pause_clicked(
     } else {
         project.log_info("Preview playing");
     }
+    redraw.write(RequestRedraw);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn on_step_clicked(
+    _: On<Activate>,
+    playback: Res<ViewportPlaybackState>,
+    mut actions: MessageWriter<HirakuActionInput>,
+    mut step_frame: MessageWriter<EngineStepFrameRequest>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if playback.paused {
+        step_frame.write(EngineStepFrameRequest);
+    } else {
+        actions.write(HirakuActionInput(HirakuAction::NextDialogue));
+    }
+    redraw.write(RequestRedraw);
+}
+
+#[cfg(target_arch = "wasm32")]
 fn on_step_clicked(
     _: On<Activate>,
     mut playback: ResMut<ViewportPlaybackState>,
     mut actions: MessageWriter<HirakuActionInput>,
+    mut redraw: MessageWriter<RequestRedraw>,
 ) {
     playback.paused = false;
     actions.write(HirakuActionInput(HirakuAction::NextDialogue));
+    redraw.write(RequestRedraw);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1413,6 +1443,26 @@ fn on_run_active_script_clicked(
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn on_restart_clicked(
+    _: On<Activate>,
+    process_state: Option<Res<EngineProcessState>>,
+    mut engine_restarts: MessageWriter<EngineRestartRequest>,
+    mut preview_req: MessageWriter<PreviewLaunchRequest>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if matches!(process_state.as_deref(), Some(EngineProcessState::Crashed { .. })) {
+        engine_restarts.write(EngineRestartRequest);
+        redraw.write(RequestRedraw);
+        return;
+    }
+    preview_req.write(PreviewLaunchRequest {
+        script_path: None,
+        target_line: None,
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
 fn on_restart_clicked(
     _: On<Activate>,
     mut preview_req: MessageWriter<PreviewLaunchRequest>,
@@ -2363,6 +2413,7 @@ fn sync_runtime_feedback(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_toolbar_labels(
     project: Res<EditorProject>,
     script_editor: Option<Res<ScriptEditorState>>,
@@ -2384,6 +2435,8 @@ fn sync_toolbar_labels(
             Without<WorkspaceTabLabel>,
         ),
     >,
+    mut q_play_tip: Query<&mut Tooltip, (With<PlayPauseButton>, Without<StepPlaybackButton>)>,
+    mut q_step_tip: Query<&mut Tooltip, (With<StepPlaybackButton>, Without<PlayPauseButton>)>,
     mut q_save_dot: Query<
         &mut BackgroundColor,
         (
@@ -2416,6 +2469,31 @@ fn sync_toolbar_labels(
         });
         if icon_text.0 != desired {
             icon_text.0 = desired;
+        }
+    }
+    if let Ok(mut tip) = q_play_tip.single_mut() {
+        let desired = if playback.paused {
+            "Resume Preview"
+        } else {
+            "Pause Preview"
+        };
+        if tip.0 != desired {
+            tip.0 = desired;
+        }
+    }
+    if let Ok(mut tip) = q_step_tip.single_mut() {
+        let desired = std::cfg_select! {
+            target_arch = "wasm32" => { "Step Next Dialogue" }
+            _ => {
+                if playback.paused {
+                    "Step 1 Frame (Paused)"
+                } else {
+                    "Step Next Dialogue"
+                }
+            }
+        };
+        if tip.0 != desired {
+            tip.0 = desired;
         }
     }
     if let Ok(mut save_dot) = q_save_dot.single_mut() {

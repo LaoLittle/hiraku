@@ -332,20 +332,23 @@ pub struct CameraVectorTween {
 
 
 pub(crate) fn new_canvas_target_image(width: u32, height: u32) -> Image {
-    #[cfg(target_arch = "wasm32")]
-    {
-        // WebGL2 lacks `DownlevelFlags::VIEW_FORMATS`, so target textures must not
-        // request an alternate `view_formats` slice.
-        Image::new_target_texture(width, height, TextureFormat::Rgba8UnormSrgb, None)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Image::new_target_texture(
-            width,
-            height,
-            TextureFormat::Rgba8Unorm,
-            Some(TextureFormat::Rgba8UnormSrgb),
-        )
+    std::cfg_select! {
+        target_arch = "wasm32" => {
+            // WebGL2 lacks `DownlevelFlags::VIEW_FORMATS`, so target textures must not
+            // request an alternate `view_formats` slice.
+            Image::new_target_texture(width, height, TextureFormat::Rgba8UnormSrgb, None)
+        }
+        _ => {
+            let mut image = Image::new_target_texture(
+                width,
+                height,
+                TextureFormat::Rgba8Unorm,
+                Some(TextureFormat::Rgba8UnormSrgb),
+            );
+            // Allow zero-copy GPU blits from HirakuCanvas into cross-process shared surfaces.
+            image.texture_descriptor.usage |= bevy::render::render_resource::TextureUsages::COPY_SRC;
+            image
+        }
     }
 }
 

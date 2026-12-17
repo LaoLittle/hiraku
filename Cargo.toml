@@ -8,6 +8,7 @@ members = [
     "crates/hiraku_engine",
     "crates/hiraku_errors",
     "crates/hiraku_hdp",
+    "crates/hiraku_ipc",
     "crates/hiraku_lsp",
     "crates/hiraku_script",
     "crates/hiraku_script_derive",
@@ -53,6 +54,10 @@ version = "0.2.1"
 
 [workspace.dependencies.hiraku-hdp]
 path = "crates/hiraku_hdp"
+version = "0.2.1"
+
+[workspace.dependencies.hiraku-ipc]
+path = "crates/hiraku_ipc"
 version = "0.2.1"
 
 [workspace.dependencies.hiraku-lsp]
