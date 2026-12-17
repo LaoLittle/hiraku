@@ -779,9 +779,12 @@ pub(crate) fn sync_allowed_overlays(
             if node.display != display { node.display = display; }
         }
         let admitted = policy.is_some_and(|policy| {
-            components
-                .get(root)
-                .is_ok_and(|composition| policy.0.contains(&composition.renderer.path))
+            components.get(root).is_ok_and(|composition| {
+                policy
+                    .0
+                    .iter()
+                    .any(|allowed| composition.renderer.matches_allowed_overlay(allowed))
+            })
         });
         if admitted {
             allowed.push(root);

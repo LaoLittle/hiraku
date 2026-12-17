@@ -585,3 +585,153 @@ fn ui_shader_param_rejects_invalid_types_and_nan_without_panicking() {
         );
     }
 }
+
+#[test]
+fn allow_overlay_matches_canonical_function_reference_and_legacy_path() {
+    use hiraku_hdp::{Archive, PackOptions, PackageBuilder};
+    use std::{path::PathBuf, sync::Arc};
+
+    let mut package = PackageBuilder::new();
+    package
+        .add_file("settings.hson", br#".{ startup: "startup.hks" }"#)
+        .expect("settings fixture");
+    package
+        .add_file("startup.hks", b"\"hello\"")
+        .expect("startup fixture");
+    package
+        .add_file(
+            "ui/quickmenu.hks",
+            br#"global fn main() -> UiNode { canvas { text("MENU") }.overlayOrder(15) }"#,
+        )
+        .expect("quickmenu fixture");
+    package
+        .add_file(
+            "ui/other.hks",
+            br#"global fn main() -> UiNode { canvas { text("OTHER") }.overlayOrder(5) }"#,
+        )
+        .expect("other fixture");
+    package
+        .add_file(
+            "ui/choice.hks",
+            br#"global fn main() -> UiNode { canvas { text("CHOICE") }.allowOverlay(@quickmenu.main) }"#,
+        )
+        .expect("choice fixture");
+    let bytes = package
+        .build(PackOptions::default())
+        .expect("fixture package");
+    let archive =
+        Archive::from_bytes(Arc::<[u8]>::from(bytes.volumes[0].clone())).expect("fixture archive");
+    let store = crate::vfs::HdpArchiveStore::default();
+    store
+        .publish(Arc::new(archive), PathBuf::from("allow_overlay_test.hdp"))
+        .expect("publish fixture");
+    let vfs = crate::vfs::HdpVfs::new_with_config_and_store(
+        "unused",
+        "hdp://allow_overlay_test.hdp/settings.hson",
+        "startup.hks",
+        store,
+    );
+
+    let quickmenu_spec = crate::script::ui::evaluate_ui_project_with_args(
+        &vfs,
+        "ui.quickmenu::main",
+        UiContext::default(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[],
+    )
+    .expect("quickmenu evaluates");
+    let other_spec = crate::script::ui::evaluate_ui_project_with_args(
+        &vfs,
+        "ui.other::main",
+        UiContext::default(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[],
+    )
+    .expect("other evaluates");
+    let choice_spec = crate::script::ui::evaluate_ui_project_with_args(
+        &vfs,
+        "ui.choice::main",
+        UiContext::default(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[],
+    )
+    .expect("choice evaluates");
+
+    let qm_overlay_order = quickmenu_spec.effective_overlay_order(false);
+    let other_overlay_order = other_spec.effective_overlay_order(false);
+    let qm_renderer = quickmenu_spec.composition.expect("quickmenu composition");
+    let other_renderer = other_spec.composition.expect("other composition");
+    assert_eq!(
+        qm_renderer.path,
+        "hdp://allow_overlay_test.hdp/ui/quickmenu.hks"
+    );
+    assert_eq!(qm_renderer.component_ref().as_deref(), Some("ui.quickmenu::main"));
+    assert_eq!(choice_spec.allowed_overlays, vec!["ui.quickmenu::main".to_string()]);
+    assert!(qm_renderer.matches_allowed_overlay("ui.quickmenu::main"));
+    assert!(qm_renderer.matches_allowed_overlay("ui/quickmenu.hks"));
+    assert!(qm_renderer.matches_allowed_overlay("hdp://allow_overlay_test.hdp/ui/quickmenu.hks"));
+    assert!(!other_renderer.matches_allowed_overlay("ui.quickmenu::main"));
+
+    let mut app = App::new();
+    app.init_resource::<ScreenUiState>()
+        .init_resource::<OverlayUiState>()
+        .add_systems(Update, sync_allowed_overlays);
+
+    let modal_root = app
+        .world_mut()
+        .spawn((
+            ScreenUiRoot,
+            AllowedOverlays(choice_spec.allowed_overlays),
+            GlobalZIndex(SCREEN_MODAL_ACTIVE_Z),
+            Node::default(),
+        ))
+        .id();
+    let qm_root = app
+        .world_mut()
+        .spawn((
+            ScreenUiRoot,
+            ScreenComposition {
+                rendered: qm_renderer.globals.clone(),
+                renderer: qm_renderer,
+            },
+            OverlayOrder(qm_overlay_order),
+            GlobalZIndex(SCREEN_ACTIVE_Z),
+            Node::default(),
+        ))
+        .id();
+    let other_root = app
+        .world_mut()
+        .spawn((
+            ScreenUiRoot,
+            ScreenComposition {
+                rendered: other_renderer.globals.clone(),
+                renderer: other_renderer,
+            },
+            OverlayOrder(other_overlay_order),
+            GlobalZIndex(SCREEN_ACTIVE_Z),
+            Node::default(),
+        ))
+        .id();
+
+    app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(modal_root);
+    app.world_mut().resource_mut::<OverlayUiState>().roots = HashMap::from([
+        ("quickmenu".into(), qm_root),
+        ("other".into(), other_root),
+    ]);
+
+    app.update();
+
+    let state = app.world().resource::<ScreenUiState>();
+    let overlays = app.world().resource::<OverlayUiState>();
+    assert!(state.allowed_overlay_roots.contains(&qm_root));
+    assert!(!state.allowed_overlay_roots.contains(&other_root));
+    assert!(state.accepts_input(qm_root, overlays));
+    assert!(!state.accepts_input(other_root, overlays));
+    let qm_z = app.world().get::<GlobalZIndex>(qm_root).unwrap().0;
+    let other_z = app.world().get::<GlobalZIndex>(other_root).unwrap().0;
+    assert!(qm_z > SCREEN_MODAL_ACTIVE_Z, "admitted overlay must sit above modal (got {qm_z})");
+    assert!(other_z < SCREEN_MODAL_ACTIVE_Z, "unadmitted overlay must stay below modal (got {other_z})");
+}

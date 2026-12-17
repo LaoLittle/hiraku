@@ -329,6 +329,36 @@ pub(crate) struct UiComposition {
 }
 
 impl UiComposition {
+    /// Canonical `"module.path::fn_name"` identity of the mounted UI entry function, if known.
+    pub(crate) fn component_ref(&self) -> Option<String> {
+        let module = self.document.program.modules.get(self.document.entry.0 as usize)?;
+        let module_name = module.name.as_deref()?;
+        let entry_sym = self.document.entry_symbol?;
+        let full_symbol = module
+            .bytecode
+            .symbols
+            .resolve(entry_sym)
+            .or_else(|| module.execution_bytecode().symbols.resolve(entry_sym))?;
+        let fn_name = full_symbol
+            .strip_prefix(module_name)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .unwrap_or(full_symbol);
+        Some(hiraku_ui::format_component_ref(module_name, fn_name))
+    }
+
+    /// Matches either a canonical component ref (`.allowOverlay(@mod.fn)`) or
+    /// a legacy file path string (`.allowOverlay("ui/foo.hks")`), including
+    /// when `self.path` is mounted from an `hdp://<archive>/...` URI.
+    pub(crate) fn matches_allowed_overlay(&self, allowed: &str) -> bool {
+        if self.path == allowed || self.component_ref().as_deref() == Some(allowed) {
+            return true;
+        }
+        self.path
+            .strip_prefix("hdp://")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(_, relative)| relative == allowed)
+    }
+
     pub(crate) fn requires_io(&self) -> bool {
         self.document.plan.composition_native_calls.iter().any(|name| {
             name.starts_with("profile.")
