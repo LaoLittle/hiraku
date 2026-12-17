@@ -57,7 +57,7 @@ fn closing_modal_restores_parent_entity_and_its_story_wait() {
     assert_eq!(state.waiting, None);
     assert_eq!(
         world.get::<GlobalZIndex>(phone).expect("active layer").0,
-        SCREEN_MODAL_ACTIVE_Z + 3
+        SCREEN_MODAL_ACTIVE_Z + SCREEN_MODAL_STRIDE
     );
 
     close_screen_ui(&mut world.commands(), &mut state);

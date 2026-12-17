@@ -124,6 +124,7 @@ const SCREEN_ACTIVE_Z: i32 = 100;
 const SCREEN_MODAL_ACTIVE_Z: i32 = 120;
 const SCREEN_MODAL_PENDING_Z: i32 = 119;
 const SCREEN_MODAL_STALE_Z: i32 = 118;
+const SCREEN_MODAL_STRIDE: i32 = 100;
 
 const BUTTON_NORMAL: Color = Color::srgb(0.13, 0.15, 0.19);
 const BUTTON_HOVERED: Color = Color::srgb(0.22, 0.26, 0.32);

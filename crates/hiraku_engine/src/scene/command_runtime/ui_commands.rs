@@ -2,7 +2,7 @@ use crate::scene::command_runtime::{OverlayUiState, SceneSharedState, ScreenUiSt
 #[cfg(test)]
 use crate::scene::command_runtime::{BTreeMap, PendingScriptCommands, ScriptResponseMessage};
 use bevy::prelude::*;
-use crate::{script::story::UiCommand, scene::{screen_ui::{spawn_screen_ui, screen_images_ready}, SCREEN_MODAL_ACTIVE_Z, SCREEN_MODAL_PENDING_Z, SCREEN_READY_FRAMES, SCREEN_ACTIVE_Z}};
+use crate::{script::story::UiCommand, scene::{screen_ui::{spawn_screen_ui, screen_images_ready}, SCREEN_MODAL_ACTIVE_Z, SCREEN_MODAL_PENDING_Z, SCREEN_MODAL_STRIDE, SCREEN_READY_FRAMES, SCREEN_ACTIVE_Z}};
 
 pub(super) fn cancel_ui_overlay(
     world: &mut World,
@@ -141,10 +141,10 @@ pub(super) fn dispatch_ui_command(
                 for (index, (root, _)) in screen_state.stack.iter().enumerate() {
                     commands
                         .entity(*root)
-                        .insert(GlobalZIndex(SCREEN_MODAL_ACTIVE_Z + index as i32 * 3));
+                        .insert(GlobalZIndex(SCREEN_MODAL_ACTIVE_Z + index as i32 * SCREEN_MODAL_STRIDE));
                 }
             }
-            let depth_offset = screen_state.stack.len() as i32 * 3;
+            let depth_offset = screen_state.stack.len() as i32 * SCREEN_MODAL_STRIDE;
             let images_ready = screen_images_ready(images, &spawned.image_handles);
             if previous.is_none() && images_ready && preview.capture.is_none() {
                 commands.entity(root).insert((

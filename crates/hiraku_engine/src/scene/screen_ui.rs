@@ -5,7 +5,7 @@ pub(crate) use materialization::{build_screen_ui_children, screen_root_node, app
 pub(crate) use materialization::spawn_screen_node_entity;
 mod bindings;
 pub(crate) use bindings::{update_builtin_ui_models, update_ui_text_bindings, UiReactiveGeometry, update_ui_geometry, update_ui_reactive_bindings, refresh_local_binding};
-use crate::scene::{AudioCatalog, AudioSource, BTreeMap, CharacterCommand, DialogueCommand, OverlayUiState, PickingInteraction, PointerButton, RuntimeCommand, SCREEN_ACTIVE_Z, SCREEN_MODAL_ACTIVE_Z, SCREEN_MODAL_PENDING_Z, SCREEN_MODAL_STALE_Z, ScreenLayout, ScreenSpec, ScreenUiButton, ScreenUiButtonText, ScreenUiImageButton, ScreenUiNode, ScreenUiRoot, ScreenUiScrollable, ScreenUiState, ScreenUiToggle, ScriptCommand, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, SfxChannel, StaleScreenRoot, TermCatalog, TextureCatalog, UiAnimationPlayer, UiFonts, UiModels, UiStyle, UserSettings, Volume, apply_volume_setting, warn};
+use crate::scene::{AudioCatalog, AudioSource, BTreeMap, CharacterCommand, DialogueCommand, OverlayUiState, PickingInteraction, PointerButton, RuntimeCommand, SCREEN_ACTIVE_Z, SCREEN_MODAL_ACTIVE_Z, SCREEN_MODAL_PENDING_Z, SCREEN_MODAL_STALE_Z, SCREEN_MODAL_STRIDE, ScreenLayout, ScreenSpec, ScreenUiButton, ScreenUiButtonText, ScreenUiImageButton, ScreenUiNode, ScreenUiRoot, ScreenUiScrollable, ScreenUiState, ScreenUiToggle, ScriptCommand, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState, SfxChannel, StaleScreenRoot, TermCatalog, TextureCatalog, UiAnimationPlayer, UiFonts, UiModels, UiStyle, UserSettings, Volume, apply_volume_setting, warn};
 #[cfg(test)]
 use crate::scene::ScriptRequestId;
 use bevy::prelude::*;
@@ -252,7 +252,7 @@ pub(super) fn close_screen_ui(commands: &mut Commands, screen_state: &mut Screen
     if let Some((root, waiting)) = screen_state.stack.pop() {
         commands.entity(root).insert((
             Visibility::Inherited,
-            GlobalZIndex(SCREEN_MODAL_ACTIVE_Z + screen_state.stack.len() as i32 * 3),
+            GlobalZIndex(SCREEN_MODAL_ACTIVE_Z + screen_state.stack.len() as i32 * SCREEN_MODAL_STRIDE),
         ));
         screen_state.active_root = Some(root);
         screen_state.waiting = waiting;
@@ -309,7 +309,7 @@ pub(crate) fn cleanup_stale_screen_ui(
         }
         warn!("save thumbnail capture timed out; opening UI without a preview");
     }
-    let depth_offset = screen_state.stack.len() as i32 * 3;
+    let depth_offset = screen_state.stack.len() as i32 * SCREEN_MODAL_STRIDE;
     if let Some(mut pending) = screen_state.pending_root.take() {
         let ready = pending_assets_ready(&server, Some(&*images), &pending.wait_images).and_then(|images_ready| {
             let Ok(deps) = shader_dependencies.get(pending.entity) else { return Ok(images_ready); };
@@ -787,12 +787,14 @@ pub(crate) fn sync_allowed_overlays(
             allowed.push(root);
         }
         if let Ok((mut layer, order)) = layers.get_mut(root) {
+            let overlay_offset = order.map_or(crate::ui::DEFAULT_MOUNTED_OVERLAY_ORDER, |order| order.0);
             let z = if admitted {
-                SCREEN_MODAL_ACTIVE_Z + state.stack.len() as i32 * 3 + 1
+                SCREEN_MODAL_ACTIVE_Z
+                    + state.stack.len() as i32 * SCREEN_MODAL_STRIDE
+                    + 10
+                    + overlay_offset.clamp(-9, 80)
             } else {
-                SCREEN_ACTIVE_Z.saturating_add(
-                    order.map_or(crate::ui::DEFAULT_MOUNTED_OVERLAY_ORDER, |order| order.0),
-                )
+                SCREEN_ACTIVE_Z.saturating_add(overlay_offset)
             };
             if layer.0 != z {
                 layer.0 = z;
