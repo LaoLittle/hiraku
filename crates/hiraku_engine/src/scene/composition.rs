@@ -1,7 +1,11 @@
 //! Whole-stage transitions own a renderer snapshot, never per-layer start values.
 use std::time::Duration;
 
-use bevy::{asset::LoadState, prelude::*};
+use bevy::{
+    asset::{AssetId, LoadState, RenderAssetUsages},
+    ecs::system::SystemParam,
+    prelude::*,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{ScriptRequestId, ScriptResponse, ScriptResponseMessage, ScriptRuntimeState};
@@ -77,7 +81,14 @@ impl CompositionState {
         }
     }
 
-    fn tick(&mut self, gpu: &mut ResMut<CompositionGpu>, assets: &AssetServer, delta: Duration, finish: bool) -> Result<Option<ScriptRequestId>, String> {
+    fn tick(
+        &mut self,
+        gpu: &mut ResMut<CompositionGpu>,
+        assets: &AssetServer,
+        delta: Duration,
+        finish: bool,
+        destination_ready: bool,
+    ) -> Result<Option<ScriptRequestId>, String> {
         use CompositionGpuStatus as Status;
         match self {
             Self::Idle => Ok(None),
@@ -126,6 +137,9 @@ impl CompositionState {
                             _ => return Ok(None),
                         }
                     }
+                    if !destination_ready {
+                        return Ok(None);
+                    }
                     gpu.reveal(mask.take(), *softness);
                     if finish { gpu.set_progress(1.0); }
                     *submitted = true;
@@ -155,6 +169,181 @@ impl CompositionState {
     }
 }
 
+fn image_ready(
+    id: AssetId<Image>,
+    assets: &AssetServer,
+    images: Option<&Assets<Image>>,
+    uploads: Option<&super::screen_ui::deferred_image::UploadedImages>,
+) -> bool {
+    if matches!(assets.load_state(id), LoadState::Failed(_)) || id == AssetId::default() {
+        return true;
+    }
+    let Some(images) = images else {
+        return true;
+    };
+    let Some(image) = images.get(id) else {
+        return false;
+    };
+    if image.asset_usage.contains(RenderAssetUsages::RENDER_WORLD)
+        && let Some(uploads) = uploads
+    {
+        return uploads.is_uploaded(id);
+    }
+    true
+}
+
+#[derive(SystemParam)]
+pub(crate) struct DestinationReadiness<'w, 's> {
+    shared: Option<Res<'w, super::SceneSharedState>>,
+    stage: Option<Res<'w, super::StageState>>,
+    pending_characters: Option<Res<'w, super::PendingCharacterShows>>,
+    images: Option<Res<'w, Assets<Image>>>,
+    uploads: Option<Res<'w, super::screen_ui::deferred_image::UploadedImages>>,
+    video_player: Option<Res<'w, hiraku_video::VideoPlayer>>,
+    pictures: Query<
+        'w,
+        's,
+        (
+            &'static super::pictures::PictureEntity,
+            &'static super::WorldSprite,
+            Option<&'static Mesh3d>,
+            Option<&'static MeshMaterial3d<super::WorldSpriteMaterial>>,
+        ),
+        Without<super::pictures::PreviousPicture>,
+    >,
+    videos: Query<'w, 's, &'static super::video_pictures::VideoPicture>,
+    backgrounds: Query<
+        'w,
+        's,
+        (
+            &'static super::WorldSprite,
+            Option<&'static Mesh3d>,
+            Option<&'static MeshMaterial3d<super::WorldSpriteMaterial>>,
+        ),
+        (
+            With<super::BackgroundLayer>,
+            Without<super::pictures::PictureEntity>,
+        ),
+    >,
+}
+
+impl DestinationReadiness<'_, '_> {
+    fn is_ready(&self, assets: &AssetServer) -> bool {
+        let images = self.images.as_deref();
+        let uploads = self.uploads.as_deref();
+        if self
+            .pending_characters
+            .as_deref()
+            .is_some_and(|pending| !pending.items.is_empty())
+        {
+            return false;
+        }
+        if self
+            .stage
+            .as_deref()
+            .is_some_and(|stage| !stage.pending_character_restore.is_empty())
+        {
+            return false;
+        }
+        if let Some(bg_entity) = self.stage.as_deref().and_then(|stage| stage.background) {
+            let Ok((sprite, mesh, material)) = self.backgrounds.get(bg_entity) else {
+                return false;
+            };
+            let image_failed = sprite
+                .image
+                .as_ref()
+                .is_some_and(|handle| matches!(assets.load_state(handle.id()), LoadState::Failed(_)));
+            if let Some(image) = sprite.image.as_ref()
+                && !image_ready(image.id(), assets, images, uploads)
+            {
+                return false;
+            }
+            if !image_failed && (mesh.is_none() || material.is_none()) {
+                return false;
+            }
+        }
+        let Some(shared) = self.shared.as_deref() else {
+            return true;
+        };
+        for (id, picture) in &shared.0.pictures {
+            if picture.fade.as_ref().is_some_and(|fade| fade.remove) {
+                continue;
+            }
+            if picture.video.is_some() {
+                let Some(player) = self.video_player.as_deref() else {
+                    continue;
+                };
+                let status = self
+                    .videos
+                    .iter()
+                    .find_map(|video| video.status(id, picture, player));
+                let ready = matches!(
+                    status,
+                    Some((_, true))
+                        | Some((
+                            hiraku_video::VideoPlaybackState::Failed(_)
+                                | hiraku_video::VideoPlaybackState::Finished
+                                | hiraku_video::VideoPlaybackState::Skipped,
+                            _
+                        ))
+                );
+                if !ready {
+                    return false;
+                }
+                continue;
+            }
+            let Some((_, sprite, mesh, material)) =
+                self.pictures.iter().find(|(marker, _, _, _)| marker.0 == *id)
+            else {
+                return false;
+            };
+            let image_failed = sprite
+                .image
+                .as_ref()
+                .is_some_and(|handle| matches!(assets.load_state(handle.id()), LoadState::Failed(_)));
+            if let Some(image) = sprite.image.as_ref() {
+                if image
+                    .path()
+                    .is_some_and(|path| path.to_string() != picture.path)
+                {
+                    return false;
+                }
+                if !image_ready(image.id(), assets, images, uploads) {
+                    return false;
+                }
+            }
+            if !image_failed && (mesh.is_none() || material.is_none()) {
+                return false;
+            }
+            if let Some(dissolve) = &picture.dissolve {
+                let Some(mask) = sprite
+                    .dissolve
+                    .as_ref()
+                    .filter(|mask| mask.path == dissolve.path)
+                else {
+                    return false;
+                };
+                if !image_ready(mask.image.id(), assets, images, uploads) {
+                    return false;
+                }
+            }
+            if let Some(clip_path) = shared.0.clips.picture_mask(id) {
+                let Some(mask) = sprite
+                    .clip_mask
+                    .as_ref()
+                    .filter(|mask| mask.path().is_none_or(|path| path.to_string() == clip_path))
+                else {
+                    return false;
+                };
+                if !image_ready(mask.id(), assets, images, uploads) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 fn reveal_progress(elapsed: Duration, duration: Duration, easing: Easing) -> f32 {
     if elapsed >= duration { return 1.0; }
     // Exactly one means the final GPU frame. Overshoot curves and f32 rounding
@@ -162,14 +351,18 @@ fn reveal_progress(elapsed: Duration, duration: Duration, easing: Easing) -> f32
     easing.sample((elapsed.as_secs_f64() / duration.as_secs_f64()) as f32).clamp(0.0, 1.0_f32.next_down())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update(
     mut runtime: ResMut<ScriptRuntimeState>,
     mut pending: ResMut<super::command_runtime::PendingScriptCommands>,
     mut gpu: Option<ResMut<CompositionGpu>>,
     cameras: Query<&Camera, With<crate::render::camera::WorldCamera3d>>,
-    assets: Res<AssetServer>, time: super::playback::StoryTime,
+    assets: Res<AssetServer>,
+    time: super::playback::StoryTime,
+    readiness: DestinationReadiness,
     exit: Option<Res<crate::runtime_control::ExitDrain>>,
-    mut responses: MessageWriter<ScriptResponseMessage>, mut redraw: crate::redraw::Redraw,
+    mut responses: MessageWriter<ScriptResponseMessage>,
+    mut redraw: crate::redraw::Redraw,
 ) {
     if runtime.composition.active() && (exit.is_some_and(|exit| exit.is_pending())
         || runtime.is_failed() || runtime.composition.request().is_some_and(|id| !runtime.owns_request(id))
@@ -184,13 +377,17 @@ pub(crate) fn update(
         return;
     }
     if !matches!(runtime.composition, CompositionState::Held(_)) { redraw.request(); }
+    let destination_ready = readiness.is_ready(&assets);
+    if let Some(gpu) = gpu.as_mut() {
+        gpu.set_destination_ready(destination_ready);
+    }
     // Request the endpoint; only the renderer can acknowledge it.
     let finish = runtime.composition.request().is_some_and(|request| runtime.story()
         .is_some_and(|story| story.click_finish_requested(request)));
     let result = match gpu.as_mut() {
         None => Err("stage composition renderer is unavailable".into()),
         Some(_) if !cameras.single().is_ok_and(|camera| camera.is_active) => Err("stage composition requires an active primary stage camera".into()),
-        Some(gpu) => runtime.composition.tick(gpu, &assets, time.transition_delta(), finish),
+        Some(gpu) => runtime.composition.tick(gpu, &assets, time.transition_delta(), finish, destination_ready),
     };
     match result {
         Ok(Some(request)) => { responses.write(ScriptResponseMessage { request, response: ScriptResponse::Continue }); }
@@ -301,7 +498,7 @@ mod tests {
         app.insert_resource(gpu).add_systems(Update, |mut gpu: ResMut<CompositionGpu>, server: Res<AssetServer>| {
             let CompositionGpuStatus::Failed(message) = gpu.status() else { panic!("expected failed reveal receipt") };
             let mut state = CompositionState::Capture { request: ScriptRequestId(9), recapture: true, submitted: false };
-            assert_eq!(state.tick(&mut gpu, &server, Duration::from_secs(60), true), Err(message.into()));
+            assert_eq!(state.tick(&mut gpu, &server, Duration::from_secs(60), true, true), Err(message.into()));
             assert_eq!(gpu.status(), CompositionGpuStatus::Failed(message));
         });
         app.update();
@@ -346,5 +543,234 @@ mod tests {
         assert!(runtime.failure().is_some_and(|error| error.contains("renderer is unavailable")));
         assert!(!runtime.composition.active());
         assert!(app.world().resource::<Messages<ScriptResponseMessage>>().is_empty());
+    }
+
+    #[test]
+    fn reveal_holds_frozen_stage_until_replacement_picture_mesh_and_upload_are_ready() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<Mesh>()
+            .init_asset::<super::super::WorldSpriteMaterial>()
+            .init_resource::<super::super::command_runtime::PendingScriptCommands>()
+            .init_resource::<super::super::SceneSharedState>()
+            .init_resource::<super::super::PendingCharacterShows>()
+            .init_resource::<super::super::StageState>()
+            .init_resource::<super::super::screen_ui::deferred_image::UploadedImages>()
+            .add_message::<ScriptResponseMessage>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .add_systems(Update, update);
+
+        // Spawn an active primary WorldCamera3d.
+        app.world_mut().spawn((
+            Camera::default(),
+            crate::render::camera::WorldCamera3d::test_marker(),
+        ));
+
+        // Put CompositionGpu in Captured state.
+        let mut gpu = CompositionGpu::default();
+        gpu.capture();
+        gpu.mark_captured_for_test();
+        app.insert_resource(gpu);
+
+        // Create a story runtime waiting on revealComposition().
+        let code = compile_story_bytecode(
+            "stage_ready.hks",
+            "scene.revealComposition().time(0ms).await()",
+        )
+        .unwrap();
+        let mut story = StoryRuntime::new(code).unwrap();
+        let Some(StoryRuntimeEvent::TaskEffect { instance, .. }) = story.step().unwrap() else {
+            panic!("expected reveal task effect");
+        };
+        let request = ScriptRequestId(11);
+        story.bind_effect_request(request, instance).unwrap();
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(story);
+        runtime.composition = CompositionState::Held(ScriptRequestId(10));
+        let assets = app.world().resource::<AssetServer>().clone();
+        runtime
+            .composition
+            .start(
+                CompositionCommand::Reveal {
+                    mask: None,
+                    softness: 0.0,
+                    duration: Duration::ZERO,
+                    easing: Easing::Linear,
+                },
+                request,
+                &assets,
+            )
+            .unwrap();
+        app.insert_resource(runtime);
+
+        // Insert a replacement picture into SceneSharedState (not spawned yet).
+        super::super::pictures::apply_picture_command(
+            &mut app
+                .world_mut()
+                .resource_mut::<super::super::SceneSharedState>()
+                .0
+                .pictures,
+            super::super::pictures::PictureCommand::Show {
+                ease: Default::default(),
+                view: super::super::pictures::PictureView::Scene,
+                dissolve: None,
+                post_process: None,
+                blend_mode: Default::default(),
+                shader: None,
+                video: None,
+                replace: false,
+                screen_space: false,
+                size: Some([1920.0, 1080.0]),
+                slice: None,
+                color: None,
+                id: "bg_main".into(),
+                path: "textures/room.png".into(),
+                rect: None,
+                position: [50.0, 50.0],
+                scale: [1.0, 1.0],
+                rotation: 0.0,
+                layer: 1.0,
+                seconds: 0.0,
+            },
+        )
+        .unwrap();
+
+        // 1. Entity not spawned yet -> must hold frozen stage (not submit reveal).
+        app.update();
+        assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Captured);
+        assert!(!app.world().resource::<CompositionGpu>().destination_ready());
+        assert!(matches!(
+            app.world().resource::<ScriptRuntimeState>().composition,
+            CompositionState::Reveal { submitted: false, .. }
+        ));
+
+        // 2. Entity spawned with reserved (unloaded) image and no Mesh3d -> still held.
+        let image_handle = app.world().resource::<Assets<Image>>().reserve_handle();
+        let pic_entity = app
+            .world_mut()
+            .spawn((
+                super::super::pictures::PictureEntity("bg_main".into()),
+                super::super::WorldSprite::from_image(image_handle.clone()),
+            ))
+            .id();
+        app.update();
+        assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Captured);
+        assert!(!app.world().resource::<CompositionGpu>().destination_ready());
+
+        // 3. Image decoded into Assets<Image>, but Mesh3d/MeshMaterial3d not attached yet -> still held.
+        app.world_mut()
+            .resource_mut::<Assets<Image>>()
+            .insert(image_handle.id(), Image::default())
+            .unwrap();
+        app.update();
+        assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Captured);
+        assert!(!app.world().resource::<CompositionGpu>().destination_ready());
+
+        // 4. Mesh3d + MeshMaterial3d attached, but GpuImage not uploaded yet -> still held.
+        let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(Rectangle::new(1920.0, 1080.0));
+        let mat = app.world_mut().resource_mut::<Assets<super::super::WorldSpriteMaterial>>().reserve_handle();
+        app.world_mut()
+            .entity_mut(pic_entity)
+            .insert((Mesh3d(mesh), MeshMaterial3d(mat)));
+        app.update();
+        assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Captured);
+        assert!(!app.world().resource::<CompositionGpu>().destination_ready());
+
+        // 5. Image uploaded to GPU -> reveal finally submits!
+        app.world()
+            .resource::<super::super::screen_ui::deferred_image::UploadedImages>()
+            .mark_uploaded_for_test(image_handle.id());
+        app.update();
+        assert!(app.world().resource::<CompositionGpu>().destination_ready());
+        assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Pending);
+        assert!(matches!(
+            app.world().resource::<ScriptRuntimeState>().composition,
+            CompositionState::Reveal { submitted: true, .. }
+        ));
+    }
+
+    #[test]
+    fn reveal_holds_frozen_stage_while_pending_characters_are_loading() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_resource::<super::super::command_runtime::PendingScriptCommands>()
+            .init_resource::<super::super::SceneSharedState>()
+            .init_resource::<super::super::PendingCharacterShows>()
+            .init_resource::<super::super::StageState>()
+            .add_message::<ScriptResponseMessage>()
+            .add_message::<bevy::window::RequestRedraw>()
+            .add_systems(Update, update);
+
+        app.world_mut().spawn((
+            Camera::default(),
+            crate::render::camera::WorldCamera3d::test_marker(),
+        ));
+        let mut gpu = CompositionGpu::default();
+        gpu.capture();
+        gpu.mark_captured_for_test();
+        app.insert_resource(gpu);
+
+        let code = compile_story_bytecode(
+            "char_ready.hks",
+            "scene.revealComposition().time(500ms).await()",
+        )
+        .unwrap();
+        let mut story = StoryRuntime::new(code).unwrap();
+        let Some(StoryRuntimeEvent::TaskEffect { instance, .. }) = story.step().unwrap() else {
+            panic!("expected reveal task effect");
+        };
+        let request = ScriptRequestId(21);
+        story.bind_effect_request(request, instance).unwrap();
+        let mut runtime = ScriptRuntimeState::default();
+        runtime.start_story(story);
+        runtime.composition = CompositionState::Held(ScriptRequestId(20));
+        let assets = app.world().resource::<AssetServer>().clone();
+        runtime
+            .composition
+            .start(
+                CompositionCommand::Reveal {
+                    mask: None,
+                    softness: 0.0,
+                    duration: Duration::from_millis(500),
+                    easing: Easing::Linear,
+                },
+                request,
+                &assets,
+            )
+            .unwrap();
+        app.insert_resource(runtime);
+
+        // Simulate a pending character restore.
+        app.world_mut()
+            .resource_mut::<super::super::StageState>()
+            .pending_character_restore
+            .push(crate::state::SpriteSnapshot {
+                id: "alice".into(),
+                path: "characters/alice.png".into(),
+                x: 0.0,
+                y: 0.0,
+                layer: 2.0,
+                scale: 1.0,
+                alpha: 1.0,
+                rect: None,
+                focused: false,
+            });
+        app.update();
+        assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Captured);
+        assert!(!app.world().resource::<CompositionGpu>().destination_ready());
+        assert!(matches!(
+            app.world().resource::<ScriptRuntimeState>().composition,
+            CompositionState::Reveal { submitted: false, .. }
+        ));
+
+        // Once character restore finishes, reveal submits cleanly.
+        app.world_mut()
+            .resource_mut::<super::super::StageState>()
+            .pending_character_restore
+            .clear();
+        app.update();
+        assert!(app.world().resource::<CompositionGpu>().destination_ready());
+        assert_eq!(app.world().resource::<CompositionGpu>().status(), CompositionGpuStatus::Pending);
     }
 }

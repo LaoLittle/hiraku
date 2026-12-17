@@ -741,7 +741,11 @@ fn register_runtime_frame(app: &mut App) {
     app.add_systems(Update, (
         (
             poll_pending_character_shows,
-            scene::composition::update,
+            scene::composition::update
+                .after(scene::pictures::sync_pictures)
+                .after(poll_pending_character_shows)
+                .after(effect::catalog::sync_layer_shaders)
+                .after(animate_visual_tweens),
             scene::curtain::update_curtains.before(animate_visual_tweens),
             animate_visual_tweens.after(poll_pending_character_shows),
             scene::curtain::complete_curtain_waits

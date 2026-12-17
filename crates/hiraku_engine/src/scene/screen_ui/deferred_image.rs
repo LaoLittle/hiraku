@@ -41,6 +41,19 @@ pub(super) fn mount_texture(
 #[derive(Resource, Clone, Default)]
 pub(crate) struct UploadedImages(Arc<Mutex<HashSet<AssetId<Image>>>>);
 
+impl UploadedImages {
+    pub(crate) fn is_uploaded(&self, id: AssetId<Image>) -> bool {
+        self.0
+            .try_lock()
+            .is_ok_and(|uploaded| uploaded.contains(&id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_uploaded_for_test(&self, id: AssetId<Image>) {
+        self.0.lock().unwrap().insert(id);
+    }
+}
+
 #[derive(Resource, Default)]
 struct UploadQueue(HashSet<AssetId<Image>>);
 

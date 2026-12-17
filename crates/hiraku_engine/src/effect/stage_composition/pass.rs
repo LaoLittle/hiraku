@@ -255,11 +255,20 @@ pub(super) fn compose(
         }
         let endpoint = reveal.progress == 1.0;
         let destination_ready = !(status == Status::Pending || endpoint)
-            || (draws.ready(view, visible, &cache, &server)?
+            || (gpu.destination_ready()
+                && draws.ready(view, visible, &cache, &server)?
                 && draws.effects_ready(target, settings, programs, background, &cache, &server)?);
         if status == Status::Pending && !destination_ready {
             frozen.stage.hold(target, &mut ctx)?;
             return Ok(Status::Pending);
+        }
+        if endpoint && !destination_ready {
+            if let Some(shown) = &frozen.presented {
+                shown.hold(target, &mut ctx)?;
+            } else {
+                frozen.stage.hold(target, &mut ctx)?;
+            }
+            return Ok(Status::RevealReady);
         }
         frozen.stage.check_target(target)?;
         let compiled = cache.get_render_pipeline(id).expect("pipeline ready");

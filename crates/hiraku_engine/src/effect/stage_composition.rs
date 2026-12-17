@@ -44,14 +44,33 @@ struct Request {
     receipt: Arc<Mutex<CompositionGpuStatus>>,
 }
 
-#[derive(Default, Clone, Resource, ExtractResource)]
+#[derive(Clone, Resource, ExtractResource)]
 #[extract_app(RenderApp)]
 pub(crate) struct CompositionGpu {
     generation: u64,
+    destination_ready: bool,
     request: Option<Request>,
 }
 
+impl Default for CompositionGpu {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            destination_ready: true,
+            request: None,
+        }
+    }
+}
+
 impl CompositionGpu {
+    pub(crate) fn set_destination_ready(&mut self, ready: bool) {
+        self.destination_ready = ready;
+    }
+
+    pub(crate) fn destination_ready(&self) -> bool {
+        self.destination_ready
+    }
+
     pub(crate) fn capture(&mut self) {
         self.begin_capture(None);
     }
@@ -106,6 +125,14 @@ impl CompositionGpu {
 
     pub(crate) fn clear(&mut self) {
         self.request = None;
+        self.destination_ready = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_captured_for_test(&mut self) {
+        if let Some(request) = &self.request {
+            *request.receipt.lock().unwrap() = CompositionGpuStatus::Captured;
+        }
     }
 }
 

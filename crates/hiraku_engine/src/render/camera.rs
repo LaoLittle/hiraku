@@ -72,6 +72,15 @@ pub struct WorldCamera3d {
     orthographic_height: f32,
 }
 
+#[cfg(test)]
+impl WorldCamera3d {
+    pub(crate) fn test_marker() -> Self {
+        Self {
+            orthographic_height: 1080.0,
+        }
+    }
+}
+
 mod shake;
 pub use shake::{CameraShakeSpec, CameraShakeState};
 pub(crate) use shake::{CameraShake, animate_camera_shake};

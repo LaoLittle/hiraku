@@ -154,3 +154,74 @@ fn real_vm_waits_and_restores_report_the_current_source_statement() {
             .contains(&("scene.hks".into(), 8))
     );
 }
+
+#[test]
+fn stage_preserving_navigation_loading_screen_blocks_input_without_black_flash() {
+    use crate::script::{
+        navigation::{NavigationKind, NavigationRequest, NavigationReset},
+        story::{RuntimeCommand, ScriptCommand},
+    };
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .init_resource::<ScriptDependencies>()
+        .init_resource::<LoadingScreen>()
+        .init_resource::<crate::scene::PendingScriptCommands>()
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_systems(Update, loading_screen);
+
+    // Seamless stage-preserving goto (`reset: NavigationReset::None`) preloading assets.
+    app.world_mut()
+        .resource_mut::<crate::scene::PendingScriptCommands>()
+        .enqueue(ScriptCommand::Runtime(RuntimeCommand::Navigate {
+            request: NavigationRequest {
+                path: "next.hks".into(),
+                kind: NavigationKind::Goto,
+                reset: NavigationReset::None,
+                preload: Some(true),
+                origin: None,
+            },
+            program: None,
+        }));
+    app.world_mut().resource_mut::<ScriptDependencies>().loading = true;
+    app.update();
+
+    let bg = app
+        .world_mut()
+        .query_filtered::<&BackgroundColor, With<LoadingScreenRoot>>()
+        .single(app.world())
+        .expect("input-blocking loading root must exist");
+    assert_eq!(
+        bg.0,
+        Color::NONE,
+        "stage-preserving navigation must not paint a solid black flash over the live stage"
+    );
+
+    // Even when waiting on manifest probe, root must remain transparent.
+    app.world_mut()
+        .resource_mut::<crate::scene::PendingScriptCommands>()
+        .clear();
+    app.world_mut()
+        .resource_mut::<ScriptDependencies>()
+        .waiting_manifest = true;
+    app.update();
+    let bg = app
+        .world_mut()
+        .query_filtered::<&BackgroundColor, With<LoadingScreenRoot>>()
+        .single(app.world())
+        .expect("loading root remains active during manifest probe");
+    assert_eq!(bg.0, Color::NONE);
+
+    // Clearing loading despawns the root.
+    app.world_mut().resource_mut::<ScriptDependencies>().loading = false;
+    app.world_mut()
+        .resource_mut::<ScriptDependencies>()
+        .waiting_manifest = false;
+    app.update();
+    assert!(
+        app.world_mut()
+            .query_filtered::<Entity, With<LoadingScreenRoot>>()
+            .iter(app.world())
+            .next()
+            .is_none()
+    );
+}

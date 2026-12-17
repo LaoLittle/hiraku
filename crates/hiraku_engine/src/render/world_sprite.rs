@@ -602,8 +602,11 @@ mod tests {
 
 pub fn install(app: &mut App) {
     app.add_plugins(MaterialPlugin::<WorldSpriteMaterial>::default())
-        // Story systems mutate authoring state in `Update`; mirror it once,
-        // immediately before render extraction, to avoid displaying stale
-        // material alpha for a frame during expression changes.
-        .add_systems(PostUpdate, sync_world_sprites);
+        // Story systems mutate authoring state in `Update`; mirror it once
+        // before bounds & visibility culling so newly spawned sprites enter
+        // `VisibleEntities` on their very first frame without a 1-frame gap.
+        .add_systems(
+            PostUpdate,
+            sync_world_sprites.before(bevy::camera::visibility::VisibilitySystems::CalculateBounds),
+        );
 }

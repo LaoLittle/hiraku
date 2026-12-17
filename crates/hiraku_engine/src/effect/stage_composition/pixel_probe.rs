@@ -142,4 +142,338 @@ fn stage_composition_gpu_pixels() {
     });
     app.world_mut().resource_mut::<CompositionGpu>().set_progress(1.);
     frame(&mut app, "replacement destination", Status::Complete, |_,y| if y < 4 { YELLOW } else { [0;3] });
+
+    // Destination readiness gate: while main world reports destination_ready = false,
+    // both reveal start (Pending) and endpoint (progress = 1.0) must hold the frozen
+    // stage instead of exposing an unready/black live scene.
+    let world = app.world_mut();
+    world.resource_mut::<Assets<StandardMaterial>>().get_mut(&back_mat).unwrap().base_color = Color::srgb_u8(255,0,0);
+    world.resource_mut::<Assets<StandardMaterial>>().get_mut(&mat).unwrap().base_color = Color::WHITE;
+    world.resource_mut::<CompositionGpu>().clear();
+    frame(&mut app, "ready gate source", Status::Idle, |x,y| expected(x,y,false));
+    app.world_mut().resource_mut::<CompositionGpu>().capture();
+    frame(&mut app, "ready gate capture", Status::Captured, |x,y| expected(x,y,false));
+    let world = app.world_mut();
+    // Simulate destination cleared to black while replacement assets are still loading.
+    world.resource_mut::<Assets<StandardMaterial>>().get_mut(&back_mat).unwrap().base_color = Color::BLACK;
+    world.resource_mut::<Assets<StandardMaterial>>().get_mut(&mat).unwrap().base_color = Color::BLACK;
+    world.resource_mut::<CompositionGpu>().set_destination_ready(false);
+    world.resource_mut::<CompositionGpu>().reveal(None, 0.);
+    world.resource_mut::<CompositionGpu>().set_progress(1.);
+    frame(&mut app, "ready gate holds frozen stage while loading", Status::Pending, |x,y| expected(x,y,false));
+    // Once replacement destination is ready, endpoint completes cleanly without black gap.
+    let world = app.world_mut();
+    world.resource_mut::<Assets<StandardMaterial>>().get_mut(&back_mat).unwrap().base_color = Color::srgb_u8(0,0,255);
+    world.resource_mut::<Assets<StandardMaterial>>().get_mut(&mat).unwrap().base_color = Color::srgb_u8(0,255,0);
+    world.resource_mut::<CompositionGpu>().set_destination_ready(true);
+    frame(&mut app, "ready gate completes when destination ready", Status::Complete, |x,y| if y < 4 { YELLOW } else { expected(x,y,true) });
+}
+
+/// Generic headless Metal GPU frame-by-frame probe driven by environment variables:
+/// - `HIRAKU_PROBE_PROJECT`: project directory
+/// - `HIRAKU_PROBE_SCRIPT`: relative script path to seek into
+/// - `HIRAKU_PROBE_LINE`: 1-based line number to seek to
+/// - `HIRAKU_PROBE_CLICK_UV`: optional `"x,y"` normalized UV to click when a modal opens
+/// - `HIRAKU_PROBE_DUMP_DIR`: optional directory to save anomalous/key frames as PNG
+#[test]
+#[ignore = "requires a real graphics adapter and HIRAKU_PROBE_PROJECT env var"]
+fn project_transition_frame_probe() {
+    use crate::{
+        HirakuCanvas, HirakuPluginGroup, RuntimeLaunchConfig, configure_runtime_app,
+        dependencies::LoadingScreenRoot,
+        input::{HirakuAction, HirakuActionInput, HirakuPointerId, HirakuPointerInput, HirakuPointerPhase},
+        runtime_control::{RestartState, RuntimeControl, RuntimeControlStatus},
+        scene::{composition::CompositionState, pictures::PictureEntity},
+        script::story::ScriptRuntimeState,
+        state::SceneSharedState,
+        ui::ScreenUiState,
+    };
+    use bevy::asset::{AssetMetaCheck, AssetPlugin};
+
+    let Ok(project_dir) = std::env::var("HIRAKU_PROBE_PROJECT") else {
+        eprintln!("HIRAKU_PROBE_PROJECT not set; skipping");
+        return;
+    };
+    let script_path = std::env::var("HIRAKU_PROBE_SCRIPT").expect("HIRAKU_PROBE_SCRIPT");
+    let target_line: usize = std::env::var("HIRAKU_PROBE_LINE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let click_uv: Option<Vec2> = std::env::var("HIRAKU_PROBE_CLICK_UV").ok().and_then(|s| {
+        let (x, y) = s.split_once(',')?;
+        Some(Vec2::new(x.trim().parse().ok()?, y.trim().parse().ok()?))
+    });
+    let dump_dir = std::env::var("HIRAKU_PROBE_DUMP_DIR").ok().map(std::path::PathBuf::from);
+    if let Some(dir) = &dump_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let storage_dir = std::env::temp_dir().join(format!("hiraku-frame-probe-{}", uuid::Uuid::new_v4()));
+
+    let mut launch = RuntimeLaunchConfig::directory(project_dir).with_storage_root(storage_dir.clone());
+    let asset_root = launch.asset_root.clone();
+    launch.window_title = "Hiraku Frame Probe".into();
+
+    let mut app = App::new();
+    configure_runtime_app(&mut app, launch);
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            })
+            .set(AssetPlugin {
+                file_path: asset_root,
+                meta_check: AssetMetaCheck::Never,
+                ..default()
+            })
+            .disable::<bevy::winit::WinitPlugin>()
+            .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>(),
+    )
+    .add_plugins(HirakuPluginGroup)
+    .init_resource::<Frame>();
+
+    while app.plugins_state() == PluginsState::Adding {
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+    }
+    app.finish();
+    app.cleanup();
+
+    // Wait for runtime ready & canvas image creation
+    for _ in 0..300 {
+        app.update();
+        if app.world().get_resource::<HirakuCanvas>().is_some()
+            && app.world().get_resource::<RuntimeControlStatus>().is_some_and(|s| s.ready)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Attach GPU readback to HirakuCanvas image (ensure COPY_SRC)
+    let canvas_image = app.world().resource::<HirakuCanvas>().image.clone();
+    let canvas_size = app.world().resource::<HirakuCanvas>().size;
+    if let Some(mut img) = app.world_mut().resource_mut::<Assets<Image>>().get_mut(&canvas_image) {
+        img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+    }
+    app.world_mut().spawn(Readback::texture(canvas_image)).observe(
+        |e: On<ReadbackComplete>, mut frame: ResMut<Frame>| {
+            frame.0.clone_from(&e.data);
+        },
+    );
+
+    // Wait until startup.hks has booted and registered UI roles before seeking
+    for _ in 0..300 {
+        app.update();
+        let booted = app.world().resource::<RuntimeControlStatus>().current_script.is_some()
+            && app.world().resource::<ScriptRuntimeState>().ui_registry.contains_key("choice");
+        if booted {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.world_mut().write_message(RuntimeControl::PlayScriptAtLine {
+        path: script_path.clone(),
+        line: target_line,
+    });
+
+    // Wait for seek to enter the target script and finish seeking
+    let mut settled = false;
+    let mut last_log = String::new();
+    for i in 0..1200 {
+        app.update();
+        let status = app.world().resource::<RuntimeControlStatus>();
+        let cur = format!("{:?}:{:?} seek={} restart={:?} err={:?}",
+            status.current_script, status.current_line, status.seeking, status.restart, status.last_error);
+        if cur != last_log {
+            eprintln!("[seek {i:04}] {cur}");
+            last_log = cur;
+        }
+        if status.restart == RestartState::Failed {
+            panic!("PlayScriptAtLine failed: {:?}", status.last_error);
+        }
+        if status.current_script.as_deref() == Some(script_path.as_str())
+            && !status.seeking
+            && status.restart == RestartState::Restarted
+        {
+            settled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(settled, "seek to {script_path}:{target_line} did not finish; {last_log}");
+
+    // Pump a few frames so the initial scene is rendered and readback is warm
+    for _ in 0..20 {
+        app.update();
+        std::thread::sleep(Duration::from_millis(16));
+    }
+
+    let analyze_frame = |bytes: &[u8], w: u32, h: u32| -> (f32, f32, [u8; 3]) {
+        if bytes.len() < (w * h * 4) as usize {
+            return (0.0, 1.0, [0, 0, 0]);
+        }
+        // Sample every 16th pixel for fast exact stats
+        let mut sum = 0.0f64;
+        let mut dark = 0usize;
+        let mut count = 0usize;
+        for chunk in bytes.chunks_exact(4).step_by(16) {
+            let luma = (chunk[0] as f64 + chunk[1] as f64 + chunk[2] as f64) / (3.0 * 255.0);
+            sum += luma;
+            if chunk[0] < 8 && chunk[1] < 8 && chunk[2] < 8 {
+                dark += 1;
+            }
+            count += 1;
+        }
+        let cx = (w / 2) as usize;
+        let cy = (h / 2) as usize;
+        let ci = (cy * w as usize + cx) * 4;
+        let center = [bytes[ci], bytes[ci + 1], bytes[ci + 2]];
+        ((sum / count.max(1) as f64) as f32, dark as f32 / count.max(1) as f32, center)
+    };
+
+    let mut black_frames = Vec::new();
+    let mut seen_initial_scene = false;
+    let mut choice_clicked = false;
+    let mut choice_seen_frames = 0u32;
+    let mut reached_post_choice_script = false;
+    let mut post_choice_frames = 0u32;
+
+    for step in 0..800u32 {
+        let cur_script_pre = app
+            .world()
+            .resource::<RuntimeControlStatus>()
+            .current_script
+            .clone()
+            .unwrap_or_default();
+        if cur_script_pre == script_path && step >= 5 && step % 10 == 5 {
+            app.world_mut().write_message(HirakuActionInput(HirakuAction::NextDialogue));
+        }
+
+        let modal_open = app.world().resource::<ScreenUiState>().active_root.is_some();
+        if modal_open && !choice_clicked {
+            choice_seen_frames += 1;
+            if choice_seen_frames == 25 {
+                if let Some(uv) = click_uv {
+                    eprintln!("[probe] frame {step}: moving pointer to {uv:?}");
+                    app.world_mut().write_message(HirakuPointerInput {
+                        pointer: HirakuPointerId::Pointer(0),
+                        uv,
+                        phase: HirakuPointerPhase::Move,
+                    });
+                }
+            } else if choice_seen_frames == 30 {
+                if let Some(uv) = click_uv {
+                    eprintln!("[probe] frame {step}: pressing pointer at {uv:?}");
+                    app.world_mut().write_message(HirakuPointerInput {
+                        pointer: HirakuPointerId::Pointer(0),
+                        uv,
+                        phase: HirakuPointerPhase::Press,
+                    });
+                }
+            } else if choice_seen_frames == 32 {
+                if let Some(uv) = click_uv {
+                    eprintln!("[probe] frame {step}: releasing pointer at {uv:?}");
+                    app.world_mut().write_message(HirakuPointerInput {
+                        pointer: HirakuPointerId::Pointer(0),
+                        uv,
+                        phase: HirakuPointerPhase::Release,
+                    });
+                    choice_clicked = true;
+                }
+            }
+        }
+
+        app.update();
+        std::thread::sleep(Duration::from_millis(16));
+
+        let world = app.world();
+        let bytes = world.resource::<Frame>().0.clone();
+        let (mean_luma, dark_frac, center_rgb) = analyze_frame(&bytes, canvas_size.x, canvas_size.y);
+        let status = world.resource::<RuntimeControlStatus>();
+        let script = status.current_script.clone().unwrap_or_default();
+        let line = status.current_line.unwrap_or(0);
+        let gpu_status = world.resource::<CompositionGpu>().status();
+        let comp_name = match &world.resource::<ScriptRuntimeState>().composition {
+            CompositionState::Idle => "Idle",
+            CompositionState::Capture { .. } => "Capture",
+            CompositionState::Held(_) => "Held",
+            CompositionState::Reveal { submitted, .. } => if *submitted { "Reveal(sub)" } else { "Reveal(wait)" },
+        };
+        let pic_state_n = world.resource::<SceneSharedState>().0.pictures.len();
+        let ui = world.resource::<ScreenUiState>();
+        let ui_flags = format!(
+            "act={} pend={} close={}",
+            ui.active_root.is_some() as u8,
+            ui.pending_root.is_some() as u8,
+            ui.closing_root.is_some() as u8,
+        );
+        let deps_loading = world.resource::<crate::dependencies::ScriptDependencies>().loading;
+        let nav_prep = world
+            .resource::<crate::scene::PendingScriptCommands>()
+            .is_preparing_navigation();
+
+        let world_mut = app.world_mut();
+        let loading_roots: Vec<Color> = world_mut
+            .query_filtered::<&BackgroundColor, With<LoadingScreenRoot>>()
+            .iter(world_mut)
+            .map(|bg| bg.0)
+            .collect();
+        let pic_entities = world_mut.query::<(&PictureEntity, Option<&Mesh3d>)>().iter(world_mut).count();
+        let pic_meshes = world_mut.query::<(&PictureEntity, &Mesh3d)>().iter(world_mut).count();
+
+        let is_black = dark_frac > 0.90 || mean_luma < 0.02;
+        if !is_black {
+            seen_initial_scene = true;
+        }
+        let anomaly_black = seen_initial_scene && is_black;
+        let interesting = anomaly_black
+            || !loading_roots.is_empty()
+            || comp_name != "Idle"
+            || gpu_status != Status::Idle
+            || nav_prep
+            || deps_loading
+            || step % 30 == 0;
+        if interesting {
+            eprintln!(
+                "[frame {step:03}] script={script}:{line} luma={mean_luma:.3} dark={dark_frac:.3} center={center_rgb:?} comp={comp_name}/{gpu_status:?} pics={pic_state_n}/{pic_entities}/{pic_meshes} ui=({ui_flags}) nav={nav_prep} deps={deps_loading} load_roots={loading_roots:?}{}",
+                if anomaly_black { "  <<< BLACK FRAME!" } else { "" }
+            );
+        }
+        if anomaly_black {
+            black_frames.push((step, script.clone(), line, comp_name, gpu_status, loading_roots.len(), nav_prep, deps_loading));
+            if let Some(dir) = &dump_dir {
+                if bytes.len() == (canvas_size.x * canvas_size.y * 4) as usize {
+                    let img = image::RgbaImage::from_raw(canvas_size.x, canvas_size.y, bytes).unwrap();
+                    let _ = img.save(dir.join(format!("black_{step:03}.png")));
+                }
+            }
+        }
+
+        if choice_clicked && !script.ends_with("sl.hks") && script != script_path {
+            reached_post_choice_script = true;
+            post_choice_frames += 1;
+            if post_choice_frames >= 35 {
+                if let Some(dir) = &dump_dir {
+                    let bytes = app.world().resource::<Frame>().0.clone();
+                    if bytes.len() == (canvas_size.x * canvas_size.y * 4) as usize {
+                        let img = image::RgbaImage::from_raw(canvas_size.x, canvas_size.y, bytes).unwrap();
+                        let _ = img.save(dir.join("post_choice_final.png"));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&storage_dir);
+    eprintln!(
+        "[probe] SUMMARY: reached_post_choice={reached_post_choice_script}, black_frames={}",
+        black_frames.len()
+    );
+    for bf in &black_frames {
+        eprintln!("  BLACK: {:?}", bf);
+    }
+    assert!(reached_post_choice_script, "did not reach post-choice script");
+    assert!(black_frames.is_empty(), "detected {} black frames: {black_frames:?}", black_frames.len());
 }

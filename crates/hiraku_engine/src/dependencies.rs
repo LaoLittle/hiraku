@@ -324,24 +324,43 @@ fn package_path(script: &str) -> (String, String) {
 #[derive(Component)]
 pub struct LoadingScreenRoot;
 
+/// Minimum elapsed time for a resetting asset preload before painting the
+/// opaque black fallback backdrop, avoiding 1-frame black flashes on fast
+/// local transitions while keeping the input-blocking root active immediately.
+const LOADING_BACKDROP_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
 pub(crate) fn loading_screen(
     mut redraw: crate::redraw::Redraw,
     mut commands: Commands,
     state: Res<ScriptDependencies>,
     config: Res<LoadingScreen>,
-    roots: Query<Entity, With<LoadingScreenRoot>>,
+    mut roots: Query<(Entity, &mut BackgroundColor), With<LoadingScreenRoot>>,
     script_commands: Option<Res<crate::scene::PendingScriptCommands>>,
+    mut backdrop_since: Local<Option<bevy::platform::time::Instant>>,
 ) {
     let source_loading = script_commands.as_ref().is_some_and(|commands| commands.is_preparing_navigation());
+    let preserves_stage = script_commands.as_ref().is_some_and(|commands| commands.pending_navigation_preserves_stage());
     let loading = state.loading || source_loading;
     if loading && state.error.is_none() && (!(source_loading || state.waiting_manifest) || !hiraku_storage::has_runtime_waker()) {
         redraw.request();
     }
     if !loading {
-        for root in &roots {
+        *backdrop_since = None;
+        for (root, _) in &roots {
             commands.entity(root).try_despawn();
         }
-    } else if roots.is_empty() {
+        return;
+    }
+    let may_paint_black = !config.custom && state.loading && !state.waiting_manifest && !preserves_stage;
+    let paint_black = if may_paint_black {
+        let since = *backdrop_since.get_or_insert_with(bevy::platform::time::Instant::now);
+        since.elapsed() >= LOADING_BACKDROP_DELAY
+    } else {
+        *backdrop_since = None;
+        false
+    };
+    let color = if paint_black { Color::BLACK } else { Color::NONE };
+    if roots.is_empty() {
         commands.spawn((
             LoadingScreenRoot,
             Node {
@@ -350,15 +369,17 @@ pub(crate) fn loading_screen(
                 height: percent(100),
                 ..Default::default()
             },
-            BackgroundColor(if config.custom {
-                Color::NONE
-            } else {
-                Color::BLACK
-            }),
+            BackgroundColor(color),
             FocusPolicy::Block,
             Pickable::default(),
             GlobalZIndex(i32::MAX - 1),
         ));
+    } else {
+        for (_, mut background) in &mut roots {
+            if background.0 != color {
+                background.0 = color;
+            }
+        }
     }
 }
 

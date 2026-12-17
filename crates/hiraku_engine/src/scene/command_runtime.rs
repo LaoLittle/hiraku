@@ -55,6 +55,15 @@ impl PendingScriptCommands {
         self.queued_ui != 0 || self.navigation_source.is_some()
     }
 
+    pub(crate) fn pending_navigation_preserves_stage(&self) -> bool {
+        matches!(
+            self.items.front().map(|queued| &queued.command),
+            Some(QueuedSceneCommand::Script(ScriptCommand::Runtime(
+                RuntimeCommand::Navigate { request, .. }
+            ))) if request.reset == NavigationReset::None
+        )
+    }
+
     pub(super) fn is_settled(&self) -> bool {
         self.items.is_empty() && !self.is_preparing()
     }
