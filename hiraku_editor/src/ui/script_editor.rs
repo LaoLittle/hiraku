@@ -44,8 +44,8 @@ use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
 use crate::model::{
     EditorProject,
     code_buffer::{
-        CodeBuffer, LineHighlightSegment, clamp_to_char_boundary, slice_highlights_for_line,
-        visual_width_of,
+        BracketPairMatch, CodeBuffer, LineHighlightSegment, clamp_to_char_boundary,
+        find_bracket_pair, slice_highlights_for_line, visual_width_of,
     },
 };
 use crate::theme::{ThemeManager, colors};
@@ -374,6 +374,10 @@ pub struct ScriptEditorState {
     cached_doc_highlights_key: Option<(String, u64, u64, usize)>,
     cached_doc_highlights: Vec<DocumentHighlight>,
 
+    /// Memoized matching bracket pair (`()`, `[]`, `{}`) for the active cursor.
+    cached_bracket_pair_key: Option<(String, u64, usize)>,
+    cached_bracket_pair: Option<BracketPairMatch>,
+
     /// Caret blink timer (resets to 0 on movement/typing).
     caret_blink_timer: f32,
     caret_visible: bool,
@@ -444,6 +448,8 @@ impl Default for ScriptEditorState {
             click_streak: 0,
             cached_doc_highlights_key: None,
             cached_doc_highlights: Vec::new(),
+            cached_bracket_pair_key: None,
+            cached_bracket_pair: None,
             caret_blink_timer: 0.0,
             caret_visible: true,
             pending_paste: None,
@@ -756,6 +762,29 @@ impl ScriptEditorState {
             self.cached_doc_highlights_key = Some(key);
         }
         &self.cached_doc_highlights
+    }
+    /// Returns the memoized matching bracket pair (or unmatched adjacent bracket) at the caret.
+    fn active_bracket_pair(&mut self) -> Option<BracketPairMatch> {
+        let Some(path) = self.active_file.clone() else {
+            self.cached_bracket_pair = None;
+            self.cached_bracket_pair_key = None;
+            return None;
+        };
+        let Some(entry) = self.buffers.get(&path) else {
+            self.cached_bracket_pair = None;
+            self.cached_bracket_pair_key = None;
+            return None;
+        };
+        if !entry.buffer.is_collapsed() {
+            return None;
+        }
+        let cursor = entry.buffer.cursor;
+        let key = (path, entry.buffer.revision(), cursor);
+        if self.cached_bracket_pair_key.as_ref() != Some(&key) {
+            self.cached_bracket_pair = find_bracket_pair(entry.buffer.text(), cursor);
+            self.cached_bracket_pair_key = Some(key);
+        }
+        self.cached_bracket_pair
     }
 }
 
@@ -4270,8 +4299,10 @@ fn handle_code_editor_keyboard_and_ime(
                 if let Some((_, entry)) = state.active_entry_mut() {
                     if word_mod {
                         entry.buffer.backspace_word();
+                    } else if shift {
+                        entry.buffer.backspace();
                     } else {
-                        entry.buffer.backspace_with_auto_pairs();
+                        entry.buffer.smart_backspace();
                     }
                     mutated_text = true;
                 }
@@ -5389,6 +5420,7 @@ fn update_code_editor_overlays(
     }
 
     let doc_highlights = state.active_document_highlights().to_vec();
+    let bracket_pair = state.active_bracket_pair();
 
     let Some((_, entry)) = state.active_entry() else {
         if let Ok(mut bar) = q_active_line.single_mut() {
@@ -5506,6 +5538,80 @@ fn update_code_editor_overlays(
                 ))
                 .id();
             commands.entity(overlay_ent).add_child(hl_rect);
+            spawned_dynamic = true;
+        }
+    }
+
+    // 1c. Matching bracket pair highlights (`()`, `[]`, `{}`)
+    if let Some(pair_match) = bracket_pair {
+        let mut pos_buf = [0usize; 2];
+        let (count, bg, border) = match pair_match {
+            BracketPairMatch::Matched { open, close } => {
+                pos_buf[0] = open;
+                pos_buf[1] = close;
+                (
+                    2,
+                    colors::CODE_BRACKET_MATCH_BG,
+                    colors::CODE_BRACKET_MATCH_BORDER,
+                )
+            }
+            BracketPairMatch::Unmatched { pos } => {
+                pos_buf[0] = pos;
+                (
+                    1,
+                    colors::CODE_BRACKET_MISMATCH_BG,
+                    colors::CODE_BRACKET_MISMATCH_BORDER,
+                )
+            }
+        };
+        for &pos in &pos_buf[..count] {
+            let (b_line, _) = entry.buffer.offset_to_line_col(pos);
+            if b_line < first_line || b_line >= end_line {
+                continue;
+            }
+            let line_r = entry.buffer.line_range(b_line);
+            if pos < line_r.start || pos + 1 > line_r.end {
+                continue;
+            }
+            let (x0, _) = measure_line_byte_x(
+                b_line,
+                pos - line_r.start,
+                false,
+                entry,
+                pool,
+                &q_line_layouts,
+                cell_w,
+            );
+            let (x1, _) = measure_line_byte_x(
+                b_line,
+                pos + 1 - line_r.start,
+                false,
+                entry,
+                pool,
+                &q_line_layouts,
+                cell_w,
+            );
+            let w = (x1 - x0).max(cell_w).max(6.0);
+            let left_px = CODE_PAD_X + x0 - scroll_x - 0.5;
+            let top_px = CODE_PAD_Y + b_line as f32 * CODE_LINE_HEIGHT - scroll_y;
+            let br_rect = commands
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(left_px),
+                        top: px(top_px),
+                        width: px(w + 1.0),
+                        height: px(CODE_LINE_HEIGHT),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(2)),
+                        ..default()
+                    },
+                    BackgroundColor(bg),
+                    BorderColor::all(border),
+                    Pickable::IGNORE,
+                ))
+                .id();
+            commands.entity(overlay_ent).add_child(br_rect);
             spawned_dynamic = true;
         }
     }

@@ -512,21 +512,129 @@ impl CodeBuffer {
         self.insert_text(ch.encode_utf8(&mut buf));
     }
 
+    /// JetBrains-style Smart Backspace:
+    /// 1. Deletes selected text if a selection is active.
+    /// 2. Deletes an empty auto-closed delimiter pair (`()`, `[]`, `{}`, `""`) atomically.
+    /// 3. At column 0 directly below a whitespace-only line, removes that entire blank line + newline.
+    /// 4. Inside leading indentation:
+    ///    - If indented past the line's proper indent position, snaps back to the proper indent.
+    ///    - On a whitespace-only line (when already at or before proper indent and not on line 0),
+    ///      deletes the indentation and preceding newline in one step, jumping to the end of the previous line.
+    ///    - On a non-blank code line (when at or before proper indent), unindents by one indent stop.
+    /// 5. Otherwise deletes a single character with normal undo coalescing.
+    pub fn smart_backspace(&mut self) {
+        if !self.is_collapsed() {
+            self.backspace();
+            return;
+        }
+        if self.cursor == 0 {
+            return;
+        }
+
+        // 1. Empty auto-closed delimiter pair deletion (`()`, `[]`, `{}`, `""`).
+        let prev = self.text[..self.cursor].char_indices().next_back();
+        let next = self.text[self.cursor..].chars().next();
+        if let (Some((prev_idx, p)), Some(n)) = (prev, next)
+            && matches!((p, n), ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"'))
+        {
+            let end = self.cursor + n.len_utf8();
+            self.apply_splice(prev_idx..end, "", prev_idx, prev_idx, CoalesceKind::None);
+            return;
+        }
+
+        let (line, _) = self.offset_to_line_col(self.cursor);
+        let line_r = self.line_range(line);
+
+        // 2. Column 0 directly below a whitespace-only line: remove that whole blank line + `\n`.
+        if self.cursor == line_r.start && line > 0 {
+            let prev_r = self.line_range(line - 1);
+            if !prev_r.is_empty()
+                && self.text[prev_r.clone()]
+                    .bytes()
+                    .all(|b| b == b' ' || b == b'\t')
+            {
+                let start = prev_r.start;
+                self.apply_splice(start..self.cursor, "", start, start, CoalesceKind::None);
+                return;
+            }
+            self.backspace();
+            return;
+        }
+
+        // 3. Inside leading indentation (only spaces/tabs from line start to cursor).
+        let prefix = &self.text[line_r.start..self.cursor];
+        if !prefix.is_empty() && prefix.bytes().all(|b| b == b' ' || b == b'\t') {
+            let suffix = &self.text[self.cursor..line_r.end];
+            let cur_col = leading_indent_columns(prefix);
+            let proper_col = self.proper_indent_for_line(line, suffix);
+            let line_is_blank = suffix.trim().is_empty();
+
+            if cur_col > proper_col {
+                let (keep_len, pad) = indent_prefix_for_target_col(prefix, proper_col);
+                let splice_start = line_r.start + keep_len;
+                let next_cur = splice_start + pad.len();
+                self.apply_splice(
+                    splice_start..self.cursor,
+                    &pad,
+                    next_cur,
+                    next_cur,
+                    CoalesceKind::None,
+                );
+                return;
+            }
+
+            if line_is_blank && line > 0 {
+                // Jump straight to the end of the previous line (removing `\n` + blank line whitespace).
+                let start = line_r.start - 1;
+                self.apply_splice(start..line_r.end, "", start, start, CoalesceKind::None);
+                return;
+            }
+
+            let target_col = ((cur_col - 1) / INDENT_WIDTH) * INDENT_WIDTH;
+            let (keep_len, pad) = indent_prefix_for_target_col(prefix, target_col);
+            let splice_start = line_r.start + keep_len;
+            let next_cur = splice_start + pad.len();
+            self.apply_splice(
+                splice_start..self.cursor,
+                &pad,
+                next_cur,
+                next_cur,
+                CoalesceKind::None,
+            );
+            return;
+        }
+
+        self.backspace();
+    }
+
     /// Backspace that also deletes an empty auto-closed delimiter pair (`()`, `[]`, `{}`, `""`)
     /// in one atomic undo step when the cursor is directly between them.
     pub fn backspace_with_auto_pairs(&mut self) {
-        if self.is_collapsed() {
-            let prev = self.text[..self.cursor].char_indices().next_back();
-            let next = self.text[self.cursor..].chars().next();
-            if let (Some((prev_idx, p)), Some(n)) = (prev, next)
-                && matches!((p, n), ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"'))
-            {
-                let end = self.cursor + n.len_utf8();
-                self.apply_splice(prev_idx..end, "", prev_idx, prev_idx, CoalesceKind::None);
-                return;
+        self.smart_backspace();
+    }
+
+    fn proper_indent_for_line(&self, line: usize, suffix_after_cursor: &str) -> usize {
+        for prev in (0..line).rev() {
+            let prev_str = self.line_str(prev);
+            if prev_str.trim().is_empty() {
+                continue;
             }
+            let prev_indent = leading_indent_columns(prev_str);
+            let prev_code = strip_line_comment_outside_strings(prev_str).trim_end();
+            let opens_block = prev_code.ends_with('{')
+                || prev_code.ends_with('(')
+                || prev_code.ends_with('[');
+            let starts_closer = suffix_after_cursor
+                .trim_start()
+                .starts_with(['}', ')', ']']);
+            return match (opens_block, starts_closer) {
+                (true, false) => prev_indent + INDENT_WIDTH,
+                (true, true) => prev_indent,
+                (false, true) => prev_indent.saturating_sub(INDENT_WIDTH),
+                (false, false) => prev_indent,
+            };
         }
-        self.backspace();
+        0
     }
 
     /// Inserts a newline preserving the current line's indentation, with smart extra indent
@@ -1233,12 +1341,245 @@ fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+fn leading_indent_columns(line: &str) -> usize {
+    let mut col = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => col += 1,
+            b'\t' => col += INDENT_WIDTH - (col % INDENT_WIDTH),
+            _ => break,
+        }
+    }
+    col
+}
+
+fn indent_prefix_for_target_col(prefix: &str, target_col: usize) -> (usize, String) {
+    let mut col = 0usize;
+    let mut keep_bytes = 0usize;
+    for (idx, b) in prefix.bytes().enumerate() {
+        let step = match b {
+            b' ' => 1,
+            b'\t' => INDENT_WIDTH - (col % INDENT_WIDTH),
+            _ => break,
+        };
+        if col + step <= target_col {
+            col += step;
+            keep_bytes = idx + 1;
+        } else {
+            let pad = " ".repeat(target_col.saturating_sub(col));
+            return (keep_bytes, pad);
+        }
+    }
+    (keep_bytes, String::new())
+}
+
+fn strip_line_comment_outside_strings(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
 pub fn clamp_to_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     while i > 0 && !s.is_char_boundary(i) {
         i -= 1;
     }
     i
+}
+
+/// Matching bracket pair (or unmatched bracket) for cursor-based IDE pair highlighting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BracketPairMatch {
+    /// Two matching single-byte ASCII brackets (`()`, `[]`, `{}`).
+    Matched { open: usize, close: usize },
+    /// An adjacent bracket that has no matching partner.
+    Unmatched { pos: usize },
+}
+
+fn matching_open_bracket(close: u8) -> Option<u8> {
+    match close {
+        b')' => Some(b'('),
+        b']' => Some(b'['),
+        b'}' => Some(b'{'),
+        _ => None,
+    }
+}
+
+/// Finds the matching bracket pair (`()`, `[]`, `{}`) adjacent to `cursor`, or the innermost
+/// enclosing matched pair when the cursor is inside a pair.
+///
+/// Lexically skips line comments (`// ...`), nested block comments (`/* ... */`), and string
+/// literals (`"..."` with `\"` escapes) while still matching `${...}` interpolations inside strings.
+pub fn find_bracket_pair(text: &str, cursor: usize) -> Option<BracketPairMatch> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return None;
+    }
+    let cursor = cursor.min(len);
+
+    let mut open_stack: Vec<(u8, usize)> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let mut unmatched: Vec<usize> = Vec::new();
+    // Tracks brace depth inside active `${ ... }` string interpolations.
+    let mut interp_brace_depths: Vec<usize> = Vec::new();
+    let mut in_string = false;
+    let mut block_comment_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if block_comment_depth > 0 {
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+            } else if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            if b == b'\\' {
+                i = (i + 2).min(len);
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                open_stack.push((b'{', i + 1));
+                interp_brace_depths.push(0);
+                in_string = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Normal code mode
+        if b == b'/' && i + 1 < len {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                block_comment_depth = 1;
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'(' | b'[' | b'{' => {
+                if b == b'{'
+                    && let Some(depth) = interp_brace_depths.last_mut()
+                {
+                    *depth += 1;
+                }
+                open_stack.push((b, i));
+            }
+            b')' | b']' | b'}' => {
+                let expected = matching_open_bracket(b).unwrap();
+                if b == b'}' && !interp_brace_depths.is_empty() {
+                    if *interp_brace_depths.last().unwrap() == 0 {
+                        interp_brace_depths.pop();
+                        in_string = true;
+                    } else if let Some(depth) = interp_brace_depths.last_mut() {
+                        *depth -= 1;
+                    }
+                }
+                if let Some(match_idx) = open_stack.iter().rposition(|(ob, _)| *ob == expected) {
+                    while open_stack.len() > match_idx + 1 {
+                        let (_, stray_pos) = open_stack.pop().unwrap();
+                        unmatched.push(stray_pos);
+                    }
+                    let (_, open_pos) = open_stack.pop().unwrap();
+                    pairs.push((open_pos, i));
+                } else {
+                    unmatched.push(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    for (_, stray_pos) in open_stack {
+        unmatched.push(stray_pos);
+    }
+
+    let lookup_exact = |pos: usize| -> Option<BracketPairMatch> {
+        if let Some(&(open, close)) = pairs.iter().find(|&&(o, c)| o == pos || c == pos) {
+            return Some(BracketPairMatch::Matched { open, close });
+        }
+        if unmatched.contains(&pos) {
+            return Some(BracketPairMatch::Unmatched { pos });
+        }
+        None
+    };
+
+    // Priority 1: Directly adjacent to cursor (check immediately before cursor first, then at cursor).
+    if let Some(prev) = cursor.checked_sub(1)
+        && let Some(hit) = lookup_exact(prev)
+    {
+        return Some(hit);
+    }
+    if cursor < len
+        && let Some(hit) = lookup_exact(cursor)
+    {
+        return Some(hit);
+    }
+
+    // Priority 2: Innermost enclosing matched pair around cursor.
+    let mut best_enclosing: Option<(usize, usize)> = None;
+    for &(open, close) in &pairs {
+        if open < cursor && cursor <= close {
+            let span = close - open;
+            if best_enclosing.is_none_or(|(bo, bc)| span < bc - bo) {
+                best_enclosing = Some((open, close));
+            }
+        }
+    }
+    best_enclosing.map(|(open, close)| BracketPairMatch::Matched { open, close })
 }
 
 #[cfg(test)]
@@ -1425,5 +1766,129 @@ mod tests {
         qbuf.insert_char_with_auto_pairs('"', false); // closing quote skips over
         assert_eq!(qbuf.text(), "let s = \"hi\"");
         assert_eq!(qbuf.cursor, 12);
+    }
+
+    #[test]
+    fn find_bracket_pair_matches_adjacent_enclosing_interpolations_and_unmatched() {
+        let src = "fn demo(a: Int) {\n    // ignore (comment)\n    let s = \"paren (in) ${foo([1, 2])}\"\n}";
+        let fn_open = src.find('(').unwrap();
+        let fn_close = src.find(')').unwrap();
+        let brace_open = src.find('{').unwrap();
+        let brace_close = src.rfind('}').unwrap();
+
+        // Adjacent to `(` (both before and after)
+        assert_eq!(
+            find_bracket_pair(src, fn_open),
+            Some(BracketPairMatch::Matched {
+                open: fn_open,
+                close: fn_close,
+            })
+        );
+        assert_eq!(
+            find_bracket_pair(src, fn_open + 1),
+            Some(BracketPairMatch::Matched {
+                open: fn_open,
+                close: fn_close,
+            })
+        );
+        // Adjacent to `)` (after closing paren)
+        assert_eq!(
+            find_bracket_pair(src, fn_close + 1),
+            Some(BracketPairMatch::Matched {
+                open: fn_open,
+                close: fn_close,
+            })
+        );
+
+        // Inside `foo([1, 2])` inside `${...}` string interpolation
+        let arr_open = src.find('[').unwrap();
+        let arr_close = src.find(']').unwrap();
+        assert_eq!(
+            find_bracket_pair(src, arr_open + 2), // inside `[1, 2]` -> innermost enclosing `[]`
+            Some(BracketPairMatch::Matched {
+                open: arr_open,
+                close: arr_close,
+            })
+        );
+
+        // Interpolation `${...}` braces themselves match!
+        let interp_open = src.find("${").unwrap() + 1;
+        let interp_close = src[interp_open..].find('}').unwrap() + interp_open;
+        assert_eq!(
+            find_bracket_pair(src, interp_open + 1),
+            Some(BracketPairMatch::Matched {
+                open: interp_open,
+                close: interp_close,
+            })
+        );
+
+        // Parens inside string literal `"paren (in)"` are ignored -> resolves to enclosing `{ ... }`
+        let str_paren = src.find("(in)").unwrap();
+        assert_eq!(
+            find_bracket_pair(src, str_paren + 1),
+            Some(BracketPairMatch::Matched {
+                open: brace_open,
+                close: brace_close,
+            })
+        );
+
+        // Unmatched bracket highlights as Unmatched while outer pair still matches
+        let broken = "foo([bar)";
+        assert_eq!(
+            find_bracket_pair(broken, 5), // right after stray `[`
+            Some(BracketPairMatch::Unmatched { pos: 4 })
+        );
+        assert_eq!(
+            find_bracket_pair(broken, broken.len()), // right after `)`
+            Some(BracketPairMatch::Matched { open: 3, close: 8 })
+        );
+    }
+
+    #[test]
+    fn smart_backspace_unindents_to_proper_indent_joins_blank_lines_and_cleans_whitespace_lines() {
+        // 1. Blank auto-indented line inside block -> 1 Backspace jumps to end of previous line!
+        let mut buf = CodeBuffer::new("if flag {\n    \"Hello\"\n    \n}");
+        let blank_end = buf.line_range(2).end;
+        buf.set_cursor(blank_end, false);
+        buf.smart_backspace();
+        assert_eq!(buf.text(), "if flag {\n    \"Hello\"\n}");
+        assert_eq!(buf.cursor, buf.line_range(1).end);
+
+        // Undo restores the indented blank line atomically.
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "if flag {\n    \"Hello\"\n    \n}");
+
+        // 2. Over-indented blank line (col 8, proper indent 4) -> 1st snaps to col 4, 2nd joins prev line.
+        let mut buf2 = CodeBuffer::new("if flag {\n    \"Hello\"\n        \n}");
+        buf2.set_cursor(buf2.line_range(2).end, false);
+        buf2.smart_backspace();
+        assert_eq!(buf2.text(), "if flag {\n    \"Hello\"\n    \n}");
+        assert_eq!(buf2.cursor, buf2.line_range(2).end);
+        buf2.smart_backspace();
+        assert_eq!(buf2.text(), "if flag {\n    \"Hello\"\n}");
+
+        // 3. Over-indented code line (col 10, proper indent 4) -> 1st snaps to col 4, 2nd unindents to col 0.
+        let mut buf3 = CodeBuffer::new("if flag {\n    \"Hello\"\n          \"World\"\n}");
+        let world_pos = buf3.text().find("\"World\"").unwrap();
+        buf3.set_cursor(world_pos, false);
+        buf3.smart_backspace();
+        assert_eq!(buf3.text(), "if flag {\n    \"Hello\"\n    \"World\"\n}");
+        buf3.smart_backspace();
+        assert_eq!(buf3.text(), "if flag {\n    \"Hello\"\n\"World\"\n}");
+
+        // 4. Closing brace line over-indented (col 4, proper indent 0) -> snaps to col 0 in 1 press.
+        let mut buf4 = CodeBuffer::new("if flag {\n    \"Hello\"\n    }");
+        let close_pos = buf4.text().rfind('}').unwrap();
+        buf4.set_cursor(close_pos, false);
+        buf4.smart_backspace();
+        assert_eq!(buf4.text(), "if flag {\n    \"Hello\"\n}");
+
+        // 5. Column 0 below a whitespace-only line removes the whole whitespace-only line cleanly.
+        let mut buf5 = CodeBuffer::new("\"Hello\"\n    \n\"World\"");
+        let w_pos = buf5.text().find("\"World\"").unwrap();
+        buf5.set_cursor(w_pos, false);
+        buf5.smart_backspace();
+        assert_eq!(buf5.text(), "\"Hello\"\n\"World\"");
+        assert_eq!(buf5.cursor, buf5.line_range(1).start);
     }
 }

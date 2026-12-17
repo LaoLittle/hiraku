@@ -138,6 +138,10 @@ pub struct EditorPalette {
     pub code_highlight_write_border: Color,
     pub code_highlight_read_bg: Color,
     pub code_highlight_read_border: Color,
+    pub code_bracket_match_bg: Color,
+    pub code_bracket_match_border: Color,
+    pub code_bracket_mismatch_bg: Color,
+    pub code_bracket_mismatch_border: Color,
     pub code_caret: Color,
     pub syn_plain: Color,
     pub syn_keyword: Color,
@@ -222,6 +226,10 @@ impl EditorPalette {
             code_highlight_write_border: colors::CODE_HIGHLIGHT_WRITE_BORDER,
             code_highlight_read_bg: colors::CODE_HIGHLIGHT_READ_BG,
             code_highlight_read_border: colors::CODE_HIGHLIGHT_READ_BORDER,
+            code_bracket_match_bg: colors::CODE_BRACKET_MATCH_BG,
+            code_bracket_match_border: colors::CODE_BRACKET_MATCH_BORDER,
+            code_bracket_mismatch_bg: colors::CODE_BRACKET_MISMATCH_BG,
+            code_bracket_mismatch_border: colors::CODE_BRACKET_MISMATCH_BORDER,
             code_caret: colors::CODE_CARET,
             syn_plain: colors::SYN_PLAIN,
             syn_keyword: colors::SYN_KEYWORD,
@@ -306,6 +314,10 @@ impl EditorPalette {
             code_highlight_write_border: Color::srgba(0.18, 0.42, 0.84, 0.52),
             code_highlight_read_bg: Color::srgba(0.36, 0.44, 0.58, 0.12),
             code_highlight_read_border: Color::srgba(0.36, 0.44, 0.58, 0.32),
+            code_bracket_match_bg: Color::srgba(0.22, 0.52, 0.92, 0.16),
+            code_bracket_match_border: Color::srgba(0.18, 0.48, 0.88, 0.62),
+            code_bracket_mismatch_bg: Color::srgba(0.86, 0.22, 0.22, 0.18),
+            code_bracket_mismatch_border: Color::srgba(0.84, 0.18, 0.18, 0.72),
             code_caret: Color::srgb(0.10, 0.34, 0.78),
             syn_plain: Color::srgb(0.12, 0.14, 0.20),
             syn_keyword: Color::srgb(0.56, 0.18, 0.68),
@@ -328,7 +340,7 @@ impl EditorPalette {
     }
 
     /// Returns all palette color slots in a deterministic order for exact bidirectional remapping.
-    fn slots(&self) -> [Color; 55] {
+    fn slots(&self) -> [Color; 59] {
         [
             self.workspace_bg,
             self.toolbar_bg,
@@ -381,6 +393,10 @@ impl EditorPalette {
             self.code_highlight_write_border,
             self.code_highlight_read_bg,
             self.code_highlight_read_border,
+            self.code_bracket_match_bg,
+            self.code_bracket_match_border,
+            self.code_bracket_mismatch_bg,
+            self.code_bracket_mismatch_border,
             self.code_caret,
             self.syn_plain,
             self.syn_keyword,
@@ -878,6 +894,10 @@ pub mod colors {
     pub const CODE_HIGHLIGHT_WRITE_BORDER: Color = Color::srgba(0.54, 0.76, 0.98, 0.52);
     pub const CODE_HIGHLIGHT_READ_BG: Color = Color::srgba(0.56, 0.64, 0.78, 0.16);
     pub const CODE_HIGHLIGHT_READ_BORDER: Color = Color::srgba(0.68, 0.74, 0.86, 0.34);
+    pub const CODE_BRACKET_MATCH_BG: Color = Color::srgba(0.38, 0.62, 0.96, 0.22);
+    pub const CODE_BRACKET_MATCH_BORDER: Color = Color::srgba(0.56, 0.78, 1.0, 0.65);
+    pub const CODE_BRACKET_MISMATCH_BG: Color = Color::srgba(0.92, 0.28, 0.28, 0.24);
+    pub const CODE_BRACKET_MISMATCH_BORDER: Color = Color::srgba(0.98, 0.42, 0.42, 0.78);
     pub const CODE_CARET: Color = Color::srgb(0.86, 0.92, 1.0);
     pub const SYN_PLAIN: Color = Color::srgb(0.86, 0.88, 0.92);
     pub const SYN_KEYWORD: Color = Color::srgb(0.78, 0.56, 0.92);
