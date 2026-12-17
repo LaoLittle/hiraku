@@ -20,6 +20,7 @@ bevy = { version = "0.20", features = [
     "bevy_scene",
     "serialize",
     "system_clipboard",
+    "complex_script_segmentation",
 ] }
 hiraku-engine.workspace = true
 hiraku-hdp.workspace = true

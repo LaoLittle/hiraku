@@ -112,7 +112,7 @@ version = "0.2.1"
 [workspace.dependencies.bevy]
 version = "0.20"
 default-features = false
-features = ["3d", "audio", "ui", "vorbis", "jpeg"]
+features = ["3d", "audio", "ui", "vorbis", "jpeg", "complex_script_segmentation"]
 
 [workspace.dependencies.time]
 version = "0.3"
