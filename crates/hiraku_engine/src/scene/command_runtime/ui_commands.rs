@@ -298,7 +298,7 @@ mod tests {
         let new_wait = world.spawn(OverlayOperationWait { root: Some(replacement), done: new_request, until_removed: true }).id();
         let effect = StoryEffect::MountUiOverlay {
             name: "__mounted.1".into(), component: std::sync::Arc::new("ui/notice.hks".into()),
-            arguments: vec![hiraku_script::Value::Map(BTreeMap::new())],
+            arguments: vec![hiraku_script::Value::Map(hiraku_script::IndexMap::new())],
             lifetime: Some(Duration::from_secs(1)),
         };
         assert!(cancel_ui_overlay(&mut world, old_request, &effect));

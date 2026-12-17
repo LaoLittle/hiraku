@@ -6,7 +6,7 @@ fn rejected_owned_depth_and_member_growth_preserve_live_values() {
     let mut deep = Value::Int(7);
     for _ in 0..20_000 { deep = Value::Optional(Some(Box::new(deep))); }
     assert!(matches!(heap.pack(deep), Err(crate::VmError::ResourceLimit(_))));
-    let mut record = Value::Map(BTreeMap::from([("field".into(), Value::Int(7))]));
+    let mut record = Value::Map(IndexMap::from([("field".into(), Value::Int(7))]));
     for _ in 0..crate::limits::MAX_VALUE_DEPTH - 1 {
         record = Value::Typed { type_id: SymbolId(0), value: Box::new(record) };
     }

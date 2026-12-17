@@ -62,7 +62,7 @@ pub(crate) fn compile_story_bytecode_with_options(
 pub(crate) fn engine_globals(settings: &UserSettings) -> BTreeMap<String, Value> {
     BTreeMap::from([(
         "settings".to_string(),
-        Value::Map(BTreeMap::from([
+        Value::Map(hiraku_script::IndexMap::from([
             (
                 "bgmVolume".to_string(),
                 Value::Number(f64::from(settings.bgm_volume)),
@@ -193,7 +193,7 @@ fn register_localization(registry: &mut NativeRegistry<StoryHostContext>) {
                 languages
                     .iter()
                     .map(|language| {
-                        Value::Map(BTreeMap::from([
+                        Value::Map(hiraku_script::IndexMap::from([
                             ("id".to_string(), Value::String(language.id.clone())),
                             ("name".to_string(), Value::String(language.name.clone())),
                         ]))

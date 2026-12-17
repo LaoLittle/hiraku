@@ -447,7 +447,7 @@ pub(crate) fn restore_dialogue_mount(
     if !mounts.get(DIALOGUE_OVERLAY).is_some_and(|mount| mount.component == component) {
         mounts.insert(DIALOGUE_OVERLAY.into(), crate::state::MountedUiOverlay {
             component: component.to_owned(),
-            arguments: vec![UiPayload::plain(&hiraku_script::Value::Map(BTreeMap::new()))?],
+            arguments: vec![UiPayload::plain(&hiraku_script::Value::Map(hiraku_script::IndexMap::new()))?],
         });
     }
     Ok(())

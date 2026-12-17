@@ -36,7 +36,7 @@ fn portable_long_cycle_retains_capture_aliases_after_import() {
     let mut heap = ObjectHeap::default();
     let first = heap.allocate(Value::Unit).unwrap();
     let mut tail = first.clone();
-    for _ in 0..4096 { tail = heap.allocate(Value::Map(BTreeMap::from([("next".into(), tail)]))).unwrap(); }
+    for _ in 0..4096 { tail = heap.allocate(Value::Map(IndexMap::from([("next".into(), tail)]))).unwrap(); }
     let Value::Object(id) = first else { panic!("object") };
     heap.replace(id, tail.clone()).unwrap();
     let closure = Value::Closure { type_bindings: vec![], module: None, region: 0,
@@ -49,7 +49,7 @@ fn portable_long_cycle_retains_capture_aliases_after_import() {
     for _ in 0..4097 {
         let Value::Object(id) = value else { panic!("object") };
         value = match target.get(id).unwrap() {
-            Value::Map(mut fields) => fields.remove("next").unwrap(),
+            Value::Map(mut fields) => fields.shift_remove("next").unwrap(),
             value => value,
         };
     }
@@ -61,7 +61,7 @@ fn portable_long_cycle_retains_capture_aliases_after_import() {
 #[test]
 fn held_checkpoint_keeps_values_across_object_and_payload_pages() {
     let mut heap = ObjectHeap::default();
-    let roots: Vec<_> = (0..600).map(|index| heap.import(Value::Map(BTreeMap::from([
+    let roots: Vec<_> = (0..600).map(|index| heap.import(Value::Map(IndexMap::from([
         ("number".into(), Value::UInt(u64::MAX - index)),
         ("name".into(), Value::String(format!("record-{index}"))),
     ]))).unwrap()).collect();
@@ -92,7 +92,7 @@ fn oversized_owned_input_is_dismantled_and_the_heap_remains_usable() {
     let mut value = heap.import(boundary).unwrap();
     for _ in 0..MAX_VALUE_DEPTH { let Value::Optional(Some(inner)) = value else { panic!("optional") }; value = *inner; }
     assert_eq!(value, Value::Int(19));
-    let value = heap.import(Value::Map(BTreeMap::from([("answer".into(), Value::Int(42))]))).unwrap();
+    let value = heap.import(Value::Map(IndexMap::from([("answer".into(), Value::Int(42))]))).unwrap();
     let Value::Map(fields) = heap.export(&value).unwrap() else { panic!("record") };
     assert_eq!(fields["answer"], Value::Int(42));
 }

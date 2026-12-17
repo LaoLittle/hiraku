@@ -1179,7 +1179,7 @@ pub(crate) fn context_globals_matching(
     if required("time") {
         globals.insert(
             "time".to_string(),
-            Value::Map(BTreeMap::from([
+            Value::Map(hiraku_script::IndexMap::from([
                 (
                     "elapsedSeconds".to_string(),
                     Value::Duration(ScriptDuration::ZERO),

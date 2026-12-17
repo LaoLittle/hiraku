@@ -1,7 +1,6 @@
 //! Native dispatch and submission translation for the story policy.
 
 use hiraku_script::Value;
-use std::collections::BTreeMap;
 
 use crate::script::capabilities::{
     CHOICE_BUILDER_HANDLE_TYPE, CHOICE_OPTION_HANDLE_TYPE, NativeSubmission, StoryCallOutcome,
@@ -81,7 +80,7 @@ impl StoryRuntime {
             .chain(call.arguments.iter().map(|arg| &arg.value))
             .map(|value| match value {
                 Value::Handle { type_id, id } => {
-                    Ok(hiraku_script::hson::HsonValue::Map(BTreeMap::from([(
+                    Ok(hiraku_script::hson::HsonValue::Map(hiraku_script::hson::HsonMap::from([(
                         "nativeHandle".into(),
                         hiraku_script::hson::HsonValue::Array(vec![
                             hiraku_script::hson::HsonValue::Unsigned(*type_id as u64),

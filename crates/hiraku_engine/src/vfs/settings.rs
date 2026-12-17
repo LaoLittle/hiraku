@@ -229,7 +229,7 @@ impl LocalizationSettings {
 
 pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<SettingsFile, VfsError> {
     let canvas_size = data
-        .remove("canvasSize")
+        .shift_remove("canvasSize")
         .map(|value| {
             if value.as_array().is_none_or(|items| items.len() != 2) {
                 return Err(invalid_settings_data(
@@ -253,12 +253,12 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
         })
         .transpose()?;
     let mut flag = |name: &str| -> Result<bool, VfsError> {
-        data.remove(name).map(|value| hiraku_script::hson::from_value::<bool>(value)
+        data.shift_remove(name).map(|value| hiraku_script::hson::from_value::<bool>(value)
             .map_err(|_| invalid_settings_data(path, format!("`{name}` must be a boolean"))))
             .transpose().map(Option::unwrap_or_default)
     };
     let keyboard_focus = flag("keyboardFocus")?;
-    let gamepad_navigation = match data.remove("gamepadNavigation") {
+    let gamepad_navigation = match data.shift_remove("gamepadNavigation") {
         None | Some(hiraku_script::hson::HsonValue::Bool(false)) => None,
         Some(hiraku_script::hson::HsonValue::Bool(true)) => Some(Default::default()),
         Some(value) => {
@@ -300,7 +300,7 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
     } else {
         BootSection::default()
     };
-    let localization = data.remove("localization").map(|value| {
+    let localization = data.shift_remove("localization").map(|value| {
         let settings: LocalizationSettings = hiraku_script::hson::from_value(value)
             .map_err(|error| invalid_settings_data(path, format!("invalid `localization`: {error}")))?;
         settings.validate().map_err(|error| invalid_settings_data(path, format!("invalid `localization`: {error}")))?;
@@ -308,7 +308,7 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
     }).transpose()?;
     let printer = if let Some(mut printer) = take_data_map(&mut data, "printer", path)? {
         let clear_on_advance = printer
-            .remove("clearOnAdvance")
+            .shift_remove("clearOnAdvance")
             .map(|value| {
                 hiraku_script::hson::from_value::<bool>(value).map_err(|_| {
                     invalid_settings_data(path, "`printer.clearOnAdvance` must be a boolean".into())
@@ -317,7 +317,7 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
             .transpose()?
             .unwrap_or(false);
         let hide_duration_ms = printer
-            .remove("hideDurationMs")
+            .shift_remove("hideDurationMs")
             .map(|value| {
                 hiraku_script::hson::from_value::<u64>(value).map_err(|_| {
                     invalid_settings_data(
@@ -338,7 +338,7 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
     };
 
     let rendering = data
-        .remove("rendering")
+        .shift_remove("rendering")
         .map(|value| {
             hiraku_script::hson::from_value::<RenderingSettings>(value)
                 .map_err(|error| invalid_settings_data(path, format!("invalid `rendering`: {error}")))
@@ -377,7 +377,7 @@ pub(super) fn take_data_string(
     key: &str,
     path: &str,
 ) -> Result<Option<String>, VfsError> {
-    data.remove(key)
+    data.shift_remove(key)
         .map(|value| match value {
             hiraku_script::hson::HsonValue::String(text) => Ok(text),
             _ => Err(invalid_settings_data(path, format!("`{key}` must be a string"))),
@@ -386,7 +386,7 @@ pub(super) fn take_data_string(
 }
 
 fn take_data_map(data: &mut HsonMap, key: &str, path: &str) -> Result<Option<HsonMap>, VfsError> {
-    data.remove(key)
+    data.shift_remove(key)
         .map(|value| match value {
             hiraku_script::hson::HsonValue::Map(map) => Ok(map),
             _ => Err(invalid_settings_data(path, format!("`{key}` must be a map"))),
@@ -413,7 +413,7 @@ pub(crate) fn parse_metadata(source: &str) -> HdpMetadata {
     let Ok(mut data) = hiraku_script::hson::from_str::<HsonMap>(source) else {
         return HdpMetadata::default();
     };
-    let take = |map: &mut HsonMap, key: &str| match map.remove(key) {
+    let take = |map: &mut HsonMap, key: &str| match map.shift_remove(key) {
         Some(hiraku_script::hson::HsonValue::String(value)) => {
             let trimmed = value.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())

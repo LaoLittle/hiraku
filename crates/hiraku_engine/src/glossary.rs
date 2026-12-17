@@ -76,7 +76,7 @@ pub(crate) fn parse_term_catalog(path: &str, source: &str) -> Result<TermCatalog
         message: error.to_string(),
     })?;
     let terms = root
-        .remove("terms")
+        .shift_remove("terms")
         .ok_or_else(|| invalid(path, "missing `terms` list"))?;
     if !root.is_empty() {
         return Err(invalid(
@@ -126,7 +126,7 @@ fn take_string(
     path: &str,
     index: usize,
 ) -> Result<String, GlossaryError> {
-    map.remove(key)
+    map.shift_remove(key)
         .and_then(|value| value.as_str().map(ToOwned::to_owned))
         .ok_or_else(|| {
             invalid(

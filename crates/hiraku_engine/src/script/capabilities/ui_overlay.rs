@@ -356,7 +356,7 @@ mod tests {
     use super::*;
 
     fn arguments() -> Vec<Value> {
-        vec![Value::Map(BTreeMap::from([("name".into(), Value::String("Alice".into()))]))]
+        vec![Value::Map(hiraku_script::IndexMap::from([("name".into(), Value::String("Alice".into()))]))]
     }
     fn mount_builder(context: &mut StoryHostContext) -> u64 {
         context.ui_overlay.insert(PendingUi::Mount {

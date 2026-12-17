@@ -1,9 +1,10 @@
 //! Owning, compact value storage. Slots never escape their owning heap.
 //! Mutable script identity remains ObjectId; value payload nodes have unique
 //! ownership and are reclaimed immediately, including their nested slots.
-use crate::{SharedStrings, SymbolId, Value, nanbox::Slot};
+use crate::{IndexMap, SharedStrings, SymbolId, Value, nanbox::Slot};
 use lasso::{Key, Spur};
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 mod pages;
 #[cfg(test)]
@@ -24,6 +25,11 @@ const MODULE: u16 = 19;
 // Record keys share their UTF-8 payload when a checkpointed map is edited.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct FieldName(Arc<String>);
+impl Hash for FieldName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_str().hash(state);
+    }
+}
 impl std::borrow::Borrow<str> for FieldName {
     fn borrow(&self) -> &str { self.0.as_str() }
 }
@@ -42,7 +48,7 @@ enum Node {
     Typed(SymbolId, Slot),
     Tuple(Arc<Vec<Slot>>),
     List(Arc<Vec<Slot>>),
-    Map(Arc<BTreeMap<FieldName, Slot>>),
+    Map(Arc<IndexMap<FieldName, Slot>>),
     Function {
         module: Option<u32>,
         symbol: SymbolId,
@@ -129,7 +135,7 @@ mod tests {
             Value::Optional(Some(Box::new(Value::UInt(u64::MAX)))),
             Value::Typed {
                 type_id: SymbolId(3),
-                value: Box::new(Value::Map(BTreeMap::from([(
+                value: Box::new(Value::Map(IndexMap::from([(
                     "name".into(),
                     Value::String("bob".into()),
                 )]))),
@@ -199,7 +205,7 @@ mod tests {
     #[test]
     fn field_mutation_releases_only_replaced_payload() {
         let mut heap = ValueHeap::default();
-        let record = heap.pack(Value::Map(BTreeMap::from([
+        let record = heap.pack(Value::Map(IndexMap::from([
             ("left".into(), Value::UInt(u64::MAX)),
             ("right".into(), Value::Int(i64::MIN)),
         ]))).expect("pack admitted value");

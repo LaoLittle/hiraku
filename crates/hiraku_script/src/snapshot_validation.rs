@@ -331,7 +331,7 @@ mod tests {
         assert!(matches!(vm.step(), Err(VmError::FrameShapeMismatch)));
         let mut heap = crate::ObjectHeap::default();
         let mut globals = crate::GlobalFrame::new(program.globals);
-        globals.set_global("result", crate::Value::Map(std::collections::BTreeMap::from([
+        globals.set_global("result", crate::Value::Map(crate::IndexMap::from([
             ("name".into(), crate::Value::String("Alice".into())),
         ])), &mut heap).expect("host global");
         let saved = vm.snapshot();

@@ -596,6 +596,7 @@ fn canonical_type(
             name: id,
             arguments,
             fields,
+            field_order,
         } => T::Struct {
             name: symbols.intern(if global_types.contains(id) {
                 format!("global::{}", name(*id))
@@ -615,6 +616,7 @@ fn canonical_type(
                     )
                 })
                 .collect(),
+            field_order: field_order.clone(),
         },
         T::Callable {
             receiver,

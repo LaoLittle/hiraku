@@ -205,6 +205,7 @@ impl Canonicalizer<'_> {
                 name,
                 arguments,
                 fields,
+                field_order,
             } => T::Struct {
                 name: self.nominal(*name)?,
                 arguments: self.types(arguments)?,
@@ -212,6 +213,7 @@ impl Canonicalizer<'_> {
                     .iter()
                     .map(|(key, value)| Ok((key.clone(), self.ty(value)?)))
                     .collect::<Result<_, ContractError>>()?,
+                field_order: field_order.clone(),
             },
             T::Enum {
                 name,
@@ -335,6 +337,7 @@ pub(crate) fn map_type_symbols_with(
             name,
             arguments,
             fields,
+            field_order,
         } => T::Struct {
             name: map(*name, true),
             arguments: arguments
@@ -345,6 +348,7 @@ pub(crate) fn map_type_symbols_with(
                 .iter()
                 .map(|(key, ty)| (key.clone(), map_type_symbols_with(ty, map)))
                 .collect(),
+            field_order: field_order.clone(),
         },
         T::Enum {
             name,
@@ -467,6 +471,7 @@ mod tests {
             name,
             arguments: vec![],
             fields: BTreeMap::new(),
+            field_order: vec![],
         };
         let signature = |ty| FunctionSignature {
             receiver: None,

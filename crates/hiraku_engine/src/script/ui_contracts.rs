@@ -103,6 +103,7 @@ fn collect_script_type_names(
             name,
             arguments,
             fields,
+            ..
         } => {
             if let Some(name) = symbols.resolve(*name) {
                 out.insert(name.to_owned());

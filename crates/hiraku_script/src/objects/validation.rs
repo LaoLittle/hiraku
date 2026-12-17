@@ -46,13 +46,12 @@ impl ObjectHeap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ObjectId, Value};
-    use std::collections::BTreeMap;
+    use crate::{IndexMap, ObjectId, Value};
 
     #[test]
     fn root_failures_and_mutable_generations_never_reuse_an_inapplicable_proof() {
         let mut heap = ObjectHeap::default();
-        let root = heap.import(Value::Map(BTreeMap::from([("child".into(), Value::Int(7))]))).unwrap();
+        let root = heap.import(Value::Map(IndexMap::from([("child".into(), Value::Int(7))]))).unwrap();
         heap.validate_roots([&root]).unwrap();
         assert_eq!(heap.validate_roots([&Value::Object(ObjectId(99))]), Err(VmError::InvalidObject(ObjectId(99))));
         heap.validate_roots([&root]).unwrap();

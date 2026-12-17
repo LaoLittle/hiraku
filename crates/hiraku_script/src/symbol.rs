@@ -330,7 +330,7 @@ mod tests {
             &manifest.symbols()[0],
             &branch.manifest().symbols()[0]
         ));
-        let expected = crate::hson::HsonValue::Map(std::collections::BTreeMap::from([(
+        let expected = crate::hson::HsonValue::Map(crate::hson::HsonMap::from([(
             "symbols".to_owned(),
             crate::hson::HsonValue::Array(vec![
                 crate::hson::HsonValue::String("Position".to_owned()),

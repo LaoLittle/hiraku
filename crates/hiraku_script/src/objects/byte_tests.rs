@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn aliased_host_export_stops_before_copying_beyond_the_byte_budget() {
     let mut heap = ObjectHeap::default();
-    let record = heap.import(Value::Map(BTreeMap::from([("payload".into(), Value::String("x".repeat(1024 * 1024)))]))).unwrap();
+    let record = heap.import(Value::Map(IndexMap::from([("payload".into(), Value::String("x".repeat(1024 * 1024)))]))).unwrap();
     let aliases = Value::List(vec![record.clone(); 64]);
     assert!(matches!(heap.export(&aliases), Err(crate::VmError::ResourceLimit(_))));
     let Value::Object(id) = record else { panic!("object") };

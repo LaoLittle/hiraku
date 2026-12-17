@@ -255,7 +255,7 @@ fn cold_profile_and_every_write_suspend_the_exact_story_without_replaying_its_pr
         ("flag", Value::Bool(true)),
         (
             "record",
-            Value::Map(BTreeMap::from([("points".into(), Value::Int(8))])),
+            Value::Map(hiraku_script::IndexMap::from([("points".into(), Value::Int(8))])),
         ),
     ])));
     let code = crate::script::project::compile_story_fixture(
@@ -346,7 +346,7 @@ fn cold_profile_and_every_write_suspend_the_exact_story_without_replaying_its_pr
     assert!(!crate::storage::profile::read_bool("flag").unwrap());
     assert_eq!(
         crate::storage::profile::read_object("record", &Default::default()).unwrap(),
-        Some(Value::Map(BTreeMap::from([(
+        Some(Value::Map(hiraku_script::IndexMap::from([(
             "points".into(),
             Value::Int(9)
         )])))

@@ -331,6 +331,7 @@ pub fn lower_hir_to_mir(hir: &HirProgram<'_>) -> Result<MirProgram, Vec<MirLower
         TailMode::Discard,
         Vec::new(),
         &hir.types,
+        &hir.symbols,
         &mut errors,
     );
     let functions = hir
@@ -346,6 +347,7 @@ pub fn lower_hir_to_mir(hir: &HirProgram<'_>) -> Result<MirProgram, Vec<MirLower
                 )),
                 function.parameters.to_vec(),
                 &hir.types,
+                &hir.symbols,
                 &mut errors,
             );
             let mut parameters = function
@@ -413,6 +415,7 @@ impl TailMode {
 
 struct MirBuilder<'types> {
     types: &'types crate::TypeTable,
+    symbols: &'types crate::SymbolManifest,
     blocks: Vec<MirBasicBlock>,
     regions: Vec<MirFunction>,
     current: MirBlockId,
@@ -427,10 +430,12 @@ impl<'types> MirBuilder<'types> {
         tail: TailMode,
         parameters: Vec<crate::HirLocalId>,
         types: &'types crate::TypeTable,
+        symbols: &'types crate::SymbolManifest,
         errors: &mut Vec<MirLoweringError>,
     ) -> MirFunction {
         let mut builder = Self {
             types,
+            symbols,
             blocks: vec![MirBasicBlock {
                 instructions: Vec::new(),
                 terminator: MirTerminator::Unset,
@@ -1041,13 +1046,28 @@ impl<'types> MirBuilder<'types> {
                 Some(dst)
             }
             HirExprKind::Map { type_name, fields } => {
-                let fields = fields
+                let mut fields = fields
                     .iter()
                     .map(|(name, value)| {
                         self.lower_expression(value, errors)
                             .map(|value| (*name, value))
                     })
                     .collect::<Option<Vec<_>>>()?;
+                if let Some(crate::ScriptType::Struct { field_order, .. }) =
+                    self.types.get(expression.ty)
+                    && !field_order.is_empty()
+                {
+                    let mut ordered = Vec::with_capacity(fields.len());
+                    for declared in field_order {
+                        if let Some(position) = fields.iter().position(|(sym, _)| {
+                            self.symbols.resolve(*sym) == Some(declared.as_str())
+                        }) {
+                            ordered.push(fields.remove(position));
+                        }
+                    }
+                    ordered.extend(fields);
+                    fields = ordered;
+                }
                 let dst = self.register();
                 self.push(MirInstruction::MakeMap {
                     dst,
@@ -1137,7 +1157,15 @@ impl<'types> MirBuilder<'types> {
                 } else {
                     TailMode::Statement
                 };
-                let mut region = Self::lower(block, true, tail, Vec::new(), self.types, errors);
+                let mut region = Self::lower(
+                    block,
+                    true,
+                    tail,
+                    Vec::new(),
+                    self.types,
+                    self.symbols,
+                    errors,
+                );
                 region.signature = signature;
                 let region_id = self.regions.len() as u32;
                 self.regions.push(region);
@@ -1159,6 +1187,7 @@ impl<'types> MirBuilder<'types> {
                     TailMode::expression(return_value),
                     parameters.to_vec(),
                     self.types,
+                    self.symbols,
                     errors,
                 );
                 region.signature = self.closure_signature(expression);

@@ -763,7 +763,7 @@ mod tests {
         vm.objects
             .replace(
                 id,
-                Value::Map(std::collections::BTreeMap::from([(
+                Value::Map(crate::IndexMap::from([(
                     "self".into(),
                     reference.clone(),
                 )])),

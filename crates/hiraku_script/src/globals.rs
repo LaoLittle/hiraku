@@ -329,7 +329,7 @@ mod tests {
         let wide = Value::Duration(crate::ScriptDuration::from_nanos(i64::MIN));
         let short = Value::Duration(crate::ScriptDuration::from_nanos(1));
         frame.set_global("score", wide.clone(), &mut heap).unwrap();
-        frame.set_global("player", Value::Map(BTreeMap::from([
+        frame.set_global("player", Value::Map(crate::IndexMap::from([
             ("offset".into(), wide.clone()),
             ("tick".into(), short.clone()),
         ])), &mut heap).unwrap();
@@ -340,7 +340,7 @@ mod tests {
         let (saved, heap): (GlobalFrameSnapshot, ObjectHeap) = crate::bhson::from_slice(&saved).unwrap();
         let frame = GlobalFrame::restore(layout, saved, &heap).unwrap();
         assert_eq!(frame.export_global("score", &heap).unwrap(), Some(wide.clone()));
-        assert_eq!(frame.export_global("player", &heap).unwrap(), Some(Value::Map(BTreeMap::from([
+        assert_eq!(frame.export_global("player", &heap).unwrap(), Some(Value::Map(crate::IndexMap::from([
             ("offset".into(), wide),
             ("tick".into(), short),
         ]))));
@@ -358,8 +358,8 @@ mod tests {
         let initial = frame.revision(&heap);
         frame.set_global("score", Value::Int(1), &mut heap).unwrap();
         assert_ne!(initial, frame.revision(&heap));
-        frame.set_global("player", Value::Map(BTreeMap::from([
-            ("child".into(), Value::Map(BTreeMap::from([("score".into(), Value::Int(1))]))),
+        frame.set_global("player", Value::Map(crate::IndexMap::from([
+            ("child".into(), Value::Map(crate::IndexMap::from([("score".into(), Value::Int(1))]))),
         ])), &mut heap).unwrap();
         let player = frame.slots.get(0).unwrap();
         frame.set_global("alias", player.clone(), &mut heap).unwrap();
@@ -372,8 +372,8 @@ mod tests {
         assert_ne!(before, frame.revision(&heap));
         assert_eq!(frame.slots.get(0), frame.slots.get(1));
         let before = frame.revision(&heap);
-        frame.set_global("player", Value::Map(BTreeMap::from([
-            ("child".into(), Value::Map(BTreeMap::from([("score".into(), Value::Int(3))]))),
+        frame.set_global("player", Value::Map(crate::IndexMap::from([
+            ("child".into(), Value::Map(crate::IndexMap::from([("score".into(), Value::Int(3))]))),
         ])), &mut heap).unwrap();
         assert_ne!(before, frame.revision(&heap));
         assert_eq!(heap.member(id, "child").unwrap(), Value::Object(child));
@@ -395,7 +395,7 @@ mod tests {
         let layout = layout();
         let mut heap = ObjectHeap::default();
         let mut frame = GlobalFrame::new(layout.clone());
-        frame.set_global("player", Value::Map(BTreeMap::from([("score".into(), Value::Int(1))])), &mut heap).unwrap();
+        frame.set_global("player", Value::Map(crate::IndexMap::from([("score".into(), Value::Int(1))])), &mut heap).unwrap();
         let value = frame.slots.get(0).unwrap();
         frame.set_global("alias", value.clone(), &mut heap).unwrap();
         frame.set_read_only_globals(BTreeSet::from(["player".into()]));
@@ -416,7 +416,7 @@ mod tests {
         let mut frame = GlobalFrame::new(layout.clone());
         let root = heap.allocate(Value::Unit).expect("allocate admitted value");
         let Value::Object(id) = root else { panic!("object"); };
-        heap.replace(id, Value::Map(BTreeMap::from([("self".into(), root.clone())]))).unwrap();
+        heap.replace(id, Value::Map(crate::IndexMap::from([("self".into(), root.clone())]))).unwrap();
         frame.set_global("previous_scene", root.clone(), &mut heap).unwrap();
         frame.set_global("retained_score", Value::Int(7), &mut heap).unwrap();
         heap.allocate(Value::Unit).expect("allocate admitted value");
@@ -427,7 +427,7 @@ mod tests {
         assert_eq!(frame.export_global("retained_score", &heap).unwrap(), Some(Value::Int(7)));
         assert_eq!(frame.export_global("previous_scene", &heap), Err(VmError::CyclicHostValue));
         assert_eq!(frame.export_globals(&heap), Err(VmError::CyclicHostValue));
-        assert_eq!(heap.get(id).unwrap(), Value::Map(BTreeMap::from([("self".into(), root)])));
+        assert_eq!(heap.get(id).unwrap(), Value::Map(crate::IndexMap::from([("self".into(), root)])));
     }
 
     #[test]

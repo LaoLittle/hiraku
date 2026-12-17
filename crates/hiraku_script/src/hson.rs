@@ -3,7 +3,7 @@
 //! HSON reuses HKS literal syntax (`.{}` maps, `()` tuples and `.symbol`
 //! symbols), but deliberately excludes calls, variables and control flow.
 
-use std::{collections::BTreeMap, fmt, str};
+use std::{fmt, str};
 
 use serde::{
     Deserialize, Deserializer as _, Serialize,
@@ -19,7 +19,7 @@ use hiraku_errors::{
     Diagnostic, DiagnosticLabel, RenderOptions, SourceId, SourceMap, render_diagnostics,
 };
 
-pub type HsonMap = BTreeMap<String, HsonValue>;
+pub type HsonMap = crate::IndexMap<String, HsonValue>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HsonValue {
@@ -520,11 +520,9 @@ impl<'de> de::Deserializer<'de> for &mut HsonValue {
             HsonValue::Unsigned(v) => visitor.visit_u64(*v),
             HsonValue::Float(v) => visitor.visit_f64(*v),
             HsonValue::String(v) => visitor.visit_string(std::mem::take(v)),
-            HsonValue::Array(v) => {
-                visitor.visit_seq(&mut HsonSeqAccess(std::mem::take(v).into_iter()))
-            }
+            HsonValue::Array(v) => visitor.visit_seq(&mut HsonSeqAccess(v.iter_mut())),
             HsonValue::Map(v) => visitor.visit_map(&mut HsonMapAccess {
-                values: std::mem::take(v).into_iter(),
+                values: v.iter_mut(),
                 value: None,
             }),
         }
@@ -544,11 +542,24 @@ impl<'de> de::Deserializer<'de> for &mut HsonValue {
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         let _depth = deserialization_budget::enter()?;
-        let (variant, mut value) = enum_parts(std::mem::replace(self, HsonValue::Null))?;
-        visitor.visit_enum(HsonEnumAccess {
-            variant,
-            value: value.as_mut(),
-        })
+        match self {
+            HsonValue::String(variant) => visitor.visit_enum(HsonEnumAccess {
+                variant: variant.as_str(),
+                value: None,
+            }),
+            HsonValue::Map(map) if map.len() == 1 => {
+                let (variant, value) = map
+                    .get_index_mut(0)
+                    .ok_or_else(|| HsonError::new("expected an enum value"))?;
+                visitor.visit_enum(HsonEnumAccess {
+                    variant: variant.as_str(),
+                    value: Some(value),
+                })
+            }
+            _ => Err(HsonError::new(
+                "expected an enum string or single-entry map",
+            )),
+        }
     }
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
@@ -655,9 +666,7 @@ impl<'de> de::Deserializer<'de> for &mut HsonValue {
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         let _depth = deserialization_budget::enter()?;
         match self {
-            HsonValue::Array(v) => {
-                visitor.visit_seq(&mut HsonSeqAccess(std::mem::take(v).into_iter()))
-            }
+            HsonValue::Array(v) => visitor.visit_seq(&mut HsonSeqAccess(v.iter_mut())),
             _ => Err(HsonError::new("expected tuple")),
         }
     }
@@ -676,7 +685,7 @@ impl<'de> de::Deserializer<'de> for &mut HsonValue {
         let _depth = deserialization_budget::enter()?;
         match self {
             HsonValue::Map(v) => visitor.visit_map(&mut HsonMapAccess {
-                values: std::mem::take(v).into_iter(),
+                values: v.iter_mut(),
                 value: None,
             }),
             _ => Err(HsonError::new("expected map")),
@@ -698,15 +707,15 @@ impl<'de> de::Deserializer<'de> for &mut HsonValue {
     }
 }
 
-struct HsonSeqAccess(std::vec::IntoIter<HsonValue>);
-impl<'de> SeqAccess<'de> for HsonSeqAccess {
+struct HsonSeqAccess<'a>(std::slice::IterMut<'a, HsonValue>);
+impl<'de> SeqAccess<'de> for HsonSeqAccess<'_> {
     type Error = HsonError;
     fn next_element_seed<T: DeserializeSeed<'de>>(
         &mut self,
         seed: T,
     ) -> Result<Option<T::Value>, Self::Error> {
         match self.0.next() {
-            Some(mut value) => seed.deserialize(&mut value).map(Some),
+            Some(value) => seed.deserialize(value).map(Some),
             None => Ok(None),
         }
     }
@@ -715,11 +724,11 @@ impl<'de> SeqAccess<'de> for HsonSeqAccess {
     }
 }
 
-struct HsonMapAccess {
-    values: std::collections::btree_map::IntoIter<String, HsonValue>,
-    value: Option<HsonValue>,
+struct HsonMapAccess<'a> {
+    values: indexmap::map::IterMut<'a, String, HsonValue>,
+    value: Option<&'a mut HsonValue>,
 }
-impl<'de> MapAccess<'de> for HsonMapAccess {
+impl<'de> MapAccess<'de> for HsonMapAccess<'_> {
     type Error = HsonError;
     fn next_key_seed<K: DeserializeSeed<'de>>(
         &mut self,
@@ -728,7 +737,7 @@ impl<'de> MapAccess<'de> for HsonMapAccess {
         match self.values.next() {
             Some((key, value)) => {
                 self.value = Some(value);
-                seed.deserialize(MapKeyDeserializer(key)).map(Some)
+                seed.deserialize(MapKeyDeserializer(key.as_str())).map(Some)
             }
             None => Ok(None),
         }
@@ -737,31 +746,31 @@ impl<'de> MapAccess<'de> for HsonMapAccess {
         &mut self,
         seed: V,
     ) -> Result<V::Value, Self::Error> {
-        let mut value = self
+        let value = self
             .value
             .take()
             .ok_or_else(|| HsonError::new("map value requested before key"))?;
-        seed.deserialize(&mut value)
+        seed.deserialize(value)
     }
     fn size_hint(&self) -> Option<usize> {
         Some(self.values.len())
     }
 }
 
-struct MapKeyDeserializer(String);
-impl<'de> de::Deserializer<'de> for MapKeyDeserializer {
+struct MapKeyDeserializer<'a>(&'a str);
+impl<'de> de::Deserializer<'de> for MapKeyDeserializer<'_> {
     type Error = HsonError;
     fn deserialize_any<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-        v.visit_string(self.0)
+        v.visit_str(self.0)
     }
     fn deserialize_identifier<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-        v.visit_string(self.0)
+        v.visit_str(self.0)
     }
     fn deserialize_str<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-        v.visit_string(self.0)
+        v.visit_str(self.0)
     }
     fn deserialize_string<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-        v.visit_string(self.0)
+        v.visit_str(self.0)
     }
     fn deserialize_u32<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
         self.0
@@ -785,24 +794,8 @@ impl<'de> de::Deserializer<'de> for MapKeyDeserializer {
 }
 
 struct HsonEnumAccess<'a> {
-    variant: String,
+    variant: &'a str,
     value: Option<&'a mut HsonValue>,
-}
-// Extract enum payload ownership before recursing through borrowed visitors.
-#[inline(never)]
-fn enum_parts(value: HsonValue) -> Result<(String, Option<HsonValue>), HsonError> {
-    match value {
-        HsonValue::String(variant) => Ok((variant, None)),
-        HsonValue::Map(mut map) if map.len() == 1 => {
-            let (variant, value) = map
-                .pop_first()
-                .ok_or_else(|| HsonError::new("expected an enum value"))?;
-            Ok((variant, Some(value)))
-        }
-        _ => Err(HsonError::new(
-            "expected an enum string or single-entry map",
-        )),
-    }
 }
 impl<'de, 'a> EnumAccess<'de> for HsonEnumAccess<'a> {
     type Error = HsonError;

@@ -211,7 +211,7 @@ fn check_child_record_identity(update_from_host: bool) {
     let mut runtime = ExecutionRuntime::restore(bytecode, snapshot).expect("runtime restores");
     assert_ne!(runtime.globals_revision(), before_restore);
     while !runtime.objects.collection_due() {
-        runtime.objects.allocate(Value::Map(BTreeMap::new())).expect("allocate collectible garbage");
+        runtime.objects.allocate(Value::Map(hiraku_script::IndexMap::new())).expect("allocate collectible garbage");
     }
     runtime
         .collect_objects_if_due(&[])
@@ -226,7 +226,7 @@ fn check_child_record_identity(update_from_host: bool) {
     assert_ne!(runtime.globals_revision(), before_child);
     runtime.executions.clear();
     while !runtime.objects.collection_due() {
-        runtime.objects.allocate(Value::Map(BTreeMap::new())).expect("allocate collectible garbage");
+        runtime.objects.allocate(Value::Map(hiraku_script::IndexMap::new())).expect("allocate collectible garbage");
     }
     runtime
         .collect_objects_if_due(&[])

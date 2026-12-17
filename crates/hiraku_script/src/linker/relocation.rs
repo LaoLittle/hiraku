@@ -14,6 +14,7 @@ pub(super) fn relocate_execution_symbols(
                 name,
                 arguments,
                 fields,
+                ..
             } => {
                 ids.insert(*name);
                 for ty in arguments.iter().chain(fields.values()) {

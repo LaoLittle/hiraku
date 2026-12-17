@@ -553,6 +553,7 @@ impl BuiltinManifest {
                     name,
                     arguments,
                     fields,
+                    ..
                 } => {
                     schemas.insert(*name, ty.clone());
                     for ty in arguments.iter().chain(fields.values()) {
@@ -1291,7 +1292,7 @@ pub enum Value {
     Task(u64),
     Tuple(Vec<Value>),
     List(Vec<Value>),
-    Map(BTreeMap<String, Value>),
+    Map(crate::IndexMap<String, Value>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

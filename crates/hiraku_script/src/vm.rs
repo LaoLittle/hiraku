@@ -824,15 +824,20 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
             }
             _ => Err(mismatch()),
         },
-        ScriptType::Struct { name, fields, .. } => match value {
+        ScriptType::Struct {
+            name,
+            fields,
+            field_order,
+            ..
+        } => match value {
             Value::Typed { type_id, value } if type_id == name => match value.as_ref() {
-                Value::Map(values) => fields
-                    .iter()
+                Value::Map(values) => ScriptType::ordered_struct_fields(fields, field_order)
+                    .into_iter()
                     .map(|(field, ty)| {
                         let value = values.get(field).ok_or_else(mismatch)?;
-                        Ok((field.clone(), cast_value(value, ty)?))
+                        Ok((field.to_owned(), cast_value(value, ty)?))
                     })
-                    .collect::<Result<BTreeMap<_, _>, _>>()
+                    .collect::<Result<crate::IndexMap<_, _>, _>>()
                     .map(|value| Value::Typed {
                         type_id: *name,
                         value: Box::new(Value::Map(value)),
@@ -880,14 +885,20 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
             _ => Err(mismatch()),
         },
         ScriptType::Record(fields) => match value {
-            Value::Map(values) => fields
-                .iter()
-                .map(|(name, ty)| {
-                    let value = values.get(name).ok_or_else(mismatch)?;
-                    Ok((name.clone(), cast_value(value, ty)?))
-                })
-                .collect::<Result<BTreeMap<_, _>, _>>()
-                .map(Value::Map),
+            Value::Map(values) => {
+                if !fields.keys().all(|name| values.contains_key(name)) {
+                    return Err(mismatch());
+                }
+                values
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        fields
+                            .get(name)
+                            .map(|ty| Ok((name.clone(), cast_value(value, ty)?)))
+                    })
+                    .collect::<Result<crate::IndexMap<_, _>, _>>()
+                    .map(Value::Map)
+            }
             _ => Err(mismatch()),
         },
         ScriptType::PartialRecord(fields) => match value {
@@ -897,7 +908,7 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
                     let ty = fields.get(name).ok_or_else(mismatch)?;
                     Ok((name.clone(), cast_value(value, ty)?))
                 })
-                .collect::<Result<BTreeMap<_, _>, _>>()
+                .collect::<Result<crate::IndexMap<_, _>, _>>()
                 .map(Value::Map),
             _ => Err(mismatch()),
         },
@@ -905,7 +916,7 @@ fn cast_value(value: &Value, target: &crate::ScriptType) -> Result<Value, VmErro
             Value::Map(values) => values
                 .iter()
                 .map(|(name, value)| Ok((name.clone(), cast_value(value, element)?)))
-                .collect::<Result<BTreeMap<_, _>, _>>()
+                .collect::<Result<crate::IndexMap<_, _>, _>>()
                 .map(Value::Map),
             _ => Err(mismatch()),
         },
@@ -935,7 +946,7 @@ fn default_value(target: &crate::ScriptType) -> Result<Value, VmError> {
             }),
             ScriptType::Optional(_) => Value::Optional(None),
             ScriptType::List(_) => Value::List(Vec::new()),
-            ScriptType::Map(_, _) => Value::Map(BTreeMap::new()),
+            ScriptType::Map(_, _) => Value::Map(crate::IndexMap::new()),
             ScriptType::TupleOf(types) => Value::Tuple(
                 types
                     .iter()
@@ -946,15 +957,20 @@ fn default_value(target: &crate::ScriptType) -> Result<Value, VmError> {
                 fields
                     .iter()
                     .map(|(name, ty)| Ok((name.clone(), build(ty, depth + 1)?)))
-                    .collect::<Result<BTreeMap<_, _>, _>>()?,
+                    .collect::<Result<crate::IndexMap<_, _>, _>>()?,
             ),
-            ScriptType::Struct { name, fields, .. } => Value::Typed {
+            ScriptType::Struct {
+                name,
+                fields,
+                field_order,
+                ..
+            } => Value::Typed {
                 type_id: *name,
                 value: Box::new(Value::Map(
-                    fields
-                        .iter()
-                        .map(|(field, ty)| Ok((field.clone(), build(ty, depth + 1)?)))
-                        .collect::<Result<BTreeMap<_, _>, _>>()?,
+                    ScriptType::ordered_struct_fields(fields, field_order)
+                        .into_iter()
+                        .map(|(field, ty)| Ok((field.to_owned(), build(ty, depth + 1)?)))
+                        .collect::<Result<crate::IndexMap<_, _>, _>>()?,
                 )),
             },
             _ => return Err(VmError::TypeMismatch("type does not implement Default")),
@@ -1040,33 +1056,44 @@ fn deserialize_value(
             _ => Err(mismatch()),
         },
         ScriptType::Record(fields) => match value {
-            Value::Map(values) => fields
-                .iter()
-                .map(|(name, ty)| {
-                    let field = values.get(name).ok_or_else(mismatch)?;
-                    Ok((name.clone(), deserialize_value(field, ty, depth + 1)?))
-                })
-                .collect::<Result<BTreeMap<_, _>, _>>()
-                .map(Value::Map),
+            Value::Map(values) => {
+                if !fields.keys().all(|name| values.contains_key(name)) {
+                    return Err(mismatch());
+                }
+                values
+                    .iter()
+                    .filter_map(|(name, field)| {
+                        fields
+                            .get(name)
+                            .map(|ty| Ok((name.clone(), deserialize_value(field, ty, depth + 1)?)))
+                    })
+                    .collect::<Result<crate::IndexMap<_, _>, _>>()
+                    .map(Value::Map)
+            }
             _ => Err(mismatch()),
         },
         ScriptType::Map(key, element) if key.as_ref() == &ScriptType::String => match value {
             Value::Map(values) => values
                 .iter()
                 .map(|(name, v)| Ok((name.clone(), deserialize_value(v, element, depth + 1)?)))
-                .collect::<Result<BTreeMap<_, _>, _>>()
+                .collect::<Result<crate::IndexMap<_, _>, _>>()
                 .map(Value::Map),
             _ => Err(mismatch()),
         },
-        ScriptType::Struct { name, fields, .. } => match value {
+        ScriptType::Struct {
+            name,
+            fields,
+            field_order,
+            ..
+        } => match value {
             Value::Typed { type_id, value } if type_id == name => match value.as_ref() {
-                Value::Map(values) => fields
-                    .iter()
+                Value::Map(values) => ScriptType::ordered_struct_fields(fields, field_order)
+                    .into_iter()
                     .map(|(field, ty)| {
                         let v = values.get(field).ok_or_else(mismatch)?;
-                        Ok((field.clone(), deserialize_value(v, ty, depth + 1)?))
+                        Ok((field.to_owned(), deserialize_value(v, ty, depth + 1)?))
                     })
-                    .collect::<Result<BTreeMap<_, _>, _>>()
+                    .collect::<Result<crate::IndexMap<_, _>, _>>()
                     .map(|map| Value::Typed {
                         type_id: *name,
                         value: Box::new(Value::Map(map)),

@@ -17,7 +17,7 @@ use std::{path::PathBuf, sync::Arc};
 #[test]
 fn stored_values_reject_lossy_nested_data_and_only_exclude_top_level_globals() {
     use hiraku_script::Value;
-    let plain = Value::Map(BTreeMap::from([(
+    let plain = Value::Map(hiraku_script::IndexMap::from([(
         "items".into(),
         Value::List(vec![
             Value::Int(1),
@@ -39,7 +39,7 @@ fn stored_values_reject_lossy_nested_data_and_only_exclude_top_level_globals() {
         Value::Handle { type_id: 1, id: 2 },
         Value::Typed {
             type_id: hiraku_script::symbol::SymbolId(0),
-            value: Box::new(Value::Map(BTreeMap::from([(
+            value: Box::new(Value::Map(hiraku_script::IndexMap::from([(
                 "field".into(),
                 Value::Int(1),
             )]))),
@@ -55,7 +55,7 @@ fn stored_values_reject_lossy_nested_data_and_only_exclude_top_level_globals() {
         assert!(stored.contains_key("plain"));
         for nested in [
             Value::List(vec![Value::Int(1), unsupported.clone(), Value::Int(3)]),
-            Value::Map(BTreeMap::from([(
+            Value::Map(hiraku_script::IndexMap::from([(
                 "unsupported".into(),
                 unsupported.clone(),
             )])),
@@ -241,7 +241,7 @@ fn mounted_restore_seeds_before_teardown_but_never_duplicates_an_active_initial_
                 crate::state::MountedUiOverlay {
                     component: "ui/notice.hks".into(),
                     arguments: vec![
-                        UiPayload::plain(&hiraku_script::Value::Map(BTreeMap::new())).unwrap(),
+                        UiPayload::plain(&hiraku_script::Value::Map(hiraku_script::IndexMap::new())).unwrap(),
                     ],
                 },
             )]),

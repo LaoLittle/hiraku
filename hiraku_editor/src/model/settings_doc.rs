@@ -318,7 +318,7 @@ impl ProjectSettingsDocument {
         let name = take_opt_string(&mut data, "name")?;
         let id = take_opt_string(&mut data, "id")?;
         let icon = take_opt_string(&mut data, "icon")?;
-        let canvas_size = parse_canvas_size(data.remove("canvasSize"))?;
+        let canvas_size = parse_canvas_size(data.shift_remove("canvasSize"))?;
         let startup = take_opt_string(&mut data, "startup")?;
 
         let textures_dir = take_opt_string(&mut data, "texturesDir")?;
@@ -330,7 +330,7 @@ impl ProjectSettingsDocument {
         let movies_dir = take_opt_string(&mut data, "moviesDir")?;
         let res_root = take_opt_string(&mut data, "resRoot")?;
 
-        let fonts_path = match data.remove("fonts") {
+        let fonts_path = match data.shift_remove("fonts") {
             None => None,
             Some(HsonValue::Map(mut f)) => {
                 let path = take_opt_string(&mut f, "path")?;
@@ -343,7 +343,7 @@ impl ProjectSettingsDocument {
             Some(_) => return Err("`fonts` must be a map".to_string()),
         };
 
-        let boot_startup = match data.remove("boot") {
+        let boot_startup = match data.shift_remove("boot") {
             None => None,
             Some(HsonValue::Map(mut b)) => {
                 let s = take_opt_string(&mut b, "startup")?;
@@ -357,15 +357,15 @@ impl ProjectSettingsDocument {
         };
 
         let keyboard_focus = take_opt_bool(&mut data, "keyboardFocus")?.unwrap_or(false);
-        let gamepad_navigation = parse_gamepad_navigation(data.remove("gamepadNavigation"))?;
-        let printer = parse_printer(data.remove("printer"))?;
-        let rendering = match data.remove("rendering") {
+        let gamepad_navigation = parse_gamepad_navigation(data.shift_remove("gamepadNavigation"))?;
+        let printer = parse_printer(data.shift_remove("printer"))?;
+        let rendering = match data.shift_remove("rendering") {
             None => hiraku_engine::RenderingSettings::default(),
             Some(val) => hson::from_value::<hiraku_engine::RenderingSettings>(val)
                 .map_err(|e| format!("Invalid `rendering`: {e}"))?,
         };
-        let localization = parse_localization(data.remove("localization"))?;
-        let user_preferences = match data.remove("userPreferences") {
+        let localization = parse_localization(data.shift_remove("localization"))?;
+        let user_preferences = match data.shift_remove("userPreferences") {
             None => UserPreferencesDoc::default(),
             Some(HsonValue::Map(map)) => parse_user_preferences(map)?,
             Some(_) => return Err("`userPreferences` must be a map".to_string()),
@@ -606,7 +606,7 @@ impl ProjectSettingsDocument {
 // ---------------------------------------------------------------------------
 
 fn take_opt_string(map: &mut HsonMap, key: &str) -> Result<Option<String>, String> {
-    match map.remove(key) {
+    match map.shift_remove(key) {
         None | Some(HsonValue::Null) => Ok(None),
         Some(HsonValue::String(s)) => Ok(Some(s)),
         Some(_) => Err(format!("`{key}` must be a string")),
@@ -614,7 +614,7 @@ fn take_opt_string(map: &mut HsonMap, key: &str) -> Result<Option<String>, Strin
 }
 
 fn take_opt_bool(map: &mut HsonMap, key: &str) -> Result<Option<bool>, String> {
-    match map.remove(key) {
+    match map.shift_remove(key) {
         None | Some(HsonValue::Null) => Ok(None),
         Some(HsonValue::Bool(b)) => Ok(Some(b)),
         Some(_) => Err(format!("`{key}` must be a boolean")),
@@ -622,7 +622,7 @@ fn take_opt_bool(map: &mut HsonMap, key: &str) -> Result<Option<bool>, String> {
 }
 
 fn take_opt_f32(map: &mut HsonMap, key: &str) -> Result<Option<f32>, String> {
-    match map.remove(key) {
+    match map.shift_remove(key) {
         None | Some(HsonValue::Null) => Ok(None),
         Some(v) => v
             .as_f64()
@@ -632,7 +632,7 @@ fn take_opt_f32(map: &mut HsonMap, key: &str) -> Result<Option<f32>, String> {
 }
 
 fn take_opt_u32(map: &mut HsonMap, key: &str) -> Result<Option<u32>, String> {
-    match map.remove(key) {
+    match map.shift_remove(key) {
         None | Some(HsonValue::Null) => Ok(None),
         Some(v) => v
             .as_u64()
@@ -643,7 +643,7 @@ fn take_opt_u32(map: &mut HsonMap, key: &str) -> Result<Option<u32>, String> {
 }
 
 fn take_opt_u64(map: &mut HsonMap, key: &str) -> Result<Option<u64>, String> {
-    match map.remove(key) {
+    match map.shift_remove(key) {
         None | Some(HsonValue::Null) => Ok(None),
         Some(v) => v
             .as_u64()
@@ -737,7 +737,7 @@ fn parse_localization(value: Option<HsonValue>) -> Result<Option<LocalizationDoc
     let original = take_opt_string(&mut m, "original")?
         .ok_or_else(|| "`localization.original` is required".to_string())?;
     let languages_val = m
-        .remove("languages")
+        .shift_remove("languages")
         .ok_or_else(|| "`localization.languages` is required".to_string())?;
     let HsonValue::Array(items) = languages_val else {
         return Err("`localization.languages` must be an array".to_string());
@@ -812,7 +812,7 @@ fn parse_user_preferences(mut m: HsonMap) -> Result<UserPreferencesDoc, String> 
     let guide_muted = take_opt_bool(&mut m, "guideMuted")?;
 
     let mut character_voice_volumes = BTreeMap::new();
-    if let Some(val) = m.remove("characterVoiceVolumes") {
+    if let Some(val) = m.shift_remove("characterVoiceVolumes") {
         let HsonValue::Map(cm) = val else {
             return Err("`userPreferences.characterVoiceVolumes` must be a map".to_string());
         };
@@ -825,7 +825,7 @@ fn parse_user_preferences(mut m: HsonMap) -> Result<UserPreferencesDoc, String> 
     }
 
     let mut character_voice_muted = BTreeMap::new();
-    if let Some(val) = m.remove("characterVoiceMuted") {
+    if let Some(val) = m.shift_remove("characterVoiceMuted") {
         let HsonValue::Map(cm) = val else {
             return Err("`userPreferences.characterVoiceMuted` must be a map".to_string());
         };
@@ -847,7 +847,7 @@ fn parse_user_preferences(mut m: HsonMap) -> Result<UserPreferencesDoc, String> 
     let text_interval = take_opt_f32(&mut m, "textInterval")?;
     let auto_delay = take_opt_f32(&mut m, "autoDelay")?;
 
-    let reading = match m.remove("reading") {
+    let reading = match m.shift_remove("reading") {
         None | Some(HsonValue::Null) => ReadingPreferencesDoc::default(),
         Some(HsonValue::Map(rm)) => parse_reading_preferences(rm)?,
         Some(_) => return Err("`userPreferences.reading` must be a map".to_string()),

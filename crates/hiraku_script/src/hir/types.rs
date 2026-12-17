@@ -47,6 +47,7 @@ pub enum ScriptType {
         name: SymbolId,
         arguments: Vec<ScriptType>,
         fields: BTreeMap<String, ScriptType>,
+        field_order: Vec<String>,
     },
     Union(Vec<ScriptType>),
     /// `Optional<T>`. The source spelling `T?` is sugar for this type.
@@ -61,6 +62,31 @@ pub enum ScriptType {
 }
 
 impl ScriptType {
+    /// Yield a struct's fields in declared order, falling back to `fields`
+    /// iteration order for any fields not listed in `field_order`.
+    pub fn ordered_struct_fields<'a>(
+        fields: &'a BTreeMap<String, ScriptType>,
+        field_order: &'a [String],
+    ) -> Vec<(&'a str, &'a ScriptType)> {
+        let mut ordered = Vec::with_capacity(fields.len());
+        let mut seen = std::collections::HashSet::with_capacity(fields.len());
+        for name in field_order {
+            if let Some((key, ty)) = fields.get_key_value(name)
+                && seen.insert(key.as_str())
+            {
+                ordered.push((key.as_str(), ty));
+            }
+        }
+        if ordered.len() < fields.len() {
+            for (key, ty) in fields {
+                if seen.insert(key.as_str()) {
+                    ordered.push((key.as_str(), ty));
+                }
+            }
+        }
+        ordered
+    }
+
     pub(crate) fn has_type_parameters(&self) -> bool {
         use ScriptType::*;
         match self {
@@ -276,7 +302,7 @@ mod tests {
 
     #[test]
     fn serialization_preserves_the_types_only_shape() {
-        use crate::hson::{self, HsonValue};
+        use crate::hson::{self, HsonMap, HsonValue};
 
         let mut types = TypeTable::default();
         types.intern(ScriptType::String);
@@ -284,11 +310,11 @@ mod tests {
         types.intern(ScriptType::Bool);
         assert_eq!(
             hson::to_value(&types).unwrap(),
-            HsonValue::Map(BTreeMap::from([(
+            HsonValue::Map(HsonMap::from([(
                 "types".to_owned(),
                 HsonValue::Array(vec![
                     HsonValue::String("String".to_owned()),
-                    HsonValue::Map(BTreeMap::from([(
+                    HsonValue::Map(HsonMap::from([(
                         "List".to_owned(),
                         HsonValue::String("Int".to_owned()),
                     )])),
@@ -300,9 +326,9 @@ mod tests {
 
     #[test]
     fn deserialized_duplicates_keep_the_first_id() {
-        use crate::hson::{self, HsonValue};
+        use crate::hson::{self, HsonMap, HsonValue};
 
-        let serialized = HsonValue::Map(BTreeMap::from([(
+        let serialized = HsonValue::Map(HsonMap::from([(
             "types".to_owned(),
             HsonValue::Array(vec![
                 HsonValue::String("String".to_owned()),

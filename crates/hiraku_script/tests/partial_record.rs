@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use hiraku_script::{
-    BuiltinManifest, FunctionSignature, LinkedVm, LinkedVmEvent, NativeEffect, ScriptSource,
+    BuiltinManifest, FunctionSignature, IndexMap, LinkedVm, LinkedVmEvent, NativeEffect, ScriptSource,
     ScriptType as T, SymbolInterner, Value, compile_project,
     contract::FunctionContract,
     native::{FromHksValue, HksScriptType, IntoHksValue, NativeError, NativeRegistry},
@@ -19,7 +19,7 @@ fn patch_type() -> T {
     ]))
 }
 
-struct Patch(BTreeMap<String, Value>);
+struct Patch(IndexMap<String, Value>);
 
 impl HksScriptType for Patch {
     fn hks_script_type<C>(_: &mut NativeRegistry<C>) -> T { patch_type() }
@@ -40,7 +40,7 @@ impl IntoHksValue for Patch {
 
 #[derive(Default)]
 struct Observed {
-    patches: Vec<BTreeMap<String, Value>>,
+    patches: Vec<IndexMap<String, Value>>,
     flags: Vec<Option<bool>>,
 }
 
@@ -89,15 +89,15 @@ fn typed_native_observes_only_supplied_keys_and_bare_values() {
         take(.{enabled: true, permissions: .{}, fastForward: false, auto: false})
     "#, &registry);
     assert_eq!(output.patches, [
-        BTreeMap::from([("enabled".into(), Value::Bool(false))]),
-        BTreeMap::from([
-            ("permissions".into(), Value::Map(BTreeMap::from([("advance".into(), Value::Bool(false))]))),
+        IndexMap::from([("enabled".into(), Value::Bool(false))]),
+        IndexMap::from([
+            ("permissions".into(), Value::Map(IndexMap::from([("advance".into(), Value::Bool(false))]))),
             ("auto".into(), Value::Bool(true)),
         ]),
-        BTreeMap::new(),
-        BTreeMap::from([
+        IndexMap::new(),
+        IndexMap::from([
             ("enabled".into(), Value::Bool(true)),
-            ("permissions".into(), Value::Map(BTreeMap::new())),
+            ("permissions".into(), Value::Map(IndexMap::new())),
             ("fastForward".into(), Value::Bool(false)),
             ("auto".into(), Value::Bool(false)),
         ]),
@@ -134,12 +134,12 @@ fn ordinary_nullable_record_omission_still_reads_none() {
 #[test]
 fn partial_record_results_preserve_absence_and_do_not_claim_required_fields() {
     let mut registry = registry();
-    registry.register_fn("empty", NativeEffect::Pure, |_: &mut Observed| Ok(Patch(BTreeMap::new()))).unwrap();
+    registry.register_fn("empty", NativeEffect::Pure, |_: &mut Observed| Ok(Patch(IndexMap::new()))).unwrap();
     registry.register_fn("full", NativeEffect::Pure, |_: &mut Observed| {
-        Ok(Patch(BTreeMap::from([("enabled".into(), Value::Bool(false))])))
+        Ok(Patch(IndexMap::from([("enabled".into(), Value::Bool(false))])))
     }).unwrap();
     let output = run("let patch = empty(); take(patch); remember(patch.enabled); remember(full().enabled)", &registry);
-    assert_eq!(output.patches, [BTreeMap::new()]);
+    assert_eq!(output.patches, [IndexMap::new()]);
     assert_eq!(output.flags, [None, Some(false)]);
     for text in [
         "fn required(input: .{enabled: Bool}) {} required(empty())",
@@ -207,13 +207,13 @@ fn portable_contracts_and_linked_helpers_retain_presence_and_nominal_schemas() {
     assert!(completed, "linked helper completed");
     assert_eq!(output.patches.len(), 2);
     assert_eq!(output.patches[0].keys().map(String::as_str).collect::<Vec<_>>(), ["enabled", "mode"]);
-    assert_eq!(output.patches[1], BTreeMap::from([
-        ("permissions".into(), Value::Map(BTreeMap::from([("advance".into(), Value::Bool(true))]))),
+    assert_eq!(output.patches[1], IndexMap::from([
+        ("permissions".into(), Value::Map(IndexMap::from([("advance".into(), Value::Bool(true))]))),
     ]));
     for invalid in [
-        Value::Map(BTreeMap::from([("enabled".into(), Value::Null)])),
-        Value::Map(BTreeMap::from([("extra".into(), Value::Bool(true))])),
-        Value::Map(BTreeMap::from([("enabled".into(), Value::Int(1))])),
+        Value::Map(IndexMap::from([("enabled".into(), Value::Null)])),
+        Value::Map(IndexMap::from([("extra".into(), Value::Bool(true))])),
+        Value::Map(IndexMap::from([("enabled".into(), Value::Int(1))])),
     ] {
         assert!(!hiraku_script::vm::exported_value_matches(&invalid, &imported.parameters[0]).unwrap());
     }

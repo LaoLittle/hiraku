@@ -224,7 +224,7 @@ mod tests {
         let mut story = StoryRuntime::restore(code, story.snapshot().unwrap()).unwrap();
         let mut wire = bhson::parse(&bhson::to_vec(&crate::state::SceneSnapshot::default()).unwrap()).unwrap();
         let hiraku_script::hson::HsonValue::Map(fields) = &mut wire else { panic!("scene fields") };
-        fields.remove("story_loops");
+        fields.shift_remove("story_loops");
         let scene = bhson::from_slice(&bhson::encode(&wire).unwrap()).unwrap();
         let mut world = World::new();
         world.init_resource::<AnimationState>();

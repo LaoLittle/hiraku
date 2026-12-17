@@ -4471,6 +4471,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             name,
             arguments,
             fields: expected_fields,
+            field_order,
         }) = expected
             && let ExprKind::StructLiteral(fields) = &expression.kind
         {
@@ -4494,6 +4495,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 name: *name,
                 arguments: arguments.clone(),
                 fields: expected_fields.clone(),
+                field_order: field_order.clone(),
             };
             return self.alloc_expression(
                 HirExprKind::Map {
@@ -6332,10 +6334,22 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 ScriptType::Record(fields) => fields,
                 other => return Some(other),
             };
+            let field_order = match &ty.kind {
+                TypeExprKind::Record(ast_fields) => {
+                    let mut seen = std::collections::HashSet::with_capacity(ast_fields.len());
+                    ast_fields
+                        .iter()
+                        .filter(|field| seen.insert(field.name.as_str()))
+                        .map(|field| field.name.clone())
+                        .collect()
+                }
+                _ => fields.keys().cloned().collect(),
+            };
             return Some(ScriptType::Struct {
                 name: self.nominal_symbol(name),
                 arguments: arguments.to_vec(),
                 fields,
+                field_order,
             });
         }
         if let Some(manifest) = self.manifest
@@ -6947,6 +6961,7 @@ fn substitute_admitted_type(
             name,
             arguments,
             fields,
+            field_order,
         } => ScriptType::Struct {
             name: *name,
             arguments: arguments
@@ -6957,6 +6972,7 @@ fn substitute_admitted_type(
                 .iter()
                 .map(|(name, ty)| (name.clone(), substitute_admitted_type(ty, substitutions)))
                 .collect(),
+            field_order: field_order.clone(),
         },
         ScriptType::Union(types) => ScriptType::Union(
             types

@@ -1096,7 +1096,7 @@ mod batch_tests {
         runtime.replay = Some(journal);
         record_replay_response(
             &mut runtime,
-            &ScriptResponse::UiResult(crate::script::ui::UiPayload::plain(&hiraku_script::Value::Map(BTreeMap::from([
+            &ScriptResponse::UiResult(crate::script::ui::UiPayload::plain(&hiraku_script::Value::Map(hiraku_script::IndexMap::from([
                 ("value".into(), hiraku_script::Value::Int(1)),
                 ("absent".into(), hiraku_script::Value::Unit),
             ]))).unwrap()),

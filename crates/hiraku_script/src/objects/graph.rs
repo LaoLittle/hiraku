@@ -21,12 +21,12 @@ impl ValueWork {
 
 pub(crate) const STRING_OVERHEAD: usize = std::mem::size_of::<String>() + 2 * std::mem::size_of::<usize>();
 
-// BTreeMap nodes reserve spare key/value capacity. Four slots per entry plus
-// one small root node conservatively covers sparse and dense maps alike.
+// Map nodes reserve spare key/value capacity. Four slots per entry plus
+// one small root table conservatively covers sparse and dense maps alike.
 pub(crate) fn map_metadata_bytes(entries: usize, entry_size: usize) -> usize {
     if entries == 0 { return 0; }
     entries.saturating_mul(4).max(11).saturating_mul(entry_size.saturating_add(2 * std::mem::size_of::<usize>()))
-        .saturating_add(std::mem::size_of::<BTreeMap<String, Value>>() + 2 * std::mem::size_of::<usize>())
+        .saturating_add(std::mem::size_of::<crate::IndexMap<String, Value>>() + 2 * std::mem::size_of::<usize>())
 }
 
 pub(crate) fn packed_map_bytes(entries: usize) -> usize {

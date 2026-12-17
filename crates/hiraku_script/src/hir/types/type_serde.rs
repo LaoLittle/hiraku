@@ -180,7 +180,8 @@ impl Serialize for ScriptType {
                 name,
                 arguments,
                 fields,
-            } => serialize_struct(serializer, name, arguments, fields),
+                field_order,
+            } => serialize_struct(serializer, name, arguments, fields, field_order),
             Self::Union(value) => serialize_union(serializer, value),
             Self::Optional(value) => serialize_optional(serializer, value),
             Self::Tuple => serialize_unit(serializer, 25, "Tuple"),
@@ -306,17 +307,41 @@ fn serialize_enum<S: Serializer>(
     variant.end()
 }
 
+struct OrderedStructFields<'a> {
+    fields: &'a BTreeMap<String, ScriptType>,
+    field_order: &'a [String],
+}
+
+impl Serialize for OrderedStructFields<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let ordered = ScriptType::ordered_struct_fields(self.fields, self.field_order);
+        let mut map = serializer.serialize_map(Some(ordered.len()))?;
+        for (name, ty) in ordered {
+            map.serialize_entry(name, ty)?;
+        }
+        map.end()
+    }
+}
+
 #[inline(never)]
 fn serialize_struct<S: Serializer>(
     serializer: S,
     name: &SymbolId,
     arguments: &Vec<ScriptType>,
     fields: &BTreeMap<String, ScriptType>,
+    field_order: &[String],
 ) -> Result<S::Ok, S::Error> {
     let mut variant = serializer.serialize_struct_variant("ScriptType", 22, "Struct", 3)?;
     variant.serialize_field("name", name)?;
     variant.serialize_field("arguments", arguments)?;
-    variant.serialize_field("fields", fields)?;
+    variant.serialize_field(
+        "fields",
+        &OrderedStructFields {
+            fields,
+            field_order,
+        },
+    )?;
     variant.end()
 }
 
@@ -580,13 +605,36 @@ struct_deserializers! {
         parameters: Vec<ScriptType>,
         result: Box<ScriptType>,
     }
-    deserialize_struct => Struct {
-        name: SymbolId,
-        #[serde(deserialize_with = "deserialize_types")]
-        arguments: Vec<ScriptType>,
-        #[serde(deserialize_with = "deserialize_fields")]
-        fields: BTreeMap<String, ScriptType>,
+}
+
+#[inline(never)]
+fn deserialize_struct<'de, A: de::VariantAccess<'de>>(
+    access: A,
+) -> Result<ScriptType, A::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename = "ScriptType")]
+    enum Payload {
+        Struct {
+            name: SymbolId,
+            #[serde(deserialize_with = "deserialize_types")]
+            arguments: Vec<ScriptType>,
+            #[serde(deserialize_with = "deserialize_ordered_fields")]
+            fields: (BTreeMap<String, ScriptType>, Vec<String>),
+        },
     }
+    let Payload::Struct {
+        name,
+        arguments,
+        fields: (fields, field_order),
+    } = Payload::deserialize(de::value::EnumAccessDeserializer::new(PayloadAccess(
+        access, "Struct",
+    )))?;
+    Ok(ScriptType::Struct {
+        name,
+        arguments,
+        fields,
+        field_order,
+    })
 }
 
 #[derive(Deserialize)]
@@ -912,6 +960,7 @@ fn deserialize_types<'de, D: Deserializer<'de>>(
     VectorSeed(TypeSeed).deserialize(deserializer)
 }
 
+#[cfg(test)]
 fn deserialize_fields<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, ScriptType>, D::Error> {
@@ -920,6 +969,36 @@ fn deserialize_fields<'de, D: Deserializer<'de>>(
         entry_cost: 0,
     }
     .deserialize(deserializer)
+}
+
+fn deserialize_ordered_fields<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(BTreeMap<String, ScriptType>, Vec<String>), D::Error> {
+    struct OrderedFieldsVisitor;
+    impl<'de> Visitor<'de> for OrderedFieldsVisitor {
+        type Value = (BTreeMap<String, ScriptType>, Vec<String>);
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map of struct fields")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+            prepare_map::<ScriptType, A::Error>(access.size_hint())?;
+            let mut fields = BTreeMap::new();
+            let mut order = Vec::new();
+            let mut map_bytes = 0usize;
+            while let Some(key) =
+                next_map_key::<ScriptType, _>(&mut access, fields.len(), &mut map_bytes, 0)?
+            {
+                let value = access.next_value_seed(TypeSeed)?;
+                if fields.insert(key.clone(), value).is_none() {
+                    order.push(key);
+                }
+            }
+            Ok((fields, order))
+        }
+    }
+    deserializer.deserialize_map(OrderedFieldsVisitor)
 }
 
 pub(super) fn deserialize_table_types<'de, D: Deserializer<'de>>(
@@ -943,13 +1022,13 @@ mod tests {
     use super::*;
     use crate::{
         bhson,
-        hson::{self, HsonValue},
+        hson::{self, HsonMap, HsonValue},
     };
 
     fn nested_wire(depth: usize) -> HsonValue {
         let mut value = HsonValue::String("Int".to_owned());
         for _ in 0..depth {
-            value = HsonValue::Map(BTreeMap::from([("List".to_owned(), value)]));
+            value = HsonValue::Map(HsonMap::from([("List".to_owned(), value)]));
         }
         value
     }
@@ -967,7 +1046,7 @@ mod tests {
         assert!(bhson::to_vec(&ScriptType::Int).is_ok());
         let invalid = bhson::encode(&nested_wire(MAX_SYNTAX_DEPTH + 1)).unwrap();
         assert!(bhson::from_slice::<ScriptType>(&invalid).is_err());
-        let table_wire = HsonValue::Map(BTreeMap::from([(
+        let table_wire = HsonValue::Map(HsonMap::from([(
             "types".to_owned(),
             HsonValue::Array(vec![nested_wire(MAX_SYNTAX_DEPTH + 1)]),
         )]));
@@ -982,16 +1061,16 @@ mod tests {
     #[test]
     fn binary_type_table_shares_work_across_roots() {
         let record = || {
-            HsonValue::Map(BTreeMap::from([(
+            HsonValue::Map(HsonMap::from([(
                 "Record".to_owned(),
-                HsonValue::Map(BTreeMap::from([(
+                HsonValue::Map(HsonMap::from([(
                     "k".repeat(MAX_TYPE_WORK / 2),
                     HsonValue::String("Int".to_owned()),
                 )])),
             )]))
         };
         assert!(hson::from_value::<ScriptType>(record()).is_ok());
-        let wire = HsonValue::Map(BTreeMap::from([(
+        let wire = HsonValue::Map(HsonMap::from([(
             "types".to_owned(),
             HsonValue::Array(vec![record(), record()]),
         )]));
@@ -1003,7 +1082,7 @@ mod tests {
         table.intern(ScriptType::Optional(Box::new(stored)));
         assert!(bhson::to_vec(&table).is_err());
         assert!(bhson::to_vec(&ScriptType::Int).is_ok());
-        let valid = HsonValue::Map(BTreeMap::from([(
+        let valid = HsonValue::Map(HsonMap::from([(
             "types".to_owned(),
             HsonValue::Array(vec![HsonValue::String("Int".to_owned())]),
         )]));
@@ -1013,9 +1092,9 @@ mod tests {
 
     #[test]
     fn oversized_keys_are_rejected_and_recovers() {
-        let wire = HsonValue::Map(BTreeMap::from([(
+        let wire = HsonValue::Map(HsonMap::from([(
             "Record".to_owned(),
-            HsonValue::Map(BTreeMap::from([(
+            HsonValue::Map(HsonMap::from([(
                 "k".repeat(MAX_TYPE_WORK),
                 HsonValue::String("Int".to_owned()),
             )])),
@@ -1125,6 +1204,7 @@ mod tests {
                 name: SymbolId(2),
                 arguments: vec![ScriptType::Bool],
                 fields: fields.clone(),
+                field_order: vec!["field".to_owned()],
             },
             ScriptType::Union(vec![ScriptType::Int, ScriptType::String]),
             ScriptType::Record(fields.clone()),

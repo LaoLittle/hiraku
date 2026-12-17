@@ -696,7 +696,7 @@ impl Vm {
                         .iter()
                         .zip(values)
                         .map(|(&name, value)| Ok((self.symbol(name)?.to_string(), value)))
-                        .collect::<Result<BTreeMap<_, _>, VmError>>()?;
+                        .collect::<Result<crate::IndexMap<_, _>, VmError>>()?;
                     let value = Value::Map(fields);
                     let value = match type_name {
                         Some(type_id) => Value::Typed {

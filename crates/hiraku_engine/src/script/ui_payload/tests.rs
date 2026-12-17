@@ -35,12 +35,12 @@ fn payloads_preserve_tags_and_require_neutral_nominal_owners() {
         let value = Value::Tuple(vec![
             Value::Typed {
                 type_id: symbols.find(name).unwrap(),
-                value: Box::new(Value::Map(std::collections::BTreeMap::from([(
+                value: Box::new(Value::Map(hiraku_script::IndexMap::from([(
                     "label".into(),
                     Value::String("Alice".into()),
                 )]))),
             },
-            Value::Map(std::collections::BTreeMap::from([
+            Value::Map(hiraku_script::IndexMap::from([
                 (
                     "numbers".into(),
                     Value::List(vec![
@@ -67,7 +67,7 @@ fn payloads_preserve_tags_and_require_neutral_nominal_owners() {
                 ),
             ])),
         ]);
-        let value = Value::Map(std::collections::BTreeMap::from([(
+        let value = Value::Map(hiraku_script::IndexMap::from([(
             "payload".into(),
             value,
         )]));

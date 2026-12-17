@@ -3,14 +3,14 @@
 //! Version 1: `BHSON\0`, followed by a little-endian u16 version (1), then one
 //! tagged value. Tags: 0=null, 1=false, 2=true, 3=zigzag i64, 4=u64, 5=f64 LE,
 //! 6=UTF-8 string, 7=array, 8=map. Integers, lengths and element counts use
-//! canonical unsigned LEB128. Map keys are untagged length-prefixed strings,
-//! strictly ascending by Rust string order. Arrays represent both serde lists
+//! canonical unsigned LEB128. Map keys are untagged length-prefixed unique
+//! strings, preserving insertion order. Arrays represent both serde lists
 //! and tuples, just as in HSON. No executable code or platform addresses occur
 //! in the wire format. Trailing bytes, unknown versions/tags, non-finite floats
 //! and non-canonical encodings are errors.
-use crate::hson::{self, HsonValue};
+use crate::hson::{self, HsonMap, HsonValue};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::BTreeMap, fmt};
+use std::fmt;
 
 pub const MAGIC: &[u8; 6] = b"BHSON\0";
 pub const VERSION: u16 = 1;
@@ -155,7 +155,7 @@ impl Encoder {
     fn value(&mut self, value: &HsonValue, depth: usize) -> Result<(), BhsonError> {
         enum Frame<'a> {
             Array(std::slice::Iter<'a, HsonValue>, usize),
-            Map(std::collections::btree_map::Iter<'a, String, HsonValue>, usize),
+            Map(indexmap::map::Iter<'a, String, HsonValue>, usize),
         }
         let mut frames = Vec::new();
         let mut next: Option<(Option<&str>, &HsonValue, usize)> = Some((None, value, depth));
@@ -271,7 +271,7 @@ impl<'a> Decoder<'a> {
     fn value(&mut self, depth: usize) -> Result<HsonValue, BhsonError> {
         enum Frame {
             Array { remaining: usize, values: Vec<HsonValue> },
-            Map { remaining: usize, values: BTreeMap<String, HsonValue>, key: String },
+            Map { remaining: usize, values: HsonMap, key: String },
         }
         let mut frames = Vec::new();
         'read: loop {
@@ -314,10 +314,10 @@ impl<'a> Decoder<'a> {
                     let count = self.count(2)?;
                     if count != 0 {
                         let key = self.string()?;
-                        frames.push(Frame::Map { remaining: count, values: BTreeMap::new(), key });
+                        frames.push(Frame::Map { remaining: count, values: HsonMap::new(), key });
                         continue;
                     }
-                    HsonValue::Map(BTreeMap::new())
+                    HsonValue::Map(HsonMap::new())
                 }
                 _ => return Err(error(tag_offset, "unknown value tag")),
             };
@@ -338,8 +338,8 @@ impl<'a> Decoder<'a> {
                 if !complete {
                     if let Some(Frame::Map { values, key, .. }) = frames.last_mut() {
                         let next = self.string()?;
-                        if values.last_key_value().is_some_and(|(last, _)| last >= &next) {
-                            return Err(error(self.offset, "map keys must be unique and sorted"));
+                        if values.contains_key(&next) {
+                            return Err(error(self.offset, "map keys must be unique"));
                         }
                         *key = next;
                     }
@@ -359,6 +359,7 @@ impl<'a> Decoder<'a> {
 mod tests {
     use super::*;
     use serde::Deserialize;
+    use std::collections::BTreeMap;
 
     fn document(body: &[u8]) -> Vec<u8> {
         [MAGIC.as_slice(), &VERSION.to_le_bytes(), body].concat()

@@ -176,7 +176,7 @@ fn input_scope_survives_ui_and_operation_bhson_checkpoints_and_returns_owned_val
     expect_input(&mut runtime, &base);
     runtime.acknowledge_input_mode(&base);
     expect_log(&mut runtime, "start:ui:operation");
-    assert_eq!(runtime.export_global("chapters.scoped.answer").unwrap(), Some(Value::Map(BTreeMap::from([
+    assert_eq!(runtime.export_global("chapters.scoped.answer").unwrap(), Some(Value::Map(hiraku_script::IndexMap::from([
         ("label".into(), Value::String("start:ui:operation".into())),
         ("count".into(), Value::Int(7)),
     ]))));

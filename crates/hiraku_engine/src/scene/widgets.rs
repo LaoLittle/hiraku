@@ -1129,7 +1129,7 @@ mod tests {
         for name in ["clara", "dora"] {
             app.world_mut().entity_mut(root).insert(UiLocalState(BTreeMap::from([(
                 "widgets.player".into(),
-                Value::Map(BTreeMap::from([("name".into(), Value::String(name.into()))])),
+                Value::Map(hiraku_script::IndexMap::from([("name".into(), Value::String(name.into()))])),
             )])));
             app.update();
             assert_eq!(rendered(&app), name);

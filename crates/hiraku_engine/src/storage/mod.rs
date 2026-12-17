@@ -242,7 +242,7 @@ mod tests {
                 &hiraku_script::bhson::to_vec(&scene).expect("scene wire"),
             ).expect("parse scene");
             let hiraku_script::hson::HsonValue::Map(fields) = &mut wire else { panic!("scene record") };
-            fields.remove(field);
+            fields.shift_remove(field);
             let malformed = hiraku_script::bhson::encode(&wire).expect("encode incomplete scene");
             assert!(hiraku_script::bhson::from_slice::<SceneSnapshot>(&malformed).is_err());
         }

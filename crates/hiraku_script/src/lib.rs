@@ -128,6 +128,7 @@ pub use hir::{
     TranslatableTextCollector, TypeId, TypeTable, auto_text_id, lower_to_hir,
     normalize_program_symbols,
 };
+pub use indexmap::IndexMap;
 pub use hiraku_errors::{
     Diagnostic, DiagnosticLabel, RenderOptions, Severity, SourceId, SourceMap,
     emit_rendered_diagnostic, render_diagnostics, write_diagnostics, write_rendered_diagnostic,

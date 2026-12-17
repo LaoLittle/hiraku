@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::StoredValue;
 
-fn record_fields(mut value: &Value) -> Option<&std::collections::BTreeMap<String, Value>> {
+fn record_fields(mut value: &Value) -> Option<&hiraku_script::IndexMap<String, Value>> {
     while let Value::Typed { value: inner, .. } = value { value = inner; }
     match value { Value::Map(fields) => Some(fields), _ => None }
 }
@@ -270,14 +270,13 @@ impl FromHksValue for InputPatch {
 mod tests {
     use super::*;
     use hiraku_script::hson;
-    use std::collections::BTreeMap;
 
     fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
         Value::Map(
             fields
                 .into_iter()
                 .map(|(name, value)| (name.into(), value))
-                .collect::<BTreeMap<_, _>>(),
+                .collect::<hiraku_script::IndexMap<_, _>>(),
         )
     }
 

@@ -1,6 +1,6 @@
 //! Execution-owned object storage. Values copy IDs, never object contents.
 //! No locks or Rust pointers enter bytecode or snapshots.
-use crate::Value;
+use crate::{IndexMap, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -182,7 +182,7 @@ impl ObjectHeap {
         }
         let previous = self.get(*id)?;
         let merge =
-            |heap: &mut Self, old: BTreeMap<String, Value>, new: BTreeMap<String, Value>| {
+            |heap: &mut Self, old: IndexMap<String, Value>, new: IndexMap<String, Value>| {
                 new.into_iter()
                     .map(|(key, value)| {
                         let value = match old.get(&key) {
@@ -191,7 +191,7 @@ impl ObjectHeap {
                         };
                         Ok((key, value))
                     })
-                    .collect::<Result<BTreeMap<_, _>, crate::VmError>>()
+                    .collect::<Result<IndexMap<_, _>, crate::VmError>>()
             };
         let replacement = match (previous, new) {
             (Value::Map(old), Value::Map(new)) => Value::Map(merge(self, old, new)?),
@@ -939,7 +939,7 @@ mod tests {
     fn snapshots_share_storage_until_a_field_or_allocator_changes() {
         let mut heap = ObjectHeap::default();
         let value = heap
-            .import(Value::Map(BTreeMap::from([(
+            .import(Value::Map(IndexMap::from([(
                 "score".into(),
                 Value::Int(1),
             )])))
@@ -1033,7 +1033,7 @@ mod tests {
     fn collection_reclaims_cycles_and_never_reuses_stale_ids() {
         let mut heap = ObjectHeap::default();
         let live = heap
-            .import(Value::Map(BTreeMap::from([(
+            .import(Value::Map(IndexMap::from([(
                 "name".into(),
                 Value::String("alice".into()),
             )])))
@@ -1042,7 +1042,7 @@ mod tests {
         let Value::Object(dead_id) = dead else {
             panic!("expected reference")
         };
-        heap.replace(dead_id, Value::Map(BTreeMap::from([("self".into(), dead)])))
+        heap.replace(dead_id, Value::Map(IndexMap::from([("self".into(), dead)])))
             .expect("allocated object");
         let callback = Value::Closure {
             type_bindings: Vec::new(),
@@ -1077,7 +1077,7 @@ mod tests {
     fn stored_template_keeps_nested_captured_records_alive() {
         let mut heap = ObjectHeap::default();
         let captured = heap
-            .import(Value::Map(BTreeMap::from([(
+            .import(Value::Map(IndexMap::from([(
                 "name".into(),
                 Value::String("Alice".into()),
             )])))
