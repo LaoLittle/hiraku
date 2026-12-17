@@ -102,9 +102,10 @@ pub fn detect_preferred_backend(device: &wgpu::Device) -> SharedSurfaceBackend {
 }
 
 enum ExportBackendState {
+    #[cfg(target_os = "macos")]
     ZeroCopy,
     #[cfg(target_os = "windows")]
-    WindowsHandle(windows::OwnedSharedHandle),
+    WindowsHandle(#[allow(dead_code)] windows::OwnedSharedHandle),
     #[cfg(target_os = "linux")]
     LinuxExternalFd(OwnedFd),
     Shm(shm::ShmExportState),
@@ -262,6 +263,7 @@ impl ExportedSharedSurface {
             ExportBackendState::Shm(shm_state) => {
                 shm_state.copy_texture_to_file(device, queue, &self.texture, self.width, self.height)
             }
+            #[cfg(target_os = "macos")]
             ExportBackendState::ZeroCopy => Ok(()),
             #[cfg(target_os = "windows")]
             ExportBackendState::WindowsHandle(_) => Ok(()),

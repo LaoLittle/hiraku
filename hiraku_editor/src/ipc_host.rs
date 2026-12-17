@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread::JoinHandle;
@@ -32,7 +32,7 @@ use bevy::{
         Render, RenderApp, RenderSystems,
         render_asset::{RenderAssets, prepare_assets},
         render_resource::{
-            Extent3d, Texture as BevyTexture, TextureDimension, TextureFormat,
+            Extent3d, PollType, Texture as BevyTexture, TextureDimension, TextureFormat,
             TextureViewDescriptor,
         },
         renderer::{RenderDevice, RenderQueue},
@@ -64,7 +64,7 @@ use hiraku_ipc::{
 };
 
 use crate::model::EditorProject;
-use crate::ui::viewport::{ViewportPlaybackState, ViewportSeekFreezeState};
+use crate::ui::viewport::{ViewportPlaybackState, ViewportSeekFreezeState, ViewportSyncSet};
 
 /// Maximum number of recent child `stderr` lines retained for crash diagnostics.
 const MAX_STDERR_TAIL_LINES: usize = 48;
@@ -292,6 +292,8 @@ impl Plugin for EngineIpcHostPlugin {
         };
 
         let render_bridge = Arc::new(Mutex::new(HostRenderBridge::default()));
+        let waker: WinitWaker = Arc::new(Mutex::new(None));
+        let has_render_app = app.get_sub_app_mut(RenderApp).is_some();
 
         app.insert_resource(HirakuCanvas {
             image: initial_canvas_image.clone(),
@@ -314,30 +316,39 @@ impl Plugin for EngineIpcHostPlugin {
             self.config.clone(),
             initial_canvas_image,
             Arc::clone(&render_bridge),
+            Arc::clone(&waker),
+            has_render_app,
         ))
         .add_systems(Startup, spawn_initial_engine_runner)
         .add_systems(
             Update,
             (
-                sync_winit_event_loop_proxy,
-                handle_engine_restart_requests,
-                poll_engine_process_and_ipc,
-                apply_pending_presented_frame,
-                forward_host_inputs_and_controls,
-            )
-                .chain(),
+                (
+                    sync_winit_event_loop_proxy,
+                    handle_engine_restart_requests,
+                    poll_engine_process_and_ipc,
+                    apply_pending_presented_frame,
+                )
+                    .chain()
+                    .before(ViewportSyncSet),
+                forward_host_inputs_and_controls.after(ViewportSyncSet),
+            ),
         )
         .add_systems(Last, shutdown_engine_on_app_exit);
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .insert_resource(HostRenderBridgeResource(render_bridge))
+                .insert_resource(HostRenderWakerResource(waker))
                 .init_resource::<RenderImportedSurfaces>()
                 .add_systems(
                     Render,
-                    import_and_sync_shared_surfaces
-                        .in_set(RenderSystems::PrepareAssets)
-                        .after(prepare_assets::<GpuImage>),
+                    (
+                        import_and_sync_shared_surfaces
+                            .in_set(RenderSystems::PrepareAssets)
+                            .after(prepare_assets::<GpuImage>),
+                        flush_deferred_gpu_acks.in_set(RenderSystems::Cleanup),
+                    ),
                 );
         }
     }
@@ -392,15 +403,37 @@ struct PendingSurfaceImport {
     import_error: Arc<Mutex<Option<String>>>,
 }
 
+type DeferredAckSink = Arc<Mutex<Option<mpsc::Sender<HostToRunner>>>>;
+
+struct DeferredGpuAck {
+    ack: HostToRunner,
+    sink: DeferredAckSink,
+}
+
+impl DeferredGpuAck {
+    fn deliver(self) {
+        if let Ok(guard) = self.sink.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.send(self.ack);
+        }
+    }
+}
+
 #[derive(Default)]
 struct HostRenderBridge {
     pending_imports: Vec<PendingSurfaceImport>,
     pending_shm_syncs: Vec<(u64, u8)>,
+    pending_gpu_acks: Vec<DeferredGpuAck>,
+    in_flight_gpu_acks: Arc<AtomicUsize>,
     retired_generations: Vec<u64>,
 }
 
 #[derive(Resource)]
 struct HostRenderBridgeResource(Arc<Mutex<HostRenderBridge>>);
+
+#[derive(Resource)]
+struct HostRenderWakerResource(WinitWaker);
 
 #[derive(Resource, Default)]
 struct RenderImportedSurfaces {
@@ -513,6 +546,46 @@ fn import_and_sync_shared_surfaces(
     }
 }
 
+fn flush_deferred_gpu_acks_with<F>(
+    bridge: &mut HostRenderBridge,
+    waker: WinitWaker,
+    register_gpu_fence: F,
+) where
+    F: FnOnce(Box<dyn FnOnce() + Send + 'static>),
+{
+    let batch = std::mem::take(&mut bridge.pending_gpu_acks);
+    if batch.is_empty() {
+        return;
+    }
+    let in_flight = Arc::clone(&bridge.in_flight_gpu_acks);
+    let count = batch.len();
+    in_flight.fetch_add(count, Ordering::AcqRel);
+    register_gpu_fence(Box::new(move || {
+        for deferred in batch {
+            deferred.deliver();
+        }
+        in_flight.fetch_sub(count, Ordering::AcqRel);
+        poke_winit_loop(&waker);
+    }));
+}
+
+fn flush_deferred_gpu_acks(
+    bridge: Res<HostRenderBridgeResource>,
+    waker: Res<HostRenderWakerResource>,
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+) {
+    // Non-blocking poll so completed GPU fences on Vulkan/DX12 fire promptly in reactive mode.
+    let _ = render_device.poll(PollType::Poll);
+
+    let Ok(mut guard) = bridge.0.lock() else {
+        return;
+    };
+    flush_deferred_gpu_acks_with(&mut guard, Arc::clone(&waker.0), |cb| {
+        render_queue.on_submitted_work_done(cb);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Child Process & Framed IPC Session Management
 // ---------------------------------------------------------------------------
@@ -535,7 +608,7 @@ fn poke_winit_loop(waker: &WinitWaker) {
 
 struct ActiveRunnerSession {
     child: Child,
-    outbound_tx: Option<mpsc::Sender<HostToRunner>>,
+    outbound_tx: DeferredAckSink,
     inbound_rx: mpsc::Receiver<IncomingIpcEvent>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     shutdown_flag: Arc<AtomicBool>,
@@ -679,7 +752,7 @@ impl ActiveRunnerSession {
 
         Ok(Self {
             child,
-            outbound_tx: Some(outbound_tx),
+            outbound_tx: Arc::new(Mutex::new(Some(outbound_tx))),
             inbound_rx,
             stderr_tail,
             shutdown_flag,
@@ -694,9 +767,15 @@ impl ActiveRunnerSession {
     }
 
     fn send(&self, msg: HostToRunner) {
-        if let Some(tx) = &self.outbound_tx {
+        if let Ok(guard) = self.outbound_tx.lock()
+            && let Some(tx) = guard.as_ref()
+        {
             let _ = tx.send(msg);
         }
+    }
+
+    fn ack_sink(&self) -> DeferredAckSink {
+        Arc::clone(&self.outbound_tx)
     }
 
     fn stderr_lines(&self) -> Vec<String> {
@@ -720,7 +799,9 @@ impl ActiveRunnerSession {
         if !self.shutdown_initiated {
             self.shutdown_initiated = true;
             self.shutdown_flag.store(true, Ordering::Release);
-            if let Some(tx) = self.outbound_tx.take() {
+            if let Ok(mut guard) = self.outbound_tx.lock()
+                && let Some(tx) = guard.take()
+            {
                 let _ = tx.send(HostToRunner::Shutdown);
             }
         }
@@ -860,19 +941,271 @@ fn run_host_ipc_io_thread(
 
 struct SurfaceGenerationEntry {
     backend: SharedSurfaceBackend,
+    width: u32,
+    height: u32,
     handles: [Handle<Image>; 2],
     imported_ready: Arc<AtomicBool>,
     import_error: Arc<Mutex<Option<String>>>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotLease {
+    generation: u64,
+    slot: u8,
+    frame_seq: u64,
+}
+
+impl SlotLease {
+    fn ack_message(self) -> HostToRunner {
+        HostToRunner::AckFrame {
+            surface_generation: self.generation,
+            slot: self.slot,
+            frame_seq: self.frame_seq,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingFrame {
     generation: u64,
     slot: u8,
     width: u32,
     height: u32,
-    #[allow(dead_code)]
     frame_seq: u64,
+}
+
+impl PendingFrame {
+    fn lease(self) -> SlotLease {
+        SlotLease {
+            generation: self.generation,
+            slot: self.slot,
+            frame_seq: self.frame_seq,
+        }
+    }
+}
+
+/// Pure host-side frame slot lease tracker.
+///
+/// Ensures every [`RunnerToHost::FrameReady`] lease received from a strict-ownership runner is
+/// eventually released with a matching [`HostToRunner::AckFrame`] (carrying `(generation, slot,
+/// frame_seq)`), including when:
+/// - a newer `FrameReady` overwrites an unpresented `pending` frame,
+/// - a `pending` frame is discarded due to missing generation or GPU surface import failure,
+/// - intermediate seek frames arrive while the viewport is frozen on a pinned slot,
+/// - a newly presented frame replaces the previously displayed slot, or
+/// - a seek freeze ends and unpins the previously held freeze slot.
+#[derive(Default, Debug)]
+struct HostFrameAckTracker {
+    displayed: Option<SlotLease>,
+    pinned_freeze: Option<SlotLease>,
+    pending: Option<PendingFrame>,
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct SyncFreezeAcks {
+    /// Never-presented frames discarded immediately without GPU sampling.
+    immediate_acks: Vec<HostToRunner>,
+    /// Previously displayed/pinned frames whose ACKs must wait for host GPU completion.
+    deferred_displayed_acks: Vec<HostToRunner>,
+    /// When a rapid re-seek releases a non-pinned `displayed` slot, restores `canvas.image` to the
+    /// still-owned pinned freeze slot.
+    restored_canvas: Option<SlotLease>,
+}
+
+impl HostFrameAckTracker {
+    fn clear(&mut self) {
+        self.displayed = None;
+        self.pinned_freeze = None;
+        self.pending = None;
+    }
+
+    fn pending_frame(&self) -> Option<PendingFrame> {
+        self.pending
+    }
+
+    fn is_held(&self, lease: SlotLease) -> bool {
+        self.displayed == Some(lease) || self.pinned_freeze == Some(lease)
+    }
+
+    /// Reconciles `pinned_freeze` against the actual `(generation, slot)` currently held by
+    /// `ViewportSeekFreezeState::frozen_frame` (falling back to `displayed` if unresolved).
+    ///
+    /// If the viewport unfroze and immediately re-captured a new `frozen_frame` before the host
+    /// observed `!is_frozen`, this updates `pinned_freeze` to the newly captured slot and returns
+    /// a deferred displayed-slot ACK for the stale previously pinned slot.
+    fn reconcile_pinned_freeze(&mut self, frozen_slot: Option<(u64, u8)>) -> Option<HostToRunner> {
+        let target_pinned = if let Some((fg, fs)) = frozen_slot {
+            if let Some(p) = self.pinned_freeze
+                && (p.generation, p.slot) == (fg, fs)
+            {
+                Some(p)
+            } else if let Some(d) = self.displayed
+                && (d.generation, d.slot) == (fg, fs)
+            {
+                Some(d)
+            } else if let Some(pend) = self.pending
+                && (pend.generation, pend.slot) == (fg, fs)
+            {
+                Some(pend.lease())
+            } else {
+                self.pinned_freeze.or(self.displayed)
+            }
+        } else {
+            self.pinned_freeze.or(self.displayed)
+        };
+
+        if target_pinned == self.pinned_freeze {
+            return None;
+        }
+        let old_pinned = self.pinned_freeze;
+        self.pinned_freeze = target_pinned;
+        old_pinned
+            .filter(|&old| self.displayed != Some(old) && self.pinned_freeze != Some(old))
+            .map(SlotLease::ack_message)
+    }
+
+    /// Synchronizes freeze pinning and active-seek slot protection with
+    /// [`ViewportSeekFreezeState`].
+    ///
+    /// - When unfreezing (`!is_frozen`), defers ACKing the unpinned freeze slot (if no longer
+    ///   displayed) until host GPU completion.
+    /// - When frozen, reconciles `pinned_freeze` against `frozen_slot` (the actual handle held by
+    ///   `ViewportSeekFreezeState::frozen_frame`), defer-ACKing any superseded stale freeze slot.
+    /// - When frozen and awaiting seek completion (`awaiting_seek`), immediately drops & ACKs any
+    ///   queued never-presented `pending` frame AND releases any non-pinned `displayed` slot
+    ///   (deferring its ACK through the GPU fence and reverting `displayed` / `canvas.image` +
+    ///   `canvas.size` back to `pinned_freeze`).
+    fn sync_freeze_and_seek(
+        &mut self,
+        is_frozen: bool,
+        awaiting_seek: bool,
+        frozen_slot: Option<(u64, u8)>,
+    ) -> SyncFreezeAcks {
+        let mut out = SyncFreezeAcks::default();
+        if is_frozen {
+            if let Some(stale_pinned_ack) = self.reconcile_pinned_freeze(frozen_slot) {
+                out.deferred_displayed_acks.push(stale_pinned_ack);
+            }
+            if awaiting_seek && let Some(pinned) = self.pinned_freeze {
+                if let Some(pending_ack) = self.drop_pending_frame() {
+                    out.immediate_acks.push(pending_ack);
+                }
+                if let Some(disp) = self.displayed
+                    && disp != pinned
+                {
+                    self.displayed = Some(pinned);
+                    out.deferred_displayed_acks.push(disp.ack_message());
+                    out.restored_canvas = Some(pinned);
+                }
+            }
+        } else if let Some(pinned) = self.pinned_freeze.take()
+            && self.displayed != Some(pinned)
+        {
+            out.deferred_displayed_acks.push(pinned.ack_message());
+        }
+        out
+    }
+
+    /// Records a newly received [`RunnerToHost::FrameReady`] and returns any immediate ACKs for
+    /// frames superseded or discarded without presentation.
+    fn on_frame_ready(
+        &mut self,
+        frame: PendingFrame,
+        discard_during_active_seek: bool,
+    ) -> Vec<HostToRunner> {
+        let mut acks = Vec::new();
+        let incoming = frame.lease();
+        if discard_during_active_seek && self.pinned_freeze.is_some() {
+            if let Some(prev) = self.pending.take() {
+                let prev_lease = prev.lease();
+                if prev_lease != incoming && !self.is_held(prev_lease) {
+                    acks.push(prev_lease.ack_message());
+                }
+            }
+            if !self.is_held(incoming) {
+                acks.push(incoming.ack_message());
+            }
+            return acks;
+        }
+
+        if let Some(prev) = self.pending.replace(frame) {
+            let prev_lease = prev.lease();
+            if prev_lease != incoming && !self.is_held(prev_lease) {
+                acks.push(prev_lease.ack_message());
+            }
+        }
+        acks
+    }
+
+    /// Drops the current unpresented `pending` frame (e.g. missing generation, import failure, or
+    /// active seek discard) and returns its ACK unless that exact lease is currently held.
+    fn drop_pending_frame(&mut self) -> Option<HostToRunner> {
+        let frame = self.pending.take()?;
+        let lease = frame.lease();
+        (!self.is_held(lease)).then(|| lease.ack_message())
+    }
+
+    /// Promotes `pending` to `displayed`, returning the presented frame and an ACK for the
+    /// previously displayed slot when it is no longer pinned or displayed.
+    fn present_pending_frame(&mut self) -> Option<(PendingFrame, Option<HostToRunner>)> {
+        let frame = self.pending.take()?;
+        let new_lease = frame.lease();
+        let prev_displayed = self.displayed.replace(new_lease);
+        let ack = prev_displayed
+            .filter(|&prev| prev != new_lease && self.pinned_freeze != Some(prev))
+            .map(SlotLease::ack_message);
+        Some((frame, ack))
+    }
+
+    fn retireable_generations(&self, existing: impl Iterator<Item = u64>) -> Vec<u64> {
+        let Some(current_gen) = self.displayed.map(|d| d.generation) else {
+            return Vec::new();
+        };
+        let pinned_gen = self.pinned_freeze.map(|p| p.generation);
+        let pending_gen = self.pending.map(|p| p.generation);
+        existing
+            .filter(|&g| g < current_gen && pinned_gen != Some(g) && pending_gen != Some(g))
+            .collect()
+    }
+}
+
+fn status_is_actively_seeking(status: &RuntimeControlStatus) -> bool {
+    status.seeking || matches!(status.restart, RestartState::Compiling | RestartState::Applying)
+}
+
+/// Returns `true` while the viewport is frozen and the target seek has not yet completed —
+/// including pre-activation (right after `begin_seek`, before the runner's first
+/// `Compiling`/`seeking` status arrives) and active seeking.
+///
+/// Once active seeking has been observed (either via `ViewportSeekFreezeState::observed_seek_active`
+/// or earlier in the same IPC poll batch) and `status` transitions to `!seeking` with `ready` or
+/// `RestartState::Restarted` (or `RestartState::Failed`), this immediately returns `false` even
+/// before `tick_seek_freeze_state` clears `awaiting_seek_finish`, so a destination `FrameReady`
+/// arriving right behind `StatusUpdate` is never discarded.
+fn freeze_is_awaiting_seek(
+    freeze: Option<&ViewportSeekFreezeState>,
+    status: &RuntimeControlStatus,
+    observed_seek_active_during_freeze: bool,
+) -> bool {
+    let Some(f) = freeze else {
+        return false;
+    };
+    if !f.is_frozen() || status.restart == RestartState::Failed {
+        return false;
+    }
+    if status_is_actively_seeking(status) {
+        return true;
+    }
+    if f.pending_launch.is_some() {
+        return true;
+    }
+    if f.awaiting_seek_finish {
+        let observed_active = f.observed_seek_active || observed_seek_active_during_freeze;
+        let seek_completed =
+            observed_active && (status.ready || status.restart == RestartState::Restarted);
+        return !seek_completed;
+    }
+    false
 }
 
 #[derive(Resource)]
@@ -883,11 +1216,12 @@ struct EngineIpcHostState {
     fallback_canvas_image: Handle<Image>,
     render_bridge: Arc<Mutex<HostRenderBridge>>,
     waker: WinitWaker,
+    has_render_app: bool,
     session: Mutex<Option<ActiveRunnerSession>>,
     generations: HashMap<u64, SurfaceGenerationEntry>,
-    displayed_slot: Option<(u64, u8)>,
-    pinned_freeze_slot: Option<(u64, u8)>,
-    pending_frame: Option<PendingFrame>,
+    frame_acks: HostFrameAckTracker,
+    observed_seek_active_during_freeze: bool,
+    prev_awaiting_seek_finish: bool,
     last_sent_paused: bool,
     last_runner_error: Option<String>,
 }
@@ -897,6 +1231,8 @@ impl EngineIpcHostState {
         config: EngineIpcHostConfig,
         fallback_canvas_image: Handle<Image>,
         render_bridge: Arc<Mutex<HostRenderBridge>>,
+        waker: WinitWaker,
+        has_render_app: bool,
     ) -> Self {
         let current_project_root = config.project_root.clone();
         let current_storage_dir = config.storage_dir.clone();
@@ -907,12 +1243,13 @@ impl EngineIpcHostState {
             current_storage_dir,
             fallback_canvas_image,
             render_bridge,
-            waker: Arc::new(Mutex::new(None)),
+            waker,
+            has_render_app,
             session: Mutex::new(None),
             generations: HashMap::new(),
-            displayed_slot: None,
-            pinned_freeze_slot: None,
-            pending_frame: None,
+            frame_acks: HostFrameAckTracker::default(),
+            observed_seek_active_during_freeze: false,
+            prev_awaiting_seek_finish: false,
             last_sent_paused: initial_paused,
             last_runner_error: None,
         }
@@ -929,15 +1266,82 @@ impl EngineIpcHostState {
     fn clear_surface_state(&mut self) {
         let retired: Vec<u64> = self.generations.keys().copied().collect();
         self.generations.clear();
-        self.displayed_slot = None;
-        self.pinned_freeze_slot = None;
-        self.pending_frame = None;
-        if !retired.is_empty()
-            && let Ok(mut bridge) = self.render_bridge.lock()
-        {
+        self.frame_acks.clear();
+        self.observed_seek_active_during_freeze = false;
+        self.prev_awaiting_seek_finish = false;
+        if let Ok(mut bridge) = self.render_bridge.lock() {
             bridge.pending_imports.clear();
             bridge.pending_shm_syncs.clear();
-            bridge.retired_generations.extend(retired);
+            bridge.pending_gpu_acks.clear();
+            if !retired.is_empty() {
+                bridge.retired_generations.extend(retired);
+            }
+        }
+    }
+
+    fn sync_seek_observation(&mut self, freeze: Option<&ViewportSeekFreezeState>, status: &RuntimeControlStatus) {
+        let is_frozen = freeze.is_some_and(ViewportSeekFreezeState::is_frozen);
+        let awaiting_flag = freeze.is_some_and(|f| f.awaiting_seek_finish);
+        if !is_frozen || (!self.prev_awaiting_seek_finish && awaiting_flag) {
+            self.observed_seek_active_during_freeze = false;
+        }
+        self.prev_awaiting_seek_finish = awaiting_flag;
+        if is_frozen
+            && (freeze.is_some_and(|f| f.observed_seek_active) || status_is_actively_seeking(status))
+        {
+            self.observed_seek_active_during_freeze = true;
+        }
+    }
+
+    fn resolve_frozen_slot(&self, freeze: Option<&ViewportSeekFreezeState>) -> Option<(u64, u8)> {
+        let frozen_id = freeze?.frozen_frame.as_ref()?.id();
+        self.generations.iter().find_map(|(&gen_id, entry)| {
+            if entry.handles[0].id() == frozen_id {
+                Some((gen_id, 0))
+            } else if entry.handles[1].id() == frozen_id {
+                Some((gen_id, 1))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn has_pending_gpu_acks(&self) -> bool {
+        self.render_bridge.lock().is_ok_and(|bridge| {
+            !bridge.pending_gpu_acks.is_empty()
+                || bridge.in_flight_gpu_acks.load(Ordering::Acquire) > 0
+        })
+    }
+
+    fn defer_displayed_ack(&self, ack: HostToRunner) {
+        if !self.has_render_app {
+            self.send(ack);
+            return;
+        }
+        let sink = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(ActiveRunnerSession::ack_sink));
+        let Some(sink) = sink else {
+            return;
+        };
+        if let Ok(mut bridge) = self.render_bridge.lock() {
+            bridge.pending_gpu_acks.push(DeferredGpuAck { ack, sink });
+        }
+    }
+
+    fn retire_superseded_generations(&mut self) {
+        let retired = self
+            .frame_acks
+            .retireable_generations(self.generations.keys().copied());
+        if !retired.is_empty() {
+            for g in &retired {
+                self.generations.remove(g);
+            }
+            if let Ok(mut bridge) = self.render_bridge.lock() {
+                bridge.retired_generations.extend(retired);
+            }
         }
     }
 
@@ -1089,6 +1493,7 @@ fn poll_engine_process_and_ipc(
     mut host: ResMut<EngineIpcHostState>,
     mut process_state: ResMut<EngineProcessState>,
     mut status: ResMut<RuntimeControlStatus>,
+    freeze: Option<Res<ViewportSeekFreezeState>>,
     mut images: ResMut<Assets<Image>>,
     mut exit_requests: MessageWriter<RuntimeExitRequested>,
     mut project: Option<ResMut<EditorProject>>,
@@ -1156,6 +1561,8 @@ fn poll_engine_process_and_ipc(
         }
     }
 
+    host.sync_seek_observation(freeze.as_deref(), &status);
+
     for ev in drained_events {
         let IncomingIpcEvent::Message(msg, fds) = ev else {
             continue;
@@ -1187,6 +1594,8 @@ fn poll_engine_process_and_ipc(
                     generation,
                     SurfaceGenerationEntry {
                         backend,
+                        width,
+                        height,
                         handles: [h0, h1],
                         imported_ready: Arc::clone(&imported_ready),
                         import_error: Arc::clone(&import_error),
@@ -1219,26 +1628,46 @@ fn poll_engine_process_and_ipc(
                     bevy::log::warn!("Ignoring FrameReady with invalid slot index {slot}");
                     continue;
                 }
-                if let Some(gen_entry) = host.generations.get(&generation)
-                    && !gen_entry.backend.is_zero_copy()
-                    && let Ok(mut bridge) = host.render_bridge.lock()
-                {
-                    bridge.pending_shm_syncs.push((generation, slot));
+                let is_frozen = freeze
+                    .as_deref()
+                    .is_some_and(ViewportSeekFreezeState::is_frozen);
+                if is_frozen {
+                    let frozen_slot = host.resolve_frozen_slot(freeze.as_deref());
+                    if let Some(stale_pinned_ack) =
+                        host.frame_acks.reconcile_pinned_freeze(frozen_slot)
+                    {
+                        host.defer_displayed_ack(stale_pinned_ack);
+                        host.retire_superseded_generations();
+                    }
                 }
-                host.pending_frame = Some(PendingFrame {
-                    generation,
-                    slot,
-                    width,
-                    height,
-                    frame_seq,
-                });
-                redraw.write(RequestRedraw);
+                let discard_during_seek = freeze_is_awaiting_seek(
+                    freeze.as_deref(),
+                    &status,
+                    host.observed_seek_active_during_freeze,
+                );
+                let acks = host.frame_acks.on_frame_ready(
+                    PendingFrame {
+                        generation,
+                        slot,
+                        width,
+                        height,
+                        frame_seq,
+                    },
+                    discard_during_seek,
+                );
+                for ack in acks {
+                    host.send(ack);
+                }
+                if !discard_during_seek {
+                    redraw.write(RequestRedraw);
+                }
             }
             RunnerToHost::StatusUpdate(ipc_status) => {
                 if ipc_status_differs(&status, &ipc_status) {
                     apply_ipc_status_update(&mut status, ipc_status);
                     redraw.write(RequestRedraw);
                 }
+                host.sync_seek_observation(freeze.as_deref(), &status);
             }
             RunnerToHost::LogLine {
                 level,
@@ -1282,37 +1711,67 @@ fn poll_engine_process_and_ipc(
 fn apply_pending_presented_frame(
     mut host: ResMut<EngineIpcHostState>,
     mut canvas: ResMut<HirakuCanvas>,
+    status: Res<RuntimeControlStatus>,
     freeze: Option<Res<ViewportSeekFreezeState>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    host.sync_seek_observation(freeze.as_deref(), &status);
     let is_frozen = freeze.as_deref().is_some_and(ViewportSeekFreezeState::is_frozen);
+    let awaiting_seek = freeze_is_awaiting_seek(
+        freeze.as_deref(),
+        &status,
+        host.observed_seek_active_during_freeze,
+    );
 
-    if is_frozen {
-        if host.pinned_freeze_slot.is_none() {
-            host.pinned_freeze_slot = host.displayed_slot;
-        }
-    } else if let Some((pinned_gen, pinned_slot)) = host.pinned_freeze_slot.take()
-        && host.displayed_slot != Some((pinned_gen, pinned_slot))
+    let frozen_slot = is_frozen
+        .then(|| host.resolve_frozen_slot(freeze.as_deref()))
+        .flatten();
+    let sync_result = host
+        .frame_acks
+        .sync_freeze_and_seek(is_frozen, awaiting_seek, frozen_slot);
+    for ack in sync_result.immediate_acks {
+        host.send(ack);
+    }
+    let has_deferred_sync = !sync_result.deferred_displayed_acks.is_empty();
+    for ack in sync_result.deferred_displayed_acks {
+        host.defer_displayed_ack(ack);
+    }
+    if has_deferred_sync {
+        host.retire_superseded_generations();
+        redraw.write(RequestRedraw);
+    }
+    if let Some(pinned) = sync_result.restored_canvas
+        && let Some(entry) = host.generations.get(&pinned.generation)
     {
-        host.send(HostToRunner::AckFrame {
-            surface_generation: pinned_gen,
-            slot: pinned_slot,
-        });
+        canvas.image = entry.handles[pinned.slot as usize].clone();
+        canvas.size = UVec2::new(entry.width.max(1), entry.height.max(1));
     }
 
-    let Some(frame) = host.pending_frame else {
+    if host.has_pending_gpu_acks() {
+        redraw.write(RequestRedraw);
+    }
+
+    if awaiting_seek && host.frame_acks.pinned_freeze.is_some() {
+        return;
+    }
+
+    let Some(frame) = host.frame_acks.pending_frame() else {
         return;
     };
 
     let Some(entry) = host.generations.get(&frame.generation) else {
-        host.pending_frame = None;
+        if let Some(ack) = host.frame_acks.drop_pending_frame() {
+            host.send(ack);
+        }
         return;
     };
 
     if !entry.imported_ready.load(Ordering::Acquire) {
         let import_failed = entry.import_error.lock().is_ok_and(|g| g.is_some());
         if import_failed {
-            host.pending_frame = None;
+            if let Some(ack) = host.frame_acks.drop_pending_frame() {
+                host.send(ack);
+            }
             return;
         }
         // RenderApp has not run `PrepareAssets` for this generation yet; retry next frame.
@@ -1321,44 +1780,30 @@ fn apply_pending_presented_frame(
     }
 
     let new_handle = entry.handles[frame.slot as usize].clone();
-    host.pending_frame = None;
+    let needs_shm_sync = !entry.backend.is_zero_copy();
 
-    let prev_displayed = host.displayed_slot;
-    host.displayed_slot = Some((frame.generation, frame.slot));
+    let Some((presented, prev_ack)) = host.frame_acks.present_pending_frame() else {
+        return;
+    };
+
+    // Only queue SHM upload once this slot is actively owned/presented by the host.
+    if needs_shm_sync && let Ok(mut bridge) = host.render_bridge.lock() {
+        bridge
+            .pending_shm_syncs
+            .push((presented.generation, presented.slot));
+    }
 
     canvas.image = new_handle;
-    canvas.size = UVec2::new(frame.width.max(1), frame.height.max(1));
+    canvas.size = UVec2::new(presented.width.max(1), presented.height.max(1));
 
-    // Acknowledge the previously displayed slot so the runner can safely reuse it — unless it is
-    // currently pinned on screen by `ViewportSeekFreezeState`.
-    let pinned = host.pinned_freeze_slot;
-    if let Some((prev_gen, prev_slot)) = prev_displayed {
-        let should_ack = pinned != Some((prev_gen, prev_slot));
-        if should_ack {
-            host.send(HostToRunner::AckFrame {
-                surface_generation: prev_gen,
-                slot: prev_slot,
-            });
-        }
+    // Defer ACKing the previously displayed slot until the host GPU finishes sampling any
+    // previously submitted work that could still reference it.
+    if let Some(ack) = prev_ack {
+        host.defer_displayed_ack(ack);
     }
 
-    // Retire superseded surface generations that are no longer displayed or pinned.
-    let current_gen = frame.generation;
-    let pinned_gen = host.pinned_freeze_slot.map(|(g, _)| g);
-    let retired: Vec<u64> = host
-        .generations
-        .keys()
-        .copied()
-        .filter(|&g| g < current_gen && pinned_gen != Some(g))
-        .collect();
-    if !retired.is_empty() {
-        for g in &retired {
-            host.generations.remove(g);
-        }
-        if let Ok(mut bridge) = host.render_bridge.lock() {
-            bridge.retired_generations.extend(retired);
-        }
-    }
+    // Retire superseded surface generations that are no longer displayed, pinned, or pending.
+    host.retire_superseded_generations();
 
     redraw.write(RequestRedraw);
 }
@@ -1390,8 +1835,17 @@ fn forward_host_inputs_and_controls(
     }
 
     for ctrl in controls.read() {
+        if matches!(
+            ctrl,
+            RuntimeControl::RestartSavedProject
+                | RuntimeControl::PlayScript { .. }
+                | RuntimeControl::PlayScriptAtLine { .. }
+                | RuntimeControl::RestartWithOverlay { .. }
+                | RuntimeControl::RestartWithOverlayAtLine { .. }
+        ) {
+            host.observed_seek_active_during_freeze = false;
+        }
         let ipc_ctrl = match ctrl.clone() {
-            RuntimeControl::RestartSavedProject => IpcRuntimeControl::RestartSavedProject,
             RuntimeControl::SwitchProject(root) => {
                 host.current_project_root = root.clone();
                 host.current_storage_dir = None;
@@ -1411,29 +1865,7 @@ fn forward_host_inputs_and_controls(
                 }
                 IpcRuntimeControl::SwitchProjectWithStorage { root, storage_root }
             }
-            RuntimeControl::PlayScript { path } => IpcRuntimeControl::PlayScript { path },
-            RuntimeControl::PlayScriptAtLine { path, line } => {
-                IpcRuntimeControl::PlayScriptAtLine { path, line }
-            }
-            RuntimeControl::RestartWithOverlay {
-                overlay,
-                entry_script,
-            } => IpcRuntimeControl::RestartWithOverlay {
-                overlay_files: overlay.files,
-                overlay_redirects: overlay.redirects,
-                entry_script,
-                target_line: None,
-            },
-            RuntimeControl::RestartWithOverlayAtLine {
-                overlay,
-                entry_script,
-                target_line,
-            } => IpcRuntimeControl::RestartWithOverlay {
-                overlay_files: overlay.files,
-                overlay_redirects: overlay.redirects,
-                entry_script,
-                target_line,
-            },
+            other => convert_runtime_control_to_ipc(other),
         };
         host.send(HostToRunner::RuntimeControl(ipc_ctrl));
     }
@@ -1494,6 +1926,44 @@ fn shutdown_engine_on_app_exit(
 // ---------------------------------------------------------------------------
 // Conversion Helpers
 // ---------------------------------------------------------------------------
+
+fn convert_runtime_control_to_ipc(ctrl: RuntimeControl) -> IpcRuntimeControl {
+    match ctrl {
+        RuntimeControl::RestartSavedProject => IpcRuntimeControl::RestartSavedProject,
+        RuntimeControl::SwitchProject(root) => IpcRuntimeControl::SwitchProjectWithStorage {
+            root,
+            storage_root: None,
+        },
+        RuntimeControl::SwitchProjectWithStorage { root, storage_root } => {
+            IpcRuntimeControl::SwitchProjectWithStorage { root, storage_root }
+        }
+        RuntimeControl::PlayScript { path } => IpcRuntimeControl::PlayScript { path },
+        RuntimeControl::PlayScriptAtLine { path, line } => {
+            IpcRuntimeControl::PlayScriptAtLine { path, line }
+        }
+        RuntimeControl::RestartWithOverlay {
+            overlay,
+            entry_script,
+        } => IpcRuntimeControl::RestartWithOverlay {
+            overlay_files: overlay.files,
+            overlay_redirects: overlay.redirects,
+            overlay_deleted: overlay.deleted,
+            entry_script,
+            target_line: None,
+        },
+        RuntimeControl::RestartWithOverlayAtLine {
+            overlay,
+            entry_script,
+            target_line,
+        } => IpcRuntimeControl::RestartWithOverlay {
+            overlay_files: overlay.files,
+            overlay_redirects: overlay.redirects,
+            overlay_deleted: overlay.deleted,
+            entry_script,
+            target_line,
+        },
+    }
+}
 
 fn convert_ipc_restart_state(state: IpcRestartState) -> RestartState {
     match state {
@@ -1879,5 +2349,587 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&script);
+    }
+
+    #[test]
+    fn convert_runtime_control_to_ipc_propagates_overlay_deleted() {
+        let mut overlay = hiraku_engine::VfsOverlay::default();
+        overlay.insert_text("scripts/main.hks", "narrate(\"hi\")");
+        overlay.redirect_file("textures/bg.png", PathBuf::from("/tmp/bg.png"));
+        overlay.hide_path("scripts/removed.hks");
+        overlay.hide_path("characters/old.char.hson");
+
+        let ipc_plain = convert_runtime_control_to_ipc(RuntimeControl::RestartWithOverlay {
+            overlay: overlay.clone(),
+            entry_script: Some("scripts/main.hks".into()),
+        });
+        match ipc_plain {
+            IpcRuntimeControl::RestartWithOverlay {
+                overlay_files,
+                overlay_redirects,
+                overlay_deleted,
+                entry_script,
+                target_line,
+            } => {
+                assert!(overlay_files.contains_key("scripts/main.hks"));
+                assert_eq!(
+                    overlay_redirects.get("textures/bg.png"),
+                    Some(&PathBuf::from("/tmp/bg.png"))
+                );
+                assert!(overlay_deleted.contains("scripts/removed.hks"));
+                assert!(overlay_deleted.contains("characters/old.char.hson"));
+                assert_eq!(entry_script.as_deref(), Some("scripts/main.hks"));
+                assert_eq!(target_line, None);
+            }
+            other => panic!("expected RestartWithOverlay, got {other:?}"),
+        }
+
+        let ipc_seek = convert_runtime_control_to_ipc(RuntimeControl::RestartWithOverlayAtLine {
+            overlay,
+            entry_script: Some("scripts/main.hks".into()),
+            target_line: Some(42),
+        });
+        match ipc_seek {
+            IpcRuntimeControl::RestartWithOverlay {
+                overlay_deleted,
+                target_line,
+                ..
+            } => {
+                assert!(overlay_deleted.contains("scripts/removed.hks"));
+                assert!(overlay_deleted.contains("characters/old.char.hson"));
+                assert_eq!(target_line, Some(42));
+            }
+            other => panic!("expected RestartWithOverlay, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_frame_ack_tracker_acks_superseded_pending_and_dropped_frames() {
+        let mut tracker = HostFrameAckTracker::default();
+        let f1 = PendingFrame {
+            generation: 1,
+            slot: 0,
+            width: 1280,
+            height: 720,
+            frame_seq: 1,
+        };
+        let f2 = PendingFrame {
+            generation: 1,
+            slot: 1,
+            width: 1280,
+            height: 720,
+            frame_seq: 2,
+        };
+
+        assert!(tracker.on_frame_ready(f1, false).is_empty());
+        // Overwriting an unpresented pending frame must immediately ACK the superseded lease.
+        assert_eq!(
+            tracker.on_frame_ready(f2, false),
+            vec![HostToRunner::AckFrame {
+                surface_generation: 1,
+                slot: 0,
+                frame_seq: 1,
+            }]
+        );
+
+        // Dropping an unpresentable pending frame (e.g. import error / missing generation) must ACK it.
+        assert_eq!(
+            tracker.drop_pending_frame(),
+            Some(HostToRunner::AckFrame {
+                surface_generation: 1,
+                slot: 1,
+                frame_seq: 2,
+            })
+        );
+        assert!(tracker.pending_frame().is_none());
+    }
+
+    #[test]
+    fn host_frame_ack_tracker_rotates_displayed_and_respects_seek_freeze() {
+        let mut tracker = HostFrameAckTracker::default();
+        let mk = |generation, slot, frame_seq| PendingFrame {
+            generation,
+            slot,
+            width: 1920,
+            height: 1080,
+            frame_seq,
+        };
+
+        // Present initial frame in slot 0 (seq 1): no prior slot to ACK.
+        assert!(tracker.on_frame_ready(mk(1, 0, 1), false).is_empty());
+        let (presented, ack) = tracker.present_pending_frame().expect("present f1");
+        assert_eq!(presented.frame_seq, 1);
+        assert_eq!(ack, None);
+
+        // Present next frame in slot 1 (seq 2): must ACK slot 0 (seq 1).
+        assert!(tracker.on_frame_ready(mk(1, 1, 2), false).is_empty());
+        let (presented, ack) = tracker.present_pending_frame().expect("present f2");
+        assert_eq!(presented.frame_seq, 2);
+        assert_eq!(
+            ack,
+            Some(HostToRunner::AckFrame {
+                surface_generation: 1,
+                slot: 0,
+                frame_seq: 1,
+            })
+        );
+
+        // Begin seek freeze: pins currently displayed slot 1 (seq 2).
+        assert_eq!(
+            tracker.sync_freeze_and_seek(true, true, Some((1, 1))),
+            SyncFreezeAcks::default()
+        );
+
+        // Pre-activation or active-seek frames arriving while awaiting seek completion must be
+        // discarded and ACKed immediately so the non-pinned slot stays free and never deadlocks a
+        // strict 2-slot runner.
+        assert_eq!(
+            tracker.on_frame_ready(mk(1, 0, 3), true),
+            vec![HostToRunner::AckFrame {
+                surface_generation: 1,
+                slot: 0,
+                frame_seq: 3,
+            }]
+        );
+        assert!(tracker.pending_frame().is_none());
+
+        // Seek finishes (still frozen during settle countdown, awaiting_seek == false):
+        // destination frame in gen 2 slot 0 (seq 4) is presented, while pinned slot
+        // (gen 1, slot 1, seq 2) stays held and gen 1 is NOT retired yet.
+        assert_eq!(
+            tracker.sync_freeze_and_seek(true, false, Some((1, 1))),
+            SyncFreezeAcks::default()
+        );
+        assert!(tracker.on_frame_ready(mk(2, 0, 4), false).is_empty());
+        let (presented, ack) = tracker.present_pending_frame().expect("present destination");
+        assert_eq!(presented.generation, 2);
+        assert_eq!(presented.slot, 0);
+        assert_eq!(ack, None);
+        assert!(tracker.retireable_generations([1, 2].into_iter()).is_empty());
+
+        // Unfreeze: must defer-ACK pinned (gen 1, slot 1, seq 2), and now gen 1 is safe to retire.
+        assert_eq!(
+            tracker.sync_freeze_and_seek(false, false, None),
+            SyncFreezeAcks {
+                immediate_acks: Vec::new(),
+                deferred_displayed_acks: vec![HostToRunner::AckFrame {
+                    surface_generation: 1,
+                    slot: 1,
+                    frame_seq: 2,
+                }],
+                restored_canvas: None,
+            }
+        );
+        assert_eq!(tracker.retireable_generations([1, 2].into_iter()), vec![1]);
+
+        // Duplicate delivery of the exact currently displayed lease must never ACK the displayed slot.
+        assert!(tracker.on_frame_ready(mk(2, 0, 4), false).is_empty());
+        let (_presented, ack) = tracker.present_pending_frame().expect("re-present same lease");
+        assert_eq!(ack, None);
+    }
+
+    #[test]
+    fn host_frame_ack_tracker_prevents_two_slot_starvation_during_pre_activation_and_rapid_reseek() {
+        let mut tracker = HostFrameAckTracker::default();
+        let mk = |generation, slot, frame_seq| PendingFrame {
+            generation,
+            slot,
+            width: 1920,
+            height: 1080,
+            frame_seq,
+        };
+
+        // Display slot 0 (seq 1).
+        assert!(tracker.on_frame_ready(mk(1, 0, 1), false).is_empty());
+        let (_, ack) = tracker.present_pending_frame().expect("present slot 0");
+        assert_eq!(ack, None);
+
+        // User initiates `begin_seek`: ViewportSeekFreezeState sets `awaiting_seek_finish = true`
+        // BEFORE the runner reports `Compiling`/`seeking` (`status.seeking == false`).
+        let freeze_pre_activation = ViewportSeekFreezeState {
+            awaiting_seek_finish: true,
+            ..Default::default()
+        };
+        let idle_status = RuntimeControlStatus::default();
+        assert!(freeze_is_awaiting_seek(
+            Some(&freeze_pre_activation),
+            &idle_status,
+            false,
+        ));
+
+        // An already-in-flight pre-seek frame arrives on slot 1 (seq 2) before runner status
+        // updates. Host must pin slot 0 and immediately discard & ACK slot 1 so slot 1 stays free!
+        assert_eq!(tracker.reconcile_pinned_freeze(Some((1, 0))), None);
+        assert_eq!(
+            tracker.on_frame_ready(
+                mk(1, 1, 2),
+                freeze_is_awaiting_seek(Some(&freeze_pre_activation), &idle_status, false),
+            ),
+            vec![HostToRunner::AckFrame {
+                surface_generation: 1,
+                slot: 1,
+                frame_seq: 2,
+            }]
+        );
+        assert_eq!(
+            tracker.displayed,
+            Some(SlotLease {
+                generation: 1,
+                slot: 0,
+                frame_seq: 1,
+            })
+        );
+        assert_eq!(tracker.pinned_freeze, tracker.displayed);
+
+        // Phase 3 settle (`awaiting_seek_finish == false`, `unfreeze_countdown == 2`):
+        // destination frame arrives on slot 1 (seq 3) and is promoted to `displayed`.
+        let freeze_settling = ViewportSeekFreezeState {
+            awaiting_seek_finish: false,
+            unfreeze_countdown: 2,
+            ..Default::default()
+        };
+        assert!(!freeze_is_awaiting_seek(
+            Some(&freeze_settling),
+            &idle_status,
+            true,
+        ));
+        assert!(tracker.on_frame_ready(mk(1, 1, 3), false).is_empty());
+        let (_, ack) = tracker.present_pending_frame().expect("present settled");
+        assert_eq!(ack, None);
+
+        // Rapid consecutive seek triggered during Phase 3 (`awaiting_seek_finish` flips back to
+        // true while slot 0 is still pinned and slot 1 is displayed): must immediately queue a
+        // deferred ACK for slot 1 (seq 3) and revert `displayed` back to pinned slot 0 (seq 1).
+        let sync = tracker.sync_freeze_and_seek(true, true, Some((1, 0)));
+        assert!(sync.immediate_acks.is_empty());
+        assert_eq!(
+            sync.deferred_displayed_acks,
+            vec![HostToRunner::AckFrame {
+                surface_generation: 1,
+                slot: 1,
+                frame_seq: 3,
+            }]
+        );
+        assert_eq!(
+            sync.restored_canvas,
+            Some(SlotLease {
+                generation: 1,
+                slot: 0,
+                frame_seq: 1,
+            })
+        );
+        assert_eq!(tracker.displayed, tracker.pinned_freeze);
+    }
+
+    #[test]
+    fn seek_completion_in_same_poll_batch_preserves_destination_frame_while_awaiting_seek_finish() {
+        let mut tracker = HostFrameAckTracker::default();
+        let mk = |generation, slot, frame_seq| PendingFrame {
+            generation,
+            slot,
+            width: 1920,
+            height: 1080,
+            frame_seq,
+        };
+
+        // Initial displayed frame on slot 0 (seq 1), then freeze begins (`awaiting_seek_finish`).
+        assert!(tracker.on_frame_ready(mk(1, 0, 1), false).is_empty());
+        let _ = tracker.present_pending_frame();
+        assert_eq!(tracker.reconcile_pinned_freeze(Some((1, 0))), None);
+
+        // Freeze still has `awaiting_seek_finish == true` because `tick_seek_freeze_state` has not
+        // run yet on this tick, while the poll batch already observed seeking (`observed_active`)
+        // and then received `StatusUpdate(ready=true, seeking=false, Restarted)` right before the
+        // destination `FrameReady` (e.g. while paused).
+        let freeze_before_tick = ViewportSeekFreezeState {
+            awaiting_seek_finish: true,
+            observed_seek_active: false,
+            ..Default::default()
+        };
+        let completed_status = RuntimeControlStatus {
+            ready: true,
+            restart: RestartState::Restarted,
+            seeking: false,
+            ..Default::default()
+        };
+
+        // Pre-activation (no active seek observed yet): still discards stale in-flight frames.
+        assert!(freeze_is_awaiting_seek(
+            Some(&freeze_before_tick),
+            &completed_status,
+            false,
+        ));
+
+        // Same-batch seek completion (active seek was observed earlier in the batch, or on a prior
+        // tick via `freeze.observed_seek_active`): must NOT discard the destination frame!
+        let discard = freeze_is_awaiting_seek(Some(&freeze_before_tick), &completed_status, true);
+        assert!(!discard);
+        assert!(tracker.on_frame_ready(mk(1, 1, 2), discard).is_empty());
+        assert_eq!(tracker.pending_frame(), Some(mk(1, 1, 2)));
+
+        let (presented, prev_ack) = tracker
+            .present_pending_frame()
+            .expect("destination frame must be preserved and presented");
+        assert_eq!(presented.slot, 1);
+        assert_eq!(presented.frame_seq, 2);
+        assert_eq!(prev_ack, None);
+    }
+
+    #[test]
+    fn deferred_displayed_slot_acks_wait_for_gpu_completion_and_ignore_closed_sessions() {
+        let mut bridge = HostRenderBridge::default();
+        let waker: WinitWaker = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::channel::<HostToRunner>();
+        let sink: DeferredAckSink = Arc::new(Mutex::new(Some(tx)));
+
+        let ack1 = HostToRunner::AckFrame {
+            surface_generation: 1,
+            slot: 0,
+            frame_seq: 1,
+        };
+        bridge.pending_gpu_acks.push(DeferredGpuAck {
+            ack: ack1.clone(),
+            sink: Arc::clone(&sink),
+        });
+
+        // Before RenderApp flushes and the GPU fence fires, nothing is sent to the runner.
+        assert!(rx.try_recv().is_err());
+
+        let mut fence_cb: Option<Box<dyn FnOnce() + Send + 'static>> = None;
+        flush_deferred_gpu_acks_with(&mut bridge, Arc::clone(&waker), |cb| {
+            fence_cb = Some(cb);
+        });
+        assert!(bridge.pending_gpu_acks.is_empty());
+        assert_eq!(bridge.in_flight_gpu_acks.load(Ordering::Acquire), 1);
+        assert!(
+            rx.try_recv().is_err(),
+            "displayed-slot ACK must not be sent before GPU work completes"
+        );
+
+        // Once the GPU completion callback runs, the deferred ACK is delivered and in-flight drops to 0.
+        fence_cb.take().expect("registered GPU fence")();
+        assert_eq!(rx.try_recv().ok(), Some(ack1));
+        assert_eq!(bridge.in_flight_gpu_acks.load(Ordering::Acquire), 0);
+
+        // If a session shuts down before its GPU fence fires, the ACK is cleanly ignored.
+        let ack2 = HostToRunner::AckFrame {
+            surface_generation: 1,
+            slot: 1,
+            frame_seq: 2,
+        };
+        bridge.pending_gpu_acks.push(DeferredGpuAck {
+            ack: ack2,
+            sink: Arc::clone(&sink),
+        });
+        let mut stale_cb: Option<Box<dyn FnOnce() + Send + 'static>> = None;
+        flush_deferred_gpu_acks_with(&mut bridge, waker, |cb| {
+            stale_cb = Some(cb);
+        });
+        // Simulate session shutdown dropping the Sender immediately.
+        sink.lock().expect("lock").take();
+        stale_cb.take().expect("registered stale fence")();
+        assert_eq!(bridge.in_flight_gpu_acks.load(Ordering::Acquire), 0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn apply_pending_presented_frame_runs_before_viewport_sync_canvas_image_in_same_update() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<bevy::input_focus::InputFocus>()
+            .init_resource::<crate::layout::EditorLayoutState>()
+            .add_message::<RequestRedraw>();
+
+        let mut cfg = EngineIpcHostConfig::new(std::env::temp_dir(), None, false);
+        cfg.auto_spawn = false;
+        app.add_plugins((
+            EngineIpcHostPlugin::with_config(cfg),
+            crate::ui::viewport::ViewportPlugin,
+        ));
+
+        let (slot0_handle, slot1_handle) = {
+            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+            (
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+            )
+        };
+        let initial_canvas = app.world().resource::<HirakuCanvas>().image.clone();
+        let img_entity = app
+            .world_mut()
+            .spawn((
+                crate::ui::viewport::GameViewportImage,
+                ImageNode::new(initial_canvas),
+                Node::default(),
+                BorderColor::default(),
+            ))
+            .id();
+
+        {
+            let mut host = app.world_mut().resource_mut::<EngineIpcHostState>();
+            host.generations.insert(
+                1,
+                SurfaceGenerationEntry {
+                    backend: SharedSurfaceBackend::MacOsIoSurface,
+                    width: 1280,
+                    height: 720,
+                    handles: [slot0_handle.clone(), slot1_handle.clone()],
+                    imported_ready: Arc::new(AtomicBool::new(true)),
+                    import_error: Arc::new(Mutex::new(None)),
+                },
+            );
+            host.frame_acks.on_frame_ready(
+                PendingFrame {
+                    generation: 1,
+                    slot: 1,
+                    width: 1280,
+                    height: 720,
+                    frame_seq: 1,
+                },
+                false,
+            );
+        }
+
+        // A single Update tick must both present slot 1 onto HirakuCanvas AND sync ImageNode to
+        // slot 1 before RenderApp runs.
+        app.update();
+
+        assert_eq!(app.world().resource::<HirakuCanvas>().image, slot1_handle);
+        let image_node = app
+            .world()
+            .entity(img_entity)
+            .get::<ImageNode>()
+            .expect("ImageNode");
+        assert_eq!(image_node.image, slot1_handle);
+    }
+
+    #[test]
+    fn back_to_back_freeze_reconciles_pinned_slot_to_new_frozen_frame() {
+        let mut tracker = HostFrameAckTracker::default();
+        let mk = |generation, slot, frame_seq| PendingFrame {
+            generation,
+            slot,
+            width: 1920,
+            height: 1080,
+            frame_seq,
+        };
+
+        // Present slot A (gen 1, slot 0, seq 1) and pin it during freeze #1.
+        assert!(tracker.on_frame_ready(mk(1, 0, 1), false).is_empty());
+        let _ = tracker.present_pending_frame();
+        assert_eq!(
+            tracker.sync_freeze_and_seek(true, false, Some((1, 0))),
+            SyncFreezeAcks::default()
+        );
+
+        // Destination frame arrives on slot B (gen 2, slot 1, seq 2) during Phase 3 settle.
+        assert!(tracker.on_frame_ready(mk(2, 1, 2), false).is_empty());
+        let (_, ack) = tracker.present_pending_frame().expect("present slot B");
+        assert_eq!(ack, None);
+
+        // Before the host ever observes `!is_frozen`, ViewportSeekFreezeState unfroze and
+        // immediately re-captured slot B as its new `frozen_frame` for a consecutive seek!
+        let sync = tracker.sync_freeze_and_seek(true, true, Some((2, 1)));
+        assert!(sync.immediate_acks.is_empty());
+        // Must defer-ACK stale slot A (gen 1, slot 0, seq 1), NEVER slot B!
+        assert_eq!(
+            sync.deferred_displayed_acks,
+            vec![HostToRunner::AckFrame {
+                surface_generation: 1,
+                slot: 0,
+                frame_seq: 1,
+            }]
+        );
+        assert_eq!(sync.restored_canvas, None);
+        assert_eq!(
+            tracker.pinned_freeze,
+            Some(SlotLease {
+                generation: 2,
+                slot: 1,
+                frame_seq: 2,
+            })
+        );
+        assert_eq!(tracker.displayed, tracker.pinned_freeze);
+        assert_eq!(tracker.retireable_generations([1, 2].into_iter()), vec![1]);
+    }
+
+    #[test]
+    fn restoring_pinned_frame_from_older_generation_restores_canvas_image_and_size() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<ViewportSeekFreezeState>()
+            .add_message::<RequestRedraw>();
+
+        let mut cfg = EngineIpcHostConfig::new(std::env::temp_dir(), None, false);
+        cfg.auto_spawn = false;
+        app.add_plugins(EngineIpcHostPlugin::with_config(cfg));
+
+        let (gen1_s0, gen1_s1, gen2_s0, gen2_s1) = {
+            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+            (
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+                images.add(make_placeholder_canvas_image()),
+            )
+        };
+
+        {
+            let mut host = app.world_mut().resource_mut::<EngineIpcHostState>();
+            host.generations.insert(
+                1,
+                SurfaceGenerationEntry {
+                    backend: SharedSurfaceBackend::MacOsIoSurface,
+                    width: 1280,
+                    height: 720,
+                    handles: [gen1_s0.clone(), gen1_s1.clone()],
+                    imported_ready: Arc::new(AtomicBool::new(true)),
+                    import_error: Arc::new(Mutex::new(None)),
+                },
+            );
+            host.generations.insert(
+                2,
+                SurfaceGenerationEntry {
+                    backend: SharedSurfaceBackend::MacOsIoSurface,
+                    width: 1920,
+                    height: 1080,
+                    handles: [gen2_s0.clone(), gen2_s1.clone()],
+                    imported_ready: Arc::new(AtomicBool::new(true)),
+                    import_error: Arc::new(Mutex::new(None)),
+                },
+            );
+            // Gen 1 slot 0 (1280x720) was pinned by freeze, and Gen 2 slot 1 (1920x1080) was
+            // subsequently promoted to displayed during Phase 3 settle.
+            host.frame_acks.pinned_freeze = Some(SlotLease {
+                generation: 1,
+                slot: 0,
+                frame_seq: 1,
+            });
+            host.frame_acks.displayed = Some(SlotLease {
+                generation: 2,
+                slot: 1,
+                frame_seq: 2,
+            });
+        }
+        {
+            let mut canvas = app.world_mut().resource_mut::<HirakuCanvas>();
+            canvas.image = gen2_s1.clone();
+            canvas.size = UVec2::new(1920, 1080);
+        }
+        {
+            let mut freeze = app.world_mut().resource_mut::<ViewportSeekFreezeState>();
+            freeze.frozen_frame = Some(gen1_s0.clone());
+            freeze.awaiting_seek_finish = true;
+        }
+
+        // Rapid re-seek restores pinned Gen 1 slot 0 -> both canvas.image AND canvas.size must match 1280x720!
+        app.update();
+
+        let canvas = app.world().resource::<HirakuCanvas>();
+        assert_eq!(canvas.image, gen1_s0);
+        assert_eq!(canvas.size, UVec2::new(1280, 720));
     }
 }

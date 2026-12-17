@@ -233,6 +233,13 @@ pub struct ViewportCrashBanner;
 #[derive(Component, Default, Clone, Copy)]
 pub struct ViewportCrashSummaryText;
 
+/// System set for viewport seek-freeze updates and `HirakuCanvas` -> `ImageNode` synchronization.
+///
+/// `EngineIpcHostPlugin` schedules frame presentation `.before(ViewportSyncSet)` so `ImageNode`
+/// switches to a newly presented shared-surface slot on the same frame before GPU submission.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewportSyncSet;
+
 pub struct ViewportPlugin;
 
 impl Plugin for ViewportPlugin {
@@ -248,7 +255,8 @@ impl Plugin for ViewportPlugin {
                     apply_editor_pause_to_scene_clock,
                     forward_focused_keyboard_to_hiraku.in_set(hiraku_engine::input::HirakuHostInput),
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(ViewportSyncSet),
             )
             .add_systems(Last, schedule_runtime_redraw_deadline);
 

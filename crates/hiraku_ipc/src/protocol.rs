@@ -1,12 +1,12 @@
 //! Serializable Editor <-> Engine IPC protocol messages.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 /// Wire protocol version verified during the initial [`HostToRunner::Hello`] handshake.
-pub const IPC_PROTOCOL_VERSION: u32 = 1;
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
 
 /// Messages sent from the Editor host process to the headless Engine runner process.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,10 +36,11 @@ pub enum HostToRunner {
     },
     /// High-level visual novel input action.
     ActionInput(IpcAction),
-    /// Confirms the host has finished displaying/sampling a previously delivered frame slot.
+    /// Releases the exact slot lease announced by [`RunnerToHost::FrameReady`].
     AckFrame {
         surface_generation: u64,
         slot: u8,
+        frame_seq: u64,
     },
     /// Requests graceful runner termination.
     Shutdown,
@@ -63,6 +64,8 @@ pub enum IpcRuntimeControl {
     RestartWithOverlay {
         overlay_files: BTreeMap<String, Vec<u8>>,
         overlay_redirects: BTreeMap<String, PathBuf>,
+        #[serde(default)]
+        overlay_deleted: BTreeSet<String>,
         entry_script: Option<String>,
         target_line: Option<usize>,
     },

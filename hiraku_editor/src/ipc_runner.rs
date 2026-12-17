@@ -16,7 +16,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
@@ -123,48 +123,151 @@ impl IpcWriter {
     }
 }
 
-/// Tracks Host frame acknowledgments so the runner never overwrites a slot the Host is reading.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SlotLease {
+    #[default]
+    Free,
+    InFlight {
+        frame_seq: u64,
+    },
+}
+
+const EXPORT_RETRY_BASE_BACKOFF_MS: u64 = 50;
+const EXPORT_RETRY_MAX_BACKOFF_MS: u64 = 1_000;
+
+fn export_retry_backoff(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(5);
+    let ms = EXPORT_RETRY_BASE_BACKOFF_MS
+        .saturating_mul(1u64 << shift)
+        .min(EXPORT_RETRY_MAX_BACKOFF_MS);
+    Duration::from_millis(ms)
+}
+
+/// Each slot belongs to the host until it acknowledges that specific frame.
 #[derive(Default)]
 struct SharedAckState {
     generation: u64,
-    last_published_slot: Option<u8>,
-    last_acked_slot: Option<u8>,
+    slots: [SlotLease; 2],
+    next_preferred_slot: usize,
+    /// Set only when publishing was deferred because both slots were in-flight.
+    pending_redraw: bool,
+    /// Separate bounded backoff for GPU poll / SHM sync / IPC send failures so paused
+    /// runners sleep instead of spinning on persistent export errors.
+    export_retry_after: Option<Instant>,
+    consecutive_export_failures: u32,
 }
 
 impl SharedAckState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     fn reset_for_generation(&mut self, generation: u64) {
+        self.reset();
         self.generation = generation;
-        self.last_published_slot = None;
-        self.last_acked_slot = None;
     }
 
-    fn record_ack(&mut self, generation: u64, slot: u8) {
-        if generation == self.generation && slot < 2 {
-            self.last_acked_slot = Some(slot);
+    fn pick_free_slot(&self, generation: u64) -> Option<usize> {
+        if generation == 0 || generation != self.generation {
+            return None;
+        }
+        let preferred = self.next_preferred_slot % 2;
+        [preferred, 1 - preferred]
+            .into_iter()
+            .find(|&slot| self.slots[slot] == SlotLease::Free)
+    }
+
+    fn mark_published(&mut self, generation: u64, slot: u8, frame_seq: u64) -> bool {
+        let slot = usize::from(slot);
+        if generation == 0
+            || generation != self.generation
+            || self.slots.get(slot) != Some(&SlotLease::Free)
+        {
+            return false;
+        }
+        self.slots[slot] = SlotLease::InFlight { frame_seq };
+        self.next_preferred_slot = 1 - slot;
+        self.pending_redraw = false;
+        self.export_retry_after = None;
+        self.consecutive_export_failures = 0;
+        true
+    }
+
+    fn release_unpublished(&mut self, generation: u64, slot: u8, frame_seq: u64) {
+        self.release_unpublished_at(generation, slot, frame_seq, Instant::now());
+    }
+
+    fn release_unpublished_at(
+        &mut self,
+        generation: u64,
+        slot: u8,
+        frame_seq: u64,
+        now: Instant,
+    ) {
+        if self.record_ack(generation, slot, frame_seq) {
+            self.note_export_failure_at(generation, now);
         }
     }
 
-    fn mark_published(&mut self, generation: u64, slot: u8) {
-        if generation == self.generation {
-            self.last_published_slot = Some(slot);
+    fn record_ack(&mut self, generation: u64, slot: u8, frame_seq: u64) -> bool {
+        let slot = usize::from(slot);
+        if generation != self.generation
+            || self.slots.get(slot) != Some(&SlotLease::InFlight { frame_seq })
+        {
+            return false;
+        }
+        self.slots[slot] = SlotLease::Free;
+        true
+    }
+
+    fn note_redraw_deferred(&mut self, generation: u64) {
+        if generation != 0 && generation == self.generation {
+            self.pending_redraw = true;
         }
     }
 
-    fn pick_back_slot(&self, generation: u64, fallback_next: usize) -> usize {
-        if self.generation == generation {
-            if let Some(acked) = self.last_acked_slot
-                && self.last_published_slot != Some(acked)
-                && acked < 2
-            {
-                return acked as usize;
-            }
-            if let Some(published) = self.last_published_slot
-                && published < 2
-            {
-                return 1 - (published as usize);
-            }
+    fn has_pending_redraw(&self, generation: u64) -> bool {
+        generation != 0 && generation == self.generation && self.pending_redraw
+    }
+
+    fn note_export_failure(&mut self, generation: u64) {
+        self.note_export_failure_at(generation, Instant::now());
+    }
+
+    fn note_export_failure_at(&mut self, generation: u64, now: Instant) {
+        if generation == 0 || generation != self.generation {
+            return;
         }
-        fallback_next % 2
+        self.pending_redraw = false;
+        self.consecutive_export_failures = self.consecutive_export_failures.saturating_add(1);
+        let delay = export_retry_backoff(self.consecutive_export_failures);
+        self.export_retry_after = Some(now + delay);
+    }
+
+    fn is_in_export_backoff_at(&self, generation: u64, now: Instant) -> bool {
+        generation != 0
+            && generation == self.generation
+            && self.export_retry_after.is_some_and(|due| now < due)
+    }
+
+    fn is_export_retry_due_at(&self, generation: u64, now: Instant) -> bool {
+        generation != 0
+            && generation == self.generation
+            && self.export_retry_after.is_some_and(|due| now >= due)
+    }
+
+    fn should_wake_for_deferred_redraw(&self) -> bool {
+        self.should_wake_for_deferred_redraw_at(Instant::now())
+    }
+
+    fn should_wake_for_deferred_redraw_at(&self, now: Instant) -> bool {
+        if self.pick_free_slot(self.generation).is_none() {
+            return false;
+        }
+        if self.pending_redraw {
+            return true;
+        }
+        self.is_export_retry_due_at(self.generation, now)
     }
 }
 
@@ -207,6 +310,7 @@ impl WakeSignal {
 #[derive(Resource)]
 struct RunnerIpcChannel {
     writer: IpcWriter,
+    ack_state: Arc<Mutex<SharedAckState>>,
     rx: Mutex<mpsc::Receiver<HostToRunner>>,
     disconnected: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
@@ -263,7 +367,6 @@ struct SharedSurfaceExportState {
     width: u32,
     height: u32,
     slots: Option<[ExportedSharedSurface; 2]>,
-    next_slot: usize,
     last_published_generation: u64,
     frame_seq: u64,
 }
@@ -401,6 +504,7 @@ pub fn run_engine_ipc_runner(args: EngineRunnerArgs) -> ExitCode {
             start_paused: args.start_paused,
             channel: Mutex::new(Some(RunnerIpcChannel {
                 writer: writer.clone(),
+                ack_state: Arc::clone(&ack_state),
                 rx: Mutex::new(rx),
                 disconnected,
                 shutdown_requested,
@@ -508,16 +612,16 @@ fn spawn_reader_thread(
                     Ok(HostToRunner::AckFrame {
                         surface_generation,
                         slot,
+                        frame_seq,
                     }) => {
                         if let Ok(mut ack) = ack_state.lock() {
-                            ack.record_ack(surface_generation, slot);
+                            ack.record_ack(surface_generation, slot, frame_seq);
                         }
                         wake.notify();
                     }
                     Ok(HostToRunner::Shutdown) => {
                         shutdown_requested.store(true, Ordering::Release);
                         let _ = tx.send(HostToRunner::Shutdown);
-                        wake.notify();
                         break;
                     }
                     Ok(msg) => {
@@ -528,11 +632,14 @@ fn spawn_reader_thread(
                     }
                     Err(_) => {
                         disconnected.store(true, Ordering::Release);
-                        wake.notify();
                         break;
                     }
                 }
             }
+            if let Ok(mut ack) = ack_state.lock() {
+                ack.reset();
+            }
+            wake.notify();
         });
     rx
 }
@@ -724,6 +831,7 @@ fn convert_runtime_control(cmd: IpcRuntimeControl) -> RuntimeControl {
         IpcRuntimeControl::RestartWithOverlay {
             overlay_files,
             overlay_redirects,
+            overlay_deleted,
             entry_script,
             target_line,
         } => {
@@ -733,6 +841,9 @@ fn convert_runtime_control(cmd: IpcRuntimeControl) -> RuntimeControl {
             }
             for (path, target) in overlay_redirects {
                 overlay.redirect_file(path, target);
+            }
+            for path in overlay_deleted {
+                overlay.hide_path(path);
             }
             if target_line.is_some() {
                 RuntimeControl::RestartWithOverlayAtLine {
@@ -875,6 +986,13 @@ fn idle_sleep_when_paused(
         s.seeking || matches!(s.restart, RestartState::Compiling | RestartState::Applying)
     });
     if initialized && runner.effective_paused && runner.force_render_frames == 0 && !busy {
+        if channel
+            .ack_state
+            .lock()
+            .is_ok_and(|ack| ack.should_wake_for_deferred_redraw())
+        {
+            return;
+        }
         channel.wake.wait_timeout(Duration::from_millis(50));
     }
 }
@@ -907,6 +1025,13 @@ fn extract_canvas_target(
         extracted.image_id = None;
         extracted.should_publish = false;
     }
+}
+
+fn is_gpu_poll_complete(res: Result<wgpu::PollStatus, wgpu::PollError>) -> bool {
+    matches!(
+        res,
+        Ok(wgpu::PollStatus::WaitSucceeded | wgpu::PollStatus::QueueEmpty)
+    )
 }
 
 fn export_canvas_to_shared_surface(
@@ -965,7 +1090,6 @@ fn export_canvas_to_shared_surface(
                 state.width = width;
                 state.height = height;
                 state.slots = Some(pair);
-                state.next_slot = 0;
                 if let Ok(mut ack) = bridge.ack_state.lock() {
                     ack.reset_for_generation(next_gen);
                 }
@@ -981,20 +1105,32 @@ fn export_canvas_to_shared_surface(
         }
     }
 
-    let must_publish_initial = state.last_published_generation != state.generation;
-    if !extracted.should_publish && !must_publish_initial {
-        return;
-    }
-
     let Some(slots) = state.slots.as_ref() else {
         return;
     };
 
-    let back_slot = bridge
-        .ack_state
-        .lock()
-        .map(|ack| ack.pick_back_slot(state.generation, state.next_slot))
-        .unwrap_or(state.next_slot % 2);
+    // Only the render system publishes. The reader can release slots while the GPU runs.
+    let back_slot = {
+        let Ok(mut ack) = bridge.ack_state.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if ack.is_in_export_backoff_at(state.generation, now) {
+            return;
+        }
+        let must_publish_initial = state.last_published_generation != state.generation;
+        let deferred_redraw = ack.has_pending_redraw(state.generation);
+        let export_retry_due = ack.is_export_retry_due_at(state.generation, now);
+        if !extracted.should_publish && !must_publish_initial && !deferred_redraw && !export_retry_due
+        {
+            return;
+        }
+        let Some(slot) = ack.pick_free_slot(state.generation) else {
+            ack.note_redraw_deferred(state.generation);
+            return;
+        };
+        slot
+    };
     let dst_surface = &slots[back_slot];
 
     let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
@@ -1011,56 +1147,195 @@ fn export_canvas_to_shared_surface(
     );
     let submission_index = render_queue.submit([encoder.finish()]);
 
-    let _ = render_device.poll(PollType::Wait {
+    let poll_result = render_device.poll(PollType::Wait {
         submission_index: Some(submission_index),
         timeout: Some(Duration::from_secs(5)),
     });
-
+    if !is_gpu_poll_complete(poll_result) {
+        bevy::log::warn!("IPC runner could not confirm GPU copy completion for slot {back_slot}");
+        if let Ok(mut ack) = bridge.ack_state.lock() {
+            ack.note_export_failure(state.generation);
+        }
+        return;
+    }
     if let Err(err) = dst_surface.sync_to_shared_memory(wgpu_device, &render_queue) {
         bevy::log::warn!("IPC runner ShmFallback sync failed: {err}");
+        if let Ok(mut ack) = bridge.ack_state.lock() {
+            ack.note_export_failure(state.generation);
+        }
         return;
     }
 
-    state.frame_seq = state.frame_seq.wrapping_add(1);
-    state.last_published_generation = state.generation;
-    state.next_slot = 1 - back_slot;
-    if let Ok(mut ack) = bridge.ack_state.lock() {
-        ack.mark_published(state.generation, back_slot as u8);
+    // Install the lease before sending so even an immediate ACK can release it.
+    let next_frame_seq = state.frame_seq.wrapping_add(1).max(1);
+    let slot = back_slot as u8;
+    if !bridge
+        .ack_state
+        .lock()
+        .is_ok_and(|mut ack| ack.mark_published(state.generation, slot, next_frame_seq))
+    {
+        return;
     }
 
-    let _ = bridge.writer.send(&RunnerToHost::FrameReady {
+    let frame = RunnerToHost::FrameReady {
         generation: state.generation,
-        slot: back_slot as u8,
+        slot,
         width,
         height,
-        frame_seq: state.frame_seq,
-    });
+        frame_seq: next_frame_seq,
+    };
+    if let Err(err) = bridge.writer.send(&frame) {
+        if let Ok(mut ack) = bridge.ack_state.lock() {
+            ack.release_unpublished(state.generation, slot, next_frame_seq);
+        }
+        bevy::log::warn!("IPC runner failed to send FrameReady: {err}");
+        return;
+    }
+    state.frame_seq = next_frame_seq;
+    state.last_published_generation = state.generation;
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
     use hiraku_ipc::IpcServer;
 
     #[test]
-    fn shared_ack_state_rotates_slots_and_respects_host_acks() {
+    fn third_frame_waits_for_an_exact_slot_ack_before_reuse() {
+        let mut ack = SharedAckState::default();
+        assert_eq!(ack.pick_free_slot(0), None);
+        assert!(!ack.mark_published(0, 0, 1));
+        ack.reset_for_generation(1);
+        assert_eq!(ack.pick_free_slot(2), None);
+        assert!(!ack.mark_published(2, 0, 1));
+        assert!(!ack.mark_published(1, 2, 1));
+
+        // No ACKs between frames 1, 2 and 3. Neither slot may be overwritten.
+        assert_eq!(ack.pick_free_slot(1), Some(0));
+        assert!(ack.mark_published(1, 0, 1));
+        assert_eq!(ack.pick_free_slot(1), Some(1));
+        assert!(ack.mark_published(1, 1, 2));
+        assert_eq!(ack.pick_free_slot(1), None);
+        ack.note_redraw_deferred(1);
+        assert!(!ack.mark_published(1, 0, 3));
+        assert!(ack.has_pending_redraw(1));
+        assert!(!ack.has_pending_redraw(2));
+        assert!(!ack.should_wake_for_deferred_redraw());
+        assert!(!ack.record_ack(1, 2, 1));
+        assert!(!ack.record_ack(1, 0, 2));
+        assert_eq!(ack.pick_free_slot(1), None);
+
+        assert!(ack.record_ack(1, 0, 1));
+        assert!(!ack.record_ack(1, 0, 1));
+        assert!(ack.should_wake_for_deferred_redraw());
+        assert_eq!(ack.pick_free_slot(1), Some(0));
+        assert!(ack.mark_published(1, 0, 3));
+        assert!(!ack.has_pending_redraw(1));
+        assert!(!ack.record_ack(1, 0, 1));
+        assert_eq!(ack.pick_free_slot(1), None);
+
+        ack.note_redraw_deferred(1);
+        ack.reset_for_generation(2);
+        ack.note_redraw_deferred(1);
+        assert!(!ack.has_pending_redraw(2));
+        assert_eq!(ack.pick_free_slot(2), Some(0));
+        assert!(ack.mark_published(2, 0, 3));
+        assert!(!ack.record_ack(1, 0, 3));
+        assert_eq!(ack.pick_free_slot(2), Some(1));
+        ack.note_redraw_deferred(2);
+        ack.reset();
+        assert_eq!(ack.pick_free_slot(2), None);
+        assert_eq!(ack.pick_free_slot(0), None);
+        assert!(!ack.has_pending_redraw(0));
+        assert!(!ack.record_ack(2, 0, 3));
+        ack.reset_for_generation(1);
+        assert_eq!(ack.pick_free_slot(1), Some(0));
+    }
+
+    #[test]
+    fn failed_send_rolls_back_only_the_matching_lease_and_retries() {
+        let t0 = Instant::now();
+        let mut ack = SharedAckState::default();
+        ack.reset_for_generation(4);
+        assert!(ack.mark_published(4, 0, 10));
+        assert!(ack.mark_published(4, 1, 11));
+        ack.release_unpublished_at(3, 1, 11, t0);
+        ack.release_unpublished_at(4, 1, 9, t0);
+        assert_eq!(ack.pick_free_slot(4), None);
+        assert!(!ack.has_pending_redraw(4));
+        ack.release_unpublished_at(4, 1, 11, t0);
+        assert!(!ack.has_pending_redraw(4));
+        assert!(ack.is_in_export_backoff_at(4, t0));
+        assert!(!ack.should_wake_for_deferred_redraw_at(t0));
+        let due = t0 + Duration::from_millis(EXPORT_RETRY_BASE_BACKOFF_MS);
+        assert!(!ack.is_in_export_backoff_at(4, due));
+        assert!(ack.should_wake_for_deferred_redraw_at(due));
+        assert_eq!(ack.pick_free_slot(4), Some(1));
+        assert!(ack.mark_published(4, 1, 11));
+        assert!(!ack.is_in_export_backoff_at(4, due));
+        assert!(!ack.is_export_retry_due_at(4, due));
+        assert!(ack.record_ack(4, 1, 11));
+        assert!(!ack.should_wake_for_deferred_redraw_at(due));
+        assert!(ack.record_ack(4, 0, 10));
+        assert_eq!(ack.pick_free_slot(4), Some(0));
+    }
+
+    #[test]
+    fn persistent_export_failures_apply_bounded_backoff_and_do_not_bypass_paused_idle_sleep() {
         let mut ack = SharedAckState::default();
         ack.reset_for_generation(1);
-        assert_eq!(ack.pick_back_slot(1, 0), 0);
+        let mut now = Instant::now();
 
-        ack.mark_published(1, 0);
-        assert_eq!(ack.pick_back_slot(1, 1), 1);
+        let expected_delays_ms = [50, 100, 200, 400, 800, 1_000, 1_000];
+        for expected_ms in expected_delays_ms {
+            ack.note_export_failure_at(1, now);
+            assert!(!ack.has_pending_redraw(1));
+            assert!(ack.is_in_export_backoff_at(1, now));
+            assert!(
+                !ack.should_wake_for_deferred_redraw_at(now),
+                "paused idle sleep must not be bypassed immediately after export failure"
+            );
 
-        ack.mark_published(1, 1);
-        ack.record_ack(1, 0);
-        assert_eq!(ack.pick_back_slot(1, 0), 0);
+            let just_before_due = now + Duration::from_millis(expected_ms - 1);
+            assert!(ack.is_in_export_backoff_at(1, just_before_due));
+            assert!(!ack.should_wake_for_deferred_redraw_at(just_before_due));
 
-        // Stale ack for old generation must not override current slot rotation.
+            let at_due = now + Duration::from_millis(expected_ms);
+            assert!(!ack.is_in_export_backoff_at(1, at_due));
+            assert!(ack.is_export_retry_due_at(1, at_due));
+            assert!(ack.should_wake_for_deferred_redraw_at(at_due));
+            now = at_due;
+        }
+
+        // Successful publish resets backoff immediately.
+        assert!(ack.mark_published(1, 0, 1));
+        assert!(!ack.is_in_export_backoff_at(1, now));
+        assert!(!ack.is_export_retry_due_at(1, now));
+        ack.note_export_failure_at(1, now);
+        let after_reset_due = now + Duration::from_millis(EXPORT_RETRY_BASE_BACKOFF_MS);
+        assert!(ack.is_in_export_backoff_at(1, now + Duration::from_millis(49)));
+        assert!(ack.is_export_retry_due_at(1, after_reset_due));
+
+        // New surface generation also resets backoff state.
         ack.reset_for_generation(2);
-        ack.record_ack(1, 1);
-        assert_eq!(ack.pick_back_slot(2, 0), 0);
+        assert!(!ack.is_in_export_backoff_at(2, now));
+        assert!(!ack.is_export_retry_due_at(2, now));
+        assert!(!ack.should_wake_for_deferred_redraw_at(after_reset_due));
+    }
+
+    #[test]
+    fn frame_ready_requires_completed_gpu_wait() {
+        use wgpu::{PollError, PollStatus};
+
+        assert!(is_gpu_poll_complete(Ok(PollStatus::WaitSucceeded)));
+        assert!(is_gpu_poll_complete(Ok(PollStatus::QueueEmpty)));
+        assert!(!is_gpu_poll_complete(Ok(PollStatus::Poll)));
+        assert!(!is_gpu_poll_complete(Err(PollError::Timeout)));
+        assert!(!is_gpu_poll_complete(Err(PollError::WrongSubmissionIndex(
+            2, 1
+        ))));
     }
 
     #[test]
@@ -1073,6 +1348,7 @@ mod tests {
         let cmd = convert_runtime_control(IpcRuntimeControl::RestartWithOverlay {
             overlay_files: files.clone(),
             overlay_redirects: redirects.clone(),
+            overlay_deleted: BTreeSet::from(["scripts/old.hks".into()]),
             entry_script: Some("startup.hks".into()),
             target_line: None,
         });
@@ -1082,7 +1358,11 @@ mod tests {
                 entry_script,
             } => {
                 assert_eq!(entry_script.as_deref(), Some("startup.hks"));
-                assert_eq!(overlay.files.get("startup.hks"), Some(&b"log(\"hi\")\n".to_vec()));
+                assert!(overlay.deleted.contains("scripts/old.hks"));
+                assert_eq!(
+                    overlay.files.get("startup.hks"),
+                    Some(&b"log(\"hi\")\n".to_vec())
+                );
                 assert_eq!(
                     overlay.redirects.get("textures/bg.png"),
                     Some(&PathBuf::from("/tmp/bg.png"))
@@ -1094,6 +1374,7 @@ mod tests {
         let seek_cmd = convert_runtime_control(IpcRuntimeControl::RestartWithOverlay {
             overlay_files: files,
             overlay_redirects: redirects,
+            overlay_deleted: BTreeSet::from(["startup.hks".into(), "textures/bg.png".into()]),
             entry_script: Some("startup.hks".into()),
             target_line: Some(12),
         });
@@ -1105,10 +1386,46 @@ mod tests {
             } => {
                 assert_eq!(entry_script.as_deref(), Some("startup.hks"));
                 assert_eq!(target_line, Some(12));
-                assert!(!overlay.is_empty());
+                assert!(overlay.files.is_empty());
+                assert!(overlay.redirects.is_empty());
+                assert!(overlay.deleted.contains("startup.hks"));
+                assert!(overlay.deleted.contains("textures/bg.png"));
             }
             other => panic!("expected RestartWithOverlayAtLine, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn deleted_only_overlay_survives_local_ipc_and_conversion() {
+        let server = IpcServer::bind_local().unwrap();
+        let endpoint = server.endpoint().clone();
+        let runner = std::thread::spawn(move || {
+            let mut conn = IpcConnection::connect(&endpoint).unwrap();
+            conn.recv_message::<HostToRunner>().unwrap()
+        });
+        let mut host = server.accept().unwrap();
+        let deleted = BTreeSet::from(["scripts/old.hks".into(), "textures/bg.png".into()]);
+        host.send_message(&HostToRunner::RuntimeControl(
+            IpcRuntimeControl::RestartWithOverlay {
+                overlay_files: BTreeMap::new(),
+                overlay_redirects: BTreeMap::new(),
+                overlay_deleted: deleted.clone(),
+                entry_script: None,
+                target_line: None,
+            },
+        ))
+        .unwrap();
+        let HostToRunner::RuntimeControl(cmd) = runner.join().unwrap() else {
+            panic!("expected RuntimeControl");
+        };
+        let RuntimeControl::RestartWithOverlay { overlay, .. } = convert_runtime_control(cmd)
+        else {
+            panic!("expected RestartWithOverlay");
+        };
+        assert_eq!(overlay.deleted, deleted);
+        assert!(overlay.files.is_empty());
+        assert!(overlay.redirects.is_empty());
+        assert!(!overlay.is_empty());
     }
 
     #[test]

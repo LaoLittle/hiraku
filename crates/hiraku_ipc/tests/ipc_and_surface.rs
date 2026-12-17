@@ -1,14 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 
+#[cfg(target_os = "macos")]
+use hiraku_ipc::detect_preferred_backend;
 use hiraku_ipc::{
     ExportedSharedSurface, HostToRunner, IPC_PROTOCOL_VERSION, ImportedSharedSurface, IpcAction,
     IpcConnection, IpcEndpoint, IpcLogLevel, IpcPointerPhase, IpcRestartState, IpcRuntimeControl,
     IpcRuntimeDiagnostic, IpcRuntimeStatus, IpcScrollUnit, IpcServer, RunnerToHost,
-    SharedPixelFormat, SharedSurfaceBackend, SharedSurfaceHandle, detect_preferred_backend,
-    generate_auth_token,
+    SharedPixelFormat, SharedSurfaceBackend, SharedSurfaceHandle, generate_auth_token,
 };
 
 #[test]
@@ -40,6 +41,7 @@ fn endpoint_cli_roundtrip_and_validation() {
 
 #[test]
 fn protocol_serialization_roundtrip() {
+    assert_eq!(IPC_PROTOCOL_VERSION, 2);
     let mut overlay_files = BTreeMap::new();
     overlay_files.insert("scripts/test.hks".to_string(), b"label start\n".to_vec());
     let mut overlay_redirects = BTreeMap::new();
@@ -65,6 +67,7 @@ fn protocol_serialization_roundtrip() {
         HostToRunner::RuntimeControl(IpcRuntimeControl::RestartWithOverlay {
             overlay_files,
             overlay_redirects,
+            overlay_deleted: BTreeSet::from(["scripts/old.hks".into()]),
             entry_script: Some("scripts/test.hks".into()),
             target_line: Some(10),
         }),
@@ -86,6 +89,7 @@ fn protocol_serialization_roundtrip() {
         HostToRunner::AckFrame {
             surface_generation: 3,
             slot: 1,
+            frame_seq: 7,
         },
         HostToRunner::Shutdown,
     ];
@@ -159,6 +163,55 @@ fn protocol_serialization_roundtrip() {
 }
 
 #[test]
+fn overlay_without_deleted_field_defaults_to_empty() {
+    let cmd: IpcRuntimeControl = serde_json::from_str(
+        r#"{"RestartWithOverlay":{"overlay_files":{},"overlay_redirects":{},"entry_script":null,"target_line":null}}"#,
+    )
+    .unwrap();
+    let IpcRuntimeControl::RestartWithOverlay {
+        overlay_deleted, ..
+    } = cmd
+    else {
+        panic!("expected RestartWithOverlay");
+    };
+    assert!(overlay_deleted.is_empty());
+}
+
+fn assert_local_host_message_roundtrip(message: HostToRunner) {
+    let server = IpcServer::bind_local().unwrap();
+    let endpoint = server.endpoint().clone();
+    let runner = thread::spawn(move || {
+        let mut conn = IpcConnection::connect(&endpoint).unwrap();
+        conn.recv_message::<HostToRunner>().unwrap()
+    });
+    let mut host = server.accept().unwrap();
+    host.send_message(&message).unwrap();
+    assert_eq!(runner.join().unwrap(), message);
+}
+
+#[test]
+fn vfs_overlay_deleted_paths_roundtrip_over_local_ipc() {
+    assert_local_host_message_roundtrip(HostToRunner::RuntimeControl(
+        IpcRuntimeControl::RestartWithOverlay {
+            overlay_files: BTreeMap::new(),
+            overlay_redirects: BTreeMap::new(),
+            overlay_deleted: BTreeSet::from(["scripts/old.hks".into(), "textures/bg.png".into()]),
+            entry_script: None,
+            target_line: None,
+        },
+    ));
+}
+
+#[test]
+fn ack_frame_lease_roundtrip_over_local_ipc() {
+    assert_local_host_message_roundtrip(HostToRunner::AckFrame {
+        surface_generation: 42,
+        slot: 1,
+        frame_seq: u64::MAX,
+    });
+}
+
+#[test]
 fn local_transport_framed_roundtrip_and_cleanup() {
     let server = IpcServer::bind_local().unwrap();
     let endpoint = server.endpoint().clone();
@@ -201,6 +254,7 @@ fn local_transport_framed_roundtrip_and_cleanup() {
                 IpcRuntimeControl::RestartWithOverlay {
                     overlay_files,
                     overlay_redirects: BTreeMap::new(),
+                    overlay_deleted: BTreeSet::new(),
                     entry_script: Some("startup.hks".into()),
                     target_line: None,
                 },
@@ -238,9 +292,14 @@ fn local_transport_framed_roundtrip_and_cleanup() {
     match overlay_msg {
         HostToRunner::RuntimeControl(IpcRuntimeControl::RestartWithOverlay {
             overlay_files,
+            overlay_deleted,
             ..
         }) => {
-            assert_eq!(overlay_files.get("large.bin").map(Vec::len), Some(256 * 1024));
+            assert_eq!(
+                overlay_files.get("large.bin").map(Vec::len),
+                Some(256 * 1024)
+            );
+            assert!(overlay_deleted.is_empty());
         }
         other => panic!("unexpected overlay message: {other:?}"),
     }
@@ -289,6 +348,7 @@ fn accept_timeout_and_full_duplex_clone() {
                     .send_message(&HostToRunner::AckFrame {
                         surface_generation: 1,
                         slot: (seq % 2) as u8,
+                        frame_seq: seq,
                     })
                     .unwrap();
             }
@@ -337,6 +397,7 @@ fn accept_timeout_and_full_duplex_clone() {
             HostToRunner::AckFrame {
                 surface_generation: 1,
                 slot: (seq % 2) as u8,
+                frame_seq: seq,
             }
         );
     }
