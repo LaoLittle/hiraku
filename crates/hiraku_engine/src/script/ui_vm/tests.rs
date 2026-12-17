@@ -182,7 +182,7 @@ fn story_text_templates_cross_the_ui_boundary_and_render_in_the_ui_language() {
         hiraku_script::ScriptSource { path: "card.hks".into(), namespace: None, source: ui_source.into() },
         hiraku_script::ScriptSource {
             path: "story.hks".into(), namespace: None,
-            source: "var name = \"爱丽丝\"\nui.open(@card.card, .{ label: '#id(\"card\")你好，#env.name' })\n".into(),
+            source: "var name = \"爱丽丝\"\nui.open(@card.card, .{ label: \"#id[card]你好，#env.name\" })\n".into(),
         },
     ], RenderOptions::plain()).expect("TextTemplate is a UI boundary type");
     let code = crate::script::story::StoryProgram::Project { program: story.program.clone(), entry: story.paths["story.hks"] };

@@ -38,12 +38,10 @@ impl LocalizableText {
     }
 }
 
-/// Translation identity marker extracted from an inline `#id(...)` directive.
+/// Translation identity marker extracted from an inline `#id[key]` directive.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextIdSpec {
-    /// Local disambiguation salt (`#id(1)`): hashed with `(path, source, salt)`.
-    Salt(i64),
-    /// Explicit stable translation key (`#id("speaker.hero")`).
+    /// Explicit stable translation key (`#id[speaker.hero]`, or legacy `#id("speaker.hero")`).
     Explicit(String),
 }
 
@@ -57,7 +55,7 @@ pub struct Template {
 }
 
 impl Template {
-    /// Validate the text, extract any top-level `#id(...)` directive, and
+    /// Validate the text, extract any top-level `#id[key]` directive, and
     /// collect its `#env` field paths without data.
     pub fn parse(source: &str) -> Result<Self, TextError> {
         let (clean, id) = crate::parser::extract_text_id(source)?;
@@ -227,22 +225,167 @@ mod tests {
 
     #[test]
     fn inline_id_directives_strip_from_source_and_render_empty() {
-        let salted = Template::parse("你好#id(1)").expect("salted");
-        assert_eq!(salted.source(), "你好");
-        assert_eq!(salted.id(), Some(&TextIdSpec::Salt(1)));
+        let trailing = Template::parse("動けない。#id[ch03_bridge]").expect("trailing bracket id");
+        assert_eq!(trailing.source(), "動けない。");
+        assert_eq!(
+            trailing.id(),
+            Some(&TextIdSpec::Explicit("ch03_bridge".into()))
+        );
 
-        let prefixed = Template::parse("#id(2);你好").expect("prefixed");
-        assert_eq!(prefixed.source(), "你好");
-        assert_eq!(prefixed.id(), Some(&TextIdSpec::Salt(2)));
+        let leading = Template::parse("#id[abcd]你好").expect("leading bracket id");
+        assert_eq!(leading.source(), "你好");
+        assert_eq!(leading.id(), Some(&TextIdSpec::Explicit("abcd".into())));
 
-        let explicit = Template::parse("アリス#id(\"speaker.hero\")").expect("explicit");
-        assert_eq!(explicit.source(), "アリス");
-        assert_eq!(explicit.id(), Some(&TextIdSpec::Explicit("speaker.hero".into())));
+        let full_charset =
+            Template::parse("#id[UI.Menu_01:save-btn]保存").expect("full safe charset");
+        assert_eq!(full_charset.source(), "保存");
+        assert_eq!(
+            full_charset.id(),
+            Some(&TextIdSpec::Explicit("UI.Menu_01:save-btn".into()))
+        );
 
-        assert_eq!(crate::parse("你好#id(1)").expect("plain").text, "你好");
-        assert!(Template::parse("#id(1)").is_err());
-        assert!(Template::parse("你好#id(1)#id(2)").is_err());
-        assert!(Template::parse("#strong[你好#id(1)]").is_err());
-        assert!(Template::parse("你好#id(\"\")").is_err());
+        // Raw byte slicing inside `#id[...]` without Typst markup evaluation.
+        for raw_key in ["_emph_", "a_b_c", "a--b", "a---b", "a...b", "-", "a.b:c-d_e"] {
+            let input = format!("前#id[{raw_key}]後");
+            let parsed = Template::parse(&input).expect(raw_key);
+            assert_eq!(parsed.source(), "前後", "{raw_key}");
+            assert_eq!(
+                parsed.id(),
+                Some(&TextIdSpec::Explicit(raw_key.into())),
+                "{raw_key}"
+            );
+            assert_eq!(crate::parse(&input).expect(raw_key).text, "前後");
+        }
+
+        // Legacy `#id("key")` compatibility.
+        let compat = Template::parse("アリス#id(\"speaker.hero\")").expect("compat string id");
+        assert_eq!(compat.source(), "アリス");
+        assert_eq!(
+            compat.id(),
+            Some(&TextIdSpec::Explicit("speaker.hero".into()))
+        );
+        let compat_semi =
+            Template::parse("#id(\"speaker.hero\");アリス").expect("compat semicolon");
+        assert_eq!(compat_semi.source(), "アリス");
+        assert_eq!(
+            compat_semi.id(),
+            Some(&TextIdSpec::Explicit("speaker.hero".into()))
+        );
+        let compat_adj = Template::parse("#id(\"speaker.hero\")アリス").expect("compat adjacent");
+        assert_eq!(compat_adj.source(), "アリス");
+        assert_eq!(
+            compat_adj.id(),
+            Some(&TextIdSpec::Explicit("speaker.hero".into()))
+        );
+        assert_eq!(
+            crate::parse("アリス#id(\"speaker.hero\")").expect("plain compat").text,
+            "アリス"
+        );
+    }
+
+    #[test]
+    fn inline_id_zero_width_never_swallows_whitespace() {
+        for (input, expected) in [
+            ("I have #id[abcd] apples", "I have  apples"),
+            ("#id[abcd] 你好", " 你好"),
+            ("你好 #id[abcd]", "你好 "),
+            ("　「#id[abcd]おはよう」", "　「おはよう」"),
+            ("I have#id[abcd]", "I have"),
+            ("#id[abcd]你好", "你好"),
+            ("#id[abcd];你好", "你好"),
+        ] {
+            let template = Template::parse(input).expect(input);
+            assert_eq!(template.source(), expected, "template source for {input:?}");
+            assert_eq!(
+                crate::parse(input).expect(input).text,
+                expected,
+                "plain parse for {input:?}"
+            );
+        }
+
+        let snap = snapshot([("name", TextValue::String("Alice".into()))]);
+        assert_eq!(
+            crate::parse_with_snapshot("Hello #env.name#id[greet.01]", &snap)
+                .expect("snapshot with id")
+                .text,
+            "Hello Alice"
+        );
+        assert_eq!(crate::parse("#id[only]").expect("zero-width plain").text, "");
+    }
+
+    #[test]
+    fn inline_id_rejects_integer_salts_invalid_keys_and_bad_positions() {
+        // Integer salt `#id(n)` is completely removed with a diagnostic pointing to `#id[key]`.
+        for source in [
+            "你好#id(1)",
+            "你好#id(0)",
+            "你好#id(-1)",
+            "你好#id(+2)",
+            "#id(1);你好",
+        ] {
+            let err = Template::parse(source).expect_err(source);
+            assert!(
+                err.message.contains("#id[key]"),
+                "expected `#id[key]` hint for {source:?}, got: {}",
+                err.message
+            );
+            let plain_err = crate::parse(source).expect_err(source);
+            assert!(
+                plain_err.message.contains("#id[key]"),
+                "expected `#id[key]` hint in plain parse for {source:?}, got: {}",
+                plain_err.message
+            );
+        }
+
+        // Invalid keys / arity rejected by both Template::parse and plain parse.
+        for source in [
+            "你好#id[]",
+            "你好#id(\"\")",
+            "你好#id()",
+            "你好#id[a][b]",
+            "你好#id(\"a\", \"b\")",
+            "你好#id(\"a\")[b]",
+            "你好#id(k: \"a\")",
+            "你好#id[a b]",
+            "你好#id[ a]",
+            "你好#id[a ]",
+            "你好#id[a\tb]",
+            "你好#id[a\nb]",
+            "你好#id(\"a b\")",
+            "你好#id[a/b]",
+            "你好#id[a//b\n]",
+            "你好#id[a/*b*/]",
+            "你好#id[a\\b]",
+            "你好#id[a[b]]",
+            "你好#id[a#br]",
+            "你好#id[a$x$]",
+            "你好#id[a*b*]",
+            "你好#id[a;b]",
+            "你好#id[日本語]",
+            "你好#id(\"a/b\")",
+            "你好#id(\"a//b\")",
+            "你好#id(\"a/*b*/\")",
+            "你好#id(\"a#b\")",
+            "你好#id(\"a$b\")",
+            "你好#id(\"a[b]\")",
+        ] {
+            assert!(Template::parse(source).is_err(), "template should reject {source:?}");
+            assert!(crate::parse(source).is_err(), "plain parse should reject {source:?}");
+        }
+
+        // Structural restrictions in Template::parse: empty text, duplicates, nesting.
+        for source in [
+            "#id[k]",
+            "#id[k];",
+            "#id(\"k\")",
+            "你好#id[a]#id[b]",
+            "你好#id[a]#id(\"b\")",
+            "#strong[你好#id[k]]",
+            "#ruby(\"に\")[日#id[k]]",
+            "#strong[你好#id(\"k\")]",
+            "#strong[你好#id(1)]",
+        ] {
+            assert!(Template::parse(source).is_err(), "template should reject {source:?}");
+        }
     }
 }

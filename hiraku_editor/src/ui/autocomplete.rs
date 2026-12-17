@@ -136,7 +136,7 @@ const RICH_TEXT_DIRECTIVES: &[(&str, &str, &str, usize)] = &[
     ("#layoutbreak", "#layoutbreak(1)", "Print-layout return", 1),
     ("#compact", "#compact[]", "Collapse repeated breaks", 1),
     ("#singleline", "#singleline[]", "Omit authored line breaks", 1),
-    ("#id", "#id(\"\")", "Translation catalog ID", 2),
+    ("#id", "#id[]", "Translation catalog ID", 1),
     ("#text", "#text()", "Format scalar or content value", 1),
     ("#env.", "#env.", "Runtime env variable interpolation", 0),
     ("#let", "#let name = ;", "Local template binding", 1),
@@ -808,6 +808,14 @@ mod tests {
         assert_eq!(ruby.len(), 1);
         assert_eq!(ruby[0].label, "#ruby");
         assert_eq!(ruby[0].replace_chars, 3);
+
+        // Prefix `#id` completes to `#id[]` with caret inside the brackets.
+        let id_hits = compute_rich_text_suggestions("Hello #id", &env_vars);
+        assert_eq!(id_hits.len(), 1);
+        assert_eq!(id_hits[0].label, "#id");
+        assert_eq!(id_hits[0].insert_text, "#id[]");
+        assert_eq!(id_hits[0].caret_back_chars, 1);
+        assert_eq!(id_hits[0].replace_chars, 3);
 
         // `#env.` switches into secondary variable completion.
         let env = compute_rich_text_suggestions("Name: #env.pl", &env_vars);

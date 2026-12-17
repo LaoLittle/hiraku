@@ -119,6 +119,14 @@ extend Actor: Colon<TextTemplate> {
     }
 }
 
+extend TextTemplate: Colon<TextTemplate> {
+    type Output = Unit
+
+    global fn colon(self, text: TextTemplate) {
+        say(self, text)
+    }
+}
+
 extend String: Colon<TextTemplate> {
     type Output = Unit
 

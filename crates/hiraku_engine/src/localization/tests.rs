@@ -52,8 +52,8 @@ fn undeclared_preferences_select_the_original_and_translations_need_a_catalog() 
 #[test]
 fn story_effects_stay_original_while_presentation_translates_frozen_values_and_follows_a_switch() {
     use crate::script::{capabilities::StoryEffect, story::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode}};
-    let speaker_id = hiraku_script::hir::auto_text_id("hi.hks", "爱丽丝", 1);
-    let hi_id = hiraku_script::hir::auto_text_id("hi.hks", "你好，#env.name", 1);
+    let speaker_id = hiraku_script::hir::auto_text_id("爱丽丝");
+    let hi_id = hiraku_script::hir::auto_text_id("你好，#env.name");
     let csv = format!("id,original,zh-TW\n{hi_id},你好，#env.name,妳好，#env.name！\n{speaker_id},爱丽丝,愛麗絲\n");
     let (_directory, vfs) = project(Some(&csv));
     let mut localization = Localization::load(&vfs, Some("zh-TW"), None).unwrap();
@@ -86,14 +86,14 @@ fn ui_reads_and_assigns_the_language_property_and_translates_ui_text() {
     models.set_localization(Localization::load(&vfs, Some("zh-TW"), None).unwrap());
     let mut context = UiContext::default();
     context.update_models(&models);
-    let screen = evaluate_ui_component_named_with_args("memory://lang.hks", r#"        global var number = 19
+    let screen = evaluate_ui_component_named_with_args("memory://lang.hks", r##"        global var number = 19
         fn slot(label: TextTemplate) -> UiNode { text(label) }
         canvas { column {
-            text('#id("start")开始')
+            text("#id[start]开始")
             text(localization.lang)
-            slot('#id("slot")存档 #env.number')
+            slot("#id[slot]存档 #env.number")
             button { text(item(localization.languages(), 1).name) }.onClick { localization.lang = "zh-CN" }
-        } }"#,
+        } }"##,
         context, &Default::default(), &Default::default(), &[crate::state::StoredValue::Map(Default::default())]).unwrap();
     let mut texts = Vec::new();
     let mut reactive_slot = None;
@@ -150,7 +150,7 @@ fn secondary_language_renders_each_history_entry_from_its_frozen_records() {
     use crate::script::{capabilities::StoryEffect, story::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode}};
     let (_directory, vfs) = project(Some("id,original,zh-TW\na,一，#env.n,壹，#env.n\n"));
     let mut localization = Localization::load(&vfs, None, Some("zh-TW")).unwrap();
-    let code = compile_story_bytecode("a.hks", "let n = 7\nsay(\"A\", '#id(\"a\")一，#env.n')\n").unwrap();
+    let code = compile_story_bytecode("a.hks", "let n = 7\nsay(\"A\", \"#id[a]一，#env.n\")\n").unwrap();
     let mut runtime = StoryRuntime::new(code).unwrap();
     let text = loop {
         if let Some(StoryRuntimeEvent::Effect(StoryEffect::Say { text, .. })) = runtime.step().unwrap() { break text };
@@ -163,4 +163,209 @@ fn secondary_language_renders_each_history_entry_from_its_frozen_records() {
     assert_eq!(plain(&history.secondary_text(0, &localization)), "壹，7");
     localization.switch_secondary(&vfs, None).unwrap();
     assert_eq!(history.secondary_text(0, &localization), "");
+}
+
+#[test]
+fn project_localization_combines_story_and_ui_deduplicates_by_id_and_strips_id_directives() {
+    let (dir, _vfs) = project(None);
+    std::fs::write(
+        dir.0.join("startup.hks"),
+        r##"
+            say("爱丽丝", "你好")
+            say("爱丽丝", "你好")
+            say("爱丽丝", "#id[pinned.greeting]欢迎光临")
+            say("爱丽丝", '#id("legacy.compat")旧语法兼容')
+            say("爱丽丝", "#id[shared.ok]确定")
+            story.goto(@chapter2)
+        "##,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("chapter2.hks"),
+        r##"
+            say("爱丽丝", "你好")
+            narrate("第二章独白")
+        "##,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.0.join("ui")).unwrap();
+    std::fs::write(
+        dir.0.join("ui/menu.hks"),
+        r##"
+            global fn main(close: Fn() -> Unit) -> UiNode {
+                canvas {
+                    column {
+                        text("你好")
+                        text("#id[shared.ok]确定")
+                        button { text("#id[ui.close]关闭") }.onClick { close() }
+                    }
+                }
+            }
+        "##,
+    )
+    .unwrap();
+
+    let result = crate::project_localization(&dir.0, "settings.hson", "startup.hks")
+        .expect("project_localization should succeed");
+    assert_eq!(result.original.as_deref(), Some("zh-CN"));
+    assert_eq!(result.translations, ["zh-TW", "zh-HK"]);
+
+    let entries: Vec<(Option<&str>, &str)> = result
+        .texts
+        .iter()
+        .map(|text| (text.id.as_deref(), text.source.as_str()))
+        .collect();
+    let alice_id = hiraku_script::hir::auto_text_id("爱丽丝");
+    let hello_id = hiraku_script::hir::auto_text_id("你好");
+    let ch2_id = hiraku_script::hir::auto_text_id("第二章独白");
+    assert_eq!(alice_id.len(), 16);
+    assert_eq!(hello_id.len(), 16);
+
+    // Every source must be clean (no `#id[...]` or `#id(...)` directives).
+    for text in &result.texts {
+        assert!(!text.source.contains("#id["), "unstripped #id[...] in {:?}", text);
+        assert!(!text.source.contains("#id("), "unstripped #id(...) in {:?}", text);
+    }
+
+    // Identical texts across multiple story files, positions, and UI share a single entry.
+    assert_eq!(entries.iter().filter(|(id, _)| *id == Some(alice_id.as_str())).count(), 1);
+    assert_eq!(entries.iter().filter(|(id, _)| *id == Some(hello_id.as_str())).count(), 1);
+    assert_eq!(entries.iter().filter(|(id, _)| *id == Some("shared.ok")).count(), 1);
+
+    // Both Story and UI entries are present with clean original text.
+    assert!(entries.contains(&(Some(alice_id.as_str()), "爱丽丝")));
+    assert!(entries.contains(&(Some(hello_id.as_str()), "你好")));
+    assert!(entries.contains(&(Some(ch2_id.as_str()), "第二章独白")));
+    assert!(entries.contains(&(Some("pinned.greeting"), "欢迎光临")));
+    assert!(entries.contains(&(Some("legacy.compat"), "旧语法兼容")));
+    assert!(entries.contains(&(Some("shared.ok"), "确定")));
+    assert!(entries.contains(&(Some("ui.close"), "关闭")));
+    assert_eq!(entries.len(), 7);
+}
+
+#[test]
+fn project_localization_rejects_cross_boundary_story_and_ui_id_conflict() {
+    let (dir, _vfs) = project(None);
+    std::fs::write(
+        dir.0.join("startup.hks"),
+        "say(\"A\", \"#id[shared.btn]确认\")\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.0.join("ui")).unwrap();
+    std::fs::write(
+        dir.0.join("ui/dialog.hks"),
+        r##"
+            global fn main(close: Fn() -> Unit) -> UiNode {
+                canvas { button { text("#id[shared.btn]确定") }.onClick { close() } }
+            }
+        "##,
+    )
+    .unwrap();
+
+    let error = crate::project_localization(&dir.0, "settings.hson", "startup.hks")
+        .expect_err("conflicting #id[shared.btn] across Story and UI must fail");
+    assert!(error.contains("shared.btn"), "expected conflicting id in error: {error}");
+    assert!(error.contains("确认") && error.contains("确定"), "expected both sources in error: {error}");
+}
+
+#[test]
+fn project_localization_rejects_cross_module_story_id_conflict() {
+    let (dir, _vfs) = project(None);
+    std::fs::write(
+        dir.0.join("startup.hks"),
+        "narrate(\"#id[dup.key]第一句\")\nstory.goto(@second)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("second.hks"),
+        "narrate(\"#id[dup.key]第二句\")\n",
+    )
+    .unwrap();
+
+    let error = crate::project_localization(&dir.0, "settings.hson", "startup.hks")
+        .expect_err("conflicting #id[dup.key] across Story modules must fail");
+    assert!(error.contains("dup.key"), "expected conflicting id in error: {error}");
+}
+
+#[test]
+fn colon_dialogue_collects_and_translates_string_literal_speakers_and_explicit_ids() {
+    use crate::script::{
+        capabilities::StoryEffect,
+        story::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode},
+    };
+    let speaker_id = hiraku_script::hir::auto_text_id("Speaker");
+    let hello_id = hiraku_script::hir::auto_text_id("Hello");
+    let narration_id = hiraku_script::hir::auto_text_id("Narration");
+    let var_line_id = hiraku_script::hir::auto_text_id("FromVar");
+    let interp_line_id = hiraku_script::hir::auto_text_id("FromInterp");
+    let csv = format!(
+        "id,original,zh-TW\n\
+         {speaker_id},Speaker,說話者\n\
+         sp_alt,Speaker,神秘人\n\
+         {hello_id},Hello,你好\n\
+         {narration_id},Narration,旁白\n\
+         {var_line_id},FromVar,變數台詞\n\
+         {interp_line_id},FromInterp,插值台詞\n"
+    );
+    let script = r##"
+"Speaker": "Hello"
+"Speaker#id[sp_alt]": "Hello"
+"": "Narration"
+let dynamic: String = "Bob"
+dynamic: "FromVar"
+"${dynamic}": "FromInterp"
+"##;
+    let (dir, vfs) = project(Some(&csv));
+    std::fs::write(dir.0.join("startup.hks"), script).unwrap();
+
+    // 1. project_localization collects both speaker literals and dialogue literals (and skips "" / runtime Strings).
+    let extracted = crate::project_localization(&dir.0, "settings.hson", "startup.hks")
+        .expect("project_localization should succeed");
+    let entries: Vec<(Option<&str>, &str)> = extracted
+        .texts
+        .iter()
+        .map(|text| (text.id.as_deref(), text.source.as_str()))
+        .collect();
+    assert!(entries.contains(&(Some(speaker_id.as_str()), "Speaker")));
+    assert!(entries.contains(&(Some("sp_alt"), "Speaker")));
+    assert!(entries.contains(&(Some(hello_id.as_str()), "Hello")));
+    assert!(entries.contains(&(Some(narration_id.as_str()), "Narration")));
+    assert!(entries.contains(&(Some(var_line_id.as_str()), "FromVar")));
+    assert!(entries.contains(&(Some(interp_line_id.as_str()), "FromInterp")));
+    assert_eq!(entries.len(), 6, "unexpected entries: {entries:?}");
+
+    // 2. Runtime strips #id[sp_alt], preserves empty speaker "", and translates both speakers and text.
+    let localization = Localization::load(&vfs, Some("zh-TW"), None).unwrap();
+    let code = compile_story_bytecode("startup.hks", script).unwrap();
+    let mut runtime = StoryRuntime::new(code).unwrap();
+    let mut history = crate::scene::DialogueHistoryState::default();
+    history.localization = localization;
+
+    let mut observed = Vec::new();
+    loop {
+        let event = runtime.step().unwrap();
+        history.pending_sources.extend(runtime.take_text_records());
+        match event {
+            Some(StoryRuntimeEvent::Effect(StoryEffect::Say { speaker, text, .. })) => {
+                let shown_speaker = history.present(&speaker);
+                let shown_text = history.present(&text);
+                observed.push((speaker, text, shown_speaker, shown_text));
+            }
+            Some(StoryRuntimeEvent::Wait(_)) => {
+                runtime.resume(hiraku_script::Value::Unit).unwrap();
+            }
+            Some(StoryRuntimeEvent::Completed(_)) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        observed,
+        [
+            ("Speaker".into(), "Hello".into(), "說話者".into(), "你好".into()),
+            ("Speaker".into(), "Hello".into(), "神秘人".into(), "你好".into()),
+            ("".into(), "Narration".into(), "".into(), "旁白".into()),
+            ("Bob".into(), "FromVar".into(), "Bob".into(), "變數台詞".into()),
+            ("Bob".into(), "FromInterp".into(), "Bob".into(), "插值台詞".into()),
+        ]
+    );
 }

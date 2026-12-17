@@ -18,12 +18,13 @@ pub(crate) fn is_ui_module_source(source: &str) -> bool {
 
 /// Returns true if a `.hks` source contains only declarations (types, globals,
 /// functions, extensions, static module bindings) with no top-level imperative
-/// statements AND does not reference any story-only builtin or selector
-/// (such as `char(...)`, `bg(...)`, `stage(...)`, `story.call(...)`).
+/// statements AND does not reference any story-only builtin, selector, or type
+/// (such as `char(...)`, `bg(...)`, `stage(...)`, `story.call(...)`, `Stage`, `Actor`).
 ///
 /// Story-only declaration modules (e.g. `scripts/actors.hks` declaring
-/// `global let hero = char("alpha")`) return `false` so UI compilation replaces
-/// them with an empty module stub instead of failing on unknown story natives.
+/// `global let hero = char("alpha")`, or helpers with `Stage` / `Stage?`
+/// annotations) return `false` so UI compilation replaces them with an empty
+/// module stub instead of failing on unknown story natives or types.
 pub(crate) fn is_ui_compatible_declaration_module(source: &str) -> bool {
     let Ok(program) = hiraku_script::parse_program(source) else {
         return false;
@@ -67,6 +68,7 @@ pub(crate) fn is_ui_only_module(source: &str) -> bool {
 struct DomainApi {
     idents: std::collections::BTreeSet<String>,
     selectors: std::collections::BTreeSet<(String, String)>,
+    types: std::collections::BTreeSet<String>,
 }
 
 struct DomainExclusiveApis {
@@ -74,19 +76,171 @@ struct DomainExclusiveApis {
     ui_only: DomainApi,
 }
 
+fn collect_script_type_names(
+    ty: &ScriptType,
+    symbols: &hiraku_script::SymbolManifest,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    match ty {
+        ScriptType::Named(sym) => {
+            if let Some(name) = symbols.resolve(*sym) {
+                out.insert(name.to_owned());
+            }
+        }
+        ScriptType::Enum {
+            name,
+            arguments,
+            variants,
+        } => {
+            if let Some(name) = symbols.resolve(*name) {
+                out.insert(name.to_owned());
+            }
+            for arg in arguments.iter().chain(variants.values().flatten()) {
+                collect_script_type_names(arg, symbols, out);
+            }
+        }
+        ScriptType::Struct {
+            name,
+            arguments,
+            fields,
+        } => {
+            if let Some(name) = symbols.resolve(*name) {
+                out.insert(name.to_owned());
+            }
+            for arg in arguments.iter().chain(fields.values()) {
+                collect_script_type_names(arg, symbols, out);
+            }
+        }
+        ScriptType::Callable {
+            receiver,
+            parameters,
+            result,
+        } => {
+            if let Some(receiver) = receiver {
+                collect_script_type_names(receiver, symbols, out);
+            }
+            for param in parameters {
+                collect_script_type_names(param, symbols, out);
+            }
+            collect_script_type_names(result, symbols, out);
+        }
+        ScriptType::TupleOf(items) | ScriptType::Union(items) => {
+            for item in items {
+                collect_script_type_names(item, symbols, out);
+            }
+        }
+        ScriptType::Optional(inner) | ScriptType::List(inner) => {
+            collect_script_type_names(inner, symbols, out);
+        }
+        ScriptType::Record(fields) | ScriptType::PartialRecord(fields) => {
+            for field_ty in fields.values() {
+                collect_script_type_names(field_ty, symbols, out);
+            }
+        }
+        ScriptType::Map(key, value) => {
+            collect_script_type_names(key, symbols, out);
+            collect_script_type_names(value, symbols, out);
+        }
+        ScriptType::Never
+        | ScriptType::Any
+        | ScriptType::Unit
+        | ScriptType::Ellipsis
+        | ScriptType::Bool
+        | ScriptType::Int
+        | ScriptType::UInt
+        | ScriptType::Float
+        | ScriptType::Percent
+        | ScriptType::Duration
+        | ScriptType::String
+        | ScriptType::TextTemplate
+        | ScriptType::Symbol
+        | ScriptType::Selector
+        | ScriptType::Module
+        | ScriptType::Function
+        | ScriptType::Task
+        | ScriptType::TypeParameter(_)
+        | ScriptType::Tuple => {}
+    }
+}
+
+fn collect_manifest_types(
+    manifest: &BuiltinManifest,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    let symbols = manifest.symbols();
+    let mut visit_signature = |sig: &hiraku_script::FunctionSignature| {
+        if let Some(receiver) = &sig.receiver {
+            collect_script_type_names(receiver, symbols, out);
+        }
+        for param in &sig.parameters {
+            collect_script_type_names(param, symbols, out);
+        }
+        if let Some(variadic) = &sig.variadic {
+            collect_script_type_names(variadic, symbols, out);
+        }
+        collect_script_type_names(&sig.result, symbols, out);
+    };
+    for (_, id) in manifest.callable_name_candidates() {
+        if let Some(sig) = manifest.signature(id) {
+            visit_signature(sig);
+        }
+        if let Some(overloads) = manifest.overloads(id) {
+            for sig in overloads {
+                visit_signature(sig);
+            }
+        }
+    }
+    for ty in manifest.globals().values() {
+        collect_script_type_names(ty, symbols, out);
+    }
+    for member in manifest.static_members() {
+        if let Some(owner) = symbols.resolve(member.owner) {
+            out.insert(owner.to_owned());
+        }
+    }
+    for (sym, ty) in manifest.foreign_nominals() {
+        if let Some(name) = symbols.resolve(*sym) {
+            out.insert(name.to_owned());
+        }
+        collect_script_type_names(ty, symbols, out);
+    }
+    manifest.visit_enum_schemas(|ty| collect_script_type_names(ty, symbols, out));
+}
+
 fn domain_exclusive_apis() -> &'static DomainExclusiveApis {
     static APIS: std::sync::OnceLock<DomainExclusiveApis> = std::sync::OnceLock::new();
     APIS.get_or_init(|| {
-        let collect_source_exports = |source: &str, out: &mut std::collections::BTreeSet<String>| {
+        let collect_source_exports = |source: &str,
+                                      idents: &mut std::collections::BTreeSet<String>,
+                                      types: &mut std::collections::BTreeSet<String>| {
             if let Ok(program) = hiraku_script::parse_program(source) {
                 for stmt in &program.statements {
                     match stmt {
-                        Stmt::Function { exported: true, name, .. }
-                        | Stmt::Struct { exported: true, name, .. }
-                        | Stmt::Enum { exported: true, name, .. }
-                        | Stmt::TypeAlias { exported: true, name, .. }
+                        Stmt::Function {
+                            exported: true,
+                            name,
+                            ..
+                        }
                         | Stmt::Global { name, .. } => {
-                            out.insert(name.clone());
+                            idents.insert(name.clone());
+                        }
+                        Stmt::Struct {
+                            exported: true,
+                            name,
+                            ..
+                        }
+                        | Stmt::Enum {
+                            exported: true,
+                            name,
+                            ..
+                        }
+                        | Stmt::TypeAlias {
+                            exported: true,
+                            name,
+                            ..
+                        } => {
+                            idents.insert(name.clone());
+                            types.insert(name.clone());
                         }
                         _ => {}
                     }
@@ -98,6 +252,7 @@ fn domain_exclusive_apis() -> &'static DomainExclusiveApis {
         let (ui, ui_std) = crate::script::ui_vm::authoring_api();
         let mut story_idents = std::collections::BTreeSet::new();
         let mut story_selectors = std::collections::BTreeSet::new();
+        let mut story_types = std::collections::BTreeSet::new();
         for (name, _) in story.callable_name_candidates() {
             if name.starts_with("operator ") {
                 continue;
@@ -111,14 +266,21 @@ fn domain_exclusive_apis() -> &'static DomainExclusiveApis {
         for name in story.globals().keys() {
             story_idents.insert(name.clone());
         }
-        collect_source_exports(&crate::script::stdlib::dialogue_source().source, &mut story_idents);
+        collect_manifest_types(&story, &mut story_types);
+        collect_source_exports(
+            &crate::script::stdlib::dialogue_source().source,
+            &mut story_idents,
+            &mut story_types,
+        );
         collect_source_exports(
             &crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Story).source,
             &mut story_idents,
+            &mut story_types,
         );
 
         let mut ui_idents = std::collections::BTreeSet::new();
         let mut ui_selectors = std::collections::BTreeSet::new();
+        let mut ui_types = std::collections::BTreeSet::new();
         for (name, _) in ui.callable_name_candidates() {
             if name.starts_with("operator ") {
                 continue;
@@ -132,23 +294,72 @@ fn domain_exclusive_apis() -> &'static DomainExclusiveApis {
         for name in ui.globals().keys() {
             ui_idents.insert(name.clone());
         }
-        collect_source_exports(&ui_std.source, &mut ui_idents);
+        collect_manifest_types(&ui, &mut ui_types);
+        collect_source_exports(&ui_std.source, &mut ui_idents, &mut ui_types);
         collect_source_exports(
             &crate::script::stdlib::profile_source(crate::authoring::ScriptDomain::Ui).source,
             &mut ui_idents,
+            &mut ui_types,
         );
 
         DomainExclusiveApis {
             story_only: DomainApi {
                 idents: story_idents.difference(&ui_idents).cloned().collect(),
                 selectors: story_selectors.difference(&ui_selectors).cloned().collect(),
+                types: story_types.difference(&ui_types).cloned().collect(),
             },
             ui_only: DomainApi {
                 idents: ui_idents.difference(&story_idents).cloned().collect(),
                 selectors: ui_selectors.difference(&story_selectors).cloned().collect(),
+                types: ui_types.difference(&story_types).cloned().collect(),
             },
         }
     })
+}
+
+fn type_expr_uses_domain_api(
+    ty: &hiraku_script::TypeExpr,
+    api: &DomainApi,
+    locals: &std::collections::BTreeSet<String>,
+) -> bool {
+    use hiraku_script::TypeExprKind;
+    match &ty.kind {
+        TypeExprKind::Named(name) => !locals.contains(name) && api.types.contains(name),
+        TypeExprKind::Applied { name, arguments } => {
+            (!locals.contains(name) && api.types.contains(name))
+                || arguments
+                    .iter()
+                    .any(|arg| type_expr_uses_domain_api(arg, api, locals))
+        }
+        TypeExprKind::Nullable(inner) | TypeExprKind::List(inner) => {
+            type_expr_uses_domain_api(inner, api, locals)
+        }
+        TypeExprKind::Tuple(items) | TypeExprKind::Union(items) => items
+            .iter()
+            .any(|item| type_expr_uses_domain_api(item, api, locals)),
+        TypeExprKind::Function {
+            receiver,
+            parameters,
+            result,
+        } => {
+            receiver
+                .as_ref()
+                .is_some_and(|r| type_expr_uses_domain_api(r, api, locals))
+                || parameters
+                    .iter()
+                    .any(|p| type_expr_uses_domain_api(p, api, locals))
+                || type_expr_uses_domain_api(result, api, locals)
+        }
+        TypeExprKind::Record(fields) => fields
+            .iter()
+            .any(|field| type_expr_uses_domain_api(&field.ty, api, locals)),
+        TypeExprKind::Member { object, .. } => type_expr_uses_domain_api(object, api, locals),
+        TypeExprKind::Qualified { owner, protocol } => {
+            type_expr_uses_domain_api(owner, api, locals)
+                || type_expr_uses_domain_api(protocol, api, locals)
+        }
+        TypeExprKind::Unit => false,
+    }
 }
 
 fn program_uses_domain_api(program: &hiraku_script::Program, api: &DomainApi) -> bool {
@@ -159,7 +370,8 @@ fn program_uses_domain_api(program: &hiraku_script::Program, api: &DomainApi) ->
             | Stmt::Global { name, .. }
             | Stmt::Struct { name, .. }
             | Stmt::Enum { name, .. }
-            | Stmt::TypeAlias { name, .. } => {
+            | Stmt::TypeAlias { name, .. }
+            | Stmt::Protocol { name, .. } => {
                 locals.insert(name.clone());
             }
             _ => {}
@@ -194,19 +406,67 @@ fn stmt_uses_domain_api(
 ) -> bool {
     match stmt {
         Stmt::Function {
-            parameters, body, ..
+            type_parameters,
+            bounds,
+            witnesses,
+            parameters,
+            return_type,
+            body,
+            ..
         } => {
             let mut fn_locals = locals.clone();
+            for tp in type_parameters {
+                fn_locals.insert(tp.clone());
+            }
+            if bounds
+                .iter()
+                .any(|bound| type_expr_uses_domain_api(&bound.protocol, api, &fn_locals))
+                || witnesses.iter().any(|witness| {
+                    witness
+                        .parameters
+                        .iter()
+                        .any(|param| type_expr_uses_domain_api(param, api, &fn_locals))
+                        || type_expr_uses_domain_api(&witness.result, api, &fn_locals)
+                })
+                || parameters.iter().any(|param| {
+                    param
+                        .ty
+                        .as_ref()
+                        .is_some_and(|ty| type_expr_uses_domain_api(ty, api, &fn_locals))
+                })
+                || return_type
+                    .as_ref()
+                    .is_some_and(|ty| type_expr_uses_domain_api(ty, api, &fn_locals))
+            {
+                return true;
+            }
             for param in parameters {
                 fn_locals.insert(param.name.clone());
             }
             block_uses_domain_api(body, api, &fn_locals)
         }
-        Stmt::Global { value, .. } => value
-            .as_ref()
-            .is_some_and(|expr| expr_uses_domain_api(expr, api, locals)),
-        Stmt::Let { name, value, .. } => {
-            let hit = expr_uses_domain_api(value, api, locals);
+        Stmt::Global {
+            type_annotation,
+            value,
+            ..
+        } => {
+            type_annotation
+                .as_ref()
+                .is_some_and(|ty| type_expr_uses_domain_api(ty, api, locals))
+                || value
+                    .as_ref()
+                    .is_some_and(|expr| expr_uses_domain_api(expr, api, locals))
+        }
+        Stmt::Let {
+            name,
+            type_annotation,
+            value,
+            ..
+        } => {
+            let hit = type_annotation
+                .as_ref()
+                .is_some_and(|ty| type_expr_uses_domain_api(ty, api, locals))
+                || expr_uses_domain_api(value, api, locals);
             locals.insert(name.clone());
             hit
         }
@@ -239,25 +499,78 @@ fn stmt_uses_domain_api(
         Stmt::While {
             condition, body, ..
         } => expr_uses_domain_api(condition, api, locals) || block_uses_domain_api(body, api, locals),
-        Stmt::Extend { methods, .. } => methods
-            .iter()
-            .any(|method| stmt_uses_domain_api(method, api, &mut locals.clone())),
-        Stmt::Property {
-            getter, setter, ..
+        Stmt::Extend {
+            target,
+            protocol,
+            methods,
+            ..
         } => {
-            block_uses_domain_api(getter, api, locals)
+            type_expr_uses_domain_api(target, api, locals)
+                || protocol
+                    .as_ref()
+                    .is_some_and(|p| type_expr_uses_domain_api(p, api, locals))
+                || methods
+                    .iter()
+                    .any(|method| stmt_uses_domain_api(method, api, &mut locals.clone()))
+        }
+        Stmt::Property {
+            ty, getter, setter, ..
+        } => {
+            type_expr_uses_domain_api(ty, api, locals)
+                || block_uses_domain_api(getter, api, locals)
                 || setter.as_ref().is_some_and(|(param, body)| {
                     let mut set_locals = locals.clone();
                     set_locals.insert(param.clone());
                     block_uses_domain_api(body, api, &set_locals)
                 })
         }
-        Stmt::Struct { .. }
-        | Stmt::Enum { .. }
-        | Stmt::TypeAlias { .. }
-        | Stmt::Protocol { .. }
-        | Stmt::Break { .. }
-        | Stmt::Continue { .. } => false,
+        Stmt::Struct {
+            type_parameters,
+            ty,
+            ..
+        }
+        | Stmt::TypeAlias {
+            type_parameters,
+            ty,
+            ..
+        } => {
+            let mut ty_locals = locals.clone();
+            for tp in type_parameters {
+                ty_locals.insert(tp.clone());
+            }
+            type_expr_uses_domain_api(ty, api, &ty_locals)
+        }
+        Stmt::Enum {
+            type_parameters,
+            variants,
+            ..
+        } => {
+            let mut ty_locals = locals.clone();
+            for tp in type_parameters {
+                ty_locals.insert(tp.clone());
+            }
+            variants.iter().any(|variant| {
+                variant
+                    .fields
+                    .iter()
+                    .any(|field| type_expr_uses_domain_api(field, api, &ty_locals))
+            })
+        }
+        Stmt::Protocol {
+            type_parameters,
+            associated_types,
+            methods,
+            ..
+        } => {
+            let mut proto_locals = locals.clone();
+            for tp in type_parameters.iter().chain(associated_types.iter()) {
+                proto_locals.insert(tp.clone());
+            }
+            methods
+                .iter()
+                .any(|method| stmt_uses_domain_api(method, api, &mut proto_locals.clone()))
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => false,
     }
 }
 
@@ -272,7 +585,8 @@ fn expr_uses_domain_api(
         ExprKind::Member { object, name } | ExprKind::SafeMember { object, name } => {
             if let ExprKind::Ident(owner) = &object.kind
                 && !locals.contains(owner)
-                && api.selectors.contains(&(owner.clone(), name.clone()))
+                && (api.selectors.contains(&(owner.clone(), name.clone()))
+                    || api.types.contains(owner))
             {
                 return true;
             }
@@ -280,11 +594,14 @@ fn expr_uses_domain_api(
         }
         ExprKind::Call {
             callee,
+            type_arguments,
             arguments,
             trailing_block,
-            ..
         } => {
             expr_uses_domain_api(callee, api, locals)
+                || type_arguments
+                    .iter()
+                    .any(|ty| type_expr_uses_domain_api(ty, api, locals))
                 || arguments
                     .iter()
                     .any(|arg| expr_uses_domain_api(&arg.value, api, locals))
@@ -292,10 +609,12 @@ fn expr_uses_domain_api(
                     .as_ref()
                     .is_some_and(|block| block_uses_domain_api(block, api, locals))
         }
-        ExprKind::UnaryMinus(inner)
-        | ExprKind::Not(inner)
-        | ExprKind::NonNull(inner)
-        | ExprKind::Cast { value: inner, .. } => expr_uses_domain_api(inner, api, locals),
+        ExprKind::Cast { value, ty, .. } => {
+            expr_uses_domain_api(value, api, locals) || type_expr_uses_domain_api(ty, api, locals)
+        }
+        ExprKind::UnaryMinus(inner) | ExprKind::Not(inner) | ExprKind::NonNull(inner) => {
+            expr_uses_domain_api(inner, api, locals)
+        }
         ExprKind::Elvis { value, fallback } => {
             expr_uses_domain_api(value, api, locals) || expr_uses_domain_api(fallback, api, locals)
         }
@@ -305,9 +624,15 @@ fn expr_uses_domain_api(
         ExprKind::Tuple(items) | ExprKind::List(items) => {
             items.iter().any(|item| expr_uses_domain_api(item, api, locals))
         }
-        ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => fields
+        ExprKind::StructLiteral(fields) => fields
             .iter()
             .any(|field| expr_uses_domain_api(&field.value, api, locals)),
+        ExprKind::TypedStructLiteral { type_name, fields } => {
+            (!locals.contains(type_name) && api.types.contains(type_name))
+                || fields
+                    .iter()
+                    .any(|field| expr_uses_domain_api(&field.value, api, locals))
+        }
         ExprKind::When { value, arms } => {
             expr_uses_domain_api(value, api, locals)
                 || arms.iter().any(|arm| {
@@ -319,6 +644,14 @@ fn expr_uses_domain_api(
                 })
         }
         ExprKind::Lambda { parameters, body } => {
+            if parameters.iter().any(|param| {
+                param
+                    .ty
+                    .as_ref()
+                    .is_some_and(|ty| type_expr_uses_domain_api(ty, api, locals))
+            }) {
+                return true;
+            }
             let mut lam_locals = locals.clone();
             for param in parameters {
                 lam_locals.insert(param.name.clone());
@@ -326,6 +659,9 @@ fn expr_uses_domain_api(
             block_uses_domain_api(body, api, &lam_locals)
         }
         ExprKind::Block(body) => block_uses_domain_api(body, api, locals),
+        ExprKind::String { env, .. } => env
+            .iter()
+            .any(|reference| expr_uses_domain_api(&reference.value, api, locals)),
         ExprKind::ModuleRef { .. }
         | ExprKind::ModuleValue(_)
         | ExprKind::Unit
@@ -335,8 +671,7 @@ fn expr_uses_domain_api(
         | ExprKind::Bool(_)
         | ExprKind::Integer(_)
         | ExprKind::Duration(_)
-        | ExprKind::Number { .. }
-        | ExprKind::String { .. } => false,
+        | ExprKind::Number { .. } => false,
     }
 }
 
@@ -1174,6 +1509,71 @@ mod tests {
         assert!(
             diags.is_empty(),
             "story-only actor declaration modules must not cause UI compile errors: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn story_only_type_annotations_mark_declaration_modules_non_ui_compatible() {
+        use super::is_ui_compatible_declaration_module;
+
+        // Story-only types in function params, return types, globals, structs, type aliases, lists, extensions
+        for story_module in [
+            "global fn setCourtFire(court: Stage, enabled: Bool) {\n    court.setEffect(\"fire\", enabled)\n}\n",
+            "global var chapter02Court: Stage? = null\n",
+            "global fn currentStage() -> Stage? {\n    null\n}\n",
+            "global fn batch(stages: List<Stage>) {}\n",
+            "global struct CourtHolder {\n    court: Stage?\n    speaker: Actor?\n}\n",
+            "global type MaybeStage = Stage?\n",
+            "global enum SceneRef {\n    Active(Stage)\n    Empty\n}\n",
+            "extend Stage {\n    global fn noop(self) {}\n}\n",
+        ] {
+            assert!(
+                !is_ui_compatible_declaration_module(story_module),
+                "expected story-only declaration module to NOT be UI-compatible:\n{story_module}"
+            );
+        }
+
+        // Pure data and helper modules without story-only types remain UI-compatible
+        for pure_module in [
+            "global struct Entry {\n    id: String\n    count: Int\n}\n",
+            "global type Reply = .{ selection: String, spent: Float }\n",
+            "global fn label(stage: String) -> String {\n    stage\n}\n",
+            "global fn identity<Stage>(value: Stage) -> Stage {\n    value\n}\n",
+            "global var unlocked: List<String> = []\n",
+        ] {
+            assert!(
+                is_ui_compatible_declaration_module(pure_module),
+                "expected pure declaration module to remain UI-compatible:\n{pure_module}"
+            );
+        }
+
+        // End-to-end check_ui_sources verifies Stage / Stage? declaration modules stub cleanly
+        let sources = vec![
+            hiraku_script::ScriptSource {
+                path: "scripts/common/trial-courts.hks".into(),
+                namespace: None,
+                source: "global var chapter02Court: Stage? = null\n".into(),
+            },
+            hiraku_script::ScriptSource {
+                path: "scripts/common/court-effects.hks".into(),
+                namespace: None,
+                source: "global fn setCourtFire(court: Stage, enabled: Bool) {\n    court.setEffect(\"fire\", enabled)\n}\n".into(),
+            },
+            hiraku_script::ScriptSource {
+                path: "shared/labels.hks".into(),
+                namespace: None,
+                source: "global fn titleText() -> String { \"Court\" }\n".into(),
+            },
+            hiraku_script::ScriptSource {
+                path: "ui/title.hks".into(),
+                namespace: None,
+                source: "let .{ titleText } = @root.shared.labels\nglobal fn view() -> UiNode {\n    text(titleText())\n}\n".into(),
+            },
+        ];
+        let diags = crate::authoring::check_ui_sources(sources);
+        assert!(
+            diags.is_empty(),
+            "story-only Stage declaration modules must stub out cleanly during UI checking: {diags:?}"
         );
     }
 

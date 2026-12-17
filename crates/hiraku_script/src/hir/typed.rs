@@ -2,7 +2,7 @@ mod enums;
 mod inference;
 mod lifecycle;
 mod strings;
-pub use strings::{auto_text_id, normalize_text_id_path, salted_text_id};
+pub use strings::auto_text_id;
 mod type_admission;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -609,7 +609,6 @@ struct Lowerer<'hir, 'manifest> {
     external_types: Arc<BTreeMap<String, Arc<Stmt>>>,
     external_nominal_origins: Arc<BTreeMap<String, String>>,
     source_origin: Option<String>,
-    source_path: Option<String>,
     external_globals: crate::project::GlobalView,
     external_statement_hooks: Arc<BTreeSet<SymbolId>>,
     external_type_parameters: Arc<BTreeMap<SymbolId, Arc<[SymbolId]>>>,
@@ -656,7 +655,7 @@ struct Lowerer<'hir, 'manifest> {
     require_text_ids: bool,
     /// Keyed by literal span: inference may lower one literal more than once.
     texts: BTreeMap<(usize, usize), TranslatableText>,
-    /// Inline `#id(...)` specs keyed by literal span.
+    /// Inline `#id[...]` specs keyed by literal span.
     text_specs: BTreeMap<(usize, usize), Option<hiraku_text::template::TextIdSpec>>,
     /// One literal text per explicit id: repeating an id is how one text (a speaker
     /// name, say) is shared; reusing it for different text is an error.
@@ -714,9 +713,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         .and_then(|manifest| manifest.caller_source())
                         .map(str::to_owned)
                 }),
-            source_path: manifest
-                .and_then(|manifest| manifest.caller_source())
-                .map(str::to_owned),
             external_globals: Default::default(),
             external_statement_hooks: Arc::default(),
             external_type_parameters: Arc::default(),
@@ -3702,8 +3698,21 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 let left_syntax = left;
                 let right_syntax = right;
                 let logical = matches!(op, BinaryOp::And | BinaryOp::Or);
+                let text_template_colon = *op == BinaryOp::Colon
+                    && matches!(
+                        &left.kind,
+                        ExprKind::String { value, .. } if !value.is_empty() && !value.contains("${")
+                    )
+                    && {
+                        let method = self.symbol("protocol#Colon#colon");
+                        let text_ty = self.types.intern(ScriptType::TextTemplate);
+                        self.methods.contains_key(&(text_ty, method))
+                            || self.external_methods.contains_key(&(text_ty, method))
+                    };
                 let mut left = if logical {
                     self.lower_expression_expected(left, Some(&ScriptType::Bool))
+                } else if text_template_colon {
+                    self.lower_expression_expected(left, Some(&ScriptType::TextTemplate))
                 } else {
                     self.lower_expression(left)
                 };

@@ -111,7 +111,7 @@ fn modal_result_loop_reopens_after_back_and_can_navigate_without_falling_through
 #[test]
 fn choice_prompts_and_labels_stay_original_in_the_story_and_translate_on_display() {
     let (_directory, vfs) = crate::localization::tests::project(Some("id,original,zh-TW\nq,去哪？,去哪？呢\na,左边,左邊\n"));
-    let source = "choice('#id(\"q\")去哪？') {\n    option('#id(\"a\")左边') { log(\"left\") }\n    option(\"\") { log(\"none\") }\n}\n";
+    let source = "choice(\"#id[q]去哪？\") {\n    option(\"#id[a]左边\") { log(\"left\") }\n    option(\"\") { log(\"none\") }\n}\n";
     let mut runtime = StoryRuntime::new(compile_story_bytecode("choice.hks", source).expect("choice compiles")).expect("runtime starts");
     let Some(StoryRuntimeEvent::Choice { prompt, options, .. }) = runtime.step().expect("choice suspends") else { panic!("expected a choice") };
     assert_eq!((prompt.as_str(), options.as_slice()), ("去哪？", &["左边".to_owned(), String::new()][..]),

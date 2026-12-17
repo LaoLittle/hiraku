@@ -126,7 +126,7 @@ pub use hir::{
     HirGlobalId, HirLiteral, HirLocal, HirLocalId, HirPlace, HirProgram, HirStmt, HirStmtKind,
     HirWhenArm, LoweringError, ResolvedFunction, ScriptType, StatementValue, TranslatableText,
     TranslatableTextCollector, TypeId, TypeTable, auto_text_id, lower_to_hir,
-    normalize_program_symbols, normalize_text_id_path, salted_text_id,
+    normalize_program_symbols,
 };
 pub use hiraku_errors::{
     Diagnostic, DiagnosticLabel, RenderOptions, Severity, SourceId, SourceMap,

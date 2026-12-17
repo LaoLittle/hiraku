@@ -50,7 +50,35 @@ fn evaluate(text: &str, data: Data<'_>) -> Result<Document, TextError> {
     crate::runtime::evaluate(code, lowerer.scope, &mappings)
 }
 
-/// Extract and strip an optional top-level `#id(...)` directive from rich text.
+/// Returns `true` if `key` is a valid non-empty localization key (`[A-Za-z0-9._:-]`).
+pub(crate) fn is_valid_text_id(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdArgKind {
+    Content,
+    Str,
+}
+
+fn validate_text_id(key: &str, range: Range<usize>) -> Result<(), TextError> {
+    if key.is_empty() {
+        return Err(TextError::new("`#id[key]` key must not be empty", range));
+    }
+    if !is_valid_text_id(key) {
+        return Err(TextError::new(
+            "`#id[key]` key must contain only ASCII letters, digits, `.`, `_`, `:`, or `-`",
+            range,
+        ));
+    }
+    Ok(())
+}
+
+/// Extract and strip an optional top-level `#id[key]` (or legacy `#id("key")`)
+/// directive from rich text.
 pub(crate) fn extract_text_id(
     text: &str,
 ) -> Result<(String, Option<crate::template::TextIdSpec>), TextError> {
@@ -73,14 +101,14 @@ pub(crate) fn extract_text_id(
         {
             let call_node = children[index + 1];
             let call_end = cursor + len + call_node.len();
-            let spec = parse_id_call(call, cursor..call_end)?;
+            let (key, _) = parse_id_call(call, &source, cursor..call_end)?;
             if found.is_some() {
                 return Err(TextError::new(
-                    "a translatable text literal may contain at most one `#id(...)`",
+                    "a translatable text literal may contain at most one `#id[key]`",
                     cursor..call_end,
                 ));
             }
-            found = Some(spec);
+            found = Some(crate::template::TextIdSpec::Explicit(key));
             cursor = call_end;
             index += 2;
             if index < children.len()
@@ -97,7 +125,7 @@ pub(crate) fn extract_text_id(
     }
     if found.is_some() && clean.is_empty() {
         return Err(TextError::new(
-            "`#id(...)` cannot mark empty text",
+            "`#id[key]` cannot mark empty text",
             0..text.len(),
         ));
     }
@@ -106,42 +134,68 @@ pub(crate) fn extract_text_id(
 
 fn parse_id_call(
     call: ast::FuncCall<'_>,
+    source: &Source,
     range: Range<usize>,
-) -> Result<crate::template::TextIdSpec, TextError> {
+) -> Result<(String, IdArgKind), TextError> {
     let mut items = call.args().items();
     let Some(ast::Arg::Pos(arg)) = items.next() else {
         return Err(TextError::new(
-            "`#id(...)` expects one integer or nonempty string literal",
+            "`#id[key]` expects a single key in brackets (e.g. `#id[speaker.hero]`)",
             range,
         ));
     };
     if items.next().is_some() {
         return Err(TextError::new(
-            "`#id(...)` expects exactly one argument",
+            "`#id[key]` expects exactly one argument",
             range,
         ));
     }
     match arg {
-        Expr::Int(value) => Ok(crate::template::TextIdSpec::Salt(value.get())),
-        Expr::Unary(unary) if unary.op() == ast::UnOp::Neg => match unary.expr() {
-            Expr::Int(value) => Ok(crate::template::TextIdSpec::Salt(-value.get())),
-            _ => Err(TextError::new(
-                "`#id(...)` expects an integer or nonempty string literal",
-                range,
-            )),
-        },
+        Expr::ContentBlock(block) => {
+            let block_range = source
+                .find(block.span())
+                .map(|node| node.range())
+                .ok_or_else(|| {
+                    TextError::new(
+                        "`#id[key]` content block span could not be resolved",
+                        range.clone(),
+                    )
+                })?;
+            let raw = source.text().get(block_range).ok_or_else(|| {
+                TextError::new(
+                    "`#id[key]` content block range is out of bounds",
+                    range.clone(),
+                )
+            })?;
+            let key = raw
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .ok_or_else(|| {
+                    TextError::new("`#id[key]` expects a key enclosed in `[...]`", range.clone())
+                })?;
+            validate_text_id(key, range)?;
+            Ok((key.to_owned(), IdArgKind::Content))
+        }
         Expr::Str(value) => {
-            let value = value.get();
-            if value.is_empty() {
-                return Err(TextError::new(
-                    "`#id(...)` string key must not be empty",
-                    range,
-                ));
-            }
-            Ok(crate::template::TextIdSpec::Explicit(value.to_string()))
+            let key = value.get();
+            validate_text_id(key.as_str(), range)?;
+            Ok((key.to_string(), IdArgKind::Str))
+        }
+        Expr::Int(_) => Err(TextError::new(
+            "integer `#id(n)` salt has been removed; use an explicit key like `#id[key]`",
+            range,
+        )),
+        Expr::Unary(unary)
+            if matches!(unary.op(), ast::UnOp::Neg | ast::UnOp::Pos)
+                && matches!(unary.expr(), Expr::Int(_)) =>
+        {
+            Err(TextError::new(
+                "integer `#id(n)` salt has been removed; use an explicit key like `#id[key]`",
+                range,
+            ))
         }
         _ => Err(TextError::new(
-            "`#id(...)` expects an integer or nonempty string literal",
+            "`#id[key]` expects a key in brackets (e.g. `#id[speaker.hero]`) or a string key",
             range,
         )),
     }
@@ -407,11 +461,19 @@ impl<'a> Lowerer<'a> {
                     );
                 };
                 let name = name.get();
-                if name == "id" && matches!(self.data, Data::Collect(_)) {
-                    return Err(self.error(
-                        expr,
-                        "`#id(...)` must appear at the top level of a translatable string literal",
-                    ));
+                if name == "id" {
+                    if matches!(self.data, Data::Collect(_)) {
+                        return Err(self.error(
+                            expr,
+                            "`#id[key]` must appear at the top level of a translatable string literal",
+                        ));
+                    }
+                    let (key, kind) = parse_id_call(call, self.source, self.range(expr))?;
+                    let binding = self.bind(Value::Str(key.into()));
+                    return Ok(match kind {
+                        IdArgKind::Content => format!("id([#text({binding});])"),
+                        IdArgKind::Str => format!("id({binding})"),
+                    });
                 }
                 if !library::contains(name.as_str()) || name == "br" {
                     return Err(self.error(expr, format!("unknown Hiraku text function `{name}`; the Typst standard library is disabled")));

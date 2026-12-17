@@ -1,6 +1,6 @@
 //! String interpolation is ordinary, resumable expression bytecode.
 //! Translatable text reads values only through typed `#env` paths and gets
-//! deterministic auto-hashed IDs (or inline `#id(...)` overrides).
+//! deterministic auto-hashed IDs (or inline `#id[key]` overrides).
 use super::{
     HirArena, HirArgument, HirBlock, HirExpr, HirExprKind, HirFunction, HirLiteral, HirStmt,
     HirStmtKind, HirWhenArm, Lowerer, TranslatableText,
@@ -8,48 +8,19 @@ use super::{
 use crate::{EnvReference, ScriptType, Span, Stmt};
 use std::collections::BTreeMap;
 
-/// Normalize a module source path so loose files and packaged `.hdp` archives
-/// hash to identical translation IDs.
-pub fn normalize_text_id_path(path: &str) -> &str {
-    let path = if let Some(rest) = path.strip_prefix("hdp://") {
-        rest.split_once('/').map_or(rest, |(_, inner)| inner)
-    } else {
-        path
-    };
-    path.trim_start_matches("./").trim_start_matches('/')
-}
-
 fn format_short_hash(hash: blake3::Hash) -> String {
     let bytes = hash.as_bytes();
     format!(
-        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]
     )
 }
 
-/// Deterministic 12-hex-char translation ID from `(path, source, 1-based occurrence)`.
-pub fn auto_text_id(path: &str, source: &str, occurrence: u32) -> String {
-    let path = normalize_text_id_path(path);
+/// Deterministic 16-hex-char (64-bit) translation ID from clean `source` content.
+pub fn auto_text_id(source: &str) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"hiraku-text-v1\0occ\0");
-    hasher.update(&(path.len() as u64).to_le_bytes());
-    hasher.update(path.as_bytes());
-    hasher.update(&(source.len() as u64).to_le_bytes());
+    hasher.update(b"hiraku-text-v2\0");
     hasher.update(source.as_bytes());
-    hasher.update(&occurrence.to_le_bytes());
-    format_short_hash(hasher.finalize())
-}
-
-/// Deterministic 12-hex-char translation ID from `(path, source, integer salt)` (`#id(n)`).
-pub fn salted_text_id(path: &str, source: &str, salt: i64) -> String {
-    let path = normalize_text_id_path(path);
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"hiraku-text-v1\0salt\0");
-    hasher.update(&(path.len() as u64).to_le_bytes());
-    hasher.update(path.as_bytes());
-    hasher.update(&(source.len() as u64).to_le_bytes());
-    hasher.update(source.as_bytes());
-    hasher.update(&salt.to_le_bytes());
     format_short_hash(hasher.finalize())
 }
 
@@ -160,37 +131,26 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
         if self.texts.is_empty() {
             return;
         }
-        let module_path = self.source_path.clone().unwrap_or_default();
-        let mut occurrences: BTreeMap<String, u32> = BTreeMap::new();
         let mut resolved: BTreeMap<(usize, usize), &'hir str> = BTreeMap::new();
         let mut errors = Vec::new();
         for (&span_key, text) in &mut self.texts {
             let spec = self.text_specs.get(&span_key).and_then(Option::as_ref);
             let id = match spec {
-                Some(hiraku_text::template::TextIdSpec::Explicit(key)) => {
-                    match self.text_ids.get(key) {
-                        Some(first) if first != &text.source => {
-                            errors.push((
-                                format!("text id `{key}` already marks different text; an id may only repeat the same literal"),
-                                text.span,
-                            ));
-                        }
-                        Some(_) => {}
-                        None => {
-                            self.text_ids.insert(key.clone(), text.source.clone());
-                        }
-                    }
-                    key.clone()
-                }
-                Some(hiraku_text::template::TextIdSpec::Salt(salt)) => {
-                    salted_text_id(&module_path, &text.source, *salt)
-                }
-                None => {
-                    let count = occurrences.entry(text.source.clone()).or_default();
-                    *count += 1;
-                    auto_text_id(&module_path, &text.source, *count)
-                }
+                Some(hiraku_text::template::TextIdSpec::Explicit(key)) => key.clone(),
+                None => auto_text_id(&text.source),
             };
+            match self.text_ids.get(&id) {
+                Some(first) if first != &text.source => {
+                    errors.push((
+                        format!("text id `{id}` already marks different text; an id may only repeat the same literal"),
+                        text.span,
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    self.text_ids.insert(id.clone(), text.source.clone());
+                }
+            }
             text.id = Some(id.clone());
             resolved.insert(span_key, self.arena.alloc_str(&id));
         }

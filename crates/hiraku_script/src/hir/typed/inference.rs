@@ -35,7 +35,6 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
             external_types: self.external_types,
             external_nominal_origins: self.external_nominal_origins,
             source_origin: self.source_origin,
-            source_path: self.source_path,
             external_globals: self.external_globals,
             external_statement_hooks: self.external_statement_hooks,
             external_type_parameters: self.external_type_parameters,

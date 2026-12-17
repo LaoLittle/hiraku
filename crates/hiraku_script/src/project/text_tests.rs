@@ -52,30 +52,33 @@ fn errors(sources: Vec<ScriptSource>, require_ids: bool) -> Vec<String> {
 }
 
 #[test]
-fn auto_hash_salt_and_explicit_ids_reach_native_with_only_referenced_env_values() {
+fn auto_content_hash_and_explicit_ids_reach_native_with_only_referenced_env_values() {
     let registry = registry();
     let story = r##"global var player = .{ name: "Alice", level: 3 }
 let unrelated = "secret"
 narrate("#env.player.name, level #env.player.level")
 narrate("same")
 narrate("same")
-narrate("#id(1)same")
-narrate("#id(\"intro.001\")#env.player.name, level #env.player.level")
+narrate("same#id[same.alt]")
+narrate("#id[intro.001]#env.player.name, level #env.player.level")
+narrate('#id("legacy.001")compat')
 "##;
+    let other = "narrate(\"same\")\n";
     let mut texts = TranslatableTextCollector::default();
     let project = compile_project_with_hir_pass(
-        vec![source("story.hks", story)],
+        vec![source("story.hks", story), source("other.hks", other)],
         &registry.manifest(),
         &mut texts,
     )
     .expect("compiles");
-    let expected_auto_env = crate::hir::auto_text_id("story.hks", "#env.player.name, level #env.player.level", 1);
-    let expected_same_1 = crate::hir::auto_text_id("story.hks", "same", 1);
-    let expected_same_2 = crate::hir::auto_text_id("story.hks", "same", 2);
-    let expected_salt = crate::hir::salted_text_id("story.hks", "same", 1);
-    assert_eq!(expected_auto_env, crate::hir::auto_text_id("hdp://main.hdp/story.hks", "#env.player.name, level #env.player.level", 1));
-    assert_ne!(expected_same_1, expected_same_2);
-    assert_ne!(expected_same_1, expected_salt);
+    let expected_auto_env = crate::hir::auto_text_id("#env.player.name, level #env.player.level");
+    let expected_same = crate::hir::auto_text_id("same");
+    assert_eq!(expected_auto_env.len(), 16);
+    assert!(expected_auto_env.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_eq!(expected_same.len(), 16);
+    assert!(expected_same.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_eq!(expected_same, &blake3::hash(b"hiraku-text-v2\0same").to_hex()[..16]);
+    assert_ne!(expected_auto_env, expected_same);
     let output = run(project, "story.hks", &registry);
     let captures = BTreeMap::from([
         ("player.level".to_owned(), Value::Int(3)),
@@ -92,32 +95,48 @@ narrate("#id(\"intro.001\")#env.player.name, level #env.player.level")
             TemplateValue {
                 source: "same".into(),
                 captures: BTreeMap::new().into(),
-                id: Some(expected_same_1.clone()),
+                id: Some(expected_same.clone()),
             },
             TemplateValue {
                 source: "same".into(),
                 captures: BTreeMap::new().into(),
-                id: Some(expected_same_2.clone()),
+                id: Some(expected_same.clone()),
             },
             TemplateValue {
                 source: "same".into(),
                 captures: BTreeMap::new().into(),
-                id: Some(expected_salt.clone()),
+                id: Some("same.alt".into()),
             },
             TemplateValue {
                 source: "#env.player.name, level #env.player.level".into(),
                 captures: captures.into(),
                 id: Some("intro.001".into()),
             },
+            TemplateValue {
+                source: "compat".into(),
+                captures: BTreeMap::new().into(),
+                id: Some("legacy.001".into()),
+            },
         ]
     );
     let collected = &texts.modules["story.hks"];
-    assert_eq!(collected.len(), 5);
+    assert_eq!(collected.len(), 6);
     assert_eq!(collected[0].id.as_deref(), Some(expected_auto_env.as_str()));
     assert_eq!(collected[0].env_paths, ["player.name", "player.level"]);
+    assert_eq!(collected[1].id.as_deref(), Some(expected_same.as_str()));
+    assert_eq!(collected[2].id.as_deref(), Some(expected_same.as_str()));
+    assert_eq!(collected[3].id.as_deref(), Some("same.alt"));
     assert_eq!(collected[3].source, "same");
     assert_eq!(collected[4].id.as_deref(), Some("intro.001"));
     assert_eq!(collected[4].source, "#env.player.name, level #env.player.level");
+    assert_eq!(collected[5].id.as_deref(), Some("legacy.001"));
+    assert_eq!(collected[5].source, "compat");
+
+    // Cross-file identical text reuses the exact same 16-hex content ID.
+    let other_collected = &texts.modules["other.hks"];
+    assert_eq!(other_collected.len(), 1);
+    assert_eq!(other_collected[0].id.as_deref(), Some(expected_same.as_str()));
+    assert_eq!(other_collected[0].source, "same");
 }
 
 #[test]
@@ -145,8 +164,11 @@ fn interpolated_literals_are_strings_and_legacy_at_id_is_rejected() {
     .expect("interpolated text compiles");
     assert_eq!(run(project, "story.hks", &registry), [TemplateValue::from("count 1")]);
     for (body, expected) in [
-        ("narrate(@id(\"count.1\") \"hello\")", "`@id(...)` has been removed"),
+        ("narrate(@id(\"count.1\") \"hello\")", "`#id[key]`"),
+        ("narrate(\"#id[]hello\")", "must not be empty"),
         ("narrate(\"#id(\\\"\\\")hello\")", "must not be empty"),
+        ("narrate(\"#id(1)hello\")", "#id[key]"),
+        ("narrate(\"#id[bad key]hello\")", "invalid rich text"),
     ] {
         let errors = errors(vec![source("story.hks", body)], false);
         assert!(errors.iter().any(|error| error.contains(expected)), "{body}: {errors:?}");
@@ -170,25 +192,151 @@ fn required_ids_auto_hash_plain_text_and_reject_interpolated_text() {
 #[test]
 fn an_id_repeats_only_the_same_text_within_and_across_modules() {
     let errors_within = errors(
-        vec![source("a.hks", "narrate('#id(\"dup\")one')\nnarrate('#id(\"dup\")two')")],
+        vec![source("a.hks", "narrate('#id[dup]one')\nnarrate('#id[dup]two')")],
         false,
     );
     assert!(errors_within.iter().any(|error| error.contains("text id `dup` already marks different text")), "{errors_within:?}");
     let errors_across = errors(
         vec![
-            source("a.hks", "narrate('#id(\"dup\")one')"),
-            source("b.hks", "narrate('#id(\"dup\")two')"),
+            source("a.hks", "narrate('#id[dup]one')"),
+            source("b.hks", "narrate('#id[dup]two')"),
         ],
         false,
     );
     assert!(errors_across.iter().any(|error| error.contains("already marks different text in `a.hks`")), "{errors_across:?}");
     compile_project_with_policy(
         vec![
-            source("a.hks", "narrate('#id(\"name\")Alice')\nnarrate('#id(\"name\")Alice')"),
-            source("b.hks", "narrate('#id(\"name\")Alice')"),
+            source("a.hks", "narrate('#id[name]Alice')\nnarrate('#id[name]Alice')"),
+            source("b.hks", "narrate('#id[name]Alice')"),
         ],
         &registry().manifest(),
         &ProjectLinkPolicy::default(),
     )
     .expect("one text may be marked wherever it appears");
+}
+
+#[test]
+fn colon_operator_lowers_string_literal_speakers_as_text_template() {
+    let mut registry = NativeRegistry::<Vec<(TemplateValue, TemplateValue)>>::new();
+    registry
+        .register_fn(
+            "say",
+            NativeEffect::Effect,
+            |output: &mut Vec<(TemplateValue, TemplateValue)>,
+             speaker: TextTemplate,
+             text: TextTemplate| {
+                output.push((speaker.0, text.0));
+                Ok(())
+            },
+        )
+        .expect("say");
+
+    let prelude = r##"
+extend TextTemplate: Colon<TextTemplate> {
+    type Output = Unit
+    global fn colon(self, text: TextTemplate) { say(self, text) }
+}
+extend String: Colon<TextTemplate> {
+    type Output = Unit
+    global fn colon(self, text: TextTemplate) { say(self, text) }
+}
+"##;
+    let story = r##"
+"Speaker": "Hello"
+'Single': 'Quote'
+"""Triple""": """Quoted"""
+"Speaker#id[sp_alt]": "Hello"
+"": "Narration"
+let dyn_speaker: String = "Bob"
+dyn_speaker: "VarLine"
+"${dyn_speaker}": "InterpLine"
+"##;
+
+    // Test both cross-module (external_methods, like engine stdlib) and same-module (local methods).
+    for (sources, entry_path) in [
+        (
+            vec![
+                source("embedded://test/dialogue.hks", prelude),
+                source("story.hks", story),
+            ],
+            "story.hks",
+        ),
+        (
+            vec![source("story.hks", &format!("{prelude}\n{story}"))],
+            "story.hks",
+        ),
+    ] {
+        let mut texts = TranslatableTextCollector::default();
+        let mut policy = ProjectLinkPolicy::default();
+        policy.require_text_ids(true);
+        let project = compile_project_impl(
+            sources,
+            &registry.manifest(),
+            Some(&mut texts),
+            Some(&policy),
+        )
+        .expect("colon speaker templates compile");
+
+        let mut vm = crate::LinkedVm::new(project.program, project.paths[entry_path]).expect("VM");
+        let mut output = Vec::new();
+        loop {
+            match vm.step().expect("step") {
+                Some(crate::LinkedVmEvent::Call(call)) => {
+                    let value = registry.call(&mut output, &call).expect("native call");
+                    vm.resume(value).expect("resume");
+                }
+                Some(crate::LinkedVmEvent::Completed(_)) => break,
+                _ => {}
+            }
+        }
+
+        let id = |s: &str| Some(crate::hir::auto_text_id(s));
+        let tpl = |s: &str, key: Option<String>| TemplateValue {
+            source: s.into(),
+            captures: BTreeMap::new().into(),
+            id: key,
+        };
+        assert_eq!(
+            output,
+            [
+                (tpl("Speaker", id("Speaker")), tpl("Hello", id("Hello"))),
+                (tpl("Single", id("Single")), tpl("Quote", id("Quote"))),
+                (tpl("Triple", id("Triple")), tpl("Quoted", id("Quoted"))),
+                (tpl("Speaker", Some("sp_alt".into())), tpl("Hello", id("Hello"))),
+                (tpl("", None), tpl("Narration", id("Narration"))),
+                (tpl("Bob", None), tpl("VarLine", id("VarLine"))),
+                (tpl("Bob", None), tpl("InterpLine", id("InterpLine"))),
+            ]
+        );
+
+        let collected: Vec<(Option<&str>, &str)> = texts.modules[entry_path]
+            .iter()
+            .map(|text| (text.id.as_deref(), text.source.as_str()))
+            .collect();
+        let speaker_id = crate::hir::auto_text_id("Speaker");
+        let hello_id = crate::hir::auto_text_id("Hello");
+        let single_id = crate::hir::auto_text_id("Single");
+        let quote_id = crate::hir::auto_text_id("Quote");
+        let triple_id = crate::hir::auto_text_id("Triple");
+        let quoted_id = crate::hir::auto_text_id("Quoted");
+        let narration_id = crate::hir::auto_text_id("Narration");
+        let var_line_id = crate::hir::auto_text_id("VarLine");
+        let interp_line_id = crate::hir::auto_text_id("InterpLine");
+        assert_eq!(
+            collected,
+            [
+                (Some(speaker_id.as_str()), "Speaker"),
+                (Some(hello_id.as_str()), "Hello"),
+                (Some(single_id.as_str()), "Single"),
+                (Some(quote_id.as_str()), "Quote"),
+                (Some(triple_id.as_str()), "Triple"),
+                (Some(quoted_id.as_str()), "Quoted"),
+                (Some("sp_alt"), "Speaker"),
+                (Some(hello_id.as_str()), "Hello"),
+                (Some(narration_id.as_str()), "Narration"),
+                (Some(var_line_id.as_str()), "VarLine"),
+                (Some(interp_line_id.as_str()), "InterpLine"),
+            ]
+        );
+    }
 }

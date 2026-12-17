@@ -93,12 +93,16 @@ fn text(value: Value) -> StrResult<Content> {
     content(value)
 }
 
+/// Zero-width localization tag (`#id[key]`), rendering as empty content.
 #[func]
 fn id(value: Value) -> StrResult<Content> {
     match value {
-        Value::Int(_) => Ok(Content::empty()),
-        Value::Str(s) if !s.is_empty() => Ok(Content::empty()),
-        _ => bail!("id requires an integer or nonempty string"),
+        Value::Content(body) if !body.is_empty() => Ok(Content::empty()),
+        Value::Str(s) if crate::parser::is_valid_text_id(s.as_str()) => Ok(Content::empty()),
+        Value::Int(_) => {
+            bail!("integer `#id(n)` salt has been removed; use an explicit key like `#id[key]`")
+        }
+        _ => bail!("`#id[key]` requires a valid key in brackets (e.g. `#id[speaker.hero]`)"),
     }
 }
 

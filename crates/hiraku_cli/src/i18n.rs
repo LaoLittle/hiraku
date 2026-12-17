@@ -1,7 +1,11 @@
 //! Translation workflow over the engine's typed list of translatable texts.
 //!
-//! * `export` adds new ids to `localization.csv` and keeps translations,
-//!   including rows whose text was deleted from the scripts.
+//! * `export` syncs `localization.csv` using the existing catalog as base:
+//!   - matched ids keep all existing target-language translations and update
+//!     `original` to the current clean source (with `#id[...]` stripped);
+//!   - new ids are appended with empty target-language columns;
+//!   - unmatched old rows (deleted lines or modified unpinned lines) are
+//!     preserved verbatim so translations are never lost.
 //! * `refresh` records that translations were reviewed against the current
 //!   script text (`original` column).
 //! * `check` reports what a release would show untranslated or wrongly.
@@ -22,7 +26,9 @@ pub struct ScriptText {
     pub env_paths: Vec<String>,
 }
 
-/// Columns for every declared language except the scripts' own.
+/// Syncs `localization.csv` against `texts` using `previous` as base.
+///
+/// Columns match every declared language except the scripts' own.
 pub fn export(previous: Option<Catalog>, texts: &[ScriptText], languages: &[String]) -> Result<Catalog, String> {
     let mut catalog = previous.unwrap_or_default();
     if let Some(undeclared) = catalog.languages.iter().find(|language| !languages.contains(language)) {
@@ -36,18 +42,45 @@ pub fn export(previous: Option<Catalog>, texts: &[ScriptText], languages: &[Stri
             }
         }
     }
-    let mut known: HashSet<String> = catalog.rows.iter().map(|row| row.id.clone()).collect();
+    let mut extracted: Vec<(&str, &str)> = Vec::new();
+    let mut extracted_sources: HashMap<&str, (&str, &str)> = HashMap::new();
     for text in texts {
-        let Some(id) = &text.id else { continue };
-        if known.insert(id.clone()) {
+        let Some(id) = text.id.as_deref() else { continue };
+        if let Some(&(first_path, first_source)) = extracted_sources.get(id) {
+            if first_source != text.source {
+                return Err(format!(
+                    "text id `{id}` marks different text in `{first_path}` ({first_source:?}) and `{}` ({:?})",
+                    text.path, text.source
+                ));
+            }
+        } else {
+            extracted_sources.insert(id, (text.path.as_str(), text.source.as_str()));
+            extracted.push((id, text.source.as_str()));
+        }
+    }
+
+    let mut base_index: HashMap<String, usize> = catalog
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (row.id.clone(), index))
+        .collect();
+    for (id, clean_source) in extracted {
+        if let Some(&index) = base_index.get(id) {
+            // Preserve all existing target-language translations and update `original`
+            // to the current clean source text.
+            catalog.rows[index].original = clean_source.to_owned();
+        } else {
+            base_index.insert(id.to_owned(), catalog.rows.len());
             catalog.rows.push(CatalogRow {
-                id: id.clone(),
-                original: text.source.clone(),
+                id: id.to_owned(),
+                original: clean_source.to_owned(),
                 translations: vec![String::new(); catalog.languages.len()],
                 line: 0,
             });
         }
     }
+    // Rows present in `base` but not matched by `extracted` are preserved verbatim.
     Ok(catalog)
 }
 
@@ -84,7 +117,7 @@ pub fn check(catalog: Option<&Catalog>, texts: &[ScriptText], languages: &[Strin
     let mut issues = Vec::new();
     let error = |message: String| Issue { severity: Severity::Error, message };
     let warning = |message: String| Issue { severity: Severity::Warning, message };
-    let mut ids: HashMap<&str, &ScriptText> = HashMap::new();
+    let mut ids: BTreeMap<&str, &ScriptText> = BTreeMap::new();
     for text in texts {
         match &text.id {
             None => issues.push(error(format!("{}: text at byte {} has no text id", text.path, text.start))),

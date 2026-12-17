@@ -2741,7 +2741,7 @@ impl Parser {
         }
         self.bad_expression(
             Span::join(&start, &end),
-            "`@id(...)` has been removed; text IDs are generated automatically, or write `#id(...)` inside the string literal",
+            "`@id(...)` has been removed; text IDs are generated automatically, or write `#id[key]` inside the string literal",
         )
     }
 

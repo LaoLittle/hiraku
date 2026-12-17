@@ -74,7 +74,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum I18nCommand {
-    /// Add new ids and declared language columns to localization.csv.
+    /// Sync localization.csv with current scripts (keep translations, update matched originals, preserve unmatched rows).
     Export { project: PathBuf },
     /// Record that translations were reviewed against the current script text.
     Refresh {

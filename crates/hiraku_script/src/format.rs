@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn inline_text_id_directives_round_trip() {
-        let source = "fn scene() {\n    alice: \"#id(\\\"a.001\\\")台词 #env.name\"\n    \"\"\"#id(1)旁白\"\"\"\n    text('#id(\"ui.title-1\")Start')\n}\n";
+        let source = "fn scene() {\n    alice: \"#id[a.001]台词 #env.name\"\n    \"\"\"#id[narration.1]旁白\"\"\"\n    text('#id[ui.title-1]Start')\n}\n";
         let formatted = format_source(source, FormatOptions::default()).expect("format ids");
         assert_eq!(formatted, source);
         crate::parse_program(&formatted).expect("literals with inline #id parse");

@@ -118,11 +118,15 @@ pub struct ProjectLocalization {
     pub original: Option<String>,
     /// Catalog columns: every declared language except the original.
     pub translations: Vec<String>,
-    /// Texts ordered by path, then position.
+    /// Distinct translatable texts (deduplicated by `id`), ordered by first occurrence `(path, start)`.
     pub texts: Vec<ProjectText>,
 }
 
 /// Lists translatable texts of all story and UI scripts without starting the game.
+///
+/// Texts are deduplicated by `id` across all story and UI modules. Returns an error
+/// if the same `id` maps to different clean source texts across modules or across the
+/// Story/UI boundary.
 pub fn project_localization(
     root: &std::path::Path,
     settings: &str,
@@ -132,30 +136,84 @@ pub fn project_localization(
     let declared = vfs.localization_settings().map_err(|error| error.to_string())?;
     let entry = vfs.load_startup_script_path().map_err(|error| error.to_string())?;
     let sources = crate::script::project::project_sources(&vfs, &entry)?;
-    let mut collector = hiraku_script::TranslatableTextCollector::default();
-    crate::script::project::compile_library_project_with_pass(sources.clone(), Some(&mut collector))
-        .map_err(crate::script::ui::project_error_text)?;
-    crate::script::ui::collect_ui_texts(sources, &mut collector)?;
-    let mut texts = std::collections::BTreeMap::new();
-    for (path, literals) in collector.modules {
+    // Collect Story and UI modules in separate collectors so stubbed modules in one
+    // pass never overwrite the real texts collected in the other pass.
+    let mut story_collector = hiraku_script::TranslatableTextCollector::default();
+    crate::script::project::compile_library_project_with_pass(
+        sources.clone(),
+        Some(&mut story_collector),
+    )
+    .map_err(crate::script::ui::project_error_text)?;
+    let mut ui_collector = hiraku_script::TranslatableTextCollector::default();
+    crate::script::ui::collect_ui_texts(sources, &mut ui_collector)?;
+
+    let mut occurrences = std::collections::BTreeMap::new();
+    for (path, literals) in story_collector
+        .modules
+        .into_iter()
+        .chain(ui_collector.modules)
+    {
         // Embedded engine libraries are not project text.
-        if path.contains("://") { continue; }
+        if path.contains("://") {
+            continue;
+        }
         for text in literals {
-            texts.entry((path.clone(), text.span.start)).or_insert_with(|| ProjectText {
-                path: path.clone(),
-                start: text.span.start,
-                id: text.id,
-                source: text.source,
-                env_paths: text.env_paths,
-            });
+            occurrences
+                .entry((path.clone(), text.span.start))
+                .or_insert_with(|| ProjectText {
+                    path: path.clone(),
+                    start: text.span.start,
+                    id: text.id,
+                    source: text.source,
+                    env_paths: text.env_paths,
+                });
         }
     }
+
+    let mut texts: Vec<ProjectText> = Vec::new();
+    let mut by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut conflicts = Vec::new();
+    for text in occurrences.into_values() {
+        if let Some(id) = text.id.clone() {
+            if let Some(&existing_idx) = by_id.get(&id) {
+                let existing = &mut texts[existing_idx];
+                if existing.source != text.source {
+                    conflicts.push(format!(
+                        "text id `{id}` marks different text in `{}` ({:?}) and `{}` ({:?})",
+                        existing.path, existing.source, text.path, text.source
+                    ));
+                } else {
+                    for env_path in text.env_paths {
+                        if !existing.env_paths.contains(&env_path) {
+                            existing.env_paths.push(env_path);
+                        }
+                    }
+                }
+            } else {
+                by_id.insert(id, texts.len());
+                texts.push(text);
+            }
+        } else {
+            texts.push(text);
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(conflicts.join("\n"));
+    }
+
     Ok(ProjectLocalization {
-        translations: declared.iter().flat_map(|settings| settings.languages.iter()
-            .filter(|language| language.id != settings.original)
-            .map(|language| language.id.clone())).collect(),
+        translations: declared
+            .iter()
+            .flat_map(|settings| {
+                settings
+                    .languages
+                    .iter()
+                    .filter(|language| language.id != settings.original)
+                    .map(|language| language.id.clone())
+            })
+            .collect(),
         original: declared.map(|settings| settings.original),
-        texts: texts.into_values().collect(),
+        texts,
     })
 }
 

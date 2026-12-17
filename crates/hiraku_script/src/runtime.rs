@@ -1216,7 +1216,7 @@ fn hash_byte(hash: u64, byte: u8) -> u64 {
 pub struct TemplateValue {
     pub source: String,
     pub captures: std::sync::Arc<BTreeMap<String, Value>>,
-    /// Resolved translation key (auto-hashed or `#id(...)`). Last, so older encodings
+    /// Resolved translation key (auto-hashed or `#id[key]`). Last, so older encodings
     /// without it still decode.
     #[serde(default)]
     pub id: Option<String>,
