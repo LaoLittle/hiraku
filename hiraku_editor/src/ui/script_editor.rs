@@ -138,12 +138,6 @@ struct CodeEditorTabCloseBtn {
 }
 
 #[derive(Component, Default, Clone, Copy)]
-struct CodeEditorDiagPillBtn;
-
-#[derive(Component, Default, Clone, Copy)]
-struct CodeEditorDiagPillText;
-
-#[derive(Component, Default, Clone, Copy)]
 struct CodeEditorGutterLayer;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -1005,41 +999,6 @@ pub fn script_workspace_scene() -> impl Scene {
                         overflow: Overflow::clip(),
                     }
                     CodeEditorTabsRow
-                    --
-                    Node {
-                        flex_shrink: 0.0,
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
-                        column_gap: px(6),
-                    }
-                    Children [
-                        Node {
-                            height: px(20),
-                            padding: UiRect::horizontal(px(7)),
-                            display: Display::None,
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(4)),
-                        }
-                        CodeEditorDiagPillBtn
-                        BackgroundColor({colors::PANEL_BG})
-                        BorderColor::all(colors::PANEL_BORDER)
-                        EntityCursor::System(SystemCursorIcon::Pointer)
-                        Tooltip("Jump to Next Diagnostic")
-                        on(on_diag_pill_press)
-                        Children [
-                            Text("")
-                            CodeEditorDiagPillText
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::MONO),
-                                font_size: FontSize::Px(10.5),
-                            }
-                            TextColor({colors::TEXT_MUTED})
-                            Pickable::IGNORE
-                        ]
-                    ]
                 ]
                 --
                 // Main Focusable Code Editor Surface (Gutter + Highlighted Text + Overlays + Autocomplete)
@@ -2973,41 +2932,6 @@ fn on_code_tab_close_press(
         state.close_tab(&path);
         press.propagate(false);
     }
-}
-
-fn on_diag_pill_press(
-    mut press: On<PointerPress>,
-    q_surface: Query<Entity, With<CodeEditorSurface>>,
-    mut state: ResMut<ScriptEditorState>,
-    mut focus: ResMut<InputFocus>,
-) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
-    state.ensure_active_lsp_synced();
-    if let Some((_, entry)) = state.active_entry_mut()
-        && !entry.diagnostics.is_empty()
-    {
-        let cur = entry.buffer.cursor;
-        let next = entry
-            .diagnostics
-            .iter()
-            .find(|d| d.span.start > cur)
-            .or_else(|| entry.diagnostics.first())
-            .map(|d| d.span.start);
-        if let Some(target) = next {
-            entry.buffer.set_cursor(target, false);
-            let (line, _) = entry.buffer.offset_to_line_col(target);
-            entry.scroll_y = (line as f32 * CODE_LINE_HEIGHT - 100.0).max(0.0);
-        }
-    }
-    if let Ok(surface) = q_surface.single() {
-        focus.set(surface, FocusCause::Pressed);
-    }
-    state.reset_caret_blink();
-    state.content_dirty = true;
-    state.overlay_dirty = true;
-    press.propagate(false);
 }
 
 fn format_active_code_buffer(state: &mut ScriptEditorState, project: &mut EditorProject) {
@@ -6303,7 +6227,6 @@ fn sync_code_editor_status_bar(
         (
             With<CodeEditorStatusLeft>,
             Without<CodeEditorStatusRight>,
-            Without<CodeEditorDiagPillText>,
         ),
     >,
     mut q_right: Query<
@@ -6311,16 +6234,6 @@ fn sync_code_editor_status_bar(
         (
             With<CodeEditorStatusRight>,
             Without<CodeEditorStatusLeft>,
-            Without<CodeEditorDiagPillText>,
-        ),
-    >,
-    mut q_pill_btn: Query<&mut Node, With<CodeEditorDiagPillBtn>>,
-    mut q_pill: Query<
-        (&mut Text, &mut TextColor),
-        (
-            With<CodeEditorDiagPillText>,
-            Without<CodeEditorStatusLeft>,
-            Without<CodeEditorStatusRight>,
         ),
     >,
 ) {
@@ -6401,35 +6314,6 @@ fn sync_code_editor_status_bar(
         let desired = format!("Ln {}, Col {}{}   Spaces: 4   UTF-8", line + 1, col + 1, sel_info);
         if right_text.0 != desired {
             right_text.0 = desired;
-        }
-    }
-
-    if let Ok((mut pill_text, mut pill_col)) = q_pill.single_mut() {
-        let (errs, warns) = diag_error_warn_counts(&entry.diagnostics);
-        if errs == 0 && warns == 0 {
-            if let Ok(mut btn_node) = q_pill_btn.single_mut() {
-                btn_node.display = Display::None;
-            }
-            if !pill_text.0.is_empty() {
-                pill_text.0.clear();
-            }
-        } else {
-            if let Ok(mut btn_node) = q_pill_btn.single_mut() {
-                btn_node.display = Display::Flex;
-            }
-            let (desired, col) = if errs > 0 && warns > 0 {
-                (format!("{errs} err · {warns} warn"), colors::ERROR_RED)
-            } else if errs > 0 {
-                (format!("{errs} err"), colors::ERROR_RED)
-            } else {
-                (format!("{warns} warn"), colors::PAUSE_AMBER)
-            };
-            if pill_text.0 != desired {
-                pill_text.0 = desired;
-            }
-            if pill_col.0 != col {
-                pill_col.0 = col;
-            }
         }
     }
 }

@@ -306,9 +306,6 @@ struct UiLeftBody;
 struct UiCenterHeaderLabel;
 
 #[derive(Component, Default, Clone, Copy)]
-struct UiDiagBadgeLabel;
-
-#[derive(Component, Default, Clone, Copy)]
 struct UiZoomLabel;
 
 #[derive(Component, Default, Clone, Copy)]
@@ -816,17 +813,6 @@ pub fn ui_editor_workspace_scene() -> impl Scene {
                             font_size: FontSize::Px(11.5),
                         }
                         TextColor({colors::TEXT_PRIMARY})
-                        --
-                        Node {
-                            display: Display::None,
-                        }
-                        Text("")
-                        UiDiagBadgeLabel
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(10.5),
-                        }
-                        TextColor({colors::ERROR_RED})
                     ]
                     --
                     Node {
@@ -2793,23 +2779,8 @@ struct UiEditorHeaderLabels<'w, 's> {
         &'static mut Text,
         (
             With<UiCenterHeaderLabel>,
-            Without<UiDiagBadgeLabel>,
             Without<UiZoomLabel>,
             Without<UiModeToggleLabel>,
-        ),
-    >,
-    diag: Query<
-        'w,
-        's,
-        (&'static mut Node, &'static mut Text, &'static mut TextColor),
-        (
-            With<UiDiagBadgeLabel>,
-            Without<UiCenterHeaderLabel>,
-            Without<UiZoomLabel>,
-            Without<UiModeToggleLabel>,
-            Without<UiCanvasStageRoot>,
-            Without<UiVisualViewport>,
-            Without<UiCodePane>,
         ),
     >,
     zoom: Query<
@@ -2819,7 +2790,6 @@ struct UiEditorHeaderLabels<'w, 's> {
         (
             With<UiZoomLabel>,
             Without<UiCenterHeaderLabel>,
-            Without<UiDiagBadgeLabel>,
             Without<UiModeToggleLabel>,
         ),
     >,
@@ -2830,7 +2800,6 @@ struct UiEditorHeaderLabels<'w, 's> {
         (
             With<UiModeToggleLabel>,
             Without<UiCenterHeaderLabel>,
-            Without<UiDiagBadgeLabel>,
             Without<UiZoomLabel>,
         ),
     >,
@@ -2861,7 +2830,6 @@ fn rebuild_ui_editor_views(
             With<UiCanvasStageRoot>,
             Without<UiVisualViewport>,
             Without<UiCodePane>,
-            Without<UiDiagBadgeLabel>,
         ),
     >,
     q_visual_vp: Query<
@@ -2870,7 +2838,6 @@ fn rebuild_ui_editor_views(
             With<UiVisualViewport>,
             Without<UiCanvasStageRoot>,
             Without<UiCodePane>,
-            Without<UiDiagBadgeLabel>,
         ),
     >,
     mut q_code_pane: Query<
@@ -2879,7 +2846,6 @@ fn rebuild_ui_editor_views(
             With<UiCodePane>,
             Without<UiVisualViewport>,
             Without<UiCanvasStageRoot>,
-            Without<UiDiagBadgeLabel>,
         ),
     >,
     mut labels: UiEditorHeaderLabels,
@@ -2919,19 +2885,6 @@ fn rebuild_ui_editor_views(
             "{doc_label}{entry_suffix}  ·  {}×{}",
             project.canvas_size.0, project.canvas_size.1
         );
-    }
-    if let Ok((mut diag_node, mut diag_txt, mut diag_col)) = labels.diag.single_mut() {
-        let n = state.diagnostics.len();
-        if n == 0 {
-            diag_node.display = Display::None;
-            if !diag_txt.0.is_empty() {
-                diag_txt.0.clear();
-            }
-        } else {
-            diag_node.display = Display::Flex;
-            diag_txt.0 = format!("{n} issue(s)");
-            diag_col.0 = colors::ERROR_RED;
-        }
     }
     if let Ok(mut zoom_txt) = labels.zoom.single_mut() {
         zoom_txt.0 = if (state.zoom - 1.0).abs() < 0.02 {
@@ -3393,7 +3346,6 @@ fn rebuild_center_canvas(
             With<UiCanvasStageRoot>,
             Without<UiVisualViewport>,
             Without<UiCodePane>,
-            Without<UiDiagBadgeLabel>,
         ),
     >,
     cw: f32,
