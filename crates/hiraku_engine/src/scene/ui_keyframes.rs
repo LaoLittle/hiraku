@@ -82,6 +82,13 @@ pub(crate) fn tick(
         Option<&UiShaderSource>,
         Has<super::screen_ui::deferred_image::PendingImages>,
     )>,
+    changed_sources: Query<
+        (&MaterialNode<UiQuadMaterial>, &UiShaderSource),
+        (
+            Changed<UiShaderSource>,
+            Without<super::screen_ui::deferred_image::PendingImages>,
+        ),
+    >,
     mut materials: Option<ResMut<Assets<UiQuadMaterial>>>,
     images: Option<Res<Assets<Image>>>,
     mut redraw: crate::redraw::Redraw,
@@ -118,6 +125,9 @@ pub(crate) fn tick(
                     material.clock = Vec4::new(phase as f32, track.elapsed as f32, 0., 0.);
                     if let Some(source) = source {
                         material.parameters = shader_parameters(&source.keys, phase);
+                        if material.custom_uniform != source.custom_uniform {
+                            material.custom_uniform = source.custom_uniform.clone();
+                        }
                     }
                 } else if let Some(image) = image {
                     let aux = |i| {
@@ -148,6 +158,7 @@ pub(crate) fn tick(
                         texture1: aux(0),
                         texture2: aux(1),
                         texture3: aux(2),
+                        custom_uniform: source.and_then(|s| s.custom_uniform.clone()),
                         shader: source.map(|s| s.shader.clone()),
                     });
                     commands
@@ -163,6 +174,18 @@ pub(crate) fn tick(
         }
         if !track.repeat && track.elapsed >= track.end {
             commands.entity(entity).try_remove::<UiKeyframes>();
+        }
+    }
+    if let Some(materials) = materials.as_mut() {
+        for (material_node, source) in &changed_sources {
+            if let Some(material) = materials.get(&material_node.0) {
+                if material.custom_uniform != source.custom_uniform {
+                    if let Some(mut material) = materials.get_mut(&material_node.0) {
+                        material.custom_uniform = source.custom_uniform.clone();
+                    }
+                    redraw.request();
+                }
+            }
         }
     }
 }

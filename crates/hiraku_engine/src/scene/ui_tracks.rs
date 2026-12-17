@@ -210,6 +210,7 @@ pub(crate) fn attach(
                             keys: track.uniforms.clone(),
                             blend: shader.blend,
                             alpha_blend: shader.alpha_blend,
+                            custom_uniform: shader.custom_uniform.clone(),
                         }
                     });
                     commands.queue(move |world: &mut World| {

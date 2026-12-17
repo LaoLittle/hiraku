@@ -804,6 +804,10 @@ pub(crate) fn spawn_screen_node_in_container(
                         keys: shader.keys.clone(),
                         blend: shader.blend,
                         alpha_blend: shader.alpha_blend,
+                        custom_uniform: shader
+                            .custom_uniform
+                            .clone()
+                            .map(crate::EffectUniform::from_bytes),
                     });
             }
             entity

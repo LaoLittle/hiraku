@@ -364,3 +364,224 @@ fn ui_visuals_finish_emits_choice_response_when_choice_index_is_set() {
         ScriptResponse::Choice(StoredValue::Int(1))
     ));
 }
+
+fn test_panel_texture_catalog() -> TextureCatalog {
+    use hiraku_hdp::{Archive, PackOptions, PackageBuilder};
+    use std::{path::PathBuf, sync::Arc};
+    let mut package = PackageBuilder::new();
+    package
+        .add_file("settings.hson", br#".{ texturesDir: "textures" }"#)
+        .expect("settings fixture");
+    package
+        .add_file(
+            "textures/panel.texture.hson",
+            br#".{ name: "panel", image: "panel.png", regions: .{} }"#,
+        )
+        .expect("texture descriptor");
+    let bytes = package
+        .build(PackOptions::default())
+        .expect("fixture package");
+    let archive =
+        Archive::from_bytes(Arc::<[u8]>::from(bytes.volumes[0].clone())).expect("fixture archive");
+    let store = crate::vfs::HdpArchiveStore::default();
+    store
+        .publish(Arc::new(archive), PathBuf::from("ui_shader_test.hdp"))
+        .expect("publish fixture");
+    let vfs = crate::vfs::HdpVfs::new_with_config_and_store(
+        "unused",
+        "hdp://ui_shader_test.hdp/settings.hson",
+        "startup.hks",
+        store,
+    );
+    crate::texture::load_texture_catalog(&vfs).expect("load texture catalog")
+}
+
+#[test]
+fn ui_shader_param_encodes_declaration_order_std140_onto_material() {
+    let textures = test_panel_texture_catalog();
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&1.5_f32.to_le_bytes()); // intensity: f32 @ 0
+    expected.extend_from_slice(&[0u8; 12]); // pad to 16 for vec3<f32>
+    expected.extend_from_slice(&0.25_f32.to_le_bytes()); // tint.x @ 16
+    expected.extend_from_slice(&0.5_f32.to_le_bytes()); // tint.y @ 20
+    expected.extend_from_slice(&0.75_f32.to_le_bytes()); // tint.z @ 24
+    expected.extend_from_slice(&3_i32.to_le_bytes()); // mode: i32 @ 28
+    assert_eq!(expected.len(), 32);
+
+    let after_shader_source = r#"
+struct MyParams {
+    intensity: Float,
+    tint: (Float, Float, Float),
+    mode: Int,
+}
+canvas {
+    image("panel")
+        .keyframes([.rect(0s, 0.0, 0.0, 200.0, 100.0, 1.0)])
+        .shader("shaders/custom.wgsl", [], [.at(0s, 0.0, 0.0, 0.0, 0.0)])
+        .shaderParam(MyParams.{ mode: 3, tint: (0.25, 0.5, 0.75), intensity: 1.5 })
+}
+"#;
+    let before_shader_source = r#"
+struct MyParams {
+    intensity: Float,
+    tint: (Float, Float, Float),
+    mode: Int,
+}
+canvas {
+    image("panel")
+        .keyframes([.rect(0s, 0.0, 0.0, 200.0, 100.0, 1.0)])
+        .shaderParam(MyParams.{ mode: 3, tint: (0.25, 0.5, 0.75), intensity: 1.5 })
+        .shader("shaders/custom.wgsl", [], [.at(0s, 0.0, 0.0, 0.0, 0.0)])
+}
+"#;
+
+    for (label, source) in [
+        ("after_shader", after_shader_source),
+        ("before_shader", before_shader_source),
+    ] {
+        let screen = evaluate_ui_component_named_with_args(
+            &format!("memory://shader_param_{label}.hks"),
+            source,
+            UiContext::default(),
+            &textures,
+            &TermCatalog::default(),
+            &[StoredValue::Map(BTreeMap::new())],
+        )
+        .unwrap_or_else(|e| panic!("{label} UI should evaluate cleanly: {e:?}"));
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<Shader>()
+            .init_asset::<crate::render::ui_quad::UiQuadMaterial>()
+            .init_resource::<UiStyle>()
+            .insert_resource(UiFonts {
+                regular: Handle::default(),
+                _fonts: vec![],
+            })
+            .add_message::<bevy::window::RequestRedraw>()
+            .add_systems(Update, crate::scene::ui_keyframes::tick);
+
+        {
+            let world = app.world_mut();
+            let asset_server = world.resource::<AssetServer>().clone();
+            let ui_fonts = world.resource::<UiFonts>().clone();
+            let ui_style = world.resource::<UiStyle>().clone();
+            let mut commands = world.commands();
+            spawn_screen_ui(
+                &mut commands,
+                &asset_server,
+                &ui_fonts,
+                &ui_style,
+                &screen,
+                false,
+            );
+            world.flush();
+        }
+
+        // First tick promotes the keyframed shader image into a MaterialNode<UiQuadMaterial>.
+        app.update();
+
+        let (entity, handle) = {
+            let mut q = app.world_mut().query::<(
+                Entity,
+                &bevy::ui_render::ui_material::MaterialNode<
+                    crate::render::ui_quad::UiQuadMaterial,
+                >,
+            )>();
+            let (entity, mat_node) = q
+                .single(app.world())
+                .unwrap_or_else(|e| panic!("{label}: expected UiQuadMaterial node: {e:?}"));
+            (entity, mat_node.0.clone())
+        };
+
+        let material = app
+            .world()
+            .resource::<Assets<crate::render::ui_quad::UiQuadMaterial>>()
+            .get(&handle)
+            .expect("UiQuadMaterial asset");
+        assert_eq!(
+            material.custom_uniform.as_ref().map(|u| u.bytes()),
+            Some(expected.as_slice()),
+            "{label}: custom_uniform bytes must match WGSL std140 declaration order"
+        );
+
+        // Updating UiShaderSource.custom_uniform on an existing UI node (even after one-shot
+        // keyframes finished) must propagate cleanly onto UiQuadMaterial.
+        let updated_uniform = crate::EffectUniform::from_bytes(vec![42u8; 16]);
+        app.world_mut()
+            .entity_mut(entity)
+            .get_mut::<crate::render::ui_quad::UiShaderSource>()
+            .expect("UiShaderSource component")
+            .custom_uniform = Some(updated_uniform.clone());
+        app.update();
+
+        let material = app
+            .world()
+            .resource::<Assets<crate::render::ui_quad::UiQuadMaterial>>()
+            .get(&handle)
+            .expect("UiQuadMaterial asset");
+        assert_eq!(
+            material.custom_uniform,
+            Some(updated_uniform),
+            "{label}: updated custom_uniform must propagate to UiQuadMaterial"
+        );
+    }
+}
+
+#[test]
+fn ui_shader_param_rejects_invalid_types_and_nan_without_panicking() {
+    let textures = test_panel_texture_catalog();
+    let nan_context = || {
+        UiContext::new(BTreeMap::from([(
+            "bad".into(),
+            StoredValue::Map(BTreeMap::from([("nan".into(), StoredValue::Float(f64::NAN))])),
+        )]))
+    };
+    let cases = [
+        (
+            "string",
+            r#"canvas {
+                image("panel")
+                    .keyframes([.rect(0s, 0.0, 0.0, 100.0, 100.0, 1.0)])
+                    .shader("shaders/custom.wgsl", [], [.at(0s, 0.0, 0.0, 0.0, 0.0)])
+                    .shaderParam("not-a-uniform")
+            }"#,
+            "unsupported type",
+        ),
+        (
+            "nan",
+            r#"canvas {
+                image("panel")
+                    .keyframes([.rect(0s, 0.0, 0.0, 100.0, 100.0, 1.0)])
+                    .shader("shaders/custom.wgsl", [], [.at(0s, 0.0, 0.0, 0.0, 0.0)])
+                    .shaderParam(bad.nan)
+            }"#,
+            "finite",
+        ),
+        (
+            "non_image_node",
+            r#"canvas {
+                text("hello").shaderParam(1.0)
+            }"#,
+            "image node",
+        ),
+    ];
+
+    for (label, source, expected_fragment) in cases {
+        let err = evaluate_ui_component_named_with_args(
+            &format!("memory://shader_param_invalid_{label}.hks"),
+            source,
+            nan_context(),
+            &textures,
+            &TermCatalog::default(),
+            &[StoredValue::Map(BTreeMap::new())],
+        )
+        .expect_err(&format!("{label}: expected clean error"));
+        let message = err.to_string();
+        assert!(
+            message.to_lowercase().contains(expected_fragment),
+            "{label}: expected error containing `{expected_fragment}`, got `{message}`"
+        );
+    }
+}

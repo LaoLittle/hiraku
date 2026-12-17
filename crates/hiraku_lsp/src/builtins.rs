@@ -486,6 +486,7 @@ fn fallback_member_doc(prefix: &str, member: &str) -> String {
         ("ShaderEffect", "named") => "Selects a project-authored `.effect.hson` / `.wesl` shader by its registered effect name.".into(),
         ("ShaderEffect", "strength") => "Sets the effect blend strength (`0.0..=1.0`, exposed via `fx.timing.y`).".into(),
         ("ShaderEffect", "param") => "Encodes a struct, record, tuple, list, or scalar into WGSL `var<uniform>` (`std140`) bytes in declaration order right after `timing: vec4<f32>`.".into(),
+        ("UiNode", "shaderParam") => "Encodes a struct, record, tuple, list, or scalar into WGSL `var<uniform>` (`std140`) bytes bound at `@group(1) @binding(10)` for custom UI image shaders.".into(),
         ("String", "startsWith") => "Returns `true` when this string begins with `prefix`.".into(),
         (_, "time") => "Sets the transition or animation duration for this builder command.".into(),
         (_, "easing") => "Sets the interpolation easing curve for this transition.".into(),

@@ -373,13 +373,36 @@ mod native_ui {
         if !matches!(draft.kind, UiDraftKind::Image(_)) {
             return Err(NativeError::message("shader requires an image node"));
         }
+        let custom_uniform = draft.shader_custom_uniform.clone();
         draft.layout.shader = Some(crate::ui::UiShaderSpec {
             path,
             textures,
             keys,
             blend: crate::ui::UiShaderBlend::Alpha,
             alpha_blend: crate::ui::UiShaderAlphaBlend::Inherit,
+            custom_uniform,
         });
+        Ok(node)
+    }
+
+    #[hks(name = "shaderParam", receiver)]
+    fn ui_shader_param(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        value: Value,
+    ) -> Result<UiNodeHandle, NativeError> {
+        let encoded = crate::effect::std140::encode_hks_value(&value)
+            .map_err(|error| NativeError::message(error.to_string()))?;
+        let uniform = crate::effect::program::EffectUniform::from_bytes(encoded);
+        let bytes = uniform.bytes().to_vec();
+        let draft = context.node_mut(node)?;
+        if !matches!(draft.kind, UiDraftKind::Image(_)) {
+            return Err(NativeError::message("shaderParam requires an image node"));
+        }
+        draft.shader_custom_uniform = Some(bytes.clone());
+        if let Some(shader) = &mut draft.layout.shader {
+            shader.custom_uniform = Some(bytes);
+        }
         Ok(node)
     }
 
@@ -3015,7 +3038,7 @@ fn register_localization(registry: &mut NativeRegistry<UiVmContext>) {
     registry.set_signature(set, signature(vec![optional], ScriptType::Unit)).expect("secondary language setter signature");
     let languages = registry.register_selector_raw_fn("localization", "languages", NativeEffect::Query, |ctx: &mut UiVmContext, _| {
         let languages = ctx.values.localization.settings().map_or(&[][..], |settings| settings.languages.as_slice());
-        Ok(Value::List(languages.iter().map(|language| Value::Map(BTreeMap::from([
+        Ok(Value::List(languages.iter().map(|language| Value::Map(hiraku_script::IndexMap::from([
             ("id".to_string(), Value::String(language.id.clone())),
             ("name".to_string(), Value::String(language.name.clone())),
         ]))).collect()))

@@ -80,6 +80,8 @@ pub(crate) struct UiShaderSpec {
     pub(crate) path: String,
     pub(crate) textures: Vec<String>,
     pub(crate) keys: Vec<UiShaderKeyframe>,
+    #[serde(default)]
+    pub(crate) custom_uniform: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

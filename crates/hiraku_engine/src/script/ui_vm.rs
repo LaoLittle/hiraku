@@ -255,6 +255,7 @@ struct UiDraft {
     overlay: Option<[f32; 4]>,
     animation: Option<AnimationSpec>,
     phase_animation: Option<UiPhaseAnimation>,
+    shader_custom_uniform: Option<Vec<u8>>,
 }
 
 impl UiDraft {
@@ -325,6 +326,7 @@ impl UiDraft {
             overlay: None,
             animation: None,
             phase_animation: None,
+            shader_custom_uniform: None,
         }
     }
 }

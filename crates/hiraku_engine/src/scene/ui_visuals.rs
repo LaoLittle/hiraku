@@ -430,6 +430,7 @@ mod tests {
                 texture1: Handle::default(),
                 texture2: Handle::default(),
                 texture3: Handle::default(),
+                custom_uniform: None,
                 shader: None,
                 blend: crate::ui::UiShaderBlend::Alpha,
                 alpha_blend: crate::ui::UiShaderAlphaBlend::Inherit,

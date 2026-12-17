@@ -151,6 +151,7 @@ pub(crate) fn promote(
                     material.blend = source.blend;
                     material.alpha_blend = source.alpha_blend;
                     material.parameters = crate::render::ui_quad::shader_parameters(&source.keys, material.clock.x as f64);
+                    material.custom_uniform = source.custom_uniform.clone();
                 }
                 let aux = |i| shader.and_then(|s| s.textures.get(i)).unwrap_or(&target.handle).clone();
                 material.texture1 = aux(0);
@@ -226,7 +227,7 @@ mod tests {
             image: fallback.clone(), image_pixel_rect: None, image_uv_rect: Vec4::ONE,
             texture1: fallback.clone(), texture2: fallback.clone(), texture3: fallback.clone(),
             sampling: UVec4::ZERO, color: LinearRgba::WHITE, uv_u: Vec4::X, uv_v: Vec4::Y,
-            parameters: Vec4::ZERO, clock: Vec4::X, shader: None,
+            parameters: Vec4::ZERO, clock: Vec4::X, custom_uniform: None, shader: None,
             blend: default(), alpha_blend: default(),
         });
         let rect = Some(Rect::from_corners(Vec2::splat(4.), Vec2::splat(8.)));
@@ -236,6 +237,7 @@ mod tests {
                 shader: shader.clone(), textures: vec![auxiliary.clone()],
                 keys: vec![crate::ui::UiShaderKeyframe::At(0., 1., 2., 3., 4.)],
                 blend: crate::ui::UiShaderBlend::Multiply, alpha_blend: default(),
+                custom_uniform: None,
             },
             PendingImages([Some(Target { handle: real.clone(), rect, fallback: fallback.id() }), None, None]),
         )).id();

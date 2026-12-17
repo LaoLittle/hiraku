@@ -1,7 +1,16 @@
 //! Affine projected images in the normal Bevy UI pass (including back-face UVs).
+use crate::effect::program::EffectUniform;
 use bevy::{
+    ecs::system::SystemParamItem,
     prelude::*,
-    render::render_resource::{AsBindGroup, RenderPipelineDescriptor},
+    render::{
+        render_resource::{
+            AsBindGroup, AsBindGroupError, BindGroupBuilder, BindGroupLayout,
+            BindGroupLayoutEntry, BindingType, BufferBindingType, BufferInitDescriptor,
+            BufferUsages, RenderPipelineDescriptor, ShaderStages, UnpreparedBindingResource,
+        },
+        renderer::RenderDevice,
+    },
     shader::ShaderRef,
     ui_render::{
         UiMaterialPlugin,
@@ -9,42 +18,133 @@ use bevy::{
     },
 };
 
+pub(crate) const UI_QUAD_CUSTOM_UNIFORM_BINDING: u32 = 10;
+
+pub(crate) fn custom_uniform_layout_entry() -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding: UI_QUAD_CUSTOM_UNIFORM_BINDING,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Buffer {
+            ty: BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
 pub(crate) fn register(app: &mut App) {
     bevy::asset::embedded_asset!(app, "shaders/ui_quad.wesl");
     app.add_plugins(UiMaterialPlugin::<UiQuadMaterial>::default());
 }
 
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
-#[bind_group_data(UiQuadKey)]
-pub(crate) struct UiQuadMaterial {
+#[derive(AsBindGroup)]
+pub(crate) struct UiQuadBindings {
     #[uniform(14)]
-    pub image_uv_rect: Vec4,
-    pub image_pixel_rect: Option<Rect>,
+    image_uv_rect: Vec4,
     #[uniform(15)]
-    pub sampling: UVec4,
+    sampling: UVec4,
     #[uniform(0)]
-    pub color: LinearRgba,
-    /// Rows of the mapping from bounding-box UV to image UV.
+    color: LinearRgba,
     #[uniform(1)]
-    pub uv_u: Vec4,
+    uv_u: Vec4,
     #[uniform(2)]
-    pub uv_v: Vec4,
+    uv_v: Vec4,
     #[texture(3)]
     #[sampler(4)]
-    pub image: Handle<Image>,
+    image: Handle<Image>,
     #[uniform(5)]
-    pub parameters: Vec4,
+    parameters: Vec4,
     #[uniform(6)]
-    pub clock: Vec4,
+    clock: Vec4,
     #[texture(7)]
-    pub texture1: Handle<Image>,
+    texture1: Handle<Image>,
     #[texture(8)]
-    pub texture2: Handle<Image>,
+    texture2: Handle<Image>,
     #[texture(9)]
+    texture3: Handle<Image>,
+}
+
+#[derive(Asset, TypePath, Debug, Clone)]
+pub(crate) struct UiQuadMaterial {
+    pub image_uv_rect: Vec4,
+    pub image_pixel_rect: Option<Rect>,
+    pub sampling: UVec4,
+    pub color: LinearRgba,
+    /// Rows of the mapping from bounding-box UV to image UV.
+    pub uv_u: Vec4,
+    pub uv_v: Vec4,
+    pub image: Handle<Image>,
+    pub parameters: Vec4,
+    pub clock: Vec4,
+    pub texture1: Handle<Image>,
+    pub texture2: Handle<Image>,
     pub texture3: Handle<Image>,
+    pub custom_uniform: Option<EffectUniform>,
     pub shader: Option<Handle<Shader>>,
     pub blend: crate::ui::UiShaderBlend,
     pub alpha_blend: crate::ui::UiShaderAlphaBlend,
+}
+
+impl AsBindGroup for UiQuadMaterial {
+    type Data = UiQuadKey;
+    type Param = <UiQuadBindings as AsBindGroup>::Param;
+
+    fn label() -> &'static str {
+        "hiraku_ui_quad"
+    }
+
+    fn bind_group_data(&self) -> Self::Data {
+        self.into()
+    }
+
+    fn bind_group_layout_entries(
+        device: &RenderDevice,
+        force_no_bindless: bool,
+    ) -> Vec<BindGroupLayoutEntry> {
+        let mut entries = UiQuadBindings::bind_group_layout_entries(device, force_no_bindless);
+        entries.push(custom_uniform_layout_entry());
+        entries
+    }
+
+    fn build_bind_group(
+        &self,
+        layout: &BindGroupLayout,
+        device: &RenderDevice,
+        param: &mut SystemParamItem<'_, '_, Self::Param>,
+        force_no_bindless: bool,
+        output: &mut BindGroupBuilder,
+    ) -> Result<(), AsBindGroupError> {
+        UiQuadBindings {
+            image_uv_rect: self.image_uv_rect,
+            sampling: self.sampling,
+            color: self.color,
+            uv_u: self.uv_u,
+            uv_v: self.uv_v,
+            image: self.image.clone(),
+            parameters: self.parameters,
+            clock: self.clock,
+            texture1: self.texture1.clone(),
+            texture2: self.texture2.clone(),
+            texture3: self.texture3.clone(),
+        }
+        .build_bind_group(layout, device, param, force_no_bindless, output)?;
+        let default_bytes = [0u8; 16];
+        let contents = self
+            .custom_uniform
+            .as_ref()
+            .map_or(&default_bytes[..], EffectUniform::bytes);
+        let buffer = device.create_buffer_with_data(&BufferInitDescriptor {
+            label: Some("hiraku_ui_quad_custom_uniform"),
+            contents,
+            usage: BufferUsages::UNIFORM,
+        });
+        output.push((
+            UI_QUAD_CUSTOM_UNIFORM_BINDING,
+            UnpreparedBindingResource::Buffer(buffer),
+        ));
+        Ok(())
+    }
 }
 
 pub(crate) fn image_uv_rect(rect: Option<Rect>, image_size: Vec2) -> Vec4 {
@@ -168,6 +268,7 @@ pub(crate) struct UiShaderSource {
     pub keys: Vec<crate::ui::UiShaderKeyframe>,
     pub blend: crate::ui::UiShaderBlend,
     pub alpha_blend: crate::ui::UiShaderAlphaBlend,
+    pub custom_uniform: Option<EffectUniform>,
 }
 pub(crate) fn valid_shader_keys(keys: &[crate::ui::UiShaderKeyframe]) -> bool {
     use crate::ui::UiShaderKeyframe::At;
@@ -296,5 +397,47 @@ mod tests {
         }
         let (_, a, _) = projection(Vec2::ZERO, Vec2::ZERO, Vec2::Y);
         assert_eq!(a.z, -1.);
+    }
+
+    #[test]
+    fn bind_group_layout_entries_include_custom_uniform_at_binding_10() {
+        let entry = custom_uniform_layout_entry();
+        assert_eq!(entry.binding, 10);
+        assert_eq!(entry.visibility, ShaderStages::FRAGMENT);
+        assert_eq!(
+            entry.ty,
+            BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            }
+        );
+        assert_eq!(entry.count, None);
+
+        let Ok(render_resources) = std::panic::catch_unwind(|| {
+            let settings = bevy::render::settings::WgpuSettings::default();
+            let backends = settings
+                .backends
+                .unwrap_or(bevy::render::settings::Backends::all());
+            futures_lite::future::block_on(bevy::render::renderer::initialize_renderer(
+                backends, None, &settings,
+            ))
+        }) else {
+            return;
+        };
+        let render_device = &render_resources.0;
+        let base_entries = UiQuadBindings::bind_group_layout_entries(render_device, true);
+        let entries = UiQuadMaterial::bind_group_layout_entries(render_device, true);
+        assert_eq!(&entries[..base_entries.len()], base_entries.as_slice());
+
+        let mut bindings: Vec<u32> = entries.iter().map(|e| e.binding).collect();
+        bindings.sort_unstable();
+        assert_eq!(bindings, vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15]);
+
+        let custom = entries
+            .iter()
+            .find(|e| e.binding == 10)
+            .expect("binding 10 must be present");
+        assert_eq!(*custom, entry);
     }
 }

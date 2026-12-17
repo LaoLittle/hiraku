@@ -544,6 +544,9 @@ fn materialize_node(
         UiDraftKind::Image(path) => {
             let mut layout = draft.layout;
             if let Some(shader) = &mut layout.shader {
+                if let Some(bytes) = draft.shader_custom_uniform {
+                    shader.custom_uniform = Some(bytes);
+                }
                 if layout.keyframes.is_empty() && layout.track.is_none() {
                     return Err(UiVmError::Invalid(
                         "shader images require a keyframe timeline".into(),
