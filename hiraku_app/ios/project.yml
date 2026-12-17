@@ -40,6 +40,12 @@ targets:
           - "-lc++"
           - "-liconv"
           - "-lz"
+      configs:
+        Release:
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          DEAD_CODE_STRIPPING: YES
+          STRIP_STYLE: all
     dependencies:
       - sdk: AudioToolbox.framework
       - sdk: AVFoundation.framework
