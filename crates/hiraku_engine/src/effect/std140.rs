@@ -1,18 +1,16 @@
 //! Pure WGSL `var<uniform>` (`std140`) encoder for HKS runtime values and HSON values.
 //!
 //! Layout rules follow WebGPU WGSL §13.4.1 and §13.4.3 (uniform address space layout
-//! constraints). The encoded bytes are appended immediately after the engine-managed
-//! 16-byte `timing: vec4<f32>` header at `@group(EFFECT_BINDING_GROUP) @binding(7)`.
+//! constraints). UI binding 10 uses the entire uniform. Story binding 7 reserves the
+//! first 16 bytes for the engine-managed timing header.
 
-use hiraku_script::{
-    ObjectHeap, ObjectId, Value,
-    hson::{HsonMap, HsonValue},
-};
+use hiraku_script::{ObjectHeap, ObjectId, Value, hson::HsonValue};
 use thiserror::Error;
 
-/// Maximum byte length of user-supplied custom uniform parameters (excluding the
-/// 16-byte engine-managed `timing: vec4<f32>` header).
+/// WebGPU's guaranteed maximum uniform binding size, including any header.
 pub const MAX_CUSTOM_UNIFORM_BYTES: usize = 16_384;
+pub(crate) const TIMING_HEADER_BYTES: usize = 16;
+pub(crate) const MAX_EFFECT_PARAM_BYTES: usize = MAX_CUSTOM_UNIFORM_BYTES - TIMING_HEADER_BYTES;
 
 const MAX_NESTING_DEPTH: usize = 32;
 
@@ -55,52 +53,128 @@ pub(crate) enum Std140Error {
     UnsupportedType(&'static str),
 }
 
+// Discriminants are part of the v1 wire format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VecScalarKind {
-    F32,
-    I32,
-    U32,
+#[repr(u8)]
+enum ScalarKind {
+    F32 = 0,
+    I32 = 1,
+    U32 = 2,
+    Bool = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum VecScalarKind {
+    F32 = 0,
+    I32 = 1,
+    U32 = 2,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct UniformField {
+    name: Option<String>,
+    offset: usize,
+    layout: UniformLayout,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum LayoutShape {
-    Scalar(VecScalarKind),
-    Vec { len: usize, kind: VecScalarKind },
+    Scalar(ScalarKind),
+    Vec {
+        len: usize,
+        kind: VecScalarKind,
+    },
     Struct {
         natural_align: usize,
         natural_size: usize,
+        fields: Vec<UniformField>,
     },
-    Array { len: usize, elem_stride: usize },
+    Array {
+        len: usize,
+        elem_stride: usize,
+        element: Box<UniformLayout>,
+    },
 }
 
-impl std::fmt::Display for LayoutShape {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Scalar(VecScalarKind::F32) => f.write_str("f32"),
-            Self::Scalar(VecScalarKind::I32) => f.write_str("i32"),
-            Self::Scalar(VecScalarKind::U32) => f.write_str("u32"),
-            Self::Vec { len, kind } => {
-                let ty = match kind {
-                    VecScalarKind::F32 => "f32",
-                    VecScalarKind::I32 => "i32",
-                    VecScalarKind::U32 => "u32",
-                };
-                write!(f, "vec{len}<{ty}>")
+#[derive(Debug, PartialEq, Eq)]
+struct UniformLayout {
+    shape: LayoutShape,
+    align: usize,
+    size: usize,
+}
+
+impl UniformLayout {
+    fn fingerprint(&self, padded_len: usize) -> String {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"hiraku.std140.layout.v1\0");
+        hash.update(&(padded_len as u64).to_le_bytes());
+        self.hash_layout(&mut hash);
+        format!("v1:{}", &hash.finalize().to_hex()[..32])
+    }
+
+    // Preorder traversal with single-byte tags and little-endian u64 sizes,
+    // counts and offsets. Names are length-prefixed UTF-8 in declaration order.
+    fn hash_layout(&self, hash: &mut blake3::Hasher) {
+        fn number(hash: &mut blake3::Hasher, value: usize) {
+            hash.update(&(value as u64).to_le_bytes());
+        }
+
+        number(hash, self.align);
+        number(hash, self.size);
+        match &self.shape {
+            LayoutShape::Scalar(kind) => {
+                hash.update(&[0, *kind as u8]);
             }
-            Self::Struct {
+            LayoutShape::Vec { len, kind } => {
+                hash.update(&[1, *kind as u8]);
+                number(hash, *len);
+            }
+            LayoutShape::Struct {
                 natural_align,
                 natural_size,
-            } => write!(f, "struct(align={natural_align}, size={natural_size})"),
-            Self::Array { len, elem_stride } => write!(f, "array<{len}, stride={elem_stride}>"),
+                fields,
+            } => {
+                hash.update(&[2]);
+                number(hash, *natural_align);
+                number(hash, *natural_size);
+                number(hash, fields.len());
+                for field in fields {
+                    number(hash, field.offset);
+                    if let Some(name) = &field.name {
+                        hash.update(&[1]);
+                        number(hash, name.len());
+                        hash.update(name.as_bytes());
+                    } else {
+                        hash.update(&[0]);
+                    }
+                    field.layout.hash_layout(hash);
+                }
+            }
+            LayoutShape::Array {
+                len,
+                elem_stride,
+                element,
+            } => {
+                hash.update(&[3]);
+                number(hash, *len);
+                number(hash, *elem_stride);
+                element.hash_layout(hash);
+            }
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Layout {
-    shape: LayoutShape,
-    align: usize,
-    size: usize,
+pub(crate) fn is_valid_layout_fingerprint(fp: &str) -> bool {
+    fp.strip_prefix("v1:").is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct EncodedStd140 {
+    pub bytes: Vec<u8>,
+    pub layout_fingerprint: String,
 }
 
 /// Encodes an exported HKS runtime [`Value`] into WGSL `var<uniform>` (`std140`) bytes.
@@ -117,37 +191,40 @@ pub(crate) fn encode_hks_value_with_heap(
     value: &Value,
     heap: Option<&ObjectHeap>,
 ) -> Result<Vec<u8>, Std140Error> {
-    let mut encoder = Encoder::new();
-    let mut visiting = Vec::new();
-    encoder.encode_hks(value, heap, &mut visiting, 0, true)?;
+    let mut encoder = Encoder::new(MAX_CUSTOM_UNIFORM_BYTES);
+    encoder.encode_hks(value, heap, &mut Vec::new(), 0, true)?;
     encoder.finish()
 }
 
-/// Encodes an [`HsonValue`] (such as `.effect.hson` `defaults`) into WGSL `var<uniform>`
-/// (`std140`) bytes, preserving exact `IndexMap` key declaration order.
+#[cfg(test)]
+pub(crate) fn encode_hks_value_with_layout(
+    value: &Value,
+    heap: Option<&ObjectHeap>,
+) -> Result<EncodedStd140, Std140Error> {
+    Encoder::new(MAX_CUSTOM_UNIFORM_BYTES).hks_with_layout(value, heap)
+}
+
+pub(crate) fn encode_hks_effect_params(value: &Value) -> Result<EncodedStd140, Std140Error> {
+    Encoder::new(MAX_EFFECT_PARAM_BYTES).hks_with_layout(value, None)
+}
+
+/// Encodes HSON fields in declaration order.
+#[cfg(test)]
 pub(crate) fn encode_hson_value(value: &HsonValue) -> Result<Vec<u8>, Std140Error> {
-    let mut encoder = Encoder::new();
+    let mut encoder = Encoder::new(MAX_CUSTOM_UNIFORM_BYTES);
     encoder.encode_hson(value, 0, true)?;
     encoder.finish()
 }
 
-fn align_up(offset: usize, align: usize) -> Result<usize, Std140Error> {
-    debug_assert!(align.is_power_of_two());
-    let mask = align - 1;
-    let aligned = offset
-        .checked_add(mask)
-        .map(|v| v & !mask)
-        .ok_or(Std140Error::TooLarge {
-            bytes: usize::MAX,
-            max: MAX_CUSTOM_UNIFORM_BYTES,
-        })?;
-    if aligned > MAX_CUSTOM_UNIFORM_BYTES {
-        return Err(Std140Error::TooLarge {
-            bytes: aligned,
-            max: MAX_CUSTOM_UNIFORM_BYTES,
-        });
-    }
-    Ok(aligned)
+#[cfg(test)]
+pub(crate) fn encode_hson_value_with_layout(
+    value: &HsonValue,
+) -> Result<EncodedStd140, Std140Error> {
+    Encoder::new(MAX_CUSTOM_UNIFORM_BYTES).hson_with_layout(value)
+}
+
+pub(crate) fn encode_hson_effect_params(value: &HsonValue) -> Result<EncodedStd140, Std140Error> {
+    Encoder::new(MAX_EFFECT_PARAM_BYTES).hson_with_layout(value)
 }
 
 fn checked_f32(value: f64) -> Result<f32, Std140Error> {
@@ -163,18 +240,44 @@ fn checked_f32(value: f64) -> Result<f32, Std140Error> {
 
 struct Encoder {
     bytes: Vec<u8>,
+    max: usize,
 }
 
 impl Encoder {
-    fn new() -> Self {
-        Self { bytes: Vec::new() }
+    fn new(max: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max,
+        }
+    }
+
+    fn hks_with_layout(
+        mut self,
+        value: &Value,
+        heap: Option<&ObjectHeap>,
+    ) -> Result<EncodedStd140, Std140Error> {
+        let layout = self.encode_hks(value, heap, &mut Vec::new(), 0, true)?;
+        self.finish_with_layout(layout)
+    }
+
+    fn hson_with_layout(mut self, value: &HsonValue) -> Result<EncodedStd140, Std140Error> {
+        let layout = self.encode_hson(value, 0, true)?;
+        self.finish_with_layout(layout)
+    }
+
+    fn finish_with_layout(self, layout: UniformLayout) -> Result<EncodedStd140, Std140Error> {
+        let bytes = self.finish()?;
+        Ok(EncodedStd140 {
+            layout_fingerprint: layout.fingerprint(bytes.len()),
+            bytes,
+        })
     }
 
     fn pad_to(&mut self, target: usize) -> Result<(), Std140Error> {
-        if target > MAX_CUSTOM_UNIFORM_BYTES {
+        if target > self.max {
             return Err(Std140Error::TooLarge {
                 bytes: target,
-                max: MAX_CUSTOM_UNIFORM_BYTES,
+                max: self.max,
             });
         }
         if target > self.bytes.len() {
@@ -184,7 +287,7 @@ impl Encoder {
     }
 
     fn align_cursor(&mut self, align: usize) -> Result<usize, Std140Error> {
-        let aligned = align_up(self.bytes.len(), align)?;
+        let aligned = self.bytes.len().next_multiple_of(align);
         self.pad_to(aligned)?;
         Ok(aligned)
     }
@@ -196,62 +299,65 @@ impl Encoder {
             .checked_add(data.len())
             .ok_or(Std140Error::TooLarge {
                 bytes: usize::MAX,
-                max: MAX_CUSTOM_UNIFORM_BYTES,
+                max: self.max,
             })?;
-        if end > MAX_CUSTOM_UNIFORM_BYTES {
+        if end > self.max {
             return Err(Std140Error::TooLarge {
                 bytes: end,
-                max: MAX_CUSTOM_UNIFORM_BYTES,
+                max: self.max,
             });
         }
         self.bytes.extend_from_slice(data);
         Ok(())
     }
 
-    fn write_f32(&mut self, value: f64) -> Result<Layout, Std140Error> {
+    fn write_f32(&mut self, value: f64) -> Result<UniformLayout, Std140Error> {
         let v = checked_f32(value)?;
         self.align_cursor(4)?;
         self.push_bytes(&v.to_le_bytes())?;
-        Ok(Layout {
-            shape: LayoutShape::Scalar(VecScalarKind::F32),
+        Ok(UniformLayout {
+            shape: LayoutShape::Scalar(ScalarKind::F32),
             align: 4,
             size: 4,
         })
     }
 
-    fn write_i32(&mut self, value: i64) -> Result<Layout, Std140Error> {
+    fn write_i32(&mut self, value: i64) -> Result<UniformLayout, Std140Error> {
         let v = i32::try_from(value).map_err(|_| Std140Error::IntOutOfRange(value))?;
         self.align_cursor(4)?;
         self.push_bytes(&v.to_le_bytes())?;
-        Ok(Layout {
-            shape: LayoutShape::Scalar(VecScalarKind::I32),
+        Ok(UniformLayout {
+            shape: LayoutShape::Scalar(ScalarKind::I32),
             align: 4,
             size: 4,
         })
     }
 
-    fn write_u32(&mut self, value: u64) -> Result<Layout, Std140Error> {
+    fn write_u32(&mut self, value: u64) -> Result<UniformLayout, Std140Error> {
         let v = u32::try_from(value).map_err(|_| Std140Error::UIntOutOfRange(value))?;
         self.align_cursor(4)?;
         self.push_bytes(&v.to_le_bytes())?;
-        Ok(Layout {
-            shape: LayoutShape::Scalar(VecScalarKind::U32),
+        Ok(UniformLayout {
+            shape: LayoutShape::Scalar(ScalarKind::U32),
             align: 4,
             size: 4,
         })
     }
 
-    fn write_bool(&mut self, value: bool) -> Result<Layout, Std140Error> {
+    fn write_bool(&mut self, value: bool) -> Result<UniformLayout, Std140Error> {
         self.align_cursor(4)?;
         self.push_bytes(&u32::from(value).to_le_bytes())?;
-        Ok(Layout {
-            shape: LayoutShape::Scalar(VecScalarKind::U32),
+        Ok(UniformLayout {
+            shape: LayoutShape::Scalar(ScalarKind::Bool),
             align: 4,
             size: 4,
         })
     }
 
-    fn write_numeric_vector(&mut self, scalars: &[NumericScalar]) -> Result<Layout, Std140Error> {
+    fn write_numeric_vector(
+        &mut self,
+        scalars: &[NumericScalar],
+    ) -> Result<UniformLayout, Std140Error> {
         let len = scalars.len();
         debug_assert!((2..=4).contains(&len));
         let align = if len == 2 { 8 } else { 16 };
@@ -291,7 +397,7 @@ impl Encoder {
             VecScalarKind::F32
         };
 
-        Ok(Layout {
+        Ok(UniformLayout {
             shape: LayoutShape::Vec { len, kind },
             align,
             size,
@@ -299,7 +405,7 @@ impl Encoder {
     }
 
     fn finish(mut self) -> Result<Vec<u8>, Std140Error> {
-        let padded = align_up(self.bytes.len().max(16), 16)?;
+        let padded = self.bytes.len().max(16).next_multiple_of(16);
         self.pad_to(padded)?;
         Ok(self.bytes)
     }
@@ -311,7 +417,7 @@ impl Encoder {
         visiting: &mut Vec<ObjectId>,
         depth: usize,
         is_top_level: bool,
-    ) -> Result<Layout, Std140Error> {
+    ) -> Result<UniformLayout, Std140Error> {
         if depth > MAX_NESTING_DEPTH {
             return Err(Std140Error::TooDeep);
         }
@@ -344,12 +450,12 @@ impl Encoder {
                 if fields.is_empty() {
                     return Err(Std140Error::EmptyContainer("struct/record"));
                 }
-                self.encode_hks_struct_fields(
-                    fields.values(),
-                    heap,
-                    visiting,
-                    depth + 1,
+                self.encode_struct(
+                    fields
+                        .iter()
+                        .map(|(name, value)| (Some(name.as_str()), value)),
                     is_top_level,
+                    |encoder, field| encoder.encode_hks(field, heap, visiting, depth + 1, false),
                 )
             }
             Value::Tuple(elements) => {
@@ -366,12 +472,10 @@ impl Encoder {
                     });
                 }
                 // Non-vector tuple: lay out fields sequentially like an anonymous struct.
-                self.encode_hks_struct_fields(
-                    elements.iter(),
-                    heap,
-                    visiting,
-                    depth + 1,
+                self.encode_struct(
+                    elements.iter().map(|value| (None, value)),
                     is_top_level,
+                    |encoder, field| encoder.encode_hks(field, heap, visiting, depth + 1, false),
                 )
             }
             Value::List(elements) => {
@@ -390,7 +494,9 @@ impl Encoder {
                 if any_hks_bool(elements, heap, visiting, depth)? {
                     return Err(Std140Error::BoolVectorOrArray);
                 }
-                self.encode_hks_uniform_array(elements, heap, visiting, depth + 1)
+                self.encode_uniform_array(elements, |encoder, element| {
+                    encoder.encode_hks(element, heap, visiting, depth + 1, false)
+                })
             }
             other => Err(Std140Error::UnsupportedType(hks_value_kind_name(other))),
         }
@@ -403,7 +509,7 @@ impl Encoder {
         visiting: &mut Vec<ObjectId>,
         depth: usize,
         is_top_level: bool,
-    ) -> Result<Layout, Std140Error> {
+    ) -> Result<UniformLayout, Std140Error> {
         if depth > MAX_NESTING_DEPTH {
             return Err(Std140Error::TooDeep);
         }
@@ -425,122 +531,16 @@ impl Encoder {
                 if fields.is_empty() {
                     return Err(Std140Error::EmptyContainer("struct"));
                 }
-                self.encode_hks_struct_fields(
-                    fields.values(),
-                    heap,
-                    visiting,
-                    depth + 1,
+                self.encode_struct(
+                    fields
+                        .iter()
+                        .map(|(name, value)| (Some(name.as_str()), value)),
                     is_top_level,
+                    |encoder, field| encoder.encode_hks(field, heap, visiting, depth + 1, false),
                 )
             }
             _ => Err(Std140Error::UnsupportedType("Typed")),
         }
-    }
-
-    fn encode_hks_struct_fields<'a>(
-        &mut self,
-        fields: impl IntoIterator<Item = &'a Value>,
-        heap: Option<&ObjectHeap>,
-        visiting: &mut Vec<ObjectId>,
-        depth: usize,
-        is_top_level: bool,
-    ) -> Result<Layout, Std140Error> {
-        let base = if is_top_level {
-            self.bytes.len()
-        } else {
-            // WGSL §13.4.3: nested struct member in `uniform` address space must be
-            // aligned to `roundUp(16, AlignOf(S))` (= 16).
-            self.align_cursor(16)?
-        };
-        let mut max_align = 1usize;
-        for field in fields {
-            let layout = self.encode_hks(field, heap, visiting, depth, false)?;
-            max_align = max_align.max(layout.align);
-        }
-        let inner_end = self.bytes.len() - base;
-        if is_top_level {
-            let natural_size = align_up(inner_end, max_align)?;
-            Ok(Layout {
-                shape: LayoutShape::Struct {
-                    natural_align: max_align,
-                    natural_size,
-                },
-                align: max_align,
-                size: natural_size,
-            })
-        } else {
-            // WGSL §13.4.3: the gap between a nested struct member `S` and any following
-            // member must be at least `roundUp(16, SizeOf(S))`.
-            let uniform_align = align_up(max_align, 16)?;
-            let natural_size = align_up(inner_end, max_align)?;
-            let uniform_size = align_up(natural_size, 16)?;
-            self.pad_to(base + uniform_size)?;
-            Ok(Layout {
-                shape: LayoutShape::Struct {
-                    natural_align: max_align,
-                    natural_size,
-                },
-                align: uniform_align,
-                size: uniform_size,
-            })
-        }
-    }
-
-    fn encode_hks_uniform_array(
-        &mut self,
-        elements: &[Value],
-        heap: Option<&ObjectHeap>,
-        visiting: &mut Vec<ObjectId>,
-        depth: usize,
-    ) -> Result<Layout, Std140Error> {
-        let base = self.align_cursor(16)?;
-        let mut expected_layout: Option<(Layout, usize)> = None;
-
-        for (index, element) in elements.iter().enumerate() {
-            let elem_start = self.bytes.len();
-            let layout = self.encode_hks(element, heap, visiting, depth, false)?;
-            if matches!(layout.shape, LayoutShape::Scalar(_)) {
-                return Err(Std140Error::ScalarInUniformArray);
-            }
-            let stride = align_up(layout.size, 16)?;
-            match expected_layout {
-                None => {
-                    expected_layout = Some((layout, stride));
-                }
-                Some((first, _)) => {
-                    if layout != first {
-                        return Err(Std140Error::MixedArrayLayout {
-                            index,
-                            expected: format!(
-                                "{} (align {}, size {})",
-                                first.shape, first.align, first.size
-                            ),
-                            actual: format!(
-                                "{} (align {}, size {})",
-                                layout.shape, layout.align, layout.size
-                            ),
-                        });
-                    }
-                }
-            }
-            self.pad_to(elem_start + stride)?;
-        }
-
-        let Some((first, elem_stride)) = expected_layout else {
-            return Err(Std140Error::EmptyContainer("array"));
-        };
-        let array_align = align_up(first.align, 16)?;
-        let total_size = self.bytes.len() - base;
-        debug_assert_eq!(total_size, elements.len() * elem_stride);
-
-        Ok(Layout {
-            shape: LayoutShape::Array {
-                len: elements.len(),
-                elem_stride,
-            },
-            align: array_align,
-            size: total_size,
-        })
     }
 
     fn encode_hson(
@@ -548,7 +548,7 @@ impl Encoder {
         value: &HsonValue,
         depth: usize,
         is_top_level: bool,
-    ) -> Result<Layout, Std140Error> {
+    ) -> Result<UniformLayout, Std140Error> {
         if depth > MAX_NESTING_DEPTH {
             return Err(Std140Error::TooDeep);
         }
@@ -557,7 +557,18 @@ impl Encoder {
             HsonValue::Integer(v) => self.write_i32(*v),
             HsonValue::Unsigned(v) => self.write_u32(*v),
             HsonValue::Bool(v) => self.write_bool(*v),
-            HsonValue::Map(fields) => self.encode_hson_struct(fields, depth + 1, is_top_level),
+            HsonValue::Map(fields) => {
+                if fields.is_empty() {
+                    return Err(Std140Error::EmptyContainer("struct/map"));
+                }
+                self.encode_struct(
+                    fields
+                        .iter()
+                        .map(|(name, value)| (Some(name.as_str()), value)),
+                    is_top_level,
+                    |encoder, field| encoder.encode_hson(field, depth + 1, false),
+                )
+            }
             HsonValue::Array(elements) => {
                 if elements.is_empty() {
                     return Err(Std140Error::EmptyContainer("array"));
@@ -574,111 +585,98 @@ impl Encoder {
                 if elements.iter().any(|e| matches!(e, HsonValue::Bool(_))) {
                     return Err(Std140Error::BoolVectorOrArray);
                 }
-                self.encode_hson_uniform_array(elements, depth + 1)
+                self.encode_uniform_array(elements, |encoder, element| {
+                    encoder.encode_hson(element, depth + 1, false)
+                })
             }
             HsonValue::Null => Err(Std140Error::UnsupportedType("Null")),
             HsonValue::String(_) => Err(Std140Error::UnsupportedType("String")),
         }
     }
 
-    fn encode_hson_struct(
+    fn encode_struct<'a, T: 'a>(
         &mut self,
-        fields: &HsonMap,
-        depth: usize,
+        fields: impl Iterator<Item = (Option<&'a str>, &'a T)>,
         is_top_level: bool,
-    ) -> Result<Layout, Std140Error> {
-        if fields.is_empty() {
-            return Err(Std140Error::EmptyContainer("struct/map"));
-        }
+        mut encode: impl FnMut(&mut Self, &T) -> Result<UniformLayout, Std140Error>,
+    ) -> Result<UniformLayout, Std140Error> {
         let base = if is_top_level {
             self.bytes.len()
         } else {
             self.align_cursor(16)?
         };
-        let mut max_align = 1usize;
-        for field in fields.values() {
-            let layout = self.encode_hson(field, depth, false)?;
-            max_align = max_align.max(layout.align);
+        let mut natural_align = 1;
+        let mut members = Vec::new();
+        for (name, field) in fields {
+            let layout = encode(self, field)?;
+            natural_align = natural_align.max(layout.align);
+            // A member's size excludes any alignment gap before it.
+            members.push(UniformField {
+                name: name.map(str::to_owned),
+                offset: self.bytes.len() - layout.size - base,
+                layout,
+            });
         }
-        let inner_end = self.bytes.len() - base;
-        if is_top_level {
-            let natural_size = align_up(inner_end, max_align)?;
-            Ok(Layout {
-                shape: LayoutShape::Struct {
-                    natural_align: max_align,
-                    natural_size,
-                },
-                align: max_align,
-                size: natural_size,
-            })
+        let natural_size = (self.bytes.len() - base).next_multiple_of(natural_align);
+        let (align, size) = if is_top_level {
+            (natural_align, natural_size)
         } else {
-            let uniform_align = align_up(max_align, 16)?;
-            let natural_size = align_up(inner_end, max_align)?;
-            let uniform_size = align_up(natural_size, 16)?;
-            self.pad_to(base + uniform_size)?;
-            Ok(Layout {
-                shape: LayoutShape::Struct {
-                    natural_align: max_align,
-                    natural_size,
-                },
-                align: uniform_align,
-                size: uniform_size,
-            })
-        }
+            // WGSL §13.4.3 requires nested structs to occupy a multiple of 16 bytes.
+            let size = natural_size.next_multiple_of(16);
+            self.pad_to(base + size)?;
+            (natural_align.next_multiple_of(16), size)
+        };
+        Ok(UniformLayout {
+            shape: LayoutShape::Struct {
+                natural_align,
+                natural_size,
+                fields: members,
+            },
+            align,
+            size,
+        })
     }
 
-    fn encode_hson_uniform_array(
+    fn encode_uniform_array<T>(
         &mut self,
-        elements: &[HsonValue],
-        depth: usize,
-    ) -> Result<Layout, Std140Error> {
+        elements: &[T],
+        mut encode: impl FnMut(&mut Self, &T) -> Result<UniformLayout, Std140Error>,
+    ) -> Result<UniformLayout, Std140Error> {
         let base = self.align_cursor(16)?;
-        let mut expected_layout: Option<(Layout, usize)> = None;
-
+        let mut first = None;
         for (index, element) in elements.iter().enumerate() {
-            let elem_start = self.bytes.len();
-            let layout = self.encode_hson(element, depth, false)?;
+            let start = self.bytes.len();
+            let layout = encode(self, element)?;
             if matches!(layout.shape, LayoutShape::Scalar(_)) {
                 return Err(Std140Error::ScalarInUniformArray);
             }
-            let stride = align_up(layout.size, 16)?;
-            match expected_layout {
-                None => {
-                    expected_layout = Some((layout, stride));
+            let stride = layout.size.next_multiple_of(16);
+            if let Some(expected) = &first {
+                if expected != &layout {
+                    return Err(Std140Error::MixedArrayLayout {
+                        index,
+                        expected: format!("{expected:?}"),
+                        actual: format!("{layout:?}"),
+                    });
                 }
-                Some((first, _)) => {
-                    if layout != first {
-                        return Err(Std140Error::MixedArrayLayout {
-                            index,
-                            expected: format!(
-                                "{} (align {}, size {})",
-                                first.shape, first.align, first.size
-                            ),
-                            actual: format!(
-                                "{} (align {}, size {})",
-                                layout.shape, layout.align, layout.size
-                            ),
-                        });
-                    }
-                }
+            } else {
+                first = Some(layout);
             }
-            self.pad_to(elem_start + stride)?;
+            self.pad_to(start + stride)?;
         }
 
-        let Some((first, elem_stride)) = expected_layout else {
-            return Err(Std140Error::EmptyContainer("array"));
-        };
-        let array_align = align_up(first.align, 16)?;
-        let total_size = self.bytes.len() - base;
-        debug_assert_eq!(total_size, elements.len() * elem_stride);
-
-        Ok(Layout {
+        let element = first.ok_or(Std140Error::EmptyContainer("array"))?;
+        let elem_stride = element.size.next_multiple_of(16);
+        let size = self.bytes.len() - base;
+        debug_assert_eq!(size, elements.len() * elem_stride);
+        Ok(UniformLayout {
+            align: element.align.next_multiple_of(16),
+            size,
             shape: LayoutShape::Array {
                 len: elements.len(),
                 elem_stride,
+                element: Box::new(element),
             },
-            align: array_align,
-            size: total_size,
         })
     }
 }
@@ -878,6 +876,152 @@ mod tests {
         let padded = full.len().max(16).next_multiple_of(16);
         full.resize(padded, 0);
         full
+    }
+
+    #[test]
+    fn layout_fingerprint_is_stable_across_values_and_frontends() {
+        let hks = Value::Typed {
+            type_id: SymbolId(7),
+            value: Box::new(Value::Map(IndexMap::from([
+                ("enabled".into(), Value::Bool(true)),
+                ("center".into(), Value::Tuple(vec![Value::Number(0.5); 2])),
+                ("gain".into(), Value::Number(1.0)),
+            ]))),
+        };
+        let defaults = hson::parse(".{ enabled: false, center: (0.0, 1.0), gain: 0.4 }").unwrap();
+        let encoded = encode_hks_value_with_layout(&hks, None).unwrap();
+        let other = encode_hson_value_with_layout(&defaults).unwrap();
+        assert_ne!(encoded.bytes, other.bytes);
+        assert_eq!(
+            encoded.layout_fingerprint,
+            "v1:0fbfa76d03785211d6334f9385f15cfa"
+        );
+        assert_eq!(encoded.layout_fingerprint, other.layout_fingerprint);
+        assert_eq!(encoded, encode_hks_effect_params(&hks).unwrap());
+        assert_eq!(other, encode_hson_effect_params(&defaults).unwrap());
+        assert!(is_valid_layout_fingerprint(&encoded.layout_fingerprint));
+        for invalid in [
+            "v1:abcd",
+            "v2:0fbfa76d03785211d6334f9385f15cfa",
+            "v1:0FBFA76D03785211D6334F9385F15CFA",
+            "v1:0fbfa76d03785211d6334f9385f15cfg",
+            "v1:0fbfa76d03785211d6334f9385f15cfa0",
+        ] {
+            assert!(!is_valid_layout_fingerprint(invalid));
+        }
+    }
+
+    #[test]
+    fn equal_bytes_do_not_hide_field_swaps_or_scalar_kind_changes() {
+        let encode = |src| encode_hson_effect_params(&hson::parse(src).unwrap()).unwrap();
+        let original = encode(".{ x: 0.0, y: 0.0 }");
+        let swapped = encode(".{ y: 0.0, x: 0.0 }");
+        assert_eq!(original.bytes, swapped.bytes);
+        assert_ne!(original.layout_fingerprint, swapped.layout_fingerprint);
+
+        for (before, after) in [
+            (Value::Int(0), Value::Number(0.0)),
+            (Value::Int(1), Value::UInt(1)),
+            (Value::Bool(true), Value::UInt(1)),
+        ] {
+            let field = |value| {
+                encode_hks_effect_params(&Value::Map(IndexMap::from([("x".into(), value)])))
+                    .unwrap()
+            };
+            let a = field(before);
+            let b = field(after);
+            assert_eq!(a.bytes, b.bytes);
+            assert_ne!(a.layout_fingerprint, b.layout_fingerprint);
+        }
+    }
+
+    #[test]
+    fn tuple_fields_are_anonymous_and_vector_kinds_are_preserved() {
+        let pair = Value::Tuple(vec![Value::Int(0); 2]);
+        let tuple = Value::Tuple(vec![Value::Bool(false), pair.clone()]);
+        let named = Value::Map(IndexMap::from([
+            ("0".into(), Value::Bool(false)),
+            ("1".into(), pair),
+        ]));
+        let unsigned = Value::Tuple(vec![
+            Value::Bool(false),
+            Value::Tuple(vec![Value::UInt(0); 2]),
+        ]);
+        let original = encode_hks_effect_params(&tuple).unwrap();
+        for other in [named, unsigned] {
+            let encoded = encode_hks_effect_params(&other).unwrap();
+            assert_eq!(original.bytes, encoded.bytes);
+            assert_ne!(original.layout_fingerprint, encoded.layout_fingerprint);
+        }
+    }
+
+    #[test]
+    fn arrays_require_identical_recursive_layouts_and_hash_the_element() {
+        let original = hson::parse(".{ inner: .{ x: 0.0, y: 0.0 } }").unwrap();
+        let repeated =
+            |element| encode_hson_effect_params(&HsonValue::Array(vec![element; 2])).unwrap();
+        let baseline = repeated(original.clone());
+        for changed in [
+            ".{ inner: .{ y: 0.0, x: 0.0 } }",
+            ".{ inner: .{ x: 0, y: 0.0 } }",
+        ] {
+            let changed = hson::parse(changed).unwrap();
+            let mixed = HsonValue::Array(vec![original.clone(), changed.clone()]);
+            assert!(matches!(
+                encode_hson_value(&mixed),
+                Err(Std140Error::MixedArrayLayout { index: 1, .. })
+            ));
+            let evolved = repeated(changed);
+            assert_eq!(baseline.bytes, evolved.bytes);
+            assert_ne!(baseline.layout_fingerprint, evolved.layout_fingerprint);
+        }
+
+        let nested = |x| {
+            Value::Map(IndexMap::from([(
+                "inner".into(),
+                Value::Map(IndexMap::from([
+                    ("x".into(), x),
+                    ("y".into(), Value::Number(0.0)),
+                ])),
+            )]))
+        };
+        let first = nested(Value::Number(0.0));
+        let hks = Value::List(vec![first.clone(); 2]);
+        assert_eq!(baseline, encode_hks_effect_params(&hks).unwrap());
+        let mixed = Value::List(vec![first, nested(Value::Int(0))]);
+        assert!(matches!(
+            encode_hks_value(&mixed),
+            Err(Std140Error::MixedArrayLayout { index: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn story_reserves_timing_header_while_ui_uses_the_full_binding() {
+        let hks = |len| Value::List(vec![Value::Tuple(vec![Value::Number(0.0); 4]); len]);
+        let hson =
+            |len| HsonValue::Array(vec![HsonValue::Array(vec![HsonValue::Float(0.0); 4]); len]);
+        let story = encode_hks_effect_params(&hks(1023)).unwrap();
+        assert_eq!(story.bytes.len(), 16_368);
+        assert_eq!(story, encode_hson_effect_params(&hson(1023)).unwrap());
+        assert_eq!(
+            story.bytes.len() + TIMING_HEADER_BYTES,
+            MAX_CUSTOM_UNIFORM_BYTES
+        );
+
+        let ui = encode_hks_value_with_layout(&hks(1024), None).unwrap();
+        assert_eq!(ui.bytes.len(), 16_384);
+        assert_eq!(ui, encode_hson_value_with_layout(&hson(1024)).unwrap());
+        assert_eq!(ui.bytes, encode_hks_value(&hks(1024)).unwrap());
+        assert_eq!(ui.bytes, encode_hson_value(&hson(1024)).unwrap());
+        for result in [
+            encode_hks_effect_params(&hks(1024)),
+            encode_hson_effect_params(&hson(1024)),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Std140Error::TooLarge { max: 16_368, .. })
+            ));
+        }
     }
 
     #[test]

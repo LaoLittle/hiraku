@@ -226,8 +226,24 @@ pub(super) fn decode(
     })
 }
 
+fn validate_picture_shader(
+    picture: &crate::scene::pictures::PictureState,
+) -> Result<(), StorageError> {
+    if let Some(shader) = &picture.shader {
+        shader.validate().map_err(invalid)?;
+    }
+    for previous in &picture.previous {
+        validate_picture_shader(previous)?;
+    }
+    Ok(())
+}
+
 fn validate_scene(scene: &SceneSnapshot) -> Result<(), StorageError> {
     scene.post_process.validate().map_err(invalid)?;
+    scene.layer_shaders.validate().map_err(invalid)?;
+    for picture in scene.pictures.values() {
+        validate_picture_shader(picture)?;
+    }
     if let Some(stage) = &scene.spatial_stage {
         stage.validate().map_err(invalid)?;
     }

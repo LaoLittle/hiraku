@@ -26,7 +26,7 @@ hiraku_script::hks_define! {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ShaderEffect {
     None,
-    Active(String, f64, Option<Vec<u8>>),
+    Active(String, f64, Option<Vec<u8>>, Option<String>),
 }
 impl ShaderEffect {
     #[getter]
@@ -36,7 +36,7 @@ impl ShaderEffect {
         if id.trim().is_empty() {
             return Err(NativeError::message("shader effect name must not be empty"));
         }
-        Ok(Self::Active(id, 1.0, None))
+        Ok(Self::Active(id, 1.0, None, None))
     }
 }
 }
@@ -154,7 +154,7 @@ fn modify(
 
 #[hiraku_script::hks_module(effect = pure)]
 mod shader_modifiers {
-    use crate::effect::std140::encode_hks_value;
+    use crate::effect::std140::encode_hks_effect_params;
     use crate::script::capabilities::post_process::{
         NativeError, ShaderEffect, StoryHostContext, Value, modify_shader,
     };
@@ -177,7 +177,9 @@ mod shader_modifiers {
             ShaderEffect::None => Err(NativeError::message(
                 "strength requires ShaderEffect.named(...)",
             )),
-            ShaderEffect::Active(id, _, params) => Ok(ShaderEffect::Active(id, value, params)),
+            ShaderEffect::Active(id, _, params, layout) => {
+                Ok(ShaderEffect::Active(id, value, params, layout))
+            }
         })
     }
 
@@ -196,10 +198,15 @@ mod shader_modifiers {
             ShaderEffect::None => Err(NativeError::message(
                 "param requires ShaderEffect.named(...)",
             )),
-            ShaderEffect::Active(id, strength, _) => {
-                let bytes = encode_hks_value(&value)
+            ShaderEffect::Active(id, strength, _, _) => {
+                let encoded = encode_hks_effect_params(&value)
                     .map_err(|error| NativeError::message(error.to_string()))?;
-                Ok(ShaderEffect::Active(id, strength, Some(bytes)))
+                Ok(ShaderEffect::Active(
+                    id,
+                    strength,
+                    Some(encoded.bytes),
+                    Some(encoded.layout_fingerprint),
+                ))
             }
         })
     }
@@ -305,10 +312,11 @@ impl ShaderEffect {
     pub(crate) fn state(self) -> Result<Option<CustomEffectState>, NativeError> {
         match self {
             Self::None => Ok(None),
-            Self::Active(id, strength, params) => {
+            Self::Active(id, strength, params, params_layout) => {
                 let state = CustomEffectState {
                     id,
                     params,
+                    params_layout,
                     strength: strength as f32,
                     elapsed: 0.0,
                 };
@@ -373,7 +381,7 @@ mod tests {
             }
             let ripple: ShaderEffect = .named("ripple")
             let params = RippleParams.{ enabled: true, freq: 24.0, amp: 0.02, center: (0.5, 0.5) }
-            scene.shader(.scene, ripple.strength(0.75).param(params))
+            scene.shader(.scene, ripple.param(params).strength(0.75))
             scene.shader(.scene, .none)
             let bloom: ShaderEffect = .named("bloom")
             scene.picture("glow", "fx/flare").blend(.add).shader(bloom.param(.{ threshold: 0.6, knee: 1.0, radius: 8.0, intensity: 0.2 }))
@@ -399,6 +407,12 @@ mod tests {
                 expected.extend_from_slice(&1_u32.to_le_bytes());
                 expected.resize(32, 0);
                 assert_eq!(state.params, Some(expected));
+                let defaults = hiraku_script::hson::parse(
+                    ".{ center: (0.0, 0.0), amp: 0.01, freq: 10.0, enabled: false }",
+                )
+                .expect("parse ripple defaults");
+                let encoded = crate::effect::std140::encode_hson_effect_params(&defaults).unwrap();
+                assert_eq!(state.params_layout, Some(encoded.layout_fingerprint));
             }
             other => panic!("expected layer shader, got {other:?}"),
         }
