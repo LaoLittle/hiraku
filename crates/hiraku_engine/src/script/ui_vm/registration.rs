@@ -1162,6 +1162,26 @@ mod native_ui {
         Ok(node)
     }
 
+    #[hks(name = "opacity", receiver)]
+    fn ui_opacity(
+        context: &mut UiVmContext,
+        node: UiNodeHandle,
+        alpha: HksBindable<f64>,
+    ) -> Result<UiNodeHandle, NativeError> {
+        match alpha {
+            HksBindable::Value(alpha) => {
+                let alpha = color_component(alpha)?;
+                let draft = context.node_mut(node)?;
+                draft.opacity = Some(alpha);
+                draft.opacity_binding = None;
+            }
+            HksBindable::Binding(alpha) => {
+                context.node_mut(node)?.opacity_binding = Some(alpha);
+            }
+        }
+        Ok(node)
+    }
+
     #[hks(name = "clip", receiver)]
     fn ui_clip(context: &mut UiVmContext, node: UiNodeHandle) -> Result<UiNodeHandle, NativeError> {
         context.node_mut(node)?.layout.clip = true;
@@ -2923,6 +2943,21 @@ mod font_queries {
     fn fixed_pitch_families(ctx: &mut UiVmContext, sample: String) -> Result<Vec<String>, NativeError> {
         // Nominal glyphs from the faces themselves, never fallback or a claim about an entire script.
         Ok(ctx.values.fixed_pitch_families(&sample))
+    }
+
+    #[hks(name = "measureWidth")]
+    fn measure_width(
+        ctx: &mut UiVmContext,
+        text: String,
+        font_size: f64,
+        family: Option<String>,
+    ) -> Result<f64, NativeError> {
+        if !font_size.is_finite() || font_size < 0.0 {
+            return Err(NativeError::message(
+                "font size must be a non-negative finite number",
+            ));
+        }
+        Ok(ctx.values.measure_text_width(&text, font_size, family.as_deref()))
     }
 }
 

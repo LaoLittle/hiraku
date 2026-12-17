@@ -1228,7 +1228,7 @@ pub(crate) fn stored_to_hks(value: &StoredValue) -> Value {
 /// Host reads subscribe to service revisions, never script-visible globals.
 fn ui_native_service(name: &str, capability: Option<&str>) -> Option<&'static str> {
     if name.starts_with("display.") || name == "inputDevice.touchAvailable" { return Some("preferences"); }
-    if name == "fonts.fixedPitchFamilies" { return Some("fonts"); }
+    if name == "fonts.fixedPitchFamilies" || name == "fonts.measureWidth" { return Some("fonts"); }
     if name.starts_with("localization") { return Some("localization"); }
     if name == "audio.currentMusic" { return Some("music"); }
     if name == "storage.peekSlot" { return Some("slotView"); }

@@ -61,6 +61,7 @@ impl ScreenFade {
 pub(crate) struct FadeResult {
     pub(crate) value: crate::script::ui::UiPayload,
     pub(crate) complete: bool,
+    pub(crate) choice: Option<i64>,
 }
 
 #[derive(Component)]
@@ -78,14 +79,19 @@ pub(crate) fn finish(
     responses: &mut MessageWriter<ScriptResponseMessage>,
     value: crate::script::ui::UiPayload,
     complete: bool,
+    choice: Option<i64>,
 ) {
     loop {
         let request = screen.waiting.take();
         super::screen_ui::close_screen_ui(commands, screen);
         if let Some(request) = request {
+            let response = match choice {
+                Some(index) => ScriptResponse::Choice(crate::state::StoredValue::Int(index)),
+                None => ScriptResponse::UiResult(value),
+            };
             responses.write(ScriptResponseMessage {
                 request,
-                response: ScriptResponse::UiResult(value),
+                response,
             });
             break;
         }
@@ -166,6 +172,7 @@ pub(crate) fn tick(
                 &mut responses,
                 result.value.clone(),
                 result.complete,
+                result.choice,
             );
         }
     }

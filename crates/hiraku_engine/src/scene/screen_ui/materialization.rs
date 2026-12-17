@@ -1309,6 +1309,21 @@ pub(crate) fn apply_live_layout_bindings_inner(
             crate::scene::ui_keyframes::UiKeyframes::new(&layout.keyframes, layout.repeat_keyframes),
             crate::scene::ui_keyframes::Opacity(0.0),
         ));
+    } else {
+        if let Some(alpha) = layout.opacity {
+            commands
+                .entity(entity)
+                .insert(crate::scene::ui_keyframes::Opacity(alpha));
+        }
+        if let Some(expression) = &layout.reactive_opacity {
+            commands.entity(entity).insert((
+                crate::scene::ui_keyframes::Opacity(layout.opacity.unwrap_or(1.0)),
+                crate::ui::UiReactiveOpacityBinding {
+                    expression: expression.clone(),
+                    rendered_revision: u64::MAX,
+                },
+            ));
+        }
     }
     if layout.hover_offset.is_some() {
         let motion = crate::scene::ui_hover::HoverMotion::new(layout);

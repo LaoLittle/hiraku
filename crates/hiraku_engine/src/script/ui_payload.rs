@@ -32,6 +32,13 @@ impl UiPayload {
         Self::plain(&super::stored_value_to_hks(value.clone()))
     }
 
+    pub(crate) fn decode_choice_index(&self) -> Option<i64> {
+        match hiraku_script::persistence::decode(&self.0, &SymbolManifest::default()).ok()? {
+            Value::Int(index) => Some(index),
+            _ => None,
+        }
+    }
+
     pub(crate) fn decode(&self, symbols: &SymbolManifest, program: &LinkedProgram) -> Result<Value, String> {
         let value = hiraku_script::persistence::decode(&self.0, symbols)?;
         fn validate(value: &Value, symbols: &SymbolManifest, program: &LinkedProgram) -> Result<(), String> {

@@ -245,3 +245,122 @@ fn timed_overlay_operation_completes_only_after_its_root_is_removed() {
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].request, done);
 }
+
+#[test]
+fn reactive_opacity_updates_in_place_without_structural_recomposition() {
+    let screen = evaluate_ui_component_named_with_args(
+        "memory://opacity.hks",
+        "global var alpha: Float = 0.25\ncanvas { text(\"Hello\").opacity(alpha) }",
+        UiContext::default(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("reactive opacity UI is valid");
+    let composition = screen.composition.as_ref().expect("composition");
+    assert!(
+        !composition
+            .document
+            .plan
+            .structural_globals
+            .iter()
+            .any(|g| g.ends_with("alpha")),
+        "reactive opacity must not make `alpha` a structural global: {:?}",
+        composition.document.plan.structural_globals
+    );
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .init_resource::<UiStyle>()
+        .init_resource::<UiModels>()
+        .insert_resource(UiFonts {
+            regular: Handle::default(),
+            _fonts: vec![],
+        })
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_systems(Update, update_ui_reactive_bindings);
+
+    let spawned = {
+        let world = app.world_mut();
+        let asset_server = world.resource::<AssetServer>().clone();
+        let ui_fonts = world.resource::<UiFonts>().clone();
+        let ui_style = world.resource::<UiStyle>().clone();
+        let mut commands = world.commands();
+        let spawned = spawn_screen_ui(
+            &mut commands,
+            &asset_server,
+            &ui_fonts,
+            &ui_style,
+            &screen,
+            false,
+        );
+        world.flush();
+        spawned
+    };
+
+    let (text_entity, initial_opacity) = {
+        let mut q = app
+            .world_mut()
+            .query::<(Entity, &crate::scene::ui_keyframes::Opacity, &crate::ui::UiReactiveOpacityBinding)>();
+        let (entity, opacity, _) = q.single(app.world()).expect("reactive opacity entity");
+        (entity, opacity.0)
+    };
+    assert!((initial_opacity - 0.25).abs() < 1e-4);
+
+    // Mutate local state directly (as `.onUpdate` does) and verify Opacity updates in place.
+    {
+        let mut local = app
+            .world_mut()
+            .get_mut::<crate::scene::widgets::UiLocalState>(spawned.root)
+            .expect("local state");
+        let key = local
+            .0
+            .keys()
+            .find(|k| k.ends_with("alpha"))
+            .cloned()
+            .expect("alpha global");
+        local.0.insert(key, hiraku_script::Value::Number(0.8));
+    }
+    app.update();
+    let updated = app
+        .world()
+        .get::<crate::scene::ui_keyframes::Opacity>(text_entity)
+        .expect("opacity component")
+        .0;
+    assert!((updated - 0.8).abs() < 1e-4, "expected 0.8, got {updated}");
+}
+
+#[test]
+fn ui_visuals_finish_emits_choice_response_when_choice_index_is_set() {
+    let mut app = App::new();
+    app.init_resource::<ScreenUiState>()
+        .add_message::<ScriptResponseMessage>();
+    let root = app.world_mut().spawn(ScreenUiRoot).id();
+    let request = ScriptRequestId(77);
+    app.world_mut().resource_mut::<ScreenUiState>().active_root = Some(root);
+    app.world_mut().resource_mut::<ScreenUiState>().waiting = Some(request);
+
+    let payload = crate::script::ui::UiPayload::plain(&hiraku_script::Value::Int(1)).expect("payload");
+    let mut system_state: bevy::ecs::system::SystemState<(
+        Commands,
+        ResMut<ScreenUiState>,
+        MessageWriter<ScriptResponseMessage>,
+    )> = bevy::ecs::system::SystemState::new(app.world_mut());
+    {
+        let (mut commands, mut screen, mut responses) = system_state.get_mut(app.world_mut()).unwrap();
+        crate::scene::ui_visuals::finish(&mut commands, &mut screen, &mut responses, payload, true, Some(1));
+    }
+    system_state.apply(app.world_mut());
+
+    let responses: Vec<_> = app
+        .world_mut()
+        .resource_mut::<Messages<ScriptResponseMessage>>()
+        .drain()
+        .collect();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].request, request);
+    assert!(matches!(
+        &responses[0].response,
+        ScriptResponse::Choice(StoredValue::Int(1))
+    ));
+}

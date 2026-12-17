@@ -525,6 +525,11 @@ pub(crate) struct ScreenLayout {
     /// Static visibility used before or instead of a live visibility binding.
     #[serde(default)]
     pub(crate) hidden: bool,
+    /// Multiplicative subtree opacity in `0.0..=1.0`, inherited by descendants.
+    #[serde(default)]
+    pub(crate) opacity: Option<f32>,
+    #[serde(skip)]
+    pub(crate) reactive_opacity: Option<PropertyComputation>,
     /// Optional live Bool signal controlling whether this node participates in rendering/layout.
     #[serde(default)]
     pub(crate) visible_binding: Option<String>,
@@ -652,6 +657,7 @@ pub struct UiModels {
     pub preferences: crate::storage::UserSettings,
     pub(crate) current_music: String,
     pub(crate) fixed_pitch_families: crate::fonts::FamilyCatalog,
+    pub(crate) font_collection: crate::fonts::FontCollection,
     pub(crate) localization: crate::localization::Localization,
     pub(crate) voice_characters: std::sync::Arc<BTreeMap<String, String>>,
 }
@@ -807,6 +813,12 @@ pub(crate) struct UiReactiveTextBinding {
 
 #[derive(Component)]
 pub(crate) struct UiReactiveVisibilityBinding {
+    pub(crate) expression: PropertyComputation,
+    pub(crate) rendered_revision: u64,
+}
+
+#[derive(Component)]
+pub(crate) struct UiReactiveOpacityBinding {
     pub(crate) expression: PropertyComputation,
     pub(crate) rendered_revision: u64,
 }

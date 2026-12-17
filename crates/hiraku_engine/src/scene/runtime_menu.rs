@@ -1006,12 +1006,32 @@ fn dispatch_ui_effects(
                 let request = ctx.screen_state.waiting.or_else(|| {
                     complete.then(|| ctx.screen_state.stack.iter().rev().find_map(|(_, request)| *request)).flatten()
                 });
+                let mut choice = None;
                 if let Some(request) = request {
-                    let valid = ctx.script_runtime.story_mut().is_some_and(|story| story.prepare_ui_response(request, value));
-                    if !valid {
-                        crate::script::emit_script_diagnostic("UI result rejected",
-                            "result does not match the active modal invocation; the screen remains open");
-                        continue;
+                    if complete
+                        && ctx.script_runtime.story().is_some_and(|story| story.awaits_choice(request))
+                    {
+                        let valid_choice = value.decode_choice_index().filter(|&index| {
+                            ctx.script_runtime.story().is_some_and(|story| {
+                                story.accepts_choice_response(&hiraku_script::Value::Int(index))
+                            })
+                        });
+                        if let Some(index) = valid_choice {
+                            choice = Some(index);
+                        } else {
+                            crate::script::emit_script_diagnostic(
+                                "UI result rejected",
+                                "choice completion requires a valid enabled option index; the screen remains open",
+                            );
+                            continue;
+                        }
+                    } else {
+                        let valid = ctx.script_runtime.story_mut().is_some_and(|story| story.prepare_ui_response(request, value));
+                        if !valid {
+                            crate::script::emit_script_diagnostic("UI result rejected",
+                                "result does not match the active modal invocation; the screen remains open");
+                            continue;
+                        }
                     }
                 }
                 if let Some(root) = ctx.screen_state.active_root {
@@ -1022,6 +1042,7 @@ fn dispatch_ui_effects(
                                 .try_insert(super::ui_visuals::FadeResult {
                                     value: value.clone(),
                                     complete,
+                                    choice,
                                 });
                             ctx.screen_state.closing_root = Some(root);
                         }
@@ -1034,6 +1055,7 @@ fn dispatch_ui_effects(
                     &mut ctx.responses,
                     value.clone(),
                     complete,
+                    choice,
                 );
             }
             crate::ui::UiEffect::Navigate(navigation) => {

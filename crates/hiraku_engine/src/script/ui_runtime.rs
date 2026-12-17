@@ -11,6 +11,7 @@ pub struct UiContext {
     preferences: crate::storage::UserSettings,
     pub(crate) current_music: String,
     fixed_pitch_families: crate::fonts::FamilyCatalog,
+    font_collection: crate::fonts::FontCollection,
     pub(crate) localization: crate::localization::Localization,
     voice_characters: std::sync::Arc<BTreeMap<String, String>>,
     service_revisions: BTreeMap<&'static str, u64>,
@@ -65,6 +66,7 @@ impl UiContext {
 
     pub(crate) fn with_fonts(mut self, models: &crate::ui::UiModels) -> Self {
         self.fixed_pitch_families = models.fixed_pitch_families.clone();
+        self.font_collection = models.font_collection.clone();
         if let Some(&revision) = models.service_revisions.get("fonts") {
             self.service_revisions.insert("fonts", revision);
         }
@@ -100,6 +102,10 @@ impl UiContext {
         crate::fonts::matching(&self.fixed_pitch_families, sample)
     }
 
+    pub(crate) fn measure_text_width(&self, text: &str, font_size: f64, family: Option<&str>) -> f64 {
+        crate::fonts::measure_width(&self.font_collection, text, font_size, family)
+    }
+
     pub fn story_value(&self, key: &str) -> Option<&StoredValue> {
         crate::ui::model_value(&self.story, key)
     }
@@ -112,6 +118,7 @@ impl UiContext {
         self.service_revisions.clone_from(&models.service_revisions);
         self.current_music.clone_from(&models.current_music);
         self.fixed_pitch_families.clone_from(&models.fixed_pitch_families);
+        self.font_collection.clone_from(&models.font_collection);
         self.localization.clone_from(&models.localization);
         self.voice_characters = models.voice_characters.clone();
         self.countdowns.clone_from(&models.countdowns);

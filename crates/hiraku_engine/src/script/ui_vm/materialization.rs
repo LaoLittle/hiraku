@@ -445,6 +445,29 @@ fn resolve_draft_layout(
             !bool::from_hks_value(&value).map_err(|error| UiVmError::Invalid(error.to_string()))?;
         draft.layout.reactive_visibility = Some(reactive);
     }
+    if let Some(binding) = &draft.opacity_binding {
+        let reactive = reactive_binding(binding, program, context, registry);
+        let value = evaluate_binding_value(&reactive, registry, context)?;
+        let alpha = f64::from_hks_value(&value)
+            .map_err(|error| UiVmError::Invalid(error.to_string()))?;
+        if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+            return Err(UiVmError::Invalid(
+                "UI opacity must be finite and between 0 and 1".into(),
+            ));
+        }
+        draft.layout.opacity = Some(alpha as f32);
+        draft.layout.reactive_opacity = Some(reactive);
+    } else {
+        draft.layout.opacity = draft.opacity;
+        draft.layout.reactive_opacity = None;
+    }
+    if (draft.layout.opacity.is_some() || draft.layout.reactive_opacity.is_some())
+        && !draft.layout.keyframes.is_empty()
+    {
+        return Err(UiVmError::Invalid(
+            "opacity and keyframes cannot be combined on the same node; wrap in a container".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1115,6 +1138,10 @@ fn image_button_layout(mut image: ScreenLayout, button: &ScreenLayout) -> Screen
     image.hover_brightness = button.hover_brightness.or(image.hover_brightness);
     image.hidden |= button.hidden;
     image.clip |= button.clip;
+    image.opacity = button.opacity.or(image.opacity);
+    if button.reactive_opacity.is_some() {
+        image.reactive_opacity = button.reactive_opacity.clone();
+    }
     image
 }
 

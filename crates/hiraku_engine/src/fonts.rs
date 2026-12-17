@@ -19,6 +19,133 @@ pub(crate) struct FixedPitchFamily {
 
 pub(crate) type FamilyCatalog = Arc<[FixedPitchFamily]>;
 
+/// Cloneable handle to the active font collection for read-only glyph metric queries.
+#[derive(Clone, Default)]
+pub(crate) struct FontCollection(Option<Collection>);
+
+impl std::fmt::Debug for FontCollection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("FontCollection")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+impl FontCollection {
+    pub(crate) fn new(collection: Collection) -> Self {
+        Self(Some(collection))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+fn is_wide_fallback_char(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFF
+    )
+}
+
+fn fallback_char_width(ch: char, font_size: f64) -> f64 {
+    if ch == '\t' {
+        font_size * 2.0
+    } else if is_wide_fallback_char(ch) {
+        font_size
+    } else if ch == ' ' {
+        font_size * 0.33
+    } else {
+        font_size * 0.56
+    }
+}
+
+fn measure_line_in_face(face: FontRef<'_>, line: &str, font_size: f64) -> Option<f64> {
+    let upem = f64::from(face.head().ok()?.units_per_em());
+    if upem <= 0.0 {
+        return None;
+    }
+    let glyph_count = u32::from(face.maxp().ok()?.num_glyphs());
+    let (_, _, map) = face.cmap().ok()?.best_subtable()?;
+    let metrics = face.hmtx().ok()?;
+    let scale = font_size / upem;
+    let mut width = 0.0;
+    for ch in line.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if let Some(gid) = map.map_codepoint(ch)
+            && (1..glyph_count).contains(&gid.to_u32())
+            && let Some(advance) = metrics.advance(gid)
+        {
+            width += f64::from(advance) * scale;
+        } else {
+            width += fallback_char_width(ch, font_size);
+        }
+    }
+    Some(width)
+}
+
+/// Measure the widest line of `text` in logical UI pixels at `font_size` using the
+/// loaded OpenType face metrics for `family` (or the default face when omitted).
+pub(crate) fn measure_width(
+    collection: &FontCollection,
+    text: &str,
+    font_size: f64,
+    family: Option<&str>,
+) -> f64 {
+    if text.is_empty() || font_size <= 0.0 || !font_size.is_finite() {
+        return 0.0;
+    }
+    let plain = hiraku_text::parse(text)
+        .map(|doc| doc.text)
+        .unwrap_or_else(|_| text.to_owned());
+    let loaded = collection.0.as_ref().and_then(|col| {
+        let mut col = col.clone();
+        let font = family
+            .and_then(|name| col.family_by_name(name))
+            .and_then(|fam| fam.default_font().cloned())
+            .or_else(|| {
+                let first = col
+                    .family_names()
+                    .find(|name| !name.trim().is_empty() && !name.starts_with('@'))?
+                    .to_owned();
+                col.family_by_name(&first)?.default_font().cloned()
+            })?;
+        let data = font.load(None)?;
+        Some((data, font.index()))
+    });
+    let face = loaded
+        .as_ref()
+        .and_then(|(data, index)| FontRef::from_index(data.as_ref(), *index).ok());
+    let mut max_width = 0.0_f64;
+    for line in plain.split('\n') {
+        let w = face
+            .as_ref()
+            .and_then(|face| measure_line_in_face(face.clone(), line, font_size))
+            .unwrap_or_else(|| {
+                line.chars()
+                    .filter(|&ch| ch != '\r')
+                    .map(|ch| fallback_char_width(ch, font_size))
+                    .sum()
+            });
+        if w > max_width {
+            max_width = w;
+        }
+    }
+    max_width
+}
+
 pub(crate) fn matching(families: &[FixedPitchFamily], sample: &str) -> Vec<String> {
     families.iter().filter(|family| family.faces.iter().all(|ranges| {
         sample.chars().filter(|&ch| !matches!(ch, '\n' | '\r' | '\t')).all(|ch| {
@@ -174,11 +301,16 @@ pub(crate) fn publish(
         scan.started = true;
         scan.dirty = false;
         let collection = cx.collection.clone();
+        models.font_collection = FontCollection::new(collection.clone());
+        models.invalidate_service("fonts");
         let mut cache = std::mem::take(&mut scan.cache);
         scan.task = Some(StorageTask::spawn(async move {
             Ok((discover(collection, &mut cache), cache))
         }));
         if !hiraku_storage::has_runtime_waker() { redraw.request(); }
+    } else if models.font_collection.is_empty() {
+        models.font_collection = FontCollection::new(cx.collection.clone());
+        models.invalidate_service("fonts");
     }
 }
 
@@ -245,5 +377,30 @@ mod tests {
         assert_eq!(cell_widths([1024, 0, 512, 1024].into_iter()), Some((512, 1024)));
         assert_eq!(cell_widths([500, 1000, 700].into_iter()), None);
         assert_eq!(cell_widths([0, 0].into_iter()), None);
+    }
+
+    #[test]
+    fn measure_width_uses_loaded_font_metrics_and_strips_rich_markup() {
+        let mut collection = isolated();
+        let data = Font::from_bytes(DEFAULT_FONT_DATA.to_vec()).data;
+        collection.register_fonts(
+            data,
+            Some(FontInfoOverride {
+                family_name: Some("Test Mono"),
+                ..Default::default()
+            }),
+        );
+        let handle = FontCollection::new(collection);
+        let w4 = measure_width(&handle, "ABCD", 36.0, Some("Test Mono"));
+        let w8 = measure_width(&handle, "ABCDABCD", 36.0, Some("Test Mono"));
+        assert!(w4 > 50.0 && w4 < 150.0, "expected realistic advance width, got {w4}");
+        assert!((w8 - w4 * 2.0).abs() < 0.01, "expected linear scaling: {w4} vs {w8}");
+        let rich = measure_width(&handle, "#strong[ABCD]", 36.0, Some("Test Mono"));
+        assert!((rich - w4).abs() < 0.01, "rich markup should not inflate width: {rich} vs {w4}");
+        assert_eq!(measure_width(&handle, "", 36.0, Some("Test Mono")), 0.0);
+        // Fallback path when no collection is loaded still produces positive monotonic widths.
+        let fallback_short = measure_width(&FontCollection::default(), "你好世界", 36.0, None);
+        let fallback_long = measure_width(&FontCollection::default(), "你好世界测试", 36.0, None);
+        assert!(fallback_long > fallback_short && fallback_short > 100.0);
     }
 }

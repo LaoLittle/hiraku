@@ -498,6 +498,7 @@ pub(crate) fn update_ui_geometry(
 
 pub(crate) fn update_ui_reactive_bindings(
     evaluator: Local<crate::script::ui::UiPropertyEvaluator>,
+    mut redraw: crate::redraw::Redraw,
     models: Res<UiModels>,
     parents: Query<&ChildOf>,
     local_states: Query<&crate::scene::widgets::UiLocalState>,
@@ -508,6 +509,11 @@ pub(crate) fn update_ui_reactive_bindings(
         Option<&mut crate::scene::rich_text::RichTextSource>,
     )>,
     mut visibility_bindings: Query<(Entity, &mut UiReactiveVisibilityBinding, &mut Visibility)>,
+    mut opacity_bindings: Query<(
+        Entity,
+        &mut crate::ui::UiReactiveOpacityBinding,
+        &mut crate::scene::ui_keyframes::Opacity,
+    )>,
     mut button_bindings: Query<
         (
             Entity,
@@ -597,6 +603,31 @@ pub(crate) fn update_ui_reactive_bindings(
             }
             Ok(value) => report_ui_value_error("Reactive UI visibility", "Bool", &value),
             Err(error) => error.report_property("reactive UI visibility failed"),
+        }
+        binding.rendered_revision = revision;
+    }
+    for (entity, mut binding, mut opacity) in &mut opacity_bindings {
+        let changed =
+            refresh_local_binding(entity, &mut binding.expression, &parents, &local_states);
+        if binding.rendered_revision == revision && !changed {
+            continue;
+        }
+        let models_changed =
+            crate::script::ui::refresh_ui_property_models(&mut binding.expression, &models);
+        if binding.rendered_revision != u64::MAX && !changed && !models_changed {
+            binding.rendered_revision = revision;
+            continue;
+        }
+        match evaluator.evaluate(&binding.expression, &models) {
+            Ok(hiraku_script::Value::Number(value)) if value.is_finite() => {
+                let next = (value as f32).clamp(0.0, 1.0);
+                if (opacity.0 - next).abs() > 1e-4 || (next == 0.0 && opacity.0 != 0.0) || (next == 1.0 && opacity.0 != 1.0) {
+                    opacity.0 = next;
+                    redraw.request();
+                }
+            }
+            Ok(value) => report_ui_value_error("Reactive UI opacity", "Float", &value),
+            Err(error) => error.report_property("reactive UI opacity failed"),
         }
         binding.rendered_revision = revision;
     }
