@@ -35,9 +35,13 @@ impl EffectUniform {
     ) -> Result<Self, encase::internal::Error> {
         let mut buffer = encase::UniformBuffer::new(Vec::new());
         buffer.write(value)?;
-        let mut bytes = buffer.into_inner();
-        bytes.resize(bytes.len().max(16).next_multiple_of(16), 0);
-        Ok(Self(bytes.into()))
+        Ok(Self::from_bytes(buffer.into_inner()))
+    }
+
+    pub fn from_bytes(mut bytes: Vec<u8>) -> Self {
+        let padded = bytes.len().max(16).next_multiple_of(16);
+        bytes.resize(padded, 0);
+        Self(bytes.into())
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {

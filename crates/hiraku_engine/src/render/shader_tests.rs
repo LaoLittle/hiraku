@@ -261,18 +261,19 @@ fn embedded_wesl_modules_link_for_material_variants() {
     let custom_uniform_source = r#"
         import constants::EFFECT_BINDING_GROUP;
         import hiraku::render::{VertexOutput, FragmentOutput, source, sampleColor, texelSize, finish};
-        struct CustomEffectUniform {
-            p0: vec4<f32>,
-            p1: vec4<f32>,
-            p2: vec4<f32>,
+        struct CustomRippleUniform {
             timing: vec4<f32>,
+            center: vec2<f32>,
+            amp: f32,
+            freq: f32,
         }
-        @group(EFFECT_BINDING_GROUP) @binding(7) var<uniform> fx: CustomEffectUniform;
+        @group(EFFECT_BINDING_GROUP) @binding(7) var<uniform> fx: CustomRippleUniform;
         @fragment
         fn fragment(input: VertexOutput) -> FragmentOutput {
             let surface = source(input);
-            let step = texelSize() * fx.p0.x;
-            let c = sampleColor(surface, surface.uv + step * sin(fx.timing.x));
+            let delta = surface.uv - fx.center;
+            let wave = sin(length(delta) * fx.freq - fx.timing.x) * fx.amp;
+            let c = sampleColor(surface, surface.uv + texelSize() * wave);
             return finish(input, vec4<f32>(mix(c.rgb, vec3<f32>(1.0) - c.rgb, clamp(fx.timing.y, 0.0, 1.0)), c.a));
         }
     "#;

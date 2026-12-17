@@ -26,13 +26,7 @@ hiraku_script::hks_define! {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ShaderEffect {
     None,
-    Active(
-        String,
-        f64,
-        bool, f64, f64, f64, f64,
-        bool, f64, f64, f64, f64,
-        bool, f64, f64, f64, f64,
-    ),
+    Active(String, f64, Option<Vec<u8>>),
 }
 impl ShaderEffect {
     #[getter]
@@ -42,13 +36,7 @@ impl ShaderEffect {
         if id.trim().is_empty() {
             return Err(NativeError::message("shader effect name must not be empty"));
         }
-        Ok(Self::Active(
-            id,
-            1.0,
-            false, 0.0, 0.0, 0.0, 0.0,
-            false, 0.0, 0.0, 0.0, 0.0,
-            false, 0.0, 0.0, 0.0, 0.0,
-        ))
+        Ok(Self::Active(id, 1.0, None))
     }
 }
 }
@@ -166,6 +154,7 @@ fn modify(
 
 #[hiraku_script::hks_module(effect = pure)]
 mod shader_modifiers {
+    use crate::effect::std140::encode_hks_value;
     use crate::script::capabilities::post_process::{
         NativeError, ShaderEffect, StoryHostContext, Value, modify_shader,
     };
@@ -185,12 +174,10 @@ mod shader_modifiers {
             return Err(NativeError::message("shader strength must be in 0..=1"));
         }
         modify_shader(effect, |current| match current {
-            ShaderEffect::None => Err(NativeError::message("strength requires ShaderEffect.named(...)")),
-            ShaderEffect::Active(
-                id, _, hp0, a0, a1, a2, a3, hp1, b0, b1, b2, b3, hp2, c0, c1, c2, c3,
-            ) => Ok(ShaderEffect::Active(
-                id, value, hp0, a0, a1, a2, a3, hp1, b0, b1, b2, b3, hp2, c0, c1, c2, c3,
+            ShaderEffect::None => Err(NativeError::message(
+                "strength requires ShaderEffect.named(...)",
             )),
+            ShaderEffect::Active(id, _, params) => Ok(ShaderEffect::Active(id, value, params)),
         })
     }
 
@@ -199,79 +186,21 @@ mod shader_modifiers {
         receiver = "ShaderEffect",
         result = "ShaderEffect"
     )]
-    fn p0(
+    fn param(
         context: &mut StoryHostContext,
         effect: Value,
-        x: f64,
-        y: f64,
-        z: f64,
-        w: f64,
+        value: Value,
     ) -> Result<Value, NativeError> {
         let _ = context;
-        if ![x, y, z, w].into_iter().all(f64::is_finite) {
-            return Err(NativeError::message("shader parameters must be finite"));
-        }
         modify_shader(effect, |current| match current {
-            ShaderEffect::None => Err(NativeError::message("p0 requires ShaderEffect.named(...)")),
-            ShaderEffect::Active(
-                id, s, _, _, _, _, _, hp1, b0, b1, b2, b3, hp2, c0, c1, c2, c3,
-            ) => Ok(ShaderEffect::Active(
-                id, s, true, x, y, z, w, hp1, b0, b1, b2, b3, hp2, c0, c1, c2, c3,
+            ShaderEffect::None => Err(NativeError::message(
+                "param requires ShaderEffect.named(...)",
             )),
-        })
-    }
-
-    #[hks(
-        selector = "ShaderEffect",
-        receiver = "ShaderEffect",
-        result = "ShaderEffect"
-    )]
-    fn p1(
-        context: &mut StoryHostContext,
-        effect: Value,
-        x: f64,
-        y: f64,
-        z: f64,
-        w: f64,
-    ) -> Result<Value, NativeError> {
-        let _ = context;
-        if ![x, y, z, w].into_iter().all(f64::is_finite) {
-            return Err(NativeError::message("shader parameters must be finite"));
-        }
-        modify_shader(effect, |current| match current {
-            ShaderEffect::None => Err(NativeError::message("p1 requires ShaderEffect.named(...)")),
-            ShaderEffect::Active(
-                id, s, hp0, a0, a1, a2, a3, _, _, _, _, _, hp2, c0, c1, c2, c3,
-            ) => Ok(ShaderEffect::Active(
-                id, s, hp0, a0, a1, a2, a3, true, x, y, z, w, hp2, c0, c1, c2, c3,
-            )),
-        })
-    }
-
-    #[hks(
-        selector = "ShaderEffect",
-        receiver = "ShaderEffect",
-        result = "ShaderEffect"
-    )]
-    fn p2(
-        context: &mut StoryHostContext,
-        effect: Value,
-        x: f64,
-        y: f64,
-        z: f64,
-        w: f64,
-    ) -> Result<Value, NativeError> {
-        let _ = context;
-        if ![x, y, z, w].into_iter().all(f64::is_finite) {
-            return Err(NativeError::message("shader parameters must be finite"));
-        }
-        modify_shader(effect, |current| match current {
-            ShaderEffect::None => Err(NativeError::message("p2 requires ShaderEffect.named(...)")),
-            ShaderEffect::Active(
-                id, s, hp0, a0, a1, a2, a3, hp1, b0, b1, b2, b3, _, _, _, _, _,
-            ) => Ok(ShaderEffect::Active(
-                id, s, hp0, a0, a1, a2, a3, hp1, b0, b1, b2, b3, true, x, y, z, w,
-            )),
+            ShaderEffect::Active(id, strength, _) => {
+                let bytes = encode_hks_value(&value)
+                    .map_err(|error| NativeError::message(error.to_string()))?;
+                Ok(ShaderEffect::Active(id, strength, Some(bytes)))
+            }
         })
     }
 }
@@ -376,14 +305,10 @@ impl ShaderEffect {
     pub(crate) fn state(self) -> Result<Option<CustomEffectState>, NativeError> {
         match self {
             Self::None => Ok(None),
-            Self::Active(
-                id, strength, hp0, a0, a1, a2, a3, hp1, b0, b1, b2, b3, hp2, c0, c1, c2, c3,
-            ) => {
+            Self::Active(id, strength, params) => {
                 let state = CustomEffectState {
                     id,
-                    p0: hp0.then_some([a0 as f32, a1 as f32, a2 as f32, a3 as f32]),
-                    p1: hp1.then_some([b0 as f32, b1 as f32, b2 as f32, b3 as f32]),
-                    p2: hp2.then_some([c0 as f32, c1 as f32, c2 as f32, c3 as f32]),
+                    params,
                     strength: strength as f32,
                     elapsed: 0.0,
                 };
@@ -440,11 +365,18 @@ mod tests {
         let code = compile_story_bytecode(
             "shader_fx.hks",
             r#"
+            struct RippleParams {
+                center: (Float, Float),
+                amp: Float,
+                freq: Float,
+                enabled: Bool,
+            }
             let ripple: ShaderEffect = .named("ripple")
-            scene.shader(.scene, ripple.strength(0.75).p0(0.5, 0.5, 0.02, 24.0))
+            let params = RippleParams.{ enabled: true, freq: 24.0, amp: 0.02, center: (0.5, 0.5) }
+            scene.shader(.scene, ripple.strength(0.75).param(params))
             scene.shader(.scene, .none)
             let bloom: ShaderEffect = .named("bloom")
-            scene.picture("glow", "fx/flare").blend(.add).shader(bloom.p0(0.6, 1.0, 8.0, 0.2))
+            scene.picture("glow", "fx/flare").blend(.add).shader(bloom.param(.{ threshold: 0.6, knee: 1.0, radius: 8.0, intensity: 0.2 }))
             scene.blendPicture("glow", .multiply)
             scene.shaderPicture("glow", .none)
         "#,
@@ -459,8 +391,14 @@ mod tests {
             } => {
                 assert_eq!(state.id, "ripple");
                 assert_eq!(state.strength, 0.75);
-                assert_eq!(state.p0, Some([0.5, 0.5, 0.02, 24.0]));
-                assert_eq!(state.p1, None);
+                let mut expected = Vec::with_capacity(32);
+                expected.extend_from_slice(&0.5_f32.to_le_bytes());
+                expected.extend_from_slice(&0.5_f32.to_le_bytes());
+                expected.extend_from_slice(&0.02_f32.to_le_bytes());
+                expected.extend_from_slice(&24.0_f32.to_le_bytes());
+                expected.extend_from_slice(&1_u32.to_le_bytes());
+                expected.resize(32, 0);
+                assert_eq!(state.params, Some(expected));
             }
             other => panic!("expected layer shader, got {other:?}"),
         }
@@ -483,7 +421,11 @@ mod tests {
                 assert_eq!(id, "glow");
                 assert_eq!(blend_mode, PictureBlendMode::Add);
                 assert_eq!(state.id, "bloom");
-                assert_eq!(state.p0, Some([0.6, 1.0, 8.0, 0.2]));
+                let mut expected = Vec::with_capacity(16);
+                for v in [0.6_f32, 1.0, 8.0, 0.2] {
+                    expected.extend_from_slice(&v.to_le_bytes());
+                }
+                assert_eq!(state.params, Some(expected));
             }
             other => panic!("expected picture show with blend + shader, got {other:?}"),
         }

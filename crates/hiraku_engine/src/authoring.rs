@@ -1029,10 +1029,7 @@ fn infer_param_name(
         ("PostProcess", Some("exposure"), 0) => Some("Stops"),
         ("PostProcess", Some("saturation"), 0) => Some("Saturation"),
         ("ShaderEffect", Some("strength"), 0) => Some("Strength"),
-        ("ShaderEffect", Some("p0" | "p1" | "p2"), 0) => Some("X"),
-        ("ShaderEffect", Some("p0" | "p1" | "p2"), 1) => Some("Y"),
-        ("ShaderEffect", Some("p0" | "p1" | "p2"), 2) => Some("Z"),
-        ("ShaderEffect", Some("p0" | "p1" | "p2"), 3) => Some("W"),
+        ("ShaderEffect", Some("param"), 0) => Some("Value"),
         ("PictureShowBuilder", Some("blend"), 0) => Some("Mode"),
         ("PictureShowBuilder", Some("shader"), 0) => Some("Effect"),
 
@@ -1270,9 +1267,7 @@ fn infer_fluent_property_meta(
             meta("Grayscale Gamma", "Appearance", true, Singleton, 16)
         }
         ("ShaderEffect", "strength") => meta("Strength", "Appearance", true, Singleton, 10),
-        ("ShaderEffect", "p0") => meta("Params 0", "Appearance", false, Singleton, 12),
-        ("ShaderEffect", "p1") => meta("Params 1", "Appearance", false, Singleton, 14),
-        ("ShaderEffect", "p2") => meta("Params 2", "Appearance", false, Singleton, 16),
+        ("ShaderEffect", "param") => meta("Params", "Appearance", false, Singleton, 12),
 
         // Composition / Curtain / Clip
         ("CompositionRevealBuilder", "dissolve") => {

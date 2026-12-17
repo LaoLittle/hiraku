@@ -352,6 +352,8 @@ fn bucket_for_type(type_name: &str) -> (&'static str, Option<String>) {
         | "SceneFadeBuilder"
         | "SceneEffectBuilder"
         | "PostProcessBuilder"
+        | "PostProcess"
+        | "ShaderEffect"
         | "ActorBuilder"
         | "ActorOperation"
         | "ActorIdentity"
@@ -480,6 +482,10 @@ fn fallback_member_doc(prefix: &str, member: &str) -> String {
         ("localization", "lang") => "Active display language ID (must be declared in `settings.hson` `localization.languages`).".into(),
         ("localization", "secondary") => "Optional secondary display language ID for dual-language dialogue and history.".into(),
         ("localization", "languages") => "Returns the list of `{ id, name }` languages declared in `settings.hson`.".into(),
+        ("ShaderEffect", "none") => "Clears any active custom shader effect on the target layer or picture.".into(),
+        ("ShaderEffect", "named") => "Selects a project-authored `.effect.hson` / `.wesl` shader by its registered effect name.".into(),
+        ("ShaderEffect", "strength") => "Sets the effect blend strength (`0.0..=1.0`, exposed via `fx.timing.y`).".into(),
+        ("ShaderEffect", "param") => "Encodes a struct, record, tuple, list, or scalar into WGSL `var<uniform>` (`std140`) bytes in declaration order right after `timing: vec4<f32>`.".into(),
         ("String", "startsWith") => "Returns `true` when this string begins with `prefix`.".into(),
         (_, "time") => "Sets the transition or animation duration for this builder command.".into(),
         (_, "easing") => "Sets the interpolation easing curve for this transition.".into(),
