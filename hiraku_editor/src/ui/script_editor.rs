@@ -6488,6 +6488,32 @@ fn document_highlight_bg(kind: DocumentHighlightKind) -> Color {
     }
 }
 
+fn bracket_pair_highlight_spans(
+    pair_match: BracketPairMatch,
+) -> ([std::ops::Range<usize>; 2], usize, Color, Color) {
+    match pair_match {
+        // Adjacent empty pair (`()`, `[]`, `{}`): merge into a single unified box.
+        BracketPairMatch::Matched { open, close } if close == open.saturating_add(1) => (
+            [open..close.saturating_add(1), 0..0],
+            1,
+            colors::CODE_BRACKET_MATCH_BG,
+            colors::CODE_BRACKET_MATCH_BORDER,
+        ),
+        BracketPairMatch::Matched { open, close } => (
+            [open..open.saturating_add(1), close..close.saturating_add(1)],
+            2,
+            colors::CODE_BRACKET_MATCH_BG,
+            colors::CODE_BRACKET_MATCH_BORDER,
+        ),
+        BracketPairMatch::Unmatched { pos } => (
+            [pos..pos.saturating_add(1), 0..0],
+            1,
+            colors::CODE_BRACKET_MISMATCH_BG,
+            colors::CODE_BRACKET_MISMATCH_BORDER,
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_code_editor_overlays(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
@@ -6660,38 +6686,19 @@ fn update_code_editor_overlays(
 
     // 1c. Matching bracket pair highlights (`()`, `[]`, `{}`)
     if let Some(pair_match) = bracket_pair {
-        let mut pos_buf = [0usize; 2];
-        let (count, bg, border) = match pair_match {
-            BracketPairMatch::Matched { open, close } => {
-                pos_buf[0] = open;
-                pos_buf[1] = close;
-                (
-                    2,
-                    colors::CODE_BRACKET_MATCH_BG,
-                    colors::CODE_BRACKET_MATCH_BORDER,
-                )
-            }
-            BracketPairMatch::Unmatched { pos } => {
-                pos_buf[0] = pos;
-                (
-                    1,
-                    colors::CODE_BRACKET_MISMATCH_BG,
-                    colors::CODE_BRACKET_MISMATCH_BORDER,
-                )
-            }
-        };
-        for &pos in &pos_buf[..count] {
-            let (b_line, _) = entry.buffer.offset_to_line_col(pos);
+        let (span_buf, count, bg, border) = bracket_pair_highlight_spans(pair_match);
+        for range in &span_buf[..count] {
+            let (b_line, _) = entry.buffer.offset_to_line_col(range.start);
             if b_line < first_line || b_line >= end_line {
                 continue;
             }
             let line_r = entry.buffer.line_range(b_line);
-            if pos < line_r.start || pos + 1 > line_r.end {
+            if range.start < line_r.start || range.end > line_r.end {
                 continue;
             }
             let (x0, _) = measure_line_byte_x(
                 b_line,
-                pos - line_r.start,
+                range.start - line_r.start,
                 false,
                 entry,
                 pool,
@@ -6700,14 +6707,15 @@ fn update_code_editor_overlays(
             );
             let (x1, _) = measure_line_byte_x(
                 b_line,
-                pos + 1 - line_r.start,
+                range.end - line_r.start,
                 false,
                 entry,
                 pool,
                 &q_line_layouts,
                 cell_w,
             );
-            let w = (x1 - x0).max(cell_w).max(6.0);
+            let span_chars = range.len().max(1) as f32;
+            let w = (x1 - x0).max(cell_w * span_chars).max(6.0 * span_chars);
             let left_px = CODE_PAD_X + x0 - scroll_x - 0.5;
             let top_px = CODE_PAD_Y + b_line as f32 * CODE_LINE_HEIGHT - scroll_y;
             let br_rect = commands
@@ -8429,5 +8437,28 @@ panic(\"fatal\")
         IntoSystem::into_system(on_code_surface_press).initialize(&mut world);
         IntoSystem::into_system(on_context_menu_action_press).initialize(&mut world);
         IntoSystem::into_system(on_reference_row_press).initialize(&mut world);
+    }
+
+    #[test]
+    fn empty_bracket_pairs_merge_into_single_highlight_span() {
+        let (spans, count, bg, border) =
+            bracket_pair_highlight_spans(BracketPairMatch::Matched { open: 4, close: 5 });
+        assert_eq!(count, 1);
+        assert_eq!(&spans[..count], &[4..6]);
+        assert_eq!(bg, colors::CODE_BRACKET_MATCH_BG);
+        assert_eq!(border, colors::CODE_BRACKET_MATCH_BORDER);
+
+        // Non-empty pairs (including whitespace or newlines between them) remain two separate boxes.
+        let (spans, count, _, _) =
+            bracket_pair_highlight_spans(BracketPairMatch::Matched { open: 4, close: 6 });
+        assert_eq!(count, 2);
+        assert_eq!(&spans[..count], &[4..5, 6..7]);
+
+        let (spans, count, bg, border) =
+            bracket_pair_highlight_spans(BracketPairMatch::Unmatched { pos: 9 });
+        assert_eq!(count, 1);
+        assert_eq!(&spans[..count], &[9..10]);
+        assert_eq!(bg, colors::CODE_BRACKET_MISMATCH_BG);
+        assert_eq!(border, colors::CODE_BRACKET_MISMATCH_BORDER);
     }
 }
