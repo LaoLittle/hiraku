@@ -1629,6 +1629,11 @@ impl EditorProject {
                 | CommandFields::While { .. }
                 | CommandFields::Raw { .. }
                 | CommandFields::Comment { .. }
+        ) || matches!(
+            &fields,
+            CommandFields::FluentCall { builder_type, modifiers, .. }
+                if builder_type.starts_with("Countdown")
+                    || modifiers.iter().any(|m| m.method == "onExpire")
         );
         if affects_graph {
             self.rebuild_graph();
@@ -3042,7 +3047,7 @@ impl EditorProject {
                         let resolved_actor_id: Option<String> =
                             if !*receiver_is_var && root_callee == "char" {
                                 root_args.first().and_then(|a| unquote_hks_literal(a))
-                            } else if *receiver_is_var {
+                            } else if *receiver_is_var && builder_type.starts_with("Actor") {
                                 resolve_bound_actor(root_callee).map(str::to_string)
                             } else {
                                 None
@@ -5914,9 +5919,13 @@ mod tests {
         for ch in " — edited smoothly in real time without lag!".chars() {
             typed.push(ch);
             let applied = project.apply_inspector_edit_and_save(CommandFields::Dialogue {
+                mode: crate::model::DialogueMode::Speak,
                 speaker: "Hero".into(),
                 speaker_is_ident: false,
                 text: typed.clone(),
+                reading: String::new(),
+                language: String::new(),
+                reading_summary: String::new(),
             });
             assert!(applied);
         }

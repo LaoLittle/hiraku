@@ -783,7 +783,8 @@ fn is_structured_group_start(commands: &[CommandItem], idx: usize) -> bool {
         CommandFields::While { .. }
         | CommandFields::Choice { .. }
         | CommandFields::ChoiceOption { .. }
-        | CommandFields::AsyncBlock { .. } => true,
+        | CommandFields::AsyncBlock { .. }
+        | CommandFields::ScopedBlock { .. } => true,
         _ => item.kind == CommandKind::Declaration,
     }
 }
@@ -2232,7 +2233,7 @@ fn sync_command_context_menu_ui(
                     | CommandKind::ChoiceOption
                     | CommandKind::Parallel
                     | CommandKind::Sequence
-            );
+            ) || matches!(item.fields, CommandFields::ScopedBlock { .. });
             if is_container {
                 spawn_cmd_ctx_row(
                     &mut commands,
@@ -2480,41 +2481,51 @@ fn sync_command_context_menu_ui(
 fn preset_icon(preset: NewCommandPreset) -> Icon {
     match preset {
         NewCommandPreset::Dialogue => Icon::MessageSquare,
+        NewCommandPreset::ContinueDialogue => Icon::CornerDownRight,
         NewCommandPreset::Narration => Icon::Type,
         NewCommandPreset::Choice => Icon::GitBranch,
         NewCommandPreset::Comment => Icon::Hash,
         NewCommandPreset::Background => Icon::Image,
+        NewCommandPreset::Cg => Icon::Star,
         NewCommandPreset::Character => Icon::User,
         NewCommandPreset::Picture => Icon::Layers,
         NewCommandPreset::TransformPicture => Icon::Maximize,
         NewCommandPreset::HidePicture | NewCommandPreset::HideCharacters => Icon::X,
         NewCommandPreset::TintPicture => Icon::Sparkles,
         NewCommandPreset::NoisePicture => Icon::Grid3x3,
+        NewCommandPreset::ClipRect => Icon::Square,
         NewCommandPreset::CaptureComp => Icon::Copy,
         NewCommandPreset::RevealComp => Icon::Monitor,
         NewCommandPreset::Curtain => Icon::Square,
-        NewCommandPreset::Shake => Icon::Repeat,
+        NewCommandPreset::Shake | NewCommandPreset::StartShake => Icon::Repeat,
+        NewCommandPreset::StopShake => Icon::X,
         NewCommandPreset::ClearPictures => Icon::Trash2,
         NewCommandPreset::Video => Icon::Film,
         NewCommandPreset::Movie => Icon::MonitorPlay,
+        NewCommandPreset::StopMovie => Icon::X,
         NewCommandPreset::Camera => Icon::Crosshair,
+        NewCommandPreset::StageOpen => Icon::Box,
         NewCommandPreset::PostProcess => Icon::Sparkles,
-        NewCommandPreset::Audio | NewCommandPreset::Sfx | NewCommandPreset::Voice => Icon::Music,
+        NewCommandPreset::Audio | NewCommandPreset::Sfx => Icon::Music,
+        NewCommandPreset::Voice => Icon::Mic,
         NewCommandPreset::StopAudio => Icon::X,
         NewCommandPreset::AudioVolume => Icon::SlidersHorizontal,
         NewCommandPreset::Wait => Icon::Clock,
+        NewCommandPreset::Countdown => Icon::Hourglass,
         NewCommandPreset::Parallel => Icon::Layers,
         NewCommandPreset::Sequence => Icon::List,
         NewCommandPreset::AwaitTask => Icon::Hourglass,
         NewCommandPreset::ClickSkip => Icon::MousePointerClick,
+        NewCommandPreset::WithInput => Icon::SlidersHorizontal,
         NewCommandPreset::Navigate => Icon::ArrowRight,
         NewCommandPreset::Call => Icon::CornerDownRight,
         NewCommandPreset::If => Icon::GitFork,
         NewCommandPreset::While => Icon::Repeat,
         NewCommandPreset::SceneTitles => Icon::FileText,
-        NewCommandPreset::BindUi => Icon::LayoutPanelTop,
-        NewCommandPreset::OpenUi => Icon::ExternalLink,
+        NewCommandPreset::BindUi | NewCommandPreset::WithUiRole => Icon::LayoutPanelTop,
+        NewCommandPreset::OpenUi | NewCommandPreset::MountUi => Icon::ExternalLink,
         NewCommandPreset::PrinterHide | NewCommandPreset::PrinterClear => Icon::LayoutPanelTop,
+        NewCommandPreset::WaitForReveal => Icon::Hourglass,
         NewCommandPreset::Variable
         | NewCommandPreset::GlobalVariable
         | NewCommandPreset::Assign => Icon::SlidersHorizontal,
@@ -3830,7 +3841,8 @@ fn rebuild_command_list_on_change(
                         | CommandKind::Choice
                         | CommandKind::ChoiceOption
                         | CommandKind::Declaration
-                ) {
+                ) || matches!(item.fields, CommandFields::ScopedBlock { .. })
+                {
                     active_block_stack.push((item.indent, item.kind));
                 }
             }

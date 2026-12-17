@@ -701,8 +701,16 @@ pub enum FluentParamKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FluentParamSchema {
+    pub name: String,
     pub kind: FluentParamKind,
+    /// Whether the argument may be omitted at the call site (trailing native
+    /// `Option<T>` or overload-shortened argument).
     pub optional: bool,
+    /// Whether the argument explicitly accepts `null` (`T?` / `Option<T>`).
+    /// Distinct from `optional`: script-defined `T?` parameters (such as
+    /// `Actor.clip(String?)` and `Actor.focus(Bool?)`) are nullable but cannot
+    /// be omitted (`optional: false, nullable: true`).
+    pub nullable: bool,
 }
 
 /// How a fluent builder method maps onto Inspector property widgets.
@@ -756,6 +764,11 @@ pub struct FluentBuilderSchema {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FluentApiSchema {
     pub constructors: Vec<FluentConstructorSchema>,
+    /// Non-builder `Unit`/`Never`-returning namespace actions (such as `storage.*`,
+    /// `story.{sceneTitles,input,markScene,markOrigin}`, `playback.playGuide`,
+    /// `printer.{show,clear,keep,speed}`, `ui.set`, `audio.*Voice`, `scene.{startShake,stopShake}`).
+    /// Kept separate from `constructors` so fluent chain parsers do not misclassify them.
+    pub actions: Vec<FluentConstructorSchema>,
     pub builders: Vec<FluentBuilderSchema>,
     pub enums: Vec<EnumSchema>,
 }
@@ -765,6 +778,10 @@ impl FluentApiSchema {
         self.constructors.iter().find(|entry| entry.callee == callee)
     }
 
+    pub fn action(&self, callee: &str) -> Option<&FluentConstructorSchema> {
+        self.actions.iter().find(|entry| entry.callee == callee)
+    }
+
     pub fn builder(&self, type_name: &str) -> Option<&FluentBuilderSchema> {
         self.builders.iter().find(|entry| entry.type_name == type_name)
     }
@@ -772,6 +789,291 @@ impl FluentApiSchema {
     pub fn enum_schema(&self, name: &str) -> Option<&EnumSchema> {
         self.enums.iter().find(|entry| entry.name == name)
     }
+}
+
+fn humanize_param_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('_');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.eq_ignore_ascii_case("id") {
+        return "ID".to_string();
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut prev_was_lower = false;
+    for ch in trimmed.chars() {
+        if ch == '_' || ch == '-' {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            prev_was_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_was_lower && !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+        current.push(ch);
+        prev_was_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+        .into_iter()
+        .map(|w| {
+            if w.eq_ignore_ascii_case("id") {
+                "ID".to_string()
+            } else if w.eq_ignore_ascii_case("sfx") {
+                "SFX".to_string()
+            } else {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn infer_param_name(
+    callee_or_selector: &str,
+    method: Option<&str>,
+    param_index: usize,
+    raw_name: Option<&str>,
+) -> String {
+    let explicit: Option<&'static str> = match (callee_or_selector, method, param_index) {
+        // Constructors & namespace actions (`method == None`)
+        ("bg" | "cg", None, 0) => Some("Texture"),
+        ("char", None, 0) => Some("Character"),
+        ("scene.picture", None, 0) => Some("ID"),
+        ("scene.picture", None, 1) => Some("Texture"),
+        ("scene.video", None, 0) => Some("ID"),
+        ("scene.video", None, 1) => Some("Movie"),
+        (
+            "scene.transformPicture"
+            | "scene.hidePicture"
+            | "scene.stopPictureMotion"
+            | "scene.waitPictureReady",
+            None,
+            0,
+        ) => Some("ID"),
+        ("scene.movePicture" | "scene.pivotPicture", None, 0) => Some("ID"),
+        ("scene.movePicture" | "scene.pivotPicture", None, 1) => Some("X"),
+        ("scene.movePicture" | "scene.pivotPicture", None, 2) => Some("Y"),
+        ("scene.tintPicture", None, 0) => Some("ID"),
+        ("scene.tintPicture", None, 1) => Some("Red"),
+        ("scene.tintPicture", None, 2) => Some("Green"),
+        ("scene.tintPicture", None, 3) => Some("Blue"),
+        ("scene.tintPicture", None, 4) => Some("Alpha"),
+        ("scene.blurPicture", None, 0) => Some("ID"),
+        ("scene.blurPicture", None, 1) => Some("Radius"),
+        ("scene.noisePicture", None, 0) => Some("ID"),
+        ("scene.noisePicture", None, 1) => Some("Width"),
+        ("scene.noisePicture", None, 2) => Some("Height"),
+        ("scene.noisePicture", None, 3) => Some("Interval"),
+        ("scene.startPictureJitter", None, 0) => Some("ID"),
+        ("scene.startPictureJitter", None, 1) => Some("X"),
+        ("scene.startPictureJitter", None, 2) => Some("Y"),
+        ("scene.startPictureJitter", None, 3) => Some("Interval"),
+        ("scene.oscillatePicture", None, 0) => Some("ID"),
+        ("scene.oscillatePicture", None, 1) => Some("X"),
+        ("scene.oscillatePicture", None, 2) => Some("Y"),
+        ("scene.oscillatePicture", None, 3) => Some("Period X"),
+        ("scene.oscillatePicture", None, 4) => Some("Period Y"),
+        ("scene.animatePictureX", None, 0) => Some("ID"),
+        ("scene.animatePictureX", None, 1) => Some("Offsets"),
+        ("scene.animatePictureX", None, 2) => Some("Step"),
+        ("scene.clipRect", None, 0) => Some("Name"),
+        ("scene.clipRect", None, 1) => Some("Width"),
+        ("scene.clipRect", None, 2) => Some("Height"),
+        ("scene.clipPicture", None, 0) => Some("ID"),
+        ("scene.clipPicture", None, 1) => Some("Region"),
+        ("scene.removeClip", None, 0) => Some("Name"),
+        ("scene.postProcess", None, 0) => Some("Scope"),
+        ("scene.postProcess", None, 1) => Some("Effect"),
+        ("scene.postProcessPicture", None, 0) => Some("ID"),
+        ("scene.postProcessPicture", None, 1) => Some("Effect"),
+        ("scene.curtain", None, 0) => Some("Opacity"),
+        ("scene.shake" | "scene.startShake", None, 0) => Some("X"),
+        ("scene.shake" | "scene.startShake", None, 1) => Some("Y"),
+        ("scene.shake" | "scene.startShake", None, 2) => Some("Interval"),
+        ("movie", None, 0) => Some("Movie"),
+        ("movie.stop", None, 0) => Some("Playback"),
+        ("camera", None, 0) => Some("Scope"),
+        ("bgm", None, 0) => Some("Music"),
+        ("sfx", None, 0) => Some("SFX"),
+        ("voice", None, 0) => Some("Voice"),
+        ("audio.stop", None, 0) => Some("Target"),
+        ("audio.volume", None, 0) => Some("Target"),
+        ("audio.volume", None, 1) => Some("Volume"),
+        ("printer.waitForReveal", None, 0) => Some("Count"),
+        ("printer.speed", None, 0) => Some("Multiplier"),
+        ("ui.mount", None, 0) => Some("Component"),
+        ("ui.mount", None, 1) => Some("Props"),
+        ("ui.set", None, 0) => Some("Role"),
+        ("ui.set", None, 1) => Some("Component"),
+        ("stage.open", None, 0) => Some("Stage"),
+        ("story.goto", None, 0) => Some("Target"),
+        ("story.goto", None, 1) => Some("Options"),
+        ("story.call", None, 0) => Some("Target"),
+        ("story.sceneTitles", None, 0) => Some("Titles"),
+        ("story.input", None, 0) => Some("Patch"),
+        (
+            "storage.save" | "storage.load" | "storage.delete" | "storage.setSuspendSlot",
+            None,
+            0,
+        ) => Some("Slot"),
+        ("playback.playGuide", None, 0) => Some("Voice"),
+        ("profile.write_any" | "profile.write", None, 0) => Some("Key"),
+        ("profile.write_any" | "profile.write", None, 1) => Some("Value"),
+        ("story.withInput", None, 0) => Some("Patch"),
+        ("story.withClickSkip", None, 0) => Some("Enabled"),
+        ("ui.withRole", None, 0) => Some("Role"),
+        ("ui.withRole", None, 1) => Some("Component"),
+
+        // Shared multi-arg & common builder methods
+        (_, Some("tint"), 0) => Some("Red"),
+        (_, Some("tint"), 1) => Some("Green"),
+        (_, Some("tint"), 2) => Some("Blue"),
+        (_, Some("tint"), 3) => Some("Alpha"),
+        (_, Some("colorGrade"), 0) => Some("Red"),
+        (_, Some("colorGrade"), 1) => Some("Green"),
+        (_, Some("colorGrade"), 2) => Some("Blue"),
+        (_, Some("colorGrade"), 3) => Some("Alpha"),
+        (_, Some("colorGrade"), 4) => Some("Brightness"),
+        (_, Some("colorGrade"), 5) => Some("Contrast"),
+        (_, Some("dissolve"), 0) => Some("Mask"),
+        (_, Some("dissolve"), 1) => Some("Softness"),
+        (_, Some("grayscaleGamma"), 0) => Some("Red"),
+        (_, Some("grayscaleGamma"), 1) => Some("Green"),
+        (_, Some("grayscaleGamma"), 2) => Some("Blue"),
+        (_, Some("time"), 0) => Some("Duration"),
+        (_, Some("easing"), 0) => Some("Easing"),
+
+        // Actor / ActorBuilder
+        ("Actor" | "ActorBuilder", Some("at"), 0) => Some("Position"),
+        ("Actor" | "ActorBuilder", Some("scale"), 0) => Some("Scale"),
+        ("Actor" | "ActorBuilder", Some("rotation"), 0) => Some("Degrees"),
+        ("Actor" | "ActorBuilder", Some("depth"), 0) => Some("Depth"),
+        ("Actor" | "ActorBuilder", Some("clip"), 0) => Some("Region"),
+        ("Actor" | "ActorBuilder", Some("pose"), 0) => Some("Pose"),
+        ("Actor" | "ActorBuilder", Some("motion" | "play"), 0) => Some("Motion"),
+        ("Actor" | "ActorBuilder", Some("focus"), 0) => Some("Focused"),
+        ("Actor" | "ActorBuilder", Some("blur"), 0) => Some("Radius"),
+        ("Actor" | "ActorBuilder", Some("offset"), 0) => Some("Offset"),
+        ("Actor" | "ActorBuilder", Some("oscillate"), 0) => Some("Amplitude"),
+        ("Actor" | "ActorBuilder", Some("oscillate"), 1) => Some("Period X"),
+        ("Actor" | "ActorBuilder", Some("oscillate"), 2) => Some("Period Y"),
+        ("Actor" | "ActorBuilder", Some("jitter" | "startJitter"), 0) => Some("Amplitude"),
+        ("Actor" | "ActorBuilder", Some("jitter" | "startJitter"), 1) => Some("Interval"),
+        ("Actor", Some("alias"), 0) => Some("Alias"),
+        ("Actor", Some("clone"), 0) => Some("Name"),
+        ("Actor", Some("voice"), 0) => Some("Voice"),
+
+        // Picture / Curtain / Clip builders
+        ("PictureShowBuilder" | "PictureTransformBuilder" | "SceneClipBuilder", Some("at"), 0) => {
+            Some("Position")
+        }
+        ("PictureShowBuilder", Some("view"), 0) => Some("Scope"),
+        ("PictureShowBuilder", Some("frame"), 0) => Some("X"),
+        ("PictureShowBuilder", Some("frame"), 1) => Some("Y"),
+        ("PictureShowBuilder", Some("frame"), 2) => Some("Scale"),
+        ("PictureShowBuilder", Some("frame"), 3) => Some("Rotation"),
+        ("PictureShowBuilder", Some("frame"), 4) => Some("Layer"),
+        ("PictureShowBuilder", Some("layer"), 0) => Some("Layer"),
+        ("PictureShowBuilder", Some("transition"), 0) => Some("Transition"),
+        ("PictureShowBuilder", Some("blur"), 0) => Some("Radius"),
+        ("PictureShowBuilder", Some("size"), 0) => Some("Width"),
+        ("PictureShowBuilder", Some("size"), 1) => Some("Height"),
+        ("PictureShowBuilder", Some("slice"), 0) => Some("Left"),
+        ("PictureShowBuilder", Some("slice"), 1) => Some("Top"),
+        ("PictureShowBuilder", Some("slice"), 2) => Some("Right"),
+        ("PictureShowBuilder", Some("slice"), 3) => Some("Bottom"),
+        ("PictureShowBuilder" | "PictureTransformBuilder", Some("scaleAxes"), 0) => Some("X"),
+        ("PictureShowBuilder" | "PictureTransformBuilder", Some("scaleAxes"), 1) => Some("Y"),
+        ("PictureShowBuilder" | "PictureTransformBuilder", Some("x"), 0) => Some("X"),
+        ("PictureShowBuilder" | "PictureTransformBuilder", Some("y"), 0) => Some("Y"),
+        ("PictureShowBuilder" | "PictureTransformBuilder", Some("scale"), 0) => Some("Scale"),
+        (
+            "PictureShowBuilder" | "PictureTransformBuilder" | "SceneClipBuilder",
+            Some("rotation"),
+            0,
+        ) => Some("Degrees"),
+        ("PictureHideBuilder", Some("to"), 0) => Some("X"),
+        ("PictureHideBuilder", Some("to"), 1) => Some("Y"),
+        ("CurtainBuilder", Some("color"), 0) => Some("Red"),
+        ("CurtainBuilder", Some("color"), 1) => Some("Green"),
+        ("CurtainBuilder", Some("color"), 2) => Some("Blue"),
+        ("SceneClipBuilder", Some("mask"), 0) => Some("Mask"),
+
+        // Camera & PostProcess
+        ("CameraBuilder", Some("at"), 0) => Some("Position"),
+        ("CameraBuilder", Some("offset" | "rotation"), 0) => Some("X"),
+        ("CameraBuilder", Some("offset" | "rotation"), 1) => Some("Y"),
+        ("CameraBuilder", Some("offset" | "rotation"), 2) => Some("Z"),
+        ("CameraBuilder", Some("roll"), 0) => Some("Degrees"),
+        ("CameraBuilder", Some("zoom"), 0) => Some("Zoom"),
+        ("CameraBuilder", Some("viewScale"), 0) => Some("Scale"),
+        ("CameraBuilder", Some("blur"), 0) => Some("Intensity"),
+        ("CameraBuilder", Some("projection"), 0) => Some("Projection"),
+        ("PostProcess", Some("blur"), 0) => Some("Radius"),
+        ("PostProcess", Some("exposure"), 0) => Some("Stops"),
+        ("PostProcess", Some("saturation"), 0) => Some("Saturation"),
+
+        // Audio / Choice
+        (_, Some("channel"), 0) => Some("Channel"),
+        (_, Some("looped"), 0) => Some("Looped"),
+        (_, Some("voices"), 0) => Some("Voices"),
+        (_, Some("volume"), 0) => Some("Volume"),
+        (_, Some("enabled" | "enable"), 0) => Some("Enabled"),
+        ("ChoiceOption", Some("params"), 0) => Some("Params"),
+        ("ChoiceBuilder", Some("option"), 0) => Some("Label"),
+        ("ChoiceBuilder", Some("option"), 1) => Some("Body"),
+        ("Easing", Some("evaluate"), 0) => Some("Progress"),
+
+        // 3D Stage & Stage*Builders
+        ("Stage", Some("place"), 0) => Some("Actor"),
+        ("Stage", Some("place"), 1) => Some("Anchor"),
+        ("Stage", Some("camera"), 0) => Some("Camera"),
+        ("Stage", Some("shakeCamera"), 0) => Some("X"),
+        ("Stage", Some("shakeCamera"), 1) => Some("Y"),
+        ("Stage", Some("shakeCamera"), 2) => Some("Z"),
+        ("Stage", Some("play"), 0) => Some("Animation"),
+        ("Stage", Some("showView" | "hideView"), 0) => Some("View"),
+        ("Stage", Some("clipView"), 0) => Some("View"),
+        ("Stage", Some("clipView"), 1) => Some("Clip"),
+        ("Stage", Some("setLightColor"), 0) => Some("Light"),
+        ("Stage", Some("setLightColor"), 1) => Some("Red"),
+        ("Stage", Some("setLightColor"), 2) => Some("Green"),
+        ("Stage", Some("setLightColor"), 3) => Some("Blue"),
+        ("Stage", Some("resetLightColor"), 0) => Some("Light"),
+        ("Stage", Some("setEffect"), 0) => Some("Effect"),
+        ("Stage", Some("setEffect"), 1) => Some("Enabled"),
+        ("StageCameraBuilder" | "StageShakeBuilder", Some("track"), 0) => Some("View"),
+        ("StageShakeBuilder", Some("randomized"), 0) => Some("Randomized"),
+        ("StageShakeBuilder", Some("frequency"), 0) => Some("Frequency"),
+        ("StageShakeBuilder", Some("damping"), 0) => Some("Damping"),
+
+        // Countdown
+        ("CountdownBuilder" | "Countdown", Some("named"), 0) => Some("Name"),
+        ("CountdownBuilder" | "Countdown", Some("onExpire"), 0) => Some("Target"),
+
+        _ => None,
+    };
+
+    if let Some(label) = explicit {
+        return label.to_string();
+    }
+    if let Some(raw) = raw_name {
+        let humanized = humanize_param_name(raw);
+        if !humanized.is_empty() {
+            return humanized;
+        }
+    }
+    format!("Arg {}", param_index + 1)
 }
 
 fn infer_asset_hint(callee_or_selector: &str, method: Option<&str>, param_index: usize) -> AssetHint {
@@ -819,6 +1121,9 @@ fn infer_fluent_property_meta(
     }
     if method == "commit" {
         return meta("Commit", "Execution", false, Sequential, 901);
+    }
+    if method == "cancel" {
+        return meta("Cancel", "Execution", false, Sequential, 902);
     }
 
     match (builder, method) {
@@ -868,6 +1173,9 @@ fn infer_fluent_property_meta(
         ("Actor" | "ActorBuilder", "clearMotion") => {
             meta("Clear Motion", "Motion", false, Sequential, 88)
         }
+        ("Actor", "alias") => meta("Alias", "Character", false, Sequential, 90),
+        ("Actor", "clone") => meta("Clone", "Character", false, Sequential, 92),
+        ("Actor", "voice") => meta("Voice", "Audio", false, Sequential, 94),
 
         // Pictures & video layers (`PictureShowBuilder` / `PictureTransformBuilder` / `PictureHideBuilder`)
         ("PictureShowBuilder", "at") => meta("Position", "Transform", true, Singleton, 10),
@@ -882,7 +1190,7 @@ fn infer_fluent_property_meta(
         ("PictureShowBuilder", "screenSpace") => {
             meta("Screen Space", "Transform", false, Singleton, 24)
         }
-        ("PictureShowBuilder", "view") => meta("View Clip", "Transform", false, Singleton, 26),
+        ("PictureShowBuilder", "view") => meta("Camera View", "Transform", false, Singleton, 26),
         ("PictureShowBuilder", "slice") => meta("Slice", "Transform", false, Singleton, 27),
         ("PictureShowBuilder", "frame") => meta("Frame", "Transform", false, Singleton, 28),
         ("PictureShowBuilder", "layer") => meta("Layer", "Appearance", true, Singleton, 30),
@@ -917,7 +1225,15 @@ fn infer_fluent_property_meta(
         ("PictureTransformBuilder", "y") => meta("Y", "Transform", false, Singleton, 20),
         ("PictureTransformBuilder", "time") => meta("Duration", "Timing", true, Singleton, 50),
         ("PictureTransformBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 52),
-        ("PictureHideBuilder", "to") => meta("Target", "Transform", true, Singleton, 10),
+        ("PictureHideBuilder", "to") => meta("Exit Target", "Transform", true, Singleton, 10),
+        ("PictureHideBuilder", "time") => meta("Duration", "Timing", true, Singleton, 20),
+        ("PictureHideBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 22),
+        ("PictureExitBuilder" | "PictureTintBuilder", "time") => {
+            meta("Duration", "Timing", true, Singleton, 10)
+        }
+        ("PictureExitBuilder" | "PictureTintBuilder", "easing") => {
+            meta("Easing", "Timing", false, Singleton, 12)
+        }
 
         // Camera & post-process
         ("CameraBuilder", "at") => meta("Position", "Transform", true, Singleton, 10),
@@ -983,10 +1299,72 @@ fn infer_fluent_property_meta(
         ("DelayBuilder", "interruptible") => meta("Interruptible", "Timing", false, Singleton, 12),
         ("DelayBuilder", "unscaled") => meta("Unscaled", "Timing", false, Singleton, 14),
 
-        ("PrinterHideBuilder", "keep") => meta("Keep Text", "Options", false, Singleton, 10),
-        ("PrinterHideBuilder" | "UiMountBuilder" | "SceneFadeBuilder" | "SceneTimedBuilder", "time") => {
-            meta("Duration", "Timing", true, Singleton, 20)
+        ("PrinterHideBuilder", "keep") => meta("Keep Text", "Options", true, Singleton, 10),
+        (
+            "PrinterHideBuilder"
+            | "UiMountBuilder"
+            | "UiUnmountBuilder"
+            | "SceneFadeBuilder"
+            | "SceneTimedBuilder",
+            "time",
+        ) => meta("Duration", "Timing", true, Singleton, 20),
+        ("MountedUi", "unmount") => meta("Unmount", "Overlay", false, Sequential, 10),
+        ("MountedUi", "exists") => meta("Exists", "Query", false, Sequential, 20),
+
+        // 3D Spatial Stage (`Stage` & `Stage*Builder`)
+        ("Stage", "place") => meta("Place Actor", "Stage", false, Sequential, 10),
+        ("Stage", "camera") => meta("Camera", "Camera", false, Sequential, 20),
+        ("Stage", "shakeCamera") => meta("Shake Camera", "Camera", false, Sequential, 22),
+        ("Stage", "play") => meta("Play Animation", "Animation", false, Sequential, 30),
+        ("Stage", "showView") => meta("Show View", "Views", false, Sequential, 40),
+        ("Stage", "hideView") => meta("Hide View", "Views", false, Sequential, 42),
+        ("Stage", "clipView") => meta("Clip View", "Views", false, Sequential, 44),
+        ("Stage", "setLightColor") => meta("Set Light Color", "Lighting", false, Sequential, 50),
+        ("Stage", "resetLightColor") => meta("Reset Light Color", "Lighting", false, Sequential, 52),
+        ("Stage", "setEffect") => meta("Set Effect", "Effects", false, Sequential, 60),
+        ("Stage", "close") => meta("Close Stage", "Stage", false, Sequential, 70),
+
+        ("StageCameraBuilder", "track") => meta("View Track", "Camera", false, Singleton, 10),
+        ("StageCameraBuilder", "time") => meta("Duration", "Timing", true, Singleton, 20),
+        ("StageCameraBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 22),
+
+        ("StageShakeBuilder", "track") => meta("View Track", "Camera", false, Singleton, 10),
+        ("StageShakeBuilder", "randomized") => meta("Randomized", "Shake", false, Singleton, 12),
+        ("StageShakeBuilder", "frequency") => meta("Frequency", "Shake", true, Singleton, 14),
+        ("StageShakeBuilder", "damping") => meta("Damping", "Shake", true, Singleton, 16),
+        ("StageShakeBuilder", "time") => meta("Duration", "Timing", true, Singleton, 20),
+        ("StageShakeBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 22),
+
+        ("StageAnimationBuilder", "looped") => meta("Looped", "Playback", true, Singleton, 10),
+
+        ("StageViewBuilder", "time") => meta("Duration", "Timing", true, Singleton, 10),
+        ("StageViewBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 12),
+
+        // Clock / Countdown (`CountdownBuilder`, `Countdown`, `CountdownResetBuilder`)
+        ("CountdownBuilder", "time") => meta("Duration", "Timing", true, Singleton, 10),
+        ("CountdownBuilder", "named") => meta("Name", "Timer", true, Singleton, 12),
+        ("CountdownBuilder", "onExpire") => meta("On Expire", "Navigation", true, Singleton, 14),
+        ("CountdownBuilder", "pause") => {
+            meta("Start Paused", "State", false, ExclusiveGroup("run_state"), 20)
         }
+        ("CountdownBuilder", "resume") => {
+            meta("Start Running", "State", false, ExclusiveGroup("run_state"), 21)
+        }
+
+        ("Countdown", "named") => meta("Name", "Timer", false, Singleton, 10),
+        ("Countdown", "onExpire") => meta("On Expire", "Navigation", false, Singleton, 12),
+        ("Countdown", "pause") => meta("Pause", "State", false, ExclusiveGroup("run_state"), 20),
+        ("Countdown", "resume") => meta("Resume", "State", false, ExclusiveGroup("run_state"), 21),
+        ("Countdown", "reset") => meta("Reset", "Timer", false, Sequential, 30),
+        ("Countdown", "dispose") => meta("Dispose", "Timer", false, Sequential, 40),
+        ("Countdown", "remaining") => meta("Remaining", "Query", false, Sequential, 50),
+        ("Countdown", "elapsed") => meta("Elapsed", "Query", false, Sequential, 52),
+
+        ("CountdownResetBuilder", "time") => meta("Duration", "Timing", true, Singleton, 10),
+
+        // Choice options
+        ("ChoiceOption", "enable") => meta("Enabled", "Choice", true, Singleton, 10),
+        ("ChoiceOption", "params") => meta("Params", "Choice", false, Singleton, 12),
 
         // Generic fallbacks for common method names across any other builder
         (_, "at") => meta("Position", "Transform", false, Singleton, 20),
@@ -1085,8 +1463,9 @@ fn convert_param_type(
     manifest: &BuiltinManifest,
     known_enums: &std::collections::BTreeMap<String, EnumSchema>,
     asset_hint: AssetHint,
+    name: String,
 ) -> FluentParamSchema {
-    let (inner, optional) = match ty {
+    let (inner, nullable) = match ty {
         ScriptType::Optional(inner) => (inner.as_ref(), true),
         other => (other, false),
     };
@@ -1119,7 +1498,12 @@ fn convert_param_type(
             _ => FluentParamKind::Any,
         }
     };
-    FluentParamSchema { kind, optional }
+    FluentParamSchema {
+        name,
+        kind,
+        optional: false,
+        nullable,
+    }
 }
 
 fn convert_signature_params(
@@ -1136,8 +1520,8 @@ fn convert_signature_params(
         .map(|s| {
             s.parameters
                 .iter()
-                .take_while(|ty| !matches!(ty, ScriptType::Optional(_)))
-                .count()
+                .rposition(|ty| !matches!(ty, ScriptType::Optional(_)))
+                .map_or(0, |index| index + 1)
         })
         .min()
         .unwrap_or(0);
@@ -1159,9 +1543,17 @@ fn convert_signature_params(
                 manifest,
                 known_enums,
                 infer_asset_hint(callee_or_selector, method, idx),
+                infer_param_name(callee_or_selector, method, idx, None),
             );
             if idx >= min_required {
                 param.optional = true;
+            }
+            if !param.nullable
+                && overloads
+                    .iter()
+                    .any(|ov| matches!(ov.parameters.get(idx), Some(ScriptType::Optional(_))))
+            {
+                param.nullable = true;
             }
             param
         })
@@ -1172,9 +1564,10 @@ fn convert_type_expr(
     ty: &hiraku_script::ast::TypeExpr,
     enums: &std::collections::BTreeMap<String, EnumSchema>,
     asset_hint: AssetHint,
+    name: String,
 ) -> FluentParamSchema {
     use hiraku_script::ast::TypeExprKind;
-    let (inner, optional) = match &ty.kind {
+    let (inner, nullable) = match &ty.kind {
         TypeExprKind::Nullable(inner) => (inner.as_ref(), true),
         _ => (ty, false),
     };
@@ -1217,7 +1610,12 @@ fn convert_type_expr(
         }
         _ => FluentParamKind::Any,
     };
-    FluentParamSchema { kind, optional }
+    FluentParamSchema {
+        name,
+        kind,
+        optional: false,
+        nullable,
+    }
 }
 
 /// Inspect the story scripting manifest and standard modules, returning all
@@ -1251,7 +1649,16 @@ pub fn fluent_api_schema() -> FluentApiSchema {
         let params = sig
             .parameters
             .iter()
-            .map(|param_ty| convert_param_type(param_ty, &manifest, &empty_enums, AssetHint::None).kind)
+            .map(|param_ty| {
+                convert_param_type(
+                    param_ty,
+                    &manifest,
+                    &empty_enums,
+                    AssetHint::None,
+                    String::new(),
+                )
+                .kind
+            })
             .collect();
         let entry = enums.entry(owner_name.to_string()).or_insert_with(|| EnumSchema {
             name: owner_name.to_string(),
@@ -1277,7 +1684,14 @@ pub fn fluent_api_schema() -> FluentApiSchema {
                     params: payload
                         .iter()
                         .map(|param_ty| {
-                            convert_param_type(param_ty, &manifest, &empty_enums, AssetHint::None).kind
+                            convert_param_type(
+                                param_ty,
+                                &manifest,
+                                &empty_enums,
+                                AssetHint::None,
+                                String::new(),
+                            )
+                            .kind
                         })
                         .collect(),
                 })
@@ -1294,6 +1708,7 @@ pub fn fluent_api_schema() -> FluentApiSchema {
     }
 
     let mut constructors = BTreeMap::<String, FluentConstructorSchema>::new();
+    let mut actions = BTreeMap::<String, FluentConstructorSchema>::new();
     let mut builder_types = BTreeSet::<String>::new();
     let mut named_receiver_methods = BTreeMap::<String, Vec<(&str, hiraku_script::BuiltinId)>>::new();
 
@@ -1372,15 +1787,24 @@ pub fn fluent_api_schema() -> FluentApiSchema {
             let params = convert_signature_params(builtin_id, sig, &manifest, &enums, &callee, None);
             if is_handle_result {
                 builder_types.insert(builder_type.clone());
+                constructors.insert(
+                    callee.clone(),
+                    FluentConstructorSchema {
+                        callee,
+                        params,
+                        builder_type,
+                    },
+                );
+            } else {
+                actions.insert(
+                    callee.clone(),
+                    FluentConstructorSchema {
+                        callee,
+                        params,
+                        builder_type,
+                    },
+                );
             }
-            constructors.insert(
-                callee.clone(),
-                FluentConstructorSchema {
-                    callee,
-                    params,
-                    builder_type,
-                },
-            );
         }
         if has_static_member {
             namespace_types.insert(selector_name.to_string());
@@ -1418,16 +1842,27 @@ pub fn fluent_api_schema() -> FluentApiSchema {
                     let converted_params = parameters
                         .iter()
                         .enumerate()
-                        .map(|(idx, param)| match &param.ty {
-                            Some(ty) => convert_type_expr(
-                                ty,
-                                &enums,
-                                infer_asset_hint(name.as_str(), None, idx),
-                            ),
-                            None => FluentParamSchema {
-                                kind: FluentParamKind::Any,
-                                optional: false,
-                            },
+                        .map(|(idx, param)| {
+                            let param_name = infer_param_name(
+                                name.as_str(),
+                                None,
+                                idx,
+                                Some(param.name.as_str()),
+                            );
+                            match &param.ty {
+                                Some(ty) => convert_type_expr(
+                                    ty,
+                                    &enums,
+                                    infer_asset_hint(name.as_str(), None, idx),
+                                    param_name,
+                                ),
+                                None => FluentParamSchema {
+                                    name: param_name,
+                                    kind: FluentParamKind::Any,
+                                    optional: false,
+                                    nullable: false,
+                                },
+                            }
                         })
                         .collect();
                     builder_types.insert(builder_type.clone());
@@ -1469,16 +1904,31 @@ pub fn fluent_api_schema() -> FluentApiSchema {
                         let converted_params = tail_params
                             .iter()
                             .enumerate()
-                            .map(|(idx, param)| match &param.ty {
-                                Some(ty) => convert_type_expr(
-                                    ty,
-                                    &enums,
-                                    infer_asset_hint(target_name, Some(method_name.as_str()), idx),
-                                ),
-                                None => FluentParamSchema {
-                                    kind: FluentParamKind::Any,
-                                    optional: false,
-                                },
+                            .map(|(idx, param)| {
+                                let param_name = infer_param_name(
+                                    target_name,
+                                    Some(method_name.as_str()),
+                                    idx,
+                                    Some(param.name.as_str()),
+                                );
+                                match &param.ty {
+                                    Some(ty) => convert_type_expr(
+                                        ty,
+                                        &enums,
+                                        infer_asset_hint(
+                                            target_name,
+                                            Some(method_name.as_str()),
+                                            idx,
+                                        ),
+                                        param_name,
+                                    ),
+                                    None => FluentParamSchema {
+                                        name: param_name,
+                                        kind: FluentParamKind::Any,
+                                        optional: false,
+                                        nullable: false,
+                                    },
+                                }
                             })
                             .collect();
                         let return_type_name = return_type
@@ -1608,6 +2058,7 @@ pub fn fluent_api_schema() -> FluentApiSchema {
 
     FluentApiSchema {
         constructors: constructors.into_values().collect(),
+        actions: actions.into_values().collect(),
         builders: builders.into_values().collect(),
         enums: enums.into_values().collect(),
     }
@@ -2422,7 +2873,7 @@ mod tests {
         );
 
         // 1) Core staging, picture, composition, curtain, video, movie, camera, audio,
-        //    printer, UI overlay, stage, navigation, and timing constructors.
+        //    printer, UI overlay, stage, and timing builder constructors (no Unit/Never).
         let expected_constructors: &[(&str, &str)] = &[
             ("bg", "PictureShowBuilder"),
             ("cg", "PictureShowBuilder"),
@@ -2436,8 +2887,6 @@ mod tests {
             ("scene.revealComposition", "CompositionRevealBuilder"),
             ("scene.curtain", "CurtainBuilder"),
             ("scene.shake", "SceneTimedBuilder"),
-            ("scene.startShake", "Unit"),
-            ("scene.stopShake", "Unit"),
             ("scene.clearPictures", "SceneEffectBuilder"),
             ("scene.hideCharacters", "SceneFadeBuilder"),
             ("scene.video", "PictureShowBuilder"),
@@ -2461,24 +2910,12 @@ mod tests {
             ("voice", "VoiceBuilder"),
             ("audio.stop", "AudioStopBuilder"),
             ("audio.volume", "AudioVolumeBuilder"),
-            ("audio.stopVoice", "Unit"),
-            ("playback.playGuide", "Unit"),
             ("delay", "DelayBuilder"),
             ("printer.hide", "PrinterHideBuilder"),
-            ("printer.show", "Unit"),
-            ("printer.clear", "Unit"),
-            ("printer.keep", "Unit"),
+            ("printer.waitForReveal", "PrinterRevealOperation"),
             ("ui.mount", "UiMountBuilder"),
-            ("ui.set", "Unit"),
             ("stage.open", "StageLoadBuilder"),
             ("clock.countdown", "CountdownBuilder"),
-            ("story.goto", "Never"),
-            ("story.call", "Unit"),
-            ("story.sceneTitles", "Unit"),
-            ("storage.save", "Unit"),
-            ("storage.load", "Unit"),
-            ("storage.delete", "Unit"),
-            ("storage.setSuspendSlot", "Unit"),
         ];
         for (callee, expected_builder) in expected_constructors {
             let ctor = schema
@@ -2490,7 +2927,45 @@ mod tests {
             );
         }
 
-        // Verify constructor AssetHints and optional overload arities.
+        // Non-builder Unit/Never namespace actions must be kept in `actions`, NOT `constructors`.
+        let expected_actions: &[(&str, &str)] = &[
+            ("scene.startShake", "Unit"),
+            ("scene.stopShake", "Unit"),
+            ("audio.stopVoice", "Unit"),
+            ("audio.pauseVoice", "Unit"),
+            ("audio.resumeVoice", "Unit"),
+            ("playback.playGuide", "Unit"),
+            ("printer.show", "Unit"),
+            ("printer.clear", "Unit"),
+            ("printer.keep", "Unit"),
+            ("printer.speed", "Unit"),
+            ("ui.set", "Unit"),
+            ("story.goto", "Never"),
+            ("story.call", "Unit"),
+            ("story.sceneTitles", "Unit"),
+            ("story.input", "Unit"),
+            ("story.markScene", "Unit"),
+            ("story.markOrigin", "Unit"),
+            ("storage.save", "Unit"),
+            ("storage.load", "Unit"),
+            ("storage.delete", "Unit"),
+            ("storage.setSuspendSlot", "Unit"),
+        ];
+        for (callee, expected_ret) in expected_actions {
+            assert!(
+                schema.constructor(callee).is_none(),
+                "non-builder action `{callee}` must not appear in `constructors`"
+            );
+            let action = schema
+                .action(callee)
+                .unwrap_or_else(|| panic!("expected action `{callee}` in schema.actions"));
+            assert_eq!(
+                action.builder_type, *expected_ret,
+                "action `{callee}` return type mismatch"
+            );
+        }
+
+        // Verify constructor & action AssetHints and optional overload arities.
         let assert_ctor_hint = |callee: &str, idx: usize, expected_hint: AssetHint| {
             let ctor = schema.constructor(callee).expect(callee);
             assert_eq!(
@@ -2499,6 +2974,16 @@ mod tests {
                     asset_hint: expected_hint
                 },
                 "constructor `{callee}` param {idx} expected AssetHint::{expected_hint:?}"
+            );
+        };
+        let assert_action_hint = |callee: &str, idx: usize, expected_hint: AssetHint| {
+            let action = schema.action(callee).expect(callee);
+            assert_eq!(
+                action.params[idx].kind,
+                FluentParamKind::String {
+                    asset_hint: expected_hint
+                },
+                "action `{callee}` param {idx} expected AssetHint::{expected_hint:?}"
             );
         };
         assert_ctor_hint("bg", 0, AssetHint::Texture);
@@ -2512,10 +2997,10 @@ mod tests {
         assert_ctor_hint("bgm", 0, AssetHint::Music);
         assert_ctor_hint("sfx", 0, AssetHint::Sfx);
         assert_ctor_hint("voice", 0, AssetHint::Voice);
-        assert_ctor_hint("playback.playGuide", 0, AssetHint::Voice);
         assert_ctor_hint("stage.open", 0, AssetHint::Stage);
-        assert_ctor_hint("story.goto", 0, AssetHint::Script);
-        assert_ctor_hint("story.call", 0, AssetHint::Script);
+        assert_action_hint("playback.playGuide", 0, AssetHint::Voice);
+        assert_action_hint("story.goto", 0, AssetHint::Script);
+        assert_action_hint("story.call", 0, AssetHint::Script);
 
         let movie_stop = schema.constructor("movie.stop").expect("movie.stop");
         assert_eq!(movie_stop.params.len(), 1);
@@ -2875,6 +3360,296 @@ mod tests {
                 ("gallery", 0),
             ],
         );
+    }
+
+    #[test]
+    fn fluent_api_schema_populates_named_params_nullable_flags_and_filters_unit_non_builders() {
+        let schema = fluent_api_schema();
+
+        // 1) B2: Every constructor must return a real builder/handle type with registered methods.
+        for ctor in &schema.constructors {
+            assert_ne!(
+                ctor.builder_type, "Unit",
+                "Unit-returning `{}` must not be a fluent constructor",
+                ctor.callee
+            );
+            assert_ne!(
+                ctor.builder_type, "Never",
+                "Never-returning `{}` must not be a fluent constructor",
+                ctor.callee
+            );
+            assert!(
+                schema.builder(&ctor.builder_type).is_some(),
+                "constructor `{}` targets unknown builder `{}`",
+                ctor.callee,
+                ctor.builder_type
+            );
+        }
+
+        // 2) B7: Every parameter across constructors, actions, and builders must have a
+        //    non-empty human-readable name (never a generic `Arg N` fallback).
+        let mut generic_params = Vec::new();
+        for ctor in schema.constructors.iter().chain(schema.actions.iter()) {
+            for (idx, param) in ctor.params.iter().enumerate() {
+                if param.name.is_empty() || param.name.starts_with("Arg ") {
+                    generic_params.push(format!("{}[{idx}] = `{}`", ctor.callee, param.name));
+                }
+            }
+        }
+        for builder in &schema.builders {
+            for method in &builder.methods {
+                for (idx, param) in method.params.iter().enumerate() {
+                    if param.name.is_empty() || param.name.starts_with("Arg ") {
+                        generic_params.push(format!(
+                            "{}.{}[{idx}] = `{}`",
+                            builder.type_name, method.name, param.name
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            generic_params.is_empty(),
+            "parameters must not have empty or generic `Arg N` names: {generic_params:?}"
+        );
+
+        let param_names = |builder_name: &str, method_name: &str| -> Vec<String> {
+            schema
+                .builder(builder_name)
+                .unwrap_or_else(|| panic!("missing builder `{builder_name}`"))
+                .methods
+                .iter()
+                .find(|m| m.name == method_name)
+                .unwrap_or_else(|| panic!("missing `{builder_name}.{method_name}`"))
+                .params
+                .iter()
+                .map(|p| p.name.clone())
+                .collect()
+        };
+        let ctor_param_names = |callee: &str| -> Vec<String> {
+            schema
+                .constructor(callee)
+                .unwrap_or_else(|| panic!("missing constructor `{callee}`"))
+                .params
+                .iter()
+                .map(|p| p.name.clone())
+                .collect()
+        };
+
+        assert_eq!(param_names("Actor", "tint"), vec!["Red", "Green", "Blue", "Alpha"]);
+        assert_eq!(
+            param_names("Actor", "colorGrade"),
+            vec!["Red", "Green", "Blue", "Alpha", "Brightness", "Contrast"]
+        );
+        assert_eq!(param_names("Actor", "dissolve"), vec!["Mask", "Softness"]);
+        assert_eq!(
+            param_names("Actor", "oscillate"),
+            vec!["Amplitude", "Period X", "Period Y"]
+        );
+        assert_eq!(param_names("Actor", "jitter"), vec!["Amplitude", "Interval"]);
+        assert_eq!(
+            param_names("PictureShowBuilder", "frame"),
+            vec!["X", "Y", "Scale", "Rotation", "Layer"]
+        );
+        assert_eq!(
+            param_names("PictureShowBuilder", "slice"),
+            vec!["Left", "Top", "Right", "Bottom"]
+        );
+        assert_eq!(param_names("PictureShowBuilder", "size"), vec!["Width", "Height"]);
+        assert_eq!(param_names("CameraBuilder", "offset"), vec!["X", "Y", "Z"]);
+        assert_eq!(param_names("CameraBuilder", "rotation"), vec!["X", "Y", "Z"]);
+        assert_eq!(ctor_param_names("scene.picture"), vec!["ID", "Texture"]);
+        assert_eq!(
+            ctor_param_names("scene.noisePicture"),
+            vec!["ID", "Width", "Height", "Interval"]
+        );
+        assert_eq!(ctor_param_names("scene.shake"), vec!["X", "Y", "Interval"]);
+        assert_eq!(ctor_param_names("scene.clipRect"), vec!["Name", "Width", "Height"]);
+        assert_eq!(param_names("Stage", "place"), vec!["Actor", "Anchor"]);
+        assert_eq!(param_names("Stage", "camera"), vec!["Camera"]);
+        assert_eq!(param_names("Stage", "shakeCamera"), vec!["X", "Y", "Z"]);
+        assert_eq!(
+            param_names("Stage", "setLightColor"),
+            vec!["Light", "Red", "Green", "Blue"]
+        );
+        assert_eq!(param_names("Stage", "setEffect"), vec!["Effect", "Enabled"]);
+        assert_eq!(param_names("Stage", "clipView"), vec!["View", "Clip"]);
+
+        // 3) B6: Nullable (`T?`) vs omissible (`optional`) distinction.
+        let actor_clip = &schema
+            .builder("Actor")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "clip")
+            .unwrap()
+            .params[0];
+        assert!(!actor_clip.optional, "Actor.clip(String?) cannot omit its argument");
+        assert!(actor_clip.nullable, "Actor.clip(String?) accepts null");
+
+        let actor_focus = &schema
+            .builder("Actor")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "focus")
+            .unwrap()
+            .params[0];
+        assert!(!actor_focus.optional, "Actor.focus(Bool?) cannot omit its argument");
+        assert!(actor_focus.nullable, "Actor.focus(Bool?) accepts null");
+
+        let actor_builder_clip = &schema
+            .builder("ActorBuilder")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "clip")
+            .unwrap()
+            .params[0];
+        assert!(actor_builder_clip.optional);
+        assert!(actor_builder_clip.nullable);
+
+        let pic_dissolve = &schema
+            .builder("PictureShowBuilder")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "dissolve")
+            .unwrap()
+            .params;
+        assert!(!pic_dissolve[0].optional && !pic_dissolve[0].nullable);
+        assert!(pic_dissolve[1].optional && pic_dissolve[1].nullable);
+
+        let ui_mount = schema.constructor("ui.mount").unwrap();
+        assert!(!ui_mount.params[0].optional && !ui_mount.params[0].nullable);
+        assert!(
+            ui_mount.params[1].optional && !ui_mount.params[1].nullable,
+            "ui.mount props is overload-omissible, not nullable"
+        );
+
+        let movie_stop = schema.constructor("movie.stop").unwrap();
+        assert!(movie_stop.params[0].optional && movie_stop.params[0].nullable);
+
+        let suspend_slot = schema.action("storage.setSuspendSlot").unwrap();
+        assert!(suspend_slot.params[0].optional && suspend_slot.params[0].nullable);
+    }
+
+    #[test]
+    fn fluent_api_schema_exposes_wave2_stage_countdown_mounted_ui_movie_and_printer_metadata() {
+        let schema = fluent_api_schema();
+
+        let assert_methods = |builder_name: &str, expected: &[&str]| {
+            let b = schema
+                .builder(builder_name)
+                .unwrap_or_else(|| panic!("expected builder `{builder_name}`"));
+            for name in expected {
+                let m = b
+                    .methods
+                    .iter()
+                    .find(|m| m.name == *name)
+                    .unwrap_or_else(|| panic!("builder `{builder_name}` missing `{name}`"));
+                assert!(
+                    !m.property.label.is_empty(),
+                    "{builder_name}.{name} must have explicit property label metadata"
+                );
+            }
+        };
+
+        // 3D Stage & Stage*Builders
+        assert_methods(
+            "Stage",
+            &[
+                "place",
+                "camera",
+                "shakeCamera",
+                "play",
+                "showView",
+                "hideView",
+                "clipView",
+                "setLightColor",
+                "resetLightColor",
+                "setEffect",
+                "close",
+            ],
+        );
+        assert_methods("StageLoadBuilder", &["commit", "await"]);
+        assert_methods("StageLoadOperation", &["await", "cancel"]);
+        assert_methods("StageCameraBuilder", &["track", "time", "easing", "commit", "await"]);
+        assert_methods(
+            "StageShakeBuilder",
+            &["track", "randomized", "frequency", "damping", "time", "easing", "commit", "await"],
+        );
+        assert_methods("StageAnimationBuilder", &["looped", "commit", "await"]);
+        assert_methods("StageViewBuilder", &["time", "easing", "commit", "await"]);
+
+        // Countdown
+        assert_methods(
+            "CountdownBuilder",
+            &["time", "named", "onExpire", "pause", "resume", "commit"],
+        );
+        assert_methods(
+            "Countdown",
+            &["named", "onExpire", "pause", "resume", "reset", "dispose", "remaining", "elapsed"],
+        );
+        assert_methods("CountdownResetBuilder", &["time", "commit"]);
+
+        // MountedUi / UiMountBuilder / UiUnmountBuilder
+        assert_methods("UiMountBuilder", &["time", "commit", "await"]);
+        assert_methods("MountedUi", &["unmount", "exists", "await"]);
+        assert_methods("UiUnmountBuilder", &["time", "commit", "await"]);
+        assert_methods("UiUnmountOperation", &["await", "cancel"]);
+
+        // MovieOperation / MovieStopBuilder
+        assert_methods("MovieBuilder", &["commit", "await"]);
+        assert_methods("MovieStopBuilder", &["time", "commit", "await"]);
+        assert_methods("MovieOperation", &["await", "cancel"]);
+        assert_methods("MovieStopOperation", &["await", "cancel"]);
+
+        // PrinterHideBuilder / PrinterRevealOperation
+        assert_methods("PrinterHideBuilder", &["keep", "time", "commit", "await"]);
+        assert_methods("PrinterHideOperation", &["await", "cancel"]);
+        assert_methods("PrinterRevealOperation", &["await", "cancel"]);
+
+        let printer_keep = schema
+            .builder("PrinterHideBuilder")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "keep")
+            .unwrap();
+        assert!(printer_keep.property.pinned);
+        assert_eq!(printer_keep.property.label, "Keep Text");
+
+        let pic_view = schema
+            .builder("PictureShowBuilder")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "view")
+            .unwrap();
+        assert_eq!(pic_view.property.label, "Camera View");
+
+        // Verify Stage.setEffect uses AssetHint::Effect and stage.open uses AssetHint::Stage
+        assert_eq!(
+            schema.constructor("stage.open").unwrap().params[0].kind,
+            FluentParamKind::String {
+                asset_hint: AssetHint::Stage
+            }
+        );
+        let stage_effect = schema
+            .builder("Stage")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "setEffect")
+            .unwrap();
+        assert_eq!(
+            stage_effect.params[0].kind,
+            FluentParamKind::String {
+                asset_hint: AssetHint::Effect
+            }
+        );
+        assert_eq!(stage_effect.params[1].kind, FluentParamKind::Bool);
     }
 
     #[test]

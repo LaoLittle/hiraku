@@ -4,11 +4,14 @@
 //! keeps its exact byte span so Inspector edits modify source text losslessly and
 //! compose cleanly with undo/redo and formatting.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-use hiraku_engine::authoring::{FluentApiSchema, fluent_api_schema};
-use hiraku_script::ast::{BinaryOp, Block, Expr, ExprKind, Stmt};
+use hiraku_engine::authoring::{
+    FluentApiSchema, FluentMethodSchema, FluentParamKind, FluentParamSchema, fluent_api_schema,
+};
+use hiraku_script::ast::{BinaryOp, Block, Expr, ExprKind, Stmt, TypeExprKind};
 
 static STORY_FLUENT_SCHEMA: LazyLock<FluentApiSchema> = LazyLock::new(fluent_api_schema);
 
@@ -22,7 +25,12 @@ pub enum CommandKind {
     Comment,
     Dialogue,
     Background,
+    Picture,
     Character,
+    Camera,
+    Stage,
+    Effect,
+    Movie,
     Audio,
     Choice,
     ChoiceOption,
@@ -30,6 +38,7 @@ pub enum CommandKind {
     Navigate,
     Variable,
     Ui,
+    Storage,
     ControlFlow,
     Parallel,
     Sequence,
@@ -45,7 +54,12 @@ impl CommandKind {
             Self::Comment => "Comment",
             Self::Dialogue => "Dialogue",
             Self::Background => "Background",
+            Self::Picture => "Picture",
             Self::Character => "Character",
+            Self::Camera => "Camera",
+            Self::Stage => "3D Stage",
+            Self::Effect => "Effect",
+            Self::Movie => "Movie",
             Self::Audio => "Audio",
             Self::Choice => "Choice",
             Self::ChoiceOption => "Choice Option",
@@ -53,6 +67,7 @@ impl CommandKind {
             Self::Navigate => "Navigate",
             Self::Variable => "Variable",
             Self::Ui => "UI / Printer",
+            Self::Storage => "Storage",
             Self::ControlFlow => "Control Flow",
             Self::Parallel => "Parallel Block",
             Self::Sequence => "Sequence Block",
@@ -62,6 +77,160 @@ impl CommandKind {
             Self::Raw => "Script Statement",
         }
     }
+}
+
+/// Visual mode for Tier-1 [`CommandFields::Dialogue`] statements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DialogueMode {
+    /// `"Speaker": "Text"`, `actor: "Text"`, or standalone `"Narration"` (when `speaker` is empty).
+    #[default]
+    Speak,
+    /// `...: "Text"` (continue previous speaker's dialogue).
+    Continue,
+    /// `narrate("Text")`.
+    Narrate,
+    /// `actor.pose("smile").show(): "Text"` (`ActorBuilder: "Text"`).
+    ActorSpeak,
+    /// `sayWithReading("Speaker", "Text", "reading", "language", summary)`.
+    SayWithReading,
+    /// `sayLineWithReading("Speaker", "Text", "reading", "language", summary)`.
+    SayLineWithReading,
+    /// `presentDialogueWithReading("Speaker", "Text", "reading", "language", summary)`.
+    PresentWithReading,
+}
+
+impl DialogueMode {
+    pub const ALL: [Self; 7] = [
+        Self::Speak,
+        Self::Continue,
+        Self::Narrate,
+        Self::ActorSpeak,
+        Self::SayWithReading,
+        Self::SayLineWithReading,
+        Self::PresentWithReading,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Speak => "Speak",
+            Self::Continue => "Continue (...)",
+            Self::Narrate => "Narrate",
+            Self::ActorSpeak => "Actor + Speak",
+            Self::SayWithReading => "Say w/ Reading",
+            Self::SayLineWithReading => "Say Line w/ Reading",
+            Self::PresentWithReading => "Present w/ Reading",
+        }
+    }
+
+    pub fn uses_speaker(self) -> bool {
+        !matches!(self, Self::Continue | Self::Narrate)
+    }
+
+    pub fn has_reading(self) -> bool {
+        matches!(
+            self,
+            Self::SayWithReading | Self::SayLineWithReading | Self::PresentWithReading
+        )
+    }
+
+    pub fn is_actor_chain(self) -> bool {
+        matches!(self, Self::ActorSpeak)
+    }
+}
+
+/// Action kind for Tier-1 [`CommandFields::AudioStop`] (covers BGM/named stop + voice control).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioStopAction {
+    StopBgm,
+    StopNamed,
+    StopVoice,
+    PauseVoice,
+    ResumeVoice,
+}
+
+impl AudioStopAction {
+    pub const ALL: [Self; 5] = [
+        Self::StopBgm,
+        Self::StopNamed,
+        Self::StopVoice,
+        Self::PauseVoice,
+        Self::ResumeVoice,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::StopBgm => "Stop BGM",
+            Self::StopNamed => "Stop Channel",
+            Self::StopVoice => "Stop Voice",
+            Self::PauseVoice => "Pause Voice",
+            Self::ResumeVoice => "Resume Voice",
+        }
+    }
+
+    pub fn uses_channel(self) -> bool {
+        matches!(self, Self::StopNamed)
+    }
+
+    pub fn supports_fade_and_await(self) -> bool {
+        matches!(self, Self::StopBgm | Self::StopNamed)
+    }
+}
+
+/// Typed representation of the union target accepted by `audio.volume(target, vol)`:
+/// `AudioStopTarget | String` (`.bgm`, `.named("ch")`, or `"ch"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioVolumeTarget {
+    Bgm,
+    Named(String),
+    ChannelString(String),
+}
+
+/// Tracked handle variable binding discovered in a script (`Actor`, `Stage`, `Countdown`,
+/// `MountedUi`, `MovieOperation`, etc.).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptHandleBinding {
+    pub name: String,
+    pub type_name: String,
+    pub line: usize,
+}
+
+/// Structured model for `InputPermissions` inside `InputPatch` (`story.input` / `story.withInput`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputPermissionsModel {
+    pub advance: Option<bool>,
+    pub pause: Option<bool>,
+    pub fast_forward: Option<bool>,
+    pub skip_movie: Option<bool>,
+    pub auto: Option<bool>,
+    pub visibility: Option<bool>,
+    pub history: Option<bool>,
+    pub rollback: Option<bool>,
+    /// Preserved raw list expression for `actions: [...]` if present.
+    pub actions: Option<String>,
+}
+
+impl InputPermissionsModel {
+    pub fn is_empty(&self) -> bool {
+        self.advance.is_none()
+            && self.pause.is_none()
+            && self.fast_forward.is_none()
+            && self.skip_movie.is_none()
+            && self.auto.is_none()
+            && self.visibility.is_none()
+            && self.history.is_none()
+            && self.rollback.is_none()
+            && self.actions.as_deref().is_none_or(|s| s.trim().is_empty())
+    }
+}
+
+/// Structured model for `InputPatch` records (`.{ enabled: false, fastForward: false, auto: false, permissions: .{ ... } }`)
+/// shared by `story.input(...)` and `story.withInput(...)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputPatchModel {
+    pub enabled: Option<bool>,
+    pub fast_forward: Option<bool>,
+    pub auto: Option<bool>,
+    pub permissions: Option<InputPermissionsModel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,9 +265,13 @@ pub enum CommandFields {
         text: String,
     },
     Dialogue {
+        mode: DialogueMode,
         speaker: String,
         speaker_is_ident: bool,
         text: String,
+        reading: String,
+        language: String,
+        reading_summary: String,
     },
     Background {
         asset: String,
@@ -122,10 +295,11 @@ pub enum CommandFields {
         channel: String,
         volume: String,
         duration: String,
+        looped: Option<bool>,
         awaited: bool,
     },
     AudioStop {
-        is_bgm: bool,
+        action: AudioStopAction,
         channel: String,
         duration: String,
         awaited: bool,
@@ -268,23 +442,30 @@ impl CommandCategory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NewCommandPreset {
     Dialogue,
+    ContinueDialogue,
     Narration,
     Background,
+    Cg,
     Character,
     Picture,
     TransformPicture,
     HidePicture,
     TintPicture,
     NoisePicture,
+    ClipRect,
     CaptureComp,
     RevealComp,
     Curtain,
     Shake,
+    StartShake,
+    StopShake,
     ClearPictures,
     HideCharacters,
     Video,
     Movie,
+    StopMovie,
     Camera,
+    StageOpen,
     PostProcess,
     Audio,
     Sfx,
@@ -298,15 +479,20 @@ pub enum NewCommandPreset {
     Sequence,
     AwaitTask,
     ClickSkip,
+    WithInput,
     Wait,
+    Countdown,
     ActionCall,
     Navigate,
     Call,
     SceneTitles,
     BindUi,
     OpenUi,
+    MountUi,
+    WithUiRole,
     PrinterHide,
     PrinterClear,
+    WaitForReveal,
     Variable,
     GlobalVariable,
     Assign,
@@ -320,29 +506,36 @@ pub enum NewCommandPreset {
 }
 
 impl NewCommandPreset {
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 62] = [
         // Story
         Self::Dialogue,
+        Self::ContinueDialogue,
         Self::Narration,
         Self::Choice,
         Self::Comment,
         // Staging & Effects
         Self::Background,
+        Self::Cg,
         Self::Character,
         Self::Picture,
         Self::TransformPicture,
         Self::HidePicture,
         Self::TintPicture,
         Self::NoisePicture,
+        Self::ClipRect,
         Self::CaptureComp,
         Self::RevealComp,
         Self::Curtain,
         Self::Shake,
+        Self::StartShake,
+        Self::StopShake,
         Self::ClearPictures,
         Self::HideCharacters,
         Self::Video,
         Self::Movie,
+        Self::StopMovie,
         Self::Camera,
+        Self::StageOpen,
         Self::PostProcess,
         // Audio
         Self::Audio,
@@ -352,10 +545,12 @@ impl NewCommandPreset {
         Self::AudioVolume,
         // Timing & Async
         Self::Wait,
+        Self::Countdown,
         Self::Parallel,
         Self::Sequence,
         Self::AwaitTask,
         Self::ClickSkip,
+        Self::WithInput,
         // Flow & Navigation
         Self::Navigate,
         Self::Call,
@@ -365,8 +560,11 @@ impl NewCommandPreset {
         // UI & Printer
         Self::BindUi,
         Self::OpenUi,
+        Self::MountUi,
+        Self::WithUiRole,
         Self::PrinterHide,
         Self::PrinterClear,
+        Self::WaitForReveal,
         // Data & State
         Self::Variable,
         Self::GlobalVariable,
@@ -383,38 +581,54 @@ impl NewCommandPreset {
 
     pub fn category(self) -> CommandCategory {
         match self {
-            Self::Dialogue | Self::Narration | Self::Choice | Self::Comment => {
-                CommandCategory::Story
-            }
+            Self::Dialogue
+            | Self::ContinueDialogue
+            | Self::Narration
+            | Self::Choice
+            | Self::Comment => CommandCategory::Story,
             Self::Background
+            | Self::Cg
             | Self::Character
             | Self::Picture
             | Self::TransformPicture
             | Self::HidePicture
             | Self::TintPicture
             | Self::NoisePicture
+            | Self::ClipRect
             | Self::CaptureComp
             | Self::RevealComp
             | Self::Curtain
             | Self::Shake
+            | Self::StartShake
+            | Self::StopShake
             | Self::ClearPictures
             | Self::HideCharacters
             | Self::Video
             | Self::Movie
+            | Self::StopMovie
             | Self::Camera
+            | Self::StageOpen
             | Self::PostProcess => CommandCategory::StagingAndEffects,
             Self::Audio | Self::Sfx | Self::Voice | Self::StopAudio | Self::AudioVolume => {
                 CommandCategory::Audio
             }
-            Self::Wait | Self::Parallel | Self::Sequence | Self::AwaitTask | Self::ClickSkip => {
-                CommandCategory::TimingAndAsync
-            }
+            Self::Wait
+            | Self::Countdown
+            | Self::Parallel
+            | Self::Sequence
+            | Self::AwaitTask
+            | Self::ClickSkip
+            | Self::WithInput => CommandCategory::TimingAndAsync,
             Self::Navigate | Self::Call | Self::If | Self::While | Self::SceneTitles => {
                 CommandCategory::FlowAndNavigation
             }
-            Self::BindUi | Self::OpenUi | Self::PrinterHide | Self::PrinterClear => {
-                CommandCategory::UiAndPrinter
-            }
+            Self::BindUi
+            | Self::OpenUi
+            | Self::MountUi
+            | Self::WithUiRole
+            | Self::PrinterHide
+            | Self::PrinterClear
+            | Self::WaitForReveal => CommandCategory::UiAndPrinter,
             Self::Variable
             | Self::GlobalVariable
             | Self::Assign
@@ -429,23 +643,30 @@ impl NewCommandPreset {
     pub fn label(self) -> &'static str {
         match self {
             Self::Dialogue => "Dialogue",
+            Self::ContinueDialogue => "Continue (...)",
             Self::Narration => "Narration",
             Self::Background => "Background",
+            Self::Cg => "CG",
             Self::Character => "Character",
             Self::Picture => "Picture",
             Self::TransformPicture => "Transform Picture",
             Self::HidePicture => "Hide Picture",
             Self::TintPicture => "Tint Picture",
             Self::NoisePicture => "Noise Picture",
+            Self::ClipRect => "Clip Rect",
             Self::CaptureComp => "Capture Comp",
             Self::RevealComp => "Reveal Comp",
             Self::Curtain => "Curtain",
             Self::Shake => "Shake",
+            Self::StartShake => "Start Shake",
+            Self::StopShake => "Stop Shake",
             Self::ClearPictures => "Clear Pictures",
             Self::HideCharacters => "Hide Characters",
             Self::Video => "Video Picture",
             Self::Movie => "Movie",
+            Self::StopMovie => "Stop Movie",
             Self::Camera => "Camera",
+            Self::StageOpen => "Open 3D Stage",
             Self::PostProcess => "Post-Process",
             Self::Audio => "BGM Audio",
             Self::Sfx => "SFX",
@@ -459,15 +680,20 @@ impl NewCommandPreset {
             Self::Sequence => "Sequence Block",
             Self::AwaitTask => "Await Task",
             Self::ClickSkip => "Click-Skip Block",
+            Self::WithInput => "Input Scope",
             Self::Wait => "Wait / Delay",
+            Self::Countdown => "Countdown Timer",
             Self::ActionCall => "Action / Call Fn",
             Self::Navigate => "Goto Script",
             Self::Call => "Call Script",
             Self::SceneTitles => "Scene Titles",
             Self::BindUi => "Bind UI",
             Self::OpenUi => "Open UI",
+            Self::MountUi => "Mount UI Overlay",
+            Self::WithUiRole => "Scoped UI Role",
             Self::PrinterHide => "Printer Hide",
             Self::PrinterClear => "Printer Clear",
+            Self::WaitForReveal => "Wait For Reveal",
             Self::Variable => "Variable",
             Self::GlobalVariable => "Global Variable",
             Self::Assign => "Set Variable",
@@ -484,23 +710,30 @@ impl NewCommandPreset {
     pub fn snippet(self) -> &'static str {
         match self {
             Self::Dialogue => "\"Speaker\": \"New dialogue line.\"",
+            Self::ContinueDialogue => "...: \"Continued dialogue line.\"",
             Self::Narration => "\"New narration line.\"",
             Self::Background => "bg(\"bg/default\").time(500ms)",
+            Self::Cg => "cg(\"cg/default\").time(500ms)",
             Self::Character => "char(\"Hero\").pose(\"neutral\").show().time(300ms)",
             Self::Picture => "scene.picture(\"pic1\", \"bg/default\").at(.rel(50, 50)).time(500ms)",
             Self::TransformPicture => "scene.transformPicture(\"pic1\").at(.rel(50, 50)).time(500ms)",
             Self::HidePicture => "scene.hidePicture(\"pic1\").time(500ms)",
             Self::TintPicture => "scene.tintPicture(\"pic1\", 255, 255, 255, 255).time(500ms)",
-            Self::NoisePicture => "scene.noisePicture(\"pic1\", 64, 50ms)",
+            Self::NoisePicture => "scene.noisePicture(\"pic1\", 64, 64, 50ms)",
+            Self::ClipRect => "scene.clipRect(\"clip1\", 640, 360).at(.rel(50, 50))",
             Self::CaptureComp => "scene.captureComposition().await()",
             Self::RevealComp => "scene.revealComposition().time(500ms).await()",
             Self::Curtain => "scene.curtain(1.0).time(500ms).await()",
             Self::Shake => "scene.shake(8, 8, 50ms).time(400ms)",
+            Self::StartShake => "scene.startShake(8, 8, 50ms)",
+            Self::StopShake => "scene.stopShake()",
             Self::ClearPictures => "scene.clearPictures()",
             Self::HideCharacters => "scene.hideCharacters().time(300ms)",
             Self::Video => "scene.video(\"vid1\", \"movie/intro\").looped(false)",
             Self::Movie => "movie(\"movie/intro\").await()",
+            Self::StopMovie => "movie.stop().time(500ms).await()",
             Self::Camera => "camera(.canvas).zoom(1.05).time(500ms)",
+            Self::StageOpen => "let room = stage.open(\"stages/room\").await()",
             Self::PostProcess => "scene.postProcess(.canvas, .identity.saturation(0.0))",
             Self::Audio => "bgm(\"theme\").time(500ms)",
             Self::Sfx => "sfx(\"sfx/click\")",
@@ -516,15 +749,24 @@ impl NewCommandPreset {
             Self::Sequence => "seq {\n    delay().time(500ms)\n}.await()",
             Self::AwaitTask => "task_1.await()",
             Self::ClickSkip => "story.withClickSkip() {\n    delay().time(500ms).await()\n}",
+            Self::WithInput => {
+                "story.withInput(.{ enabled: false }) {\n    delay().time(500ms).await()\n}"
+            }
             Self::Wait => "delay().time(500ms).await()",
-            Self::ActionCall => "printer.hide().await()",
+            Self::Countdown => "let timer = clock.countdown().time(10s)",
+            Self::ActionCall => "log(\"checkpoint\")",
             Self::Navigate => "story.goto(\"\")",
             Self::Call => "story.call(\"\")",
             Self::SceneTitles => "story.sceneTitles([\"Chapter 1\"])",
             Self::BindUi => "ui.set(.dialogue, @ui.dialogue.view)",
             Self::OpenUi => "ui.open(@ui.title.view)",
+            Self::MountUi => "let hud = ui.mount(@ui.hud.view).time(300ms)",
+            Self::WithUiRole => {
+                "ui.withRole(.dialogue, @ui.dialogue.view) {\n    \"Narrator\": \"Custom dialogue UI.\"\n}"
+            }
             Self::PrinterHide => "printer.hide().await()",
             Self::PrinterClear => "printer.clear()",
+            Self::WaitForReveal => "printer.waitForReveal(8).await()",
             Self::Variable => "let flag = true",
             Self::GlobalVariable => "global var flag = false",
             Self::Assign => "flag = true",
@@ -540,37 +782,47 @@ impl NewCommandPreset {
 
     pub fn command_kind(self) -> CommandKind {
         match self {
-            Self::Dialogue | Self::Narration => CommandKind::Dialogue,
+            Self::Dialogue | Self::ContinueDialogue | Self::Narration => CommandKind::Dialogue,
             Self::Comment => CommandKind::Comment,
             Self::Choice => CommandKind::Choice,
-            Self::Background
-            | Self::Picture
+            Self::Background | Self::Cg => CommandKind::Background,
+            Self::Picture
             | Self::TransformPicture
             | Self::HidePicture
             | Self::TintPicture
             | Self::NoisePicture
-            | Self::CaptureComp
+            | Self::ClipRect
+            | Self::ClearPictures => CommandKind::Picture,
+            Self::Camera => CommandKind::Camera,
+            Self::StageOpen => CommandKind::Stage,
+            Self::CaptureComp
             | Self::RevealComp
             | Self::Curtain
             | Self::Shake
-            | Self::ClearPictures
-            | Self::Video
-            | Self::Movie
-            | Self::Camera
-            | Self::PostProcess => CommandKind::Background,
+            | Self::StartShake
+            | Self::StopShake
+            | Self::PostProcess => CommandKind::Effect,
+            Self::Video | Self::Movie | Self::StopMovie => CommandKind::Movie,
             Self::Character | Self::HideCharacters => CommandKind::Character,
             Self::Audio | Self::Sfx | Self::Voice | Self::StopAudio | Self::AudioVolume => {
                 CommandKind::Audio
             }
-            Self::Wait => CommandKind::Wait,
+            Self::Wait | Self::Countdown => CommandKind::Wait,
             Self::Parallel => CommandKind::Parallel,
             Self::Sequence => CommandKind::Sequence,
             Self::AwaitTask => CommandKind::AwaitTask,
-            Self::If | Self::While | Self::ClickSkip => CommandKind::ControlFlow,
+            Self::If | Self::While | Self::ClickSkip | Self::WithInput => CommandKind::ControlFlow,
             Self::Navigate | Self::Call | Self::SceneTitles => CommandKind::Navigate,
-            Self::BindUi | Self::OpenUi | Self::PrinterHide | Self::PrinterClear => CommandKind::Ui,
+            Self::BindUi
+            | Self::OpenUi
+            | Self::MountUi
+            | Self::WithUiRole
+            | Self::PrinterHide
+            | Self::PrinterClear
+            | Self::WaitForReveal => CommandKind::Ui,
             Self::Variable | Self::GlobalVariable | Self::Assign => CommandKind::Variable,
-            Self::ProfileWrite | Self::StorageSuspend | Self::ActionCall => CommandKind::Action,
+            Self::ProfileWrite | Self::StorageSuspend => CommandKind::Storage,
+            Self::ActionCall => CommandKind::Action,
             Self::CastActor | Self::ModuleImport | Self::Function => CommandKind::Declaration,
             Self::RawCode => CommandKind::Raw,
         }
@@ -607,8 +859,9 @@ pub fn parse_command_list(source: &str) -> (Vec<CommandItem>, Option<String>) {
 
     let parse_error = match hiraku_script::parse_program(source) {
         Ok(program) => {
+            let mut handle_env: HandleTypeEnv = BTreeMap::new();
             for stmt in &program.statements {
-                collect_stmt(source, &line_idx, stmt, 0, &mut items);
+                collect_stmt(source, &line_idx, stmt, 0, &mut handle_env, &mut items);
             }
             None
         }
@@ -679,15 +932,18 @@ fn collect_comment_items(source: &str, line_idx: &LineIndex) -> Vec<CommandItem>
     out
 }
 
+type HandleTypeEnv = BTreeMap<String, String>;
+
 fn collect_stmt(
     source: &str,
     line_idx: &LineIndex,
     stmt: &Stmt,
     indent: usize,
+    handle_env: &mut HandleTypeEnv,
     out: &mut Vec<CommandItem>,
 ) {
     match stmt {
-        Stmt::Expr(expr) => collect_expr_stmt(source, line_idx, expr, indent, out),
+        Stmt::Expr(expr) => collect_expr_stmt(source, line_idx, expr, indent, handle_env, out),
         Stmt::LetDestructure {
             names,
             value,
@@ -714,6 +970,9 @@ fn collect_stmt(
             value,
             span,
         } => {
+            // Record inferred handle type (B1) for subsequent receiver calls (`room.*`, `t.*`, `hud.*`, `m.*`).
+            record_handle_binding(name, type_annotation.as_ref(), Some(value), handle_env);
+
             // 1. `let h = par { ... }` or `let h = seq { ... }` -> first-class AsyncBlock container!
             if !*mutable
                 && let Some((is_par, block, _awaited)) = try_extract_async_block(value)
@@ -739,8 +998,9 @@ fn collect_stmt(
                         handle_name: name.clone(),
                     },
                 });
+                let mut child_env = handle_env.clone();
                 for child in &block.statements {
-                    collect_stmt(source, line_idx, child, indent + 1, out);
+                    collect_stmt(source, line_idx, child, indent + 1, &mut child_env, out);
                 }
                 return;
             }
@@ -768,7 +1028,7 @@ fn collect_stmt(
                         modifiers,
                         ..
                     },
-                )) = try_parse_fluent_call(source, value)
+                )) = try_parse_fluent_call(source, value, handle_env)
             {
                 out.push(CommandItem {
                     id: 0,
@@ -846,8 +1106,9 @@ fn collect_stmt(
                 ..
             } = &value.kind
             {
+                let mut child_env = handle_env.clone();
                 for child in &block.statements {
-                    collect_stmt(source, line_idx, child, indent + 1, out);
+                    collect_stmt(source, line_idx, child, indent + 1, &mut child_env, out);
                 }
             }
         }
@@ -858,6 +1119,7 @@ fn collect_stmt(
             value,
             span,
         } => {
+            record_handle_binding(name, type_annotation.as_ref(), value.as_ref(), handle_env);
             let raw = slice(source, span.start..span.end);
             let ty_src = type_annotation
                 .as_ref()
@@ -901,6 +1163,9 @@ fn collect_stmt(
             value,
             span,
         } => {
+            if let ExprKind::Ident(target_name) = &target.kind {
+                record_handle_binding(target_name, None, Some(value), handle_env);
+            }
             let target_src = slice(source, target.span.start..target.span.end);
             let val_src = slice(source, value.span.start..value.span.end);
             let val_summary = collapse_single_line(&val_src);
@@ -924,7 +1189,18 @@ fn collect_stmt(
             else_block,
             span,
         } => {
-            collect_if_stmt(source, line_idx, condition, then_block, else_block.as_ref(), span.start..span.end, indent, false, out);
+            collect_if_stmt(
+                source,
+                line_idx,
+                condition,
+                then_block,
+                else_block.as_ref(),
+                span.start..span.end,
+                indent,
+                false,
+                handle_env,
+                out,
+            );
         }
         Stmt::While {
             condition,
@@ -945,8 +1221,9 @@ fn collect_stmt(
                     condition: cond_src,
                 },
             });
+            let mut child_env = handle_env.clone();
             for child in &body.statements {
-                collect_stmt(source, line_idx, child, indent + 1, out);
+                collect_stmt(source, line_idx, child, indent + 1, &mut child_env, out);
             }
         }
         Stmt::Break { span } => {
@@ -977,8 +1254,32 @@ fn collect_stmt(
                 },
             });
         }
+        Stmt::Return { value, span } => {
+            let raw = slice(source, span.start..span.end);
+            let summary = match value {
+                Some(expr) => {
+                    let v = slice(source, expr.span.start..expr.span.end);
+                    format!("Return {}", collapse_single_line(&v))
+                }
+                None => "Return".to_string(),
+            };
+            out.push(CommandItem {
+                id: 0,
+                indent,
+                kind: CommandKind::ControlFlow,
+                span: span.start..span.end,
+                line: line_idx.line_at(span.start),
+                summary,
+                raw_source: raw.clone(),
+                fields: CommandFields::Raw { code: raw },
+            });
+        }
         Stmt::Function {
-            name, body, span, ..
+            name,
+            parameters,
+            body,
+            span,
+            ..
         } => {
             out.push(CommandItem {
                 id: 0,
@@ -992,8 +1293,12 @@ fn collect_stmt(
                     code: slice(source, span.start..span.end),
                 },
             });
+            let mut fn_env = handle_env.clone();
+            for p in parameters {
+                record_handle_binding(&p.name, p.ty.as_ref(), None, &mut fn_env);
+            }
             for child in &body.statements {
-                collect_stmt(source, line_idx, child, indent + 1, out);
+                collect_stmt(source, line_idx, child, indent + 1, &mut fn_env, out);
             }
         }
         other => {
@@ -1024,6 +1329,7 @@ fn collect_if_stmt(
     span: Range<usize>,
     indent: usize,
     is_else_if: bool,
+    handle_env: &HandleTypeEnv,
     out: &mut Vec<CommandItem>,
 ) {
     let cond_src = slice(source, condition.span.start..condition.span.end);
@@ -1043,8 +1349,9 @@ fn collect_if_stmt(
             has_else: else_block.is_some(),
         },
     });
+    let mut then_env = handle_env.clone();
     for child in &then_block.statements {
-        collect_stmt(source, line_idx, child, indent + 1, out);
+        collect_stmt(source, line_idx, child, indent + 1, &mut then_env, out);
     }
     if let Some(else_blk) = else_block {
         if else_blk.statements.len() == 1
@@ -1064,6 +1371,7 @@ fn collect_if_stmt(
                 next_span.start..next_span.end,
                 indent,
                 true,
+                handle_env,
                 out,
             );
         } else {
@@ -1078,8 +1386,9 @@ fn collect_if_stmt(
                 raw_source: slice(source, else_span),
                 fields: CommandFields::Else,
             });
+            let mut else_env = handle_env.clone();
             for child in &else_blk.statements {
-                collect_stmt(source, line_idx, child, indent + 1, out);
+                collect_stmt(source, line_idx, child, indent + 1, &mut else_env, out);
             }
         }
     }
@@ -1090,24 +1399,62 @@ fn collect_expr_stmt(
     line_idx: &LineIndex,
     expr: &Expr,
     indent: usize,
+    handle_env: &HandleTypeEnv,
     out: &mut Vec<CommandItem>,
 ) {
     let span = expr.span.start..expr.span.end;
     let raw = slice(source, span.clone());
 
-    // 1. Dialogue: `"Speaker": "Text"` or standalone `"Narration"`
+    // 1. Dialogue: `"Speaker": "Text"`, `actor: "Text"`, `...: "Text"`, `actor.pose(...): "Text"`, or standalone `"Narration"`
     if let ExprKind::Binary {
         left,
         op: BinaryOp::Colon,
         right,
     } = &expr.kind
     {
-        let left_str = expr_as_string(left);
         let right_str = expr_as_string(right);
+        if matches!(left.kind, ExprKind::Ellipsis)
+            && let Some(t) = right_str.clone()
+        {
+            out.push(CommandItem {
+                id: 0,
+                indent,
+                kind: CommandKind::Dialogue,
+                span,
+                line: line_idx.line_at(expr.span.start),
+                summary: format!("...: {t}"),
+                raw_source: raw,
+                fields: CommandFields::Dialogue {
+                    mode: DialogueMode::Continue,
+                    speaker: String::new(),
+                    speaker_is_ident: false,
+                    text: t,
+                    reading: String::new(),
+                    language: String::new(),
+                    reading_summary: String::new(),
+                },
+            });
+            return;
+        }
+        let left_str = expr_as_string(left);
         let speaker_ident = expr_as_ident_path(left);
+        let actor_chain_src = (left_str.is_none() && speaker_ident.is_none())
+            .then(|| {
+                try_parse_fluent_call(source, left, handle_env).and_then(|(_, _, fields)| {
+                    if let CommandFields::FluentCall { builder_type, .. } = fields
+                        && builder_type.starts_with("Actor")
+                    {
+                        Some(slice(source, left.span.start..left.span.end))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .flatten();
         let speaker = left_str
             .clone()
             .or_else(|| speaker_ident.clone())
+            .or_else(|| actor_chain_src.clone())
             .unwrap_or_else(|| slice(source, left.span.start..left.span.end));
         let text = right_str
             .clone()
@@ -1117,16 +1464,33 @@ fn collect_expr_stmt(
         } else {
             format!("{speaker}: {text}")
         };
-        let fields = match (left_str, speaker_ident, right_str) {
-            (Some(s), _, Some(t)) => CommandFields::Dialogue {
+        let fields = match (left_str, speaker_ident, actor_chain_src, right_str) {
+            (Some(s), _, _, Some(t)) => CommandFields::Dialogue {
+                mode: DialogueMode::Speak,
                 speaker: s,
                 speaker_is_ident: false,
                 text: t,
+                reading: String::new(),
+                language: String::new(),
+                reading_summary: String::new(),
             },
-            (None, Some(ident), Some(t)) => CommandFields::Dialogue {
+            (None, Some(ident), _, Some(t)) => CommandFields::Dialogue {
+                mode: DialogueMode::Speak,
                 speaker: ident,
                 speaker_is_ident: true,
                 text: t,
+                reading: String::new(),
+                language: String::new(),
+                reading_summary: String::new(),
+            },
+            (None, None, Some(chain_src), Some(t)) => CommandFields::Dialogue {
+                mode: DialogueMode::ActorSpeak,
+                speaker: chain_src,
+                speaker_is_ident: true,
+                text: t,
+                reading: String::new(),
+                language: String::new(),
+                reading_summary: String::new(),
             },
             _ => CommandFields::Raw { code: raw.clone() },
         };
@@ -1153,9 +1517,13 @@ fn collect_expr_stmt(
             summary: value.clone(),
             raw_source: raw,
             fields: CommandFields::Dialogue {
+                mode: DialogueMode::Speak,
                 speaker: String::new(),
                 speaker_is_ident: false,
                 text: value.clone(),
+                reading: String::new(),
+                language: String::new(),
+                reading_summary: String::new(),
             },
         });
         return;
@@ -1190,8 +1558,9 @@ fn collect_expr_stmt(
             raw_source: raw,
             fields: CommandFields::Choice { prompt },
         });
+        let mut child_env = handle_env.clone();
         for child in &block.statements {
-            collect_stmt(source, line_idx, child, indent + 1, out);
+            collect_stmt(source, line_idx, child, indent + 1, &mut child_env, out);
         }
         return;
     }
@@ -1222,14 +1591,15 @@ fn collect_expr_stmt(
             },
         });
         if let Some(block) = opt_block {
+            let mut child_env = handle_env.clone();
             for child in &block.statements {
-                collect_stmt(source, line_idx, child, indent + 1, out);
+                collect_stmt(source, line_idx, child, indent + 1, &mut child_env, out);
             }
         }
         return;
     }
 
-    // 2b. Scoped container blocks (`story.withClickSkip() { ... }`, `story.withInput(...) { ... }`)
+    // 2b. Scoped container blocks (`story.withClickSkip() { ... }`, `story.withInput(...) { ... }`, `ui.withRole(...) { ... }`)
     if let ExprKind::Call {
         callee,
         arguments,
@@ -1238,7 +1608,7 @@ fn collect_expr_stmt(
     } = &expr.kind
         && matches!(
             callee_name(callee).as_str(),
-            "story.withClickSkip" | "story.withInput"
+            "story.withClickSkip" | "story.withInput" | "ui.withRole"
         )
     {
         let callee_str = callee_name(callee);
@@ -1247,17 +1617,28 @@ fn collect_expr_stmt(
             .map(|a| slice(source, a.value.span.start..a.value.span.end))
             .collect();
         let count = block.statements.len();
-        let summary = if callee_str == "story.withClickSkip" {
-            format!("Click-Skip Block ({count})")
+        let (kind, summary) = if callee_str == "story.withClickSkip" {
+            (CommandKind::ControlFlow, format!("Click-Skip Block ({count})"))
+        } else if callee_str == "ui.withRole" {
+            let summary = if args.len() >= 2 {
+                let role = args[0].trim().trim_start_matches('.');
+                format!("With UI Role · {role} → {} ({count})", args[1].trim())
+            } else {
+                format!("ui.withRole({}) ({count})", args.join(", "))
+            };
+            (CommandKind::Ui, summary)
         } else if args.is_empty() {
-            format!("{callee_str} ({count})")
+            (CommandKind::ControlFlow, format!("{callee_str} ({count})"))
         } else {
-            format!("{callee_str}({}) ({count})", args.join(", "))
+            (
+                CommandKind::ControlFlow,
+                format!("{callee_str}({}) ({count})", args.join(", ")),
+            )
         };
         out.push(CommandItem {
             id: 0,
             indent,
-            kind: CommandKind::ControlFlow,
+            kind,
             span,
             line: line_idx.line_at(expr.span.start),
             summary,
@@ -1267,8 +1648,9 @@ fn collect_expr_stmt(
                 args,
             },
         });
+        let mut child_env = handle_env.clone();
         for child in &block.statements {
-            collect_stmt(source, line_idx, child, indent + 1, out);
+            collect_stmt(source, line_idx, child, indent + 1, &mut child_env, out);
         }
         return;
     }
@@ -1277,6 +1659,110 @@ fn collect_expr_stmt(
     let chain = flatten_call_chain(expr);
     if let Some((root_name, root_args)) = chain.first() {
         match root_name.as_str() {
+            "narrate" => {
+                if chain.len() == 1
+                    && root_args.len() == 1
+                    && let Some(t) = expr_as_string(&root_args[0].value)
+                {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind: CommandKind::Dialogue,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary: t.clone(),
+                        raw_source: raw,
+                        fields: CommandFields::Dialogue {
+                            mode: DialogueMode::Narrate,
+                            speaker: String::new(),
+                            speaker_is_ident: false,
+                            text: t,
+                            reading: String::new(),
+                            language: String::new(),
+                            reading_summary: String::new(),
+                        },
+                    });
+                    return;
+                }
+                if let Some((_, summary, fields)) = try_parse_action_call(source, expr, None) {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind: CommandKind::Dialogue,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary,
+                        raw_source: raw,
+                        fields,
+                    });
+                    return;
+                }
+            }
+            "sayWithReading" | "sayLineWithReading" | "presentDialogueWithReading" => {
+                let mode = match root_name.as_str() {
+                    "sayLineWithReading" => DialogueMode::SayLineWithReading,
+                    "presentDialogueWithReading" => DialogueMode::PresentWithReading,
+                    _ => DialogueMode::SayWithReading,
+                };
+                if chain.len() == 1 && root_args.len() == 5 {
+                    let sp_str = expr_as_string(&root_args[0].value);
+                    let sp_ident = expr_as_ident_path(&root_args[0].value);
+                    let text_opt = expr_as_string(&root_args[1].value);
+                    let reading_opt = expr_as_string(&root_args[2].value);
+                    let lang_opt = expr_as_string(&root_args[3].value);
+                    let sum_opt = match &root_args[4].value.kind {
+                        ExprKind::Null => Some(String::new()),
+                        ExprKind::String { value, .. } => Some(value.clone()),
+                        _ => None,
+                    };
+                    if let (Some(text), Some(reading), Some(language), Some(reading_summary)) =
+                        (text_opt, reading_opt, lang_opt, sum_opt)
+                        && (sp_str.is_some() || sp_ident.is_some())
+                    {
+                        let (speaker, speaker_is_ident) = match sp_str {
+                            Some(s) => (s, false),
+                            None => (sp_ident.unwrap(), true),
+                        };
+                        let summary = if speaker.is_empty() {
+                            text.clone()
+                        } else {
+                            format!("{speaker}: {text}")
+                        };
+                        out.push(CommandItem {
+                            id: 0,
+                            indent,
+                            kind: CommandKind::Dialogue,
+                            span,
+                            line: line_idx.line_at(expr.span.start),
+                            summary,
+                            raw_source: raw,
+                            fields: CommandFields::Dialogue {
+                                mode,
+                                speaker,
+                                speaker_is_ident,
+                                text,
+                                reading,
+                                language,
+                                reading_summary,
+                            },
+                        });
+                        return;
+                    }
+                }
+                if let Some((_, summary, fields)) = try_parse_action_call(source, expr, None) {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind: CommandKind::Dialogue,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary,
+                        raw_source: raw,
+                        fields,
+                    });
+                    return;
+                }
+            }
             "say" | "sayLine" | "presentDialogue" => {
                 let speaker = root_args
                     .first()
@@ -1293,7 +1779,9 @@ fn collect_expr_stmt(
                 } else {
                     format!("{speaker}: {text}")
                 };
-                if let Some((_, fluent_summary, fields)) = try_parse_fluent_call(source, expr) {
+                if let Some((_, fluent_summary, fields)) =
+                    try_parse_fluent_call(source, expr, handle_env)
+                {
                     out.push(CommandItem {
                         id: 0,
                         indent,
@@ -1358,7 +1846,7 @@ fn collect_expr_stmt(
                 let has_advanced_chain = asset_opt.is_none() || !extra_chain.is_empty();
                 if has_advanced_chain
                     && let Some((kind, fluent_summary, fields)) =
-                        try_parse_fluent_call(source, expr)
+                        try_parse_fluent_call(source, expr, handle_env)
                 {
                     out.push(CommandItem {
                         id: 0,
@@ -1455,7 +1943,7 @@ fn collect_expr_stmt(
                     });
                 if has_advanced_chain
                     && let Some((kind, fluent_summary, fields)) =
-                        try_parse_fluent_call(source, expr)
+                        try_parse_fluent_call(source, expr, handle_env)
                 {
                     out.push(CommandItem {
                         id: 0,
@@ -1525,17 +2013,40 @@ fn collect_expr_stmt(
                 let duration = find_chain_arg_text(source, &chain, "time");
                 let awaited = has_zero_arg_chain(&chain, "await");
                 let is_voice = root_name == "voice";
+                let can_inline_looped = root_name == "bgm"
+                    || (root_name == "sfx" && !channel.is_empty());
+                let mut looped: Option<bool> = None;
+                let mut looped_invalid = false;
+                let mut looped_count = 0usize;
+                for (m, args) in chain.iter().skip(1) {
+                    if m == "looped" {
+                        looped_count += 1;
+                        if !can_inline_looped || looped_count > 1 {
+                            looped_invalid = true;
+                        } else if args.is_empty() {
+                            looped = Some(true);
+                        } else if args.len() == 1
+                            && let ExprKind::Bool(b) = args[0].value.kind
+                        {
+                            looped = Some(b);
+                        } else {
+                            looped_invalid = true;
+                        }
+                    }
+                }
                 let has_advanced_chain = track_opt.is_none()
                     || !channel_is_literal
+                    || looped_invalid
                     || chain.iter().skip(1).any(|(m, args)| {
                         !matches!(
                             (m.as_str(), args.len()),
                             ("channel", 1) | ("volume", 1) | ("await", 0)
                         ) && !(m == "time" && args.len() == 1 && !is_voice)
+                            && !(m == "looped" && args.len() <= 1 && can_inline_looped)
                     });
                 if has_advanced_chain
                     && let Some((kind, fluent_summary, fields)) =
-                        try_parse_fluent_call(source, expr)
+                        try_parse_fluent_call(source, expr, handle_env)
                 {
                     out.push(CommandItem {
                         id: 0,
@@ -1555,6 +2066,9 @@ fn collect_expr_stmt(
                 }
                 if !volume.is_empty() {
                     summary.push_str(&format!(" vol:{volume}"));
+                }
+                if let Some(lp) = looped {
+                    summary.push_str(if lp { " loop" } else { " once" });
                 }
                 if !duration.is_empty() {
                     summary.push_str(&format!(" time:{duration}"));
@@ -1576,6 +2090,7 @@ fn collect_expr_stmt(
                             channel,
                             volume,
                             duration,
+                            looped,
                             awaited,
                         }
                     },
@@ -1594,7 +2109,7 @@ fn collect_expr_stmt(
                     });
                 if has_advanced_chain
                     && let Some((kind, fluent_summary, fields)) =
-                        try_parse_fluent_call(source, expr)
+                        try_parse_fluent_call(source, expr, handle_env)
                 {
                     out.push(CommandItem {
                         id: 0,
@@ -1636,7 +2151,11 @@ fn collect_expr_stmt(
                     } else {
                         let (is_bgm, channel) = target.unwrap();
                         CommandFields::AudioStop {
-                            is_bgm,
+                            action: if is_bgm {
+                                AudioStopAction::StopBgm
+                            } else {
+                                AudioStopAction::StopNamed
+                            },
                             channel,
                             duration,
                             awaited,
@@ -1645,22 +2164,61 @@ fn collect_expr_stmt(
                 });
                 return;
             }
+            "audio.stopVoice" | "audio.pauseVoice" | "audio.resumeVoice" => {
+                if chain.len() == 1 && root_args.is_empty() {
+                    let (action, summary) = match root_name.as_str() {
+                        "audio.pauseVoice" => (AudioStopAction::PauseVoice, "pause voice"),
+                        "audio.resumeVoice" => (AudioStopAction::ResumeVoice, "resume voice"),
+                        _ => (AudioStopAction::StopVoice, "stop voice"),
+                    };
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind: CommandKind::Audio,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary: summary.to_string(),
+                        raw_source: raw,
+                        fields: CommandFields::AudioStop {
+                            action,
+                            channel: String::new(),
+                            duration: String::new(),
+                            awaited: false,
+                        },
+                    });
+                    return;
+                }
+            }
             name if name.starts_with("audio.") => {
-                if let Some((kind, summary, fields)) = try_parse_fluent_call(source, expr) {
-        out.push(CommandItem {
-            id: 0,
-            indent,
-            kind,
-            span,
-            line: line_idx.line_at(expr.span.start),
-            summary,
-            raw_source: raw,
-            fields,
-        });
-        return;
-    }
+                if let Some((kind, summary, fields)) = try_parse_fluent_call(source, expr, handle_env)
+                {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary,
+                        raw_source: raw,
+                        fields,
+                    });
+                    return;
+                }
+                if let Some((kind, summary, fields)) = try_parse_action_call(source, expr, None) {
+                    out.push(CommandItem {
+                        id: 0,
+                        indent,
+                        kind,
+                        span,
+                        line: line_idx.line_at(expr.span.start),
+                        summary,
+                        raw_source: raw,
+                        fields,
+                    });
+                    return;
+                }
 
-    let first_line = raw.lines().next().unwrap_or("").trim().to_string();
+                let first_line = raw.lines().next().unwrap_or("").trim().to_string();
                 out.push(CommandItem {
                     id: 0,
                     indent,
@@ -1757,7 +2315,11 @@ fn collect_expr_stmt(
                 return;
             }
             name if name.starts_with("ui.") || name.starts_with("printer.") => {
-                if let Some((kind, summary, fields)) = try_parse_action_call(source, expr, None) {
+                // B3: Try FluentCall BEFORE ActionCall so `printer.hide()` and `ui.mount(...)`
+                // expose `.keep()` / `.time(Duration)` modifiers in Inspector!
+                if let Some((kind, summary, fields)) =
+                    try_parse_fluent_call(source, expr, handle_env)
+                {
                     out.push(CommandItem {
                         id: 0,
                         indent,
@@ -1770,7 +2332,7 @@ fn collect_expr_stmt(
                     });
                     return;
                 }
-                if let Some((kind, summary, fields)) = try_parse_fluent_call(source, expr) {
+                if let Some((kind, summary, fields)) = try_parse_action_call(source, expr, None) {
                     out.push(CommandItem {
                         id: 0,
                         indent,
@@ -1833,29 +2395,41 @@ fn collect_expr_stmt(
                 handle_name: String::new(),
             },
         });
+        let mut child_env = handle_env.clone();
         for child in &block.statements {
-            collect_stmt(source, line_idx, child, indent + 1, out);
+            collect_stmt(source, line_idx, child, indent + 1, &mut child_env, out);
         }
         return;
     }
 
     // 2. Standalone deferred `handle.await()` / `handle.cancel()`
+    //    Keep `handle.await()` as `AwaitTask` so async task pairing & adjacent folding work for all handles.
+    //    For `handle.cancel()`, route typed schema handles (like `MovieOperation`) to `FluentCall` (B1),
+    //    while `par`/`seq` and untyped task handles stay `AwaitTask`.
     if let Some((handle, is_cancel)) = try_parse_await_task(expr) {
-        let verb = if is_cancel { "Cancel" } else { "Await" };
-        out.push(CommandItem {
-            id: 0,
-            indent,
-            kind: CommandKind::AwaitTask,
-            span,
-            line: line_idx.line_at(expr.span.start),
-            summary: format!("{verb} {handle}"),
-            raw_source: raw,
-            fields: CommandFields::AwaitTask { handle, is_cancel },
-        });
-        return;
+        let route_cancel_to_fluent = is_cancel
+            && handle_env.get(&handle).is_some_and(|ty| {
+                story_fluent_schema()
+                    .builder(ty)
+                    .is_some_and(|b| b.methods.iter().any(|m| m.name == "cancel"))
+            });
+        if !route_cancel_to_fluent {
+            let verb = if is_cancel { "Cancel" } else { "Await" };
+            out.push(CommandItem {
+                id: 0,
+                indent,
+                kind: CommandKind::AwaitTask,
+                span,
+                line: line_idx.line_at(expr.span.start),
+                summary: format!("{verb} {handle}"),
+                raw_source: raw,
+                fields: CommandFields::AwaitTask { handle, is_cancel },
+            });
+            return;
+        }
     }
 
-    if let Some((kind, summary, fields)) = try_parse_fluent_call(source, expr) {
+    if let Some((kind, summary, fields)) = try_parse_fluent_call(source, expr, handle_env) {
         out.push(CommandItem {
             id: 0,
             indent,
@@ -1869,7 +2443,7 @@ fn collect_expr_stmt(
         return;
     }
 
-    // 3. General builtin or user-defined function calls (`profile.write(...)`, `beginAdvUi()`, `@mod.fn(...)`)
+    // 3. General builtin or user-defined function calls (`profile.write(...)`, `storage.save(...)`, `beginAdvUi()`, `@mod.fn(...)`)
     if let Some((kind, summary, fields)) = try_parse_action_call(source, expr, None) {
         out.push(CommandItem {
             id: 0,
@@ -1911,8 +2485,9 @@ fn collect_expr_stmt(
         ..
     } = &expr.kind
     {
+        let mut child_env = handle_env.clone();
         for child in &block.statements {
-            collect_stmt(source, line_idx, child, indent + 1, out);
+            collect_stmt(source, line_idx, child, indent + 1, &mut child_env, out);
         }
     }
 }
@@ -1934,18 +2509,53 @@ pub fn render_command_replacement(
             format!("// {clean}")
         }
         CommandFields::Dialogue {
+            mode,
             speaker,
             speaker_is_ident,
             text,
+            reading,
+            language,
+            reading_summary,
         } => {
             let esc_text = escape_hks_string(text);
-            if speaker.trim().is_empty() {
-                format!("\"{esc_text}\"")
-            } else if *speaker_is_ident {
-                format!("{}: \"{esc_text}\"", speaker.trim())
-            } else {
-                let esc_speaker = escape_hks_string(speaker.trim());
-                format!("\"{esc_speaker}\": \"{esc_text}\"")
+            match mode {
+                DialogueMode::Speak => {
+                    if speaker.trim().is_empty() {
+                        format!("\"{esc_text}\"")
+                    } else if *speaker_is_ident {
+                        format!("{}: \"{esc_text}\"", speaker.trim())
+                    } else {
+                        let esc_speaker = escape_hks_string(speaker.trim());
+                        format!("\"{esc_speaker}\": \"{esc_text}\"")
+                    }
+                }
+                DialogueMode::Continue => format!("...: \"{esc_text}\""),
+                DialogueMode::Narrate => format!("narrate(\"{esc_text}\")"),
+                DialogueMode::ActorSpeak => format!("{}: \"{esc_text}\"", speaker.trim()),
+                DialogueMode::SayWithReading
+                | DialogueMode::SayLineWithReading
+                | DialogueMode::PresentWithReading => {
+                    let fn_name = match mode {
+                        DialogueMode::SayLineWithReading => "sayLineWithReading",
+                        DialogueMode::PresentWithReading => "presentDialogueWithReading",
+                        _ => "sayWithReading",
+                    };
+                    let sp_arg = if *speaker_is_ident && !speaker.trim().is_empty() {
+                        speaker.trim().to_string()
+                    } else {
+                        format!("\"{}\"", escape_hks_string(speaker.trim()))
+                    };
+                    let esc_reading = escape_hks_string(reading);
+                    let esc_lang = escape_hks_string(language.trim());
+                    let sum_arg = if reading_summary.trim().is_empty()
+                        || reading_summary.trim() == "null"
+                    {
+                        "null".to_string()
+                    } else {
+                        format!("\"{}\"", escape_hks_string(reading_summary))
+                    };
+                    format!("{fn_name}({sp_arg}, \"{esc_text}\", \"{esc_reading}\", \"{esc_lang}\", {sum_arg})")
+                }
             }
         }
         CommandFields::Background {
@@ -2030,6 +2640,7 @@ pub fn render_command_replacement(
             channel,
             volume,
             duration,
+            looped,
             awaited,
         } => {
             let fn_name = match kind.trim() {
@@ -2044,6 +2655,13 @@ pub fn render_command_replacement(
                     escape_hks_string(channel.trim())
                 ));
             }
+            if fn_name == "bgm" || (fn_name == "sfx" && !channel.trim().is_empty()) {
+                match looped {
+                    Some(true) => s.push_str(".looped()"),
+                    Some(false) => s.push_str(".looped(false)"),
+                    None => {}
+                }
+            }
             if !volume.trim().is_empty() {
                 s.push_str(&format!(".volume({})", volume.trim()));
             }
@@ -2056,24 +2674,32 @@ pub fn render_command_replacement(
             s
         }
         CommandFields::AudioStop {
-            is_bgm,
+            action,
             channel,
             duration,
             awaited,
-        } => {
-            let mut s = if *is_bgm {
-                "audio.stop(.bgm)".to_string()
-            } else {
-                format!("audio.stop(.named(\"{}\"))", escape_hks_string(channel.trim()))
-            };
-            if !duration.trim().is_empty() {
-                s.push_str(&format!(".time({})", duration.trim()));
+        } => match action {
+            AudioStopAction::StopVoice => "audio.stopVoice()".to_string(),
+            AudioStopAction::PauseVoice => "audio.pauseVoice()".to_string(),
+            AudioStopAction::ResumeVoice => "audio.resumeVoice()".to_string(),
+            AudioStopAction::StopBgm | AudioStopAction::StopNamed => {
+                let mut s = if *action == AudioStopAction::StopBgm {
+                    "audio.stop(.bgm)".to_string()
+                } else {
+                    format!(
+                        "audio.stop(.named(\"{}\"))",
+                        escape_hks_string(channel.trim())
+                    )
+                };
+                if !duration.trim().is_empty() {
+                    s.push_str(&format!(".time({})", duration.trim()));
+                }
+                if *awaited {
+                    s.push_str(".await()");
+                }
+                s
             }
-            if *awaited {
-                s.push_str(".await()");
-            }
-            s
-        }
+        },
         CommandFields::Choice { prompt } => {
             let old = &source[item.span.clone()];
             let body = find_top_level_open_brace(old)
@@ -2359,6 +2985,7 @@ pub fn promote_to_fluent_call(fields: &CommandFields) -> Option<CommandFields> {
             channel,
             volume,
             duration,
+            looped,
             awaited,
         } => {
             let fn_name = match kind.trim() {
@@ -2373,6 +3000,13 @@ pub fn promote_to_fluent_call(fields: &CommandFields) -> Option<CommandFields> {
                     escape_hks_string(channel.trim())
                 ));
             }
+            if fn_name == "bgm" || (fn_name == "sfx" && !channel.trim().is_empty()) {
+                match looped {
+                    Some(true) => s.push_str(".looped()"),
+                    Some(false) => s.push_str(".looped(false)"),
+                    None => {}
+                }
+            }
             if !volume.trim().is_empty() {
                 s.push_str(&format!(".volume({})", volume.trim()));
             }
@@ -2385,27 +3019,32 @@ pub fn promote_to_fluent_call(fields: &CommandFields) -> Option<CommandFields> {
             s
         }
         CommandFields::AudioStop {
-            is_bgm,
+            action,
             channel,
             duration,
             awaited,
-        } => {
-            let mut s = if *is_bgm {
-                "audio.stop(.bgm)".to_string()
-            } else {
-                format!(
-                    "audio.stop(.named(\"{}\"))",
-                    escape_hks_string(channel.trim())
-                )
-            };
-            if !duration.trim().is_empty() {
-                s.push_str(&format!(".time({})", duration.trim()));
+        } => match action {
+            AudioStopAction::StopBgm | AudioStopAction::StopNamed => {
+                let mut s = if *action == AudioStopAction::StopBgm {
+                    "audio.stop(.bgm)".to_string()
+                } else {
+                    format!(
+                        "audio.stop(.named(\"{}\"))",
+                        escape_hks_string(channel.trim())
+                    )
+                };
+                if !duration.trim().is_empty() {
+                    s.push_str(&format!(".time({})", duration.trim()));
+                }
+                if *awaited {
+                    s.push_str(".await()");
+                }
+                s
             }
-            if *awaited {
-                s.push_str(".await()");
-            }
-            s
-        }
+            AudioStopAction::StopVoice
+            | AudioStopAction::PauseVoice
+            | AudioStopAction::ResumeVoice => return None,
+        },
         CommandFields::Wait {
             duration,
             unscaled,
@@ -2434,7 +3073,8 @@ pub fn promote_to_fluent_call(fields: &CommandFields) -> Option<CommandFields> {
     let Stmt::Expr(expr) = program.statements.first()? else {
         return None;
     };
-    try_parse_fluent_call(&synthesized, expr).map(|(_, _, fluent)| fluent)
+    let empty_env = HandleTypeEnv::new();
+    try_parse_fluent_call(&synthesized, expr, &empty_env).map(|(_, _, fluent)| fluent)
 }
 
 /// Inserts a new command snippet right after `after_item` (or at the end of the file).
@@ -2974,9 +3614,517 @@ fn expr_as_ident_path(expr: &Expr) -> Option<String> {
     }
 }
 
-fn params_arity_range(params: &[hiraku_engine::authoring::FluentParamSchema]) -> (usize, usize) {
+fn params_arity_range(params: &[FluentParamSchema]) -> (usize, usize) {
     let min = params.iter().filter(|p| !p.optional).count();
     (min, params.len())
+}
+
+/// Builds default argument expressions for a fluent method call (B6: respects `nullable`).
+///
+/// - Required non-nullable params (`!optional && !nullable`) use `default_for_kind(&param.kind)`.
+/// - Required nullable params (`!optional && nullable`, e.g. `Actor.clip(String?)`,
+///   `Actor.focus(Bool?)`) emit `"null"` instead of being omitted.
+/// - Single optional nullable string params (e.g. `ActorBuilder.clip(Option<String>)`) also emit
+///   `"null"` so the slot is immediately editable, while optional boolean flags like `.looped()`
+///   stay 0-arg.
+pub fn default_fluent_method_args_with(
+    ms: &FluentMethodSchema,
+    mut default_for_kind: impl FnMut(&FluentParamKind) -> String,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in &ms.params {
+        if !p.optional {
+            if p.nullable {
+                out.push("null".to_string());
+            } else {
+                out.push(default_for_kind(&p.kind));
+            }
+        } else if p.nullable
+            && ms.params.len() == 1
+            && matches!(p.kind, FluentParamKind::String { .. })
+        {
+            out.push("null".to_string());
+        }
+    }
+    out
+}
+
+/// Returns related fluent command alternatives `(callee_or_method, label)` for rendering a
+/// family Mode Switcher bar in the Inspector.
+pub fn fluent_family_alternatives(
+    root_callee: &str,
+    receiver_is_var: bool,
+    builder_type: &str,
+) -> &'static [(&'static str, &'static str)] {
+    if receiver_is_var {
+        return match builder_type {
+            "Stage" => &[
+                ("camera", "Camera"),
+                ("shakeCamera", "Shake Cam"),
+                ("play", "Play Anim"),
+                ("showView", "Show View"),
+                ("hideView", "Hide View"),
+                ("clipView", "Clip View"),
+                ("place", "Place Actor"),
+                ("setLightColor", "Light Color"),
+                ("resetLightColor", "Reset Light"),
+                ("setEffect", "Effect"),
+                ("close", "Close"),
+            ],
+            "Countdown" => &[
+                ("reset", "Reset"),
+                ("pause", "Pause"),
+                ("resume", "Resume"),
+                ("named", "Name"),
+                ("onExpire", "On Expire"),
+                ("dispose", "Dispose"),
+            ],
+            _ => &[],
+        };
+    }
+    match root_callee {
+        "bg" | "cg" => &[("bg", "Background"), ("cg", "CG")],
+        "scene.picture"
+        | "scene.transformPicture"
+        | "scene.movePicture"
+        | "scene.hidePicture"
+        | "scene.tintPicture"
+        | "scene.blurPicture"
+        | "scene.noisePicture"
+        | "scene.pivotPicture"
+        | "scene.oscillatePicture"
+        | "scene.startPictureJitter"
+        | "scene.stopPictureMotion"
+        | "scene.animatePictureX"
+        | "scene.waitPictureReady"
+        | "scene.clearPictures" => &[
+            ("scene.picture", "Show"),
+            ("scene.transformPicture", "Transform"),
+            ("scene.hidePicture", "Hide"),
+            ("scene.tintPicture", "Tint"),
+            ("scene.blurPicture", "Blur"),
+            ("scene.noisePicture", "Noise"),
+            ("scene.oscillatePicture", "Oscillate"),
+            ("scene.clearPictures", "Clear All"),
+        ],
+        "scene.clipRect" | "scene.clipPicture" | "scene.removeClip" => &[
+            ("scene.clipRect", "Define Rect"),
+            ("scene.clipPicture", "Apply Clip"),
+            ("scene.removeClip", "Remove Clip"),
+        ],
+        "scene.curtain"
+        | "scene.shake"
+        | "scene.captureComposition"
+        | "scene.revealComposition"
+        | "scene.postProcess"
+        | "scene.postProcessPicture" => &[
+            ("scene.curtain", "Curtain"),
+            ("scene.shake", "Shake"),
+            ("scene.captureComposition", "Capture"),
+            ("scene.revealComposition", "Reveal"),
+            ("scene.postProcess", "Post-Process"),
+            ("scene.postProcessPicture", "Pic Post-FX"),
+        ],
+        "movie" | "movie.stop" | "scene.video" => &[
+            ("movie", "Play Movie"),
+            ("movie.stop", "Stop Movie"),
+            ("scene.video", "Video Picture"),
+        ],
+        _ => &[],
+    }
+}
+
+/// Parses an `audio.volume` union target expression (`.bgm`, `.named("ch")`, or `"ch"`).
+pub fn parse_audio_volume_target(expr_src: &str) -> Option<AudioVolumeTarget> {
+    let trimmed = expr_src.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let wrapper = format!("let _v = {trimmed}\n");
+    let program = hiraku_script::parse_program(&wrapper).ok()?;
+    let Stmt::Let { value, .. } = program.statements.first()? else {
+        return None;
+    };
+    if let Some((is_bgm, ch)) = parse_audio_stop_target(value) {
+        return Some(if is_bgm {
+            AudioVolumeTarget::Bgm
+        } else {
+            AudioVolumeTarget::Named(ch)
+        });
+    }
+    expr_as_string(value).map(AudioVolumeTarget::ChannelString)
+}
+
+/// Formats an [`AudioVolumeTarget`] back into clean `.hks` syntax.
+pub fn format_audio_volume_target(target: &AudioVolumeTarget) -> String {
+    match target {
+        AudioVolumeTarget::Bgm => ".bgm".to_string(),
+        AudioVolumeTarget::Named(ch) => format!(".named(\"{}\")", escape_hks_string(ch.trim())),
+        AudioVolumeTarget::ChannelString(ch) => format!("\"{}\"", escape_hks_string(ch.trim())),
+    }
+}
+
+/// Parses an `InputPatch` record literal (`.{ enabled: false, fastForward: false, auto: false, permissions: .{ ... } }`).
+pub fn parse_input_patch_expr(expr_src: &str) -> Option<InputPatchModel> {
+    let trimmed = expr_src.trim();
+    if trimmed.is_empty() {
+        return Some(InputPatchModel::default());
+    }
+    let wrapper = format!("let _v = {trimmed}\n");
+    let program = hiraku_script::parse_program(&wrapper).ok()?;
+    let Stmt::Let { value, .. } = program.statements.first()? else {
+        return None;
+    };
+    let fields = match &value.kind {
+        ExprKind::StructLiteral(fields) | ExprKind::TypedStructLiteral { fields, .. } => fields,
+        _ => return None,
+    };
+    let mut patch = InputPatchModel::default();
+    for f in fields {
+        match f.name.as_str() {
+            "enabled" => {
+                let ExprKind::Bool(b) = f.value.kind else {
+                    return None;
+                };
+                patch.enabled = Some(b);
+            }
+            "fastForward" => {
+                let ExprKind::Bool(b) = f.value.kind else {
+                    return None;
+                };
+                patch.fast_forward = Some(b);
+            }
+            "auto" => {
+                let ExprKind::Bool(b) = f.value.kind else {
+                    return None;
+                };
+                patch.auto = Some(b);
+            }
+            "permissions" => {
+                let p_fields = match &f.value.kind {
+                    ExprKind::StructLiteral(pf) | ExprKind::TypedStructLiteral { fields: pf, .. } => {
+                        pf
+                    }
+                    _ => return None,
+                };
+                let mut perms = InputPermissionsModel::default();
+                for pf in p_fields {
+                    if pf.name == "actions" {
+                        perms.actions = Some(slice(&wrapper, pf.value.span.start..pf.value.span.end));
+                        continue;
+                    }
+                    let ExprKind::Bool(b) = pf.value.kind else {
+                        return None;
+                    };
+                    match pf.name.as_str() {
+                        "advance" => perms.advance = Some(b),
+                        "pause" => perms.pause = Some(b),
+                        "fastForward" => perms.fast_forward = Some(b),
+                        "skipMovie" => perms.skip_movie = Some(b),
+                        "auto" => perms.auto = Some(b),
+                        "visibility" => perms.visibility = Some(b),
+                        "history" => perms.history = Some(b),
+                        "rollback" => perms.rollback = Some(b),
+                        _ => return None,
+                    }
+                }
+                patch.permissions = Some(perms);
+            }
+            _ => return None,
+        }
+    }
+    Some(patch)
+}
+
+/// Serializes an [`InputPatchModel`] into canonical `.hks` record literal syntax.
+pub fn format_input_patch_expr(patch: &InputPatchModel) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(v) = patch.enabled {
+        parts.push(format!("enabled: {v}"));
+    }
+    if let Some(v) = patch.fast_forward {
+        parts.push(format!("fastForward: {v}"));
+    }
+    if let Some(v) = patch.auto {
+        parts.push(format!("auto: {v}"));
+    }
+    if let Some(perms) = &patch.permissions
+        && !perms.is_empty()
+    {
+        let mut p_parts: Vec<String> = Vec::new();
+        for (k, opt) in [
+            ("advance", perms.advance),
+            ("pause", perms.pause),
+            ("fastForward", perms.fast_forward),
+            ("skipMovie", perms.skip_movie),
+            ("auto", perms.auto),
+            ("visibility", perms.visibility),
+            ("history", perms.history),
+            ("rollback", perms.rollback),
+        ] {
+            if let Some(b) = opt {
+                p_parts.push(format!("{k}: {b}"));
+            }
+        }
+        if let Some(actions) = perms.actions.as_deref()
+            && !actions.trim().is_empty()
+        {
+            p_parts.push(format!("actions: {}", actions.trim()));
+        }
+        if !p_parts.is_empty() {
+            parts.push(format!("permissions: .{{ {} }}", p_parts.join(", ")));
+        }
+    }
+    if parts.is_empty() {
+        ".{}".to_string()
+    } else {
+        format!(".{{ {} }}", parts.join(", "))
+    }
+}
+
+/// Collects all tracked handle variable bindings (`Actor`, `Stage`, `Countdown`, `MountedUi`,
+/// `MovieOperation`, etc.) declared in `source` with their inferred type and 1-based line number.
+pub fn collect_script_handles(source: &str) -> Vec<ScriptHandleBinding> {
+    let Ok(program) = hiraku_script::parse_program(source) else {
+        return Vec::new();
+    };
+    let line_idx = LineIndex::new(source);
+    let mut env = HandleTypeEnv::new();
+    let mut out = Vec::new();
+    collect_handles_in_stmts(&program.statements, &line_idx, &mut env, &mut out);
+    out
+}
+
+/// Returns unique tracked handle variable names matching `type_name` (optionally restricted to
+/// bindings declared before `before_line`) for populating Inspector `Handle` dropdowns.
+pub fn script_handles_for_type(
+    source: &str,
+    type_name: &str,
+    before_line: Option<usize>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for binding in collect_script_handles(source) {
+        if binding.type_name == type_name
+            && before_line.is_none_or(|limit| binding.line <= limit)
+            && !out.contains(&binding.name)
+        {
+            out.push(binding.name);
+        }
+    }
+    out
+}
+
+fn collect_handles_in_stmts(
+    stmts: &[Stmt],
+    line_idx: &LineIndex,
+    env: &mut HandleTypeEnv,
+    out: &mut Vec<ScriptHandleBinding>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let {
+                name,
+                type_annotation,
+                value,
+                span,
+                ..
+            } => {
+                if let Some(ty) =
+                    record_handle_binding(name, type_annotation.as_ref(), Some(value), env)
+                {
+                    out.push(ScriptHandleBinding {
+                        name: name.clone(),
+                        type_name: ty,
+                        line: line_idx.line_at(span.start),
+                    });
+                }
+                if let ExprKind::Call {
+                    trailing_block: Some(block),
+                    ..
+                } = &value.kind
+                {
+                    let mut sub = env.clone();
+                    collect_handles_in_stmts(&block.statements, line_idx, &mut sub, out);
+                }
+            }
+            Stmt::Global {
+                name,
+                type_annotation,
+                value,
+                span,
+                ..
+            } => {
+                if let Some(ty) =
+                    record_handle_binding(name, type_annotation.as_ref(), value.as_ref(), env)
+                {
+                    out.push(ScriptHandleBinding {
+                        name: name.clone(),
+                        type_name: ty,
+                        line: line_idx.line_at(span.start),
+                    });
+                }
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                let mut t_env = env.clone();
+                collect_handles_in_stmts(&then_block.statements, line_idx, &mut t_env, out);
+                if let Some(eb) = else_block {
+                    let mut e_env = env.clone();
+                    collect_handles_in_stmts(&eb.statements, line_idx, &mut e_env, out);
+                }
+            }
+            Stmt::While { body, .. } => {
+                let mut w_env = env.clone();
+                collect_handles_in_stmts(&body.statements, line_idx, &mut w_env, out);
+            }
+            Stmt::Function {
+                parameters,
+                body,
+                span,
+                ..
+            } => {
+                let mut f_env = env.clone();
+                for p in parameters {
+                    if let Some(ty) = record_handle_binding(&p.name, p.ty.as_ref(), None, &mut f_env)
+                    {
+                        out.push(ScriptHandleBinding {
+                            name: p.name.clone(),
+                            type_name: ty,
+                            line: line_idx.line_at(span.start),
+                        });
+                    }
+                }
+                collect_handles_in_stmts(&body.statements, line_idx, &mut f_env, out);
+            }
+            Stmt::Expr(expr) => {
+                if let ExprKind::Call {
+                    trailing_block: Some(block),
+                    ..
+                } = &expr.kind
+                {
+                    let mut sub = env.clone();
+                    collect_handles_in_stmts(&block.statements, line_idx, &mut sub, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_known_handle_type(ty: &str, schema: &FluentApiSchema) -> bool {
+    !matches!(
+        ty,
+        "" | "Unit" | "Never" | "Bool" | "Int" | "UInt" | "Float" | "Percent" | "Duration" | "String" | "TextTemplate" | "Any"
+    ) && (schema.builder(ty).is_some()
+        || matches!(
+            ty,
+            "Actor"
+                | "Stage"
+                | "Countdown"
+                | "MountedUi"
+                | "MovieOperation"
+                | "MovieStopOperation"
+                | "StageLoadOperation"
+                | "UiUnmountOperation"
+                | "PrinterHideOperation"
+                | "PrinterRevealOperation"
+        ))
+}
+
+fn record_handle_binding(
+    name: &str,
+    type_annotation: Option<&hiraku_script::ast::TypeExpr>,
+    value: Option<&Expr>,
+    env: &mut HandleTypeEnv,
+) -> Option<String> {
+    let schema = story_fluent_schema();
+    if let Some(ty_expr) = type_annotation
+        && let TypeExprKind::Named(ty_name) = &ty_expr.kind
+        && is_known_handle_type(ty_name, schema)
+    {
+        env.insert(name.to_string(), ty_name.clone());
+        return Some(ty_name.clone());
+    }
+    if let Some(val) = value
+        && let Some(inferred) = infer_expr_handle_type(val, env, schema)
+    {
+        env.insert(name.to_string(), inferred.clone());
+        return Some(inferred);
+    }
+    None
+}
+
+/// Infers the runtime handle type produced by `expr` (after statement auto-commit) using
+/// `FluentApiSchema` + already-tracked bindings in `env`.
+fn infer_expr_handle_type(
+    expr: &Expr,
+    env: &HandleTypeEnv,
+    schema: &FluentApiSchema,
+) -> Option<String> {
+    if let ExprKind::Ident(var) = &expr.kind {
+        return env.get(var).cloned();
+    }
+
+    let mut rev_methods: Vec<String> = Vec::new();
+    let mut cur = expr;
+    let mut current_type: Option<String> = None;
+
+    loop {
+        let ExprKind::Call {
+            callee,
+            trailing_block,
+            ..
+        } = &cur.kind
+        else {
+            break;
+        };
+        if trailing_block.is_some() {
+            return None;
+        }
+        let callee_str = callee_name(callee);
+        if !callee_str.is_empty()
+            && let Some(ctor) = schema.constructor(&callee_str)
+            && !matches!(ctor.builder_type.as_str(), "Unit" | "Never")
+        {
+            current_type = Some(ctor.builder_type.clone());
+            break;
+        }
+        if let ExprKind::Member { object, name } = &callee.kind {
+            rev_methods.push(name.clone());
+            cur = object;
+        } else {
+            return None;
+        }
+    }
+
+    if current_type.is_none()
+        && let ExprKind::Ident(var_name) = &cur.kind
+        && let Some(ty) = env.get(var_name)
+    {
+        current_type = Some(ty.clone());
+    }
+
+    let mut ty = current_type?;
+    for method_name in rev_methods.into_iter().rev() {
+        let builder = schema.builder(&ty)?;
+        let method = builder.methods.iter().find(|m| m.name == method_name)?;
+        ty = method.return_type.clone();
+    }
+
+    // Builders with `is_statement_commit` (e.g. `CountdownBuilder -> Countdown`,
+    // `UiMountBuilder -> MountedUi`, `MovieBuilder -> MovieOperation`,
+    // `StageLoadBuilder -> StageLoadOperation`) auto-commit when bound in `let x = ...`.
+    if let Some(builder) = schema.builder(&ty)
+        && let Some(commit_method) = builder.methods.iter().find(|m| m.is_statement_commit)
+        && !matches!(commit_method.return_type.as_str(), "Unit" | "Never")
+    {
+        ty = commit_method.return_type.clone();
+    }
+
+    is_known_handle_type(&ty, schema).then_some(ty)
 }
 
 fn command_kind_for_fluent(builder_type: &str, root_callee: &str) -> CommandKind {
@@ -2985,22 +4133,39 @@ fn command_kind_for_fluent(builder_type: &str, root_callee: &str) -> CommandKind
         || root_callee == "scene.hideCharacters"
     {
         CommandKind::Character
-    } else if builder_type.starts_with("Picture")
-        || builder_type.starts_with("Curtain")
-        || builder_type.starts_with("Camera")
-        || builder_type.starts_with("Composition")
-        || builder_type.starts_with("Scene")
-        || builder_type.starts_with("Fade")
-        || builder_type.starts_with("Stage")
-        || builder_type.starts_with("Movie")
-        || root_callee.starts_with("scene.")
-        || root_callee == "camera"
-        || root_callee == "cg"
-        || root_callee == "bg"
+    } else if root_callee == "bg" || root_callee == "cg" {
+        CommandKind::Background
+    } else if builder_type.starts_with("Movie")
         || root_callee == "movie"
         || root_callee.starts_with("movie.")
+        || root_callee == "scene.video"
     {
-        CommandKind::Background
+        CommandKind::Movie
+    } else if builder_type.starts_with("Stage") || root_callee.starts_with("stage.") {
+        CommandKind::Stage
+    } else if builder_type.starts_with("Camera") || root_callee == "camera" {
+        CommandKind::Camera
+    } else if builder_type.starts_with("Curtain")
+        || builder_type.starts_with("Composition")
+        || builder_type.starts_with("PostProcess")
+        || matches!(
+            root_callee,
+            "scene.curtain"
+                | "scene.shake"
+                | "scene.startShake"
+                | "scene.stopShake"
+                | "scene.captureComposition"
+                | "scene.revealComposition"
+                | "scene.postProcess"
+                | "scene.postProcessPicture"
+        )
+    {
+        CommandKind::Effect
+    } else if builder_type.starts_with("Picture")
+        || builder_type.starts_with("SceneClip")
+        || root_callee.starts_with("scene.")
+    {
+        CommandKind::Picture
     } else if builder_type.starts_with("Music")
         || builder_type.starts_with("Sfx")
         || builder_type.starts_with("NamedSfx")
@@ -3013,17 +4178,43 @@ fn command_kind_for_fluent(builder_type: &str, root_callee: &str) -> CommandKind
     } else if builder_type.starts_with("Delay")
         || builder_type.starts_with("Countdown")
         || root_callee == "delay"
+        || root_callee.starts_with("clock.")
     {
         CommandKind::Wait
     } else if builder_type.starts_with("Printer")
         || builder_type.starts_with("Ui")
+        || builder_type == "MountedUi"
         || root_callee.starts_with("ui.")
         || root_callee.starts_with("printer.")
     {
         CommandKind::Ui
+    } else if builder_type.starts_with("Scene") || builder_type.starts_with("Fade") {
+        CommandKind::Effect
     } else {
-        CommandKind::Raw
+        CommandKind::Action
     }
+}
+
+fn validate_fluent_chain(
+    schema: &FluentApiSchema,
+    initial_builder: &str,
+    modifiers: &[FluentModifierCall],
+) -> bool {
+    let mut current_builder = initial_builder;
+    for m in modifiers {
+        let Some(builder) = schema.builder(current_builder) else {
+            return false;
+        };
+        let Some(method) = builder.methods.iter().find(|entry| entry.name == m.method) else {
+            return false;
+        };
+        let (min_m, max_m) = params_arity_range(&method.params);
+        if m.args.len() < min_m || m.args.len() > max_m {
+            return false;
+        }
+        current_builder = method.return_type.as_str();
+    }
+    true
 }
 
 fn format_fluent_summary(
@@ -3056,6 +4247,7 @@ fn format_fluent_summary(
 fn try_parse_fluent_call(
     source: &str,
     expr: &Expr,
+    handle_env: &HandleTypeEnv,
 ) -> Option<(CommandKind, String, CommandFields)> {
     let schema = story_fluent_schema();
     let mut rev_modifiers: Vec<FluentModifierCall> = Vec::new();
@@ -3075,8 +4267,13 @@ fn try_parse_fluent_call(
             return None;
         }
         let callee_str = callee_name(callee);
-        if !callee_str.is_empty() && schema.constructor(&callee_str).is_some() {
-            let ctor = schema.constructor(&callee_str)?;
+        if !callee_str.is_empty()
+            && let Some(ctor) = schema.constructor(&callee_str)
+        {
+            // B2 safety guard: non-builder Unit/Never namespace calls belong in ActionCall, never FluentCall.
+            if matches!(ctor.builder_type.as_str(), "Unit" | "Never") {
+                return None;
+            }
             let (min_args, max_args) = params_arity_range(&ctor.params);
             if arguments.len() < min_args || arguments.len() > max_args {
                 return None;
@@ -3087,15 +4284,8 @@ fn try_parse_fluent_call(
                 .collect();
             let modifiers: Vec<FluentModifierCall> = rev_modifiers.into_iter().rev().collect();
 
-            let mut current_builder = ctor.builder_type.as_str();
-            for m in &modifiers {
-                let builder = schema.builder(current_builder)?;
-                let method = builder.methods.iter().find(|entry| entry.name == m.method)?;
-                let (min_m, max_m) = params_arity_range(&method.params);
-                if m.args.len() < min_m || m.args.len() > max_m {
-                    return None;
-                }
-                current_builder = method.return_type.as_str();
+            if !validate_fluent_chain(schema, &ctor.builder_type, &modifiers) {
+                return None;
             }
 
             let kind = command_kind_for_fluent(&ctor.builder_type, &callee_str);
@@ -3139,6 +4329,12 @@ fn try_parse_fluent_call(
                 | "ui"
                 | "storage"
                 | "stage"
+                | "clock"
+                | "movie"
+                | "printer"
+                | "profile"
+                | "playback"
+                | "display"
                 | "intrinsics"
                 | "dialogue"
                 | "physics"
@@ -3146,17 +4342,28 @@ fn try_parse_fluent_call(
         )
     {
         let modifiers: Vec<FluentModifierCall> = rev_modifiers.into_iter().rev().collect();
-        let mut current_builder = "Actor";
-        for m in &modifiers {
-            let builder = schema.builder(current_builder)?;
-            let method = builder.methods.iter().find(|entry| entry.name == m.method)?;
-            let (min_m, max_m) = params_arity_range(&method.params);
-            if m.args.len() < min_m || m.args.len() > max_m {
-                return None;
+
+        // B1: Resolve receiver handle type from tracked `let`/`var`/`global`/`fn` bindings first,
+        // then fall back to `Actor` (for imported cast handles), then uniquely matching handle types
+        // among `["Stage", "Countdown", "MountedUi"]`.
+        let resolved_builder: Option<String> = if let Some(tracked) = handle_env.get(var_name) {
+            validate_fluent_chain(schema, tracked, &modifiers).then(|| tracked.clone())
+        } else if validate_fluent_chain(schema, "Actor", &modifiers) {
+            Some("Actor".to_string())
+        } else {
+            let candidates: Vec<&str> = ["Stage", "Countdown", "MountedUi"]
+                .into_iter()
+                .filter(|&ty| validate_fluent_chain(schema, ty, &modifiers))
+                .collect();
+            if candidates.len() == 1 {
+                Some(candidates[0].to_string())
+            } else {
+                None
             }
-            current_builder = method.return_type.as_str();
-        }
-        let kind = command_kind_for_fluent("Actor", var_name);
+        };
+
+        let builder_type = resolved_builder?;
+        let kind = command_kind_for_fluent(&builder_type, var_name);
         let summary = format_fluent_summary(var_name, true, &[], &modifiers);
         return Some((
             kind,
@@ -3164,7 +4371,7 @@ fn try_parse_fluent_call(
             CommandFields::FluentCall {
                 root_callee: var_name.clone(),
                 receiver_is_var: true,
-                builder_type: "Actor".to_string(),
+                builder_type,
                 root_args: Vec::new(),
                 modifiers,
                 handle_name: String::new(),
@@ -3290,10 +4497,34 @@ fn try_parse_action_call(
 
     let kind = if callee_str.starts_with("ui.") || callee_str.starts_with("printer.") {
         CommandKind::Ui
-    } else if callee_str.starts_with("stage.") || callee_str.starts_with("scene.") {
-        CommandKind::Background
-    } else if callee_str.starts_with("audio.") {
+    } else if callee_str.starts_with("stage.") {
+        CommandKind::Stage
+    } else if matches!(callee_str.as_str(), "scene.startShake" | "scene.stopShake") {
+        CommandKind::Effect
+    } else if callee_str.starts_with("scene.") {
+        CommandKind::Picture
+    } else if callee_str.starts_with("audio.") || callee_str.starts_with("playback.") {
         CommandKind::Audio
+    } else if callee_str.starts_with("storage.") || callee_str.starts_with("profile.") {
+        CommandKind::Storage
+    } else if matches!(
+        callee_str.as_str(),
+        "story.sceneTitles" | "story.markScene" | "story.markOrigin"
+    ) {
+        CommandKind::Navigate
+    } else if callee_str == "story.input" {
+        CommandKind::ControlFlow
+    } else if matches!(
+        callee_str.as_str(),
+        "say"
+            | "sayLine"
+            | "presentDialogue"
+            | "narrate"
+            | "sayWithReading"
+            | "sayLineWithReading"
+            | "presentDialogueWithReading"
+    ) {
+        CommandKind::Dialogue
     } else {
         CommandKind::Action
     };
@@ -3322,8 +4553,28 @@ fn format_action_summary(callee: &str, args: &[String], awaited: bool, handle: &
         "printer.hide" => "Hide Dialogue Box".to_string(),
         "printer.show" => "Show Dialogue Box".to_string(),
         "printer.clear" => "Clear Dialogue Box".to_string(),
+        "printer.keep" => "Keep Dialogue Text".to_string(),
+        "printer.speed" if !args.is_empty() => format!("Text Speed {}x", args[0].trim()),
+        "printer.waitForReveal" if !args.is_empty() => {
+            format!("Wait Reveal {} chars", args[0].trim())
+        }
         "story.input" if !args.is_empty() => format!("Story Input {}", args[0].trim()),
         "story.sceneTitles" if !args.is_empty() => format!("Scene Titles {}", args[0].trim()),
+        "story.markScene" => "Mark Scene".to_string(),
+        "story.markOrigin" => "Mark Origin".to_string(),
+        "playback.playGuide" if !args.is_empty() => format!("Play Guide {}", args[0].trim()),
+        "audio.stopVoice" => "Stop Voice".to_string(),
+        "audio.pauseVoice" => "Pause Voice".to_string(),
+        "audio.resumeVoice" => "Resume Voice".to_string(),
+        "scene.startShake" if args.len() >= 3 => {
+            format!(
+                "Start Shake ({}, {}) @ {}",
+                args[0].trim(),
+                args[1].trim(),
+                args[2].trim()
+            )
+        }
+        "scene.stopShake" => "Stop Shake".to_string(),
         "profile.write" if args.len() >= 2 => {
             format!("Save Flag {} = {}", args[0].trim(), args[1].trim())
         }
@@ -3335,6 +4586,11 @@ fn format_action_summary(callee: &str, args: &[String], awaited: bool, handle: &
             format!("Suspend Slot {}", args[0].trim())
         }
         "stage.open" if !args.is_empty() => format!("Open Stage {}", args[0].trim()),
+        "adjustSetting" if args.len() >= 2 => {
+            format!("Adjust Setting {} ({})", args[0].trim(), args[1].trim())
+        }
+        "exit" => "Exit Story".to_string(),
+        "log" if !args.is_empty() => format!("Log {}", args[0].trim()),
         _ => {
             if args.is_empty() {
                 format!("{callee}()")
@@ -3572,9 +4828,13 @@ choice {
             src,
             &items[0],
             &CommandFields::Dialogue {
+                mode: DialogueMode::Speak,
                 speaker: "Guide".into(),
                 speaker_is_ident: false,
                 text: "New line".into(),
+                reading: String::new(),
+                language: String::new(),
+                reading_summary: String::new(),
             },
         )
         .unwrap();
@@ -3714,16 +4974,17 @@ delay().unscaled().interruptible().time(2000ms).await()
 g_flag = true
 char("Hero").pose("neutral").show().time(300ms)
 bgm("theme").looped()
+sfx("rain").channel("amb").voices(4)
 "#;
         let (items, err) = parse_command_list(src);
         assert!(err.is_none(), "unexpected parse error: {err:?}");
-        assert_eq!(items.len(), 8);
+        assert_eq!(items.len(), 9);
 
         // 0: audio.stop(.bgm) -> switch to named channel + add fade time + await
         assert_eq!(
             items[0].fields,
             CommandFields::AudioStop {
-                is_bgm: true,
+                action: AudioStopAction::StopBgm,
                 channel: String::new(),
                 duration: String::new(),
                 awaited: false,
@@ -3733,7 +4994,7 @@ bgm("theme").looped()
             src,
             &items[0],
             &CommandFields::AudioStop {
-                is_bgm: false,
+                action: AudioStopAction::StopNamed,
                 channel: "se1".into(),
                 duration: "500ms".into(),
                 awaited: true,
@@ -3746,7 +5007,7 @@ bgm("theme").looped()
         assert_eq!(
             items[1].fields,
             CommandFields::AudioStop {
-                is_bgm: false,
+                action: AudioStopAction::StopNamed,
                 channel: "lse1".into(),
                 duration: "1000ms".into(),
                 awaited: false,
@@ -3756,7 +5017,7 @@ bgm("theme").looped()
             src,
             &items[1],
             &CommandFields::AudioStop {
-                is_bgm: false,
+                action: AudioStopAction::StopNamed,
                 channel: "lse2".into(),
                 duration: "250ms".into(),
                 awaited: false,
@@ -3774,6 +5035,7 @@ bgm("theme").looped()
                 channel: String::new(),
                 volume: "0.8".into(),
                 duration: "500ms".into(),
+                looped: None,
                 awaited: false,
             }
         );
@@ -3787,6 +5049,7 @@ bgm("theme").looped()
                 channel: String::new(),
                 volume: "0.9".into(),
                 duration: String::new(),
+                looped: None,
                 awaited: false,
             }
         );
@@ -3847,18 +5110,31 @@ bgm("theme").looped()
             }
         );
 
-        // 7: Advanced audio modifier (.looped()) routes through FluentCall cleanly
+        // 7: Inline `.looped()` now stays structured on Tier-1 Audio!
+        assert_eq!(
+            items[7].fields,
+            CommandFields::Audio {
+                kind: "bgm".into(),
+                track: "theme".into(),
+                channel: String::new(),
+                volume: String::new(),
+                duration: String::new(),
+                looped: Some(true),
+                awaited: false,
+            }
+        );
+
+        // 8: Advanced audio modifier (.voices(4)) routes through FluentCall cleanly
         assert!(matches!(
-            &items[7].fields,
+            &items[8].fields,
             CommandFields::FluentCall {
                 root_callee,
                 builder_type,
                 modifiers,
                 ..
-            } if root_callee == "bgm"
-                && builder_type == "MusicBuilder"
-                && modifiers.len() == 1
-                && modifiers[0].method == "looped"
+            } if root_callee == "sfx"
+                && builder_type == "SfxBuilder"
+                && modifiers.iter().any(|m| m.method == "voices")
         ));
     }
 
@@ -3981,18 +5257,26 @@ bgm("theme").looped()
         assert_eq!(
             items[0].fields,
             CommandFields::Dialogue {
+                mode: DialogueMode::Speak,
                 speaker: "alice".into(),
                 speaker_is_ident: true,
                 text: "早上好！".into(),
+                reading: String::new(),
+                language: String::new(),
+                reading_summary: String::new(),
             }
         );
         let d_edited = apply_command_edit(
             src,
             &items[0],
             &CommandFields::Dialogue {
+                mode: DialogueMode::Speak,
                 speaker: "bob".into(),
                 speaker_is_ident: true,
                 text: "早。".into(),
+                reading: String::new(),
+                language: String::new(),
+                reading_summary: String::new(),
             },
         )
         .unwrap();
@@ -4363,6 +5647,7 @@ seq {
             channel: "ambient".into(),
             volume: "0.7".into(),
             duration: "500ms".into(),
+            looped: Some(true),
             awaited: false,
         };
         let promoted_sfx = promote_to_fluent_call(&sfx).expect("sfx promotes to FluentCall");
@@ -4375,7 +5660,7 @@ seq {
                 ..
             } if root_callee == "sfx"
                 && builder_type == "SfxBuilder"
-                && modifiers.len() == 3
+                && modifiers.len() == 4
         ));
     }
 
@@ -4576,5 +5861,371 @@ hero.stopMotion()
                 if root_callee == "hero"
                     && modifiers.iter().any(|m| m.method == "stopMotion")
         ));
+    }
+
+    #[test]
+    fn b1_tracks_non_actor_handles_for_stage_countdown_mounted_ui_and_movie() {
+        let src = concat!(
+            "let hero = char(\"hero\")\n",
+            "let room = stage.open(\"stages/room\").await()\n",
+            "room.camera(\"main\").time(1s)\n",
+            "room.play(\"idle\").looped(true)\n",
+            "room.showView(\"desk\").time(300ms)\n",
+            "let t = clock.countdown().time(10s)\n",
+            "t.reset().time(5s)\n",
+            "t.pause()\n",
+            "let hud = ui.mount(@ui.hud.view)\n",
+            "hud.unmount().time(250ms)\n",
+            "let m = movie(\"movies/op\")\n",
+            "m.cancel()\n",
+        );
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none(), "parse error: {err:?}");
+        assert_eq!(items.len(), 12);
+
+        // `let room = stage.open(...).await()` -> Stage FluentCall
+        assert_eq!(items[1].kind, CommandKind::Stage);
+        assert!(matches!(
+            &items[1].fields,
+            CommandFields::FluentCall { root_callee, handle_name, .. }
+                if root_callee == "stage.open" && handle_name == "room"
+        ));
+
+        // `room.camera("main").time(1s)` -> typed Stage FluentCall
+        assert_eq!(items[2].kind, CommandKind::Stage);
+        assert!(matches!(
+            &items[2].fields,
+            CommandFields::FluentCall { root_callee, receiver_is_var: true, builder_type, modifiers, .. }
+                if root_callee == "room" && builder_type == "Stage" && modifiers.len() == 2
+        ));
+        assert_eq!(items[3].kind, CommandKind::Stage);
+        assert!(matches!(
+            &items[3].fields,
+            CommandFields::FluentCall { builder_type, .. } if builder_type == "Stage"
+        ));
+        assert_eq!(items[4].kind, CommandKind::Stage);
+        assert!(matches!(
+            &items[4].fields,
+            CommandFields::FluentCall { builder_type, .. } if builder_type == "Stage"
+        ));
+
+        // `t.reset().time(5s)` & `t.pause()` -> typed Countdown FluentCall
+        assert_eq!(items[5].kind, CommandKind::Wait);
+        assert_eq!(items[6].kind, CommandKind::Wait);
+        assert!(matches!(
+            &items[6].fields,
+            CommandFields::FluentCall { root_callee, receiver_is_var: true, builder_type, modifiers, .. }
+                if root_callee == "t" && builder_type == "Countdown" && modifiers.len() == 2
+        ));
+        assert_eq!(items[7].kind, CommandKind::Wait);
+        assert!(matches!(
+            &items[7].fields,
+            CommandFields::FluentCall { builder_type, .. } if builder_type == "Countdown"
+        ));
+
+        // `hud.unmount().time(250ms)` -> typed MountedUi FluentCall
+        assert_eq!(items[8].kind, CommandKind::Ui);
+        assert_eq!(items[9].kind, CommandKind::Ui);
+        assert!(matches!(
+            &items[9].fields,
+            CommandFields::FluentCall { root_callee, receiver_is_var: true, builder_type, modifiers, .. }
+                if root_callee == "hud" && builder_type == "MountedUi" && modifiers.len() == 2
+        ));
+
+        // `m.cancel()` -> typed MovieOperation FluentCall
+        assert_eq!(items[10].kind, CommandKind::Movie);
+        assert_eq!(items[11].kind, CommandKind::Movie);
+        assert!(matches!(
+            &items[11].fields,
+            CommandFields::FluentCall { root_callee, receiver_is_var: true, builder_type, modifiers, .. }
+                if root_callee == "m"
+                    && builder_type == "MovieOperation"
+                    && modifiers.len() == 1
+                    && modifiers[0].method == "cancel"
+        ));
+
+        // Exposed handle tracking API for Inspector dropdowns
+        assert_eq!(script_handles_for_type(src, "Actor", None), vec!["hero"]);
+        assert_eq!(script_handles_for_type(src, "Stage", None), vec!["room"]);
+        assert_eq!(script_handles_for_type(src, "Countdown", None), vec!["t"]);
+        assert_eq!(script_handles_for_type(src, "MountedUi", None), vec!["hud"]);
+        assert_eq!(script_handles_for_type(src, "MovieOperation", None), vec!["m"]);
+    }
+
+    #[test]
+    fn b2_b3_b4_b6_unit_actions_printer_hide_ui_mount_noise_picture_and_nullable_args() {
+        // B2: Unit-returning namespace calls route into ActionCall with proper CommandKind (never Raw!)
+        let b2_src = concat!(
+            "storage.save(\"slot_1\")\n",
+            "storage.load(\"slot_1\")\n",
+            "storage.delete(\"slot_1\")\n",
+            "storage.setSuspendSlot(\"continue\")\n",
+            "story.sceneTitles([\"Ch1\"])\n",
+            "story.input(.{ enabled: false })\n",
+            "story.markScene()\n",
+            "story.markOrigin()\n",
+            "playback.playGuide(\"guide_01\")\n",
+        );
+        let (b2_items, err) = parse_command_list(b2_src);
+        assert!(err.is_none(), "parse error: {err:?}");
+        assert_eq!(b2_items.len(), 9);
+        for item in &b2_items {
+            assert_ne!(item.kind, CommandKind::Raw, "B2 failed for {}", item.raw_source);
+            assert!(
+                matches!(item.fields, CommandFields::ActionCall { .. }),
+                "expected ActionCall for {}, got {:?}",
+                item.raw_source,
+                item.fields
+            );
+        }
+        assert_eq!(b2_items[0].kind, CommandKind::Storage);
+        assert!(b2_items[0].summary.contains("Save Slot"));
+        assert_eq!(b2_items[3].kind, CommandKind::Storage);
+        assert!(b2_items[3].summary.contains("Suspend Slot"));
+        assert_eq!(b2_items[4].kind, CommandKind::Navigate);
+        assert_eq!(b2_items[5].kind, CommandKind::ControlFlow);
+        assert_eq!(b2_items[6].kind, CommandKind::Navigate);
+        assert_eq!(b2_items[6].summary, "Mark Scene");
+        assert_eq!(b2_items[7].kind, CommandKind::Navigate);
+        assert_eq!(b2_items[7].summary, "Mark Origin");
+        assert_eq!(b2_items[8].kind, CommandKind::Audio);
+        assert!(b2_items[8].summary.contains("Play Guide"));
+
+        // B3: printer.hide() & ui.mount() route to FluentCall BEFORE ActionCall
+        let b3_src = "printer.hide()\nprinter.hide().await()\nui.mount(@ui.hud.view)\n";
+        let (b3_items, err) = parse_command_list(b3_src);
+        assert!(err.is_none(), "parse error: {err:?}");
+        assert_eq!(b3_items.len(), 3);
+        assert!(matches!(
+            &b3_items[0].fields,
+            CommandFields::FluentCall { root_callee, builder_type, .. }
+                if root_callee == "printer.hide" && builder_type == "PrinterHideBuilder"
+        ));
+        assert!(matches!(
+            &b3_items[1].fields,
+            CommandFields::FluentCall { root_callee, builder_type, modifiers, .. }
+                if root_callee == "printer.hide"
+                    && builder_type == "PrinterHideBuilder"
+                    && modifiers.len() == 1
+                    && modifiers[0].method == "await"
+        ));
+        assert!(matches!(
+            &b3_items[2].fields,
+            CommandFields::FluentCall { root_callee, builder_type, .. }
+                if root_callee == "ui.mount" && builder_type == "UiMountBuilder"
+        ));
+
+        // B4: NoisePicture preset emits valid 4-arg FluentCall
+        let (b4_items, err) = parse_command_list(NewCommandPreset::NoisePicture.snippet());
+        assert!(err.is_none(), "NoisePicture parse error: {err:?}");
+        assert!(matches!(
+            &b4_items[0].fields,
+            CommandFields::FluentCall { root_callee, root_args, .. }
+                if root_callee == "scene.noisePicture" && root_args.len() == 4
+        ));
+
+        // B6: Nullable T? emits `"null"` instead of 0 args
+        let schema = story_fluent_schema();
+        let actor_clip = schema
+            .builder("Actor")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "clip")
+            .expect("Actor.clip");
+        assert_eq!(
+            default_fluent_method_args_with(actor_clip, |_| "\"x\"".into()),
+            vec!["null"]
+        );
+        let actor_focus = schema
+            .builder("Actor")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "focus")
+            .expect("Actor.focus");
+        assert_eq!(
+            default_fluent_method_args_with(actor_focus, |_| "true".into()),
+            vec!["null"]
+        );
+        let music_looped = schema
+            .builder("MusicBuilder")
+            .unwrap()
+            .methods
+            .iter()
+            .find(|m| m.name == "looped")
+            .expect("MusicBuilder.looped");
+        assert!(
+            default_fluent_method_args_with(music_looped, |_| "true".into()).is_empty(),
+            "MusicBuilder.looped(Option<Bool>) should default to 0-arg .looped()"
+        );
+    }
+
+    #[test]
+    fn wave1_to_3_dialogue_audio_scoped_blocks_return_and_helpers_roundtrip() {
+        let src = concat!(
+            "let hero = char(\"Hero\")\n",
+            "...: \"Continued thought.\"\n",
+            "hero.pose(\"smile\").show(): \"Glad to see you!\"\n",
+            "narrate(\"The rain stopped.\")\n",
+            "sayWithReading(\"Hero\", \"漢字\", \"かんじ\", \"ja\", null)\n",
+            "sayLineWithReading(hero, \"次\", \"つぎ\", \"ja\", \"next\")\n",
+            "presentDialogueWithReading(\"Guide\", \"注\", \"ちゅう\", \"ja\", null)\n",
+            "bgm(\"theme\").looped(false).volume(0.8)\n",
+            "audio.stopVoice()\n",
+            "audio.pauseVoice()\n",
+            "audio.resumeVoice()\n",
+            "ui.withRole(.dialogue, @ui.custom.view) {\n    \"Narrator\": \"Custom box.\"\n}\n",
+            "fn f() {\n    return\n}\n",
+        );
+        let (items, err) = parse_command_list(src);
+        assert!(err.is_none(), "parse error: {err:?}");
+
+        // Continue dialogue `...: "..."`
+        assert_eq!(
+            items[1].fields,
+            CommandFields::Dialogue {
+                mode: DialogueMode::Continue,
+                speaker: String::new(),
+                speaker_is_ident: false,
+                text: "Continued thought.".into(),
+                reading: String::new(),
+                language: String::new(),
+                reading_summary: String::new(),
+            }
+        );
+        assert_eq!(
+            render_command_replacement(src, &items[1], &items[1].fields).as_deref(),
+            Some("...: \"Continued thought.\"")
+        );
+
+        // ActorBuilder: "text"
+        assert_eq!(
+            items[2].fields,
+            CommandFields::Dialogue {
+                mode: DialogueMode::ActorSpeak,
+                speaker: "hero.pose(\"smile\").show()".into(),
+                speaker_is_ident: true,
+                text: "Glad to see you!".into(),
+                reading: String::new(),
+                language: String::new(),
+                reading_summary: String::new(),
+            }
+        );
+        assert_eq!(
+            render_command_replacement(src, &items[2], &items[2].fields).as_deref(),
+            Some("hero.pose(\"smile\").show(): \"Glad to see you!\"")
+        );
+
+        // narrate(...)
+        assert_eq!(
+            items[3].fields,
+            CommandFields::Dialogue {
+                mode: DialogueMode::Narrate,
+                speaker: String::new(),
+                speaker_is_ident: false,
+                text: "The rain stopped.".into(),
+                reading: String::new(),
+                language: String::new(),
+                reading_summary: String::new(),
+            }
+        );
+        assert_eq!(
+            render_command_replacement(src, &items[3], &items[3].fields).as_deref(),
+            Some("narrate(\"The rain stopped.\")")
+        );
+
+        // *WithReading round-trip
+        for idx in [4, 5, 6] {
+            assert_eq!(items[idx].kind, CommandKind::Dialogue);
+            assert_eq!(
+                render_command_replacement(src, &items[idx], &items[idx].fields).as_deref(),
+                Some(items[idx].raw_source.as_str())
+            );
+        }
+
+        // bgm looped(false)
+        assert_eq!(
+            items[7].fields,
+            CommandFields::Audio {
+                kind: "bgm".into(),
+                track: "theme".into(),
+                channel: String::new(),
+                volume: "0.8".into(),
+                duration: String::new(),
+                looped: Some(false),
+                awaited: false,
+            }
+        );
+        assert_eq!(
+            render_command_replacement(src, &items[7], &items[7].fields).as_deref(),
+            Some("bgm(\"theme\").looped(false).volume(0.8)")
+        );
+
+        // Voice controls unified into AudioStop
+        assert!(matches!(
+            items[8].fields,
+            CommandFields::AudioStop { action: AudioStopAction::StopVoice, .. }
+        ));
+        assert!(matches!(
+            items[9].fields,
+            CommandFields::AudioStop { action: AudioStopAction::PauseVoice, .. }
+        ));
+        assert!(matches!(
+            items[10].fields,
+            CommandFields::AudioStop { action: AudioStopAction::ResumeVoice, .. }
+        ));
+        assert_eq!(
+            render_command_replacement(src, &items[8], &items[8].fields).as_deref(),
+            Some("audio.stopVoice()")
+        );
+
+        // ui.withRole in ScopedBlock
+        assert_eq!(items[11].kind, CommandKind::Ui);
+        assert_eq!(
+            items[11].fields,
+            CommandFields::ScopedBlock {
+                callee: "ui.withRole".into(),
+                args: vec![".dialogue".into(), "@ui.custom.view".into()],
+            }
+        );
+
+        // `return` classified as ControlFlow
+        let ret_item = items
+            .iter()
+            .find(|c| c.raw_source == "return")
+            .expect("return item");
+        assert_eq!(ret_item.kind, CommandKind::ControlFlow);
+
+        // AudioVolumeTarget union target helpers
+        assert_eq!(parse_audio_volume_target(".bgm"), Some(AudioVolumeTarget::Bgm));
+        assert_eq!(
+            parse_audio_volume_target(".named(\"amb\")"),
+            Some(AudioVolumeTarget::Named("amb".into()))
+        );
+        assert_eq!(
+            parse_audio_volume_target("\"amb\""),
+            Some(AudioVolumeTarget::ChannelString("amb".into()))
+        );
+        assert_eq!(format_audio_volume_target(&AudioVolumeTarget::Bgm), ".bgm");
+        assert_eq!(
+            format_audio_volume_target(&AudioVolumeTarget::Named("amb".into())),
+            ".named(\"amb\")"
+        );
+        assert_eq!(
+            format_audio_volume_target(&AudioVolumeTarget::ChannelString("amb".into())),
+            "\"amb\""
+        );
+
+        // InputPatchModel helpers
+        let patch_src = ".{ enabled: false, fastForward: false, permissions: .{ pause: false, history: false } }";
+        let parsed_patch = parse_input_patch_expr(patch_src).expect("parse InputPatch");
+        assert_eq!(parsed_patch.enabled, Some(false));
+        assert_eq!(parsed_patch.fast_forward, Some(false));
+        assert_eq!(
+            parsed_patch.permissions.as_ref().and_then(|p| p.pause),
+            Some(false)
+        );
+        assert_eq!(format_input_patch_expr(&parsed_patch), patch_src);
     }
 }

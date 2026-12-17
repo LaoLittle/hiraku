@@ -33,12 +33,16 @@ use hiraku_engine::authoring::{
 use crate::icons::{self, Icon};
 use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
 use crate::model::{
-    AsyncExecMode, CommandFields, ConditionAtom, ConditionCombinator, ConditionNode, ConditionOp,
-    DurationUnit, EditorProject, FluentModifierCall, NewCommandPreset, PointKind, ValueSourceMode,
-    active_task_candidates_before, classify_value_expr, collect_project_functions,
-    command_list::promote_to_fluent_call, format_duration_expr, format_point_expr,
-    parse_condition_tree, parse_duration_expr, parse_point_expr,
-    project::OpenProjectSettingsRequest, serialize_condition_tree, story_fluent_schema,
+    AsyncExecMode, AudioStopAction, AudioVolumeTarget, BUILTIN_CONDITION_QUERIES, CommandFields,
+    ConditionAtom, ConditionCombinator, ConditionNode, ConditionOp, DialogueMode, DurationUnit,
+    EditorProject, FluentModifierCall, InputPatchModel, InputPermissionsModel, NewCommandPreset,
+    PointKind, ValueSourceMode, active_task_candidates_before, classify_value_expr,
+    collect_project_functions, command_list::promote_to_fluent_call,
+    default_fluent_method_args_with, fluent_family_alternatives, format_audio_volume_target,
+    format_duration_expr, format_input_patch_expr, format_point_expr, parse_audio_volume_target,
+    parse_condition_tree, parse_duration_expr, parse_input_patch_expr, parse_point_expr,
+    project::OpenProjectSettingsRequest, script_handles_for_type, serialize_condition_tree,
+    story_fluent_schema,
 };
 use crate::theme::{colors, command_accent};
 use crate::ui::autocomplete::AutocompleteContext;
@@ -99,11 +103,120 @@ enum FieldBinding {
     TextB,
     TextC,
     TextD,
+    TextE,
     BoolFlag,
     BoolFlagB,
     BoolFlagC,
     ModeSelect,
 }
+
+#[derive(Component, Clone, Copy, Default)]
+struct ScopedArgFieldBinding {
+    arg_index: usize,
+}
+
+#[derive(Component, Clone, Copy, Default)]
+struct DialogueModeChip(DialogueMode);
+
+#[derive(Component, Clone, Copy, Default)]
+struct AudioLoopedChip(Option<bool>);
+
+#[derive(Component, Clone, Copy)]
+struct AudioStopActionChip(AudioStopAction);
+
+impl Default for AudioStopActionChip {
+    fn default() -> Self {
+        Self(AudioStopAction::StopBgm)
+    }
+}
+
+#[derive(Component, Clone, Default)]
+struct ScopedArgPresetChip {
+    arg_index: usize,
+    value: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputPatchTarget {
+    ActionArg(usize),
+    ScopedArg(usize),
+}
+
+impl Default for InputPatchTarget {
+    fn default() -> Self {
+        Self::ActionArg(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum InputPatchField {
+    #[default]
+    Enabled,
+    FastForward,
+    Auto,
+    PermAdvance,
+    PermPause,
+    PermFastForward,
+    PermSkipMovie,
+    PermAuto,
+    PermVisibility,
+    PermHistory,
+    PermRollback,
+}
+
+#[derive(Component, Clone, Copy, Default)]
+struct InputPatchToggleBtn {
+    target: InputPatchTarget,
+    field: InputPatchField,
+    value: Option<bool>,
+}
+
+#[derive(Component, Clone, Default)]
+struct InputPatchPresetBtn {
+    target: InputPatchTarget,
+    expr: String,
+}
+
+#[derive(Component, Clone, Default)]
+struct RgbaPresetChip {
+    mod_index: Option<usize>,
+    start_arg: usize,
+    has_alpha: bool,
+    is_byte_range: bool,
+    rgba: [f32; 4],
+}
+
+#[derive(Component, Clone, Default)]
+struct AudioVolumeTargetChip {
+    value: String,
+}
+
+#[derive(Component, Clone, Default)]
+struct FluentFamilySwitchChip {
+    target: String,
+    is_var_method: bool,
+}
+
+const UI_ROLE_PRESETS: &[(&str, &str)] = &[
+    (".dialogue", ".dialogue"),
+    (".choice", ".choice"),
+    (".title", ".title"),
+    (".menu", ".menu"),
+    (".settings", ".settings"),
+    (".save", ".save"),
+    (".load", ".load"),
+    (".history", ".history"),
+    (".gallery", ".gallery"),
+    (".book", ".book"),
+    (".loading", ".loading"),
+];
+
+const PRINTER_SPEED_PRESETS: &[(&str, &str)] = &[
+    ("0.5", "0.5x (Slow)"),
+    ("1.0", "1x (Normal)"),
+    ("2.0", "2x (Fast)"),
+    ("4.0", "4x (Very Fast)"),
+];
 
 #[derive(Component, Clone, Default)]
 struct InitialFieldValue(String);
@@ -151,6 +264,12 @@ enum DropdownTarget {
     },
     ActionArgUiScreen {
         arg_index: usize,
+    },
+    ScopedArgUiScreen {
+        arg_index: usize,
+    },
+    FluentReceiverHandle {
+        builder_type: String,
     },
     ConditionLhs {
         path: Vec<usize>,
@@ -852,6 +971,7 @@ fn on_field_text_changed(
         Option<&FieldBinding>,
         Option<&FluentFieldBinding>,
         Option<&ActionArgFieldBinding>,
+        Option<&ScopedArgFieldBinding>,
         Option<&ConditionTextBinding>,
         Option<&FluentPointAxisBinding>,
         Option<&FluentDurationBinding>,
@@ -877,6 +997,7 @@ fn on_field_text_changed(
         field_binding,
         fluent_binding,
         action_binding,
+        scoped_binding,
         cond_binding,
         point_binding,
         dur_binding,
@@ -980,6 +1101,16 @@ fn on_field_text_changed(
                 }
             }
         }
+    } else if let Some(scoped_b) = scoped_binding {
+        if let CommandFields::ScopedBlock { args, .. } = draft {
+            while args.len() <= scoped_b.arg_index {
+                args.push(String::new());
+            }
+            if args[scoped_b.arg_index] != val {
+                args[scoped_b.arg_index] = val;
+                changed = true;
+            }
+        }
     } else if let Some(action_b) = action_binding {
         if let CommandFields::ActionCall { args, .. } = draft
             && let Some(slot) = args.get_mut(action_b.arg_index)
@@ -1013,6 +1144,11 @@ fn on_field_text_changed(
             (CommandFields::Comment { text }, FieldBinding::TextA) => text,
             (CommandFields::Dialogue { speaker, .. }, FieldBinding::TextA) => speaker,
             (CommandFields::Dialogue { text, .. }, FieldBinding::TextB) => text,
+            (CommandFields::Dialogue { reading, .. }, FieldBinding::TextC) => reading,
+            (CommandFields::Dialogue { language, .. }, FieldBinding::TextD) => language,
+            (CommandFields::Dialogue { reading_summary, .. }, FieldBinding::TextE) => {
+                reading_summary
+            }
             (CommandFields::Background { asset, .. }, FieldBinding::TextA) => asset,
             (CommandFields::Background { transition, .. }, FieldBinding::TextB) => transition,
             (CommandFields::Background { duration, .. }, FieldBinding::TextC) => duration,
@@ -1183,6 +1319,8 @@ fn on_quick_pick_chip_press(
     };
     let text = chip.value.clone();
     match (draft, chip.binding) {
+        (CommandFields::Dialogue { speaker, .. }, FieldBinding::TextA) => *speaker = text,
+        (CommandFields::Dialogue { language, .. }, FieldBinding::TextD) => *language = text,
         (CommandFields::Background { asset, .. }, FieldBinding::TextA) => *asset = text,
         (CommandFields::Background { frame, .. }, FieldBinding::ModeSelect) => *frame = text,
         (CommandFields::ChoiceOption { params, .. }, FieldBinding::TextC) => *params = text,
@@ -1190,19 +1328,14 @@ fn on_quick_pick_chip_press(
         (CommandFields::Character { visibility, .. }, FieldBinding::ModeSelect) => {
             *visibility = text;
         }
-        (CommandFields::Audio { kind, duration, .. }, FieldBinding::ModeSelect) => {
+        (CommandFields::Audio { kind, duration, looped, .. }, FieldBinding::ModeSelect) => {
             if text == "voice" {
                 duration.clear();
+                *looped = None;
             }
             *kind = text;
         }
         (CommandFields::Audio { track, .. }, FieldBinding::TextA) => *track = text,
-        (CommandFields::AudioStop { is_bgm, channel, .. }, FieldBinding::ModeSelect) => {
-            *is_bgm = text == "bgm";
-            if !*is_bgm && channel.trim().is_empty() {
-                *channel = "se1".to_string();
-            }
-        }
         (CommandFields::Navigate { target, .. }, FieldBinding::TextA) => *target = text,
         (CommandFields::Navigate { reset, .. }, FieldBinding::TextB) => *reset = text,
         (CommandFields::Variable { expr, .. }, FieldBinding::TextB) => *expr = text,
@@ -1531,19 +1664,86 @@ fn rebuild_inspector_on_change(
                     spawn_text_field(&mut commands, body_entity, "Comment", FieldBinding::TextA, text);
                 }
                 CommandFields::Dialogue {
+                    mode,
                     speaker,
                     speaker_is_ident,
                     text,
+                    reading,
+                    language,
+                    reading_summary,
                 } => {
-                    spawn_text_field(&mut commands, body_entity, "Speaker", FieldBinding::TextA, speaker);
-                    spawn_dialogue_speaker_controls(
-                        &mut commands,
-                        body_entity,
-                        speaker,
-                        *speaker_is_ident,
-                        &project,
-                    );
+                    spawn_dialogue_mode_chips(&mut commands, body_entity, *mode);
+                    if mode.uses_speaker() {
+                        if mode.is_actor_chain() {
+                            spawn_text_field(
+                                &mut commands,
+                                body_entity,
+                                "Actor Chain",
+                                FieldBinding::TextA,
+                                speaker,
+                            );
+                            if let Some(doc) = project.active_doc() {
+                                let actors =
+                                    script_handles_for_type(&doc.source, "Actor", Some(item.line));
+                                if !actors.is_empty() {
+                                    spawn_quick_pick_chips(
+                                        &mut commands,
+                                        body_entity,
+                                        FieldBinding::TextA,
+                                        &actors,
+                                        speaker.trim(),
+                                    );
+                                }
+                            }
+                        } else {
+                            spawn_text_field(
+                                &mut commands,
+                                body_entity,
+                                "Speaker",
+                                FieldBinding::TextA,
+                                speaker,
+                            );
+                            spawn_dialogue_speaker_controls(
+                                &mut commands,
+                                body_entity,
+                                speaker,
+                                *speaker_is_ident,
+                                &project,
+                            );
+                        }
+                    }
                     spawn_text_field(&mut commands, body_entity, "Text", FieldBinding::TextB, text);
+                    if mode.has_reading() {
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Reading",
+                            FieldBinding::TextC,
+                            reading,
+                        );
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Language",
+                            FieldBinding::TextD,
+                            language,
+                        );
+                        spawn_bound_chips(
+                            &mut commands,
+                            body_entity,
+                            "Locale",
+                            FieldBinding::TextD,
+                            &[("ja", "ja"), ("zh", "zh"), ("en", "en")],
+                            language.trim(),
+                        );
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Summary",
+                            FieldBinding::TextE,
+                            reading_summary,
+                        );
+                    }
                 }
                 CommandFields::Background {
                     asset,
@@ -1735,6 +1935,7 @@ fn rebuild_inspector_on_change(
                     channel,
                     volume,
                     duration,
+                    looped,
                     awaited,
                 } => {
                     spawn_mode_chips(
@@ -1800,6 +2001,7 @@ fn rebuild_inspector_on_change(
                             FieldBinding::TextD,
                             duration,
                         );
+                        spawn_audio_looped_chips(&mut commands, body_entity, *looped);
                     }
                     spawn_bool_field(
                         &mut commands,
@@ -1813,19 +2015,13 @@ fn rebuild_inspector_on_change(
                     }
                 }
                 CommandFields::AudioStop {
-                    is_bgm,
+                    action,
                     channel,
                     duration,
                     awaited,
                 } => {
-                    spawn_mode_chips(
-                        &mut commands,
-                        body_entity,
-                        "Target",
-                        &[("bgm", "BGM (.bgm)"), ("named", "Named (.named)")],
-                        if *is_bgm { "bgm" } else { "named" },
-                    );
-                    if !*is_bgm {
+                    spawn_audio_stop_action_chips(&mut commands, body_entity, *action);
+                    if action.uses_channel() {
                         spawn_text_field(
                             &mut commands,
                             body_entity,
@@ -1834,20 +2030,22 @@ fn rebuild_inspector_on_change(
                             channel,
                         );
                     }
-                    spawn_text_field(
-                        &mut commands,
-                        body_entity,
-                        "Fade Time",
-                        FieldBinding::TextB,
-                        duration,
-                    );
-                    spawn_bool_field(
-                        &mut commands,
-                        body_entity,
-                        "Await (.await())",
-                        FieldBinding::BoolFlag,
-                        *awaited,
-                    );
+                    if action.supports_fade_and_await() {
+                        spawn_text_field(
+                            &mut commands,
+                            body_entity,
+                            "Fade Time",
+                            FieldBinding::TextB,
+                            duration,
+                        );
+                        spawn_bool_field(
+                            &mut commands,
+                            body_entity,
+                            "Await (.await())",
+                            FieldBinding::BoolFlag,
+                            *awaited,
+                        );
+                    }
                 }
                 CommandFields::Choice { prompt } => {
                     spawn_text_field(
@@ -2338,16 +2536,13 @@ fn rebuild_inspector_on_change(
                     );
                 }
                 CommandFields::ScopedBlock { callee, args } => {
-                    let note = if callee == "story.withClickSkip" {
-                        "Click-Skip Container: players can click to fast-forward animations inside this block."
-                            .to_string()
-                    } else if args.is_empty() {
-                        format!("Scoped container block `{callee}()`")
-                    } else {
-                        format!("Scoped container block `{callee}({})`", args.join(", "))
-                    };
-                    spawn_inline_note(&mut commands, body_entity, &note);
-                    spawn_add_inside_block_buttons(&mut commands, body_entity, "Add Inside Scope");
+                    spawn_scoped_block_inspector(
+                        &mut commands,
+                        body_entity,
+                        &project,
+                        callee,
+                        args,
+                    );
                 }
                 CommandFields::AwaitTask { handle, is_cancel } => {
                     spawn_await_task_inspector(
@@ -4109,7 +4304,7 @@ fn spawn_action_call_inspector(
     );
     spawn_text_field(commands, parent, "Callee", FieldBinding::TextA, callee);
 
-    // Quick-switch chips for printer.* actions
+    // Quick-switch chips for printer.*, storage.*, profile.*, and story.* actions
     if callee.trim().starts_with("printer.") {
         spawn_action_callee_chips(
             commands,
@@ -4121,6 +4316,7 @@ fn spawn_action_call_inspector(
                 ("printer.clear", "Clear"),
                 ("printer.keep", "Keep"),
                 ("printer.speed", "Speed"),
+                ("printer.waitForReveal", "Wait Reveal"),
             ],
             callee.trim(),
         );
@@ -4143,6 +4339,19 @@ fn spawn_action_call_inspector(
             parent,
             "Profile",
             &[("profile.write", "Write"), ("profile.read", "Read")],
+            callee.trim(),
+        );
+    } else if callee.trim().starts_with("story.") {
+        spawn_action_callee_chips(
+            commands,
+            parent,
+            "Story",
+            &[
+                ("story.sceneTitles", "Titles"),
+                ("story.input", "Input"),
+                ("story.markScene", "Mark Scene"),
+                ("story.markOrigin", "Mark Origin"),
+            ],
             callee.trim(),
         );
     }
@@ -4492,6 +4701,85 @@ fn spawn_action_callee_chips(
     commands.entity(parent).add_child(row);
 }
 
+fn apply_action_callee_preset(callee: &mut String, args: &mut Vec<String>, next_callee: &str) {
+    *callee = next_callee.to_string();
+    match callee.as_str() {
+        "printer.show"
+        | "printer.clear"
+        | "printer.keep"
+        | "printer.hide"
+        | "story.markScene"
+        | "story.markOrigin" => args.clear(),
+        "printer.waitForReveal" => {
+            let valid = args
+                .first()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .is_some_and(|v| v >= 0);
+            if !valid {
+                *args = vec!["8".to_string()];
+            } else {
+                args.truncate(1);
+            }
+        }
+        "printer.speed" => {
+            let valid = args
+                .first()
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .is_some_and(|v| v.is_finite() && v > 0.0);
+            if !valid {
+                *args = vec!["1.0".to_string()];
+            } else {
+                args.truncate(1);
+            }
+        }
+        "storage.save" | "storage.load" | "storage.delete" | "storage.setSuspendSlot" => {
+            let valid = args
+                .first()
+                .is_some_and(|s| {
+                    let t = s.trim();
+                    !t.is_empty() && !t.starts_with('[') && !t.starts_with(".{")
+                });
+            if !valid {
+                *args = vec!["\"continue\"".to_string()];
+            } else {
+                args.truncate(1);
+            }
+        }
+        "story.sceneTitles" => {
+            let valid = args.first().is_some_and(|s| s.trim().starts_with('['));
+            if !valid {
+                *args = vec!["[\"Chapter 1\"]".to_string()];
+            } else {
+                args.truncate(1);
+            }
+        }
+        "story.input" => {
+            let valid = args.first().is_some_and(|s| s.trim().starts_with(".{"));
+            if !valid {
+                *args = vec![".{ enabled: false }".to_string()];
+            } else {
+                args.truncate(1);
+            }
+        }
+        "profile.write" => {
+            if args.is_empty() {
+                args.push("\"flag\"".to_string());
+            }
+            if args.len() < 2 {
+                args.push("true".to_string());
+            }
+            args.truncate(2);
+        }
+        "profile.read" => {
+            if args.is_empty() {
+                args.push("\"flag\"".to_string());
+            }
+            args.truncate(1);
+        }
+        _ => {}
+    }
+}
+
 fn on_action_callee_preset_chip_press(
     mut press: On<PointerPress>,
     q_chips: Query<&ActionCalleePresetChip>,
@@ -4505,34 +4793,7 @@ fn on_action_callee_preset_chip_press(
         return;
     };
     if let Some(CommandFields::ActionCall { callee, args, .. }) = state.draft.as_mut() {
-        *callee = chip.0.clone();
-        match callee.as_str() {
-            "printer.show" | "printer.clear" | "printer.keep" | "printer.hide" => args.clear(),
-            "printer.speed" => {
-                if args.is_empty() {
-                    args.push("0.05".to_string());
-                }
-            }
-            "storage.save" | "storage.load" | "storage.delete" | "storage.setSuspendSlot" => {
-                if args.is_empty() {
-                    args.push("\"continue\"".to_string());
-                }
-            }
-            "profile.write" => {
-                if args.is_empty() {
-                    args.push("\"flag\"".to_string());
-                }
-                if args.len() < 2 {
-                    args.push("true".to_string());
-                }
-            }
-            "profile.read" => {
-                if args.is_empty() {
-                    args.push("\"flag\"".to_string());
-                }
-            }
-            _ => {}
-        }
+        apply_action_callee_preset(callee, args, &chip.0);
         if let Some(updated) = state.draft.clone() {
             project.apply_inspector_edit_and_save(updated);
         }
@@ -4628,24 +4889,7 @@ fn spawn_action_arg_structured_helpers(
 ) {
     match (callee, arg_index) {
         ("ui.set", 0) => {
-            spawn_action_arg_preset_chips(
-                commands,
-                arg_block,
-                0,
-                &[
-                    (".dialogue", ".dialogue"),
-                    (".choice", ".choice"),
-                    (".title", ".title"),
-                    (".menu", ".menu"),
-                    (".settings", ".settings"),
-                    (".save", ".save"),
-                    (".load", ".load"),
-                    (".history", ".history"),
-                    (".gallery", ".gallery"),
-                    (".loading", ".loading"),
-                ],
-                current_val,
-            );
+            spawn_action_arg_preset_chips(commands, arg_block, 0, UI_ROLE_PRESETS, current_val);
         }
         ("ui.set", 1) | ("ui.open", 0) => {
             if !project.assets.ui_scripts.is_empty() {
@@ -4671,6 +4915,7 @@ fn spawn_action_arg_structured_helpers(
                         (".load", ".load"),
                         (".history", ".history"),
                         (".gallery", ".gallery"),
+                        (".book", ".book"),
                     ],
                     current_val,
                 );
@@ -4689,7 +4934,7 @@ fn spawn_action_arg_structured_helpers(
                 current_val,
             );
         }
-        ("profile.write" | "profile.read", 1) => {
+        ("profile.write", 1) => {
             spawn_action_arg_preset_chips(
                 commands,
                 arg_block,
@@ -4726,17 +4971,20 @@ fn spawn_action_arg_structured_helpers(
                 current_val,
             );
         }
+        ("story.input", 0) => {
+            spawn_input_patch_editor(
+                commands,
+                arg_block,
+                InputPatchTarget::ActionArg(0),
+                current_val,
+            );
+        }
         ("printer.speed", 0) => {
             spawn_action_arg_preset_chips(
                 commands,
                 arg_block,
                 0,
-                &[
-                    ("0.02", "Fast (0.02)"),
-                    ("0.05", "Normal (0.05)"),
-                    ("0.09", "Slow (0.09)"),
-                    ("0", "Instant (0)"),
-                ],
+                PRINTER_SPEED_PRESETS,
                 current_val,
             );
         }
@@ -4869,11 +5117,7 @@ fn default_fluent_method_args(
     project: &EditorProject,
     actor_hint: Option<&str>,
 ) -> Vec<String> {
-    ms.params
-        .iter()
-        .filter(|p| !p.optional)
-        .map(|p| default_expr_for_kind(&p.kind, project, actor_hint))
-        .collect()
+    default_fluent_method_args_with(ms, |kind| default_expr_for_kind(kind, project, actor_hint))
 }
 
 /// Inserts a new fluent modifier cleanly:
@@ -5167,11 +5411,15 @@ fn spawn_fluent_ordered_list_widget(
         commands.entity(card).add_child(hint);
     } else {
         let param0 = ms.params.first().cloned().unwrap_or(FluentParamSchema {
+            name: String::new(),
             kind: FluentParamKind::Any,
             optional: false,
+            nullable: false,
         });
         let has_dropdown = match &param0.kind {
-            FluentParamKind::Enum { .. } | FluentParamKind::Bool => true,
+            FluentParamKind::Enum { .. }
+            | FluentParamKind::Bool
+            | FluentParamKind::Handle { .. } => true,
             FluentParamKind::String { asset_hint } => !matches!(asset_hint, AssetHint::None),
             _ => false,
         };
@@ -5340,8 +5588,10 @@ fn spawn_fluent_ordered_list_widget(
             // If this list item ever has extra trailing arguments, still render them losslessly.
             for (arg_idx, extra_val) in m.args.iter().enumerate().skip(1) {
                 let p_schema = ms.params.get(arg_idx).cloned().unwrap_or(FluentParamSchema {
+                    name: String::new(),
                     kind: FluentParamKind::Any,
                     optional: false,
+                    nullable: false,
                 });
                 let arg_lbl = fluent_param_label(arg_idx, &p_schema, false);
                 spawn_fluent_param_control(
@@ -5489,8 +5739,10 @@ fn spawn_fluent_exclusive_group_widget(
     if let Some((mod_idx, m, ms)) = active {
         for (arg_idx, val) in m.args.iter().enumerate() {
             let p_schema = ms.params.get(arg_idx).cloned().unwrap_or(FluentParamSchema {
+                name: String::new(),
                 kind: FluentParamKind::Any,
                 optional: false,
+                nullable: false,
             });
             let arg_lbl = fluent_param_label(arg_idx, &p_schema, m.args.len() == 1);
             spawn_fluent_param_control(
@@ -5532,8 +5784,10 @@ fn spawn_active_fluent_modifier(
             .and_then(|ms| ms.params.first())
             .cloned()
             .unwrap_or(FluentParamSchema {
+                name: String::new(),
                 kind: FluentParamKind::Any,
                 optional: false,
+                nullable: false,
             });
         let row = spawn_fluent_param_control(
             commands,
@@ -5584,13 +5838,19 @@ fn spawn_active_fluent_modifier(
     commands.entity(mod_header).add_child(reset_btn);
     commands.entity(parent).add_child(mod_header);
 
+    if let Some(spec) = rgba_channel_spec(&m.method, &m.args) {
+        spawn_rgba_swatch_editor(commands, parent, Some(mod_idx), spec, &m.args);
+    }
+
     for (arg_idx, val) in m.args.iter().enumerate() {
         let param_schema = method_schema
             .and_then(|ms| ms.params.get(arg_idx))
             .cloned()
             .unwrap_or(FluentParamSchema {
+                name: String::new(),
                 kind: FluentParamKind::Any,
                 optional: false,
+                nullable: false,
             });
         let lbl = fluent_param_label(arg_idx, &param_schema, m.args.len() == 1);
         spawn_fluent_param_control(
@@ -5627,7 +5887,7 @@ fn spawn_fluent_call_inspector(
 ) {
     let schema = story_fluent_schema();
     let root_kind = if receiver_is_var {
-        format!("Actor Var · {builder_type}")
+        format!("{builder_type} Handle")
     } else {
         format!("Fluent Call · {builder_type}")
     };
@@ -5664,9 +5924,44 @@ fn spawn_fluent_call_inspector(
         .id();
     commands.entity(parent).add_child(card);
 
+    if receiver_is_var
+        && let Some(doc) = project.active_doc()
+    {
+        let cur_line = project
+            .selected_command
+            .and_then(|id| doc.commands.iter().find(|c| c.id == id))
+            .map(|c| c.line);
+        let handles = script_handles_for_type(&doc.source, builder_type, cur_line);
+        if handles.len() > 1 || (!handles.is_empty() && !handles.iter().any(|h| h == root_callee)) {
+            spawn_dropdown_trigger_row(
+                commands,
+                parent,
+                "Target Handle",
+                root_callee,
+                &format!("Pick {builder_type} handle..."),
+                DropdownTarget::FluentReceiverHandle {
+                    builder_type: builder_type.to_string(),
+                },
+            );
+        }
+    }
+
+    let family_alts = fluent_family_alternatives(root_callee, receiver_is_var, builder_type);
+    if !family_alts.is_empty() {
+        let active_key = if receiver_is_var {
+            modifiers.first().map(|m| m.method.as_str()).unwrap_or("")
+        } else {
+            root_callee
+        };
+        spawn_fluent_family_switcher(commands, parent, family_alts, active_key, receiver_is_var);
+    }
+
     if !receiver_is_var
         && let Some(ctor) = schema.constructor(root_callee)
     {
+        if let Some(spec) = rgba_channel_spec(root_callee, root_args) {
+            spawn_rgba_swatch_editor(commands, parent, None, spec, root_args);
+        }
         for (idx, param) in ctor.params.iter().enumerate() {
             let Some(val) = root_args.get(idx) else {
                 continue;
@@ -5685,6 +5980,18 @@ fn spawn_fluent_call_inspector(
                 },
                 DropdownTarget::FluentRootArg { arg_index: idx },
             );
+            if root_callee == "ui.mount" && idx == 0 {
+                spawn_dropdown_trigger_row(
+                    commands,
+                    parent,
+                    "UI Target",
+                    val,
+                    "Pick @ui screen or role...",
+                    DropdownTarget::FluentRootArg { arg_index: 0 },
+                );
+            } else if root_callee == "audio.volume" && idx == 0 {
+                spawn_audio_volume_target_chips(commands, parent, val);
+            }
         }
     }
 
@@ -6007,6 +6314,9 @@ fn spawn_fluent_call_inspector(
 }
 
 fn fluent_param_label(index: usize, param: &FluentParamSchema, single: bool) -> String {
+    if !param.name.trim().is_empty() {
+        return param.name.clone();
+    }
     match &param.kind {
         FluentParamKind::Enum { enum_names } if single => {
             enum_names.first().cloned().unwrap_or_else(|| "Enum".into())
@@ -6269,7 +6579,9 @@ fn spawn_fluent_param_control(
     commands.entity(container_entity).add_child(input_entity);
 
     let has_dropdown = match &param.kind {
-        FluentParamKind::Enum { .. } | FluentParamKind::Bool => true,
+        FluentParamKind::Enum { .. }
+        | FluentParamKind::Bool
+        | FluentParamKind::Handle { .. } => true,
         FluentParamKind::String { asset_hint } => !matches!(asset_hint, AssetHint::None),
         _ => false,
     };
@@ -6610,6 +6922,40 @@ fn build_dropdown_options(
                 return Vec::new();
             };
             let current = root_args.get(*arg_index).map(String::as_str).unwrap_or("");
+            if root_callee == "ui.mount" && *arg_index == 0 {
+                let mut opts = collect_ui_screen_options(project, current.trim());
+                for &(val, lbl) in UI_ROLE_PRESETS {
+                    opts.push(DropdownOption {
+                        selected: current.trim() == val,
+                        label: lbl.to_string(),
+                        insert_value: val.to_string(),
+                        detail: "UiRole".to_string(),
+                    });
+                }
+                return opts;
+            }
+            if root_callee == "audio.volume" && *arg_index == 0 {
+                return vec![
+                    DropdownOption {
+                        selected: current.trim() == ".bgm",
+                        label: ".bgm (BGM)".to_string(),
+                        insert_value: ".bgm".to_string(),
+                        detail: "AudioStopTarget".to_string(),
+                    },
+                    DropdownOption {
+                        selected: current.trim().starts_with(".named("),
+                        label: ".named(\"se1\")".to_string(),
+                        insert_value: ".named(\"se1\")".to_string(),
+                        detail: "AudioStopTarget".to_string(),
+                    },
+                    DropdownOption {
+                        selected: current.trim().starts_with('"'),
+                        label: "\"se1\"".to_string(),
+                        insert_value: "\"se1\"".to_string(),
+                        detail: "Channel String".to_string(),
+                    },
+                ];
+            }
             options_for_param(param, current, project, None)
         }
         DropdownTarget::FluentModifierArg {
@@ -6741,8 +7087,10 @@ fn build_dropdown_options(
                 return Vec::new();
             };
             let param0 = ms.params.first().cloned().unwrap_or(FluentParamSchema {
+                name: String::new(),
                 kind: FluentParamKind::Any,
                 optional: false,
+                nullable: false,
             });
             let actor_hint =
                 infer_actor_character_id(project, root_callee, *receiver_is_var, root_args);
@@ -6857,31 +7205,23 @@ fn build_dropdown_options(
                 }
                 _ => "",
             };
-            let active_script = project.active_tab.as_deref().unwrap_or("startup.hks");
-            project
-                .assets
-                .ui_scripts
-                .iter()
-                .map(|path| {
-                    let mod_ref = EditorProject::format_relative_script_target(active_script, path);
-                    let fn_name = project
-                        .documents
-                        .get(path)
-                        .and_then(|d| hiraku_script::parse_program(&d.source).ok())
-                        .and_then(|p| hiraku_ui::exported_ui_functions(&p).into_iter().next())
-                        .unwrap_or_else(|| "view".to_string());
-                    let expr = format!("{mod_ref}.{fn_name}");
-                    let root_mod = path.trim_end_matches(".hks").replace('/', ".");
-                    let alt_root = format!("@root.{root_mod}.{fn_name}");
-                    let alt_short = format!("@{root_mod}.{fn_name}");
-                    DropdownOption {
-                        selected: current == expr || current == alt_root || current == alt_short,
-                        label: expr.clone(),
-                        insert_value: expr,
-                        detail: path.clone(),
-                    }
-                })
-                .collect()
+            collect_ui_screen_options(project, current)
+        }
+        DropdownTarget::ScopedArgUiScreen { arg_index } => {
+            let current = match draft {
+                CommandFields::ScopedBlock { args, .. } => {
+                    args.get(*arg_index).map(String::as_str).unwrap_or("").trim()
+                }
+                _ => "",
+            };
+            collect_ui_screen_options(project, current)
+        }
+        DropdownTarget::FluentReceiverHandle { builder_type } => {
+            let current = match draft {
+                CommandFields::FluentCall { root_callee, .. } => root_callee.trim(),
+                _ => "",
+            };
+            collect_tracked_handle_options(project, builder_type, current)
         }
         DropdownTarget::ConditionLhs { path } => {
             let current = match draft {
@@ -6916,6 +7256,14 @@ fn build_dropdown_options(
                     label: format!("profile[\"{key}\"]"),
                     insert_value: expr,
                     detail: format!("profile {ty}"),
+                });
+            }
+            for q in BUILTIN_CONDITION_QUERIES {
+                opts.push(DropdownOption {
+                    selected: current.trim() == q.expr,
+                    label: q.label.to_string(),
+                    insert_value: q.expr.to_string(),
+                    detail: q.description.to_string(),
                 });
             }
             for sig in collect_project_functions(project, project.active_tab.as_deref()) {
@@ -7009,14 +7357,18 @@ fn short_param_kind_name(param: &FluentParamSchema) -> String {
         FluentParamKind::Float => "Float".to_string(),
         FluentParamKind::Duration => "Duration".to_string(),
         FluentParamKind::String { asset_hint } => match asset_hint {
+            AssetHint::Character => "Character".into(),
             AssetHint::CharacterPose => "Pose".into(),
             AssetHint::CharacterMotion => "Motion".into(),
             AssetHint::Texture => "Texture".into(),
             AssetHint::Music => "Music".into(),
             AssetHint::Sfx => "SFX".into(),
             AssetHint::Voice => "Voice".into(),
+            AssetHint::Movie => "Movie".into(),
+            AssetHint::Stage => "Stage".into(),
+            AssetHint::Effect => "Effect".into(),
             AssetHint::Script => "Script".into(),
-            _ => "String".into(),
+            AssetHint::None => "String".into(),
         },
         FluentParamKind::Enum { enum_names } => enum_names.join(" | "),
         FluentParamKind::Handle { type_name } => type_name.clone(),
@@ -7229,10 +7581,47 @@ fn options_for_param(
                         })
                         .collect()
                 }
+                AssetHint::Stage => discover_project_assets_by_suffix(
+                    &project.root,
+                    &[".stage.hson", ".glb", ".gltf"],
+                    64,
+                )
+                .into_iter()
+                .map(|rel| {
+                    let quoted = format!("\"{}\"", crate::model::command_list::escape_hks_string(&rel));
+                    DropdownOption {
+                        selected: current.trim() == quoted,
+                        label: rel,
+                        insert_value: quoted,
+                        detail: "stage".to_string(),
+                    }
+                })
+                .collect(),
+                AssetHint::Effect => discover_project_assets_by_suffix(
+                    &project.root,
+                    &[".effect.hson"],
+                    64,
+                )
+                .into_iter()
+                .map(|rel| {
+                    let quoted = format!("\"{}\"", crate::model::command_list::escape_hks_string(&rel));
+                    DropdownOption {
+                        selected: current.trim() == quoted,
+                        label: rel,
+                        insert_value: quoted,
+                        detail: "effect".to_string(),
+                    }
+                })
+                .collect(),
                 _ => Vec::new(),
             }
         }
-        _ => Vec::new(),
+        FluentParamKind::Handle { type_name } => {
+            collect_tracked_handle_options(project, type_name, current.trim())
+        }
+        FluentParamKind::Int | FluentParamKind::Float | FluentParamKind::Duration | FluentParamKind::Any => {
+            Vec::new()
+        }
     }
 }
 
@@ -7385,6 +7774,22 @@ fn default_expr_for_kind(
                 .first()
                 .map(|id| format!("\"{}\"", crate::model::command_list::escape_hks_string(id)))
                 .unwrap_or_else(|| "\"\"".into()),
+            AssetHint::Stage => discover_project_assets_by_suffix(
+                &project.root,
+                &[".stage.hson", ".glb", ".gltf"],
+                1,
+            )
+            .first()
+            .map(|id| format!("\"{}\"", crate::model::command_list::escape_hks_string(id)))
+            .unwrap_or_else(|| "\"room.stage.hson\"".into()),
+            AssetHint::Effect => discover_project_assets_by_suffix(
+                &project.root,
+                &[".effect.hson"],
+                1,
+            )
+            .first()
+            .map(|id| format!("\"{}\"", crate::model::command_list::escape_hks_string(id)))
+            .unwrap_or_else(|| "\"effect\"".into()),
             _ => "\"\"".into(),
         },
         FluentParamKind::Enum { enum_names } => enum_names
@@ -7404,7 +7809,25 @@ fn default_expr_for_kind(
                 }
             })
             .unwrap_or_else(|| ".".into()),
-        FluentParamKind::Handle { .. } | FluentParamKind::Any => "\"\"".into(),
+        FluentParamKind::Handle { type_name } => {
+            if type_name == "PostProcess" {
+                ".identity".into()
+            } else {
+                collect_tracked_handle_options(project, type_name, "")
+                    .into_iter()
+                    .next()
+                    .map(|o| o.insert_value)
+                    .unwrap_or_else(|| match type_name.as_str() {
+                        "Stage" => "room".into(),
+                        "Countdown" => "timer".into(),
+                        "MountedUi" => "hud".into(),
+                        "MovieOperation" => "movie_op".into(),
+                        "Actor" => "actor".into(),
+                        _ => "handle".into(),
+                    })
+            }
+        }
+        FluentParamKind::Any => "\"\"".into(),
     }
 }
 
@@ -7879,6 +8302,19 @@ fn on_dropdown_option_press(
                 && let Some(slot) = args.get_mut(arg_index)
             {
                 *slot = opt.insert_value;
+            }
+        }
+        DropdownTarget::ScopedArgUiScreen { arg_index } => {
+            if let CommandFields::ScopedBlock { args, .. } = draft {
+                while args.len() <= arg_index {
+                    args.push(String::new());
+                }
+                args[arg_index] = opt.insert_value;
+            }
+        }
+        DropdownTarget::FluentReceiverHandle { .. } => {
+            if let CommandFields::FluentCall { root_callee, .. } = draft {
+                *root_callee = opt.insert_value;
             }
         }
         DropdownTarget::ConditionLhs { path } => {
@@ -10009,6 +10445,1462 @@ fn spawn_condition_atom_card(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RgbaChannelSpec {
+    start_arg: usize,
+    has_alpha: bool,
+    is_byte_range: bool,
+}
+
+fn rgba_channel_spec(callee_or_method: &str, args: &[String]) -> Option<RgbaChannelSpec> {
+    match callee_or_method {
+        "tint" if args.len() >= 3 => Some(RgbaChannelSpec {
+            start_arg: 0,
+            has_alpha: args.len() >= 4,
+            is_byte_range: true,
+        }),
+        "colorGrade" if args.len() >= 4 => Some(RgbaChannelSpec {
+            start_arg: 0,
+            has_alpha: true,
+            is_byte_range: true,
+        }),
+        "color" if args.len() == 3 || args.len() == 4 => Some(RgbaChannelSpec {
+            start_arg: 0,
+            has_alpha: args.len() == 4,
+            is_byte_range: true,
+        }),
+        "scene.tintPicture" if args.len() >= 4 => Some(RgbaChannelSpec {
+            start_arg: 1,
+            has_alpha: args.len() >= 5,
+            is_byte_range: true,
+        }),
+        "setLightColor" if args.len() >= 4 => Some(RgbaChannelSpec {
+            start_arg: 1,
+            has_alpha: false,
+            is_byte_range: false,
+        }),
+        _ => None,
+    }
+}
+
+fn parse_rgba_preview(spec: RgbaChannelSpec, args: &[String]) -> ([f32; 4], String) {
+    let parse_ch = |idx: usize, default_val: f32| -> f32 {
+        let Some(raw) = args.get(idx).map(|s| s.trim()) else {
+            return default_val;
+        };
+        let Ok(v) = raw.parse::<f32>() else {
+            return default_val;
+        };
+        if spec.is_byte_range {
+            (v / 255.0).clamp(0.0, 1.0)
+        } else {
+            v.clamp(0.0, 1.0)
+        }
+    };
+    let r = parse_ch(spec.start_arg, 1.0);
+    let g = parse_ch(spec.start_arg + 1, 1.0);
+    let b = parse_ch(spec.start_arg + 2, 1.0);
+    let a = if spec.has_alpha {
+        parse_ch(spec.start_arg + 3, 1.0)
+    } else {
+        1.0
+    };
+    let rb = (r * 255.0).round() as u8;
+    let gb = (g * 255.0).round() as u8;
+    let bb = (b * 255.0).round() as u8;
+    let hex = if spec.has_alpha {
+        let ab = (a * 255.0).round() as u8;
+        format!("#{rb:02X}{gb:02X}{bb:02X}{ab:02X}")
+    } else {
+        format!("#{rb:02X}{gb:02X}{bb:02X}")
+    };
+    ([r, g, b, a], hex)
+}
+
+fn format_rgba_channel(val: f32, is_byte_range: bool) -> String {
+    if is_byte_range {
+        ((val * 255.0).round() as i32).clamp(0, 255).to_string()
+    } else {
+        let clamped = val.clamp(0.0, 1.0);
+        let s = format!("{clamped:.2}");
+        let trimmed = s.trim_end_matches('0');
+        if trimmed.ends_with('.') {
+            format!("{trimmed}0")
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+fn spawn_rgba_swatch_editor(
+    commands: &mut Commands,
+    parent: Entity,
+    mod_index: Option<usize>,
+    spec: RgbaChannelSpec,
+    args: &[String],
+) {
+    let ([r, g, b, a], hex) = parse_rgba_preview(spec, args);
+    let swatch_color = Color::srgba(r, g, b, a);
+    let card = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(4),
+                padding: UiRect::all(px(5)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.6)})
+            BorderColor::all(colors::PANEL_BORDER.with_alpha(0.8))
+            Children [
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: px(6),
+                }
+                Children [
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(6),
+                    }
+                    Children [
+                        Node {
+                            width: px(28),
+                            height: px(16),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(3)),
+                        }
+                        BackgroundColor({swatch_color})
+                        BorderColor::all(colors::PANEL_BORDER)
+                        --
+                        Text({hex})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(10.0),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                    ]
+                    --
+                    Text({if spec.is_byte_range { "0..255" } else { "0.0..1.0" }})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                ]
+            ]
+        })
+        .id();
+
+    let presets: &[(&str, [f32; 4])] = &[
+        ("White", [1.0, 1.0, 1.0, 1.0]),
+        ("Warm", [1.0, 0.86, 0.71, 1.0]),
+        ("Sunset", [1.0, 0.65, 0.45, 1.0]),
+        ("Cool", [0.71, 0.84, 1.0, 1.0]),
+        ("Night", [0.35, 0.42, 0.62, 1.0]),
+        ("Sepia", [0.86, 0.75, 0.58, 1.0]),
+        ("Black", [0.0, 0.0, 0.0, 1.0]),
+    ];
+    let preset_row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(3),
+            }
+        })
+        .id();
+    for &(lbl, rgba) in presets {
+        let dot_col = Color::srgba(rgba[0], rgba[1], rgba[2], 1.0);
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                    padding: UiRect::axes(px(5), px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(3)),
+                }
+                BackgroundColor({colors::GRAPH_PORT_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                RgbaPresetChip {
+                    mod_index: {mod_index},
+                    start_arg: {spec.start_arg},
+                    has_alpha: {spec.has_alpha},
+                    is_byte_range: {spec.is_byte_range},
+                    rgba: {rgba},
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_rgba_preset_chip_press)
+                Children [
+                    Node {
+                        width: px(8),
+                        height: px(8),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(2)),
+                    }
+                    BackgroundColor({dot_col})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Pickable::IGNORE
+                    --
+                    Text({lbl})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(preset_row).add_child(chip);
+    }
+    if spec.has_alpha {
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(5), px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(3)),
+                }
+                BackgroundColor({colors::GRAPH_PORT_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                RgbaPresetChip {
+                    mod_index: {mod_index},
+                    start_arg: {spec.start_arg},
+                    has_alpha: true,
+                    is_byte_range: {spec.is_byte_range},
+                    rgba: {[r, g, b, 0.5]},
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_rgba_preset_chip_press)
+                Children [
+                    Text("50% Alpha")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(preset_row).add_child(chip);
+    }
+    commands.entity(card).add_child(preset_row);
+    commands.entity(parent).add_child(card);
+}
+
+fn on_rgba_preset_chip_press(
+    mut press: On<PointerPress>,
+    q_chips: Query<&RgbaPresetChip>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(chip) = q_chips.get(press.event_target()) else {
+        return;
+    };
+    let Some(CommandFields::FluentCall {
+        root_args,
+        modifiers,
+        ..
+    }) = state.draft.as_mut()
+    else {
+        return;
+    };
+    let args = match chip.mod_index {
+        None => Some(root_args),
+        Some(idx) => modifiers.get_mut(idx).map(|m| &mut m.args),
+    };
+    if let Some(args) = args {
+        let count = if chip.has_alpha { 4 } else { 3 };
+        while args.len() < chip.start_arg + count {
+            args.push(format_rgba_channel(1.0, chip.is_byte_range));
+        }
+        for i in 0..count {
+            args[chip.start_arg + i] = format_rgba_channel(chip.rgba[i], chip.is_byte_range);
+        }
+        if let Some(updated) = state.draft.clone() {
+            project.apply_inspector_edit_and_save(updated);
+        }
+    }
+    press.propagate(false);
+}
+
+fn spawn_dialogue_mode_chips(commands: &mut Commands, parent: Entity, active_mode: DialogueMode) {
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::FlexStart,
+                column_gap: px(6),
+            }
+            Children [
+                Node {
+                    width: px(92),
+                    flex_shrink: 0.0,
+                    padding: UiRect::top(px(3)),
+                }
+                Children [
+                    Text("Mode")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                ]
+            ]
+        })
+        .id();
+    let wrap = commands
+        .spawn_scene(bsn! {
+            Node {
+                flex_grow: 1.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(3),
+            }
+        })
+        .id();
+    for mode in DialogueMode::ALL {
+        let active = mode == active_mode;
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(6), px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                DialogueModeChip({mode})
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_dialogue_mode_chip_press)
+                Children [
+                    Text({mode.label()})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(wrap).add_child(chip);
+    }
+    commands.entity(row).add_child(wrap);
+    commands.entity(parent).add_child(row);
+}
+
+fn on_dialogue_mode_chip_press(
+    mut press: On<PointerPress>,
+    q_chips: Query<&DialogueModeChip>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(&DialogueModeChip(next_mode)) = q_chips.get(press.event_target()) else {
+        return;
+    };
+    if let Some(CommandFields::Dialogue {
+        mode,
+        speaker,
+        speaker_is_ident,
+        language,
+        ..
+    }) = state.draft.as_mut()
+    {
+        *mode = next_mode;
+        if next_mode.is_actor_chain() {
+            *speaker_is_ident = true;
+            if speaker.trim().is_empty() {
+                *speaker = "actor.pose(\"smile\")".to_string();
+            }
+        } else if next_mode.has_reading() && language.trim().is_empty() {
+            *language = "ja".to_string();
+        }
+        if let Some(updated) = state.draft.clone() {
+            project.apply_inspector_edit_and_save(updated);
+        }
+    }
+    press.propagate(false);
+}
+
+fn spawn_audio_looped_chips(commands: &mut Commands, parent: Entity, current: Option<bool>) {
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+            }
+            Children [
+                Node {
+                    width: px(92),
+                    flex_shrink: 0.0,
+                }
+                Children [
+                    Text("Looped")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                ]
+            ]
+        })
+        .id();
+    let wrap = commands
+        .spawn_scene(bsn! {
+            Node {
+                flex_grow: 1.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(3),
+            }
+        })
+        .id();
+    for (val, lbl) in [
+        (None, "Default"),
+        (Some(true), "Loop On"),
+        (Some(false), "Loop Off"),
+    ] {
+        let active = current == val;
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(6), px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                AudioLoopedChip({val})
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_audio_looped_chip_press)
+                Children [
+                    Text({lbl})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(wrap).add_child(chip);
+    }
+    commands.entity(row).add_child(wrap);
+    commands.entity(parent).add_child(row);
+}
+
+fn on_audio_looped_chip_press(
+    mut press: On<PointerPress>,
+    q_chips: Query<&AudioLoopedChip>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(&AudioLoopedChip(val)) = q_chips.get(press.event_target()) else {
+        return;
+    };
+    if let Some(CommandFields::Audio {
+        kind,
+        channel,
+        looped,
+        ..
+    }) = state.draft.as_mut()
+    {
+        *looped = val;
+        if val.is_some() && kind == "sfx" && channel.trim().is_empty() {
+            *channel = "se1".to_string();
+        }
+        if let Some(updated) = state.draft.clone() {
+            project.apply_inspector_edit_and_save(updated);
+        }
+    }
+    press.propagate(false);
+}
+
+fn spawn_audio_stop_action_chips(
+    commands: &mut Commands,
+    parent: Entity,
+    active_action: AudioStopAction,
+) {
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::FlexStart,
+                column_gap: px(6),
+            }
+            Children [
+                Node {
+                    width: px(92),
+                    flex_shrink: 0.0,
+                    padding: UiRect::top(px(3)),
+                }
+                Children [
+                    Text("Action")
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({colors::TEXT_MUTED})
+                ]
+            ]
+        })
+        .id();
+    let wrap = commands
+        .spawn_scene(bsn! {
+            Node {
+                flex_grow: 1.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(3),
+            }
+        })
+        .id();
+    for action in AudioStopAction::ALL {
+        let active = action == active_action;
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(6), px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                AudioStopActionChip({action})
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_audio_stop_action_chip_press)
+                Children [
+                    Text({action.label()})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(wrap).add_child(chip);
+    }
+    commands.entity(row).add_child(wrap);
+    commands.entity(parent).add_child(row);
+}
+
+fn on_audio_stop_action_chip_press(
+    mut press: On<PointerPress>,
+    q_chips: Query<&AudioStopActionChip>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(&AudioStopActionChip(next_action)) = q_chips.get(press.event_target()) else {
+        return;
+    };
+    if let Some(CommandFields::AudioStop {
+        action,
+        channel,
+        duration,
+        awaited,
+    }) = state.draft.as_mut()
+    {
+        *action = next_action;
+        if next_action.uses_channel() && channel.trim().is_empty() {
+            *channel = "se1".to_string();
+        }
+        if !next_action.supports_fade_and_await() {
+            duration.clear();
+            *awaited = false;
+        }
+        if let Some(updated) = state.draft.clone() {
+            project.apply_inspector_edit_and_save(updated);
+        }
+    }
+    press.propagate(false);
+}
+
+fn spawn_scoped_arg_text_field(
+    commands: &mut Commands,
+    parent: Entity,
+    label: &str,
+    arg_index: usize,
+    value: &str,
+) {
+    let input_entity = commands
+        .spawn_scene(bsn! {
+            @FeathersTextInput
+            ScopedArgFieldBinding { arg_index: {arg_index} }
+            InitialFieldValue({value.to_string()})
+            InheritableFont {
+                font: fonts::MONO,
+                font_size: size::COMPACT_FONT,
+            }
+            AutocompleteContext::HksCode
+            on(on_field_text_changed)
+        })
+        .id();
+    let assigned = !value.trim().is_empty();
+    let box_ent = commands
+        .spawn_scene(bsn! {
+            @FeathersTextInputContainer
+            Node {
+                flex_grow: 1.0,
+                min_width: px(0),
+                min_height: px(25),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BorderColor::all(if assigned { colors::FIELD_ASSIGNED_BORDER } else { colors::FIELD_UNASSIGNED_BORDER })
+        })
+        .id();
+    commands.entity(box_ent).add_child(input_entity);
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+            }
+            Children [
+                Node {
+                    width: px(92),
+                    flex_shrink: 0.0,
+                    overflow: Overflow::clip(),
+                }
+                Children [
+                    Text({label.to_string()})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(11.0),
+                    }
+                    TextColor({if assigned { colors::TEXT_PRIMARY } else { colors::FIELD_UNASSIGNED_TEXT }})
+                ]
+            ]
+        })
+        .id();
+    commands.entity(row).add_child(box_ent);
+    commands.entity(parent).add_child(row);
+}
+
+fn spawn_scoped_arg_preset_chips(
+    commands: &mut Commands,
+    parent: Entity,
+    arg_index: usize,
+    options: &[(&str, &str)],
+    current: &str,
+) {
+    let wrap = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(3),
+            }
+        })
+        .id();
+    for &(val, lbl) in options {
+        let active = current.trim() == val;
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(6), px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(3)),
+                }
+                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                ScopedArgPresetChip {
+                    arg_index: {arg_index},
+                    value: {val.to_string()},
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_scoped_arg_preset_chip_press)
+                Children [
+                    Text({lbl.to_string()})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(wrap).add_child(chip);
+    }
+    commands.entity(parent).add_child(wrap);
+}
+
+fn on_scoped_arg_preset_chip_press(
+    mut press: On<PointerPress>,
+    q_chips: Query<&ScopedArgPresetChip>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(chip) = q_chips.get(press.event_target()) else {
+        return;
+    };
+    if let Some(CommandFields::ScopedBlock { args, .. }) = state.draft.as_mut() {
+        while args.len() <= chip.arg_index {
+            args.push(String::new());
+        }
+        args[chip.arg_index] = chip.value.clone();
+        if let Some(updated) = state.draft.clone() {
+            project.apply_inspector_edit_and_save(updated);
+        }
+    }
+    press.propagate(false);
+}
+
+fn spawn_scoped_block_inspector(
+    commands: &mut Commands,
+    parent: Entity,
+    project: &EditorProject,
+    callee: &str,
+    args: &[String],
+) {
+    match callee.trim() {
+        "story.withClickSkip" => {
+            spawn_inline_note(
+                commands,
+                parent,
+                "Click-Skip Container: players can click to fast-forward animations inside this block.",
+            );
+        }
+        "story.withInput" => {
+            spawn_inline_note(
+                commands,
+                parent,
+                "Scoped Input Policy: temporarily overrides player input inside this block.",
+            );
+            let current = args.first().map(String::as_str).unwrap_or(".{ enabled: false }");
+            spawn_scoped_arg_text_field(commands, parent, "Patch", 0, current);
+            spawn_input_patch_editor(commands, parent, InputPatchTarget::ScopedArg(0), current);
+        }
+        "ui.withRole" => {
+            spawn_inline_note(
+                commands,
+                parent,
+                "Scoped UI Role: temporarily swaps a UI role screen for commands inside this block.",
+            );
+            let role_val = args.first().map(String::as_str).unwrap_or(".dialogue");
+            let screen_val = args.get(1).map(String::as_str).unwrap_or("");
+            spawn_scoped_arg_text_field(commands, parent, "Role", 0, role_val);
+            spawn_scoped_arg_preset_chips(commands, parent, 0, UI_ROLE_PRESETS, role_val);
+            spawn_scoped_arg_text_field(commands, parent, "UI Screen", 1, screen_val);
+            if !project.assets.ui_scripts.is_empty() {
+                spawn_dropdown_trigger_row(
+                    commands,
+                    parent,
+                    "Pick Screen",
+                    screen_val,
+                    "Pick @ui screen...",
+                    DropdownTarget::ScopedArgUiScreen { arg_index: 1 },
+                );
+            }
+        }
+        _ => {
+            let note = if args.is_empty() {
+                format!("Scoped container block `{callee}()`")
+            } else {
+                format!("Scoped container block `{callee}({})`", args.join(", "))
+            };
+            spawn_inline_note(commands, parent, &note);
+            for (idx, val) in args.iter().enumerate() {
+                spawn_scoped_arg_text_field(commands, parent, &format!("Arg {}", idx + 1), idx, val);
+            }
+        }
+    }
+    spawn_add_inside_block_buttons(commands, parent, "Add Inside Scope");
+}
+
+fn spawn_input_patch_editor(
+    commands: &mut Commands,
+    parent: Entity,
+    target: InputPatchTarget,
+    current_expr: &str,
+) {
+    let parsed = parse_input_patch_expr(current_expr).unwrap_or_default();
+    let card = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(4),
+                padding: UiRect::all(px(6)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.55)})
+            BorderColor::all(colors::PANEL_BORDER.with_alpha(0.8))
+            Children [
+                Text("Input Policy Presets")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::REGULAR),
+                    font_size: FontSize::Px(10.0),
+                }
+                TextColor({colors::TEXT_MUTED})
+            ]
+        })
+        .id();
+
+    let presets = [
+        ("Lock All", ".{ enabled: false }"),
+        ("Unlock All", ".{ enabled: true }"),
+        ("Stop Auto/Skip", ".{ fastForward: false, auto: false }"),
+        (
+            "Cutscene",
+            ".{ permissions: .{ fastForward: false, auto: false, rollback: false } }",
+        ),
+    ];
+    let preset_row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(3),
+            }
+        })
+        .id();
+    for (lbl, expr) in presets {
+        let active = current_expr.trim() == expr;
+        let btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(6), px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(3)),
+                }
+                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                InputPatchPresetBtn {
+                    target: {target},
+                    expr: {expr.to_string()},
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_input_patch_preset_press)
+                Children [
+                    Text({lbl})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(preset_row).add_child(btn);
+    }
+    commands.entity(card).add_child(preset_row);
+
+    let perms = parsed.permissions.clone().unwrap_or_default();
+    let rows: &[(&str, InputPatchField, Option<bool>)] = &[
+        ("Enabled", InputPatchField::Enabled, parsed.enabled),
+        ("Fast-Forward", InputPatchField::FastForward, parsed.fast_forward),
+        ("Auto Mode", InputPatchField::Auto, parsed.auto),
+        ("Perm: Advance", InputPatchField::PermAdvance, perms.advance),
+        ("Perm: Pause", InputPatchField::PermPause, perms.pause),
+        ("Perm: Skip", InputPatchField::PermFastForward, perms.fast_forward),
+        ("Perm: Skip Movie", InputPatchField::PermSkipMovie, perms.skip_movie),
+        ("Perm: Auto", InputPatchField::PermAuto, perms.auto),
+        ("Perm: Hide UI", InputPatchField::PermVisibility, perms.visibility),
+        ("Perm: History", InputPatchField::PermHistory, perms.history),
+        ("Perm: Rollback", InputPatchField::PermRollback, perms.rollback),
+    ];
+
+    for &(lbl, field, cur_val) in rows {
+        let row = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: px(4),
+                }
+                Children [
+                    Text({lbl})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({if cur_val.is_some() { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                ]
+            })
+            .id();
+        let segs = commands
+            .spawn_scene(bsn! {
+                Node {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(2),
+                }
+            })
+            .id();
+        for (opt_val, opt_lbl) in [(None, "—"), (Some(true), "On"), (Some(false), "Off")] {
+            let active = cur_val == opt_val;
+            let pill = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(5), px(1)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                    BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                    InputPatchToggleBtn {
+                        target: {target},
+                        field: {field},
+                        value: {opt_val},
+                    }
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_input_patch_toggle_press)
+                    Children [
+                        Text({opt_lbl})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(9.0),
+                        }
+                        TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(segs).add_child(pill);
+        }
+        commands.entity(row).add_child(segs);
+        commands.entity(card).add_child(row);
+    }
+
+    commands.entity(parent).add_child(card);
+}
+
+fn apply_input_patch_field(
+    patch: &mut InputPatchModel,
+    field: InputPatchField,
+    value: Option<bool>,
+) {
+    match field {
+        InputPatchField::Enabled => patch.enabled = value,
+        InputPatchField::FastForward => patch.fast_forward = value,
+        InputPatchField::Auto => patch.auto = value,
+        _ => {
+            let perms = patch
+                .permissions
+                .get_or_insert_with(InputPermissionsModel::default);
+            match field {
+                InputPatchField::PermAdvance => perms.advance = value,
+                InputPatchField::PermPause => perms.pause = value,
+                InputPatchField::PermFastForward => perms.fast_forward = value,
+                InputPatchField::PermSkipMovie => perms.skip_movie = value,
+                InputPatchField::PermAuto => perms.auto = value,
+                InputPatchField::PermVisibility => perms.visibility = value,
+                InputPatchField::PermHistory => perms.history = value,
+                InputPatchField::PermRollback => perms.rollback = value,
+                _ => {}
+            }
+            if perms.is_empty() {
+                patch.permissions = None;
+            }
+        }
+    }
+}
+
+fn get_input_patch_slot(draft: &mut CommandFields, target: InputPatchTarget) -> Option<&mut String> {
+    match (draft, target) {
+        (CommandFields::ActionCall { args, .. }, InputPatchTarget::ActionArg(idx))
+        | (CommandFields::ScopedBlock { args, .. }, InputPatchTarget::ScopedArg(idx)) => {
+            while args.len() <= idx {
+                args.push(".{}".to_string());
+            }
+            args.get_mut(idx)
+        }
+        _ => None,
+    }
+}
+
+fn on_input_patch_preset_press(
+    mut press: On<PointerPress>,
+    q_btns: Query<&InputPatchPresetBtn>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(btn) = q_btns.get(press.event_target()) else {
+        return;
+    };
+    if let Some(draft) = state.draft.as_mut()
+        && let Some(slot) = get_input_patch_slot(draft, btn.target)
+    {
+        *slot = btn.expr.clone();
+        if let Some(updated) = state.draft.clone() {
+            project.apply_inspector_edit_and_save(updated);
+        }
+    }
+    press.propagate(false);
+}
+
+fn on_input_patch_toggle_press(
+    mut press: On<PointerPress>,
+    q_btns: Query<&InputPatchToggleBtn>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(&btn) = q_btns.get(press.event_target()) else {
+        return;
+    };
+    if let Some(draft) = state.draft.as_mut()
+        && let Some(slot) = get_input_patch_slot(draft, btn.target)
+    {
+        let mut patch = parse_input_patch_expr(slot).unwrap_or_default();
+        apply_input_patch_field(&mut patch, btn.field, btn.value);
+        *slot = format_input_patch_expr(&patch);
+        if let Some(updated) = state.draft.clone() {
+            project.apply_inspector_edit_and_save(updated);
+        }
+    }
+    press.propagate(false);
+}
+
+fn spawn_audio_volume_target_chips(commands: &mut Commands, parent: Entity, current: &str) {
+    let parsed = parse_audio_volume_target(current);
+    let named_ch = match &parsed {
+        Some(AudioVolumeTarget::Named(ch)) | Some(AudioVolumeTarget::ChannelString(ch))
+            if !ch.trim().is_empty() =>
+        {
+            ch.clone()
+        }
+        _ => "se1".to_string(),
+    };
+    let options = [
+        (
+            format_audio_volume_target(&AudioVolumeTarget::Bgm),
+            "BGM (.bgm)",
+            matches!(parsed, Some(AudioVolumeTarget::Bgm)),
+        ),
+        (
+            format_audio_volume_target(&AudioVolumeTarget::Named(named_ch.clone())),
+            "Named (.named)",
+            matches!(parsed, Some(AudioVolumeTarget::Named(_))),
+        ),
+        (
+            format_audio_volume_target(&AudioVolumeTarget::ChannelString(named_ch)),
+            "Channel String",
+            matches!(parsed, Some(AudioVolumeTarget::ChannelString(_))),
+        ),
+    ];
+    let row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(3),
+                padding: UiRect::left(px(98)),
+            }
+        })
+        .id();
+    for (val, lbl, active) in options {
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(6), px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(3)),
+                }
+                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                AudioVolumeTargetChip { value: {val} }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_audio_volume_target_chip_press)
+                Children [
+                    Text({lbl})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(row).add_child(chip);
+    }
+    commands.entity(parent).add_child(row);
+}
+
+fn on_audio_volume_target_chip_press(
+    mut press: On<PointerPress>,
+    q_chips: Query<&AudioVolumeTargetChip>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(chip) = q_chips.get(press.event_target()) else {
+        return;
+    };
+    if let Some(CommandFields::FluentCall { root_args, .. }) = state.draft.as_mut() {
+        if root_args.is_empty() {
+            root_args.push(chip.value.clone());
+        } else {
+            root_args[0] = chip.value.clone();
+        }
+        if let Some(updated) = state.draft.clone() {
+            project.apply_inspector_edit_and_save(updated);
+        }
+    }
+    press.propagate(false);
+}
+
+fn spawn_fluent_family_switcher(
+    commands: &mut Commands,
+    parent: Entity,
+    alternatives: &[(&str, &str)],
+    active_key: &str,
+    is_var_method: bool,
+) {
+    let bar = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                flex_wrap: FlexWrap::Wrap,
+                column_gap: px(4),
+                row_gap: px(3),
+                padding: UiRect::vertical(px(2)),
+            }
+        })
+        .id();
+    for &(target, lbl) in alternatives {
+        let active = active_key == target;
+        let chip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(6), px(2)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({if active { colors::TAB_ACTIVE_BG } else { colors::GRAPH_PORT_BG }})
+                BorderColor::all(if active { colors::TAB_ACTIVE_BORDER } else { colors::PANEL_BORDER })
+                FluentFamilySwitchChip {
+                    target: {target.to_string()},
+                    is_var_method: {is_var_method},
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_fluent_family_switch_press)
+                Children [
+                    Text({lbl})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({if active { colors::TEXT_PRIMARY } else { colors::TEXT_MUTED }})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(bar).add_child(chip);
+    }
+    commands.entity(parent).add_child(bar);
+}
+
+fn default_expr_for_fluent_param(
+    param: &FluentParamSchema,
+    callee: &str,
+    project: &EditorProject,
+) -> String {
+    if param.nullable {
+        return "null".to_string();
+    }
+    match (param.name.as_str(), &param.kind) {
+        ("Width", FluentParamKind::Int) => "64".to_string(),
+        ("Height", FluentParamKind::Int) => "64".to_string(),
+        ("Width", FluentParamKind::Float) => "640".to_string(),
+        ("Height", FluentParamKind::Float) => "360".to_string(),
+        ("Red" | "Green" | "Blue" | "Alpha", FluentParamKind::Int) => "255".to_string(),
+        ("Red" | "Green" | "Blue" | "Alpha", FluentParamKind::Float) => "1.0".to_string(),
+        ("Interval", FluentParamKind::Duration) => "50ms".to_string(),
+        ("ID", FluentParamKind::String { asset_hint: AssetHint::None }) => "\"pic1\"".to_string(),
+        ("Name" | "Region", FluentParamKind::String { asset_hint: AssetHint::None })
+            if callee.contains("Clip") || callee.contains("clip") =>
+        {
+            "\"clip1\"".to_string()
+        }
+        _ => default_expr_for_kind(&param.kind, project, None),
+    }
+}
+
+fn switch_fluent_family_call(
+    draft: &mut CommandFields,
+    target: &str,
+    is_var_method: bool,
+    project: &EditorProject,
+) -> bool {
+    let CommandFields::FluentCall {
+        root_callee,
+        receiver_is_var,
+        builder_type,
+        root_args,
+        modifiers,
+        ..
+    } = draft
+    else {
+        return false;
+    };
+    let schema = story_fluent_schema();
+    if is_var_method && *receiver_is_var {
+        let Some(builder) = schema.builder(builder_type) else {
+            return false;
+        };
+        let Some(ms) = builder.methods.iter().find(|m| m.name == target) else {
+            return false;
+        };
+        let had_await = modifiers.last().is_some_and(|m| m.method == "await");
+        let default_args = default_fluent_method_args(ms, project, None);
+        modifiers.clear();
+        modifiers.push(FluentModifierCall {
+            method: ms.name.clone(),
+            args: default_args,
+        });
+        if had_await
+            && schema
+                .builder(&ms.return_type)
+                .is_some_and(|b| b.methods.iter().any(|m| m.name == "await"))
+        {
+            modifiers.push(FluentModifierCall {
+                method: "await".to_string(),
+                args: Vec::new(),
+            });
+        }
+        return true;
+    }
+
+    let Some(new_ctor) = schema.constructor(target) else {
+        return false;
+    };
+    let old_first = root_args.first().cloned();
+    let old_ctor_first_kind = schema
+        .constructor(root_callee)
+        .and_then(|c| c.params.first())
+        .map(|p| p.kind.clone());
+    let mut next_args = Vec::new();
+    for (idx, param) in new_ctor.params.iter().enumerate() {
+        if param.optional {
+            continue;
+        }
+        if idx == 0
+            && let (Some(prev), Some(old_kind)) = (&old_first, &old_ctor_first_kind)
+            && *old_kind == param.kind
+        {
+            next_args.push(prev.clone());
+            continue;
+        }
+        next_args.push(default_expr_for_fluent_param(
+            param,
+            &new_ctor.callee,
+            project,
+        ));
+    }
+    *root_callee = new_ctor.callee.clone();
+    *builder_type = new_ctor.builder_type.clone();
+    *root_args = next_args;
+
+    // Preserve modifiers that remain valid on the new builder (e.g. `.time`, `.easing`, `.await`).
+    if let Some(new_builder) = schema.builder(builder_type) {
+        modifiers.retain(|m| new_builder.methods.iter().any(|bm| bm.name == m.method));
+    } else {
+        modifiers.clear();
+    }
+    true
+}
+
+fn on_fluent_family_switch_press(
+    mut press: On<PointerPress>,
+    q_chips: Query<&FluentFamilySwitchChip>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(chip) = q_chips.get(press.event_target()) else {
+        return;
+    };
+    if let Some(draft) = state.draft.as_mut()
+        && switch_fluent_family_call(draft, &chip.target, chip.is_var_method, &project)
+        && let Some(updated) = state.draft.clone()
+    {
+        project.apply_inspector_edit_and_save(updated);
+    }
+    press.propagate(false);
+}
+
+fn collect_ui_screen_options(project: &EditorProject, current: &str) -> Vec<DropdownOption> {
+    let active_script = project.active_tab.as_deref().unwrap_or("startup.hks");
+    project
+        .assets
+        .ui_scripts
+        .iter()
+        .map(|path| {
+            let mod_ref = EditorProject::format_relative_script_target(active_script, path);
+            let fn_name = project
+                .documents
+                .get(path)
+                .and_then(|d| hiraku_script::parse_program(&d.source).ok())
+                .and_then(|p| hiraku_ui::exported_ui_functions(&p).into_iter().next())
+                .unwrap_or_else(|| "view".to_string());
+            let expr = format!("{mod_ref}.{fn_name}");
+            let root_mod = path.trim_end_matches(".hks").replace('/', ".");
+            let alt_root = format!("@root.{root_mod}.{fn_name}");
+            let alt_short = format!("@{root_mod}.{fn_name}");
+            DropdownOption {
+                selected: current == expr || current == alt_root || current == alt_short,
+                label: expr.clone(),
+                insert_value: expr,
+                detail: path.clone(),
+            }
+        })
+        .collect()
+}
+
+fn collect_tracked_handle_options(
+    project: &EditorProject,
+    type_name: &str,
+    current: &str,
+) -> Vec<DropdownOption> {
+    let Some(doc) = project.active_doc() else {
+        return Vec::new();
+    };
+    let cur_line = project
+        .selected_command
+        .and_then(|id| doc.commands.iter().find(|c| c.id == id))
+        .map(|c| c.line);
+    let mut handles = script_handles_for_type(&doc.source, type_name, cur_line);
+    if handles.is_empty() && cur_line.is_some() {
+        handles = script_handles_for_type(&doc.source, type_name, None);
+    }
+    handles
+        .into_iter()
+        .map(|name| DropdownOption {
+            selected: current == name,
+            label: name.clone(),
+            insert_value: name,
+            detail: type_name.to_string(),
+        })
+        .collect()
+}
+
+fn discover_project_assets_by_suffix(
+    root: &std::path::Path,
+    suffixes: &[&str],
+    limit: usize,
+) -> Vec<String> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        suffixes: &[&str],
+        out: &mut Vec<String>,
+        limit: usize,
+    ) {
+        if out.len() >= limit {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if out.len() >= limit {
+                break;
+            }
+            if p.is_dir() {
+                let skip = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| matches!(n, ".git" | "target" | "temp" | "node_modules"));
+                if !skip {
+                    walk(root, &p, suffixes, out, limit);
+                }
+            } else if let Some(rel) = p.strip_prefix(root).ok().and_then(|r| r.to_str()) {
+                let norm = rel.replace('\\', "/");
+                if suffixes.iter().any(|s| norm.ends_with(s)) {
+                    out.push(norm);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if root.exists() {
+        walk(root, root, suffixes, &mut out, limit);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10155,6 +12047,7 @@ mod tests {
             },
             &draft,
             &project,
+            None,
         );
         assert!(
             !opts.iter().any(|o| o.insert_value == "scale"),
@@ -10220,5 +12113,219 @@ mod tests {
             hit.map(|(k, _)| k),
             Some(ConditionDropKind::IntoGroup { group_path: vec![] })
         );
+    }
+
+    #[test]
+    fn wave0_printer_speed_presets_are_positive_multipliers_and_ui_roles_include_book() {
+        for &(val, _lbl) in PRINTER_SPEED_PRESETS {
+            let parsed: f32 = val.parse().expect("numeric speed multiplier");
+            assert!(parsed > 0.0, "printer.speed preset `{val}` must be > 0");
+        }
+        assert!(
+            UI_ROLE_PRESETS.iter().any(|&(val, _)| val == ".book"),
+            "UiRole presets must include `.book` (B8)"
+        );
+    }
+
+    #[test]
+    fn wave0_fluent_param_label_prefers_schema_name_over_generic_arg_n() {
+        let schema = story_fluent_schema();
+        let actor_builder = schema.builder("ActorBuilder").expect("ActorBuilder");
+        let tint = actor_builder
+            .methods
+            .iter()
+            .find(|m| m.name == "tint")
+            .expect("tint method");
+        let labels: Vec<String> = tint
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| fluent_param_label(i, p, tint.params.len() == 1))
+            .collect();
+        assert_eq!(labels, vec!["Red", "Green", "Blue", "Alpha"]);
+
+        // B6: nullable required Actor.clip(String?) emits `null` instead of 0 args
+        let project = EditorProject::load_embedded_demo();
+        let actor = schema.builder("Actor").expect("Actor");
+        let clip = actor
+            .methods
+            .iter()
+            .find(|m| m.name == "clip")
+            .expect("Actor.clip");
+        assert_eq!(default_fluent_method_args(clip, &project, None), vec!["null"]);
+    }
+
+    #[test]
+    fn rgba_swatch_handles_byte_and_float_channel_ranges() {
+        let tint_args = vec!["255".into(), "128".into(), "0".into(), "255".into()];
+        let spec = rgba_channel_spec("tint", &tint_args).expect("tint spec");
+        assert!(spec.is_byte_range && spec.has_alpha && spec.start_arg == 0);
+        let (rgba, hex) = parse_rgba_preview(spec, &tint_args);
+        assert_eq!(hex, "#FF8000FF");
+        assert!((rgba[0] - 1.0).abs() < 0.01);
+        assert_eq!(format_rgba_channel(0.5, true), "128");
+
+        let light_args = vec!["\"sun\"".into(), "1.0".into(), "0.5".into(), "0.25".into()];
+        let lspec = rgba_channel_spec("setLightColor", &light_args).expect("setLightColor spec");
+        assert!(!lspec.is_byte_range && !lspec.has_alpha && lspec.start_arg == 1);
+        let (_lrgba, lhex) = parse_rgba_preview(lspec, &light_args);
+        assert_eq!(lhex, "#FF8040");
+        assert_eq!(format_rgba_channel(0.5, false), "0.5");
+    }
+
+    #[test]
+    fn input_patch_toggle_and_fluent_family_switcher_preserve_context() {
+        let mut patch = InputPatchModel::default();
+        apply_input_patch_field(&mut patch, InputPatchField::Enabled, Some(false));
+        apply_input_patch_field(&mut patch, InputPatchField::PermRollback, Some(false));
+        let formatted = format_input_patch_expr(&patch);
+        let reparsed = parse_input_patch_expr(&formatted).expect("reparse");
+        assert_eq!(reparsed.enabled, Some(false));
+        assert_eq!(reparsed.permissions.as_ref().and_then(|p| p.rollback), Some(false));
+
+        let project = EditorProject::load_embedded_demo();
+        let mut draft = CommandFields::FluentCall {
+            root_callee: "scene.picture".into(),
+            receiver_is_var: false,
+            builder_type: "PictureShowBuilder".into(),
+            root_args: vec!["\"cg_overlay\"".into(), "\"bg_room\"".into()],
+            modifiers: vec![FluentModifierCall {
+                method: "time".into(),
+                args: vec!["0.5s".into()],
+            }],
+            handle_name: String::new(),
+        };
+        assert!(switch_fluent_family_call(
+            &mut draft,
+            "scene.hidePicture",
+            false,
+            &project
+        ));
+        if let CommandFields::FluentCall {
+            root_callee,
+            root_args,
+            modifiers,
+            ..
+        } = &draft
+        {
+            assert_eq!(root_callee, "scene.hidePicture");
+            assert_eq!(root_args.first().map(String::as_str), Some("\"cg_overlay\""));
+            assert!(modifiers.iter().any(|m| m.method == "time"));
+        } else {
+            panic!("expected FluentCall");
+        }
+    }
+
+    #[test]
+    fn action_callee_preset_chips_emit_valid_arity_and_arg_shapes() {
+        let mut callee = "story.sceneTitles".to_string();
+        let mut args = vec!["[\"Chapter 1\"]".to_string()];
+
+        apply_action_callee_preset(&mut callee, &mut args, "story.input");
+        assert_eq!(callee, "story.input");
+        assert_eq!(args, vec![".{ enabled: false }"]);
+
+        apply_action_callee_preset(&mut callee, &mut args, "story.sceneTitles");
+        assert_eq!(callee, "story.sceneTitles");
+        assert_eq!(args, vec!["[\"Chapter 1\"]"]);
+
+        apply_action_callee_preset(&mut callee, &mut args, "story.markScene");
+        assert_eq!(callee, "story.markScene");
+        assert!(args.is_empty(), "story.markScene is 0-arg");
+
+        args = vec!["\"stale\"".to_string()];
+        apply_action_callee_preset(&mut callee, &mut args, "story.markOrigin");
+        assert_eq!(callee, "story.markOrigin");
+        assert!(args.is_empty(), "story.markOrigin is 0-arg");
+
+        apply_action_callee_preset(&mut callee, &mut args, "printer.waitForReveal");
+        assert_eq!(callee, "printer.waitForReveal");
+        assert_eq!(args, vec!["8"]);
+
+        args = vec!["0".to_string()];
+        apply_action_callee_preset(&mut callee, &mut args, "printer.speed");
+        assert_eq!(callee, "printer.speed");
+        assert_eq!(args, vec!["1.0"]);
+
+        args = vec!["2.0".to_string()];
+        apply_action_callee_preset(&mut callee, &mut args, "printer.speed");
+        assert_eq!(args, vec!["2.0"]);
+    }
+
+    #[test]
+    fn fluent_family_switcher_emits_valid_defaults_for_post_process_noise_clip_and_tint() {
+        let project = EditorProject::load_embedded_demo();
+
+        let mut draft = CommandFields::FluentCall {
+            root_callee: "scene.curtain".into(),
+            receiver_is_var: false,
+            builder_type: "CurtainBuilder".into(),
+            root_args: vec!["1.0".into()],
+            modifiers: Vec::new(),
+            handle_name: String::new(),
+        };
+        assert!(switch_fluent_family_call(
+            &mut draft,
+            "scene.postProcess",
+            false,
+            &project
+        ));
+        if let CommandFields::FluentCall { root_args, .. } = &draft {
+            assert_eq!(root_args.get(1).map(String::as_str), Some(".identity"));
+        } else {
+            panic!("expected FluentCall");
+        }
+
+        let mut pic = CommandFields::FluentCall {
+            root_callee: "scene.picture".into(),
+            receiver_is_var: false,
+            builder_type: "PictureShowBuilder".into(),
+            root_args: vec!["\"p1\"".into(), "\"bg\"".into()],
+            modifiers: Vec::new(),
+            handle_name: String::new(),
+        };
+        assert!(switch_fluent_family_call(
+            &mut pic,
+            "scene.noisePicture",
+            false,
+            &project
+        ));
+        if let CommandFields::FluentCall { root_args, .. } = &pic {
+            assert_eq!(root_args, &["\"p1\"", "64", "64", "50ms"]);
+        } else {
+            panic!("expected FluentCall");
+        }
+
+        assert!(switch_fluent_family_call(
+            &mut pic,
+            "scene.tintPicture",
+            false,
+            &project
+        ));
+        if let CommandFields::FluentCall { root_args, .. } = &pic {
+            assert_eq!(root_args, &["\"p1\"", "255", "255", "255", "255"]);
+        } else {
+            panic!("expected FluentCall");
+        }
+
+        let mut clip = CommandFields::FluentCall {
+            root_callee: "scene.removeClip".into(),
+            receiver_is_var: false,
+            builder_type: "ClipRemoveBuilder".into(),
+            root_args: vec!["\"mask1\"".into()],
+            modifiers: Vec::new(),
+            handle_name: String::new(),
+        };
+        assert!(switch_fluent_family_call(
+            &mut clip,
+            "scene.clipRect",
+            false,
+            &project
+        ));
+        if let CommandFields::FluentCall { root_args, .. } = &clip {
+            assert_eq!(root_args, &["\"mask1\"", "640", "360"]);
+        } else {
+            panic!("expected FluentCall");
+        }
     }
 }

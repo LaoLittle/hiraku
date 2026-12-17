@@ -125,6 +125,55 @@ pub struct ConditionAtom {
     pub rhs: String,
 }
 
+impl ConditionAtom {
+    /// Quick condition atom checking whether screen effects are enabled in user preferences.
+    pub fn screen_effects() -> Self {
+        Self {
+            negated: false,
+            lhs: "display.screenEffects()".to_string(),
+            op: ConditionOp::Truthy,
+            rhs: String::new(),
+        }
+    }
+
+    /// Quick condition atom checking whether a named save slot exists (`storage.exists("slot")`).
+    pub fn storage_exists(slot: &str) -> Self {
+        let escaped = super::command_list::escape_hks_string(slot);
+        Self {
+            negated: false,
+            lhs: format!("storage.exists(\"{escaped}\")"),
+            op: ConditionOp::Truthy,
+            rhs: String::new(),
+        }
+    }
+}
+
+/// Builtin boolean query quick-picks surfaced in the Condition Builder and Variable Inspector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuiltinConditionQuery {
+    pub label: &'static str,
+    pub expr: &'static str,
+    pub description: &'static str,
+}
+
+pub const BUILTIN_CONDITION_QUERIES: &[BuiltinConditionQuery] = &[
+    BuiltinConditionQuery {
+        label: "Screen Effects",
+        expr: "display.screenEffects()",
+        description: "True when player preferences allow screen effects.",
+    },
+    BuiltinConditionQuery {
+        label: "Save Exists",
+        expr: "storage.exists(\"continue\")",
+        description: "True when the named save slot exists.",
+    },
+    BuiltinConditionQuery {
+        label: "Profile Flag",
+        expr: "profile.read<Bool>(\"cleared\") ?: false",
+        description: "Reads a persistent boolean profile flag with fallback.",
+    },
+];
+
 impl Default for ConditionAtom {
     fn default() -> Self {
         Self {
@@ -1311,5 +1360,37 @@ mod tests {
             Some(ConditionNode::Group { children, .. }) if children.is_empty()
         ));
         assert_eq!(serialize_condition_tree(&tree), "a && b && c");
+    }
+
+    #[test]
+    fn screen_effects_and_storage_exists_helpers_roundtrip_cleanly() {
+        for q in BUILTIN_CONDITION_QUERIES {
+            let tree = parse_condition_tree(q.expr)
+                .unwrap_or_else(|| panic!("query `{}` should parse", q.expr));
+            assert!(
+                !matches!(tree.root, ConditionNode::Raw(_)),
+                "query `{}` should parse as structured atom, not Raw",
+                q.expr
+            );
+            assert_eq!(serialize_condition_tree(&tree), q.expr);
+        }
+
+        let combined = ConditionTree {
+            root: ConditionNode::Group {
+                combinator: ConditionCombinator::All,
+                negated: false,
+                children: vec![
+                    ConditionNode::Atom(ConditionAtom::screen_effects()),
+                    ConditionNode::Atom(ConditionAtom::storage_exists("slot_1")),
+                ],
+            },
+        };
+        let serialized = serialize_condition_tree(&combined);
+        assert_eq!(
+            serialized,
+            "display.screenEffects() && storage.exists(\"slot_1\")"
+        );
+        let reparsed = parse_condition_tree(&serialized).expect("reparse");
+        assert_eq!(reparsed, combined);
     }
 }

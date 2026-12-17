@@ -38,7 +38,9 @@ impl CachedScriptAnalysis {
                 program: None,
             };
         }
-        let has_links = source.contains("story.goto") || source.contains("story.call");
+        let has_links = source.contains("story.goto")
+            || source.contains("story.call")
+            || source.contains("onExpire");
         let needs_ast = has_links || source.contains("while");
         let program = if needs_ast {
             hiraku_script::parse_program(source).ok().map(Arc::new)
@@ -2827,6 +2829,45 @@ fn walk_expr_links(
                 }
                 return;
             } else if let ExprKind::Member { object, name: method } = &callee.kind
+                && method == "onExpire"
+            {
+                if let Some(first) = arguments.first() {
+                    let nav_target = extract_nav_target(&first.value).or_else(|| {
+                        if let ExprKind::String { value, .. } = &first.value.kind {
+                            Some(value.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(value) = nav_target {
+                        let resolved = if value.trim().is_empty() {
+                            String::new()
+                        } else {
+                            resolve_relative_script(script_path, &value)
+                        };
+                        let condition = if conditions.is_empty() {
+                            Some("on expire".to_string())
+                        } else {
+                            Some(format!("{} & on expire", conditions.join(" & ")))
+                        };
+                        let start = expr.span.start.min(source.len());
+                        let source_line =
+                            source[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+                        out.push(ExtractedLink {
+                            target_script: resolved,
+                            condition,
+                            via_calls: Vec::new(),
+                            is_call: false,
+                            source_line,
+                        });
+                    }
+                }
+                walk_expr_links(script_path, source, object, may_return, conditions, out);
+                for arg in arguments {
+                    walk_expr_links(script_path, source, &arg.value, may_return, conditions, out);
+                }
+                return;
+            } else if let ExprKind::Member { object, name: method } = &callee.kind
                 && method == "enable"
                 && matches!(object.kind, ExprKind::Call { .. })
             {
@@ -3745,5 +3786,58 @@ while true {
             &mut warnings,
         );
         assert!(warnings.is_empty(), "unexpected unreachable warnings: {warnings:?}");
+    }
+
+    #[test]
+    fn extracts_countdown_on_expire_conditional_navigation_edges() {
+        let mut docs = BTreeMap::new();
+        docs.insert(
+            "startup.hks".to_string(),
+            concat!(
+                "let t = clock.countdown().time(10s).onExpire(@timeout_end)\n",
+                "t.onExpire(@alt_timeout)\n",
+                "\"Narrator\": \"Hurry!\"\n",
+                "story.goto(@normal_end)\n",
+            )
+            .to_string(),
+        );
+        docs.insert("timeout_end.hks".to_string(), "\"Narrator\": \"Too slow.\"\n".to_string());
+        docs.insert("alt_timeout.hks".to_string(), "\"Narrator\": \"Alt timeout.\"\n".to_string());
+        docs.insert("normal_end.hks".to_string(), "\"Narrator\": \"Made it.\"\n".to_string());
+
+        let graph = build_story_graph(&docs, "startup.hks", &BTreeMap::new());
+        let startup = graph.node("script:startup.hks").expect("startup node");
+        let timeout_port = startup
+            .outgoing_ports
+            .iter()
+            .find(|p| p.target_script == "timeout_end.hks")
+            .expect("onExpire(@timeout_end) port extracted");
+        assert!(timeout_port.conditional, "onExpire edge must be conditional/dashed");
+        assert!(!timeout_port.is_call, "onExpire is a goto transition");
+        assert_eq!(timeout_port.condition_summary.as_deref(), Some("on expire"));
+
+        let alt_port = startup
+            .outgoing_ports
+            .iter()
+            .find(|p| p.target_script == "alt_timeout.hks")
+            .expect("t.onExpire(@alt_timeout) port extracted");
+        assert!(alt_port.conditional);
+        assert_eq!(alt_port.condition_summary.as_deref(), Some("on expire"));
+
+        let normal_port = startup
+            .outgoing_ports
+            .iter()
+            .find(|p| p.target_script == "normal_end.hks")
+            .expect("following story.goto still reachable after onExpire");
+        assert!(!normal_port.conditional);
+
+        assert!(
+            graph.edges.iter().any(|e| {
+                e.source_node_id == "script:startup.hks"
+                    && e.target_node_id == "script:timeout_end.hks"
+                    && e.conditional
+            }),
+            "expected conditional GraphEdge for onExpire"
+        );
     }
 }

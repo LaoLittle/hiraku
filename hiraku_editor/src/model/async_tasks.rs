@@ -517,18 +517,82 @@ fn builtin_action_signatures() -> Vec<ProjectFunctionSig> {
         is_builtin: true,
     };
     vec![
+        // Dialogue & Narration
+        mk("say", &[("speaker", "TextTemplate"), ("text", "TextTemplate")], "Unit"),
+        mk("sayLine", &[("speaker", "TextTemplate"), ("text", "TextTemplate")], "Unit"),
+        mk("presentDialogue", &[("speaker", "TextTemplate"), ("text", "TextTemplate")], "Unit"),
+        mk("narrate", &[("text", "TextTemplate")], "Unit"),
+        mk(
+            "sayWithReading",
+            &[
+                ("speaker", "TextTemplate"),
+                ("text", "TextTemplate"),
+                ("reading", "String"),
+                ("language", "String"),
+                ("summary", "String?"),
+            ],
+            "Unit",
+        ),
+        mk(
+            "sayLineWithReading",
+            &[
+                ("speaker", "TextTemplate"),
+                ("text", "TextTemplate"),
+                ("reading", "String"),
+                ("language", "String"),
+                ("summary", "String?"),
+            ],
+            "Unit",
+        ),
+        mk(
+            "presentDialogueWithReading",
+            &[
+                ("speaker", "TextTemplate"),
+                ("text", "TextTemplate"),
+                ("reading", "String"),
+                ("language", "String"),
+                ("summary", "String?"),
+            ],
+            "Unit",
+        ),
+        // UI & Printer
         mk("ui.set", &[("role", "UiRole"), ("screen", "UiComponent")], "Unit"),
         mk("ui.open", &[("screen", "UiComponent"), ("args", "Record")], "Any"),
+        mk("ui.mount", &[("screen", "UiComponent"), ("props", "Record")], "UiMountBuilder"),
         mk("printer.show", &[], "Unit"),
-        mk("printer.hide", &[], "Task"),
+        mk("printer.hide", &[], "PrinterHideBuilder"),
         mk("printer.clear", &[], "Unit"),
-        mk("story.input", &[("options", "Record")], "Unit"),
+        mk("printer.keep", &[], "Unit"),
+        mk("printer.speed", &[("multiplier", "Float")], "Unit"),
+        mk("printer.waitForReveal", &[("count", "Int")], "PrinterRevealOperation"),
+        // Story Control & Input
+        mk("story.input", &[("options", "InputPatch")], "Unit"),
+        mk("story.sceneTitles", &[("titles", "List<String>")], "Unit"),
+        mk("story.markScene", &[], "Unit"),
+        mk("story.markOrigin", &[], "Unit"),
+        // Audio & Playback
+        mk("audio.stopVoice", &[], "Unit"),
+        mk("audio.pauseVoice", &[], "Unit"),
+        mk("audio.resumeVoice", &[], "Unit"),
+        mk("playback.playGuide", &[("name", "String")], "Unit"),
+        // Profile & Storage
         mk("profile.write", &[("key", "String"), ("value", "Any")], "Unit"),
-        mk("profile.read", &[("key", "String"), ("default", "Any")], "Any"),
+        mk("profile.read", &[("key", "String")], "Any?"),
         mk("storage.save", &[("slot", "String")], "Unit"),
         mk("storage.load", &[("slot", "String")], "Unit"),
         mk("storage.delete", &[("slot", "String")], "Unit"),
-        mk("stage.open", &[("path", "String")], "Task"),
+        mk("storage.setSuspendSlot", &[("slot", "String")], "Unit"),
+        mk("storage.exists", &[("slot", "String")], "Bool"),
+        mk("storage.thumbnail", &[("slot", "String")], "String?"),
+        mk("storage.problem", &[("slot", "String")], "String?"),
+        // Stage, Scene, Display & System
+        mk("stage.open", &[("path", "String")], "StageLoadBuilder"),
+        mk("scene.startShake", &[("x", "Float"), ("y", "Float"), ("interval", "Duration")], "Unit"),
+        mk("scene.stopShake", &[], "Unit"),
+        mk("display.screenEffects", &[], "Bool"),
+        mk("randomInt", &[("min", "Int"), ("max", "Int")], "Int"),
+        mk("adjustSetting", &[("name", "String"), ("delta", "Float")], "Unit"),
+        mk("exit", &[], "Unit"),
         mk("log", &[("message", "String")], "Unit"),
     ]
 }
@@ -586,5 +650,38 @@ mod tests {
             "analyze_task_bindings took too long ({elapsed:?}) on 801 tasks / {} commands",
             cmds.len()
         );
+    }
+
+    #[test]
+    fn builtin_action_signatures_include_fixed_profile_read_and_story_apis() {
+        let sigs = builtin_action_signatures();
+        let find = |name: &str| {
+            sigs.iter()
+                .find(|s| s.call_name == name)
+                .unwrap_or_else(|| panic!("missing builtin signature `{name}`"))
+        };
+        let profile_read = find("profile.read");
+        assert_eq!(profile_read.params.len(), 1, "B8: profile.read takes 1 arg (key)");
+        assert_eq!(profile_read.params[0].name, "key");
+        assert_eq!(profile_read.return_type, "Any?");
+
+        assert_eq!(find("log").params.len(), 1);
+        assert_eq!(find("exit").params.len(), 0);
+        assert_eq!(find("adjustSetting").params.len(), 2);
+        assert_eq!(find("story.markScene").params.len(), 0);
+        assert_eq!(find("story.markOrigin").params.len(), 0);
+        assert_eq!(find("story.sceneTitles").params.len(), 1);
+        assert_eq!(find("story.input").params.len(), 1);
+        assert_eq!(find("playback.playGuide").params.len(), 1);
+        assert_eq!(find("printer.waitForReveal").params.len(), 1);
+        assert_eq!(find("printer.speed").params[0].name, "multiplier");
+        assert_eq!(find("audio.stopVoice").params.len(), 0);
+        assert_eq!(find("audio.pauseVoice").params.len(), 0);
+        assert_eq!(find("audio.resumeVoice").params.len(), 0);
+        assert_eq!(find("storage.setSuspendSlot").params.len(), 1);
+        assert_eq!(find("display.screenEffects").return_type, "Bool");
+        assert_eq!(find("storage.exists").return_type, "Bool");
+        assert_eq!(find("narrate").params.len(), 1);
+        assert_eq!(find("sayWithReading").params.len(), 5);
     }
 }
