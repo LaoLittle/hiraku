@@ -230,9 +230,52 @@ impl LauncherState {
     }
 }
 
+/// Keeps the iOS-only bundled CJK fallback font alive in `Assets<Font>` so
+/// Bevy's `FontCx` retains `"Noto Sans SC"` even across game launches.
+#[derive(Resource, Default)]
+pub(crate) struct LauncherBundledFont(#[allow(dead_code)] Option<Handle<Font>>);
+
+#[cfg(target_os = "ios")]
+const IOS_BUNDLED_FONT_FILE: &str = "NotoSansSC-VariableFont_wght.ttf";
+
+#[cfg(target_os = "ios")]
+fn ensure_ios_bundled_font(fonts: &mut Assets<Font>, bundled: &mut LauncherBundledFont) {
+    if bundled.0.is_some() {
+        return;
+    }
+    let Some(bundle_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+    else {
+        warn!("Could not resolve iOS app bundle directory for fallback font");
+        return;
+    };
+    let font_path = bundle_dir.join(IOS_BUNDLED_FONT_FILE);
+    match std::fs::read(&font_path) {
+        Ok(bytes) => {
+            let handle = fonts.add(Font::from_bytes(bytes));
+            info!(
+                "Loaded iOS launcher fallback font from {}",
+                font_path.display()
+            );
+            bundled.0 = Some(handle);
+        }
+        Err(err) => {
+            warn!(
+                "Failed to read iOS bundled launcher font {}: {err}",
+                font_path.display()
+            );
+        }
+    }
+}
+
 fn ui_font(size: f32, weight: FontWeight) -> TextFont {
+    #[cfg(target_os = "ios")]
+    let font = FontSource::families("system-ui, 'Noto Sans SC', sans-serif");
+    #[cfg(not(target_os = "ios"))]
+    let font = FontSource::system_ui();
     TextFont {
-        font: FontSource::system_ui(),
+        font,
         font_size: FontSize::Px(size),
         weight,
         ..default()
@@ -242,10 +285,15 @@ fn ui_font(size: f32, weight: FontWeight) -> TextFont {
 pub(crate) fn setup_launcher(
     mut commands: Commands,
     mut images: ResMut<Assets<Image>>,
+    #[allow(unused_variables, unused_mut)] mut fonts: ResMut<Assets<Font>>,
+    #[allow(unused_variables, unused_mut)] mut bundled_font: ResMut<LauncherBundledFont>,
     mut state: ResMut<LauncherState>,
     insets: Res<SafeAreaInsets>,
     windows: Query<&Window, With<PrimaryWindow>>,
 ) {
+    #[cfg(target_os = "ios")]
+    ensure_ios_bundled_font(&mut fonts, &mut bundled_font);
+
     let icons = LauncherIcons::load(&mut images);
     commands.insert_resource(icons.clone());
 
@@ -3008,4 +3056,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ios_bundled_noto_sans_sc_loads_and_registers_family() {
+        let font_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/fonts/NotoSansSC-VariableFont_wght.ttf");
+        let bytes = std::fs::read(&font_path)
+            .unwrap_or_else(|e| panic!("expected bundled font at {}: {e}", font_path.display()));
+        let font = Font::from_bytes(bytes);
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::text::TextPlugin,
+        ));
+        let handle = app.world_mut().resource_mut::<Assets<Font>>().add(font);
+        app.insert_resource(LauncherBundledFont(Some(handle)));
+        app.update();
+
+        let mut font_cx = app.world_mut().resource_mut::<bevy::text::FontCx>();
+        assert!(
+            font_cx.collection.family_id("Noto Sans SC").is_some(),
+            "NotoSansSC-VariableFont_wght.ttf must register under family 'Noto Sans SC'"
+        );
+    }
 }

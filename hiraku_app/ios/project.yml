@@ -15,6 +15,10 @@ targets:
           - Info.plist
       - path: Bridge
         buildPhase: none
+      - path: ../assets/fonts/NotoSansSC-VariableFont_wght.ttf
+        buildPhase: resources
+      - path: ../assets/fonts/OFL.txt
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.hiraku.hirakuios

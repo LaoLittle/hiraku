@@ -277,7 +277,8 @@ impl Plugin for HirakuLauncherPlugin {
             app.init_resource::<LauncherBridge>();
         }
         app.init_resource::<PendingLaunch>()
-            .init_resource::<ui::LauncherState>();
+            .init_resource::<ui::LauncherState>()
+            .init_resource::<ui::LauncherBundledFont>();
 
         #[cfg(target_os = "android")]
         install_android_picker_bridge(app);
