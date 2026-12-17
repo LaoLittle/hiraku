@@ -3233,22 +3233,54 @@ fn insert_snippet_into_block(
     Some(out)
 }
 
-/// Deletes `item`'s line(s) from `source`.
+/// Removes the command and only removes its lines when no other content shares them.
 pub fn delete_command(source: &str, item: &CommandItem) -> Option<String> {
-    if item.span.start > item.span.end || item.span.end > source.len() {
-        return None;
+    // Check both the byte range and its UTF-8 boundaries before slicing either line.
+    let statement = source.get(item.span.clone())?;
+    let Range { mut start, mut end } = item.span.clone();
+    let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end_no_nl = source[end..].find('\n').map_or(source.len(), |i| end + i);
+    let line_end_with_nl = line_end_no_nl + usize::from(line_end_no_nl < source.len());
+    let before = &source[line_start..start];
+    let after = &source[end..line_end_no_nl];
+    let after = after.strip_suffix('\r').unwrap_or(after);
+    let ws = [' ', '\t'];
+    let left = before.trim_end_matches(ws);
+    let right = after.trim_start_matches(ws);
+    let trailing_comment_or_brace =
+        right.starts_with("//") || right.starts_with("/*") || right.starts_with('}');
+    let mut replacement = "";
+
+    if left.is_empty() && (right.is_empty() || right.trim_end_matches(ws) == ";") {
+        start = line_start;
+        end = line_end_with_nl;
+    } else if !statement.ends_with(';')
+        && let Some(rest) = right.strip_prefix(';')
+    {
+        // Prefer the following separator so a preceding one can still join siblings.
+        end += after.len() - rest.trim_start_matches(ws).len();
+    } else if statement.ends_with(';') && !right.is_empty() && !trailing_comment_or_brace {
+        // A span that already includes its separator may have another sibling on the right.
+        end += after.len() - right.len();
+    } else if let Some(prefix) = left.strip_suffix(';') {
+        let prefix = prefix.trim_end_matches(ws);
+        start = line_start + prefix.len();
+        end += after.len() - right.len();
+        if !prefix.is_empty() && trailing_comment_or_brace {
+            replacement = " ";
+        }
+    } else if right.is_empty() {
+        start = line_start + left.len();
+        end += after.len();
+    } else if left.is_empty() || before.len() > left.len() {
+        // Keep the original indentation or the space after an opening brace.
+        end += after.len() - right.len();
     }
-    let line_start = source[..item.span.start]
-        .rfind('\n')
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let line_end = source[item.span.end..]
-        .find('\n')
-        .map(|i| item.span.end + i + 1)
-        .unwrap_or(source.len());
+
     let mut out = String::with_capacity(source.len());
-    out.push_str(&source[..line_start]);
-    out.push_str(&source[line_end..]);
+    out.push_str(&source[..start]);
+    out.push_str(replacement);
+    out.push_str(&source[end..]);
     Some(out)
 }
 
@@ -4792,6 +4824,84 @@ fn stmt_span(stmt: &Stmt) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_deletion(source: &str, index: usize, expected: &str) {
+        let (items, error) = parse_command_list(source);
+        assert!(error.is_none(), "{source:?}: {error:?}");
+        let result = delete_command(source, &items[index]).unwrap();
+        assert_eq!(result, expected, "deleting item {index} from {source:?}");
+        hiraku_script::parse_program(&result).expect("deleted script should still parse");
+    }
+
+    #[test]
+    fn delete_inline_navigation_preserves_enclosing_if_and_next_statement() {
+        assert_deletion(
+            "if retry { story.goto(@z_intro) }\nstory.goto(@a_merge)",
+            1,
+            "if retry { }\nstory.goto(@a_merge)",
+        );
+    }
+
+    #[test]
+    fn delete_only_removes_one_separator_between_siblings() {
+        let source = "a(); b(); c()";
+        assert_deletion(source, 0, "b(); c()");
+        assert_deletion(source, 1, "a(); c()");
+        assert_deletion(source, 2, "a(); b()");
+        assert_deletion("a(); b()", 1, "a()");
+        assert_deletion("if ok { a(); b() }", 1, "if ok { b() }");
+        assert_deletion("if ok { a(); b() }", 2, "if ok { a() }");
+        assert_deletion("a() \t; b() // note", 1, "a() // note");
+        assert_deletion("    a() ;\t// note", 0, "    // note");
+    }
+
+    #[test]
+    fn delete_span_including_semicolon_keeps_other_separators() {
+        let source = "a(); b(); c()";
+        let mut middle = parse_command_list(source).0.remove(1);
+        middle.span.end = source.rfind(';').unwrap() + 1;
+        assert_eq!(delete_command(source, &middle).unwrap(), "a(); c()");
+
+        let source = "a();; b()";
+        let mut first = parse_command_list(source).0.remove(0);
+        first.span.end = source.find(';').unwrap() + 1;
+        assert_eq!(delete_command(source, &first).unwrap(), "; b()");
+    }
+
+    #[test]
+    fn delete_preserves_comments_and_indentation() {
+        assert_deletion(
+            "    story.goto(@z_intro) // keep\nstory.goto(@a_merge)",
+            0,
+            "    // keep\nstory.goto(@a_merge)",
+        );
+        assert_deletion("/* lead */ story.goto(@z_intro)\n", 0, "/* lead */\n");
+        assert_deletion("\ta() /* keep */\r\n", 0, "\t/* keep */\r\n");
+        assert_deletion("if ok {\n    a()\n} // keep\nb()", 0, "// keep\nb()");
+    }
+
+    #[test]
+    fn delete_own_line_includes_only_its_line_ending() {
+        assert_deletion("a()\n    b()\nc()\n", 1, "a()\nc()\n");
+        assert_deletion("a()\r\n\tb() ; \t\r\nc()", 1, "a()\r\nc()");
+        assert_deletion("a()\n\tb()", 1, "a()\n");
+    }
+
+    #[test]
+    fn delete_rejects_invalid_byte_ranges() {
+        let source = "/* é */ a()";
+        let mut item = parse_command_list(source).0.remove(0);
+        let inside = source.find('é').unwrap() + 1;
+        for span in [
+            inside..source.len(),
+            0..inside,
+            0..source.len() + 1,
+            inside..0,
+        ] {
+            item.span = span;
+            assert_eq!(delete_command(source, &item), None);
+        }
+    }
 
     #[test]
     fn parses_dialogue_choice_and_navigation_with_indentation() {

@@ -710,28 +710,22 @@ impl ScriptEditorState {
 
     /// Saves all dirty standalone `.hson` buffers to disk (or VFS overlay on wasm32).
     pub fn save_dirty_hson_buffers(&mut self, project: &mut EditorProject) -> Result<usize, String> {
-        let dirty_paths: Vec<String> = self
-            .buffers
-            .iter()
-            .filter(|(p, b)| {
-                !b.read_only && !is_builtin_uri(p) && b.kind == DocumentKind::Hson && b.dirty
-            })
-            .map(|(p, _)| p.clone())
-            .collect();
         let mut saved = 0usize;
         let mut saved_character_file = false;
-        for rel in dirty_paths {
-            let Some(buf) = self.buffers.get_mut(&rel) else {
-                continue;
-            };
+        // Defer propagating a write error until earlier successful saves are reflected in the UI.
+        let result: Result<(), String> = self.buffers.iter_mut().try_for_each(|(rel, buf)| {
+            if buf.read_only || is_builtin_uri(rel) || buf.kind != DocumentKind::Hson || !buf.dirty
+            {
+                return Ok(());
+            }
             let text = buf.buffer.text().to_string();
             #[cfg(target_arch = "wasm32")]
             {
-                project.psd_overlay.insert_text(&rel, text.clone());
+                project.psd_overlay.insert_text(rel, text.clone());
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let full = project.root.join(&rel);
+                let full = project.root.join(rel);
                 if let Some(parent) = full.parent() {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
@@ -745,7 +739,8 @@ impl ScriptEditorState {
             if rel.starts_with("characters/") {
                 saved_character_file = true;
             }
-        }
+            Ok(())
+        });
         if saved > 0 {
             self.tabs_dirty = true;
             self.tree_dirty = true;
@@ -754,7 +749,7 @@ impl ScriptEditorState {
             }
             project.log_info(format!("Saved {saved} data file(s)"));
         }
-        Ok(saved)
+        result.map(|()| saved)
     }
 
     /// Opens a file (`.hks`, `.hson`, or read-only `builtin://*.hks`) in the code editor and
@@ -5208,7 +5203,12 @@ fn handle_code_editor_keyboard_and_ime(
         // Save shortcut: Cmd/Ctrl + S (flush debounced .hks edits & save standalone `.hson`)
         if cmd && ev.key_code == KeyCode::KeyS {
             state.flush_pending_edits(&mut project);
-            let _ = state.save_dirty_hson_buffers(&mut project);
+            if let Err(err) = state.save_dirty_hson_buffers(&mut project) {
+                project.log_error(err);
+                project.open_logs_drawer();
+                project.bump();
+                redraw.write(RequestRedraw);
+            }
             continue;
         }
 
@@ -7558,9 +7558,54 @@ fn parent_folder(rel_path: &str) -> Option<String> {
     (idx > 0).then(|| rel_path[..idx].to_string())
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl ScriptEditorState {
+    pub(super) fn edit_file_for_test(
+        &mut self,
+        project: &mut EditorProject,
+        path: &str,
+        text: &str,
+    ) {
+        self.open_file(project, path, None);
+        let (active, entry) = self.active_entry_mut().unwrap();
+        assert_eq!(active, path);
+        entry.buffer.replace_all_text(text, false);
+        after_buffer_mutated(self, project, false, false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn partial_hson_save_refreshes_tabs_tree_and_character_assets() {
+        use std::fs;
+
+        let id = bevy::asset::uuid::Uuid::new_v4();
+        let workspace = std::env::temp_dir().join(format!("hiraku-partial-{id}"));
+        fs::create_dir(&workspace).unwrap();
+        let mut project = EditorProject::load_directory(&workspace);
+        let mut state = ScriptEditorState::default();
+        for path in ["characters/a.hson", "characters/b.hson"] {
+            state.edit_file_for_test(&mut project, path, "{}");
+        }
+        // Block the second write regardless of the hash map's iteration order.
+        let paths: Vec<_> = state.buffers.keys().cloned().collect();
+        fs::create_dir_all(project.root.join(&paths[1])).unwrap();
+        state.tabs_dirty = false;
+        state.tree_dirty = false;
+        let revision = project.assets_revision;
+
+        let error = state.save_dirty_hson_buffers(&mut project).unwrap_err();
+        assert!(error.contains(&paths[1]));
+        assert!(!state.buffers[&paths[0]].dirty);
+        assert!(state.buffers[&paths[1]].dirty);
+        assert!(state.tabs_dirty && state.tree_dirty);
+        assert_ne!(project.assets_revision, revision);
+        fs::remove_dir_all(workspace).unwrap();
+    }
 
     #[test]
     fn host_completion_catalog_includes_story_ui_and_fluent_methods() {

@@ -1701,6 +1701,20 @@ fn on_build_video_press(
     }
 }
 
+fn save_project_before_build(
+    project: &mut EditorProject,
+    script_editor: Option<&mut ScriptEditorState>,
+) -> Result<(), String> {
+    if let Some(se) = script_editor {
+        se.flush_pending_edits(project);
+        se.save_dirty_hson_buffers(project)?;
+    }
+    if project.has_unsaved_changes() {
+        project.save_all_dirty()?;
+    }
+    Ok(())
+}
+
 fn on_build_confirm_clicked(
     _: On<Activate>,
     mut project: ResMut<EditorProject>,
@@ -1715,15 +1729,11 @@ fn on_build_confirm_clicked(
         project.open_logs_drawer();
         return;
     }
-    if let Some(se) = script_editor.as_deref_mut() {
-        se.flush_pending_edits(&mut project);
-        let _ = se.save_dirty_hson_buffers(&mut project);
-    }
-    if project.has_unsaved_changes()
-        && let Err(err) = project.save_all_dirty()
-    {
+    if let Err(err) = save_project_before_build(&mut project, script_editor.as_deref_mut()) {
         project.log_error(format!("Save before build failed: {err}"));
         project.open_logs_drawer();
+        project.bump();
+        redraw.write(RequestRedraw);
         return;
     }
     #[cfg(target_arch = "wasm32")]
@@ -2706,5 +2716,93 @@ fn sync_help_menu_popover_ui(
             pop_node.top = px(top_px);
             redraw.write(RequestRedraw);
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const DATA: &str = "data.hson";
+    const SCRIPT: &str = "startup.hks";
+
+    struct Workspace(PathBuf);
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn dirty_project() -> (Workspace, EditorProject, ScriptEditorState) {
+        let id = bevy::asset::uuid::Uuid::new_v4();
+        let path = std::env::temp_dir().join(format!("hiraku-build-{id}"));
+        fs::create_dir(&path).unwrap();
+        let workspace = Workspace(path);
+        let root = workspace.0.join("project");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(SCRIPT), "// original").unwrap();
+        let mut project = EditorProject::load_directory(&workspace.0);
+        let mut editor = ScriptEditorState::default();
+        editor.edit_file_for_test(&mut project, DATA, "{}");
+        (workspace, project, editor)
+    }
+
+    #[test]
+    fn failed_hson_save_reports_path_and_keeps_buffer_dirty() {
+        let (_workspace, mut project, mut editor) = dirty_project();
+        let target = project.root.join(DATA);
+        fs::create_dir(&target).unwrap();
+        let error = save_project_before_build(&mut project, Some(&mut editor)).unwrap_err();
+        assert!(error.contains(&target.display().to_string()), "{error}");
+        assert!(editor.has_dirty_hson_buffers());
+    }
+
+    #[test]
+    fn confirm_aborts_build_and_keeps_popover_open_on_hson_error() {
+        let (_workspace, project, editor) = dirty_project();
+        fs::create_dir(project.root.join(DATA)).unwrap();
+        let mut app = App::new();
+        app.insert_resource(project)
+            .insert_resource(editor)
+            .insert_resource(BuildPopoverState {
+                open: true,
+                ..default()
+            })
+            .init_resource::<HdpBuildJob>()
+            .add_message::<RequestRedraw>()
+            .add_observer(on_build_confirm_clicked);
+        let entity = app.world_mut().spawn_empty().id();
+        app.world_mut().trigger(Activate { entity });
+
+        let world = app.world();
+        assert!(world.resource::<HdpBuildJob>().rx.is_none());
+        assert!(world.resource::<BuildPopoverState>().open);
+        let project = world.resource::<EditorProject>();
+        assert!(project.log_window_open);
+        assert!(project.logs.iter().any(|entry| {
+            entry.level == crate::model::LogLevel::Error
+                && entry.message.starts_with("Save before build failed:")
+                && entry.message.contains(DATA)
+        }));
+        assert!(!world.resource::<Messages<RequestRedraw>>().is_empty());
+    }
+
+    #[test]
+    fn saves_dirty_hson_and_pending_hks_before_build() {
+        let (_workspace, mut project, mut editor) = dirty_project();
+        let edited = "story.goto(@intro)\n";
+        editor.edit_file_for_test(&mut project, SCRIPT, edited);
+        assert_ne!(project.documents[SCRIPT].source, edited);
+        save_project_before_build(&mut project, Some(&mut editor)).unwrap();
+        assert_eq!(fs::read_to_string(project.root.join(DATA)).unwrap(), "{}");
+        assert_eq!(
+            fs::read_to_string(project.root.join(SCRIPT)).unwrap(),
+            edited
+        );
+        assert!(!editor.has_dirty_hson_buffers());
+        assert!(!project.has_unsaved_changes());
     }
 }
