@@ -225,12 +225,6 @@ pub struct ViewportScriptBadge;
 #[derive(Component, Default, Clone, Copy)]
 pub struct ViewportExpandIcon;
 
-#[derive(Component, Default, Clone, Copy)]
-pub struct ViewportBackendBadge;
-
-#[derive(Component, Default, Clone, Copy)]
-pub struct ViewportBackendBadgePill;
-
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Component, Default, Clone, Copy)]
 pub struct ViewportCrashBanner;
@@ -259,10 +253,7 @@ impl Plugin for ViewportPlugin {
             .add_systems(Last, schedule_runtime_redraw_deadline);
 
         #[cfg(not(target_arch = "wasm32"))]
-        app.add_systems(
-            Update,
-            (sync_viewport_backend_badge, sync_crash_recovery_banner),
-        );
+        app.add_systems(Update, sync_crash_recovery_banner);
 
         #[cfg(target_arch = "wasm32")]
         app.add_systems(
@@ -448,33 +439,6 @@ pub fn viewport_panel_scene() -> impl Scene {
                 }
                 Pickable::IGNORE
                 Children [
-                    Node {
-                        padding: UiRect::axes(px(6), px(2)),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(4)),
-                        margin: UiRect::right(px(4)),
-                    }
-                    ViewportBackendBadgePill
-                    BackgroundColor({colors::WORKSPACE_BG.with_alpha(0.75)})
-                    BorderColor::all(colors::PANEL_BORDER)
-                    Tooltip("Embedded Runtime Backend")
-                    Children [
-                        Text({
-                            std::cfg_select! {
-                                target_arch = "wasm32" => { "In-Process · Web" }
-                                _ => { "IPC · Starting" }
-                            }
-                        })
-                        ViewportBackendBadge
-                        TextFont {
-                            font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(10.0),
-                        }
-                        TextColor({colors::TEXT_MUTED})
-                        TextLayout { linebreak: LineBreak::NoWrap }
-                        Pickable::IGNORE
-                    ]
-                    --
                     @FeathersToolButton {
                         @caption: bsn! {
                             @{icons::button_icon(Icon::ExternalLink, 13.0)}
@@ -1019,75 +983,6 @@ fn on_restart_engine_clicked(
 ) {
     restarts.write(EngineRestartRequest);
     redraw.write(RequestRedraw);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn sync_viewport_backend_badge(
-    process_state: Option<Res<EngineProcessState>>,
-    mut q_badge: Query<(&mut Text, &mut TextColor), With<ViewportBackendBadge>>,
-    mut q_pill: Query<(&mut Tooltip, &mut BorderColor), With<ViewportBackendBadgePill>>,
-) {
-    let Some(state) = process_state else {
-        return;
-    };
-    let (label, color, border, tip): (String, Color, Color, &'static str) = match state.as_ref() {
-        EngineProcessState::Starting => (
-            "IPC · Starting".to_string(),
-            colors::TEXT_MUTED,
-            colors::PANEL_BORDER,
-            "Starting isolated Engine process...",
-        ),
-        EngineProcessState::Running { backend, .. } => {
-            let tip = match backend {
-                hiraku_ipc::SharedSurfaceBackend::MacOsIoSurface => {
-                    "Isolated Engine Process — macOS IOSurface (Zero-Copy GPU)"
-                }
-                hiraku_ipc::SharedSurfaceBackend::WindowsDx12SharedHandle => {
-                    "Isolated Engine Process — Windows DX12 Shared Handle (Zero-Copy GPU)"
-                }
-                hiraku_ipc::SharedSurfaceBackend::LinuxVulkanExternalFd => {
-                    "Isolated Engine Process — Linux Vulkan External FD (Zero-Copy GPU)"
-                }
-                hiraku_ipc::SharedSurfaceBackend::ShmFallback => {
-                    "Isolated Engine Process — Shared Memory Fallback"
-                }
-            };
-            (
-                format!("IPC · {}", backend.display_label()),
-                if backend.is_zero_copy() {
-                    colors::CALL_CYAN
-                } else {
-                    colors::PAUSE_AMBER
-                },
-                colors::PANEL_BORDER,
-                tip,
-            )
-        }
-        EngineProcessState::Crashed { .. } => (
-            "IPC · Crashed".to_string(),
-            colors::ERROR_RED,
-            colors::ERROR_RED.with_alpha(0.65),
-            "Engine process crashed — click Restart Engine",
-        ),
-    };
-
-    if let Ok((mut text, mut text_color)) = q_badge.single_mut() {
-        if text.0 != label {
-            text.0 = label;
-        }
-        if text_color.0 != color {
-            text_color.0 = color;
-        }
-    }
-    if let Ok((mut tooltip, mut border_color)) = q_pill.single_mut() {
-        if tooltip.0 != tip {
-            tooltip.0 = tip;
-        }
-        let desired_border = BorderColor::all(border);
-        if *border_color != desired_border {
-            *border_color = desired_border;
-        }
-    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
