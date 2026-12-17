@@ -1113,54 +1113,63 @@ mod tests {
 
     #[test]
     fn hello_handshake_validates_protocol_version_and_token() {
-        let server = IpcServer::bind_local().expect("bind local IPC server");
-        let ep = server.endpoint().clone();
         let token = "secret-token-123".to_string();
 
         // 1. Valid Hello succeeds.
-        let tok_ok = token.clone();
-        let client_handle = std::thread::spawn(move || {
-            let mut client = IpcConnection::connect(&ep).expect("connect client");
-            perform_hello_handshake(&mut client, &tok_ok)
-        });
-        let mut host = server.accept().expect("accept valid client");
-        host.send_message(&HostToRunner::Hello {
-            protocol_version: IPC_PROTOCOL_VERSION,
-            token: token.clone(),
-        })
-        .expect("send valid hello");
-        assert!(client_handle.join().expect("join").is_ok());
+        {
+            let server = IpcServer::bind_local().expect("bind local IPC server");
+            let ep = server.endpoint().clone();
+            let tok_ok = token.clone();
+            let client_handle = std::thread::spawn(move || {
+                let mut client = IpcConnection::connect(&ep).expect("connect client");
+                perform_hello_handshake(&mut client, &tok_ok)
+            });
+            let mut host = server.accept().expect("accept valid client");
+            host.send_message(&HostToRunner::Hello {
+                protocol_version: IPC_PROTOCOL_VERSION,
+                token: token.clone(),
+            })
+            .expect("send valid hello");
+            assert!(client_handle.join().expect("join").is_ok());
+        }
 
         // 2. Wrong token is rejected.
-        let ep2 = server.endpoint().clone();
-        let tok_bad = token.clone();
-        let client_handle = std::thread::spawn(move || {
-            let mut client = IpcConnection::connect(&ep2).expect("connect client 2");
-            perform_hello_handshake(&mut client, &tok_bad)
-        });
-        let mut host2 = server.accept().expect("accept bad-token client");
-        host2
-            .send_message(&HostToRunner::Hello {
-                protocol_version: IPC_PROTOCOL_VERSION,
-                token: "wrong-token".into(),
-            })
-            .expect("send bad-token hello");
-        assert!(client_handle.join().expect("join").is_err());
+        {
+            let server = IpcServer::bind_local().expect("bind local IPC server 2");
+            let ep2 = server.endpoint().clone();
+            let tok_bad = token.clone();
+            let client_handle = std::thread::spawn(move || {
+                let mut client = IpcConnection::connect(&ep2).expect("connect client 2");
+                perform_hello_handshake(&mut client, &tok_bad)
+            });
+            let mut host2 = server.accept().expect("accept bad-token client");
+            host2
+                .send_message(&HostToRunner::Hello {
+                    protocol_version: IPC_PROTOCOL_VERSION,
+                    token: "wrong-token".into(),
+                })
+                .expect("send bad-token hello");
+            assert!(client_handle.join().expect("join").is_err());
+        }
 
         // 3. Protocol version mismatch is rejected.
-        let ep3 = server.endpoint().clone();
-        let client_handle = std::thread::spawn(move || {
-            let mut client = IpcConnection::connect(&ep3).expect("connect client 3");
-            perform_hello_handshake(&mut client, &token)
-        });
-        let mut host3 = server.accept().expect("accept bad-version client");
-        host3
-            .send_message(&HostToRunner::Hello {
-                protocol_version: IPC_PROTOCOL_VERSION + 99,
-                token: "secret-token-123".into(),
-            })
-            .expect("send bad-version hello");
-        assert!(client_handle.join().expect("join").is_err());
+        {
+            let server = IpcServer::bind_local().expect("bind local IPC server 3");
+            let ep3 = server.endpoint().clone();
+            let tok_ver = token.clone();
+            let client_handle = std::thread::spawn(move || {
+                let mut client = IpcConnection::connect(&ep3).expect("connect client 3");
+                perform_hello_handshake(&mut client, &tok_ver)
+            });
+            let mut host3 = server.accept().expect("accept bad-version client");
+            host3
+                .send_message(&HostToRunner::Hello {
+                    protocol_version: IPC_PROTOCOL_VERSION + 99,
+                    token: "secret-token-123".into(),
+                })
+                .expect("send bad-version hello");
+            assert!(client_handle.join().expect("join").is_err());
+        }
     }
 
     #[test]

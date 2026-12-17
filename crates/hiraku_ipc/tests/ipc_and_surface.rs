@@ -18,11 +18,17 @@ fn endpoint_cli_roundtrip_and_validation() {
     assert_eq!(arg, "unix:/tmp/hiraku-test.sock");
     assert_eq!(IpcEndpoint::from_cli_arg(&arg).unwrap(), unix_ep);
 
-    let tcp_ep = IpcEndpoint::from_cli_arg("tcp:127.0.0.1:45678").unwrap();
-    assert_eq!(tcp_ep.to_cli_arg(), "tcp:127.0.0.1:45678");
+    let pipe_ep = IpcEndpoint::WindowsNamedPipe(r"\\.\pipe\hiraku-ipc-test-123".into());
+    let pipe_arg = pipe_ep.to_cli_arg();
+    assert_eq!(pipe_arg, r"pipe:\\.\pipe\hiraku-ipc-test-123");
+    assert_eq!(IpcEndpoint::from_cli_arg(&pipe_arg).unwrap(), pipe_ep);
 
-    // Non-loopback TCP and malformed endpoints must be rejected.
-    assert!(IpcEndpoint::from_cli_arg("tcp:192.168.1.5:1234").is_err());
+    // Remote UNC pipes, empty pipe names, legacy TCP, and malformed endpoints must be rejected.
+    assert!(IpcEndpoint::from_cli_arg(r"pipe:\\192.168.1.5\pipe\hiraku-ipc-test").is_err());
+    assert!(IpcEndpoint::from_cli_arg(r"pipe:\\.\pipe\").is_err());
+    assert!(IpcEndpoint::from_cli_arg(r"pipe:\\.\pipe\nested\name").is_err());
+    assert!(IpcEndpoint::from_cli_arg("pipe:hiraku-ipc-test").is_err());
+    assert!(IpcEndpoint::from_cli_arg("tcp:127.0.0.1:45678").is_err());
     assert!(IpcEndpoint::from_cli_arg("unix:").is_err());
     assert!(IpcEndpoint::from_cli_arg("http://localhost").is_err());
 
@@ -251,6 +257,92 @@ fn local_transport_framed_roundtrip_and_cleanup() {
     if let Some(path) = socket_path {
         assert!(!path.exists(), "Unix socket path should be removed on drop");
     }
+}
+
+#[test]
+fn accept_timeout_and_full_duplex_clone() {
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    let server = IpcServer::bind_local().unwrap();
+
+    // Non-blocking poll and timed accept must report WouldBlock / TimedOut when idle.
+    let err_zero = server.accept_timeout(Some(Duration::ZERO)).err().unwrap();
+    assert!(matches!(err_zero, hiraku_ipc::IpcError::Io(e) if e.kind() == ErrorKind::WouldBlock));
+
+    let err_timed = server
+        .accept_timeout(Some(Duration::from_millis(20)))
+        .err()
+        .unwrap();
+    assert!(matches!(err_timed, hiraku_ipc::IpcError::Io(e) if e.kind() == ErrorKind::TimedOut));
+
+    // Full-duplex concurrent read/write across cloned handles.
+    let endpoint = server.endpoint().clone();
+    let client_thread = thread::spawn(move || {
+        let client = IpcConnection::connect(&endpoint).unwrap();
+        let mut client_tx = client.try_clone().unwrap();
+        let mut client_rx = client;
+
+        let sender = thread::spawn(move || {
+            for seq in 0..8u64 {
+                client_tx
+                    .send_message(&HostToRunner::AckFrame {
+                        surface_generation: 1,
+                        slot: (seq % 2) as u8,
+                    })
+                    .unwrap();
+            }
+        });
+
+        for seq in 0..8u64 {
+            let msg: RunnerToHost = client_rx.recv_message().unwrap();
+            assert_eq!(
+                msg,
+                RunnerToHost::FrameReady {
+                    generation: 1,
+                    slot: (seq % 2) as u8,
+                    width: 64,
+                    height: 64,
+                    frame_seq: seq,
+                }
+            );
+        }
+        sender.join().unwrap();
+    });
+
+    let server_conn = server
+        .accept_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut server_tx = server_conn.try_clone().unwrap();
+    let mut server_rx = server_conn;
+
+    let host_sender = thread::spawn(move || {
+        for seq in 0..8u64 {
+            server_tx
+                .send_message(&RunnerToHost::FrameReady {
+                    generation: 1,
+                    slot: (seq % 2) as u8,
+                    width: 64,
+                    height: 64,
+                    frame_seq: seq,
+                })
+                .unwrap();
+        }
+    });
+
+    for seq in 0..8u64 {
+        let msg: HostToRunner = server_rx.recv_message().unwrap();
+        assert_eq!(
+            msg,
+            HostToRunner::AckFrame {
+                surface_generation: 1,
+                slot: (seq % 2) as u8,
+            }
+        );
+    }
+
+    host_sender.join().unwrap();
+    client_thread.join().unwrap();
 }
 
 #[cfg(unix)]

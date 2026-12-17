@@ -2,24 +2,26 @@
 //!
 //! - Unix (`unix`): domain sockets (`UnixListener` / `UnixStream`) with length-prefixed
 //!   JSON framing (`u32 LE` + UTF-8 JSON bytes) plus `SCM_RIGHTS` file descriptor passing.
-//! - Windows (`windows`): loopback TCP (`127.0.0.1:0`) with length-prefixed JSON framing
-//!   and token verification during [`crate::protocol::HostToRunner::Hello`].
+//! - Windows (`windows`): native local Named Pipes (`\\.\pipe\hiraku-ipc-<pid>-<uuid>`)
+//!   with overlapped full-duplex I/O, `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+//!   length-prefixed JSON framing, and token verification during
+//!   [`crate::protocol::HostToRunner::Hello`].
 
 use std::fmt;
-use std::io::{self, Write};
-use std::net::SocketAddr;
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
 cfg_select! {
     unix => {
+        use std::io::Write;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::{UnixListener, UnixStream};
+        use std::time::Instant;
     },
     windows => {
-        use std::io::Read;
-        use std::net::{TcpListener, TcpStream};
+        use windows_pipe::{WindowsPipeServer, WindowsPipeStream};
     },
     _ => {}
 }
@@ -33,6 +35,9 @@ use crate::error::IpcError;
 /// Hard upper bound for a single IPC message payload (64 MiB — accommodates large VFS overlays).
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
+/// Required prefix for local Windows named pipes (rejects remote UNC paths like `\\host\pipe\...`).
+const WINDOWS_NAMED_PIPE_PREFIX: &str = r"\\.\pipe\";
+
 /// Maximum number of Unix file descriptors attached to a single `SCM_RIGHTS` message.
 #[cfg(unix)]
 const MAX_SCM_RIGHTS_FDS: usize = 16;
@@ -42,13 +47,28 @@ pub fn generate_auth_token() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
+/// Validates that `pipe_path` is a well-formed local Windows named pipe path (`\\.\pipe\<name>`).
+fn validate_windows_named_pipe(pipe_path: &str) -> Result<(), IpcError> {
+    let Some(name) = pipe_path.strip_prefix(WINDOWS_NAMED_PIPE_PREFIX) else {
+        return Err(IpcError::InvalidEndpoint(format!(
+            "Windows named pipe endpoint must start with '{WINDOWS_NAMED_PIPE_PREFIX}', got '{pipe_path}'"
+        )));
+    };
+    if name.is_empty() || name.contains('\0') || name.contains('\\') || name.contains('/') {
+        return Err(IpcError::InvalidEndpoint(format!(
+            "invalid Windows named pipe name in '{pipe_path}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Address of a local IPC server endpoint, serializable as a single CLI argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IpcEndpoint {
     /// Local Unix domain socket path (`unix:<path>`).
     UnixSocket(PathBuf),
-    /// Loopback TCP socket address (`tcp:<addr>`).
-    TcpLoopback(SocketAddr),
+    /// Local Windows named pipe path (`pipe:\\.\pipe\<name>`).
+    WindowsNamedPipe(String),
 }
 
 impl IpcEndpoint {
@@ -56,7 +76,7 @@ impl IpcEndpoint {
     pub fn to_cli_arg(&self) -> String {
         match self {
             Self::UnixSocket(path) => format!("unix:{}", path.display()),
-            Self::TcpLoopback(addr) => format!("tcp:{addr}"),
+            Self::WindowsNamedPipe(pipe_path) => format!("pipe:{pipe_path}"),
         }
     }
 
@@ -67,16 +87,9 @@ impl IpcEndpoint {
                 return Err(IpcError::InvalidEndpoint(raw.to_string()));
             }
             Ok(Self::UnixSocket(PathBuf::from(path)))
-        } else if let Some(addr_str) = raw.strip_prefix("tcp:") {
-            let addr: SocketAddr = addr_str
-                .parse()
-                .map_err(|_| IpcError::InvalidEndpoint(raw.to_string()))?;
-            if !addr.ip().is_loopback() {
-                return Err(IpcError::InvalidEndpoint(format!(
-                    "TCP IPC endpoint must be loopback, got '{addr}'"
-                )));
-            }
-            Ok(Self::TcpLoopback(addr))
+        } else if let Some(pipe_path) = raw.strip_prefix("pipe:") {
+            validate_windows_named_pipe(pipe_path)?;
+            Ok(Self::WindowsNamedPipe(pipe_path.to_string()))
         } else {
             Err(IpcError::InvalidEndpoint(raw.to_string()))
         }
@@ -144,9 +157,9 @@ impl From<Vec<OwnedFd>> for ImportedFds {
     }
 }
 
-/// Local IPC server bound on a unique Unix socket (Unix) or loopback TCP port (Windows).
+/// Local IPC server bound on a unique Unix socket (Unix) or local Named Pipe (Windows).
 ///
-/// Automatically removes the Unix socket file on drop.
+/// Automatically cleans up the Unix socket file or unaccepted Windows named pipe on drop.
 pub struct IpcServer {
     endpoint: IpcEndpoint,
     #[cfg(unix)]
@@ -154,7 +167,7 @@ pub struct IpcServer {
     #[cfg(unix)]
     socket_path: Option<PathBuf>,
     #[cfg(windows)]
-    listener: TcpListener,
+    listener: WindowsPipeServer,
 }
 
 impl IpcServer {
@@ -180,10 +193,14 @@ impl IpcServer {
                 })
             },
             windows => {
-                let listener = TcpListener::bind("127.0.0.1:0")?;
-                let addr = listener.local_addr()?;
+                let pipe_name = format!(
+                    "{WINDOWS_NAMED_PIPE_PREFIX}hiraku-ipc-{}-{}",
+                    std::process::id(),
+                    Uuid::new_v4().simple()
+                );
+                let listener = WindowsPipeServer::bind(&pipe_name)?;
                 Ok(Self {
-                    endpoint: IpcEndpoint::TcpLoopback(addr),
+                    endpoint: IpcEndpoint::WindowsNamedPipe(pipe_name),
                     listener,
                 })
             },
@@ -200,8 +217,20 @@ impl IpcServer {
 
     /// Configures whether [`Self::accept`] blocks waiting for an incoming connection.
     pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), IpcError> {
-        self.listener.set_nonblocking(nonblocking)?;
-        Ok(())
+        cfg_select! {
+            unix => {
+                self.listener.set_nonblocking(nonblocking)?;
+                Ok(())
+            },
+            windows => {
+                self.listener.set_nonblocking(nonblocking);
+                Ok(())
+            },
+            _ => {
+                let _ = nonblocking;
+                Err(IpcError::UnsupportedEndpoint("local IPC set_nonblocking".into()))
+            }
+        }
     }
 
     /// Accepts the next incoming client connection.
@@ -216,12 +245,88 @@ impl IpcServer {
                 Ok(IpcConnection::from_unix(stream))
             },
             windows => {
-                let (stream, _addr) = self.listener.accept()?;
-                let _ = stream.set_nodelay(true);
-                Ok(IpcConnection::from_tcp(stream))
+                let timeout = if self.listener.is_nonblocking() {
+                    Some(Duration::ZERO)
+                } else {
+                    None
+                };
+                let stream = self.listener.accept_timeout(timeout)?;
+                Ok(IpcConnection::from_windows(stream))
             },
             _ => {
                 Err(IpcError::UnsupportedEndpoint("local IPC accept".into()))
+            }
+        }
+    }
+
+    /// Accepts the next incoming client connection, waiting up to `timeout`.
+    ///
+    /// - `None` waits indefinitely for a client to connect.
+    /// - `Some(Duration::ZERO)` polls immediately and returns `WouldBlock` if no client is ready.
+    /// - `Some(dur)` waits up to `dur` and returns `TimedOut` if no client connects in time.
+    pub fn accept_timeout(&self, timeout: Option<Duration>) -> Result<IpcConnection, IpcError> {
+        cfg_select! {
+            unix => {
+                let deadline = timeout.map(|dur| Instant::now() + dur);
+                let is_zero = timeout == Some(Duration::ZERO);
+                loop {
+                    let poll_ms = match deadline {
+                        None => -1,
+                        Some(_) if is_zero => 0,
+                        Some(dl) => {
+                            let now = Instant::now();
+                            if now >= dl {
+                                return Err(IpcError::Io(io::Error::from(io::ErrorKind::TimedOut)));
+                            }
+                            let remaining_ms = dl.saturating_duration_since(now).as_millis().max(1);
+                            remaining_ms.min(i32::MAX as u128) as libc::c_int
+                        }
+                    };
+
+                    let mut pfd = libc::pollfd {
+                        fd: self.listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let ret = unsafe { libc::poll(&raw mut pfd, 1, poll_ms) };
+                    if ret < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(IpcError::Io(err));
+                    }
+                    if ret == 0 {
+                        let kind = if is_zero {
+                            io::ErrorKind::WouldBlock
+                        } else {
+                            io::ErrorKind::TimedOut
+                        };
+                        return Err(IpcError::Io(io::Error::from(kind)));
+                    }
+
+                    match self.listener.accept() {
+                        Ok((stream, _addr)) => {
+                            configure_unix_stream(&stream);
+                            return Ok(IpcConnection::from_unix(stream));
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err)
+                            if err.kind() == io::ErrorKind::WouldBlock && !is_zero =>
+                        {
+                            continue;
+                        }
+                        Err(err) => return Err(IpcError::Io(err)),
+                    }
+                }
+            },
+            windows => {
+                let stream = self.listener.accept_timeout(timeout)?;
+                Ok(IpcConnection::from_windows(stream))
+            },
+            _ => {
+                let _ = timeout;
+                Err(IpcError::UnsupportedEndpoint("local IPC accept_timeout".into()))
             }
         }
     }
@@ -277,7 +382,7 @@ pub struct IpcConnection {
     #[cfg(unix)]
     stream: UnixStream,
     #[cfg(windows)]
-    stream: TcpStream,
+    stream: WindowsPipeStream,
     decoder: FrameDecoder,
 }
 
@@ -291,7 +396,7 @@ impl IpcConnection {
     }
 
     #[cfg(windows)]
-    fn from_tcp(stream: TcpStream) -> Self {
+    fn from_windows(stream: WindowsPipeStream) -> Self {
         Self {
             stream,
             decoder: FrameDecoder::default(),
@@ -313,52 +418,88 @@ impl IpcConnection {
                     }
                 }
             }
-            IpcEndpoint::TcpLoopback(addr) => {
+            IpcEndpoint::WindowsNamedPipe(pipe_path) => {
+                validate_windows_named_pipe(pipe_path)?;
                 cfg_select! {
                     windows => {
-                        if !addr.ip().is_loopback() {
-                            return Err(IpcError::InvalidEndpoint(format!(
-                                "non-loopback TCP endpoint '{addr}'"
-                            )));
-                        }
-                        let stream = TcpStream::connect(addr)?;
-                        let _ = stream.set_nodelay(true);
-                        Ok(Self::from_tcp(stream))
+                        let stream = WindowsPipeStream::connect(pipe_path)?;
+                        Ok(Self::from_windows(stream))
                     },
                     _ => {
-                        Err(IpcError::UnsupportedEndpoint(format!("tcp:{addr}")))
+                        Err(IpcError::UnsupportedEndpoint(format!("pipe:{pipe_path}")))
                     }
                 }
             }
         }
     }
 
-    /// Configures read timeout on the underlying socket.
+    /// Configures read timeout on the underlying transport.
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), IpcError> {
-        self.stream.set_read_timeout(timeout)?;
-        Ok(())
+        cfg_select! {
+            unix => {
+                self.stream.set_read_timeout(timeout)?;
+                Ok(())
+            },
+            windows => {
+                self.stream.set_read_timeout(timeout)
+            },
+            _ => {
+                let _ = timeout;
+                Err(IpcError::UnsupportedEndpoint("set_read_timeout".into()))
+            }
+        }
     }
 
-    /// Configures write timeout on the underlying socket.
+    /// Configures write timeout on the underlying transport.
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), IpcError> {
-        self.stream.set_write_timeout(timeout)?;
-        Ok(())
+        cfg_select! {
+            unix => {
+                self.stream.set_write_timeout(timeout)?;
+                Ok(())
+            },
+            windows => {
+                self.stream.set_write_timeout(timeout)
+            },
+            _ => {
+                let _ = timeout;
+                Err(IpcError::UnsupportedEndpoint("set_write_timeout".into()))
+            }
+        }
     }
 
-    /// Switches the underlying socket between blocking and non-blocking modes.
+    /// Switches the underlying transport between blocking and non-blocking modes.
     pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), IpcError> {
-        self.stream.set_nonblocking(nonblocking)?;
-        Ok(())
+        cfg_select! {
+            unix => {
+                self.stream.set_nonblocking(nonblocking)?;
+                Ok(())
+            },
+            windows => {
+                self.stream.set_nonblocking(nonblocking);
+                Ok(())
+            },
+            _ => {
+                let _ = nonblocking;
+                Err(IpcError::UnsupportedEndpoint("set_nonblocking".into()))
+            }
+        }
     }
 
-    /// Creates an independent handle to the same underlying OS socket (e.g. for split
+    /// Creates an independent handle to the same underlying OS transport (e.g. for split
     /// reader/writer threads).
     pub fn try_clone(&self) -> Result<Self, IpcError> {
-        let cloned = self.stream.try_clone()?;
         cfg_select! {
-            unix => { Ok(Self::from_unix(cloned)) },
-            windows => { Ok(Self::from_tcp(cloned)) },
-            _ => { Err(IpcError::UnsupportedEndpoint("clone IPC socket".into())) }
+            unix => {
+                let cloned = self.stream.try_clone()?;
+                Ok(Self::from_unix(cloned))
+            },
+            windows => {
+                let cloned = self.stream.try_clone()?;
+                Ok(Self::from_windows(cloned))
+            },
+            _ => {
+                Err(IpcError::UnsupportedEndpoint("clone IPC transport".into()))
+            }
         }
     }
 
@@ -465,17 +606,33 @@ impl IpcConnection {
 
     fn write_all_retry(&mut self, mut buf: &[u8]) -> Result<(), IpcError> {
         while !buf.is_empty() {
-            match self.stream.write(buf) {
-                Ok(0) => return Err(IpcError::Disconnected),
-                Ok(n) => buf = &buf[n..],
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(IpcError::Io(err)),
+            cfg_select! {
+                unix => {
+                    match self.stream.write(buf) {
+                        Ok(0) => return Err(IpcError::Disconnected),
+                        Ok(n) => buf = &buf[n..],
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(IpcError::Io(err)),
+                    }
+                },
+                windows => {
+                    match self.stream.write_chunk(buf)? {
+                        0 => return Err(IpcError::Disconnected),
+                        n => buf = &buf[n..],
+                    }
+                },
+                _ => {
+                    return Err(IpcError::UnsupportedEndpoint("write IPC frame".into()));
+                }
             }
         }
         Ok(())
     }
 
-    fn read_frame(&mut self, allow_would_block: bool) -> Result<Option<(Vec<u8>, ImportedFds)>, IpcError> {
+    fn read_frame(
+        &mut self,
+        allow_would_block: bool,
+    ) -> Result<Option<(Vec<u8>, ImportedFds)>, IpcError> {
         // 1. Finish reading the 4-byte LE payload length header.
         while self.decoder.expected_len.is_none() {
             let remaining = &mut self.decoder.header[self.decoder.header_read..];
@@ -489,7 +646,7 @@ impl IpcConnection {
                     )?
                 },
                 windows => {
-                    read_chunk_windows(&mut self.stream, remaining, allow_would_block)?
+                    self.stream.read_chunk(remaining, allow_would_block)?
                 },
                 _ => {
                     return Err(IpcError::UnsupportedEndpoint("read IPC frame".into()))
@@ -531,7 +688,7 @@ impl IpcConnection {
                     )?
                 },
                 windows => {
-                    read_chunk_windows(&mut self.stream, remaining, allow_would_block)?
+                    self.stream.read_chunk(remaining, allow_would_block)?
                 },
                 _ => {
                     return Err(IpcError::UnsupportedEndpoint("read IPC frame".into()))
@@ -550,6 +707,13 @@ impl IpcConnection {
     }
 }
 
+// Compile-time guarantee that `IpcServer` and `IpcConnection` can move across threads on all targets.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<IpcServer>();
+    assert_send::<IpcConnection>();
+};
+
 #[cfg(unix)]
 fn read_chunk_unix(
     stream: &UnixStream,
@@ -560,24 +724,6 @@ fn read_chunk_unix(
     let fd = stream.as_raw_fd();
     loop {
         match recv_bytes_with_fds(fd, buf, pending_fds) {
-            Ok(n) => return Ok(Some(n)),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) if allow_would_block && err.kind() == io::ErrorKind::WouldBlock => {
-                return Ok(None);
-            }
-            Err(err) => return Err(IpcError::Io(err)),
-        }
-    }
-}
-
-#[cfg(windows)]
-fn read_chunk_windows(
-    stream: &mut TcpStream,
-    buf: &mut [u8],
-    allow_would_block: bool,
-) -> Result<Option<usize>, IpcError> {
-    loop {
-        match stream.read(buf) {
             Ok(n) => return Ok(Some(n)),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) if allow_would_block && err.kind() == io::ErrorKind::WouldBlock => {
@@ -732,4 +878,600 @@ fn recv_bytes_with_fds(
     }
 
     Ok(ret as usize)
+}
+
+#[cfg(windows)]
+mod windows_pipe {
+    use std::io;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
+        ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ,
+        GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    };
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
+    };
+    use windows::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcess, INFINITE, WaitForSingleObject,
+    };
+    use windows_core::PCWSTR;
+
+    use crate::error::IpcError;
+
+    /// Kernel inbound/outbound pipe buffer size (64 KiB).
+    const WINDOWS_PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+
+    /// Maximum time `IpcConnection::connect` retries `WaitNamedPipeW` on `ERROR_PIPE_BUSY`.
+    const WINDOWS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Upper bound per Win32 `ReadFile`/`WriteFile` call (well below `u32::MAX`).
+    const WINDOWS_MAX_IO_CHUNK: usize = 16 * 1024 * 1024;
+
+    /// RAII wrapper around a Win32 kernel `HANDLE` that closes it on drop.
+    struct OwnedHandle(HANDLE);
+
+    // SAFETY: Win32 kernel handles (`HANDLE`) are process-global opaque identifiers that can
+    // safely be transferred between threads and referenced across threads when operations use
+    // independent `OVERLAPPED` structures.
+    unsafe impl Send for OwnedHandle {}
+    unsafe impl Sync for OwnedHandle {}
+
+    impl OwnedHandle {
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn encode_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Extracts the underlying `WIN32_ERROR` from a `windows_core::Error` created via
+    /// `HRESULT_FROM_WIN32` (`0x8007_xxxx`).
+    fn win32_code_from_error(err: &windows_core::Error) -> Option<WIN32_ERROR> {
+        let hr = err.code().0 as u32;
+        if (hr & 0xFFFF_0000) == 0x8007_0000 {
+            Some(WIN32_ERROR(hr & 0xFFFF))
+        } else {
+            None
+        }
+    }
+
+    /// Converts a `windows_core::Error` into `std::io::Error` preserving the native Win32 error
+    /// code so `io::Error::kind()` reflects standard OS error kinds.
+    fn io_error_from_win(err: windows_core::Error) -> io::Error {
+        if let Some(code) = win32_code_from_error(&err) {
+            io::Error::from_raw_os_error(code.0 as i32)
+        } else {
+            io::Error::from(err)
+        }
+    }
+
+    fn is_pipe_closed_code(code: WIN32_ERROR) -> bool {
+        matches!(
+            code,
+            ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA
+        )
+    }
+
+    fn is_pipe_closed_io(err: &io::Error) -> bool {
+        err.raw_os_error()
+            .is_some_and(|raw| is_pipe_closed_code(WIN32_ERROR(raw as u32)))
+    }
+
+    fn duration_to_wait_ms(timeout: Option<Duration>) -> u32 {
+        match timeout {
+            None => INFINITE,
+            Some(dur) if dur.is_zero() => 0,
+            Some(dur) => {
+                let ms = dur.as_millis().max(1);
+                if ms >= u128::from(INFINITE) {
+                    INFINITE - 1
+                } else {
+                    ms as u32
+                }
+            }
+        }
+    }
+
+    fn create_manual_reset_event() -> Result<OwnedHandle, IpcError> {
+        let handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .map_err(|err| IpcError::Io(io_error_from_win(err)))?;
+        Ok(OwnedHandle(handle))
+    }
+
+    /// Waits for an in-flight overlapped Win32 I/O operation up to `wait_ms` milliseconds.
+    ///
+    /// On timeout or wait failure, cancels this exact `OVERLAPPED` request via `CancelIoEx`
+    /// and synchronously drains completion with `GetOverlappedResult(..., true)` before
+    /// returning so the kernel never writes to freed stack/buffer memory.
+    ///
+    /// Returns:
+    /// - `Ok(Some(bytes))` if the operation completed (including when it won the race against
+    ///   cancellation).
+    /// - `Ok(None)` if the wait timed out and the request was cancelled (`ERROR_OPERATION_ABORTED`).
+    /// - `Err(io::Error)` on any other Win32 error.
+    fn wait_overlapped(
+        handle: HANDLE,
+        overlapped: &OVERLAPPED,
+        event: HANDLE,
+        wait_ms: u32,
+    ) -> io::Result<Option<u32>> {
+        let wait_result = unsafe { WaitForSingleObject(event, wait_ms) };
+        if wait_result == WAIT_OBJECT_0 {
+            let mut transferred = 0u32;
+            unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, true) }
+                .map_err(io_error_from_win)?;
+            return Ok(Some(transferred));
+        }
+
+        if wait_result == WAIT_TIMEOUT {
+            // Cancel only this specific overlapped I/O request and wait until the kernel
+            // finishes unwinding the IRP before returning and dropping `overlapped` / buffer.
+            let _ = unsafe { CancelIoEx(handle, Some(overlapped)) };
+            let mut transferred = 0u32;
+            match unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, true) } {
+                Ok(()) => return Ok(Some(transferred)),
+                Err(err) if win32_code_from_error(&err) == Some(ERROR_OPERATION_ABORTED) => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(io_error_from_win(err)),
+            }
+        }
+
+        let wait_err = io::Error::last_os_error();
+        let _ = unsafe { CancelIoEx(handle, Some(overlapped)) };
+        let mut ignored = 0u32;
+        let _ = unsafe { GetOverlappedResult(handle, overlapped, &mut ignored, true) };
+        Err(wait_err)
+    }
+
+    fn create_named_pipe(wide_name: &[u16]) -> Result<OwnedHandle, IpcError> {
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide_name.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                WINDOWS_PIPE_BUFFER_BYTES,
+                WINDOWS_PIPE_BUFFER_BYTES,
+                0,
+                None,
+            )
+        };
+        if handle.is_invalid() {
+            return Err(IpcError::Io(io::Error::last_os_error()));
+        }
+        Ok(OwnedHandle(handle))
+    }
+
+    pub(super) struct WindowsPipeServer {
+        wide_name: Vec<u16>,
+        pending_pipe: Mutex<Option<OwnedHandle>>,
+        nonblocking: AtomicBool,
+    }
+
+    impl WindowsPipeServer {
+        pub(super) fn bind(pipe_name: &str) -> Result<Self, IpcError> {
+            let wide_name = encode_wide_null(pipe_name);
+            let pipe = create_named_pipe(&wide_name)?;
+            Ok(Self {
+                wide_name,
+                pending_pipe: Mutex::new(Some(pipe)),
+                nonblocking: AtomicBool::new(false),
+            })
+        }
+
+        pub(super) fn set_nonblocking(&self, nonblocking: bool) {
+            self.nonblocking.store(nonblocking, Ordering::Release);
+        }
+
+        pub(super) fn is_nonblocking(&self) -> bool {
+            self.nonblocking.load(Ordering::Acquire)
+        }
+
+        pub(super) fn accept_timeout(
+            &self,
+            timeout: Option<Duration>,
+        ) -> Result<WindowsPipeStream, IpcError> {
+            let mut guard = self
+                .pending_pipe
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            // Lazily recreate a single-instance pipe only if a previous connection has already
+            // been accepted and closed; if a live connection still holds the sole instance,
+            // `CreateNamedPipeW` with `FILE_FLAG_FIRST_PIPE_INSTANCE` and `nMaxInstances = 1`
+            // rejects it cleanly.
+            if guard.is_none() {
+                *guard = Some(create_named_pipe(&self.wide_name)?);
+            }
+
+            let pipe_handle = guard.as_ref().expect("pending pipe handle initialized").raw();
+            let event = create_manual_reset_event()?;
+            let mut overlapped = OVERLAPPED {
+                hEvent: event.raw(),
+                ..Default::default()
+            };
+
+            let connect_res = unsafe { ConnectNamedPipe(pipe_handle, Some(&mut overlapped)) };
+            match connect_res {
+                Ok(()) => {}
+                Err(err) => match win32_code_from_error(&err) {
+                    Some(ERROR_PIPE_CONNECTED) => {
+                        // Client connected between `CreateNamedPipeW` and `ConnectNamedPipe`.
+                    }
+                    Some(ERROR_IO_PENDING) => {
+                        let wait_ms = duration_to_wait_ms(timeout);
+                        match wait_overlapped(pipe_handle, &overlapped, event.raw(), wait_ms) {
+                            Ok(Some(_)) => {}
+                            Ok(None) => {
+                                let kind = if timeout == Some(Duration::ZERO) {
+                                    io::ErrorKind::WouldBlock
+                                } else {
+                                    io::ErrorKind::TimedOut
+                                };
+                                return Err(IpcError::Io(io::Error::from(kind)));
+                            }
+                            Err(io_err) => return Err(IpcError::Io(io_err)),
+                        }
+                    }
+                    _ => return Err(IpcError::Io(io_error_from_win(err))),
+                },
+            }
+
+            let connected = guard.take().expect("pending pipe handle present");
+            Ok(WindowsPipeStream::new(connected))
+        }
+    }
+
+    impl Drop for WindowsPipeServer {
+        fn drop(&mut self) {
+            let mut guard = self
+                .pending_pipe
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pipe) = guard.take() {
+                // Best-effort disconnect in case a client connected right before drop;
+                // `OwnedHandle::drop` then closes the handle via `CloseHandle`.
+                unsafe {
+                    let _ = DisconnectNamedPipe(pipe.raw());
+                }
+            }
+        }
+    }
+
+    pub(super) struct WindowsPipeStream {
+        handle: OwnedHandle,
+        read_timeout: Mutex<Option<Duration>>,
+        write_timeout: Mutex<Option<Duration>>,
+        nonblocking: AtomicBool,
+    }
+
+    impl WindowsPipeStream {
+        fn new(handle: OwnedHandle) -> Self {
+            Self {
+                handle,
+                read_timeout: Mutex::new(None),
+                write_timeout: Mutex::new(None),
+                nonblocking: AtomicBool::new(false),
+            }
+        }
+
+        pub(super) fn connect(pipe_name: &str) -> Result<Self, IpcError> {
+            let wide_name = encode_wide_null(pipe_name);
+            let deadline = Instant::now() + WINDOWS_CONNECT_TIMEOUT;
+
+            loop {
+                let open_res = unsafe {
+                    CreateFileW(
+                        PCWSTR(wide_name.as_ptr()),
+                        GENERIC_READ.0 | GENERIC_WRITE.0,
+                        FILE_SHARE_NONE,
+                        None,
+                        OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED,
+                        None,
+                    )
+                };
+
+                match open_res {
+                    Ok(handle) => return Ok(Self::new(OwnedHandle(handle))),
+                    Err(err) if win32_code_from_error(&err) == Some(ERROR_PIPE_BUSY) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(IpcError::Io(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("timed out waiting for busy named pipe '{pipe_name}'"),
+                            )));
+                        }
+                        let remaining_ms =
+                            duration_to_wait_ms(Some(deadline.saturating_duration_since(now)));
+                        let waited =
+                            unsafe { WaitNamedPipeW(PCWSTR(wide_name.as_ptr()), remaining_ms) };
+                        if !waited.as_bool() {
+                            let wait_err = io::Error::last_os_error();
+                            let raw = wait_err.raw_os_error().map(|c| WIN32_ERROR(c as u32));
+                            if raw == Some(ERROR_SEM_TIMEOUT) {
+                                return Err(IpcError::Io(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    format!("timed out waiting for named pipe '{pipe_name}'"),
+                                )));
+                            }
+                            if raw != Some(ERROR_PIPE_BUSY) {
+                                return Err(IpcError::Io(wait_err));
+                            }
+                        }
+                    }
+                    Err(err) => return Err(IpcError::Io(io_error_from_win(err))),
+                }
+            }
+        }
+
+        pub(super) fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), IpcError> {
+            if timeout == Some(Duration::ZERO) {
+                return Err(IpcError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot set a 0 duration read timeout",
+                )));
+            }
+            let mut guard = self
+                .read_timeout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = timeout;
+            Ok(())
+        }
+
+        pub(super) fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), IpcError> {
+            if timeout == Some(Duration::ZERO) {
+                return Err(IpcError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot set a 0 duration write timeout",
+                )));
+            }
+            let mut guard = self
+                .write_timeout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = timeout;
+            Ok(())
+        }
+
+        pub(super) fn set_nonblocking(&self, nonblocking: bool) {
+            self.nonblocking.store(nonblocking, Ordering::Release);
+        }
+
+        pub(super) fn try_clone(&self) -> Result<Self, IpcError> {
+            let process = unsafe { GetCurrentProcess() };
+            let mut dup_handle = HANDLE::default();
+            unsafe {
+                DuplicateHandle(
+                    process,
+                    self.handle.raw(),
+                    process,
+                    &mut dup_handle,
+                    0,
+                    false,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            }
+            .map_err(|err| IpcError::Io(io_error_from_win(err)))?;
+
+            let read_timeout = *self
+                .read_timeout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let write_timeout = *self
+                .write_timeout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let nonblocking = self.nonblocking.load(Ordering::Acquire);
+
+            Ok(Self {
+                handle: OwnedHandle(dup_handle),
+                read_timeout: Mutex::new(read_timeout),
+                write_timeout: Mutex::new(write_timeout),
+                nonblocking: AtomicBool::new(nonblocking),
+            })
+        }
+
+        pub(super) fn read_chunk(
+            &self,
+            buf: &mut [u8],
+            allow_would_block: bool,
+        ) -> Result<Option<usize>, IpcError> {
+            if buf.is_empty() {
+                return Ok(Some(0));
+            }
+
+            let read_timeout = *self
+                .read_timeout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let is_nonblocking = self.nonblocking.load(Ordering::Acquire);
+
+            if is_nonblocking || allow_would_block {
+                let mut total_avail = 0u32;
+                let peek_res = unsafe {
+                    PeekNamedPipe(
+                        self.handle.raw(),
+                        None,
+                        0,
+                        None,
+                        Some(&mut total_avail),
+                        None,
+                    )
+                };
+                if let Err(err) = peek_res {
+                    if win32_code_from_error(&err).is_some_and(is_pipe_closed_code) {
+                        return Ok(Some(0));
+                    }
+                    return Err(IpcError::Io(io_error_from_win(err)));
+                }
+                if total_avail == 0 {
+                    if allow_would_block {
+                        return Ok(None);
+                    }
+                    return Err(IpcError::Io(io::Error::from(io::ErrorKind::WouldBlock)));
+                }
+                let to_read = buf.len().min(total_avail as usize);
+                let n = self.read_overlapped(&mut buf[..to_read], read_timeout)?;
+                return Ok(Some(n));
+            }
+
+            let n = self.read_overlapped(buf, read_timeout)?;
+            Ok(Some(n))
+        }
+
+        fn read_overlapped(
+            &self,
+            buf: &mut [u8],
+            timeout: Option<Duration>,
+        ) -> Result<usize, IpcError> {
+            let max_chunk = buf.len().min(WINDOWS_MAX_IO_CHUNK);
+            let chunk = &mut buf[..max_chunk];
+
+            let event = create_manual_reset_event()?;
+            let mut overlapped = OVERLAPPED {
+                hEvent: event.raw(),
+                ..Default::default()
+            };
+
+            let read_res = unsafe {
+                ReadFile(self.handle.raw(), Some(chunk), None, Some(&mut overlapped))
+            };
+            match read_res {
+                Ok(()) => {
+                    let mut transferred = 0u32;
+                    match unsafe {
+                        GetOverlappedResult(self.handle.raw(), &overlapped, &mut transferred, false)
+                    } {
+                        Ok(()) => Ok(transferred as usize),
+                        Err(err)
+                            if win32_code_from_error(&err).is_some_and(is_pipe_closed_code) =>
+                        {
+                            Ok(0)
+                        }
+                        Err(err) => Err(IpcError::Io(io_error_from_win(err))),
+                    }
+                }
+                Err(err) => match win32_code_from_error(&err) {
+                    Some(ERROR_IO_PENDING) => {
+                        let wait_ms = duration_to_wait_ms(timeout);
+                        match wait_overlapped(self.handle.raw(), &overlapped, event.raw(), wait_ms)
+                        {
+                            Ok(Some(n)) => Ok(n as usize),
+                            Ok(None) => Err(IpcError::Io(io::Error::from(io::ErrorKind::TimedOut))),
+                            Err(io_err) if is_pipe_closed_io(&io_err) => Ok(0),
+                            Err(io_err) => Err(IpcError::Io(io_err)),
+                        }
+                    }
+                    Some(code) if is_pipe_closed_code(code) => Ok(0),
+                    Some(ERROR_MORE_DATA) => {
+                        let mut transferred = 0u32;
+                        let _ = unsafe {
+                            GetOverlappedResult(
+                                self.handle.raw(),
+                                &overlapped,
+                                &mut transferred,
+                                false,
+                            )
+                        };
+                        Ok(transferred as usize)
+                    }
+                    _ => Err(IpcError::Io(io_error_from_win(err))),
+                },
+            }
+        }
+
+        pub(super) fn write_chunk(&self, buf: &[u8]) -> Result<usize, IpcError> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+
+            let max_chunk = buf.len().min(WINDOWS_MAX_IO_CHUNK);
+            let chunk = &buf[..max_chunk];
+
+            let is_nonblocking = self.nonblocking.load(Ordering::Acquire);
+            let timeout = if is_nonblocking {
+                Some(Duration::ZERO)
+            } else {
+                *self
+                    .write_timeout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            };
+
+            let event = create_manual_reset_event()?;
+            let mut overlapped = OVERLAPPED {
+                hEvent: event.raw(),
+                ..Default::default()
+            };
+
+            let write_res = unsafe {
+                WriteFile(self.handle.raw(), Some(chunk), None, Some(&mut overlapped))
+            };
+            match write_res {
+                Ok(()) => {
+                    let mut transferred = 0u32;
+                    match unsafe {
+                        GetOverlappedResult(self.handle.raw(), &overlapped, &mut transferred, false)
+                    } {
+                        Ok(()) => Ok(transferred as usize),
+                        Err(err)
+                            if win32_code_from_error(&err).is_some_and(is_pipe_closed_code) =>
+                        {
+                            Err(IpcError::Disconnected)
+                        }
+                        Err(err) => Err(IpcError::Io(io_error_from_win(err))),
+                    }
+                }
+                Err(err) => match win32_code_from_error(&err) {
+                    Some(ERROR_IO_PENDING) => {
+                        let wait_ms = duration_to_wait_ms(timeout);
+                        match wait_overlapped(self.handle.raw(), &overlapped, event.raw(), wait_ms)
+                        {
+                            Ok(Some(n)) => Ok(n as usize),
+                            Ok(None) => {
+                                let kind = if is_nonblocking {
+                                    io::ErrorKind::WouldBlock
+                                } else {
+                                    io::ErrorKind::TimedOut
+                                };
+                                Err(IpcError::Io(io::Error::from(kind)))
+                            }
+                            Err(io_err) if is_pipe_closed_io(&io_err) => {
+                                Err(IpcError::Disconnected)
+                            }
+                            Err(io_err) => Err(IpcError::Io(io_err)),
+                        }
+                    }
+                    Some(code) if is_pipe_closed_code(code) => Err(IpcError::Disconnected),
+                    _ => Err(IpcError::Io(io_error_from_win(err))),
+                },
+            }
+        }
+    }
 }
