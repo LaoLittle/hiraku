@@ -12,8 +12,13 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 mod codec;
+mod mp4_ctts;
 #[cfg(test)]
 mod mp4_tests;
+
+/// Fallback reorder window for non-MP4 containers (e.g. MKV) carrying H.264/HEVC,
+/// where per-sample B-frame lag is not declared upfront in a `ctts` table.
+const DEFAULT_NON_MP4_BFRAME_REORDER_DEPTH: usize = 8;
 
 use symphonia::core::{
     formats::{FormatOptions, probe::Hint},
@@ -37,6 +42,8 @@ pub struct MediaDemuxer {
     video_base: (u32, u32),
     audio_base: (u32, u32),
     first_video: bool,
+    video_ctts: Option<mp4_ctts::Mp4CompositionTimeline>,
+    video_reorder_depth: usize,
     pub video_config: VideoDecoderConfig,
     pub audio_config: Option<AudioDecoderConfig>,
 }
@@ -53,8 +60,13 @@ impl MediaDemuxer {
         std::time::Duration::try_from_secs_f64(time.as_secs_f64()).ok().filter(|d| !d.is_zero())
     }
 
+    pub(crate) fn video_reorder_depth(&self) -> usize {
+        self.video_reorder_depth
+    }
+
     pub fn new(bytes: MediaBytes, extension: &str) -> Result<Self, MediaError> {
-        let format = open_container(bytes, extension)?;
+        let is_mp4 = normalize_container_extension(extension) == "mp4";
+        let format = open_container(bytes.clone(), extension)?;
         let video = format
             .tracks()
             .iter()
@@ -108,6 +120,18 @@ impl MediaDemuxer {
             .and_then(|t| t.time_base)
             .map(|b| (b.numer.get(), b.denom.get()))
             .unwrap_or((1, 1));
+        let video_ctts = if is_mp4 {
+            mp4_ctts::extract_video_composition_timeline(&bytes, video_track)
+        } else {
+            None
+        };
+        let video_reorder_depth = if is_mp4 {
+            video_ctts.as_ref().map_or(0, |t| t.reorder_depth())
+        } else if matches!(video_config.codec, Codec::Avc(_) | Codec::Hevc(_)) {
+            DEFAULT_NON_MP4_BFRAME_REORDER_DEPTH
+        } else {
+            0
+        };
         Ok(Self {
             format,
             video_track,
@@ -115,6 +139,8 @@ impl MediaDemuxer {
             video_base,
             audio_base,
             first_video: true,
+            video_ctts,
+            video_reorder_depth,
             video_config,
             audio_config,
         })
@@ -138,8 +164,14 @@ impl MediaDemuxer {
             } else {
                 self.audio_base
             };
+            let composition_offset = if is_video {
+                self.video_ctts.as_mut().map_or(0, |ctts| ctts.next_offset())
+            } else {
+                0
+            };
+            let pts_ticks = i128::from(packet.pts.get()) + i128::from(composition_offset);
             let timestamp = i64::try_from(
-                i128::from(packet.pts.get()) * i128::from(base.0) * 1_000_000 / i128::from(base.1),
+                (pts_ticks * i128::from(base.0) * 1_000_000).div_euclid(i128::from(base.1)),
             )
             .map_err(|_| MediaError::Container("timestamp overflow".into()))?;
             let duration = u64::try_from(
