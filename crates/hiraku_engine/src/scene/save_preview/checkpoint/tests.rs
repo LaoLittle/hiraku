@@ -103,6 +103,17 @@ fn finish(app: &mut App) {
     }
 }
 
+fn read_durable_save(root: &std::path::Path) -> crate::state::SaveGameData {
+    let backend = hiraku_storage::BufferedStorage::new(root, "hiraku.save", "sav");
+    bevy::tasks::block_on(backend.wait_for_durability()).unwrap();
+    let snapshot = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|extension| extension == "sav"))
+        .expect("missing durable .sav snapshot");
+    crate::storage::decode_save_data(&std::fs::read(snapshot).unwrap()).unwrap()
+}
+
 #[test]
 fn saved_scene_contains_same_frame_tweens_and_completed_background_effects() {
     if !isolated("saved_scene_contains_same_frame_tweens_and_completed_background_effects") {
@@ -177,14 +188,7 @@ fn saved_scene_contains_same_frame_tweens_and_completed_background_effects() {
             .translation
             .x = 999.0;
         finish(&mut app);
-        let backend = hiraku_storage::BufferedStorage::new(&root, "hiraku.save", "sav");
-        bevy::tasks::block_on(backend.wait_for_durability()).unwrap();
-        let snapshot = std::fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.extension().is_some_and(|extension| extension == "sav"))
-            .unwrap();
-        let saved = crate::storage::decode_save_data(&std::fs::read(snapshot).unwrap()).unwrap();
+        let saved = read_durable_save(&root);
         assert_eq!(saved.scene.sprites[0].x, 84.0, "{kind}");
         assert_eq!(saved.scene.sprites[0].alpha, 0.25, "{kind}");
         assert_eq!(
@@ -227,7 +231,10 @@ fn slot_waits_only_for_unrepresentable_compound_exit_frames() {
     let world = app.world_mut();
     assert!(world.query::<&PendingSlotMutation>().single(world).unwrap().input.is_some());
     finish(&mut app);
-    std::fs::remove_dir_all(root).unwrap();
+    let saved = read_durable_save(&root);
+    assert!(!saved.scene.exit_crossfade_pending);
+    assert!(saved.scene.sprites.iter().any(|sprite| sprite.id == "character::alice::face"));
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]

@@ -143,15 +143,14 @@ fn story_global_records() {
             }
         }
         let initialized = initialized.expect("initializer exceeded its event budget");
-        assert_eq!(
-            runtime
-                .export_globals()
-                .expect("export initialized actors")
-                .keys()
-                .filter(|key| key.starts_with("actor"))
-                .count(),
-            100
-        );
+        {
+            let globals = runtime.export_globals().expect("export initialized actors");
+            assert_eq!(globals.keys().filter(|key| key.starts_with("benchmark.actor")).count(), 100);
+            for index in 0..100 {
+                let key = format!("benchmark.actor{index}");
+                assert!(globals.contains_key(&key), "missing global {key}");
+            }
+        }
         runtime.complete_task_effect(initialized).expect("start dialogue workload");
         let ((said, waited), elapsed, calls, bytes) = measure(|| {
             let mut said = 0;
