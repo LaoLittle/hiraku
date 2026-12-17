@@ -423,6 +423,8 @@ fn module_doc_for(bucket: &str) -> &'static str {
         "ui_api" => "Built-in declarative UI overlay, screen management, and widget APIs.",
         "profile_api" => "Built-in low-level profile storage primitives.",
         "input" => "Built-in player input mode and policy APIs.",
+        "localization" => "Built-in localization state, active language switching, and declared language queries.",
+        "system" => "Built-in host environment and system locale query APIs.",
         _ => "Built-in Hiraku Engine native API declarations.",
     }
 }
@@ -474,6 +476,11 @@ fn fallback_member_doc(prefix: &str, member: &str) -> String {
         ("ui", "mount") => "Mounts a persistent declarative UI overlay by name.".into(),
         ("ui", "unmount") => "Unmounts a previously mounted declarative UI overlay.".into(),
         ("stage", "open") => "Loads and activates a 3D/spatial stage scene.".into(),
+        ("system", "locale") => "Read-only normalized BCP-47 locale tag of the host OS or browser (e.g. `\"zh-CN\"`, `\"ja-JP\"`, `\"en-US\"`).".into(),
+        ("localization", "lang") => "Active display language ID (must be declared in `settings.hson` `localization.languages`).".into(),
+        ("localization", "secondary") => "Optional secondary display language ID for dual-language dialogue and history.".into(),
+        ("localization", "languages") => "Returns the list of `{ id, name }` languages declared in `settings.hson`.".into(),
+        ("String", "startsWith") => "Returns `true` when this string begins with `prefix`.".into(),
         (_, "time") => "Sets the transition or animation duration for this builder command.".into(),
         (_, "easing") => "Sets the interpolation easing curve for this transition.".into(),
         (_, "await") => "Suspends script execution until this operation finishes.".into(),
@@ -548,8 +555,29 @@ fn render_top_level_decl(decl: &VirtualDecl) -> String {
     match decl.kind {
         CompletionKind::Type => format!("global struct {} {{}}", decl.name),
         CompletionKind::Variable => {
-            let candidate = format!("global let {}: Any = null", decl.name);
-            candidate
+            let trimmed = decl.detail.trim();
+            let kw = if trimmed.starts_with("var ") || trimmed.starts_with("global var ") {
+                "var"
+            } else {
+                "let"
+            };
+            let ty = trimmed
+                .split_once(':')
+                .map(|(_, rhs)| sanitize_type_expr(rhs.trim()))
+                .unwrap_or_else(|| "Any".to_string());
+            let default_val = match ty.as_str() {
+                "String" => "\"\"",
+                "Bool" => "false",
+                "Int" | "UInt" => "0",
+                "Float" => "0.0",
+                _ => "null",
+            };
+            let candidate = format!("global {kw} {}: {ty} = {default_val}", decl.name);
+            if SyntaxTree::parse(candidate.as_str()).errors.is_empty() {
+                candidate
+            } else {
+                format!("global {kw} {}: Any = null", decl.name)
+            }
         }
         _ => {
             let (params, ret) = parse_detail_signature(&decl.detail, None);

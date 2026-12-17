@@ -237,7 +237,8 @@ impl Presentation {
             | SetUiRole { .. }
             | MountUiOverlay { .. }
             | UnmountUiOverlay { .. }
-            | AdjustSetting { .. } => return Ok(()),
+            | AdjustSetting { .. }
+            | SetPreference(_) => return Ok(()),
         }
         if let Picture(command) = effect {
             return crate::scene::pictures::apply_picture_command(&mut self.pictures, command);

@@ -410,6 +410,10 @@ impl StoryRuntime {
         self.host.context.suppress_screen_effects = !enabled;
     }
 
+    pub(crate) fn set_localization(&mut self, localization: crate::localization::Localization) {
+        self.host.set_localization(localization);
+    }
+
     pub(crate) fn synchronize_input_mode(&mut self, mode: &crate::input::policy::InputMode) {
         self.host.synchronize_input(mode);
     }

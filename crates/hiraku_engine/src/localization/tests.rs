@@ -369,3 +369,172 @@ dynamic: "FromVar"
         ]
     );
 }
+
+#[test]
+fn system_locale_normalization_handles_apple_posix_and_bcp47_tags() {
+    let cases = [
+        ("zh-Hans-CN", "zh-CN"),
+        ("zh_Hans_CN", "zh-CN"),
+        ("zh-Hans-SG", "zh-SG"),
+        ("zh-Hans", "zh-CN"),
+        ("zh-Hans-US", "zh-CN"),
+        ("zh-Hant-TW", "zh-TW"),
+        ("zh-Hant-HK", "zh-HK"),
+        ("zh-Hant-MO", "zh-MO"),
+        ("zh-Hant", "zh-TW"),
+        ("zh-Hant-US", "zh-TW"),
+        ("zh_CN.UTF-8", "zh-CN"),
+        ("zh_TW.UTF-8", "zh-TW"),
+        ("ja_JP.UTF-8", "ja-JP"),
+        ("ja-JP", "ja-JP"),
+        ("en_US@euro", "en-US"),
+        ("en-US", "en-US"),
+        ("en-gb", "en-GB"),
+        ("ko_KR", "ko-KR"),
+        ("fr", "fr"),
+        ("", "en"),
+        ("   ", "en"),
+        ("C", "en"),
+        ("C.UTF-8", "en"),
+        ("POSIX", "en"),
+    ];
+    for (raw, expected) in cases {
+        assert_eq!(
+            normalize_system_locale(raw),
+            expected,
+            "normalize_system_locale({raw:?})"
+        );
+    }
+
+    let detected = system_locale();
+    assert!(!detected.is_empty());
+    assert!(!detected.contains('_'), "system_locale should normalize `_` to `-`: {detected}");
+}
+
+#[test]
+fn story_vm_reads_system_locale_and_reads_writes_localization_lang() {
+    use crate::script::{
+        capabilities::StoryEffect,
+        story::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode},
+    };
+    let (_directory, vfs) = project(Some("id,original,zh-TW,zh-HK\nhi,你好,妳好,你好呀\n"));
+    let localization = Localization::load(&vfs, Some("zh-CN"), None).unwrap();
+
+    let script = r#"
+let loc: String = system.locale
+let before: String = localization.lang
+let langs = localization.languages()
+let hasPrefix: Bool = "zh-Hant-TW".startsWith("zh-Hant")
+if loc != "" && before == "zh-CN" && hasPrefix {
+    localization.lang = "zh-TW"
+    localization.secondary = "zh-HK"
+}
+let after: String = localization.lang
+let sec: String? = localization.secondary
+log(before + "|" + after + "|" + (sec ?: "none") + "|" + loc)
+"#;
+    let code = compile_story_bytecode("locale_test.hks", script).unwrap();
+    let mut runtime = StoryRuntime::new(code).unwrap();
+    runtime.set_localization(localization);
+
+    let mut effects = Vec::new();
+    loop {
+        match runtime.step().unwrap() {
+            Some(StoryRuntimeEvent::Effect(effect)) => effects.push(effect),
+            Some(StoryRuntimeEvent::Completed(_)) => break,
+            other => panic!("unexpected story event: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        effects[0],
+        StoryEffect::SetPreference(crate::storage::PreferenceChange::Language("zh-TW".into()))
+    );
+    assert_eq!(
+        effects[1],
+        StoryEffect::SetPreference(crate::storage::PreferenceChange::SecondaryLanguage(Some("zh-HK".into())))
+    );
+    let expected_log = format!("zh-CN|zh-TW|zh-HK|{}", system_locale());
+    assert_eq!(effects[2], StoryEffect::Log(expected_log));
+
+    // Undeclared language assignment in Story VM must fail cleanly.
+    let bad_code = compile_story_bytecode("bad_lang.hks", "localization.lang = \"fr\"\n").unwrap();
+    let mut bad_runtime = StoryRuntime::new(bad_code).unwrap();
+    bad_runtime.set_localization(Localization::load(&vfs, Some("zh-CN"), None).unwrap());
+    let err = bad_runtime.step().unwrap_err().to_string();
+    assert!(
+        err.contains("not declared in settings.hson"),
+        "expected undeclared language error, got: {err}"
+    );
+}
+
+#[test]
+fn ui_vm_reads_system_locale_and_authoring_manifests_expose_locale_and_localization_apis() {
+    use crate::{
+        script::ui::{UiContext, evaluate_ui_component_named_with_args},
+        ui::{ScreenNode, UiModels},
+    };
+    let (_directory, vfs) = project(Some("id,original,zh-TW\nhi,你好,妳好\n"));
+    let mut models = UiModels::default();
+    models.set_localization(Localization::load(&vfs, Some("zh-CN"), None).unwrap());
+    let mut context = UiContext::default();
+    context.update_models(&models);
+    let screen = evaluate_ui_component_named_with_args(
+        "memory://sys_locale.hks",
+        r#"fn checkPrefix() -> String {
+            if "ja-JP".startsWith("ja") { return "ok" }
+            "no"
+        }
+        canvas { column {
+            text(system.locale)
+            text(checkPrefix())
+        } }"#,
+        context,
+        &Default::default(),
+        &Default::default(),
+        &[crate::state::StoredValue::Map(Default::default())],
+    )
+    .unwrap();
+    let mut texts = Vec::new();
+    for node in &screen.children {
+        if let ScreenNode::Column(col) = node {
+            for child in &col.children {
+                if let ScreenNode::Text(t) = child {
+                    texts.push(t.text.as_str());
+                }
+            }
+        }
+    }
+    assert_eq!(texts, [system_locale().as_str(), "ok"]);
+
+    for is_ui in [false, true] {
+        let api = crate::authoring::script_api(is_ui);
+        assert!(api.manifest.resolve("system::get#locale").is_some());
+        assert!(api.manifest.resolve("localization::get#lang").is_some());
+        assert!(api.manifest.resolve("localization::set#lang").is_some());
+        assert!(api.manifest.resolve_selector("localization", "languages").is_some());
+        assert!(api.manifest.resolve("startsWith").is_some());
+    }
+}
+
+#[test]
+fn system_locale_resolves_cleanly_even_when_project_has_a_system_module() {
+    let (dir, _vfs) = project(None);
+    std::fs::write(
+        dir.0.join("startup.hks"),
+        r#"
+let loc: String = system.locale
+if loc.startsWith("zh-TW") {
+    localization.lang = "zh-TW"
+} else {
+    localization.lang = "zh-CN"
+}
+story.goto(@system)
+"#,
+    )
+    .unwrap();
+    std::fs::write(dir.0.join("system.hks"), "log(\"system module\")\n").unwrap();
+
+    crate::validate_story_project(&dir.0, "settings.hson", "startup.hks")
+        .expect("system.locale must not conflict with a project system.hks module");
+}

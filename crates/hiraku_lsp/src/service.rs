@@ -1753,4 +1753,70 @@ helper()
             Some("@scripts.entry")
         );
     }
+
+    #[test]
+    fn system_locale_and_localization_members_support_completion_hover_and_definition() {
+        let mut svc = LanguageService::new();
+        svc.set_host_symbols(vec![
+            CompletionSymbol {
+                name: "system.locale".into(),
+                detail: "let system.locale: String".into(),
+                kind: CompletionKind::Variable,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "localization.lang".into(),
+                detail: "var localization.lang: String".into(),
+                kind: CompletionKind::Variable,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "localization.secondary".into(),
+                detail: "var localization.secondary: String?".into(),
+                kind: CompletionKind::Variable,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "localization.languages".into(),
+                detail: "fn localization.languages() -> [.{ id: String, name: String }]".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+        ]);
+        let src = "let loc = system.locale\nlocalization.lang = \"ja\"\nlet all = localization.languages()\n";
+        svc.update_for_editor("startup.hks", DocumentKind::Hks, Some("startup"), src);
+
+        let sys_src = svc.builtin_source("builtin://system.hks").expect("builtin://system.hks");
+        assert!(sys_src.contains("global let locale: String"), "{sys_src}");
+        let loc_src = svc.builtin_source("builtin://localization.hks").expect("builtin://localization.hks");
+        assert!(loc_src.contains("global var lang: String"), "{loc_src}");
+        assert!(loc_src.contains("global fn languages("), "{loc_src}");
+
+        let locale_off = src.find("locale").unwrap() + 2;
+        let locale_def = svc.goto_definition("startup.hks", locale_off).expect("system.locale def");
+        assert_eq!(locale_def.path, "builtin://system.hks");
+        let locale_hover = svc.hover("startup.hks", locale_off).expect("system.locale hover");
+        assert!(locale_hover.signature.contains("locale"), "{locale_hover:?}");
+
+        let lang_off = src.find("lang =").unwrap() + 2;
+        let lang_def = svc.goto_definition("startup.hks", lang_off).expect("localization.lang def");
+        assert_eq!(lang_def.path, "builtin://localization.hks");
+        let lang_hover = svc.hover("startup.hks", lang_off).expect("localization.lang hover");
+        assert!(lang_hover.signature.contains("lang"), "{lang_hover:?}");
+
+        let langs_off = src.find("languages").unwrap() + 2;
+        let langs_def = svc.goto_definition("startup.hks", langs_off).expect("localization.languages def");
+        assert_eq!(langs_def.path, "builtin://localization.hks");
+
+        let sys_comp = "system.";
+        svc.update_for_editor("comp1.hks", DocumentKind::Hks, Some("comp1"), sys_comp);
+        let items = svc.complete("comp1.hks", sys_comp.len());
+        assert!(items.iter().any(|i| i.label == "locale"), "{items:?}");
+
+        let loc_comp = "localization.";
+        svc.update_for_editor("comp2.hks", DocumentKind::Hks, Some("comp2"), loc_comp);
+        let items = svc.complete("comp2.hks", loc_comp.len());
+        assert!(items.iter().any(|i| i.label == "lang"), "{items:?}");
+        assert!(items.iter().any(|i| i.label == "languages"), "{items:?}");
+    }
 }

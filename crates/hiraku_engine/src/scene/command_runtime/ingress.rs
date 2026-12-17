@@ -189,7 +189,10 @@ pub(crate) fn drive_story_runtime(
     }
 
     runtime.synchronize_input_mode(&shared_state.0.input_mode);
-    if let Some(story) = runtime.story_mut() { story.set_screen_effects(user_settings.screen_effects); }
+    if let Some(story) = runtime.story_mut() {
+        story.set_screen_effects(user_settings.screen_effects);
+        story.set_localization(models.localization.clone());
+    }
 
     if !runtime.story().is_some_and(StoryRuntime::navigation_pending) {
         for (request, response) in std::mem::take(&mut runtime.response_inbox) {
@@ -259,7 +262,8 @@ pub(crate) fn drive_story_runtime(
             let continue_batch = matches!(&event,
                 StoryRuntimeEvent::Effect(effect) | StoryRuntimeEvent::TaskEffect { effect, .. }
                     if !matches!(effect, StoryEffect::Navigate(_) | StoryEffect::Exit
-                        | StoryEffect::SaveSlot(_) | StoryEffect::LoadSlot(_) | StoryEffect::DeleteSlot(_))
+                        | StoryEffect::SaveSlot(_) | StoryEffect::LoadSlot(_) | StoryEffect::DeleteSlot(_)
+                        | StoryEffect::SetPreference(_))
             );
             // Effects are dispatched in later systems; their completion/next story
             // step must not depend on a subsequent physical input event.

@@ -89,6 +89,9 @@ pub(crate) fn script_command_from_effect(
         StoryEffect::AdjustSetting { name, delta } => {
             ScriptCommand::Settings(SettingsCommand::Adjust { name, delta })
         }
+        StoryEffect::SetPreference(change) => {
+            ScriptCommand::Settings(SettingsCommand::Preference(change))
+        }
         StoryEffect::StopMovie { duration, target } => ScriptCommand::Video(VideoCommand::Stop {
             duration,
             target,

@@ -1746,7 +1746,46 @@ fn build_host_completion_symbols() -> Vec<CompletionSymbol> {
         }
         let syms = api.manifest.symbols();
         for (name, id) in api.manifest.names() {
-            if name.starts_with("intrinsics") || name.contains('#') || name.contains("::") {
+            if name.starts_with("intrinsics") {
+                continue;
+            }
+            if let Some((owner, prop)) = name.split_once("::get#") {
+                if owner.is_empty() || prop.is_empty() || prop.contains('#') || prop.contains("::") {
+                    continue;
+                }
+                let qualified = format!("{owner}.{prop}");
+                let writable = api
+                    .manifest
+                    .resolve(&format!("{owner}::set#{prop}"))
+                    .is_some();
+                let ty = api
+                    .manifest
+                    .signature(id)
+                    .map(|sig| format_script_type(&sig.result, syms))
+                    .unwrap_or_else(|| "Any".to_string());
+                let kw = if writable { "var" } else { "let" };
+                map.entry(qualified.clone()).or_insert(CompletionSymbol {
+                    name: qualified.clone(),
+                    detail: format!("{kw} {qualified}: {ty}"),
+                    kind: CompletionKind::Variable,
+                    documentation: None,
+                });
+                continue;
+            }
+            if name.contains('#') || name.contains("::") {
+                continue;
+            }
+            if let Some(sig) = api.manifest.signature(id)
+                && matches!(sig.receiver, Some(ScriptType::String))
+            {
+                let qualified = format!("String.{name}");
+                let detail = format_native_signature(&qualified, sig, syms);
+                map.entry(qualified.clone()).or_insert(CompletionSymbol {
+                    name: qualified,
+                    detail,
+                    kind: CompletionKind::Function,
+                    documentation: None,
+                });
                 continue;
             }
             let detail = api

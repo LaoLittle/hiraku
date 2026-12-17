@@ -89,9 +89,132 @@ mod display_query {
     }
 }
 
+/// `localization.lang` / `localization.secondary` / `localization.languages()`
+/// for Story VM, matching the UI VM API in `ui_vm/registration.rs`.
+fn register_localization(registry: &mut NativeRegistry<StoryHostContext>) {
+    use crate::script::capabilities::StoryEffect;
+    use hiraku_script::{FunctionSignature, NativeEffect, NativeReplayPolicy, native::NativeError};
+    let signature = |parameters, result| FunctionSignature {
+        receiver: None,
+        parameters,
+        variadic: None,
+        result,
+        auto_bounds: Vec::new(),
+    };
+    let get = registry
+        .register_raw_fn("localization::get#lang", NativeEffect::Query, |ctx: &mut StoryHostContext, _| {
+            Ok(Value::String(ctx.localization.language().to_owned()))
+        })
+        .expect("story localization getter registers once");
+    registry
+        .set_signature(get, signature(vec![], ScriptType::String))
+        .expect("story localization getter signature");
+    let set = registry
+        .register_raw_fn("localization::set#lang", NativeEffect::Effect, |ctx: &mut StoryHostContext, call| {
+            let [language] = call.arguments.as_slice() else {
+                return Err(NativeError::Arity { expected: 1, actual: call.arguments.len() });
+            };
+            let Value::String(language) = &language.value else {
+                return Err(NativeError::TypeMismatch("String"));
+            };
+            if !ctx.localization.is_declared(language) {
+                return Err(NativeError::message(format!(
+                    "language `{language}` is not declared in settings.hson `localization.languages`"
+                )));
+            }
+            ctx.localization.preview_language(language);
+            ctx.push_effect(StoryEffect::SetPreference(
+                crate::storage::PreferenceChange::Language(language.clone()),
+            ));
+            Ok(Value::Unit)
+        })
+        .expect("story localization setter registers once");
+    registry
+        .set_signature(set, signature(vec![ScriptType::String], ScriptType::Unit))
+        .expect("story localization setter signature");
+    registry
+        .set_replay_policy(set, NativeReplayPolicy::Skip)
+        .expect("story localization setter replay policy");
+
+    let optional = ScriptType::Optional(Box::new(ScriptType::String));
+    let get = registry
+        .register_raw_fn("localization::get#secondary", NativeEffect::Query, |ctx: &mut StoryHostContext, _| {
+            Ok(Value::Optional(
+                ctx.localization
+                    .secondary_language()
+                    .map(|id| Box::new(Value::String(id.to_owned()))),
+            ))
+        })
+        .expect("story secondary language getter registers once");
+    registry
+        .set_signature(get, signature(vec![], optional.clone()))
+        .expect("story secondary language getter signature");
+    let set = registry
+        .register_raw_fn("localization::set#secondary", NativeEffect::Effect, |ctx: &mut StoryHostContext, call| {
+            let [language] = call.arguments.as_slice() else {
+                return Err(NativeError::Arity { expected: 1, actual: call.arguments.len() });
+            };
+            let value = match &language.value {
+                Value::Optional(None) => None,
+                Value::Optional(Some(value)) => Some(value.as_ref()),
+                value => Some(value),
+            };
+            let language = match value {
+                None => None,
+                Some(Value::String(id)) => Some(id.clone()),
+                Some(_) => return Err(NativeError::TypeMismatch("String?")),
+            };
+            if let Some(language) = &language && !ctx.localization.is_declared(language) {
+                return Err(NativeError::message(format!(
+                    "language `{language}` is not declared in settings.hson `localization.languages`"
+                )));
+            }
+            ctx.localization.preview_secondary_language(language.as_deref());
+            ctx.push_effect(StoryEffect::SetPreference(
+                crate::storage::PreferenceChange::SecondaryLanguage(language),
+            ));
+            Ok(Value::Unit)
+        })
+        .expect("story secondary language setter registers once");
+    registry
+        .set_signature(set, signature(vec![optional], ScriptType::Unit))
+        .expect("story secondary language setter signature");
+    registry
+        .set_replay_policy(set, NativeReplayPolicy::Skip)
+        .expect("story secondary language setter replay policy");
+
+    let languages = registry
+        .register_selector_raw_fn("localization", "languages", NativeEffect::Query, |ctx: &mut StoryHostContext, _| {
+            let languages = ctx
+                .localization
+                .settings()
+                .map_or(&[][..], |settings| settings.languages.as_slice());
+            Ok(Value::List(
+                languages
+                    .iter()
+                    .map(|language| {
+                        Value::Map(BTreeMap::from([
+                            ("id".to_string(), Value::String(language.id.clone())),
+                            ("name".to_string(), Value::String(language.name.clone())),
+                        ]))
+                    })
+                    .collect(),
+            ))
+        })
+        .expect("story localization languages register once");
+    let entry = ScriptType::Record(BTreeMap::from([
+        ("id".to_string(), ScriptType::String),
+        ("name".to_string(), ScriptType::String),
+    ]));
+    registry
+        .set_signature(languages, signature(vec![], ScriptType::List(Box::new(entry))))
+        .expect("story localization languages signature");
+}
+
 fn registry() -> NativeRegistry<StoryHostContext> {
     let mut registry = NativeRegistry::new();
     crate::script::text::register_markup(&mut registry);
+    register_localization(&mut registry);
     display_query::register_hks(&mut registry).expect("display query registers once");
     clock::register(&mut registry);
     scene_visuals::register(&mut registry);

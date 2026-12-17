@@ -131,6 +131,10 @@ impl StoryNativeHost {
         self.context.set_canvas_size(size);
     }
 
+    pub(crate) fn set_localization(&mut self, localization: crate::localization::Localization) {
+        self.context.localization = localization;
+    }
+
     pub(crate) fn canvas_size(&self) -> [f32; 2] {
         self.context.canvas_size()
     }
@@ -449,6 +453,7 @@ impl StoryNativeHost {
                 origin: None,
                 program: None,
                 suppress_screen_effects: false,
+                localization: Default::default(),
                 symbols: Default::default(),
                 storage_blocking: false,
                 execution: crate::script::execution_runtime::ExecutionId::MAIN,
@@ -583,6 +588,7 @@ pub(crate) struct PendingCamera {
 pub(crate) struct StoryHostContext {
     pub(crate) canvas_size: Option<[f32; 2]>,
     pub(crate) suppress_screen_effects: bool,
+    pub(crate) localization: crate::localization::Localization,
     pub(crate) suspend_slot: Option<std::sync::Arc<String>>,
     pub(crate) origin: Option<String>,
     pub(crate) program: Option<hiraku_script::LinkedProgram>,

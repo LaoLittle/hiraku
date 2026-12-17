@@ -11,6 +11,94 @@ use bevy::prelude::*;
 
 use crate::vfs::{HdpVfs, LocalizationSettings};
 
+/// Returns the operating system or browser's active locale as a normalized
+/// BCP-47 tag (for example `"zh-CN"`, `"zh-TW"`, `"zh-HK"`, `"ja-JP"`, or
+/// `"en-US"`), falling back to `"en"` when unavailable.
+///
+/// Normalization converts `_` separators to `-`, strips POSIX encoding/modifier
+/// suffixes (`.UTF-8`, `@euro`), canonicalizes BCP-47 subtag casing, and folds
+/// Apple/ICU Chinese script tags (`zh-Hans-CN` -> `zh-CN`, `zh-Hant-TW` ->
+/// `zh-TW`, `zh-Hant-HK` -> `zh-HK`, `zh-Hant-MO` -> `zh-MO`, `zh-Hans-SG` ->
+/// `zh-SG`, bare `zh-Hans` -> `zh-CN`, bare `zh-Hant` -> `zh-TW`).
+pub fn system_locale() -> String {
+    sys_locale::get_locale()
+        .map(|raw| normalize_system_locale(&raw))
+        .unwrap_or_else(|| "en".to_owned())
+}
+
+pub(crate) fn normalize_system_locale(raw: &str) -> String {
+    let trimmed = raw.trim();
+    // Strip POSIX encoding (`.UTF-8`) and modifier (`@euro`) suffixes.
+    let without_suffix = trimmed
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if without_suffix.is_empty()
+        || without_suffix.eq_ignore_ascii_case("c")
+        || without_suffix.eq_ignore_ascii_case("posix")
+    {
+        return "en".to_owned();
+    }
+
+    let replaced = without_suffix.replace('_', "-");
+    let raw_parts: Vec<&str> = replaced
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect();
+    if raw_parts.is_empty() {
+        return "en".to_owned();
+    }
+
+    let mut parts: Vec<String> = Vec::with_capacity(raw_parts.len());
+    for (idx, part) in raw_parts.iter().enumerate() {
+        if idx == 0 {
+            parts.push(part.to_ascii_lowercase());
+        } else if part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
+            // BCP-47 script subtag: Title-Case (e.g. `Hans`, `Hant`, `Latn`).
+            let mut chars = part.chars();
+            let mut formatted = String::with_capacity(4);
+            if let Some(first) = chars.next() {
+                formatted.push(first.to_ascii_uppercase());
+            }
+            for ch in chars {
+                formatted.push(ch.to_ascii_lowercase());
+            }
+            parts.push(formatted);
+        } else if (part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            // BCP-47 region subtag: UPPERCASE (e.g. `CN`, `TW`, `HK`, `JP`, `US`, `419`).
+            parts.push(part.to_ascii_uppercase());
+        } else {
+            parts.push(part.to_ascii_lowercase());
+        }
+    }
+
+    if parts[0] == "zh" {
+        match parts.get(1).map(String::as_str) {
+            Some("Hans") => {
+                return match parts.get(2).map(String::as_str) {
+                    Some("CN") => "zh-CN".to_owned(),
+                    Some("SG") => "zh-SG".to_owned(),
+                    _ => "zh-CN".to_owned(),
+                };
+            }
+            Some("Hant") => {
+                return match parts.get(2).map(String::as_str) {
+                    Some("TW") => "zh-TW".to_owned(),
+                    Some("HK") => "zh-HK".to_owned(),
+                    Some("MO") => "zh-MO".to_owned(),
+                    _ => "zh-TW".to_owned(),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    parts.join("-")
+}
+
 /// Per-language media replacements: base name → language → variant name.
 pub(crate) type Variants = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
@@ -145,6 +233,27 @@ impl Localization {
 
     pub(crate) fn settings(&self) -> Option<&LocalizationSettings> {
         self.settings.as_deref()
+    }
+
+    pub(crate) fn is_declared(&self, language: &str) -> bool {
+        self.settings
+            .as_deref()
+            .is_some_and(|settings| Self::declared(settings, language))
+    }
+
+    /// Updates the cached primary language id inside the Story VM immediately
+    /// before ECS `follow_preference` loads the full catalog table.
+    pub(crate) fn preview_language(&mut self, language: &str) {
+        self.table.language = language.into();
+    }
+
+    /// Updates the cached secondary language id inside the Story VM immediately
+    /// before ECS `follow_preference` loads the full catalog table.
+    pub(crate) fn preview_secondary_language(&mut self, language: Option<&str>) {
+        self.secondary = language.map(|id| Table {
+            language: id.into(),
+            entries: Arc::new(HashMap::new()),
+        });
     }
 
     /// The active language followed by its declared fallbacks, without the

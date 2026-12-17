@@ -1281,7 +1281,9 @@ pub(crate) fn reactive_binding<T>(
         binding.getter().value().clone(),
         context_globals(context),
         |builtin| {
-            if registry.effect(builtin) == Some(hiraku_script::NativeEffect::Pure) {
+            if registry.effect(builtin) == Some(hiraku_script::NativeEffect::Pure)
+                || registry.name(builtin) == Some("system::get#locale")
+            {
                 return Some(Default::default());
             }
             let service = registry

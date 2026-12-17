@@ -177,6 +177,7 @@ pub(crate) enum StoryEffect {
         name: String,
         delta: f32,
     },
+    SetPreference(crate::storage::PreferenceChange),
     PlayBgm {
         channel: Option<String>,
         path: String,

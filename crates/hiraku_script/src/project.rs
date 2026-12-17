@@ -695,10 +695,20 @@ fn prepare_project<'source, S: std::borrow::Borrow<ScriptSource>>(
         .collect::<Vec<_>>();
     let mut dependencies = Vec::new();
     let mut visible = Vec::new();
-    let native_functions = natives
+    let mut native_functions: std::collections::BTreeSet<String> = natives
         .callable_name_candidates()
         .map(|(name, _)| name)
         .collect();
+    for (name, _) in natives.names() {
+        if let Some((owner, prop)) = name
+            .split_once("::get#")
+            .or_else(|| name.split_once("::set#"))
+            && !owner.is_empty()
+            && !prop.is_empty()
+        {
+            native_functions.insert(format!("{owner}.{prop}"));
+        }
+    }
     let mut prelude_visible: std::collections::BTreeSet<std::sync::Arc<str>> = natives
         .globals()
         .keys()

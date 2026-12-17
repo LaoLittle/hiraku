@@ -30,6 +30,34 @@ pub(super) fn register_markup<C: 'static>(registry: &mut hiraku_script::native::
         receiver: None, parameters: vec![ScriptType::String, ScriptType::String], variadic: None, result: ScriptType::String,
         auto_bounds: Vec::new(),
     }).expect("rich text family signature");
+
+    let locale = registry.register_raw_fn("system::get#locale", NativeEffect::Query, |_, _| {
+        Ok(Value::String(crate::localization::system_locale()))
+    }).expect("system.locale getter registers once");
+    registry.set_signature(locale, FunctionSignature {
+        receiver: None, parameters: Vec::new(), variadic: None, result: ScriptType::String,
+        auto_bounds: Vec::new(),
+    }).expect("system.locale signature");
+
+    let starts_with = registry.register_raw_fn("startsWith", NativeEffect::Pure, |_, call| {
+        let Some(Value::String(receiver)) = call.receiver.as_ref() else {
+            return Err(NativeError::TypeMismatch("String"));
+        };
+        let [prefix] = call.arguments.as_slice() else {
+            return Err(NativeError::Arity { expected: 1, actual: call.arguments.len() });
+        };
+        let Value::String(prefix) = &prefix.value else {
+            return Err(NativeError::TypeMismatch("String"));
+        };
+        Ok(Value::Bool(receiver.starts_with(prefix.as_str())))
+    }).expect("String.startsWith registers once");
+    registry.set_signature(starts_with, FunctionSignature {
+        receiver: Some(ScriptType::String),
+        parameters: vec![ScriptType::String],
+        variadic: None,
+        result: ScriptType::Bool,
+        auto_bounds: Vec::new(),
+    }).expect("String.startsWith signature");
 }
 
 pub(crate) struct RecordedText {

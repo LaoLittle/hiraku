@@ -15,6 +15,7 @@ mod fonts;
 mod glossary;
 pub mod input;
 mod localization;
+pub use localization::system_locale;
 pub mod memory;
 mod movie;
 mod proto;
