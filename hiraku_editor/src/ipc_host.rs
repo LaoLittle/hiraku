@@ -9,7 +9,7 @@
 //! `RuntimeExitPolicy`, `RuntimeRedrawDeadline`) that all editor panels already consume.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -540,11 +540,69 @@ struct ActiveRunnerSession {
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     shutdown_flag: Arc<AtomicBool>,
     io_thread: Option<JoinHandle<()>>,
+    stdout_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
     shutdown_initiated: bool,
     connected: bool,
     ipc_disconnected: Option<String>,
     disconnect_observed_at: Option<Instant>,
+}
+
+fn write_engine_log_line<W: Write>(writer: &mut W, line: &str) {
+    let _ = writeln!(writer, "[engine] {line}");
+    let _ = writer.flush();
+}
+
+fn emit_engine_log_line(line: &str) {
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    write_engine_log_line(&mut handle, line);
+}
+
+fn format_ipc_log_line(level: IpcLogLevel, target: &str, message: &str) -> String {
+    let level_tag = match level {
+        IpcLogLevel::Trace => "TRACE",
+        IpcLogLevel::Debug => "DEBUG",
+        IpcLogLevel::Info => "INFO",
+        IpcLogLevel::Warn => "WARN",
+        IpcLogLevel::Error => "ERROR",
+    };
+    if target.is_empty() {
+        format!("{level_tag} {message}")
+    } else {
+        format!("{level_tag} {target}: {message}")
+    }
+}
+
+fn drain_child_output_lines<R: Read, F: FnMut(&str)>(
+    reader: R,
+    stderr_tail: Option<&Arc<Mutex<VecDeque<String>>>>,
+    mut emit: F,
+) {
+    let mut buf_reader = BufReader::new(reader);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match buf_reader.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&raw);
+                let trimmed = text.trim_end_matches(['\r', '\n']).trim_end();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(tail_buf) = stderr_tail
+                    && let Ok(mut buf) = tail_buf.lock()
+                {
+                    if buf.len() >= MAX_STDERR_TAIL_LINES {
+                        buf.pop_front();
+                    }
+                    buf.push_back(trimmed.to_string());
+                }
+                emit(trimmed);
+            }
+        }
+    }
 }
 
 impl ActiveRunnerSession {
@@ -577,7 +635,7 @@ impl ActiveRunnerSession {
             cmd.arg("--start-paused");
         }
         cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(|err| {
@@ -587,25 +645,22 @@ impl ActiveRunnerSession {
             )
         })?;
 
+        let stdout_thread = child.stdout.take().and_then(|stdout| {
+            std::thread::Builder::new()
+                .name("hiraku-ipc-stdout".into())
+                .spawn(move || {
+                    drain_child_output_lines(stdout, None, emit_engine_log_line);
+                })
+                .ok()
+        });
+
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL_LINES)));
         let stderr_thread = child.stderr.take().and_then(|stderr| {
             let tail_buf = Arc::clone(&stderr_tail);
             std::thread::Builder::new()
                 .name("hiraku-ipc-stderr".into())
                 .spawn(move || {
-                    let reader = BufReader::new(stderr);
-                    for line in reader.lines().map_while(Result::ok) {
-                        let trimmed = line.trim_end().to_string();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        if let Ok(mut buf) = tail_buf.lock() {
-                            if buf.len() >= MAX_STDERR_TAIL_LINES {
-                                buf.pop_front();
-                            }
-                            buf.push_back(trimmed);
-                        }
-                    }
+                    drain_child_output_lines(stderr, Some(&tail_buf), emit_engine_log_line);
                 })
                 .ok()
         });
@@ -629,6 +684,7 @@ impl ActiveRunnerSession {
             stderr_tail,
             shutdown_flag,
             io_thread: Some(io_thread),
+            stdout_thread,
             stderr_thread,
             shutdown_initiated: false,
             connected: false,
@@ -651,6 +707,9 @@ impl ActiveRunnerSession {
     }
 
     fn drain_stderr_lines(&mut self) -> Vec<String> {
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
@@ -683,6 +742,9 @@ impl ActiveRunnerSession {
         }
 
         if let Some(handle) = self.io_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stdout_thread.take() {
             let _ = handle.join();
         }
         if let Some(handle) = self.stderr_thread.take() {
@@ -1183,13 +1245,8 @@ fn poll_engine_process_and_ipc(
                 target,
                 message,
             } => {
-                match level {
-                    IpcLogLevel::Trace => bevy::log::trace!(target: "hiraku_runner", "[{target}] {message}"),
-                    IpcLogLevel::Debug => bevy::log::debug!(target: "hiraku_runner", "[{target}] {message}"),
-                    IpcLogLevel::Info => bevy::log::info!(target: "hiraku_runner", "[{target}] {message}"),
-                    IpcLogLevel::Warn => bevy::log::warn!(target: "hiraku_runner", "[{target}] {message}"),
-                    IpcLogLevel::Error => bevy::log::error!(target: "hiraku_runner", "[{target}] {message}"),
-                }
+                let formatted = format_ipc_log_line(level, &target, &message);
+                emit_engine_log_line(&formatted);
             }
             RunnerToHost::ExitRequested => {
                 exit_requests.write(RuntimeExitRequested);
@@ -1679,6 +1736,147 @@ mod tests {
             ),
             "restart request must be handled cleanly without panicking"
         );
+
+        let _ = std::fs::remove_file(&script);
+    }
+
+    #[test]
+    fn child_stdout_and_stderr_bridge_flushes_every_line_and_preserves_stderr_tail() {
+        struct CountingWriter {
+            buf: Vec<u8>,
+            flushes: usize,
+        }
+
+        impl Write for CountingWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let mut sink = CountingWriter {
+            buf: Vec::new(),
+            flushes: 0,
+        };
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL_LINES)));
+
+        let stdout_input = b"INFO hiraku_engine: [hks] hello\n\nWARN hiraku_engine: minor\r\n";
+        drain_child_output_lines(&stdout_input[..], None, |line| {
+            write_engine_log_line(&mut sink, line);
+        });
+
+        // Stdout lines must be bridged immediately without polluting stderr_tail.
+        assert_eq!(sink.flushes, 2);
+        assert!(stderr_tail.lock().expect("lock").is_empty());
+
+        // Emit more than MAX_STDERR_TAIL_LINES on stderr to verify ring-buffer retention.
+        let total_stderr_lines = MAX_STDERR_TAIL_LINES + 5;
+        let mut stderr_input = String::new();
+        for i in 0..total_stderr_lines {
+            stderr_input.push_str(&format!("stderr-line-{i}\n"));
+        }
+        drain_child_output_lines(stderr_input.as_bytes(), Some(&stderr_tail), |line| {
+            write_engine_log_line(&mut sink, line);
+        });
+
+        assert_eq!(sink.flushes, 2 + total_stderr_lines);
+        let output = String::from_utf8(sink.buf).expect("utf8 bridged output");
+        assert!(output.contains("[engine] INFO hiraku_engine: [hks] hello\n"));
+        assert!(output.contains("[engine] WARN hiraku_engine: minor\n"));
+        assert!(output.contains("[engine] stderr-line-0\n"));
+        assert!(output.contains(&format!("[engine] stderr-line-{}\n", total_stderr_lines - 1)));
+
+        let tail = stderr_tail.lock().expect("lock");
+        assert_eq!(tail.len(), MAX_STDERR_TAIL_LINES);
+        assert_eq!(tail.front().map(String::as_str), Some("stderr-line-5"));
+        assert_eq!(
+            tail.back().map(String::as_str),
+            Some(format!("stderr-line-{}", total_stderr_lines - 1).as_str())
+        );
+
+        assert_eq!(
+            format_ipc_log_line(IpcLogLevel::Info, "hiraku_engine", "[hks] line"),
+            "INFO hiraku_engine: [hks] line"
+        );
+        assert_eq!(
+            format_ipc_log_line(IpcLogLevel::Error, "", "fatal"),
+            "ERROR fatal"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_stdout_and_stderr_drain_without_blocking_and_keep_crash_diagnostics() {
+        let script = std::env::temp_dir().join(format!(
+            "hiraku-ipc-log-bridge-test-{}.sh",
+            std::process::id()
+        ));
+        // Emit >80 KiB to stdout (larger than typical 64 KiB OS pipe buffer) alongside stderr lines
+        // to verify both pipes drain live without blocking while preserving stderr_tail diagnostics.
+        let pad = "x".repeat(1024);
+        let body = format!(
+            "#!/bin/sh\n\
+             i=0\n\
+             while [ \"$i\" -lt 80 ]; do\n\
+               echo \"INFO hiraku_engine: [hks] burst-stdout-line-$i {pad}\"\n\
+               i=$((i + 1))\n\
+             done\n\
+             echo 'engine stderr diagnostic 1' >&2\n\
+             echo 'engine stderr fatal detail' >&2\n\
+             exit 7\n"
+        );
+        std::fs::write(&script, body).expect("write log bridge test script");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755));
+        }
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .add_message::<RequestRedraw>()
+            .add_plugins(
+                EngineIpcHostPlugin::new(std::env::temp_dir(), None, false)
+                    .with_runner_binary(&script),
+            );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app.update();
+            if matches!(
+                app.world().resource::<EngineProcessState>(),
+                EngineProcessState::Crashed { .. }
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        match app.world().resource::<EngineProcessState>() {
+            EngineProcessState::Crashed {
+                exit_code,
+                message,
+                stderr_tail,
+            } => {
+                assert_eq!(*exit_code, Some(7));
+                assert_eq!(message, "engine stderr fatal detail");
+                assert!(
+                    stderr_tail.iter().any(|l| l == "engine stderr diagnostic 1")
+                        && stderr_tail.iter().any(|l| l == "engine stderr fatal detail"),
+                    "expected both stderr lines in stderr_tail, got {stderr_tail:?}"
+                );
+                assert!(
+                    !stderr_tail.iter().any(|l| l.contains("burst-stdout-line-")),
+                    "stdout lines must not pollute stderr_tail: {stderr_tail:?}"
+                );
+            }
+            other => panic!("expected Crashed state after drained child exit, got {other:?}"),
+        }
 
         let _ = std::fs::remove_file(&script);
     }

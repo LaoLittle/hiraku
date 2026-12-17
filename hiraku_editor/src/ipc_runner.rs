@@ -8,6 +8,7 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{
@@ -20,6 +21,7 @@ use std::time::Duration;
 use bevy::{
     app::{AppExit, ScheduleRunnerPlugin},
     asset::{AssetId, AssetMetaCheck, AssetPlugin},
+    log::{BoxedFmtLayer, DEFAULT_FILTER, Level, LogPlugin, tracing_subscriber},
     prelude::*,
     render::{
         Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
@@ -266,6 +268,52 @@ struct SharedSurfaceExportState {
     frame_seq: u64,
 }
 
+/// `tracing_subscriber` writer that locks `stdout` and flushes immediately on every write so
+/// piped child logs stream to the Editor host in real time without pipe buffering stalls.
+struct FlushingStdout;
+
+struct FlushingStdoutWriter(io::StdoutLock<'static>);
+
+impl Write for FlushingStdoutWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.0.write(buf)?;
+        self.0.flush()?;
+        Ok(written)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.0.write_all(buf)?;
+        self.0.flush()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FlushingStdout {
+    type Writer = FlushingStdoutWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        FlushingStdoutWriter(io::stdout().lock())
+    }
+}
+
+fn runner_log_fmt_layer(_app: &mut App) -> Option<BoxedFmtLayer> {
+    Some(Box::new(
+        tracing_subscriber::fmt::Layer::default().with_writer(FlushingStdout),
+    ))
+}
+
+fn runner_log_plugin() -> LogPlugin {
+    LogPlugin {
+        level: Level::INFO,
+        filter: DEFAULT_FILTER.to_string(),
+        fmt_layer: runner_log_fmt_layer,
+        ..default()
+    }
+}
+
 /// Runs the headless multi-process Engine Runner until the Host sends `Shutdown` or disconnects.
 pub fn run_engine_ipc_runner(args: EngineRunnerArgs) -> ExitCode {
     let endpoint = match IpcEndpoint::from_cli_arg(&args.endpoint) {
@@ -333,6 +381,7 @@ pub fn run_engine_ipc_runner(args: EngineRunnerArgs) -> ExitCode {
             DefaultPlugins
                 .build()
                 .disable::<WinitPlugin>()
+                .set(runner_log_plugin())
                 .set(AssetPlugin {
                     file_path: asset_root,
                     meta_check: AssetMetaCheck::Never,
@@ -1112,5 +1161,20 @@ mod tests {
             })
             .expect("send bad-version hello");
         assert!(client_handle.join().expect("join").is_err());
+    }
+
+    #[test]
+    fn runner_log_plugin_enables_info_and_flushing_fmt_layer() {
+        let plugin = runner_log_plugin();
+        assert_eq!(plugin.level, Level::INFO);
+        assert_eq!(plugin.filter, DEFAULT_FILTER);
+
+        let mut app = App::new();
+        assert!((plugin.fmt_layer)(&mut app).is_some());
+
+        // Exercise FlushingStdout MakeWriter directly to verify locking + flushing works cleanly.
+        use tracing_subscriber::fmt::MakeWriter;
+        let mut writer = FlushingStdout.make_writer();
+        writer.flush().expect("flush stdout writer");
     }
 }
