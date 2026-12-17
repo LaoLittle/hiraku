@@ -190,6 +190,8 @@ impl Presentation {
                 Picture::Oscillate { .. } | Picture::AnimateX { .. } => return Ok(()),
                 Picture::Pivot { .. }
                 | Picture::PostProcess { .. }
+                | Picture::Blend { .. }
+                | Picture::Shader { .. }
                 | Picture::StartJitter { .. }
                 | Picture::Noise { .. }
                 | Picture::Clear
@@ -209,6 +211,7 @@ impl Presentation {
                 });
             }
             PostProcess { .. }
+            | LayerShader { .. }
             | SceneTitles(_)
             | Clip(_)
             | SetActorDepth { .. }
@@ -273,6 +276,8 @@ impl Presentation {
                     view: picture.view,
                     dissolve: picture.dissolve,
                     post_process: Some(picture.post_process),
+                    blend_mode: picture.blend_mode,
+                    shader: picture.shader,
                     video: picture.video,
                     replace: false,
                     screen_space: picture.screen_space,

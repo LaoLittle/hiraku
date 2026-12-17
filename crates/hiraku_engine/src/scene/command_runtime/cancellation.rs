@@ -132,7 +132,7 @@ pub(super) fn cancel(world: &mut World, request: ScriptRequestId, effect: StoryE
                     | P::Oscillate { id, .. } => if let Some(picture) = shared.0.pictures.get_mut(&id) { picture.motion = None; },
                 P::Tint { id, .. } => if let Some(picture) = shared.0.pictures.get_mut(&id) { picture.tint_tween = None; },
                 P::Blur { id, .. } => if let Some(picture) = shared.0.pictures.get_mut(&id) { picture.blur_tween = None; },
-                P::Clear | P::StopMotion { .. } | P::StartJitter { .. } | P::Noise { .. } | P::Pivot { .. } | P::PostProcess { .. } => (),
+                P::Clear | P::StopMotion { .. } | P::StartJitter { .. } | P::Noise { .. } | P::Pivot { .. } | P::PostProcess { .. } | P::Blend { .. } | P::Shader { .. } => (),
             }
         }
         StoryEffect::Spatial(command) => {
@@ -248,7 +248,7 @@ mod tests {
             rotation: None, seconds: 1.0, ease: crate::script::animation::Easing::Linear,
         };
         crate::scene::pictures::apply_picture_command(&mut world.resource_mut::<SceneSharedState>().0.pictures,
-            P::Show { view: PictureView::Scene, dissolve: None, post_process: None, video: None,
+            P::Show { view: PictureView::Scene, dissolve: None, post_process: None, blend_mode: Default::default(), shader: None, video: None,
                 ease: Default::default(),
                 replace: false, screen_space: false, size: None, slice: None, color: None,
                 id: "panel".into(), path: "panel.png".into(), rect: None,

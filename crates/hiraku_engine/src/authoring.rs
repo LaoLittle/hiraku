@@ -896,6 +896,12 @@ fn infer_param_name(
         ("scene.postProcess", None, 1) => Some("Effect"),
         ("scene.postProcessPicture", None, 0) => Some("ID"),
         ("scene.postProcessPicture", None, 1) => Some("Effect"),
+        ("scene.shader", None, 0) => Some("Scope"),
+        ("scene.shader", None, 1) => Some("Effect"),
+        ("scene.shaderPicture", None, 0) => Some("ID"),
+        ("scene.shaderPicture", None, 1) => Some("Effect"),
+        ("scene.blendPicture", None, 0) => Some("ID"),
+        ("scene.blendPicture", None, 1) => Some("Mode"),
         ("scene.curtain", None, 0) => Some("Opacity"),
         ("scene.shake" | "scene.startShake", None, 0) => Some("X"),
         ("scene.shake" | "scene.startShake", None, 1) => Some("Y"),
@@ -1022,6 +1028,13 @@ fn infer_param_name(
         ("PostProcess", Some("blur"), 0) => Some("Radius"),
         ("PostProcess", Some("exposure"), 0) => Some("Stops"),
         ("PostProcess", Some("saturation"), 0) => Some("Saturation"),
+        ("ShaderEffect", Some("strength"), 0) => Some("Strength"),
+        ("ShaderEffect", Some("p0" | "p1" | "p2"), 0) => Some("X"),
+        ("ShaderEffect", Some("p0" | "p1" | "p2"), 1) => Some("Y"),
+        ("ShaderEffect", Some("p0" | "p1" | "p2"), 2) => Some("Z"),
+        ("ShaderEffect", Some("p0" | "p1" | "p2"), 3) => Some("W"),
+        ("PictureShowBuilder", Some("blend"), 0) => Some("Mode"),
+        ("PictureShowBuilder", Some("shader"), 0) => Some("Effect"),
 
         // Audio / Choice
         (_, Some("channel"), 0) => Some("Channel"),
@@ -1199,6 +1212,8 @@ fn infer_fluent_property_meta(
         ("PictureShowBuilder", "grayscaleGamma") => {
             meta("Grayscale Gamma", "Appearance", false, Singleton, 36)
         }
+        ("PictureShowBuilder", "blend") => meta("Blend Mode", "Appearance", false, Singleton, 37),
+        ("PictureShowBuilder", "shader") => meta("Shader", "Appearance", false, Singleton, 37),
         ("PictureShowBuilder", "looped") => meta("Looped", "Playback", false, Singleton, 38),
         ("PictureShowBuilder", "time") => meta("Duration", "Timing", true, Singleton, 50),
         ("PictureShowBuilder", "easing") => meta("Easing", "Timing", false, Singleton, 52),
@@ -1254,6 +1269,10 @@ fn infer_fluent_property_meta(
         ("PostProcess", "grayscaleGamma") => {
             meta("Grayscale Gamma", "Appearance", true, Singleton, 16)
         }
+        ("ShaderEffect", "strength") => meta("Strength", "Appearance", true, Singleton, 10),
+        ("ShaderEffect", "p0") => meta("Params 0", "Appearance", false, Singleton, 12),
+        ("ShaderEffect", "p1") => meta("Params 1", "Appearance", false, Singleton, 14),
+        ("ShaderEffect", "p2") => meta("Params 2", "Appearance", false, Singleton, 16),
 
         // Composition / Curtain / Clip
         ("CompositionRevealBuilder", "dissolve") => {

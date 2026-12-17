@@ -343,6 +343,8 @@ mod tests {
                 ease: Default::default(),
                 dissolve: None,
                 post_process: None,
+                blend_mode: Default::default(),
+                shader: None,
                 video: Some(PictureVideo {
                     looping: true,
                     layout: Default::default(),

@@ -139,6 +139,9 @@ pub(crate) fn script_command_from_effect(
         StoryEffect::PostProcess { scope, parameters } => {
             ScriptCommand::Camera(CameraCommand::PostProcess { scope, parameters })
         }
+        StoryEffect::LayerShader { scope, effect } => {
+            ScriptCommand::Camera(CameraCommand::LayerShader { scope, effect })
+        }
         StoryEffect::SetCamera {
             blur,
             zoom,

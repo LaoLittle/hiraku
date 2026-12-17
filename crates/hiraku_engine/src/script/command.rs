@@ -149,6 +149,10 @@ pub(crate) enum CameraCommand {
         scope: CameraEffectScope,
         parameters: crate::effect::post_process::EffectParameters,
     },
+    LayerShader {
+        scope: CameraEffectScope,
+        effect: Option<crate::effect::catalog::CustomEffectState>,
+    },
     Shake {
         amplitude: Vec2,
         interval: f32,

@@ -7,9 +7,79 @@ use bevy::{
     pbr::{Material, MaterialPipeline, MaterialPipelineKey, MaterialPlugin},
     prelude::*,
     reflect::TypePath,
-    render::render_resource::{RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError},
+    render::render_resource::{
+        BlendComponent, BlendFactor, BlendOperation, BlendState, RenderPipelineDescriptor,
+        ShaderType, SpecializedMeshPipelineError,
+    },
     shader::ShaderRef,
 };
+use serde::{Deserialize, Serialize};
+
+/// Hardware blend mode for 2D/3D world sprites and scene pictures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PictureBlendMode {
+    #[default]
+    Normal,
+    Add,
+    Multiply,
+    Screen,
+    Subtract,
+}
+
+impl PictureBlendMode {
+    pub(crate) const fn shader_code(self) -> u32 {
+        match self {
+            Self::Normal => 0,
+            Self::Add => 1,
+            Self::Multiply => 2,
+            Self::Screen => 3,
+            Self::Subtract => 4,
+        }
+    }
+
+    pub(crate) const fn blend_state(self) -> Option<BlendState> {
+        let keep_dst_alpha = BlendComponent {
+            src_factor: BlendFactor::Zero,
+            dst_factor: BlendFactor::One,
+            operation: BlendOperation::Add,
+        };
+        match self {
+            Self::Normal => None,
+            Self::Add => Some(BlendState {
+                color: BlendComponent {
+                    src_factor: BlendFactor::SrcAlpha,
+                    dst_factor: BlendFactor::One,
+                    operation: BlendOperation::Add,
+                },
+                alpha: keep_dst_alpha,
+            }),
+            Self::Multiply => Some(BlendState {
+                color: BlendComponent {
+                    src_factor: BlendFactor::Dst,
+                    dst_factor: BlendFactor::Zero,
+                    operation: BlendOperation::Add,
+                },
+                alpha: keep_dst_alpha,
+            }),
+            Self::Screen => Some(BlendState {
+                color: BlendComponent {
+                    src_factor: BlendFactor::OneMinusDst,
+                    dst_factor: BlendFactor::One,
+                    operation: BlendOperation::Add,
+                },
+                alpha: keep_dst_alpha,
+            }),
+            Self::Subtract => Some(BlendState {
+                color: BlendComponent {
+                    src_factor: BlendFactor::SrcAlpha,
+                    dst_factor: BlendFactor::One,
+                    operation: BlendOperation::ReverseSubtract,
+                },
+                alpha: keep_dst_alpha,
+            }),
+        }
+    }
+}
 
 /// Authoring data for a flat image rendered by Hiraku's 3D world camera.
 ///
@@ -27,6 +97,8 @@ pub struct WorldSprite {
     pub post_process: EffectParameters,
     /// Optional program using the same effect ABI as fullscreen layers.
     pub effect_shader: Option<EffectInstance>,
+    /// Hardware compositing blend mode for this sprite.
+    pub blend_mode: PictureBlendMode,
     /// Noise frame (zero disables), grid width, grid height.
     pub noise: Vec3,
     pub dissolve: Option<DissolveMask>,
@@ -59,6 +131,7 @@ impl WorldSprite {
             clip_mask: None,
             post_process: EffectParameters::default(),
             effect_shader: None,
+            blend_mode: PictureBlendMode::Normal,
             noise: Vec3::ZERO,
             dissolve: None,
             image: Some(image),
@@ -79,6 +152,7 @@ impl WorldSprite {
             clip_mask: None,
             post_process: EffectParameters::default(),
             effect_shader: None,
+            blend_mode: PictureBlendMode::Normal,
             noise: Vec3::ZERO,
             dissolve: None,
             image: None,
@@ -101,6 +175,7 @@ impl WorldSprite {
 #[derive(Asset, TypePath, Debug, Clone)]
 pub struct WorldSpriteMaterial {
     pub effect_shader: Option<EffectInstance>,
+    pub blend_mode: PictureBlendMode,
     pub clip_mask: Option<Handle<Image>>,
     pub sampling: UVec4,
     pub clip_plane: Vec4,
@@ -120,6 +195,7 @@ pub struct WorldSpriteMaterial {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WorldSpriteKey {
     shader: Option<Handle<bevy::shader::Shader>>,
+    blend_mode: PictureBlendMode,
 }
 
 impl From<&WorldSpriteMaterial> for WorldSpriteKey {
@@ -129,6 +205,7 @@ impl From<&WorldSpriteMaterial> for WorldSpriteKey {
                 .effect_shader
                 .as_ref()
                 .map(|effect| effect.shader.shader.clone()),
+            blend_mode: material.blend_mode,
         }
     }
 }
@@ -183,6 +260,11 @@ impl Material for WorldSpriteMaterial {
             if let Some(shader) = key.bind_group_data.shader {
                 fragment.shader = shader;
             }
+            if let Some(blend) = key.bind_group_data.blend_mode.blend_state() {
+                for target in fragment.targets.iter_mut().flatten() {
+                    target.blend = Some(blend);
+                }
+            }
         }
         Ok(())
     }
@@ -213,8 +295,9 @@ pub fn world_sprite_render_components(
 fn material_from_sprite(sprite: &WorldSprite) -> WorldSpriteMaterial {
     WorldSpriteMaterial {
         effect_shader: sprite.effect_shader.clone(),
+        blend_mode: sprite.blend_mode,
         clip_mask: sprite.clip_mask.clone(),
-        sampling: UVec4::ZERO,
+        sampling: UVec4::new(0, sprite.blend_mode.shader_code(), 0, 0),
         clip_plane: sprite
             .clip_plane
             .map_or(Vec4::ZERO, |plane| plane.extend(1.0)),

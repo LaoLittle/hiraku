@@ -101,6 +101,10 @@ builder! {
     blur["blur"](radius: f64) -> PictureShowHandle => picture_blur;
     grayscale_gamma["grayscaleGamma"](red: f64, green: f64, blue: f64)
         -> PictureShowHandle => picture_grayscale_gamma;
+    blend["blend"](mode: crate::script::capabilities::scene_visuals::BlendMode)
+        -> PictureShowHandle => picture_blend;
+    shader["shader"](effect: crate::script::capabilities::post_process::ShaderEffect)
+        -> PictureShowHandle => picture_shader;
     size["size"](width: f64, height: f64) -> PictureShowHandle => picture_size;
     slice["slice"](left: f64, top: f64, right: f64, bottom: f64)
         -> PictureShowHandle => picture_slice;
@@ -178,7 +182,12 @@ builder! {
 builder! {
     effect, SceneEffectHandle, "SceneEffectBuilder", 17, SceneEffectOperation, "SceneEffectOperation", 107;
     target SceneVisualTarget::Effect(_)
-        | SceneVisualTarget::Picture(crate::scene::pictures::PictureCommand::AnimateX { .. } | crate::scene::pictures::PictureCommand::PostProcess { .. })
+        | SceneVisualTarget::Picture(
+            crate::scene::pictures::PictureCommand::AnimateX { .. }
+            | crate::scene::pictures::PictureCommand::PostProcess { .. }
+            | crate::scene::pictures::PictureCommand::Blend { .. }
+            | crate::scene::pictures::PictureCommand::Shader { .. }
+        )
         | SceneVisualTarget::Spatial(
             crate::stage::StageRuntimeCommand::Effect { .. }
             | crate::stage::StageRuntimeCommand::LightColor { .. }

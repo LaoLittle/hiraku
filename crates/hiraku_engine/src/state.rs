@@ -232,6 +232,8 @@ pub struct SceneSnapshotData {
     #[serde(default)]
     pub post_process: crate::effect::post_process::PostProcessSettings,
     #[serde(default)]
+    pub layer_shaders: crate::effect::catalog::LayerShaderSettings,
+    #[serde(default)]
     pub spatial_stage: Option<crate::stage::runtime::StageSnapshot>,
     pub actor_depths: BTreeMap<String, f32>,
     pub clips: ClipState,

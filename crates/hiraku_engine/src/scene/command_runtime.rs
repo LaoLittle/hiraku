@@ -650,6 +650,9 @@ pub(crate) fn process_script_commands(mut redraw: crate::redraw::Redraw, mut ctx
             ScriptCommand::Camera(CameraCommand::PostProcess { scope, parameters }) => {
                 *shared_state.0.post_process.layer_mut(scope) = parameters;
             }
+            ScriptCommand::Camera(CameraCommand::LayerShader { scope, effect }) => {
+                *shared_state.0.layer_shaders.layer_mut(scope) = effect;
+            }
             ScriptCommand::Camera(CameraCommand::Set {
                 blur_intensity,
                 zoom,

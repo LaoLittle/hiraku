@@ -1032,7 +1032,7 @@ pub(crate) fn drive_story_runtime(
                                 done: request,
                             })
                         }
-                        ScriptCommand::Camera(CameraCommand::PostProcess { .. } | CameraCommand::SetPersistentShake(_))
+                        ScriptCommand::Camera(CameraCommand::PostProcess { .. } | CameraCommand::LayerShader { .. } | CameraCommand::SetPersistentShake(_))
                         | ScriptCommand::Stage(StageCommand::SetActorDepth { .. } | StageCommand::Clip(_))
                         | ScriptCommand::Character(CharacterCommand::StopMotion { .. })
                         | ScriptCommand::Character(CharacterCommand::StartJitter { .. })

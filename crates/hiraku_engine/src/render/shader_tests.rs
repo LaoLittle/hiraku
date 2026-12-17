@@ -258,12 +258,55 @@ fn embedded_wesl_modules_link_for_material_variants() {
             return finish(input, vec4<f32>(mix(color.rgb, vec3<f32>(1.0) - color.rgb, settings.strength), color.a));
         }
     "#;
+    let custom_uniform_source = r#"
+        import constants::EFFECT_BINDING_GROUP;
+        import hiraku::render::{VertexOutput, FragmentOutput, source, sampleColor, texelSize, finish};
+        struct CustomEffectUniform {
+            p0: vec4<f32>,
+            p1: vec4<f32>,
+            p2: vec4<f32>,
+            timing: vec4<f32>,
+        }
+        @group(EFFECT_BINDING_GROUP) @binding(7) var<uniform> fx: CustomEffectUniform;
+        @fragment
+        fn fragment(input: VertexOutput) -> FragmentOutput {
+            let surface = source(input);
+            let step = texelSize() * fx.p0.x;
+            let c = sampleColor(surface, surface.uv + step * sin(fx.timing.x));
+            return finish(input, vec4<f32>(mix(c.rgb, vec3<f32>(1.0) - c.rgb, clamp(fx.timing.y, 0.0, 1.0)), c.a));
+        }
+    "#;
+    let custom_program = crate::EffectShader::from_wesl(
+        &mut app.world_mut().resource_mut::<Assets<Shader>>(),
+        custom_uniform_source,
+    );
     let program = crate::EffectShader::from_wesl(
         &mut app.world_mut().resource_mut::<Assets<Shader>>(),
         source,
     );
     for (id, shader) in app.world().resource::<Assets<Shader>>().iter() {
         cache.set_shader(id, shader.clone());
+    }
+    for material in [true, false] {
+        for stage in 0..4 {
+            let linked = cache
+                .get(
+                    200 + stage as usize,
+                    custom_program.source().id(),
+                    &[
+                        ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
+                        ShaderDefVal::UInt("EFFECT_STAGE".into(), stage),
+                        ShaderDefVal::Bool("HIRAKU_MATERIAL".into(), material),
+                        ShaderDefVal::UInt(
+                            "EFFECT_BINDING_GROUP".into(),
+                            if material { 3 } else { 0 },
+                        ),
+                    ],
+                )
+                .expect("custom uniform shader must link and validate for every target");
+            let module = naga::front::wgsl::parse_str(&linked).expect("validated custom WGSL");
+            assert_eq!(module.entry_points.len(), 1);
+        }
     }
     assert_eq!(
         app.world()

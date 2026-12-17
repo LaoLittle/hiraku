@@ -1,4 +1,5 @@
 mod background;
+pub(crate) mod catalog;
 pub(crate) mod composition;
 pub(crate) mod custom;
 pub(crate) mod kawase;

@@ -87,6 +87,8 @@ impl SceneEffect {
                 P::StartJitter { id, .. } => format!("picture-jitter:{id}"),
                 P::Noise { id, .. } => format!("picture-noise:{id}"),
                 P::PostProcess { id, .. } => format!("picture-post:{id}"),
+                P::Blend { id, .. } => format!("picture-blend:{id}"),
+                P::Shader { id, .. } => format!("picture-shader:{id}"),
                 P::Clear => "picture-clear".into(),
             },
         }
@@ -217,7 +219,7 @@ pub(crate) fn complete(
                 })
             }
             SceneEffect::Picture(
-                P::Clear | P::StopMotion { .. } | P::StartJitter { .. } | P::Noise { .. } | P::Pivot { .. } | P::PostProcess { .. },
+                P::Clear | P::StopMotion { .. } | P::StartJitter { .. } | P::Noise { .. } | P::Pivot { .. } | P::PostProcess { .. } | P::Blend { .. } | P::Shader { .. },
             ) => false,
             SceneEffect::Picture(command) => {
                 let (P::Show { id, .. }
@@ -282,6 +284,8 @@ pub(crate) fn complete(
                         | P::StartJitter { .. }
                         | P::Noise { .. }
                         | P::PostProcess { .. }
+                        | P::Blend { .. }
+                        | P::Shader { .. }
                         | P::Pivot { .. } => false,
                     }
                 } else {

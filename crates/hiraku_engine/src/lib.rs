@@ -8,9 +8,11 @@ mod character;
 mod data;
 pub mod dependencies;
 mod effect;
+pub use effect::catalog::{CustomEffectState, CustomEffectUniform, EffectCatalog, LayerShaderSettings};
 pub use effect::composition::{CompositionBlend, CompositionCrossfadeMaterial};
 pub use effect::post_process::{EffectParameters, PostProcessSettings};
 pub use effect::program::{EffectInstance, EffectShader, EffectUniform, LayerEffectShaders};
+pub use render::world_sprite::PictureBlendMode;
 mod fonts;
 mod glossary;
 pub mod input;
@@ -749,6 +751,7 @@ fn register_runtime_frame(app: &mut App) {
             scene::actor_motion::animate.after(animate_character_motion_effects),
             animate_camera_transition.before(animate_camera_shake),
             animate_camera_shake,
+            effect::catalog::sync_layer_shaders.after(animate_camera_shake),
             scene::effect_wait::finish_clicked_pictures.before(scene::pictures::sync_pictures),
             scene::pictures::sync_pictures.after(animate_camera_shake),
             scene::effect_wait::complete.after(scene::pictures::sync_pictures)

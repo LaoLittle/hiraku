@@ -109,6 +109,13 @@ fn finish(mesh: VertexOutput, value: vec4<f32>) -> vec4<f32> {
     if clipped_by_plane || outside || color.a <= 0.0001 {
         discard;
     }
+    if sampling.y == 2u {
+        // Alpha-weighted Multiply: mix(1, src.rgb, src.a) * dst.rgb
+        color = vec4<f32>(mix(vec3<f32>(1.0), color.rgb, color.a), color.a);
+    } else if sampling.y == 3u {
+        // Alpha-weighted Screen: (src.rgb * src.a) * (1 - dst.rgb) + dst.rgb
+        color = vec4<f32>(color.rgb * color.a, color.a);
+    }
     return color;
 }
 @group(constants::MATERIAL_BIND_GROUP) @binding(15) var<uniform> sampling: vec4<u32>;

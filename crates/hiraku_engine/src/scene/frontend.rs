@@ -1,3 +1,4 @@
+use crate::effect::catalog::{EffectCatalog, load_effect_catalog};
 use crate::scene::{AppExit, AudioCatalog, CharacterCatalog, FrontendState, MovieCatalog, TermCatalog, TextureCatalog, UiFonts, UiStyle, UserSettings, VfsResource, load_audio_catalog, load_character_catalog, load_movie_catalog, load_term_catalog, read_user_settings};
 use bevy::prelude::*;
 use crate::storage::StorageTask;
@@ -14,6 +15,7 @@ pub(crate) enum FrontendPreparation {
 
 pub(crate) struct PreparedFrontend {
     pub(crate) textures: TextureCatalog,
+    pub(crate) effects: EffectCatalog,
     pub(crate) audio: AudioCatalog,
     pub(crate) movies: MovieCatalog,
     pub(crate) terms: TermCatalog,
@@ -50,6 +52,7 @@ pub(crate) fn prepare_from_vfs_with_storage(
 ) -> PreparedFrontend {
     let mut diagnostics = Vec::new();
     let mut textures = recover(crate::texture::load_texture_catalog(vfs), "failed to load texture catalog", &mut diagnostics);
+    let effects = recover(load_effect_catalog(vfs), "failed to load effect catalog", &mut diagnostics);
     let audio = recover(load_audio_catalog(vfs), "failed to load audio catalog", &mut diagnostics);
     let mut movies = recover(load_movie_catalog(vfs), "failed to load movie catalog", &mut diagnostics);
     let terms = recover(load_term_catalog(vfs), "failed to load glossary", &mut diagnostics);
@@ -75,7 +78,7 @@ pub(crate) fn prepare_from_vfs_with_storage(
     let chain = localization.chain();
     textures.set_languages(&chain);
     movies.set_languages(&chain);
-    PreparedFrontend { textures, audio, movies, terms, characters, fonts, startup, settings, printer, localization, diagnostics }
+    PreparedFrontend { textures, effects, audio, movies, terms, characters, fonts, startup, settings, printer, localization, diagnostics }
 }
 
 fn prepare(vfs: VfsResource) -> PreparedFrontend {
@@ -142,12 +145,14 @@ fn prepare_frontend(
 pub(crate) fn setup_frontend(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
+    mut shaders: ResMut<Assets<Shader>>,
     mut models: ResMut<crate::ui::UiModels>,
     mut preparation: ResMut<FrontendPreparation>,
 ) {
-    let FrontendPreparation::Ready(prepared) = std::mem::replace(&mut *preparation, FrontendPreparation::Consumed) else {
+    let FrontendPreparation::Ready(mut prepared) = std::mem::replace(&mut *preparation, FrontendPreparation::Consumed) else {
         unreachable!("frontend setup requires completed preparation");
     };
+    prepared.effects.register_shaders(&mut shaders);
     for (label, message) in prepared.diagnostics {
         crate::script::emit_script_diagnostic(label, &message);
     }
@@ -169,6 +174,7 @@ pub(crate) fn setup_frontend(
         world.resource_mut::<crate::dependencies::ScriptDependencies>().set_cpu_sources(cpu_sources);
     });
     commands.insert_resource(prepared.textures);
+    commands.insert_resource(prepared.effects);
     commands.insert_resource(prepared.audio);
     commands.insert_resource(prepared.movies);
     commands.insert_resource(prepared.terms);

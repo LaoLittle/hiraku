@@ -290,6 +290,8 @@ struct ReloadWorldContext<'w, 's> {
     models: Option<ResMut<'w, crate::ui::UiModels>>,
     dependencies: Option<ResMut<'w, crate::dependencies::ScriptDependencies>>,
     textures: Option<ResMut<'w, TextureCatalog>>,
+    effects: Option<ResMut<'w, crate::effect::catalog::EffectCatalog>>,
+    shaders: Option<ResMut<'w, Assets<Shader>>>,
     audio: Option<ResMut<'w, AudioCatalog>>,
     movies: Option<ResMut<'w, MovieCatalog>>,
     terms: Option<ResMut<'w, TermCatalog>>,
@@ -537,6 +539,14 @@ fn apply_reloaded_world(
 
     if let Some(textures) = ctx.textures.as_deref_mut() {
         *textures = prepared.textures;
+    }
+    if let Some(shaders) = ctx.shaders.as_deref_mut() {
+        prepared.effects.register_shaders(shaders);
+    }
+    if let Some(effects) = ctx.effects.as_deref_mut() {
+        *effects = prepared.effects;
+    } else {
+        ctx.commands.insert_resource(prepared.effects);
     }
     if let Some(audio) = ctx.audio.as_deref_mut() {
         *audio = prepared.audio;

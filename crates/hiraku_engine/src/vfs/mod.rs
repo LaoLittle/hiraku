@@ -52,6 +52,7 @@ pub(crate) const DEFAULT_MOVIES_DIR: &str = "movies";
 pub(crate) const DEFAULT_CHARACTERS_DIR: &str = "characters";
 pub(crate) const DEFAULT_FONTS_DIR: &str = "fonts";
 pub(crate) const DEFAULT_TEXTURES_DIR: &str = "textures";
+pub(crate) const DEFAULT_EFFECTS_DIR: &str = "effects";
 
 pub(crate) fn workspace_base_path() -> PathBuf {
     #[cfg(target_os = "android")]
@@ -531,6 +532,14 @@ impl HdpVfs {
             None,
             |settings| settings.textures_dir.clone(),
             DEFAULT_TEXTURES_DIR,
+        )
+    }
+
+    pub(crate) fn load_effects_dir_path(&self) -> Result<String, VfsError> {
+        self.load_directory_path(
+            None,
+            |settings| settings.effects_dir.clone(),
+            DEFAULT_EFFECTS_DIR,
         )
     }
 

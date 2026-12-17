@@ -95,7 +95,7 @@ impl AsBindGroup for WorldSpriteMaterial {
                 .ok_or(AsBindGroupError::RetryNextUpdate)?;
             geometry.rect = Vec4::ZERO;
             geometry.effects.x = 1.0; // Filtered input is already linear premultiplied RGBA.
-            sampling = UVec4::ZERO;
+            sampling.x = 0;
             Some(view)
         } else {
             None

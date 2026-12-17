@@ -255,6 +255,10 @@ pub(crate) enum StoryEffect {
         scope: CameraEffectScope,
         parameters: crate::effect::post_process::EffectParameters,
     },
+    LayerShader {
+        scope: CameraEffectScope,
+        effect: Option<crate::effect::catalog::CustomEffectState>,
+    },
     ActorBlur {
         actor_id: String,
         radius: f32,

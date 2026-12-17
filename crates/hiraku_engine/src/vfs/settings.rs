@@ -35,6 +35,7 @@ pub(super) struct SettingsFile {
     pub(super) movies_dir: Option<String>,
     pub(super) characters_dir: Option<String>,
     pub(super) textures_dir: Option<String>,
+    pub(super) effects_dir: Option<String>,
     pub(super) res_root: Option<String>,
     pub(super) boot: BootSection,
     pub(super) localization: Option<LocalizationSettings>,
@@ -281,6 +282,7 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
     let movies_dir = take_data_string(&mut data, "moviesDir", path)?;
     let characters_dir = take_data_string(&mut data, "charactersDir", path)?;
     let textures_dir = take_data_string(&mut data, "texturesDir", path)?;
+    let effects_dir = take_data_string(&mut data, "effectsDir", path)?;
     let res_root = take_data_string(&mut data, "resRoot", path)?;
 
     let fonts = if let Some(mut fonts) = take_data_map(&mut data, "fonts", path)? {
@@ -361,6 +363,7 @@ pub(super) fn settings_from_data(mut data: HsonMap, path: &str) -> Result<Settin
         movies_dir,
         characters_dir,
         textures_dir,
+        effects_dir,
         res_root,
         boot,
         localization,

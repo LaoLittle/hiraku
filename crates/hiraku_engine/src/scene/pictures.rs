@@ -35,6 +35,10 @@ pub struct PictureState {
     #[serde(default)]
     pub(crate) post_process: crate::effect::post_process::EffectParameters,
     #[serde(default)]
+    pub(crate) blend_mode: crate::render::world_sprite::PictureBlendMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shader: Option<crate::effect::catalog::CustomEffectState>,
+    #[serde(default)]
     pub(crate) noise: Option<PictureNoise>,
     #[serde(default)]
     pub(crate) blur_tween: Option<PictureBlur>,
@@ -147,6 +151,14 @@ pub(crate) enum PictureCommand {
         id: String,
         parameters: crate::effect::post_process::EffectParameters,
     },
+    Blend {
+        id: String,
+        mode: crate::render::world_sprite::PictureBlendMode,
+    },
+    Shader {
+        id: String,
+        effect: Option<crate::effect::catalog::CustomEffectState>,
+    },
     StartJitter {
         id: String,
         spec: JitterSpec,
@@ -179,6 +191,10 @@ pub(crate) enum PictureCommand {
         view: PictureView,
         dissolve: Option<PictureDissolve>,
         post_process: Option<crate::effect::post_process::EffectParameters>,
+        #[serde(default)]
+        blend_mode: crate::render::world_sprite::PictureBlendMode,
+        #[serde(default)]
+        shader: Option<crate::effect::catalog::CustomEffectState>,
         video: Option<PictureVideo>,
         replace: bool,
         screen_space: bool,
@@ -248,7 +264,7 @@ impl PictureCommand {
             Blur { id, .. } => {
                 if let Some(blur) = pictures.get_mut(id).and_then(|p| p.blur_tween.as_mut()) { blur.elapsed = blur.seconds; }
             }
-            Clear | Pivot { .. } | StopMotion { .. } | StartJitter { .. } | Noise { .. } | PostProcess { .. } => (),
+            Clear | Pivot { .. } | StopMotion { .. } | StartJitter { .. } | Noise { .. } | PostProcess { .. } | Blend { .. } | Shader { .. } => (),
         }
     }
 }
@@ -372,7 +388,9 @@ pub(crate) fn apply_picture_command(
         }
         PictureCommand::Blur { id, .. }
         | PictureCommand::Noise { id, .. }
-        | PictureCommand::PostProcess { id, .. } => {
+        | PictureCommand::PostProcess { id, .. }
+        | PictureCommand::Blend { id, .. }
+        | PictureCommand::Shader { id, .. } => {
             pictures.get(id).is_some_and(|p| p.video.is_some())
         }
         PictureCommand::Tint { id, color, .. } => {
@@ -469,6 +487,21 @@ pub(crate) fn apply_picture_command(
             picture.post_process = parameters;
             picture.blur_tween = None;
         }
+        PictureCommand::Blend { id, mode } => {
+            let picture = pictures
+                .get_mut(&id)
+                .ok_or_else(|| format!("picture `{id}` is not shown"))?;
+            picture.blend_mode = mode;
+        }
+        PictureCommand::Shader { id, effect } => {
+            if let Some(effect) = &effect {
+                effect.validate().map_err(str::to_owned)?;
+            }
+            let picture = pictures
+                .get_mut(&id)
+                .ok_or_else(|| format!("picture `{id}` is not shown"))?;
+            picture.shader = effect;
+        }
         PictureCommand::Blur {
             id,
             radius,
@@ -500,6 +533,8 @@ pub(crate) fn apply_picture_command(
             dissolve,
             video,
             post_process,
+            blend_mode,
+            shader,
             replace,
             view,
             screen_space,
@@ -551,6 +586,9 @@ pub(crate) fn apply_picture_command(
             if let Some(parameters) = post_process {
                 parameters.validate().map_err(str::to_owned)?;
                 blur = (parameters, None);
+            }
+            if let Some(effect) = &shader {
+                effect.validate().map_err(str::to_owned)?;
             }
             let (tint, tint_tween) = color.map(|color| (color, None)).unwrap_or_else(|| {
                 pictures
@@ -608,6 +646,8 @@ pub(crate) fn apply_picture_command(
                     tint,
                     tint_tween,
                     post_process: blur.0,
+                    blend_mode,
+                    shader,
                     noise: None,
                     blur_tween: blur.1,
                     id,
@@ -778,6 +818,8 @@ pub(crate) fn sync_pictures(
     views: Option<Res<crate::render::camera::CameraState>>,
     assets: Res<AssetServer>,
     images: Res<Assets<Image>>,
+    mut effect_catalog: Option<ResMut<crate::effect::catalog::EffectCatalog>>,
+    mut shaders: Option<ResMut<Assets<Shader>>>,
     cameras: Query<
         (&Transform, &Projection),
         (
@@ -849,7 +891,8 @@ pub(crate) fn sync_pictures(
         picture.resolved_clip.as_ref() != clips.picture_region(id)
             || picture.fade.is_some() || picture.motion.is_some()
             || picture.tint_tween.is_some() || picture.blur_tween.is_some()
-            || picture.noise.is_some() || picture.jitter.is_some() || !picture.previous.is_empty()
+            || picture.noise.is_some() || picture.jitter.is_some()
+            || picture.shader.is_some() || !picture.previous.is_empty()
     });
     for (id, picture) in pictures {
         if picture.fade.is_some()
@@ -858,6 +901,7 @@ pub(crate) fn sync_pictures(
             || picture.blur_tween.is_some()
             || picture.noise.is_some()
             || picture.jitter.is_some()
+            || picture.shader.is_some()
             || !ready.contains(id)
         {
             redraw.request();
@@ -975,6 +1019,19 @@ pub(crate) fn sync_pictures(
         if sprite.post_process != picture.post_process {
             sprite.post_process = picture.post_process;
         }
+        if sprite.blend_mode != picture.blend_mode {
+            sprite.blend_mode = picture.blend_mode;
+        }
+        let next_shader = picture.shader.as_ref().and_then(|state| {
+            let catalog = effect_catalog.as_deref_mut()?;
+            let shaders = shaders.as_deref_mut()?;
+            catalog.instantiate(state, canvas.size.as_vec2(), shaders)
+        });
+        if sprite.effect_shader.as_ref().map(|e| (e.shader.source().id(), e.uniform.clone()))
+            != next_shader.as_ref().map(|e| (e.shader.source().id(), e.uniform.clone()))
+        {
+            sprite.effect_shader = next_shader;
+        }
         if sprite
             .dissolve
             .as_ref()
@@ -1040,6 +1097,12 @@ pub(crate) fn sync_pictures(
             .map(|path| crate::texture::load_static_image(&assets, path));
         sprite.rect = picture.rect;
         sprite.post_process = picture.post_process;
+        sprite.blend_mode = picture.blend_mode;
+        sprite.effect_shader = picture.shader.as_ref().and_then(|state| {
+            let catalog = effect_catalog.as_deref_mut()?;
+            let shaders = shaders.as_deref_mut()?;
+            catalog.instantiate(state, canvas.size.as_vec2(), shaders)
+        });
         sprite.dissolve = picture_dissolve_mask(picture, &assets, canvas.size.as_vec2());
         sprite.noise = picture
             .noise
@@ -1139,6 +1202,9 @@ fn tick_picture(picture: &mut PictureState, delta: f32) -> bool {
     let delta = f64::from(delta);
     if let Some(noise) = &mut picture.noise {
         noise.elapsed += f64::from(delta);
+    }
+    if let Some(shader) = &mut picture.shader {
+        shader.elapsed += delta as f32;
     }
     if let Some(tint) = &mut picture.tint_tween {
         tint.elapsed = (tint.elapsed + delta).min(tint.seconds);
@@ -1324,6 +1390,8 @@ mod tests {
                     softness: 0.25,
                 }),
                 post_process: None,
+                blend_mode: Default::default(),
+                shader: None,
                 video: None,
                 replace: false,
                 screen_space: false,
@@ -1415,6 +1483,8 @@ mod tests {
                 dissolve: None,
                 video: None,
                 post_process: None,
+                blend_mode: Default::default(),
+                shader: None,
                 replace: false,
                 screen_space: false,
                 view: crate::scene::pictures::PictureView::Scene,
@@ -1470,6 +1540,8 @@ mod tests {
                 dissolve: None,
                 video: None,
                 post_process: None,
+                blend_mode: Default::default(),
+                shader: None,
                 replace: true,
                 path,
                 screen_space: false,

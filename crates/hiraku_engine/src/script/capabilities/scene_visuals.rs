@@ -28,6 +28,42 @@ impl PictureTransition {
 }
 }
 
+hiraku_script::hks_define! {
+#[hks(effect = pure)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum BlendMode {
+    Normal,
+    Add,
+    Multiply,
+    Screen,
+    Subtract,
+}
+impl BlendMode {
+    #[getter]
+    fn normal() -> BlendMode { Self::Normal }
+    #[getter]
+    fn add() -> BlendMode { Self::Add }
+    #[getter]
+    fn multiply() -> BlendMode { Self::Multiply }
+    #[getter]
+    fn screen() -> BlendMode { Self::Screen }
+    #[getter]
+    fn subtract() -> BlendMode { Self::Subtract }
+}
+}
+
+impl From<BlendMode> for crate::render::world_sprite::PictureBlendMode {
+    fn from(mode: BlendMode) -> Self {
+        match mode {
+            BlendMode::Normal => Self::Normal,
+            BlendMode::Add => Self::Add,
+            BlendMode::Multiply => Self::Multiply,
+            BlendMode::Screen => Self::Screen,
+            BlendMode::Subtract => Self::Subtract,
+        }
+    }
+}
+
 
 // Internal identity only: public handles expose the modifiers supported by
 // their operation, rather than one universal scene-builder method table.
@@ -149,6 +185,8 @@ pub(crate) fn commit_transition(
 }
 
 pub(crate) fn register(registry: &mut NativeRegistry<StoryHostContext>) {
+    BlendMode::register_hks(registry)
+        .expect("blend mode type registration must be internally consistent");
     api::register_hks(registry)
         .expect("scene presentation API registration must be internally consistent");
     builders::register(registry)
@@ -173,7 +211,8 @@ fn shake_spec(x: f64, y: f64, interval: hiraku_script::ScriptDuration) -> Result
 
 #[hiraku_script::hks_module(effect = effect)]
 mod api {
-    use crate::script::capabilities::scene_visuals::{CameraScope, ClipBuilderHandle, ClipCommand, ClipRegion, CurtainTransitionHandle, DelayHandle, FadeTransitionHandle, NativeError, PictureCommand, PictureHideHandle, PictureShowHandle, PictureTintHandle, PictureTransformHandle, PictureTransition, Point, SceneEffectHandle, SceneTransitionHandle, SceneVisualTarget, StoryEffect, StoryHostContext, TimedSceneTransitionHandle};
+    use crate::script::capabilities::scene_visuals::{BlendMode, CameraScope, ClipBuilderHandle, ClipCommand, ClipRegion, CurtainTransitionHandle, DelayHandle, FadeTransitionHandle, NativeError, PictureCommand, PictureHideHandle, PictureShowHandle, PictureTintHandle, PictureTransformHandle, PictureTransition, Point, SceneEffectHandle, SceneTransitionHandle, SceneVisualTarget, StoryEffect, StoryHostContext, TimedSceneTransitionHandle};
+    use crate::script::capabilities::post_process::ShaderEffect;
 
     /// Additive, frame-stepped camera displacement in canvas units. No decay
     /// is imposed; the camera returns to its base transform at completion.
@@ -327,6 +366,8 @@ mod api {
                 ease: Default::default(),
                 dissolve: None,
                 post_process: None,
+                blend_mode: Default::default(),
+                shader: None,
                 video: None,
                 replace: false,
                 screen_space: false,
@@ -595,6 +636,52 @@ mod api {
         post_process.get_or_insert_default().grayscale_gamma =
             bevy::prelude::Vec4::new(red as f32, green as f32, blue as f32, 1.0);
         Ok(handle)
+    }
+
+    pub(crate) fn picture_blend(
+        context: &mut StoryHostContext,
+        handle: SceneTransitionHandle,
+        mode: BlendMode,
+    ) -> Result<SceneTransitionHandle, NativeError> {
+        let Some((SceneVisualTarget::Picture(PictureCommand::Show { blend_mode, .. }), _)) =
+            context.scene_visuals.pending.get_mut(&handle.0)
+        else {
+            return Err(NativeError::message("blend requires an uncommitted picture"));
+        };
+        *blend_mode = mode.into();
+        Ok(handle)
+    }
+
+    pub(crate) fn picture_shader(
+        context: &mut StoryHostContext,
+        handle: SceneTransitionHandle,
+        effect: ShaderEffect,
+    ) -> Result<SceneTransitionHandle, NativeError> {
+        let state = effect.state()?;
+        let Some((SceneVisualTarget::Picture(PictureCommand::Show { shader, .. }), _)) =
+            context.scene_visuals.pending.get_mut(&handle.0)
+        else {
+            return Err(NativeError::message("shader requires an uncommitted picture"));
+        };
+        *shader = state;
+        Ok(handle)
+    }
+
+    #[hks(name = "blendPicture", selector = "scene")]
+    fn blend_picture(
+        context: &mut StoryHostContext,
+        id: String,
+        mode: BlendMode,
+    ) -> Result<SceneEffectHandle, NativeError> {
+        if id.trim().is_empty() {
+            return Err(NativeError::message("picture identity must not be empty"));
+        }
+        context.scene_visuals.begin_as(SceneVisualTarget::Picture(
+            PictureCommand::Blend {
+                id,
+                mode: mode.into(),
+            },
+        ))
     }
 
     pub(crate) fn picture_slice(
