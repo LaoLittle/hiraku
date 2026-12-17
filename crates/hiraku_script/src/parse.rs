@@ -2857,7 +2857,9 @@ impl Parser {
             .span
             .end;
         if values.len() == 1 && !has_comma {
-            return values.pop().expect("one parenthesized expression");
+            let mut expr = values.pop().expect("one parenthesized expression");
+            expr.span = Span { start, end };
+            return expr;
         }
         Expr {
             kind: ExprKind::Tuple(values),

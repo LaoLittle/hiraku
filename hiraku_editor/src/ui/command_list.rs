@@ -2,6 +2,8 @@
 //!
 //! Built with Bevy 0.20 `bsn!` and official `bevy_feathers` controls.
 
+use std::collections::BTreeSet;
+
 use bevy::{
     feathers::{
         constants::{fonts, size},
@@ -215,6 +217,11 @@ impl Default for CommandRowIndentGuide {
 }
 
 #[derive(Component, Clone, Copy, Default)]
+struct CommandBlockFoldToggle {
+    command_id: usize,
+}
+
+#[derive(Component, Clone, Copy, Default)]
 struct DeclarationsDrawerToggle;
 
 #[derive(Component, Clone, Default)]
@@ -261,11 +268,15 @@ struct CommandListSyncState {
     declarations_expanded: bool,
     last_declarations_expanded: bool,
     last_effective_decl_expanded: bool,
+    collapsed_blocks: BTreeSet<usize>,
+    fold_revision: u64,
+    last_fold_revision: u64,
     last_expand_all_ifs: bool,
     last_selected_graph_node: Option<String>,
     cached_metrics_valid: bool,
     cached_metrics_revision: u64,
     cached_metrics_decl_expanded: bool,
+    cached_metrics_fold_revision: u64,
     cached_metrics_expand_ifs: bool,
     cached_metrics: (usize, f32, f32),
     cached_blocks_valid: bool,
@@ -721,11 +732,166 @@ fn leading_declaration_range(commands: &[CommandItem]) -> Option<(usize, usize, 
     (count > 0).then_some((decl_start, end, count))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CommandGroupFrame {
+    /// First visible row index (inclusive) covered by this top-level card.
+    start_row: usize,
+    /// Last visible row index (inclusive) covered by this top-level card.
+    end_row: usize,
+    /// True when `start_row` is a `VisibleRow::BlockHeader` row (uses top breathing inset).
+    has_header_row: bool,
+    /// Optional Node Graph block ID (`ScriptBlockSpan::block_id`) associated with this card.
+    block_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BranchSeparatorLine {
+    /// Visible row index of the `else if` / `else` command header.
+    row_pos: usize,
+    /// Indentation level of the `if / else if / else` chain.
+    indent: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CommandListGroupLayout {
+    /// Depth-0 top-level enclosing cards only (zero Russian-doll nested boxes).
+    top_frames: Vec<CommandGroupFrame>,
+    /// Subtle horizontal branch hairlines above `else if` / `else` rows at any nesting level.
+    branch_separators: Vec<BranchSeparatorLine>,
+    /// Optional Node Graph `blocks` index for structured block opener commands.
+    graph_badge_for_cmd: Vec<Option<usize>>,
+    /// Per-command hidden child count when that command is a collapsed structured block opener.
+    collapsed_child_counts: Vec<Option<usize>>,
+}
+
+/// Returns `true` when `commands[idx]` opens a structured block group (`if`, `while`, `choice`,
+/// non-empty `option`, `par`, `seq`, scoped block, or multi-line declaration) that owns indented
+/// child statements. `else if` and `else` return `false` because they attach to their leading `if`.
+fn is_structured_group_start(commands: &[CommandItem], idx: usize) -> bool {
+    let Some(item) = commands.get(idx) else {
+        return false;
+    };
+    let has_children = commands
+        .get(idx + 1)
+        .is_some_and(|next| next.indent > item.indent);
+    if !has_children {
+        return false;
+    }
+    match &item.fields {
+        CommandFields::If { is_else_if, .. } => !*is_else_if,
+        CommandFields::Else => false,
+        CommandFields::While { .. }
+        | CommandFields::Choice { .. }
+        | CommandFields::ChoiceOption { .. }
+        | CommandFields::AsyncBlock { .. } => true,
+        _ => item.kind == CommandKind::Declaration,
+    }
+}
+
+fn is_if_chain_continuation(item: &CommandItem) -> bool {
+    matches!(
+        item.fields,
+        CommandFields::If {
+            is_else_if: true,
+            ..
+        } | CommandFields::Else
+    )
+}
+
+/// Computes `(end_cmd_idx_exclusive, branch_cmd_indices)` for a structured group starting at
+/// `start_idx`. For an `if` statement, `command_subtree_end` already spans the full AST `if /
+/// else if / else` chain; we also collect the direct `else if` / `else` branch rows at
+/// `base_indent` so the group frame renders subtle branch separators between them.
+fn structured_group_cmd_range(commands: &[CommandItem], start_idx: usize) -> (usize, Vec<usize>) {
+    let base_indent = commands[start_idx].indent;
+    let mut end = command_subtree_end(commands, start_idx);
+    let mut branches = Vec::new();
+    if matches!(
+        commands[start_idx].fields,
+        CommandFields::If {
+            is_else_if: false,
+            ..
+        }
+    ) {
+        // Collect any direct `else if` / `else` continuations already inside `start_idx`'s AST span.
+        for c in (start_idx + 1)..end {
+            if commands[c].indent == base_indent && is_if_chain_continuation(&commands[c]) {
+                branches.push(c);
+            }
+        }
+        // Also extend past any immediately following continuation if spans were separated.
+        while end < commands.len()
+            && commands[end].indent == base_indent
+            && is_if_chain_continuation(&commands[end])
+        {
+            branches.push(end);
+            end = command_subtree_end(commands, end);
+        }
+    }
+    (end, branches)
+}
+
+/// Returns the `blocks` index if a top-level straight-line `BlockHeader` should be emitted before
+/// `commands[idx]`. Nested commands (`indent > 0`) and structured block openers (`if`, `while`,
+/// `choice`, `par`, `seq`, etc.) are grouped directly by nested `CommandGroupFrame`s instead of
+/// fragmented CFG `Block #N` headers.
+fn top_level_block_header_for_cmd(
+    commands: &[CommandItem],
+    idx: usize,
+    blocks: &[ScriptBlockSpan],
+    decl_range: Option<(usize, usize, usize)>,
+    emitted_blocks: &mut [bool],
+) -> Option<usize> {
+    if blocks.len() < 2 {
+        return None;
+    }
+    let item = &commands[idx];
+    if item.indent > 0 || is_structured_group_start(commands, idx) || is_if_chain_continuation(item)
+    {
+        return None;
+    }
+    if decl_range.is_some_and(|(s, e, _)| idx >= s && idx < e) {
+        return None;
+    }
+    let b_idx = innermost_block_idx(blocks, item.line)?;
+    if emitted_blocks[b_idx] {
+        return None;
+    }
+    emitted_blocks[b_idx] = true;
+    Some(b_idx)
+}
+
+/// Returns `Some(end_cmd_exclusive)` if `commands[idx]` is a collapsed structured block whose
+/// body should be hidden (auto-expanded whenever `selected_cmd` targets a command inside it).
+fn collapsed_structured_block_end(
+    commands: &[CommandItem],
+    idx: usize,
+    collapsed_blocks: &BTreeSet<usize>,
+    selected_cmd: Option<usize>,
+) -> Option<usize> {
+    if !is_structured_group_start(commands, idx)
+        || !collapsed_blocks.contains(&commands[idx].id)
+    {
+        return None;
+    }
+    let (end_cmd, _) = structured_group_cmd_range(commands, idx);
+    if end_cmd <= idx + 1 {
+        return None;
+    }
+    if let Some(sel) = selected_cmd
+        && commands[(idx + 1)..end_cmd].iter().any(|c| c.id == sel)
+    {
+        return None;
+    }
+    Some(end_cmd)
+}
+
 fn build_visible_rows(
     commands: &[CommandItem],
     analysis: &TaskBindingAnalysis,
     blocks: &[ScriptBlockSpan],
     declarations_expanded: bool,
+    collapsed_blocks: &BTreeSet<usize>,
     selected_cmd: Option<usize>,
 ) -> Vec<VisibleRow> {
     let decl_range = leading_declaration_range(commands);
@@ -733,7 +899,6 @@ fn build_visible_rows(
         || decl_range.is_some_and(|(s, e, _)| {
             selected_cmd.is_some_and(|sel| sel >= s && sel < e)
         });
-    let show_block_dividers = blocks.len() >= 2;
     let mut emitted_blocks = vec![false; blocks.len()];
     let mut out = Vec::with_capacity(commands.len() + blocks.len() + 1);
     let mut idx = 0usize;
@@ -751,24 +916,184 @@ fn build_visible_rows(
             }
         }
         if !analysis.folded_consumer_cmds.contains_key(&idx) {
-            if show_block_dividers {
-                let inside_decl = decl_range.is_some_and(|(s, e, _)| idx >= s && idx < e);
-                if !inside_decl
-                    && let Some(b_idx) = innermost_block_idx(blocks, commands[idx].line)
-                    && !emitted_blocks[b_idx]
-                {
-                    emitted_blocks[b_idx] = true;
-                    out.push(VisibleRow::BlockHeader {
-                        block_idx: b_idx,
-                        first_cmd_idx: idx,
-                    });
-                }
+            if let Some(b_idx) = top_level_block_header_for_cmd(
+                commands,
+                idx,
+                blocks,
+                decl_range,
+                &mut emitted_blocks,
+            ) {
+                out.push(VisibleRow::BlockHeader {
+                    block_idx: b_idx,
+                    first_cmd_idx: idx,
+                });
             }
             out.push(VisibleRow::Command(idx));
+            if let Some(end_cmd) =
+                collapsed_structured_block_end(commands, idx, collapsed_blocks, selected_cmd)
+            {
+                idx = end_cmd;
+                continue;
+            }
         }
         idx += 1;
     }
     out
+}
+
+/// Computes top-level enclosing cards (depth 0 only), subtle internal `else if` / `else` branch
+/// hairlines at any nesting depth, inline Node Graph badges, and collapsed child counts.
+///
+/// Nested scopes (`indent >= 1`) rely on clean continuous vertical block rails + folding chevrons
+/// instead of stacked 4-sided boxes, keeping narrow sidebars uncluttered.
+fn build_command_group_layout(
+    commands: &[CommandItem],
+    visible_rows: &[VisibleRow],
+    blocks: &[ScriptBlockSpan],
+    collapsed_blocks: &BTreeSet<usize>,
+    selected_cmd: Option<usize>,
+) -> CommandListGroupLayout {
+    let mut cmd_to_row: Vec<Option<usize>> = vec![None; commands.len()];
+    for (r_pos, row) in visible_rows.iter().enumerate() {
+        if let VisibleRow::Command(cmd_idx) = *row
+            && cmd_idx < cmd_to_row.len()
+        {
+            cmd_to_row[cmd_idx] = Some(r_pos);
+        }
+    }
+
+    let mut top_frames: Vec<CommandGroupFrame> = Vec::new();
+    let mut top_level_ranges: Vec<(usize, usize)> = Vec::new();
+
+    // 1. Top-level straight-line CFG block cards (only those that emitted a `BlockHeader`).
+    if blocks.len() >= 2 {
+        for (r_pos, row) in visible_rows.iter().enumerate() {
+            let VisibleRow::BlockHeader { block_idx, .. } = *row else {
+                continue;
+            };
+            let Some(span) = blocks.get(block_idx) else {
+                continue;
+            };
+            let mut end_row = r_pos;
+            for next_r in (r_pos + 1)..visible_rows.len() {
+                match visible_rows[next_r] {
+                    VisibleRow::Command(cmd_idx) if commands[cmd_idx].line <= span.end_line => {
+                        end_row = next_r;
+                    }
+                    _ => break,
+                }
+            }
+            top_level_ranges.push((r_pos, end_row));
+            top_frames.push(CommandGroupFrame {
+                start_row: r_pos,
+                end_row,
+                has_header_row: true,
+                block_id: Some(span.block_id.clone()),
+            });
+        }
+    }
+
+    // 2. Structured blocks:
+    //    - Top-level (`indent == 0`, not inside a top-level CFG beat card) gets ONE enclosing card.
+    //    - Nested (`indent > 0`) gets NO 4-sided box (clean single vertical rail instead), while
+    //      retaining branch hairlines, fold state, and clickable Node Graph badges.
+    let mut branch_separators: Vec<BranchSeparatorLine> = Vec::new();
+    let mut graph_badge_for_cmd: Vec<Option<usize>> = vec![None; commands.len()];
+    let mut collapsed_child_counts: Vec<Option<usize>> = vec![None; commands.len()];
+
+    for cmd_idx in 0..commands.len() {
+        let Some(start_row) = cmd_to_row[cmd_idx] else {
+            continue;
+        };
+        if !is_structured_group_start(commands, cmd_idx) {
+            continue;
+        }
+        let (end_cmd, branch_cmds) = structured_group_cmd_range(commands, cmd_idx);
+
+        let matched_block_idx = if blocks.len() >= 2 {
+            innermost_block_idx(blocks, commands[cmd_idx].line)
+                .filter(|&b| blocks[b].start_line == commands[cmd_idx].line)
+        } else {
+            None
+        };
+        if let Some(b_idx) = matched_block_idx {
+            graph_badge_for_cmd[cmd_idx] = Some(b_idx);
+        }
+
+        if let Some(collapsed_end) =
+            collapsed_structured_block_end(commands, cmd_idx, collapsed_blocks, selected_cmd)
+        {
+            collapsed_child_counts[cmd_idx] = Some(collapsed_end.saturating_sub(cmd_idx + 1));
+            if commands[cmd_idx].indent == 0
+                && !top_level_ranges
+                    .iter()
+                    .any(|&(s, e)| start_row >= s && start_row <= e)
+            {
+                top_frames.push(CommandGroupFrame {
+                    start_row,
+                    end_row: start_row,
+                    has_header_row: false,
+                    block_id: matched_block_idx.map(|b| blocks[b].block_id.clone()),
+                });
+            }
+            continue;
+        }
+
+        for b_cmd in branch_cmds {
+            if let Some(b_row) = cmd_to_row[b_cmd] {
+                branch_separators.push(BranchSeparatorLine {
+                    row_pos: b_row,
+                    indent: commands[cmd_idx].indent,
+                });
+            }
+        }
+
+        if commands[cmd_idx].indent == 0 {
+            let mut end_row = start_row;
+            for c in (cmd_idx + 1)..end_cmd {
+                if let Some(r) = cmd_to_row[c]
+                    && r > end_row
+                {
+                    end_row = r;
+                }
+            }
+            if end_row > start_row
+                && !top_level_ranges
+                    .iter()
+                    .any(|&(s, e)| start_row >= s && end_row <= e)
+            {
+                top_frames.push(CommandGroupFrame {
+                    start_row,
+                    end_row,
+                    has_header_row: false,
+                    block_id: matched_block_idx.map(|b| blocks[b].block_id.clone()),
+                });
+            }
+        }
+    }
+
+    top_frames.sort_by_key(|f| f.start_row);
+    CommandListGroupLayout {
+        top_frames,
+        branch_separators,
+        graph_badge_for_cmd,
+        collapsed_child_counts,
+    }
+}
+
+fn indent_rail_style(owner_kind: CommandKind, is_active_branch: bool) -> (Color, f32) {
+    if is_active_branch {
+        (colors::ROW_SELECTED_BORDER, 2.0)
+    } else if owner_kind == CommandKind::Sequence {
+        (colors::CMD_SEQUENCE.with_alpha(0.65), 2.0)
+    } else if matches!(
+        owner_kind,
+        CommandKind::ControlFlow | CommandKind::Choice | CommandKind::ChoiceOption
+    ) {
+        (command_accent(owner_kind).with_alpha(0.38), 1.5)
+    } else {
+        (colors::INDENT_GUIDE, 1.0)
+    }
 }
 
 fn on_block_divider_press(
@@ -796,6 +1121,26 @@ fn on_block_divider_press(
             project.select_command(Some(div.first_cmd_idx));
         }
         project.select_graph_node(Some(div.block_id.clone()));
+        press.propagate(false);
+    }
+}
+
+fn on_command_block_fold_press(
+    mut press: On<PointerPress>,
+    q_toggle: Query<&CommandBlockFoldToggle>,
+    mut sync: ResMut<CommandListSyncState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    if let Ok(toggle) = q_toggle.get(press.event_target()) {
+        if !sync.collapsed_blocks.remove(&toggle.command_id) {
+            sync.collapsed_blocks.insert(toggle.command_id);
+        }
+        sync.fold_revision = sync.fold_revision.wrapping_add(1);
+        sync.cached_metrics_valid = false;
+        redraw.write(RequestRedraw);
         press.propagate(false);
     }
 }
@@ -916,6 +1261,7 @@ fn on_command_row_press(
                     analysis,
                     &blocks,
                     sync.declarations_expanded,
+                    &sync.collapsed_blocks,
                     project.selected_command,
                 );
                 // Single O(N) two-pointer sweep: both `siblings` and `visible_rows` are monotonic.
@@ -2570,6 +2916,7 @@ fn active_list_metrics(
     project: &EditorProject,
     blocks: &[ScriptBlockSpan],
     declarations_expanded: bool,
+    collapsed_blocks: &BTreeSet<usize>,
 ) -> (usize, f32, f32) {
     if !project.search_query.trim().is_empty() {
         return (26, CMD_ROW_PITCH, 48.0);
@@ -2583,6 +2930,7 @@ fn active_list_metrics(
         analysis,
         blocks,
         declarations_expanded,
+        collapsed_blocks,
         project.selected_command,
     );
     // Bottom `+` bar: 26px height + 6px top margin + 8px bottom margin = 40px.
@@ -2608,15 +2956,22 @@ fn cached_active_list_metrics(
     if sync.cached_metrics_valid
         && sync.cached_metrics_revision == project.content_revision
         && sync.cached_metrics_decl_expanded == eff_decl
+        && sync.cached_metrics_fold_revision == sync.fold_revision
         && sync.cached_metrics_expand_ifs == project.expand_all_if_blocks
     {
         return sync.cached_metrics;
     }
     let blocks = ensure_cached_blocks(project, sync).to_vec();
-    let metrics = active_list_metrics(project, &blocks, sync.declarations_expanded);
+    let metrics = active_list_metrics(
+        project,
+        &blocks,
+        sync.declarations_expanded,
+        &sync.collapsed_blocks,
+    );
     sync.cached_metrics_valid = true;
     sync.cached_metrics_revision = project.content_revision;
     sync.cached_metrics_decl_expanded = eff_decl;
+    sync.cached_metrics_fold_revision = sync.fold_revision;
     sync.cached_metrics_expand_ifs = project.expand_all_if_blocks;
     sync.cached_metrics = metrics;
     metrics
@@ -2627,6 +2982,7 @@ fn count_visible_rows(
     analysis: &TaskBindingAnalysis,
     blocks: &[ScriptBlockSpan],
     declarations_expanded: bool,
+    collapsed_blocks: &BTreeSet<usize>,
     selected_command: Option<usize>,
 ) -> usize {
     let decl_range = leading_declaration_range(commands);
@@ -2634,7 +2990,6 @@ fn count_visible_rows(
         || decl_range.is_some_and(|(s, e, _)| {
             selected_command.is_some_and(|sel| sel >= s && sel < e)
         });
-    let show_block_dividers = blocks.len() >= 2;
     let mut emitted_blocks = vec![false; blocks.len()];
     let mut count = 0usize;
     let mut idx = 0usize;
@@ -2649,17 +3004,24 @@ fn count_visible_rows(
             }
         }
         if !analysis.folded_consumer_cmds.contains_key(&idx) {
-            if show_block_dividers {
-                let inside_decl = decl_range.is_some_and(|(s, e, _)| idx >= s && idx < e);
-                if !inside_decl
-                    && let Some(b_idx) = innermost_block_idx(blocks, commands[idx].line)
-                    && !emitted_blocks[b_idx]
-                {
-                    emitted_blocks[b_idx] = true;
-                    count += 1;
-                }
+            if top_level_block_header_for_cmd(
+                commands,
+                idx,
+                blocks,
+                decl_range,
+                &mut emitted_blocks,
+            )
+            .is_some()
+            {
+                count += 1;
             }
             count += 1;
+            if let Some(end_cmd) =
+                collapsed_structured_block_end(commands, idx, collapsed_blocks, selected_command)
+            {
+                idx = end_cmd;
+                continue;
+            }
         }
         idx += 1;
     }
@@ -2981,6 +3343,38 @@ fn rebuild_command_list_on_change(
     let tab_changed = sync.last_active_tab != project.active_tab;
     if tab_changed {
         sync.declarations_expanded = false;
+        if !sync.collapsed_blocks.is_empty() {
+            sync.collapsed_blocks.clear();
+            sync.fold_revision = sync.fold_revision.wrapping_add(1);
+            sync.cached_metrics_valid = false;
+        }
+    }
+    // Auto-expand any collapsed block enclosing the active selection or jump target so jumping
+    // from Graph / Search / Playback always reveals the target command.
+    if let Some(target_sel) = pending_scroll_cmd.or(project.selected_command)
+        && !sync.collapsed_blocks.is_empty()
+        && let Some(doc) = project.active_doc()
+    {
+        let mut revealed = false;
+        let to_check: Vec<usize> = sync.collapsed_blocks.iter().copied().collect();
+        for opener_id in to_check {
+            if let Some(pos) = doc.commands.iter().position(|c| c.id == opener_id)
+                && is_structured_group_start(&doc.commands, pos)
+            {
+                let (end_cmd, _) = structured_group_cmd_range(&doc.commands, pos);
+                if doc.commands[(pos + 1)..end_cmd]
+                    .iter()
+                    .any(|c| c.id == target_sel)
+                {
+                    sync.collapsed_blocks.remove(&opener_id);
+                    revealed = true;
+                }
+            }
+        }
+        if revealed {
+            sync.fold_revision = sync.fold_revision.wrapping_add(1);
+            sync.cached_metrics_valid = false;
+        }
     }
     let (total_rows, pitch, extra_h) = cached_active_list_metrics(&project, &mut sync);
     let (scroll_y, viewport_h) = if let Ok((computed, mut scroll_pos)) = q_scroll.single_mut() {
@@ -2997,6 +3391,7 @@ fn rebuild_command_list_on_change(
                         analysis,
                         &cached_blocks,
                         sync.declarations_expanded,
+                        &sync.collapsed_blocks,
                         Some(target_cmd_id),
                     );
                     let effective_id = analysis
@@ -3031,6 +3426,7 @@ fn rebuild_command_list_on_change(
         && sync.last_playing_cmd == playing_cmd_id
         && sync.last_window_bucket == window_bucket
         && sync.last_declarations_expanded == sync.declarations_expanded
+        && sync.last_fold_revision == sync.fold_revision
         && sync.last_expand_all_ifs == project.expand_all_if_blocks
         && sync.last_selected_graph_node == project.selected_graph_node
     {
@@ -3048,6 +3444,7 @@ fn rebuild_command_list_on_change(
         && sync.last_window_bucket == window_bucket
         && sync.last_declarations_expanded == sync.declarations_expanded
         && sync.last_effective_decl_expanded == eff_decl_expanded
+        && sync.last_fold_revision == sync.fold_revision
         && sync.last_expand_all_ifs == project.expand_all_if_blocks
         && sync.last_selected_graph_node == project.selected_graph_node
         && project.search_query.trim().is_empty()
@@ -3061,6 +3458,7 @@ fn rebuild_command_list_on_change(
     sync.last_active_tab = project.active_tab.clone();
     sync.last_declarations_expanded = sync.declarations_expanded;
     sync.last_effective_decl_expanded = eff_decl_expanded;
+    sync.last_fold_revision = sync.fold_revision;
     sync.last_expand_all_ifs = project.expand_all_if_blocks;
     sync.last_selected_graph_node = project.selected_graph_node.clone();
     redraw.write(RequestRedraw);
@@ -3146,19 +3544,9 @@ fn rebuild_command_list_on_change(
                     bg.0 = desired_color;
                 }
             } else {
-                let desired_color = if is_active_branch {
-                    colors::ROW_SELECTED_BORDER
-                } else if guide.owner_kind == CommandKind::Sequence {
-                    colors::CMD_SEQUENCE.with_alpha(0.62)
-                } else {
-                    colors::INDENT_GUIDE
-                };
-                let desired_width = if is_active_branch || guide.owner_kind == CommandKind::Sequence
-                {
-                    px(2.0)
-                } else {
-                    px(1.0)
-                };
+                let (desired_color, desired_w) =
+                    indent_rail_style(guide.owner_kind, is_active_branch);
+                let desired_width = px(desired_w);
                 if bg.0 != desired_color {
                     bg.0 = desired_color;
                 }
@@ -3392,11 +3780,22 @@ fn rebuild_command_list_on_change(
             // visible row list (collapsible `Imports & Cast` drawer + neutral CFG block dividers
             // + auto-folded adjacent awaits).
             let task_analysis = &doc.task_analysis;
+            let max_task_lanes = (0..doc.commands.len())
+                .map(|i| task_analysis.gutter_spans_at(i).len())
+                .max()
+                .unwrap_or(0)
+                .min(3);
+            let doc_task_gutter_px = if max_task_lanes == 0 {
+                0.0
+            } else {
+                (max_task_lanes as f32) * 4.0 + 4.0
+            };
             let visible_rows = build_visible_rows(
                 &doc.commands,
                 task_analysis,
                 &cached_blocks,
                 sync.declarations_expanded,
+                &sync.collapsed_blocks,
                 project.selected_command,
             );
 
@@ -3455,40 +3854,37 @@ fn rebuild_command_list_on_change(
             let first_visible = first_visible.min(total);
             let last_visible = last_visible.min(total);
 
-            // Spawn subtle enclosing monochrome bounding-box frames (like Node Graph group frames)
-            // behind visible commands so blocks are gently hinted without heavy divider bars.
-            if cached_blocks.len() >= 2 && first_visible < last_visible {
-                let mut block_frames: Vec<(usize, usize, usize)> = Vec::new();
-                for (r_pos, row) in visible_rows.iter().enumerate() {
-                    match *row {
-                        VisibleRow::BlockHeader { block_idx, .. } => {
-                            block_frames.push((block_idx, r_pos, r_pos));
-                        }
-                        VisibleRow::Command(_) => {
-                            if let Some(last) = block_frames.last_mut() {
-                                last.2 = r_pos;
-                            }
-                        }
-                        VisibleRow::DeclarationsHeader { .. } => {}
-                    }
-                }
-                for (block_idx, start_row, end_row) in block_frames {
-                    if end_row < first_visible || start_row >= last_visible {
+            // Spawn clean top-level cards (depth 0 only) plus subtle horizontal branch hairlines
+            // above `else if` / `else` rows. Nested scopes use continuous vertical block rails
+            // instead of stacked 4-sided boxes so narrow sidebars stay crisp and legible.
+            let group_layout = build_command_group_layout(
+                &doc.commands,
+                &visible_rows,
+                &cached_blocks,
+                &sync.collapsed_blocks,
+                project.selected_command,
+            );
+            if first_visible < last_visible {
+                for frame in &group_layout.top_frames {
+                    if frame.end_row < first_visible || frame.start_row >= last_visible {
                         continue;
                     }
-                    let Some(span) = cached_blocks.get(block_idx) else {
-                        continue;
+                    let is_selected_block = frame.block_id.as_deref().is_some_and(|id| {
+                        project.selected_graph_node.as_deref() == Some(id)
+                    });
+                    let draw_start = frame.start_row.max(first_visible.saturating_sub(1));
+                    let draw_end = frame.end_row.min(last_visible.saturating_sub(1));
+                    let top_y = if draw_start == frame.start_row {
+                        if frame.has_header_row {
+                            (draw_start as f32) * CMD_ROW_PITCH + 6.0
+                        } else {
+                            (draw_start as f32) * CMD_ROW_PITCH - 0.5
+                        }
+                    } else {
+                        (draw_start as f32) * CMD_ROW_PITCH
                     };
-                    let is_selected_block =
-                        project.selected_graph_node.as_deref() == Some(span.block_id.as_str());
-                    let draw_start = start_row.max(first_visible.saturating_sub(1));
-                    let draw_end = end_row.min(last_visible.saturating_sub(1));
-                    let top_inset = if draw_start == start_row { 6.0 } else { 0.0 };
-                    let top_y = (draw_start as f32) * CMD_ROW_PITCH + top_inset;
-                    let bot_y = ((draw_end + 1) as f32) * CMD_ROW_PITCH - 1.0;
+                    let bot_y = ((draw_end + 1) as f32) * CMD_ROW_PITCH - 1.5;
                     let frame_h = (bot_y - top_y).max(20.0);
-                    // Recessed interior ~15% darker than `PANEL_BG` (0.125, 0.130, 0.142) while
-                    // keeping the subtle neutral border color unchanged.
                     let frame_bg = if is_selected_block {
                         Color::srgb(0.112, 0.118, 0.130)
                     } else {
@@ -3499,7 +3895,7 @@ fn rebuild_command_list_on_change(
                     } else {
                         Color::srgba(0.62, 0.66, 0.72, 0.14)
                     };
-                    let frame = commands
+                    let frame_ent = commands
                         .spawn((
                             Node {
                                 position_type: PositionType::Absolute,
@@ -3516,7 +3912,30 @@ fn rebuild_command_list_on_change(
                             Pickable::IGNORE,
                         ))
                         .id();
-                    commands.entity(body_entity).add_child(frame);
+                    commands.entity(body_entity).add_child(frame_ent);
+                }
+
+                for sep in &group_layout.branch_separators {
+                    if sep.row_pos < first_visible || sep.row_pos >= last_visible {
+                        continue;
+                    }
+                    let sep_left = doc_task_gutter_px + (sep.indent as f32) * 16.0 + 4.0;
+                    let sep_y = (sep.row_pos as f32) * CMD_ROW_PITCH - 1.0;
+                    let line = commands
+                        .spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(sep_left),
+                                right: px(4.0),
+                                top: px(sep_y),
+                                height: px(1),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.64, 0.68, 0.75, 0.16)),
+                            Pickable::IGNORE,
+                        ))
+                        .id();
+                    commands.entity(body_entity).add_child(line);
                 }
             }
 
@@ -3574,6 +3993,28 @@ fn rebuild_command_list_on_change(
                                 (task_analysis.tasks[ti].color_index, is_start, is_end)
                             })
                             .collect();
+                        let graph_block_badge = group_layout
+                            .graph_badge_for_cmd
+                            .get(cmd_idx)
+                            .copied()
+                            .flatten()
+                            .and_then(|b_idx| cached_blocks.get(b_idx))
+                            .map(|span| {
+                                let is_sel = project.selected_graph_node.as_deref()
+                                    == Some(span.block_id.as_str());
+                                (span, is_sel)
+                            });
+                        let fold_state = if is_structured_group_start(&doc.commands, cmd_idx) {
+                            Some(
+                                group_layout
+                                    .collapsed_child_counts
+                                    .get(cmd_idx)
+                                    .copied()
+                                    .flatten(),
+                            )
+                        } else {
+                            None
+                        };
                         let row = spawn_command_row(
                             &mut commands,
                             row_pos,
@@ -3585,6 +4026,9 @@ fn rebuild_command_list_on_change(
                             &indent_kinds_by_cmd[cmd_idx],
                             &task_analysis,
                             &active_lanes,
+                            doc_task_gutter_px,
+                            fold_state,
+                            graph_block_badge,
                         );
                         commands.entity(body_entity).add_child(row);
                     }
@@ -3751,6 +4195,9 @@ fn spawn_command_row(
     indent_owner_kinds: &[CommandKind],
     task_analysis: &TaskBindingAnalysis,
     active_lanes: &[(usize, bool, bool)],
+    doc_task_gutter_px: f32,
+    fold_state: Option<Option<usize>>,
+    graph_block_badge: Option<(&ScriptBlockSpan, bool)>,
 ) -> Entity {
     let accent = command_accent(item.kind);
     let cmd_glyph = icons::command_icon(item.kind);
@@ -3782,11 +4229,7 @@ fn spawn_command_row(
     } else {
         Color::NONE
     };
-    let gutter_extra_px = if active_lanes.is_empty() {
-        0.0
-    } else {
-        (active_lanes.len() as f32) * 4.0 + 3.0
-    };
+    let gutter_extra_px = doc_task_gutter_px;
     let indent_px = (item.indent as f32) * 16.0;
     let line_str = if playing {
         format!(">{:>2}", item.line)
@@ -3794,6 +4237,14 @@ fn spawn_command_row(
         format!("{:>3}", item.line)
     };
     let summary = truncate_display(&item.summary, 58);
+
+    let is_foldable = fold_state.is_some();
+    let collapsed_count = fold_state.flatten();
+    let fold_icon = if collapsed_count.is_some() {
+        Icon::ChevronRight
+    } else {
+        Icon::ChevronDown
+    };
 
     let row = commands
         .spawn_scene(bsn! {
@@ -3804,7 +4255,7 @@ fn spawn_command_row(
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
-                column_gap: px(6),
+                column_gap: px(5),
                 padding: UiRect {
                     left: px(6.0 + gutter_extra_px + indent_px),
                     right: px(6.0),
@@ -3845,6 +4296,26 @@ fn spawn_command_row(
                 }
                 TextColor({if playing { colors::ROW_PLAYING_BORDER } else { colors::TEXT_MUTED }})
                 TextLayout { linebreak: LineBreak::NoWrap }
+                --
+                // Optional collapse/expand chevron for structured block openers (`if`, `while`, `choice`, etc.)
+                Node {
+                    display: {if is_foldable { Display::Flex } else { Display::None }},
+                    width: px(14),
+                    height: px(18),
+                    flex_shrink: 0.0,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(px(3)),
+                }
+                CommandBlockFoldToggle {
+                    command_id: {item.id},
+                }
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                Tooltip("Toggle Collapse Block")
+                on(on_command_block_fold_press)
+                Children [
+                    @{icons::icon(fold_icon, 11.0, colors::TEXT_MUTED)}
+                ]
                 --
                 // Colored command type icon badge
                 Node {
@@ -3934,6 +4405,60 @@ fn spawn_command_row(
         }
     }
 
+    // Hidden child count badge when this structured block is collapsed.
+    if let Some(hidden) = collapsed_count {
+        let label = format!("+{hidden}");
+        spawn_static_pill(commands, row, &label, colors::TEXT_MUTED);
+    }
+
+    // Subtle clickable Node Graph block badge on structured block headers (`If #1`, `Loop #2`, `Choice #1`).
+    if let Some((span, is_selected_block)) = graph_block_badge {
+        let title_col = if is_selected_block {
+            Color::srgba(0.84, 0.88, 0.94, 0.90)
+        } else {
+            Color::srgba(0.60, 0.64, 0.71, 0.62)
+        };
+        let badge_bg = if is_selected_block {
+            Color::srgba(0.80, 0.84, 0.90, 0.14)
+        } else {
+            Color::srgba(0.62, 0.66, 0.72, 0.07)
+        };
+        let title = span.title.clone();
+        let badge = commands
+            .spawn_scene(bsn! {
+                Node {
+                    height: px(16),
+                    flex_shrink: 0.0,
+                    padding: UiRect::horizontal(px(5)),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    border_radius: BorderRadius::all(px(3)),
+                }
+                BackgroundColor({badge_bg})
+                BlockDividerRow {
+                    block_id: {span.block_id.clone()},
+                    first_cmd_idx: {item.id},
+                    start_line: {span.start_line},
+                    end_line: {span.end_line},
+                }
+                Tooltip("Focus Block in Graph")
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_block_divider_press)
+                Children [
+                    Text({title})
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::REGULAR),
+                        font_size: FontSize::Px(9.5),
+                    }
+                    TextColor({title_col})
+                    TextLayout { linebreak: LineBreak::NoWrap }
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(row).add_child(badge);
+    }
+
     // Task Lifecycle Gutter vertical bars on the far left of spanned rows.
     for (lane_idx, &(color_idx, is_start, is_end)) in active_lanes.iter().enumerate() {
         let lane_x = 3.0 + (lane_idx as f32) * 4.0;
@@ -3975,8 +4500,8 @@ fn spawn_command_row(
         }
     }
 
-    // Render per-level vertical indent guide lines (double cyan rail for `par`, purple rail for `seq`,
-    // bright blue for children of the selected parent block).
+    // Render continuous per-level vertical block rails (double cyan rail for `par`, purple rail
+    // for `seq`, tinted rails for `if`/`while`/`choice`, bright blue when parent block is selected).
     for level in 1..=item.indent {
         let is_active_branch = highlighted_guide_level == Some(level);
         let owner_kind = indent_owner_kinds
@@ -3996,8 +4521,8 @@ fn spawn_command_row(
                         Node {
                             position_type: PositionType::Absolute,
                             left: px(guide_x + offset),
-                            top: px(0),
-                            bottom: px(0),
+                            top: px(-1.5),
+                            bottom: px(-1.5),
                             width: px(1.5),
                         }
                         BackgroundColor({rail_color})
@@ -4012,25 +4537,14 @@ fn spawn_command_row(
                 commands.entity(row).add_child(guide);
             }
         } else {
-            let guide_color = if is_active_branch {
-                colors::ROW_SELECTED_BORDER
-            } else if owner_kind == CommandKind::Sequence {
-                colors::CMD_SEQUENCE.with_alpha(0.62)
-            } else {
-                colors::INDENT_GUIDE
-            };
-            let guide_width = if is_active_branch || owner_kind == CommandKind::Sequence {
-                2.0
-            } else {
-                1.0
-            };
+            let (guide_color, guide_width) = indent_rail_style(owner_kind, is_active_branch);
             let guide = commands
                 .spawn_scene(bsn! {
                     Node {
                         position_type: PositionType::Absolute,
                         left: px(guide_x),
-                        top: px(0),
-                        bottom: px(0),
+                        top: px(-1.5),
+                        bottom: px(-1.5),
                         width: px(guide_width),
                     }
                     BackgroundColor({guide_color})
@@ -4144,5 +4658,170 @@ mod tests {
         assert!(last == total);
         assert!(first < last, "bottom of large script must remain visible");
         assert!(last - first >= 20);
+    }
+
+    #[test]
+    fn nested_if_else_while_and_choice_form_nested_groups_without_fragmented_inner_blocks() {
+        let src = r#"bg("room")
+"Alice": "Intro"
+if action == "cg" {
+    var vi = 0
+    while vi < count {
+        if !unlocked {
+            vi = vi + 1
+            continue
+        }
+        "Alice": "Show"
+    }
+} else if action == "music" {
+    "Alice": "Music"
+} else {
+    "Alice": "Exit"
+}
+choice("Next") {
+    option("A") {
+        "Alice": "Chose A"
+    }
+    option("B") {
+        "Alice": "Chose B"
+    }
+}
+"Alice": "Outro"
+"#;
+        let (commands, parse_err) = crate::model::parse_command_list(src);
+        assert!(parse_err.is_none(), "unexpected parse error: {parse_err:?}");
+        let analysis = crate::model::analyze_task_bindings(&commands);
+        let blocks = extract_script_block_spans(
+            "scripts/test.hks",
+            src,
+            true,
+            &std::collections::BTreeMap::new(),
+        );
+        // Node Graph CFG lowering still produces distinct CFG nodes for If / Loop / inner Blocks.
+        assert!(
+            blocks.len() >= 6,
+            "expected CFG blocks for node graph, got {}",
+            blocks.len()
+        );
+
+        let empty_folds = BTreeSet::new();
+        let visible = build_visible_rows(&commands, &analysis, &blocks, false, &empty_folds, None);
+        let counted = count_visible_rows(&commands, &analysis, &blocks, false, &empty_folds, None);
+        assert_eq!(counted, visible.len());
+
+        // No fragmented `BlockHeader` rows should be emitted for indented interior commands.
+        for row in &visible {
+            if let VisibleRow::BlockHeader { first_cmd_idx, .. } = *row {
+                assert_eq!(
+                    commands[first_cmd_idx].indent, 0,
+                    "indented command `{}` must not emit a top-level BlockHeader",
+                    commands[first_cmd_idx].summary
+                );
+            }
+        }
+
+        let layout =
+            build_command_group_layout(&commands, &visible, &blocks, &empty_folds, None);
+
+        // Locate row positions of key statements.
+        let row_of = |needle: &str| -> usize {
+            visible
+                .iter()
+                .position(|r| {
+                    matches!(r, VisibleRow::Command(c) if commands[*c].summary.contains(needle))
+                })
+                .unwrap_or_else(|| panic!("missing row containing `{needle}`"))
+        };
+        let outer_if_row = row_of("When action == \"cg\"");
+        let else_if_row = row_of("Else when action == \"music\"");
+        let else_row = row_of("Otherwise");
+        let exit_row = row_of("Exit");
+        let while_row = row_of("While vi < count");
+        let inner_if_row = row_of("When not unlocked");
+        let choice_row = visible
+            .iter()
+            .position(|r| matches!(r, VisibleRow::Command(c) if commands[*c].kind == CommandKind::Choice))
+            .expect("missing Choice row");
+
+        // 1. Outer `if / else if / else` is ONE top-level card containing its entire chain + 2 branch hairlines.
+        let outer_if_frame = layout
+            .top_frames
+            .iter()
+            .find(|f| f.start_row == outer_if_row && !f.has_header_row)
+            .expect("outer if top-level card");
+        assert_eq!(outer_if_frame.end_row, exit_row);
+        assert_eq!(
+            layout.branch_separators,
+            vec![
+                BranchSeparatorLine {
+                    row_pos: else_if_row,
+                    indent: 0,
+                },
+                BranchSeparatorLine {
+                    row_pos: else_row,
+                    indent: 0,
+                },
+            ]
+        );
+
+        // 2. Nested `while` and inner `if` do NOT spawn nested 4-sided boxes (they use single rails + fold chevrons).
+        assert!(
+            !layout.top_frames.iter().any(|f| f.start_row == while_row),
+            "nested while must not spawn a 4-sided nested box"
+        );
+        assert!(
+            !layout.top_frames.iter().any(|f| f.start_row == inner_if_row),
+            "nested if must not spawn a 4-sided nested box"
+        );
+
+        // 3. `choice` is a top-level card wrapping its options cleanly.
+        assert!(layout
+            .top_frames
+            .iter()
+            .any(|f| f.start_row == choice_row && !f.has_header_row));
+
+        // 4. Outer `if` and nested `while` still carry clickable inline graph-block badges.
+        let outer_if_cmd = commands
+            .iter()
+            .position(|c| c.summary.contains("When action == \"cg\""))
+            .unwrap();
+        let while_cmd = commands
+            .iter()
+            .position(|c| c.summary.contains("While vi < count"))
+            .unwrap();
+        let continue_cmd = commands
+            .iter()
+            .position(|c| c.summary.contains("Continue"))
+            .unwrap();
+        assert!(layout.graph_badge_for_cmd[outer_if_cmd].is_some());
+        assert!(layout.graph_badge_for_cmd[while_cmd].is_some());
+
+        // 5. Collapsing `while` hides its entire body and records the exact hidden count;
+        //    selecting a command inside it auto-reveals its body.
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(commands[while_cmd].id);
+        let folded_rows =
+            build_visible_rows(&commands, &analysis, &blocks, false, &collapsed, None);
+        let folded_count =
+            count_visible_rows(&commands, &analysis, &blocks, false, &collapsed, None);
+        assert_eq!(folded_count, folded_rows.len());
+        assert!(folded_rows.len() < visible.len());
+        assert!(!folded_rows
+            .iter()
+            .any(|r| matches!(r, VisibleRow::Command(c) if *c == continue_cmd)));
+        let folded_layout =
+            build_command_group_layout(&commands, &folded_rows, &blocks, &collapsed, None);
+        assert_eq!(folded_layout.collapsed_child_counts[while_cmd], Some(4));
+
+        // Auto-reveal when selecting `Continue` inside the collapsed `while` loop.
+        let revealed_rows = build_visible_rows(
+            &commands,
+            &analysis,
+            &blocks,
+            false,
+            &collapsed,
+            Some(commands[continue_cmd].id),
+        );
+        assert_eq!(revealed_rows.len(), visible.len());
     }
 }

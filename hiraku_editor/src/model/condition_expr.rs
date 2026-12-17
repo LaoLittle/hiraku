@@ -1,8 +1,9 @@
 //! Visual Boolean Condition Tree & typed value expression helpers for Inspector forms.
 //!
-//! Parses real `hiraku_script::ast::Expr` into an editable 2-level visual condition tree
-//! (`All`/`Any` combinator + atomic comparisons + optional 1-level nested groups) with lossless
-//! serialization back to `.hks`, plus typed parsers for coordinates (`.pos`/`.rel`) and durations.
+//! Parses real `hiraku_script::ast::Expr` into an arbitrarily nested visual `AND` / `OR`
+//! container tree with per-container & per-atom `NOT` toggles, semantic operators (`is true`,
+//! `==`, `!=`, `>`, `>=`, `<`, `<=`, `is null`, `is not null`), drag-and-drop reparenting,
+//! and lossless serialization back to `.hks`, plus typed parsers for coordinates and durations.
 
 use hiraku_script::ast::{BinaryOp, Expr, ExprKind, Stmt};
 
@@ -13,6 +14,13 @@ pub enum ConditionCombinator {
 }
 
 impl ConditionCombinator {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::All => "AND",
+            Self::Any => "OR",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All (AND)",
@@ -24,6 +32,13 @@ impl ConditionCombinator {
         match self {
             Self::All => "&&",
             Self::Any => "||",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::All => Self::Any,
+            Self::Any => Self::All,
         }
     }
 }
@@ -38,10 +53,14 @@ pub enum ConditionOp {
     Ge,
     Lt,
     Le,
+    /// Null check (`lhs == null`) — hides RHS in Inspector.
+    IsNull,
+    /// Non-null check (`lhs != null`) — hides RHS in Inspector.
+    IsNotNull,
 }
 
 impl ConditionOp {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Truthy,
         Self::Eq,
         Self::Ne,
@@ -49,7 +68,13 @@ impl ConditionOp {
         Self::Ge,
         Self::Lt,
         Self::Le,
+        Self::IsNull,
+        Self::IsNotNull,
     ];
+
+    pub fn takes_rhs(self) -> bool {
+        !matches!(self, Self::Truthy | Self::IsNull | Self::IsNotNull)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -60,6 +85,8 @@ impl ConditionOp {
             Self::Ge => ">=",
             Self::Lt => "<",
             Self::Le => "<=",
+            Self::IsNull => "is null",
+            Self::IsNotNull => "is not null",
         }
     }
 
@@ -72,6 +99,8 @@ impl ConditionOp {
             Self::Ge => ">=",
             Self::Lt => "<",
             Self::Le => "<=",
+            Self::IsNull => "==",
+            Self::IsNotNull => "!=",
         }
     }
 
@@ -110,36 +139,332 @@ impl Default for ConditionAtom {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConditionNode {
     Atom(ConditionAtom),
-    /// One level of parenthesized grouping (e.g. `(A && B)` inside `(...) || C`).
+    /// Recursive `AND` / `OR` container holding any mix of atoms, nested sub-containers, or raw expressions.
     Group {
         combinator: ConditionCombinator,
-        atoms: Vec<ConditionAtom>,
+        negated: bool,
+        children: Vec<ConditionNode>,
     },
-    /// Complex sub-expression preserved losslessly as an `fx` chip.
+    /// Complex sub-expression preserved losslessly as an `fx` leaf.
     Raw(String),
+}
+
+impl ConditionNode {
+    pub fn is_group(&self) -> bool {
+        matches!(self, Self::Group { .. })
+    }
+
+    /// Returns `true` if this node produces at least one real `.hks` boolean clause.
+    /// Empty draft containers return `false` so they never pollute serialized `.hks`.
+    pub fn has_effective_clause(&self) -> bool {
+        match self {
+            Self::Atom(_) => true,
+            Self::Raw(r) => !r.trim().is_empty(),
+            Self::Group { children, .. } => children.iter().any(Self::has_effective_clause),
+        }
+    }
+
+    pub fn node(&self, path: &[usize]) -> Option<&ConditionNode> {
+        let Some((&first, rest)) = path.split_first() else {
+            return Some(self);
+        };
+        match self {
+            Self::Group { children, .. } => children.get(first)?.node(rest),
+            _ => None,
+        }
+    }
+
+    pub fn node_mut(&mut self, path: &[usize]) -> Option<&mut ConditionNode> {
+        let Some((&first, rest)) = path.split_first() else {
+            return Some(self);
+        };
+        match self {
+            Self::Group { children, .. } => children.get_mut(first)?.node_mut(rest),
+            _ => None,
+        }
+    }
+
+    /// Unwraps the root container if it has collapsed to a single child (pushing root negation
+    /// onto that child when possible), while preserving nested draft containers untouched.
+    fn simplify_root_only(&mut self) {
+        if let Self::Group {
+            negated, children, ..
+        } = self
+            && children.len() == 1
+        {
+            if !*negated {
+                *self = children.remove(0);
+            } else {
+                match children.first_mut() {
+                    Some(Self::Atom(a)) => {
+                        a.negated = !a.negated;
+                        *self = children.remove(0);
+                    }
+                    Some(Self::Group {
+                        negated: child_neg, ..
+                    }) => {
+                        *child_neg = !*child_neg;
+                        *self = children.remove(0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConditionTree {
-    pub combinator: ConditionCombinator,
-    pub items: Vec<ConditionNode>,
+    pub root: ConditionNode,
 }
 
 impl Default for ConditionTree {
     fn default() -> Self {
         Self {
-            combinator: ConditionCombinator::All,
-            items: vec![ConditionNode::Atom(ConditionAtom::default())],
+            root: ConditionNode::Atom(ConditionAtom::default()),
+        }
+    }
+}
+
+impl ConditionTree {
+    pub fn node(&self, path: &[usize]) -> Option<&ConditionNode> {
+        self.root.node(path)
+    }
+
+    pub fn node_mut(&mut self, path: &[usize]) -> Option<&mut ConditionNode> {
+        self.root.node_mut(path)
+    }
+
+    pub fn toggle_combinator(&mut self, path: &[usize]) -> bool {
+        if let Some(ConditionNode::Group { combinator, .. }) = self.node_mut(path) {
+            *combinator = combinator.toggle();
+            return true;
+        }
+        false
+    }
+
+    pub fn toggle_negated(&mut self, path: &[usize]) -> bool {
+        match self.node_mut(path) {
+            Some(ConditionNode::Atom(a)) => {
+                a.negated = !a.negated;
+                true
+            }
+            Some(ConditionNode::Group { negated, .. }) => {
+                *negated = !*negated;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Appends `new_node` inside the container at `parent_path`. If `parent_path` points to a
+    /// leaf (`Atom` / `Raw`), automatically wraps that leaf and `new_node` into a new container
+    /// with `promote_combinator`.
+    pub fn add_child(
+        &mut self,
+        parent_path: &[usize],
+        new_node: ConditionNode,
+        promote_combinator: ConditionCombinator,
+    ) -> bool {
+        let Some(target) = self.node_mut(parent_path) else {
+            return false;
+        };
+        match target {
+            ConditionNode::Group { children, .. } => {
+                children.push(new_node);
+                true
+            }
+            other => {
+                let existing = std::mem::replace(other, ConditionNode::Raw(String::new()));
+                *other = ConditionNode::Group {
+                    combinator: promote_combinator,
+                    negated: false,
+                    children: vec![existing, new_node],
+                };
+                true
+            }
+        }
+    }
+
+    /// Wraps the node at `path` in a new `AND` / `OR` container (plus a default sibling atom
+    /// if desired by passing `add_sibling = true`).
+    pub fn wrap_in_group(
+        &mut self,
+        path: &[usize],
+        combinator: ConditionCombinator,
+        add_sibling: bool,
+    ) -> bool {
+        let Some(target) = self.node_mut(path) else {
+            return false;
+        };
+        let existing = std::mem::replace(target, ConditionNode::Raw(String::new()));
+        let mut children = vec![existing];
+        if add_sibling {
+            children.push(ConditionNode::Atom(ConditionAtom::default()));
+        }
+        *target = ConditionNode::Group {
+            combinator,
+            negated: false,
+            children,
+        };
+        true
+    }
+
+    /// Removes the node at `path`. Keeps nested draft containers alive even if they become empty
+    /// (they can be removed directly via their own delete button), while unwrapping a root container
+    /// that drops down to 1 child.
+    pub fn remove_node(&mut self, path: &[usize]) -> bool {
+        let Some((&last_idx, parent_path)) = path.split_last() else {
+            return false;
+        };
+        let Some(ConditionNode::Group { children, .. }) = self.node_mut(parent_path) else {
+            return false;
+        };
+        if last_idx >= children.len() {
+            return false;
+        }
+        // Keep at least 1 clause in the whole condition tree.
+        if parent_path.is_empty() && children.len() <= 1 {
+            return false;
+        }
+        children.remove(last_idx);
+        if parent_path.is_empty() {
+            self.root.simplify_root_only();
+        }
+        true
+    }
+
+    /// Moves the node at `src_path` into the container at `dst_parent_path` at `dst_index`
+    /// (`None` appends to the end of that container). Prevents cycles (moving a group into itself
+    /// or one of its descendants) and simplifies any empty/redundant source containers.
+    pub fn move_node(
+        &mut self,
+        src_path: &[usize],
+        dst_parent_path: &[usize],
+        dst_index: Option<usize>,
+    ) -> bool {
+        if src_path.is_empty() {
+            return false;
+        }
+        // Prevent dragging a container into itself or any of its descendants.
+        if dst_parent_path.starts_with(src_path) {
+            return false;
+        }
+        let (&src_idx, src_parent_path) = src_path.split_last().unwrap();
+
+        // No-op check when reordering inside the exact same container.
+        if src_parent_path == dst_parent_path {
+            let Some(ConditionNode::Group { children, .. }) = self.node_mut(src_parent_path) else {
+                return false;
+            };
+            if src_idx >= children.len() {
+                return false;
+            }
+            let raw_dst = dst_index.unwrap_or(children.len()).min(children.len());
+            if raw_dst == src_idx || raw_dst == src_idx + 1 {
+                return false;
+            }
+            let item = children.remove(src_idx);
+            let insert_at = if raw_dst > src_idx {
+                raw_dst - 1
+            } else {
+                raw_dst
+            };
+            children.insert(insert_at.min(children.len()), item);
+            return true;
+        }
+
+        // Verify destination is a valid container before mutating.
+        if !matches!(self.node(dst_parent_path), Some(ConditionNode::Group { .. })) {
+            return false;
+        }
+
+        // Adjust destination path indices if `src` is a sibling strictly before an ancestor of `dst`.
+        let mut adjusted_dst_parent = dst_parent_path.to_vec();
+        if adjusted_dst_parent.len() > src_parent_path.len()
+            && adjusted_dst_parent[..src_parent_path.len()] == *src_parent_path
+            && adjusted_dst_parent[src_parent_path.len()] > src_idx
+        {
+            adjusted_dst_parent[src_parent_path.len()] -= 1;
+        }
+
+        // Extract `src` from its parent container.
+        let extracted = {
+            let Some(ConditionNode::Group { children, .. }) = self.node_mut(src_parent_path) else {
+                return false;
+            };
+            if src_idx >= children.len() {
+                return false;
+            }
+            children.remove(src_idx)
+        };
+
+        // Insert into the adjusted destination container.
+        if let Some(ConditionNode::Group { children, .. }) = self.node_mut(&adjusted_dst_parent) {
+            let idx = dst_index.unwrap_or(children.len()).min(children.len());
+            children.insert(idx, extracted);
+        } else {
+            return false;
+        }
+
+        if src_parent_path.is_empty() {
+            self.root.simplify_root_only();
+        }
+        true
+    }
+}
+
+/// Strips redundant matching outer parentheses `( ... )` while respecting string literals
+/// and nested parentheses (so `(a) && (b)` is preserved untouched, while `(true)` becomes `true`).
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+            return trimmed;
+        }
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut wraps_entire = true;
+        for (i, &b) in bytes.iter().enumerate() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps_entire = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_entire && depth == 0 {
+            s = &trimmed[1..trimmed.len() - 1];
+        } else {
+            return trimmed;
         }
     }
 }
 
 fn slice_expr(wrapper: &str, expr: &Expr) -> String {
-    wrapper
+    let raw = wrapper
         .get(expr.span.start..expr.span.end)
         .unwrap_or("")
-        .trim()
-        .to_string()
+        .trim();
+    strip_outer_parens(raw).to_string()
 }
 
 fn unwrap_parens(expr: &Expr) -> &Expr {
@@ -150,7 +475,6 @@ fn try_parse_atom(wrapper: &str, expr: &Expr) -> Option<ConditionAtom> {
     let expr = unwrap_parens(expr);
     if let ExprKind::Not(operand) = &expr.kind {
         let inner = unwrap_parens(operand);
-        // Only simplify `!x` when inner is not itself a compound `&&`/`||`
         if matches!(
             &inner.kind,
             ExprKind::Binary {
@@ -160,14 +484,48 @@ fn try_parse_atom(wrapper: &str, expr: &Expr) -> Option<ConditionAtom> {
         ) {
             return None;
         }
+        if let ExprKind::Not(double_inner) = &inner.kind {
+            if let Some(atom) = try_parse_atom(wrapper, double_inner) {
+                return Some(atom);
+            }
+        }
         if let ExprKind::Binary { op, left, right } = &inner.kind
             && let Some(cop) = ConditionOp::from_binary(*op)
         {
+            let rhs_str = slice_expr(wrapper, right);
+            if cop == ConditionOp::Eq && rhs_str == "true" {
+                return Some(ConditionAtom {
+                    negated: true,
+                    lhs: slice_expr(wrapper, left),
+                    op: ConditionOp::Truthy,
+                    rhs: String::new(),
+                });
+            }
+            if cop == ConditionOp::Eq && rhs_str == "false" {
+                return Some(ConditionAtom {
+                    negated: false,
+                    lhs: slice_expr(wrapper, left),
+                    op: ConditionOp::Truthy,
+                    rhs: String::new(),
+                });
+            }
+            if rhs_str == "null" && matches!(cop, ConditionOp::Eq | ConditionOp::Ne) {
+                return Some(ConditionAtom {
+                    negated: true,
+                    lhs: slice_expr(wrapper, left),
+                    op: if cop == ConditionOp::Eq {
+                        ConditionOp::IsNull
+                    } else {
+                        ConditionOp::IsNotNull
+                    },
+                    rhs: String::new(),
+                });
+            }
             return Some(ConditionAtom {
                 negated: true,
                 lhs: slice_expr(wrapper, left),
                 op: cop,
-                rhs: slice_expr(wrapper, right),
+                rhs: rhs_str,
             });
         }
         return Some(ConditionAtom {
@@ -183,7 +541,6 @@ fn try_parse_atom(wrapper: &str, expr: &Expr) -> Option<ConditionAtom> {
             return None;
         }
         if let Some(cop) = ConditionOp::from_binary(*op) {
-            // Normalize `flag == true` / `flag == false` into crisp Truthy form
             let rhs_str = slice_expr(wrapper, right);
             if cop == ConditionOp::Eq && rhs_str == "true" {
                 return Some(ConditionAtom {
@@ -201,6 +558,22 @@ fn try_parse_atom(wrapper: &str, expr: &Expr) -> Option<ConditionAtom> {
                     rhs: String::new(),
                 });
             }
+            if cop == ConditionOp::Eq && rhs_str == "null" {
+                return Some(ConditionAtom {
+                    negated: false,
+                    lhs: slice_expr(wrapper, left),
+                    op: ConditionOp::IsNull,
+                    rhs: String::new(),
+                });
+            }
+            if cop == ConditionOp::Ne && rhs_str == "null" {
+                return Some(ConditionAtom {
+                    negated: false,
+                    lhs: slice_expr(wrapper, left),
+                    op: ConditionOp::IsNotNull,
+                    rhs: String::new(),
+                });
+            }
             return Some(ConditionAtom {
                 negated: false,
                 lhs: slice_expr(wrapper, left),
@@ -210,7 +583,6 @@ fn try_parse_atom(wrapper: &str, expr: &Expr) -> Option<ConditionAtom> {
         }
     }
 
-    // Simple identifier, member access, literal, function call, or null-coalescing (`profile.read<Bool>("k") ?: false`)
     if matches!(
         &expr.kind,
         ExprKind::Ident(_)
@@ -247,7 +619,60 @@ fn flatten_logical<'a>(expr: &'a Expr, op: BinaryOp, out: &mut Vec<&'a Expr>) {
     out.push(expr);
 }
 
-/// Parses an `.hks` boolean expression into a 2-level visual [`ConditionTree`].
+fn parse_condition_node(wrapper: &str, expr: &Expr) -> ConditionNode {
+    let expr = unwrap_parens(expr);
+    // Negated logical group: `!(a && b)` or `!(a || b)`
+    if let ExprKind::Not(operand) = &expr.kind {
+        let inner = unwrap_parens(operand);
+        if let ExprKind::Binary { op, .. } = &inner.kind
+            && matches!(op, BinaryOp::And | BinaryOp::Or)
+        {
+            let combinator = if *op == BinaryOp::And {
+                ConditionCombinator::All
+            } else {
+                ConditionCombinator::Any
+            };
+            let mut parts = Vec::new();
+            flatten_logical(inner, *op, &mut parts);
+            let children = parts
+                .into_iter()
+                .map(|p| parse_condition_node(wrapper, p))
+                .collect();
+            return ConditionNode::Group {
+                combinator,
+                negated: true,
+                children,
+            };
+        }
+    }
+
+    if let ExprKind::Binary { op, .. } = &expr.kind
+        && matches!(op, BinaryOp::And | BinaryOp::Or)
+    {
+        let combinator = if *op == BinaryOp::And {
+            ConditionCombinator::All
+        } else {
+            ConditionCombinator::Any
+        };
+        let mut parts = Vec::new();
+        flatten_logical(expr, *op, &mut parts);
+        let children = parts
+            .into_iter()
+            .map(|p| parse_condition_node(wrapper, p))
+            .collect();
+        return ConditionNode::Group {
+            combinator,
+            negated: false,
+            children,
+        };
+    }
+
+    try_parse_atom(wrapper, expr)
+        .map(ConditionNode::Atom)
+        .unwrap_or_else(|| ConditionNode::Raw(slice_expr(wrapper, expr)))
+}
+
+/// Parses an `.hks` boolean expression into a recursive [`ConditionTree`].
 /// Returns `None` if the expression fails to parse cleanly as an `.hks` expression.
 pub fn parse_condition_tree(expr_src: &str) -> Option<ConditionTree> {
     let trimmed = expr_src.trim();
@@ -259,71 +684,15 @@ pub fn parse_condition_tree(expr_src: &str) -> Option<ConditionTree> {
     let Stmt::If { condition, .. } = program.statements.first()? else {
         return None;
     };
-    let root = unwrap_parens(condition);
-    let (combinator, bin_op) = match &root.kind {
-        ExprKind::Binary {
-            op: BinaryOp::Or, ..
-        } => (ConditionCombinator::Any, BinaryOp::Or),
-        ExprKind::Binary {
-            op: BinaryOp::And, ..
-        } => (ConditionCombinator::All, BinaryOp::And),
-        _ => {
-            let item = try_parse_atom(&wrapper, root)
-                .map(ConditionNode::Atom)
-                .unwrap_or_else(|| ConditionNode::Raw(trimmed.to_string()));
-            return Some(ConditionTree {
-                combinator: ConditionCombinator::All,
-                items: vec![item],
-            });
-        }
-    };
-
-    let mut top_parts = Vec::new();
-    flatten_logical(root, bin_op, &mut top_parts);
-
-    let mut items = Vec::with_capacity(top_parts.len());
-    for part in top_parts {
-        let part = unwrap_parens(part);
-        if let Some(atom) = try_parse_atom(&wrapper, part) {
-            items.push(ConditionNode::Atom(atom));
-            continue;
-        }
-        // Check 1-level nested opposite logical group (e.g. `(A && B)` inside `||`)
-        if let ExprKind::Binary { op: sub_op, .. } = &part.kind
-            && matches!(sub_op, BinaryOp::And | BinaryOp::Or)
-        {
-            let sub_comb = if *sub_op == BinaryOp::And {
-                ConditionCombinator::All
-            } else {
-                ConditionCombinator::Any
-            };
-            let mut sub_parts = Vec::new();
-            flatten_logical(part, *sub_op, &mut sub_parts);
-            let parsed_atoms: Option<Vec<ConditionAtom>> = sub_parts
-                .into_iter()
-                .map(|sp| try_parse_atom(&wrapper, sp))
-                .collect();
-            if let Some(atoms) = parsed_atoms {
-                items.push(ConditionNode::Group {
-                    combinator: sub_comb,
-                    atoms,
-                });
-                continue;
-            }
-        }
-        items.push(ConditionNode::Raw(slice_expr(&wrapper, part)));
-    }
-
-    Some(ConditionTree { combinator, items })
+    Some(ConditionTree {
+        root: parse_condition_node(&wrapper, condition),
+    })
 }
 
 fn serialize_atom(atom: &ConditionAtom, in_compound: bool) -> String {
-    let lhs = if atom.lhs.trim().is_empty() {
-        "flag"
-    } else {
-        atom.lhs.trim()
-    };
-    let lhs_has_elvis = lhs.contains("?:") && !(lhs.starts_with('(') && lhs.ends_with(')'));
+    let raw_lhs = strip_outer_parens(atom.lhs.trim());
+    let lhs = if raw_lhs.is_empty() { "flag" } else { raw_lhs };
+    let lhs_has_elvis = lhs.contains("?:");
     match atom.op {
         ConditionOp::Truthy => {
             if atom.negated {
@@ -336,6 +705,19 @@ fn serialize_atom(atom: &ConditionAtom, in_compound: bool) -> String {
                 format!("({lhs})")
             } else {
                 lhs.to_string()
+            }
+        }
+        ConditionOp::IsNull | ConditionOp::IsNotNull => {
+            let lhs_fmt = if lhs_has_elvis {
+                format!("({lhs})")
+            } else {
+                lhs.to_string()
+            };
+            let core = format!("{lhs_fmt} {} null", atom.op.code());
+            if atom.negated {
+                format!("!({core})")
+            } else {
+                core
             }
         }
         op => {
@@ -359,49 +741,133 @@ fn serialize_atom(atom: &ConditionAtom, in_compound: bool) -> String {
     }
 }
 
-/// Serializes a visual [`ConditionTree`] back into clean `.hks` boolean syntax.
-pub fn serialize_condition_tree(tree: &ConditionTree) -> String {
-    if tree.items.is_empty() {
-        return "true".to_string();
-    }
-    let joiner = format!(" {} ", tree.combinator.op_str());
-    let in_compound = tree.items.len() > 1;
-    let parts: Vec<String> = tree
-        .items
-        .iter()
-        .map(|node| match node {
-            ConditionNode::Atom(atom) => serialize_atom(atom, in_compound),
-            ConditionNode::Group { combinator, atoms } => {
-                if atoms.is_empty() {
-                    "true".to_string()
-                } else {
-                    let sub_join = format!(" {} ", combinator.op_str());
-                    let sub_compound = atoms.len() > 1;
-                    let inner = atoms
-                        .iter()
-                        .map(|a| serialize_atom(a, sub_compound))
-                        .collect::<Vec<_>>()
-                        .join(&sub_join);
-                    if tree.items.len() > 1 && atoms.len() > 1 {
-                        format!("({inner})")
-                    } else {
-                        inner
+fn serialize_node_opt(node: &ConditionNode, parent_compound: bool) -> Option<String> {
+    match node {
+        ConditionNode::Atom(atom) => Some(serialize_atom(atom, parent_compound)),
+        ConditionNode::Group {
+            combinator,
+            negated,
+            children,
+        } => {
+            let effective: Vec<&ConditionNode> = children
+                .iter()
+                .filter(|c| c.has_effective_clause())
+                .collect();
+            if effective.is_empty() {
+                return None;
+            }
+            if effective.len() == 1 {
+                let only = effective[0];
+                if *negated {
+                    if let ConditionNode::Atom(a) = only {
+                        let mut flipped = a.clone();
+                        flipped.negated = !flipped.negated;
+                        return Some(serialize_atom(&flipped, parent_compound));
                     }
+                    let inner = serialize_node_opt(only, false)?;
+                    return Some(format!("!({inner})"));
                 }
+                return serialize_node_opt(only, parent_compound);
             }
-            ConditionNode::Raw(raw) => {
-                let r = raw.trim();
-                if r.is_empty() {
-                    "true".to_string()
-                } else if tree.items.len() > 1 && (r.contains("||") || r.contains("&&")) {
-                    format!("({r})")
+            let joiner = format!(" {} ", combinator.op_str());
+            let parts: Vec<String> = effective
+                .into_iter()
+                .filter_map(|c| serialize_node_opt(c, true))
+                .collect();
+            if parts.is_empty() {
+                return None;
+            }
+            let is_multi = parts.len() > 1;
+            let inner = parts.join(&joiner);
+            if *negated {
+                Some(format!("!({inner})"))
+            } else if parent_compound && is_multi {
+                Some(format!("({inner})"))
+            } else {
+                Some(inner)
+            }
+        }
+        ConditionNode::Raw(raw) => {
+            let r = raw.trim();
+            if r.is_empty() {
+                None
+            } else if parent_compound && (r.contains("||") || r.contains("&&")) {
+                Some(format!("({r})"))
+            } else {
+                Some(r.to_string())
+            }
+        }
+    }
+}
+
+/// Serializes a visual [`ConditionTree`] back into clean `.hks` boolean syntax.
+/// Empty temporary draft containers are automatically omitted so `.hks` output stays valid.
+pub fn serialize_condition_tree(tree: &ConditionTree) -> String {
+    serialize_node_opt(&tree.root, false).unwrap_or_else(|| "true".to_string())
+}
+
+fn humanize_node(node: &ConditionNode, parent_compound: bool) -> String {
+    match node {
+        ConditionNode::Atom(a) => match a.op {
+            ConditionOp::Truthy => {
+                if a.negated {
+                    format!("not {}", a.lhs)
                 } else {
-                    r.to_string()
+                    a.lhs.clone()
                 }
             }
-        })
-        .collect();
-    parts.join(&joiner)
+            ConditionOp::IsNull => {
+                if a.negated {
+                    format!("{} is not null", a.lhs)
+                } else {
+                    format!("{} is null", a.lhs)
+                }
+            }
+            ConditionOp::IsNotNull => {
+                if a.negated {
+                    format!("{} is null", a.lhs)
+                } else {
+                    format!("{} is not null", a.lhs)
+                }
+            }
+            op => {
+                let core = format!("{} {} {}", a.lhs, op.code(), a.rhs);
+                if a.negated {
+                    format!("not ({core})")
+                } else {
+                    core
+                }
+            }
+        },
+        ConditionNode::Group {
+            combinator,
+            negated,
+            children,
+        } => {
+            if children.is_empty() {
+                return if *negated { "not true" } else { "true" }.to_string();
+            }
+            let j = if *combinator == ConditionCombinator::All {
+                " and "
+            } else {
+                " or "
+            };
+            let is_multi = children.len() > 1;
+            let inner = children
+                .iter()
+                .map(|c| humanize_node(c, is_multi))
+                .collect::<Vec<_>>()
+                .join(j);
+            if *negated {
+                format!("not ({inner})")
+            } else if parent_compound && is_multi {
+                format!("({inner})")
+            } else {
+                inner
+            }
+        }
+        ConditionNode::Raw(r) => r.clone(),
+    }
 }
 
 /// Human-readable summary for Command List rows (`When flag is true`, `When score >= 3 and seen`).
@@ -409,44 +875,7 @@ pub fn humanize_condition(expr_src: &str) -> String {
     let Some(tree) = parse_condition_tree(expr_src) else {
         return expr_src.trim().to_string();
     };
-    let joiner = match tree.combinator {
-        ConditionCombinator::All => " and ",
-        ConditionCombinator::Any => " or ",
-    };
-    let fmt_atom = |a: &ConditionAtom| match a.op {
-        ConditionOp::Truthy => {
-            if a.negated {
-                format!("not {}", a.lhs)
-            } else {
-                a.lhs.clone()
-            }
-        }
-        op => {
-            let core = format!("{} {} {}", a.lhs, op.code(), a.rhs);
-            if a.negated {
-                format!("not ({core})")
-            } else {
-                core
-            }
-        }
-    };
-    tree.items
-        .iter()
-        .map(|item| match item {
-            ConditionNode::Atom(a) => fmt_atom(a),
-            ConditionNode::Group { combinator, atoms } => {
-                let j = if *combinator == ConditionCombinator::All {
-                    " and "
-                } else {
-                    " or "
-                };
-                let inner = atoms.iter().map(fmt_atom).collect::<Vec<_>>().join(j);
-                format!("({inner})")
-            }
-            ConditionNode::Raw(r) => r.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join(joiner)
+    humanize_node(&tree.root, false)
 }
 
 /// Source mode for any typed value input slot in the Inspector.
@@ -639,23 +1068,80 @@ mod tests {
     #[test]
     fn condition_tree_roundtrips_atoms_groups_and_negations() {
         let tree = parse_condition_tree("(seen && score >= 3) || !locked").expect("parse");
-        assert_eq!(tree.combinator, ConditionCombinator::Any);
-        assert_eq!(tree.items.len(), 2);
+        let ConditionNode::Group {
+            combinator,
+            negated,
+            children,
+        } = &tree.root
+        else {
+            panic!("expected root Group");
+        };
+        assert_eq!(*combinator, ConditionCombinator::Any);
+        assert!(!negated);
+        assert_eq!(children.len(), 2);
         assert!(matches!(
-            &tree.items[0],
+            &children[0],
             ConditionNode::Group {
                 combinator: ConditionCombinator::All,
-                atoms
-            } if atoms.len() == 2 && atoms[0].lhs == "seen" && atoms[1].op == ConditionOp::Ge
+                negated: false,
+                children: sub,
+            } if sub.len() == 2
+                && matches!(&sub[0], ConditionNode::Atom(a) if a.lhs == "seen")
+                && matches!(&sub[1], ConditionNode::Atom(a) if a.op == ConditionOp::Ge)
         ));
         assert!(matches!(
-            &tree.items[1],
+            &children[1],
             ConditionNode::Atom(a) if a.negated && a.lhs == "locked" && a.op == ConditionOp::Truthy
         ));
         assert_eq!(
             serialize_condition_tree(&tree),
             "(seen && score >= 3) || !locked"
         );
+    }
+
+    #[test]
+    fn condition_tree_supports_arbitrary_nesting_negated_groups_null_ops_and_drag_moves() {
+        // 1. Deep nesting + negated group + null checks round-trip cleanly.
+        let src = "a && (b || !(c && d != null))";
+        let mut tree = parse_condition_tree(src).expect("parse deep tree");
+        assert_eq!(serialize_condition_tree(&tree), src);
+        assert!(matches!(
+            tree.node(&[1, 1]),
+            Some(ConditionNode::Group {
+                combinator: ConditionCombinator::All,
+                negated: true,
+                children,
+            }) if children.len() == 2
+                && matches!(&children[1], ConditionNode::Atom(a) if a.lhs == "d" && a.op == ConditionOp::IsNotNull)
+        ));
+
+        // 2. Cycle prevention: cannot drag an ancestor group into its own descendant.
+        assert!(!tree.move_node(&[1], &[1, 1], None));
+        assert!(!tree.move_node(&[1], &[1], None));
+
+        // 3. Cross-container drag: move `c` from `!(c && d != null)` into root `AND` at index 0.
+        assert!(tree.move_node(&[1, 1, 0], &[], Some(0)));
+        assert_eq!(serialize_condition_tree(&tree), "c && a && (b || !(d != null))");
+
+        // 4. Same-container reorder: move `c` (index 0) after `a` (index 2).
+        assert!(tree.move_node(&[0], &[], Some(2)));
+        assert_eq!(serialize_condition_tree(&tree), "a && c && (b || !(d != null))");
+
+        // 5. Single-atom auto-promotion & auto-unwrap.
+        let mut single = parse_condition_tree("ready").expect("single atom");
+        assert!(matches!(single.root, ConditionNode::Atom(_)));
+        assert!(single.add_child(
+            &[],
+            ConditionNode::Atom(ConditionAtom {
+                lhs: "ok".into(),
+                ..Default::default()
+            }),
+            ConditionCombinator::Any,
+        ));
+        assert_eq!(serialize_condition_tree(&single), "ready || ok");
+        assert!(single.remove_node(&[1]));
+        assert!(matches!(single.root, ConditionNode::Atom(ref a) if a.lhs == "ready"));
+        assert_eq!(serialize_condition_tree(&single), "ready");
     }
 
     #[test]
@@ -694,14 +1180,22 @@ mod tests {
             "route.trust >= 2 && (profile.read<Bool>(\"end_true\") ?: false)",
         )
         .expect("parse profile elvis condition");
-        assert_eq!(tree.combinator, ConditionCombinator::All);
-        assert_eq!(tree.items.len(), 2);
+        let ConditionNode::Group {
+            combinator,
+            children,
+            ..
+        } = &tree.root
+        else {
+            panic!("expected root Group");
+        };
+        assert_eq!(*combinator, ConditionCombinator::All);
+        assert_eq!(children.len(), 2);
         assert!(matches!(
-            &tree.items[0],
+            &children[0],
             ConditionNode::Atom(a) if a.lhs == "route.trust" && a.op == ConditionOp::Ge && a.rhs == "2"
         ));
         assert!(matches!(
-            &tree.items[1],
+            &children[1],
             ConditionNode::Atom(a) if !a.negated && a.lhs == "profile.read<Bool>(\"end_true\") ?: false" && a.op == ConditionOp::Truthy
         ));
         assert_eq!(
@@ -712,12 +1206,110 @@ mod tests {
         let neg = parse_condition_tree("!(profile.read<Bool>(\"cleared\") ?: false)")
             .expect("parse negated elvis");
         assert!(matches!(
-            &neg.items[0],
+            &neg.root,
             ConditionNode::Atom(a) if a.negated && a.lhs == "profile.read<Bool>(\"cleared\") ?: false"
         ));
         assert_eq!(
             serialize_condition_tree(&neg),
             "!(profile.read<Bool>(\"cleared\") ?: false)"
         );
+    }
+
+    #[test]
+    fn parenthesized_and_negated_conditions_preserve_closing_paren_and_never_degrade_to_raw() {
+        use crate::model::{CommandFields, command_list::parse_command_list};
+
+        let cases = [
+            ("if !(a && b) {\n    \"ok\"\n}\n", "!(a && b)"),
+            ("if !(flag == 1) {\n    \"ok\"\n}\n", "!(flag == 1)"),
+            ("if !(true) {\n    \"ok\"\n}\n", "!true"),
+            ("if (true) {\n    \"ok\"\n}\n", "true"),
+            ("if a && (b || c) {\n    \"ok\"\n}\n", "a && (b || c)"),
+            (
+                "if !(profile.read<Bool>(\"cleared\") ?: false) {\n    \"ok\"\n}\n",
+                "!(profile.read<Bool>(\"cleared\") ?: false)",
+            ),
+        ];
+
+        for (src, expected_serialized) in cases {
+            let (cmds, parse_err) = parse_command_list(src);
+            assert!(parse_err.is_none(), "unexpected parse error for `{src}`: {parse_err:?}");
+            let CommandFields::If { condition, .. } = &cmds[0].fields else {
+                panic!("expected If command for {src}");
+            };
+            let tree = parse_condition_tree(condition)
+                .unwrap_or_else(|| panic!("failed to parse extracted condition `{condition}` from `{src}`"));
+            assert!(
+                !matches!(tree.root, ConditionNode::Raw(_)),
+                "condition `{condition}` degraded to Raw/fx!"
+            );
+            assert_eq!(serialize_condition_tree(&tree), expected_serialized);
+        }
+
+        // Removing down to 1 child in a negated group pushes negation cleanly onto the remaining child.
+        let mut t = parse_condition_tree("!(a && b)").unwrap();
+        assert!(t.remove_node(&[1]));
+        assert_eq!(serialize_condition_tree(&t), "!a");
+        assert!(matches!(
+            &t.root,
+            ConditionNode::Atom(a) if a.negated && a.lhs == "a"
+        ));
+    }
+
+    #[test]
+    fn empty_draft_groups_stay_alive_without_polluting_serialized_hks() {
+        let mut tree = parse_condition_tree("a").unwrap();
+        // Add an empty nested OR container directly under root.
+        assert!(tree.add_child(
+            &[],
+            ConditionNode::Group {
+                combinator: ConditionCombinator::Any,
+                negated: false,
+                children: Vec::new(),
+            },
+            ConditionCombinator::All,
+        ));
+        // Serialized `.hks` stays clean `"a"` — zero placeholder junk!
+        assert_eq!(serialize_condition_tree(&tree), "a");
+        assert!(matches!(
+            tree.node(&[1]),
+            Some(ConditionNode::Group {
+                combinator: ConditionCombinator::Any,
+                children,
+                ..
+            }) if children.is_empty()
+        ));
+
+        // Add first rule `b` inside the empty OR group -> still serializes cleanly without redundant parens.
+        assert!(tree.add_child(
+            &[1],
+            ConditionNode::Atom(ConditionAtom {
+                lhs: "b".into(),
+                ..Default::default()
+            }),
+            ConditionCombinator::Any,
+        ));
+        assert_eq!(serialize_condition_tree(&tree), "a && b");
+
+        // Add second rule `c` -> now serializes as a real parenthesized OR group!
+        assert!(tree.add_child(
+            &[1],
+            ConditionNode::Atom(ConditionAtom {
+                lhs: "c".into(),
+                ..Default::default()
+            }),
+            ConditionCombinator::Any,
+        ));
+        assert_eq!(serialize_condition_tree(&tree), "a && (b || c)");
+
+        // Dragging both rules out leaves the nested OR group intact as an empty drop zone,
+        // while `.hks` stays clean `a && b && c`.
+        assert!(tree.move_node(&[1, 0], &[], None));
+        assert!(tree.move_node(&[1, 0], &[], None));
+        assert!(matches!(
+            tree.node(&[1]),
+            Some(ConditionNode::Group { children, .. }) if children.is_empty()
+        ));
+        assert_eq!(serialize_condition_tree(&tree), "a && b && c");
     }
 }

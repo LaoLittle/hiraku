@@ -51,6 +51,14 @@ pub enum InspectorTab {
     Project,
 }
 
+#[derive(Clone, Debug)]
+struct ConditionDraftCache {
+    script: Option<String>,
+    cmd_idx: Option<usize>,
+    synced_hks: String,
+    tree: crate::model::ConditionTree,
+}
+
 #[derive(Resource, Default)]
 struct InspectorState {
     tab: InspectorTab,
@@ -64,6 +72,15 @@ struct InspectorState {
     last_source_preview_expanded: bool,
     raw_condition_mode: bool,
     last_raw_condition_mode: bool,
+    condition_popout_open: bool,
+    last_condition_popout_open: bool,
+    last_popout_revision: u64,
+    last_popout_raw_mode: bool,
+    last_popout_selected_cmd: Option<usize>,
+    condition_draft: Option<ConditionDraftCache>,
+    condition_draft_revision: u64,
+    last_condition_draft_revision: u64,
+    last_popout_draft_revision: u64,
 }
 
 #[derive(Component, Default, Clone, Copy)]
@@ -136,12 +153,13 @@ enum DropdownTarget {
         arg_index: usize,
     },
     ConditionLhs {
-        item_idx: usize,
-        group_atom_idx: Option<usize>,
+        path: Vec<usize>,
     },
     ConditionOp {
-        item_idx: usize,
-        group_atom_idx: Option<usize>,
+        path: Vec<usize>,
+    },
+    ConditionRhs {
+        path: Vec<usize>,
     },
 }
 
@@ -281,30 +299,107 @@ struct JumpToScriptLineBtn {
 #[derive(Component, Default, Clone, Copy)]
 struct ToggleRawConditionModeBtn;
 
-#[derive(Component, Clone, Copy, Default)]
+#[derive(Component, Default, Clone, Copy)]
+struct ToggleConditionPopoutBtn;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CloseConditionPopoutBtn;
+
+#[derive(Component, Default, Clone, Copy)]
+pub struct ConditionPopoutModalRoot;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ConditionPopoutScrollArea;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ConditionPopoutBody;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ConditionLivePreviewText;
+
+#[derive(Component, Clone, Default)]
 struct ConditionTextBinding {
-    item_idx: usize,
-    group_atom_idx: Option<usize>,
+    path: Vec<usize>,
     is_rhs: bool,
 }
 
-#[derive(Component, Clone, Copy, Default)]
+#[derive(Component, Clone)]
 enum ConditionActionBtn {
-    #[default]
-    ToggleRootCombinator,
-    ToggleGroupCombinator(usize),
-    ToggleNegate {
-        item_idx: usize,
-        group_atom_idx: Option<usize>,
+    ToggleCombinator(Vec<usize>),
+    ToggleNegate(Vec<usize>),
+    AddAtom {
+        parent_path: Vec<usize>,
+        promote_combinator: ConditionCombinator,
     },
-    AddRootAtom,
-    AddProfileFlag,
-    AddRootGroup,
-    AddGroupAtom(usize),
-    RemoveNode {
-        item_idx: usize,
-        group_atom_idx: Option<usize>,
+    AddGroup {
+        parent_path: Vec<usize>,
+        combinator: ConditionCombinator,
     },
+    RemoveNode(Vec<usize>),
+}
+
+impl Default for ConditionActionBtn {
+    fn default() -> Self {
+        Self::ToggleCombinator(Vec::new())
+    }
+}
+
+#[derive(Component, Clone, Default)]
+struct ConditionDragHandle {
+    path: Vec<usize>,
+    label: String,
+    is_group: bool,
+    in_popout: bool,
+}
+
+#[derive(Component, Clone, Default)]
+struct ConditionDropNode {
+    path: Vec<usize>,
+    is_group: bool,
+    in_popout: bool,
+}
+
+#[derive(Component, Default, Clone, Copy)]
+struct ConditionDragGhost;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ConditionDragGhostText;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ConditionDropLine;
+
+#[derive(Component, Default, Clone, Copy)]
+struct ConditionDropGroupHighlight;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConditionDropKind {
+    BeforeSibling {
+        parent_path: Vec<usize>,
+        index: usize,
+    },
+    AfterSibling {
+        parent_path: Vec<usize>,
+        index: usize,
+    },
+    IntoGroup {
+        group_path: Vec<usize>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ActiveConditionDrag {
+    src_path: Vec<usize>,
+    label: String,
+    is_group: bool,
+    in_popout: bool,
+    press_pos: Vec2,
+    dragging: bool,
+    drop_target: Option<(ConditionDropKind, Rect)>,
+}
+
+#[derive(Resource, Default)]
+struct ConditionDragState {
+    active: Option<ActiveConditionDrag>,
 }
 
 #[derive(Component, Clone, Copy, Default)]
@@ -344,15 +439,215 @@ impl Plugin for InspectorPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<InspectorState>()
             .init_resource::<InspectorDropdownState>()
+            .init_resource::<ConditionDragState>()
             .add_systems(
                 Update,
                 (
-                    (rebuild_inspector_on_change, seed_initial_text_inputs).chain(),
+                    (
+                        rebuild_inspector_on_change,
+                        rebuild_condition_popout_on_change,
+                        seed_initial_text_inputs,
+                    )
+                        .chain(),
                     handle_inspector_scroll,
+                    handle_condition_popout_scroll,
                     dismiss_dropdown_on_context_or_input,
                     rebuild_dropdown_overlay_on_change,
+                    update_condition_drag,
                 ),
             );
+    }
+}
+
+/// Wide pop-out Condition Rule Builder modal + floating drag-and-drop overlay.
+pub fn condition_popout_overlay_scene() -> impl Scene {
+    bsn! {
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            top: px(0),
+            width: percent(100),
+            height: percent(100),
+            display: Display::Flex,
+        }
+        Pickable::IGNORE
+        Children [
+            // Full-screen modal backdrop + centered 640px wide Condition Rule Builder dialog
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                width: percent(100),
+                height: percent(100),
+                display: Display::None,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                padding: UiRect::all(px(24)),
+            }
+            ZIndex(120)
+            ConditionPopoutModalRoot
+            BackgroundColor({Color::srgba(0.0, 0.0, 0.0, 0.52)})
+            Pickable::default()
+            on(on_condition_popout_backdrop_press)
+            Children [
+                Node {
+                    width: px(660),
+                    max_width: percent(92),
+                    max_height: percent(84),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(8)),
+                    overflow: Overflow::clip(),
+                }
+                BackgroundColor({colors::PANEL_BG})
+                BorderColor::all(colors::GRAPH_NODE_SELECTED_BORDER.with_alpha(0.65))
+                Pickable::default()
+                on(swallow_popout_panel_press)
+                Children [
+                    // Modal title bar
+                    Node {
+                        width: percent(100),
+                        height: px(38),
+                        flex_shrink: 0.0,
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        padding: UiRect::horizontal(px(14)),
+                        border: UiRect::bottom(px(1)),
+                    }
+                    BackgroundColor({colors::PANEL_HEADER_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    Children [
+                        Node {
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: px(8),
+                        }
+                        Children [
+                            @{icons::icon(Icon::GitFork, 14.0, command_accent(crate::model::CommandKind::ControlFlow))}
+                            --
+                            Text("Condition Rule Builder")
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::BOLD),
+                                font_size: FontSize::Px(13.0),
+                            }
+                            TextColor({colors::TEXT_PRIMARY})
+                        ]
+                        --
+                        Node {
+                            width: px(24),
+                            height: px(24),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        CloseConditionPopoutBtn
+                        Tooltip("Close (Esc)")
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_close_condition_popout_press)
+                        Children [
+                            @{icons::icon(Icon::X, 14.0, colors::TEXT_MUTED)}
+                            Pickable::IGNORE
+                        ]
+                    ]
+                    --
+                    // Scrollable wide builder content
+                    Node {
+                        width: percent(100),
+                        flex_grow: 1.0,
+                        flex_shrink: 1.0,
+                        min_height: px(160),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        padding: UiRect::all(px(12)),
+                        overflow: Overflow {
+                            x: OverflowAxis::Clip,
+                            y: OverflowAxis::Scroll,
+                        },
+                    }
+                    ConditionPopoutScrollArea
+                    ScrollPosition::default()
+                    Pickable::default()
+                    Children [
+                        Node {
+                            width: percent(100),
+                            flex_shrink: 0.0,
+                            display: Display::Flex,
+                            flex_direction: FlexDirection::Column,
+                            row_gap: px(8),
+                        }
+                        ConditionPopoutBody
+                    ]
+                ]
+            ]
+            --
+            // Floating horizontal blue insertion line for sibling reorder drag
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                width: px(120),
+                height: px(2.5),
+                display: Display::None,
+                border_radius: BorderRadius::all(px(2)),
+            }
+            ZIndex(145)
+            ConditionDropLine
+            BackgroundColor({Color::srgb(0.32, 0.62, 1.0)})
+            Pickable::IGNORE
+            --
+            // Floating highlight frame when dropping into a group container
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                width: px(120),
+                height: px(40),
+                display: Display::None,
+                border: UiRect::all(px(2)),
+                border_radius: BorderRadius::all(px(5)),
+            }
+            ZIndex(144)
+            ConditionDropGroupHighlight
+            BackgroundColor({Color::srgba(0.32, 0.62, 1.0, 0.12)})
+            BorderColor::all(Color::srgb(0.32, 0.62, 1.0))
+            Pickable::IGNORE
+            --
+            // Floating drag ghost pill following the pointer
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                top: px(0),
+                max_width: px(280),
+                padding: UiRect::axes(px(9), px(5)),
+                display: Display::None,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(5)),
+            }
+            ZIndex(146)
+            ConditionDragGhost
+            BackgroundColor({Color::srgba(0.11, 0.14, 0.19, 0.94)})
+            BorderColor::all(Color::srgb(0.38, 0.64, 1.0))
+            Pickable::IGNORE
+            Children [
+                @{icons::icon(Icon::GripVertical, 11.0, Color::srgb(0.45, 0.72, 1.0))}
+                --
+                Text("")
+                ConditionDragGhostText
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(10.5),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+                Pickable::IGNORE
+            ]
+        ]
     }
 }
 
@@ -562,6 +857,13 @@ fn on_field_text_changed(
         Option<&FluentDurationBinding>,
     )>,
     mut q_preview: Query<&mut Text, With<InspectorSourcePreview>>,
+    mut q_cond_preview: Query<
+        &mut Text,
+        (
+            With<ConditionLivePreviewText>,
+            Without<InspectorSourcePreview>,
+        ),
+    >,
     mut state: ResMut<InspectorState>,
     mut project: ResMut<EditorProject>,
 ) {
@@ -583,47 +885,50 @@ fn on_field_text_changed(
         return;
     };
     let val = editable.value().to_string();
-    let Some(draft) = state.draft.as_mut() else {
-        return;
-    };
-
     let mut changed = false;
+    let mut updated_condition_expr: Option<String> = None;
     if let Some(cond_b) = cond_binding {
-        let cond_str = match draft {
-            CommandFields::If { condition, .. } | CommandFields::While { condition } => condition,
-            _ => return,
+        let Some(cond_snapshot) = state.draft.as_ref().and_then(|d| match d {
+            CommandFields::If { condition, .. } | CommandFields::While { condition } => {
+                Some(condition.clone())
+            }
+            _ => None,
+        }) else {
+            return;
         };
-        let mut tree = parse_condition_tree_or_raw(cond_str);
-        if let Some(node) = tree.items.get_mut(cond_b.item_idx) {
-            match (node, cond_b.group_atom_idx) {
-                (ConditionNode::Atom(atom), None) => {
+        let mut tree = active_condition_tree(&state, &project, &cond_snapshot);
+        if let Some(node) = tree.node_mut(&cond_b.path) {
+            match node {
+                ConditionNode::Atom(atom) => {
                     if cond_b.is_rhs {
                         atom.rhs = val;
                     } else {
                         atom.lhs = val;
                     }
                 }
-                (ConditionNode::Group { atoms, .. }, Some(ai)) => {
-                    if let Some(atom) = atoms.get_mut(ai) {
-                        if cond_b.is_rhs {
-                            atom.rhs = val;
-                        } else {
-                            atom.lhs = val;
-                        }
-                    }
-                }
-                (ConditionNode::Raw(expr), None) => {
+                ConditionNode::Raw(expr) => {
                     *expr = val;
                 }
-                _ => return,
+                ConditionNode::Group { .. } => return,
             }
             let next_cond = serialize_condition_tree(&tree);
-            if *cond_str != next_cond {
-                *cond_str = next_cond;
+            state.condition_draft = Some(ConditionDraftCache {
+                script: project.active_tab.clone(),
+                cmd_idx: project.selected_command,
+                synced_hks: next_cond.clone(),
+                tree,
+            });
+            if let Some(CommandFields::If { condition, .. } | CommandFields::While { condition }) =
+                state.draft.as_mut()
+                && *condition != next_cond
+            {
+                *condition = next_cond.clone();
+                updated_condition_expr = Some(next_cond);
                 changed = true;
             }
         }
-    } else if let Some(pt_b) = point_binding {
+    } else if let Some(draft) = state.draft.as_mut() {
+        if let Some(pt_b) = point_binding {
         if let CommandFields::FluentCall {
             root_args,
             modifiers,
@@ -748,6 +1053,7 @@ fn on_field_text_changed(
             *slot = val;
             changed = true;
         }
+        }
     }
 
     if !changed {
@@ -756,8 +1062,14 @@ fn on_field_text_changed(
     if let Some(updated) = state.draft.clone()
         && project.apply_inspector_edit_and_save(updated)
     {
-        // Keep focus & cursor inside the active FeathersTextInput without rebuilding InspectorBody.
+        // Keep focus & cursor inside the active FeathersTextInput without rebuilding InspectorBody or PopoutBody.
         state.last_revision = project.revision;
+        state.last_popout_revision = project.revision;
+        if let Some(expr_text) = updated_condition_expr {
+            for mut cond_preview in &mut q_cond_preview {
+                cond_preview.0 = expr_text.clone();
+            }
+        }
         if let Ok(mut preview) = q_preview.single_mut()
             && let Some(item) = project.selected_command_item()
         {
@@ -1087,6 +1399,8 @@ fn rebuild_inspector_on_change(
         && state.last_tab == state.tab
         && state.last_source_preview_expanded == state.source_preview_expanded
         && state.last_raw_condition_mode == state.raw_condition_mode
+        && state.last_condition_popout_open == state.condition_popout_open
+        && state.last_condition_draft_revision == state.condition_draft_revision
     {
         return;
     }
@@ -1098,6 +1412,8 @@ fn rebuild_inspector_on_change(
         || state.last_selected_command != project.selected_command;
     if should_reset_scroll {
         state.raw_condition_mode = false;
+        state.condition_popout_open = false;
+        state.condition_draft = None;
         if let Ok(mut scroll_pos) = q_scroll.single_mut() {
             scroll_pos.y = 0.0;
         }
@@ -1108,6 +1424,8 @@ fn rebuild_inspector_on_change(
     state.last_selected_command = project.selected_command;
     state.last_source_preview_expanded = state.source_preview_expanded;
     state.last_raw_condition_mode = state.raw_condition_mode;
+    state.last_condition_popout_open = state.condition_popout_open;
+    state.last_condition_draft_revision = state.condition_draft_revision;
     redraw.write(RequestRedraw);
 
     commands.entity(body_entity).despawn_children();
@@ -1661,11 +1979,14 @@ fn rebuild_inspector_on_change(
                     has_else,
                     ..
                 } => {
-                    spawn_condition_editor(
+                    let cond_tree = active_condition_tree(&state, &project, condition);
+                    spawn_condition_editor_into(
                         &mut commands,
                         body_entity,
                         condition,
+                        &cond_tree,
                         state.raw_condition_mode,
+                        false,
                     );
                     let action_row = commands
                         .spawn_scene(bsn! {
@@ -1740,11 +2061,14 @@ fn rebuild_inspector_on_change(
                     commands.entity(body_entity).add_child(action_row);
                 }
                 CommandFields::While { condition } => {
-                    spawn_condition_editor(
+                    let cond_tree = active_condition_tree(&state, &project, condition);
+                    spawn_condition_editor_into(
                         &mut commands,
                         body_entity,
                         condition,
+                        &cond_tree,
                         state.raw_condition_mode,
+                        false,
                     );
                     let action_row = commands
                         .spawn_scene(bsn! {
@@ -6163,7 +6487,12 @@ fn on_dropdown_trigger_press(
     let Some(draft) = state.draft.as_ref() else {
         return;
     };
-    let options = build_dropdown_options(&trigger.target, draft, &project);
+    let options = build_dropdown_options(
+        &trigger.target,
+        draft,
+        &project,
+        state.condition_draft.as_ref(),
+    );
     if options.is_empty() {
         dropdown.open = false;
         dropdown.revision = dropdown.revision.wrapping_add(1);
@@ -6193,6 +6522,7 @@ fn build_dropdown_options(
     target: &DropdownTarget,
     draft: &CommandFields,
     project: &EditorProject,
+    condition_draft: Option<&ConditionDraftCache>,
 ) -> Vec<DropdownOption> {
     let schema = story_fluent_schema();
     match target {
@@ -6553,18 +6883,12 @@ fn build_dropdown_options(
                 })
                 .collect()
         }
-        DropdownTarget::ConditionLhs {
-            item_idx,
-            group_atom_idx,
-        } => {
+        DropdownTarget::ConditionLhs { path } => {
             let current = match draft {
                 CommandFields::If { condition, .. } | CommandFields::While { condition } => {
-                    let tree = parse_condition_tree_or_raw(condition);
-                    match (tree.items.get(*item_idx), *group_atom_idx) {
-                        (Some(ConditionNode::Atom(a)), None) => a.lhs.clone(),
-                        (Some(ConditionNode::Group { atoms, .. }), Some(ai)) => {
-                            atoms.get(ai).map(|a| a.lhs.clone()).unwrap_or_default()
-                        }
+                    let tree = resolve_condition_tree(condition_draft, project, condition);
+                    match tree.node(path) {
+                        Some(ConditionNode::Atom(a)) => a.lhs.clone(),
                         _ => String::new(),
                     }
                 }
@@ -6579,8 +6903,23 @@ fn build_dropdown_options(
                     detail,
                 })
                 .collect();
+            for (key, ty) in collect_project_profile_keys(project) {
+                let default_val = match ty.as_str() {
+                    "Int" => "0",
+                    "Float" => "0.0",
+                    "String" => "\"\"",
+                    _ => "false",
+                };
+                let expr = format!("profile.read<{ty}>(\"{key}\") ?: {default_val}");
+                opts.push(DropdownOption {
+                    selected: current.trim() == expr,
+                    label: format!("profile[\"{key}\"]"),
+                    insert_value: expr,
+                    detail: format!("profile {ty}"),
+                });
+            }
             for sig in collect_project_functions(project, project.active_tab.as_deref()) {
-                if sig.return_type == "Bool" || sig.return_type == "Int" || sig.return_type == "Any" {
+                if matches!(sig.return_type.as_str(), "Bool" | "Int" | "Float" | "String" | "Any") {
                     let default_args: Vec<String> = sig
                         .params
                         .iter()
@@ -6597,18 +6936,12 @@ fn build_dropdown_options(
             }
             opts
         }
-        DropdownTarget::ConditionOp {
-            item_idx,
-            group_atom_idx,
-        } => {
+        DropdownTarget::ConditionOp { path } => {
             let current_op = match draft {
                 CommandFields::If { condition, .. } | CommandFields::While { condition } => {
-                    let tree = parse_condition_tree_or_raw(condition);
-                    match (tree.items.get(*item_idx), *group_atom_idx) {
-                        (Some(ConditionNode::Atom(a)), None) => Some(a.op),
-                        (Some(ConditionNode::Group { atoms, .. }), Some(ai)) => {
-                            atoms.get(ai).map(|a| a.op)
-                        }
+                    let tree = resolve_condition_tree(condition_draft, project, condition);
+                    match tree.node(path) {
+                        Some(ConditionNode::Atom(a)) => Some(a.op),
                         _ => None,
                     }
                 }
@@ -6620,13 +6953,50 @@ fn build_dropdown_options(
                     selected: current_op == Some(op),
                     label: op.label().to_string(),
                     insert_value: op.label().to_string(),
-                    detail: if op == ConditionOp::Truthy {
-                        "Bool".to_string()
-                    } else {
-                        "Compare".to_string()
+                    detail: match op {
+                        ConditionOp::Truthy => "Bool".to_string(),
+                        ConditionOp::IsNull | ConditionOp::IsNotNull => "Null".to_string(),
+                        _ => "Compare".to_string(),
                     },
                 })
                 .collect()
+        }
+        DropdownTarget::ConditionRhs { path } => {
+            let current = match draft {
+                CommandFields::If { condition, .. } | CommandFields::While { condition } => {
+                    let tree = resolve_condition_tree(condition_draft, project, condition);
+                    match tree.node(path) {
+                        Some(ConditionNode::Atom(a)) => a.rhs.clone(),
+                        _ => String::new(),
+                    }
+                }
+                _ => String::new(),
+            };
+            let mut opts: Vec<DropdownOption> = [
+                ("true", "Bool literal"),
+                ("false", "Bool literal"),
+                ("null", "Null literal"),
+                ("0", "Int literal"),
+                ("1", "Int literal"),
+                ("\"\"", "String literal"),
+            ]
+            .into_iter()
+            .map(|(val, detail)| DropdownOption {
+                selected: current.trim() == val,
+                label: val.to_string(),
+                insert_value: val.to_string(),
+                detail: detail.to_string(),
+            })
+            .collect();
+            for (name, detail) in collect_script_variables(project) {
+                opts.push(DropdownOption {
+                    selected: current.trim() == name,
+                    label: name.clone(),
+                    insert_value: name,
+                    detail,
+                });
+            }
+            opts
         }
         DropdownTarget::None => Vec::new(),
     }
@@ -7511,57 +7881,69 @@ fn on_dropdown_option_press(
                 *slot = opt.insert_value;
             }
         }
-        DropdownTarget::ConditionLhs {
-            item_idx,
-            group_atom_idx,
-        } => {
-            if let CommandFields::If { condition, .. } | CommandFields::While { condition } = draft {
-                let mut tree = parse_condition_tree_or_raw(condition);
-                if let Some(node) = tree.items.get_mut(item_idx) {
-                    match (node, group_atom_idx) {
-                        (ConditionNode::Atom(a), None) => a.lhs = opt.insert_value,
-                        (ConditionNode::Group { atoms, .. }, Some(ai)) => {
-                            if let Some(a) = atoms.get_mut(ai) {
-                                a.lhs = opt.insert_value;
-                            }
-                        }
-                        _ => {}
-                    }
-                    *condition = serialize_condition_tree(&tree);
+        DropdownTarget::ConditionLhs { path } => {
+            let Some(cond_snapshot) = state.draft.as_ref().and_then(|d| match d {
+                CommandFields::If { condition, .. } | CommandFields::While { condition } => {
+                    Some(condition.clone())
                 }
+                _ => None,
+            }) else {
+                return;
+            };
+            let mut tree = active_condition_tree(&state, &project, &cond_snapshot);
+            if let Some(ConditionNode::Atom(a)) = tree.node_mut(&path) {
+                a.lhs = opt.insert_value;
+                commit_condition_tree_edit(&mut state, &mut project, tree, true);
             }
+            return;
         }
-        DropdownTarget::ConditionOp {
-            item_idx,
-            group_atom_idx,
-        } => {
-            if let CommandFields::If { condition, .. } | CommandFields::While { condition } = draft
-                && let Some(new_op) = ConditionOp::ALL
-                    .into_iter()
-                    .find(|op| op.label() == opt.insert_value)
+        DropdownTarget::ConditionOp { path } => {
+            let Some(cond_snapshot) = state.draft.as_ref().and_then(|d| match d {
+                CommandFields::If { condition, .. } | CommandFields::While { condition } => {
+                    Some(condition.clone())
+                }
+                _ => None,
+            }) else {
+                return;
+            };
+            if let Some(new_op) = ConditionOp::ALL
+                .into_iter()
+                .find(|op| op.label() == opt.insert_value)
             {
-                let mut tree = parse_condition_tree_or_raw(condition);
-                if let Some(node) = tree.items.get_mut(item_idx) {
-                    let apply_op = |a: &mut ConditionAtom| {
-                        a.op = new_op;
-                        if new_op == ConditionOp::Truthy {
-                            a.rhs.clear();
-                        } else if a.rhs.trim().is_empty() {
-                            a.rhs = "0".to_string();
-                        }
-                    };
-                    match (node, group_atom_idx) {
-                        (ConditionNode::Atom(a), None) => apply_op(a),
-                        (ConditionNode::Group { atoms, .. }, Some(ai)) => {
-                            if let Some(a) = atoms.get_mut(ai) {
-                                apply_op(a);
-                            }
-                        }
-                        _ => {}
+                let mut tree = active_condition_tree(&state, &project, &cond_snapshot);
+                if let Some(ConditionNode::Atom(a)) = tree.node_mut(&path) {
+                    a.op = new_op;
+                    if !new_op.takes_rhs() {
+                        a.rhs.clear();
+                    } else if a.rhs.trim().is_empty() {
+                        a.rhs = if a.lhs.contains("<Bool>") {
+                            "true".to_string()
+                        } else if a.lhs.contains("<String>") {
+                            "\"\"".to_string()
+                        } else {
+                            "0".to_string()
+                        };
                     }
-                    *condition = serialize_condition_tree(&tree);
+                    commit_condition_tree_edit(&mut state, &mut project, tree, true);
                 }
             }
+            return;
+        }
+        DropdownTarget::ConditionRhs { path } => {
+            let Some(cond_snapshot) = state.draft.as_ref().and_then(|d| match d {
+                CommandFields::If { condition, .. } | CommandFields::While { condition } => {
+                    Some(condition.clone())
+                }
+                _ => None,
+            }) else {
+                return;
+            };
+            let mut tree = active_condition_tree(&state, &project, &cond_snapshot);
+            if let Some(ConditionNode::Atom(a)) = tree.node_mut(&path) {
+                a.rhs = opt.insert_value;
+                commit_condition_tree_edit(&mut state, &mut project, tree, true);
+            }
+            return;
         }
         DropdownTarget::None => return,
     }
@@ -7598,9 +7980,143 @@ fn on_play_from_selected_command(
 
 fn parse_condition_tree_or_raw(condition: &str) -> crate::model::ConditionTree {
     parse_condition_tree(condition).unwrap_or_else(|| crate::model::ConditionTree {
-        combinator: ConditionCombinator::All,
-        items: vec![ConditionNode::Raw(condition.trim().to_string())],
+        root: ConditionNode::Raw(condition.trim().to_string()),
     })
+}
+
+fn resolve_condition_tree(
+    cache: Option<&ConditionDraftCache>,
+    project: &EditorProject,
+    condition: &str,
+) -> crate::model::ConditionTree {
+    if let Some(cached) = cache
+        && cached.script == project.active_tab
+        && cached.cmd_idx == project.selected_command
+        && cached.synced_hks.trim() == condition.trim()
+    {
+        return cached.tree.clone();
+    }
+    parse_condition_tree_or_raw(condition)
+}
+
+fn active_condition_tree(
+    state: &InspectorState,
+    project: &EditorProject,
+    condition: &str,
+) -> crate::model::ConditionTree {
+    resolve_condition_tree(state.condition_draft.as_ref(), project, condition)
+}
+
+fn commit_condition_tree_edit(
+    state: &mut InspectorState,
+    project: &mut EditorProject,
+    tree: crate::model::ConditionTree,
+    rebuild_ui: bool,
+) -> String {
+    let next_cond = serialize_condition_tree(&tree);
+    let mut hks_changed = false;
+    if let Some(draft) = state.draft.as_mut()
+        && let CommandFields::If { condition, .. } | CommandFields::While { condition } = draft
+        && *condition != next_cond
+    {
+        *condition = next_cond.clone();
+        hks_changed = true;
+    }
+    state.condition_draft = Some(ConditionDraftCache {
+        script: project.active_tab.clone(),
+        cmd_idx: project.selected_command,
+        synced_hks: next_cond.clone(),
+        tree,
+    });
+    if rebuild_ui {
+        state.condition_draft_revision = state.condition_draft_revision.wrapping_add(1);
+    }
+    if hks_changed && let Some(updated) = state.draft.clone() {
+        project.apply_inspector_edit_and_save(updated);
+    }
+    next_cond
+}
+
+/// Scans project scripts for `profile.read<T>("key")` and `profile.write("key", ...)` keys
+/// so the Condition Rule Builder can suggest existing profile flags directly.
+fn collect_project_profile_keys(project: &EditorProject) -> Vec<(String, String)> {
+    let mut keys: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (path, doc) in &project.documents {
+        if project.is_ui_script(path) {
+            continue;
+        }
+        let src = doc.source.as_str();
+        let mut cursor = 0usize;
+        while let Some(rel) = src[cursor..].find("profile.") {
+            let start = cursor + rel + "profile.".len();
+            let rest = &src[start..];
+            if let Some(after_read) = rest.strip_prefix("read") {
+                let mut ty = "Bool".to_string();
+                let mut inner = after_read.trim_start();
+                if let Some(after_lt) = inner.strip_prefix('<')
+                    && let Some(gt) = after_lt.find('>')
+                {
+                    let parsed_ty = after_lt[..gt].trim();
+                    if matches!(parsed_ty, "Bool" | "Int" | "Float" | "String") {
+                        ty = parsed_ty.to_string();
+                    }
+                    inner = after_lt[gt + 1..].trim_start();
+                }
+                if let Some(after_lp) = inner.strip_prefix('(') {
+                    let after_lp = after_lp.trim_start();
+                    if let Some(after_q) = after_lp.strip_prefix('"')
+                        && let Some(end_q) = after_q.find('"')
+                    {
+                        let key = after_q[..end_q].trim();
+                        if !key.is_empty() {
+                            keys.entry(key.to_string()).or_insert(ty);
+                        }
+                    }
+                }
+            } else if let Some(after_write) = rest.strip_prefix("write") {
+                let inner = after_write.trim_start();
+                if let Some(after_lp) = inner.strip_prefix('(') {
+                    let after_lp = after_lp.trim_start();
+                    if let Some(after_q) = after_lp.strip_prefix('"')
+                        && let Some(end_q) = after_q.find('"')
+                    {
+                        let key = after_q[..end_q].trim();
+                        let val_rest = after_q[end_q + 1..]
+                            .trim_start()
+                            .strip_prefix(',')
+                            .map(str::trim_start)
+                            .unwrap_or("");
+                        let ty = if val_rest.starts_with('"') {
+                            "String"
+                        } else if val_rest.starts_with("true") || val_rest.starts_with("false") {
+                            "Bool"
+                        } else if val_rest
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_digit() || c == '-')
+                        {
+                            if val_rest
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                                .any(|c| c == '.')
+                            {
+                                "Float"
+                            } else {
+                                "Int"
+                            }
+                        } else {
+                            "Bool"
+                        };
+                        if !key.is_empty() {
+                            keys.entry(key.to_string()).or_insert_with(|| ty.to_string());
+                        }
+                    }
+                }
+            }
+            cursor = start;
+        }
+    }
+    keys.into_iter().collect()
 }
 
 fn collect_script_variables(project: &EditorProject) -> Vec<(String, String)> {
@@ -7690,6 +8206,53 @@ fn on_toggle_raw_condition_mode(
     press.propagate(false);
 }
 
+fn on_toggle_condition_popout_press(
+    mut press: On<PointerPress>,
+    mut state: ResMut<InspectorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    state.condition_popout_open = !state.condition_popout_open;
+    redraw.write(RequestRedraw);
+    press.propagate(false);
+}
+
+fn on_close_condition_popout_press(
+    mut press: On<PointerPress>,
+    mut state: ResMut<InspectorState>,
+    mut drag: ResMut<ConditionDragState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    state.condition_popout_open = false;
+    drag.active = None;
+    redraw.write(RequestRedraw);
+    press.propagate(false);
+}
+
+fn on_condition_popout_backdrop_press(
+    mut press: On<PointerPress>,
+    mut state: ResMut<InspectorState>,
+    mut drag: ResMut<ConditionDragState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    state.condition_popout_open = false;
+    drag.active = None;
+    redraw.write(RequestRedraw);
+    press.propagate(false);
+}
+
+fn swallow_popout_panel_press(mut press: On<PointerPress>) {
+    press.propagate(false);
+}
+
 fn on_condition_action_press(
     mut press: On<PointerPress>,
     q_btns: Query<&ConditionActionBtn>,
@@ -7699,100 +8262,608 @@ fn on_condition_action_press(
     if press.button != PointerButton::Primary {
         return;
     }
-    let Ok(&action) = q_btns.get(press.event_target()) else {
+    let Ok(action) = q_btns.get(press.event_target()).cloned() else {
         return;
     };
-    let Some(draft) = state.draft.as_mut() else {
+    let Some(cond_snapshot) = state.draft.as_ref().and_then(|d| match d {
+        CommandFields::If { condition, .. } | CommandFields::While { condition } => {
+            Some(condition.clone())
+        }
+        _ => None,
+    }) else {
         return;
     };
-    let cond_str = match draft {
-        CommandFields::If { condition, .. } | CommandFields::While { condition } => condition,
-        _ => return,
-    };
-    let mut tree = parse_condition_tree_or_raw(cond_str);
+    let mut tree = active_condition_tree(&state, &project, &cond_snapshot);
     match action {
-        ConditionActionBtn::ToggleRootCombinator => {
-            tree.combinator = match tree.combinator {
-                ConditionCombinator::All => ConditionCombinator::Any,
-                ConditionCombinator::Any => ConditionCombinator::All,
-            };
+        ConditionActionBtn::ToggleCombinator(path) => {
+            tree.toggle_combinator(&path);
         }
-        ConditionActionBtn::ToggleGroupCombinator(item_idx) => {
-            if let Some(ConditionNode::Group { combinator, .. }) = tree.items.get_mut(item_idx) {
-                *combinator = match *combinator {
-                    ConditionCombinator::All => ConditionCombinator::Any,
-                    ConditionCombinator::Any => ConditionCombinator::All,
-                };
-            }
+        ConditionActionBtn::ToggleNegate(path) => {
+            tree.toggle_negated(&path);
         }
-        ConditionActionBtn::ToggleNegate {
-            item_idx,
-            group_atom_idx,
+        ConditionActionBtn::AddAtom {
+            parent_path,
+            promote_combinator,
         } => {
-            if let Some(node) = tree.items.get_mut(item_idx) {
-                match (node, group_atom_idx) {
-                    (ConditionNode::Atom(a), None) => a.negated = !a.negated,
-                    (ConditionNode::Group { atoms, .. }, Some(ai)) => {
-                        if let Some(a) = atoms.get_mut(ai) {
-                            a.negated = !a.negated;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            tree.add_child(
+                &parent_path,
+                ConditionNode::Atom(ConditionAtom::default()),
+                promote_combinator,
+            );
         }
-        ConditionActionBtn::AddRootAtom => {
-            tree.items.push(ConditionNode::Atom(ConditionAtom::default()));
-        }
-        ConditionActionBtn::AddProfileFlag => {
-            tree.items.push(ConditionNode::Atom(ConditionAtom {
+        ConditionActionBtn::AddGroup {
+            parent_path,
+            combinator,
+        } => {
+            // Create a clean empty container in the Editor's in-memory draft tree.
+            // Empty containers are skipped during `.hks` serialization so the script stays
+            // valid while the user drags existing rules in or clicks `+ Rule`.
+            let group = ConditionNode::Group {
+                combinator,
                 negated: false,
-                lhs: "profile.read<Bool>(\"cleared\") ?: false".to_string(),
-                op: ConditionOp::Truthy,
-                rhs: String::new(),
-            }));
-        }
-        ConditionActionBtn::AddRootGroup => {
-            let group_comb = match tree.combinator {
-                ConditionCombinator::All => ConditionCombinator::Any,
-                ConditionCombinator::Any => ConditionCombinator::All,
+                children: Vec::new(),
             };
-            tree.items.push(ConditionNode::Group {
-                combinator: group_comb,
-                atoms: vec![ConditionAtom::default()],
-            });
+            let promote_comb = combinator.toggle();
+            tree.add_child(&parent_path, group, promote_comb);
         }
-        ConditionActionBtn::AddGroupAtom(item_idx) => {
-            if let Some(ConditionNode::Group { atoms, .. }) = tree.items.get_mut(item_idx) {
-                atoms.push(ConditionAtom::default());
-            }
+        ConditionActionBtn::RemoveNode(path) => {
+            tree.remove_node(&path);
         }
-        ConditionActionBtn::RemoveNode {
-            item_idx,
-            group_atom_idx,
-        } => match group_atom_idx {
-            None => {
-                if tree.items.len() > 1 && item_idx < tree.items.len() {
-                    tree.items.remove(item_idx);
-                }
-            }
-            Some(ai) => {
-                if let Some(ConditionNode::Group { atoms, .. }) = tree.items.get_mut(item_idx)
-                    && ai < atoms.len()
-                {
-                    atoms.remove(ai);
-                    if atoms.is_empty() && tree.items.len() > 1 {
-                        tree.items.remove(item_idx);
-                    }
-                }
-            }
-        },
     }
-    *cond_str = serialize_condition_tree(&tree);
-    if let Some(updated) = state.draft.clone() {
-        project.apply_inspector_edit_and_save(updated);
-    }
+    commit_condition_tree_edit(&mut state, &mut project, tree, true);
     press.propagate(false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_condition_popout_on_change(
+    workspace_tab: Option<Res<WorkbenchWorkspaceTab>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    dropdown: Res<InspectorDropdownState>,
+    drag: Res<ConditionDragState>,
+    project: Res<EditorProject>,
+    mut state: ResMut<InspectorState>,
+    mut q_root: Query<&mut Node, With<ConditionPopoutModalRoot>>,
+    mut q_scroll: Query<&mut ScrollPosition, With<ConditionPopoutScrollArea>>,
+    q_body: Query<Entity, With<ConditionPopoutBody>>,
+    mut redraw: MessageWriter<RequestRedraw>,
+    mut commands: Commands,
+) {
+    let in_story = workspace_tab
+        .as_deref()
+        .copied()
+        .unwrap_or(WorkbenchWorkspaceTab::Story)
+        == WorkbenchWorkspaceTab::Story;
+
+    if state.condition_popout_open
+        && keys.just_pressed(KeyCode::Escape)
+        && !dropdown.open
+        && drag.active.is_none()
+    {
+        state.condition_popout_open = false;
+        redraw.write(RequestRedraw);
+    }
+
+    let condition_opt = if in_story && state.condition_popout_open {
+        match state.draft.as_ref() {
+            Some(CommandFields::If { condition, .. } | CommandFields::While { condition }) => {
+                Some(condition.clone())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if condition_opt.is_none() && state.condition_popout_open {
+        state.condition_popout_open = false;
+    }
+
+    let Ok(mut root_node) = q_root.single_mut() else {
+        return;
+    };
+    let should_show = condition_opt.is_some();
+    let desired_display = if should_show {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    let visibility_changed = root_node.display != desired_display;
+    if visibility_changed {
+        root_node.display = desired_display;
+        redraw.write(RequestRedraw);
+    }
+
+    if !should_show {
+        if visibility_changed && let Ok(body_ent) = q_body.single() {
+            commands.entity(body_ent).despawn_children();
+        }
+        return;
+    }
+
+    let needs_rebuild = visibility_changed
+        || state.last_popout_revision != project.revision
+        || state.last_popout_raw_mode != state.raw_condition_mode
+        || state.last_popout_selected_cmd != project.selected_command
+        || state.last_popout_draft_revision != state.condition_draft_revision;
+    if !needs_rebuild {
+        return;
+    }
+
+    if visibility_changed && let Ok(mut scroll_pos) = q_scroll.single_mut() {
+        scroll_pos.y = 0.0;
+    }
+
+    state.last_popout_revision = project.revision;
+    state.last_popout_raw_mode = state.raw_condition_mode;
+    state.last_popout_selected_cmd = project.selected_command;
+    state.last_popout_draft_revision = state.condition_draft_revision;
+    redraw.write(RequestRedraw);
+
+    let Ok(body_ent) = q_body.single() else {
+        return;
+    };
+    commands.entity(body_ent).despawn_children();
+    if let Some(condition) = condition_opt {
+        let cond_tree = active_condition_tree(&state, &project, &condition);
+        spawn_condition_editor_into(
+            &mut commands,
+            body_ent,
+            &condition,
+            &cond_tree,
+            state.raw_condition_mode,
+            true,
+        );
+        state.pending_text_seed = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn handle_condition_popout_scroll(
+    hover_map: Res<HoverMap>,
+    state: Res<InspectorState>,
+    dropdown: Res<InspectorDropdownState>,
+    mut wheel: MessageReader<MouseWheel>,
+    parents: Query<&ChildOf>,
+    q_dropdown_root: Query<Entity, With<InspectorDropdownRoot>>,
+    mut q_scroll: Query<
+        (Entity, &ComputedNode, &mut ScrollPosition),
+        (
+            With<ConditionPopoutScrollArea>,
+            Without<ConditionPopoutBody>,
+        ),
+    >,
+    q_body: Query<
+        &ComputedNode,
+        (
+            With<ConditionPopoutBody>,
+            Without<ConditionPopoutScrollArea>,
+        ),
+    >,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if !state.condition_popout_open {
+        return;
+    }
+    let mut delta_y = 0.0f32;
+    for ev in wheel.read() {
+        delta_y += match ev.unit {
+            MouseScrollUnit::Line => ev.y * 28.0,
+            MouseScrollUnit::Pixel => ev.y,
+        };
+    }
+    if delta_y.abs() < f32::EPSILON {
+        return;
+    }
+    if dropdown.open
+        && let Ok(dd_root) = q_dropdown_root.single()
+        && hover_map.values().any(|map| {
+            map.keys()
+                .any(|&ent| ent == dd_root || parents.iter_ancestors(ent).any(|a| a == dd_root))
+        })
+    {
+        return;
+    }
+    let Ok((scroll_ent, scroll_comp, mut scroll_pos)) = q_scroll.single_mut() else {
+        return;
+    };
+    let hovered = hover_map.values().any(|map| {
+        map.keys()
+            .any(|&ent| ent == scroll_ent || parents.iter_ancestors(ent).any(|a| a == scroll_ent))
+    });
+    if hovered {
+        let viewport_h = (scroll_comp.size().y * scroll_comp.inverse_scale_factor() - 24.0).max(1.0);
+        let content_h = q_body
+            .single()
+            .ok()
+            .map(|b| b.size().y * b.inverse_scale_factor())
+            .unwrap_or(0.0);
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        let next_y = (scroll_pos.y - delta_y).clamp(0.0, max_scroll);
+        if (next_y - scroll_pos.y).abs() > 0.01 {
+            scroll_pos.y = next_y;
+            redraw.write(RequestRedraw);
+        }
+    }
+}
+
+fn on_condition_drag_handle_press(
+    mut press: On<PointerPress>,
+    q_handles: Query<&ConditionDragHandle>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut drag: ResMut<ConditionDragState>,
+    mut dropdown: ResMut<InspectorDropdownState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(handle) = q_handles.get(press.event_target()) else {
+        return;
+    };
+    if handle.path.is_empty() {
+        return;
+    }
+    let press_pos = windows
+        .single()
+        .ok()
+        .and_then(Window::cursor_position)
+        .unwrap_or(Vec2::ZERO);
+    if dropdown.open {
+        dropdown.open = false;
+        dropdown.revision = dropdown.revision.wrapping_add(1);
+    }
+    drag.active = Some(ActiveConditionDrag {
+        src_path: handle.path.clone(),
+        label: handle.label.clone(),
+        is_group: handle.is_group,
+        in_popout: handle.in_popout,
+        press_pos,
+        dragging: false,
+        drop_target: None,
+    });
+    redraw.write(RequestRedraw);
+    press.propagate(false);
+}
+
+/// Computes the best drop target for a dragged condition node given all visible drop nodes' screen rects.
+fn compute_condition_drop_target(
+    cursor: Vec2,
+    src_path: &[usize],
+    nodes: &[(Vec<usize>, bool, Rect)],
+) -> Option<(ConditionDropKind, Rect)> {
+    // Filter out self and descendants of src_path so cycles are impossible.
+    let valid: Vec<&(Vec<usize>, bool, Rect)> = nodes
+        .iter()
+        .filter(|(path, _, _)| path.as_slice() != src_path && !path.starts_with(src_path))
+        .collect();
+
+    // 1. Find the deepest node whose rect contains cursor (with slight horizontal forgiveness).
+    let mut best_hit: Option<&(Vec<usize>, bool, Rect)> = None;
+    for candidate in &valid {
+        let (_, _, rect) = *candidate;
+        if cursor.x >= rect.min.x - 16.0
+            && cursor.x <= rect.max.x + 16.0
+            && cursor.y >= rect.min.y - 3.0
+            && cursor.y <= rect.max.y + 3.0
+        {
+            match best_hit {
+                None => best_hit = Some(*candidate),
+                Some(prev) if candidate.0.len() >= prev.0.len() => best_hit = Some(*candidate),
+                _ => {}
+            }
+        }
+    }
+
+    if let Some((path, is_group, rect)) = best_hit {
+        if !*is_group && !path.is_empty() {
+            let parent_path = path[..path.len() - 1].to_vec();
+            let idx = *path.last().unwrap();
+            if cursor.y < rect.center().y {
+                return Some((
+                    ConditionDropKind::BeforeSibling {
+                        parent_path,
+                        index: idx,
+                    },
+                    *rect,
+                ));
+            } else {
+                return Some((
+                    ConditionDropKind::AfterSibling {
+                        parent_path,
+                        index: idx + 1,
+                    },
+                    *rect,
+                ));
+            }
+        }
+        if *is_group {
+            if !path.is_empty() {
+                let edge_zone = (rect.height() * 0.22).clamp(10.0, 16.0);
+                let parent_path = path[..path.len() - 1].to_vec();
+                let idx = *path.last().unwrap();
+                if cursor.y < rect.min.y + edge_zone {
+                    return Some((
+                        ConditionDropKind::BeforeSibling {
+                            parent_path,
+                            index: idx,
+                        },
+                        *rect,
+                    ));
+                }
+                if cursor.y > rect.max.y - edge_zone {
+                    return Some((
+                        ConditionDropKind::AfterSibling {
+                            parent_path,
+                            index: idx + 1,
+                        },
+                        *rect,
+                    ));
+                }
+            }
+            return Some((
+                ConditionDropKind::IntoGroup {
+                    group_path: path.clone(),
+                },
+                *rect,
+            ));
+        }
+    }
+
+    // 2. Fallback: nearest non-root child node within 26px vertically.
+    let mut nearest: Option<(&Vec<usize>, Rect, f32)> = None;
+    for (path, _, rect) in &valid {
+        if path.is_empty() {
+            continue;
+        }
+        if cursor.x < rect.min.x - 36.0 || cursor.x > rect.max.x + 36.0 {
+            continue;
+        }
+        let dy = if cursor.y < rect.min.y {
+            rect.min.y - cursor.y
+        } else if cursor.y > rect.max.y {
+            cursor.y - rect.max.y
+        } else {
+            0.0
+        };
+        if dy <= 26.0 && nearest.as_ref().is_none_or(|n| dy < n.2) {
+            nearest = Some((path, *rect, dy));
+        }
+    }
+    if let Some((path, rect, _)) = nearest {
+        let parent_path = path[..path.len() - 1].to_vec();
+        let idx = *path.last().unwrap();
+        if cursor.y < rect.center().y {
+            return Some((
+                ConditionDropKind::BeforeSibling {
+                    parent_path,
+                    index: idx,
+                },
+                rect,
+            ));
+        } else {
+            return Some((
+                ConditionDropKind::AfterSibling {
+                    parent_path,
+                    index: idx + 1,
+                },
+                rect,
+            ));
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn update_condition_drag(
+    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    q_drop_nodes: Query<(&ConditionDropNode, &ComputedNode, &UiGlobalTransform)>,
+    mut q_ghost: Query<
+        &mut Node,
+        (
+            With<ConditionDragGhost>,
+            Without<ConditionDropLine>,
+            Without<ConditionDropGroupHighlight>,
+        ),
+    >,
+    mut q_ghost_text: Query<&mut Text, With<ConditionDragGhostText>>,
+    mut q_line: Query<
+        &mut Node,
+        (
+            With<ConditionDropLine>,
+            Without<ConditionDragGhost>,
+            Without<ConditionDropGroupHighlight>,
+        ),
+    >,
+    mut q_group_hl: Query<
+        &mut Node,
+        (
+            With<ConditionDropGroupHighlight>,
+            Without<ConditionDragGhost>,
+            Without<ConditionDropLine>,
+        ),
+    >,
+    mut drag: ResMut<ConditionDragState>,
+    mut state: ResMut<InspectorState>,
+    mut project: ResMut<EditorProject>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    let hide_overlays = |q_ghost: &mut Query<
+        &mut Node,
+        (
+            With<ConditionDragGhost>,
+            Without<ConditionDropLine>,
+            Without<ConditionDropGroupHighlight>,
+        ),
+    >,
+                         q_line: &mut Query<
+        &mut Node,
+        (
+            With<ConditionDropLine>,
+            Without<ConditionDragGhost>,
+            Without<ConditionDropGroupHighlight>,
+        ),
+    >,
+                         q_group_hl: &mut Query<
+        &mut Node,
+        (
+            With<ConditionDropGroupHighlight>,
+            Without<ConditionDragGhost>,
+            Without<ConditionDropLine>,
+        ),
+    >| {
+        if let Ok(mut n) = q_ghost.single_mut() {
+            n.display = Display::None;
+        }
+        if let Ok(mut n) = q_line.single_mut() {
+            n.display = Display::None;
+        }
+        if let Ok(mut n) = q_group_hl.single_mut() {
+            n.display = Display::None;
+        }
+    };
+
+    if drag.active.is_none() {
+        return;
+    }
+
+    if keys.just_pressed(KeyCode::Escape) {
+        drag.active = None;
+        hide_overlays(&mut q_ghost, &mut q_line, &mut q_group_hl);
+        redraw.write(RequestRedraw);
+        return;
+    }
+
+    let cursor = windows
+        .single()
+        .ok()
+        .and_then(Window::cursor_position);
+
+    if mouse.just_released(MouseButton::Left) || !mouse.pressed(MouseButton::Left) {
+        let finished = drag.active.take();
+        hide_overlays(&mut q_ghost, &mut q_line, &mut q_group_hl);
+        if let Some(active) = finished
+            && active.dragging
+            && let Some((drop_kind, _)) = active.drop_target
+            && let Some(cond_snapshot) = state.draft.as_ref().and_then(|d| match d {
+                CommandFields::If { condition, .. } | CommandFields::While { condition } => {
+                    Some(condition.clone())
+                }
+                _ => None,
+            })
+        {
+            let mut tree = active_condition_tree(&state, &project, &cond_snapshot);
+            let moved = match drop_kind {
+                ConditionDropKind::BeforeSibling { parent_path, index }
+                | ConditionDropKind::AfterSibling { parent_path, index } => {
+                    tree.move_node(&active.src_path, &parent_path, Some(index))
+                }
+                ConditionDropKind::IntoGroup { group_path } => {
+                    tree.move_node(&active.src_path, &group_path, None)
+                }
+            };
+            if moved {
+                commit_condition_tree_edit(&mut state, &mut project, tree, true);
+            }
+        }
+        redraw.write(RequestRedraw);
+        return;
+    }
+
+    let Some(cursor) = cursor else {
+        return;
+    };
+    let Some(active) = drag.active.as_mut() else {
+        return;
+    };
+
+    if !active.dragging {
+        if cursor.distance(active.press_pos) < 5.0 {
+            return;
+        }
+        active.dragging = true;
+    }
+
+    // Collect logical screen rects of all eligible drop nodes in the same view (Inspector or Popout).
+    let mut candidates: Vec<(Vec<usize>, bool, Rect)> = Vec::new();
+    for (node_meta, comp, tf) in &q_drop_nodes {
+        if node_meta.in_popout != active.in_popout {
+            continue;
+        }
+        let inv = comp.inverse_scale_factor();
+        let sz = comp.size() * inv;
+        if sz.x <= 1.0 || sz.y <= 1.0 {
+            continue;
+        }
+        let center = tf.translation * inv;
+        let rect = Rect::from_center_size(center, sz);
+        candidates.push((node_meta.path.clone(), node_meta.is_group, rect));
+    }
+
+    active.drop_target = compute_condition_drop_target(cursor, &active.src_path, &candidates);
+
+    // Position drag ghost near cursor.
+    if let Ok(mut ghost_node) = q_ghost.single_mut() {
+        ghost_node.display = Display::Flex;
+        ghost_node.left = px(cursor.x + 12.0);
+        ghost_node.top = px(cursor.y - 12.0);
+    }
+    if let Ok(mut ghost_text) = q_ghost_text.single_mut() {
+        let prefix = if active.is_group { "[Group] " } else { "" };
+        let desired = format!("{prefix}{}", active.label);
+        if ghost_text.0 != desired {
+            ghost_text.0 = desired;
+        }
+    }
+
+    // Position drop line or group highlight box.
+    match &active.drop_target {
+        Some((ConditionDropKind::BeforeSibling { .. }, rect)) => {
+            if let Ok(mut line) = q_line.single_mut() {
+                line.display = Display::Flex;
+                line.left = px(rect.min.x);
+                line.top = px(rect.min.y - 1.5);
+                line.width = px(rect.width().max(24.0));
+            }
+            if let Ok(mut hl) = q_group_hl.single_mut() {
+                hl.display = Display::None;
+            }
+        }
+        Some((ConditionDropKind::AfterSibling { .. }, rect)) => {
+            if let Ok(mut line) = q_line.single_mut() {
+                line.display = Display::Flex;
+                line.left = px(rect.min.x);
+                line.top = px(rect.max.y - 1.0);
+                line.width = px(rect.width().max(24.0));
+            }
+            if let Ok(mut hl) = q_group_hl.single_mut() {
+                hl.display = Display::None;
+            }
+        }
+        Some((ConditionDropKind::IntoGroup { .. }, rect)) => {
+            if let Ok(mut line) = q_line.single_mut() {
+                line.display = Display::None;
+            }
+            if let Ok(mut hl) = q_group_hl.single_mut() {
+                hl.display = Display::Flex;
+                hl.left = px(rect.min.x);
+                hl.top = px(rect.min.y);
+                hl.width = px(rect.width().max(24.0));
+                hl.height = px(rect.height().max(20.0));
+            }
+        }
+        None => {
+            if let Ok(mut line) = q_line.single_mut() {
+                line.display = Display::None;
+            }
+            if let Ok(mut hl) = q_group_hl.single_mut() {
+                hl.display = Display::None;
+            }
+        }
+    }
+    redraw.write(RequestRedraw);
 }
 
 fn on_action_arg_source_mode_press(
@@ -7950,30 +9021,68 @@ fn on_fluent_duration_unit_toggle(
     press.propagate(false);
 }
 
-fn spawn_condition_editor(
+fn combinator_accent(combinator: ConditionCombinator) -> Color {
+    match combinator {
+        ConditionCombinator::All => Color::srgb(0.32, 0.58, 0.96),
+        ConditionCombinator::Any => Color::srgb(0.68, 0.45, 0.96),
+    }
+}
+
+fn condition_node_drag_label(node: &ConditionNode) -> String {
+    let raw = match node {
+        ConditionNode::Atom(a) => {
+            let neg = if a.negated { "!" } else { "" };
+            if a.op.takes_rhs() {
+                format!("{neg}{} {} {}", a.lhs.trim(), a.op.label(), a.rhs.trim())
+            } else {
+                format!("{neg}{} {}", a.lhs.trim(), a.op.label())
+            }
+        }
+        ConditionNode::Group {
+            combinator,
+            negated,
+            children,
+        } => {
+            let neg = if *negated { "NOT " } else { "" };
+            format!("{neg}{} ({} rules)", combinator.short_label(), children.len())
+        }
+        ConditionNode::Raw(expr) => expr.trim().to_string(),
+    };
+    if raw.chars().count() > 36 {
+        let cut: String = raw.chars().take(35).collect();
+        format!("{cut}…")
+    } else {
+        raw
+    }
+}
+
+fn spawn_condition_editor_into(
     commands: &mut Commands,
     parent: Entity,
     condition: &str,
+    tree: &crate::model::ConditionTree,
     raw_mode: bool,
+    wide_layout: bool,
 ) {
-    let tree = parse_condition_tree_or_raw(condition);
+    let serialized_preview = serialize_condition_tree(tree);
+
     let card = commands
         .spawn_scene(bsn! {
             Node {
                 width: percent(100),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
-                row_gap: px(6),
-                padding: UiRect::all(px(7)),
+                row_gap: px(7),
+                padding: UiRect::all(px(if wide_layout { 10 } else { 7 })),
                 border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(5)),
+                border_radius: BorderRadius::all(px(6)),
             }
             BackgroundColor({colors::GRAPH_BG})
             BorderColor::all(colors::PANEL_BORDER)
         })
         .id();
 
-    // Header row: Condition label + All/Any toggle + fx raw-code toggle
+    // Header row: Condition label + Pop-out button (sidebar only) + fx raw-code toggle
     let header = commands
         .spawn_scene(bsn! {
             Node {
@@ -8006,30 +9115,29 @@ fn spawn_condition_editor(
         })
         .id();
 
-    if !raw_mode && tree.items.len() > 1 {
-        let comb_label = tree.combinator.label().to_string();
-        let comb_btn = commands
+    if !wide_layout {
+        let popout_btn = commands
             .spawn_scene(bsn! {
                 Node {
-                    padding: UiRect::axes(px(6), px(2)),
+                    padding: UiRect::axes(px(5), px(2)),
                     border: UiRect::all(px(1)),
                     border_radius: BorderRadius::all(px(3)),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
                 }
-                BackgroundColor({colors::TAB_ACTIVE_BG})
-                BorderColor::all(colors::TAB_ACTIVE_BORDER)
-                ConditionActionBtn::ToggleRootCombinator
-                Tooltip("Toggle AND / OR")
+                BackgroundColor({colors::GRAPH_PORT_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                ToggleConditionPopoutBtn
+                Tooltip("Open Wide Condition Builder")
                 EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_condition_action_press)
+                on(on_toggle_condition_popout_press)
                 Children [
-                    Text({comb_label})
-                    TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(10.0) }
-                    TextColor({colors::TEXT_PRIMARY})
+                    @{icons::icon(Icon::Maximize2, 10.5, colors::TEXT_MUTED)}
                     Pickable::IGNORE
                 ]
             })
             .id();
-        commands.entity(right_controls).add_child(comb_btn);
+        commands.entity(right_controls).add_child(popout_btn);
     }
 
     let fx_btn = commands
@@ -8063,232 +9171,664 @@ fn spawn_condition_editor(
         return;
     }
 
-    let can_delete_root = tree.items.len() > 1;
-    for (item_idx, node) in tree.items.iter().enumerate() {
-        match node {
-            ConditionNode::Atom(atom) => {
-                spawn_condition_atom_row(commands, card, atom, item_idx, None, can_delete_root);
-            }
-            ConditionNode::Group { combinator, atoms } => {
-                let group_box = commands
-                    .spawn_scene(bsn! {
-                        Node {
-                            width: percent(100),
-                            display: Display::Flex,
-                            flex_direction: FlexDirection::Column,
-                            row_gap: px(4),
-                            padding: UiRect::all(px(6)),
-                            border: UiRect {
-                                left: px(2.0),
-                                right: px(1.0),
-                                top: px(1.0),
-                                bottom: px(1.0),
-                            },
-                            border_radius: BorderRadius::all(px(4)),
-                        }
-                        BackgroundColor({colors::GRAPH_PORT_BG.with_alpha(0.5)})
-                        BorderColor::all(colors::CMD_SEQUENCE.with_alpha(0.6))
-                    })
-                    .id();
-                let g_head = commands
-                    .spawn_scene(bsn! {
-                        Node {
-                            width: percent(100),
-                            display: Display::Flex,
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            justify_content: JustifyContent::SpaceBetween,
-                        }
-                        Children [
-                            Node {
-                                padding: UiRect::axes(px(5), px(1)),
-                                border: UiRect::all(px(1)),
-                                border_radius: BorderRadius::all(px(3)),
-                            }
-                            BackgroundColor({colors::TAB_ACTIVE_BG})
-                            BorderColor::all(colors::TAB_ACTIVE_BORDER)
-                            ConditionActionBtn::ToggleGroupCombinator(item_idx)
-                            EntityCursor::System(SystemCursorIcon::Pointer)
-                            on(on_condition_action_press)
-                            Children [
-                                Text({format!("Group: {}", combinator.label())})
-                                TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(9.5) }
-                                TextColor({colors::TEXT_PRIMARY})
-                                Pickable::IGNORE
-                            ]
-                            --
-                            Node {
-                                padding: UiRect::axes(px(5), px(1)),
-                                border: UiRect::all(px(1)),
-                                border_radius: BorderRadius::all(px(3)),
-                            }
-                            BackgroundColor({colors::GRAPH_PORT_BG})
-                            BorderColor::all(colors::PANEL_BORDER)
-                            ConditionActionBtn::AddGroupAtom(item_idx)
-                            EntityCursor::System(SystemCursorIcon::Pointer)
-                            on(on_condition_action_press)
-                            Children [
-                                Text("+ Rule")
-                                TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(9.5) }
-                                TextColor({colors::TEXT_PRIMARY})
-                                Pickable::IGNORE
-                            ]
-                        ]
-                    })
-                    .id();
-                commands.entity(group_box).add_child(g_head);
-                for (ai, atom) in atoms.iter().enumerate() {
-                    spawn_condition_atom_row(
-                        commands,
-                        group_box,
-                        atom,
-                        item_idx,
-                        Some(ai),
-                        atoms.len() > 1 || can_delete_root,
-                    );
-                }
-                commands.entity(card).add_child(group_box);
-            }
-            ConditionNode::Raw(raw_expr) => {
-                let raw_input = commands
-                    .spawn_scene(bsn! {
-                        @FeathersTextInput
-                        ConditionTextBinding { item_idx: {item_idx}, group_atom_idx: None, is_rhs: false }
-                        InitialFieldValue({raw_expr.clone()})
-                        InheritableFont { font: fonts::MONO, font_size: size::COMPACT_FONT }
-                        AutocompleteContext::HksCode
-                        on(on_field_text_changed)
-                    })
-                    .id();
-                let raw_box = commands
-                    .spawn_scene(bsn! {
-                        @FeathersTextInputContainer
-                        Node {
-                            flex_grow: 1.0,
-                            min_width: px(0),
-                            min_height: px(24),
-                            border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(4)),
-                        }
-                        BorderColor::all(colors::FIELD_ASSIGNED_BORDER)
-                    })
-                    .id();
-                commands.entity(raw_box).add_child(raw_input);
+    // Recursive condition tree root
+    spawn_condition_node(commands, card, &tree.root, &[], wide_layout, 0);
 
-                let row = commands
-                    .spawn_scene(bsn! {
-                        Node {
-                            width: percent(100),
-                            display: Display::Flex,
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            column_gap: px(4),
-                        }
-                        Children [
-                            Text("fx")
-                            TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(10.0) }
-                            TextColor({colors::PAUSE_AMBER})
-                        ]
-                    })
-                    .id();
-                commands.entity(row).add_child(raw_box);
-                if can_delete_root {
-                    let del_btn = commands
-                        .spawn_scene(bsn! {
-                            Node { padding: UiRect::axes(px(4), px(2)) }
-                            ConditionActionBtn::RemoveNode { item_idx: {item_idx}, group_atom_idx: None }
-                            EntityCursor::System(SystemCursorIcon::Pointer)
-                            on(on_condition_action_press)
-                            Children [
-                                @{icons::icon(Icon::X, 11.0, colors::TEXT_MUTED)}
-                                Pickable::IGNORE
-                            ]
-                        })
-                        .id();
-                    commands.entity(row).add_child(del_btn);
+    // Quick-add footer when root is a single unwrapped rule (Group containers already have + Rule / + Group in their header)
+    if !tree.root.is_group() {
+        let footer = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    align_items: AlignItems::Center,
+                    column_gap: px(5),
+                    row_gap: px(4),
+                    margin: UiRect::top(px(1)),
                 }
-                commands.entity(card).add_child(row);
-            }
-        }
+            })
+            .id();
+
+        let and_accent = combinator_accent(ConditionCombinator::All);
+        let or_accent = combinator_accent(ConditionCombinator::Any);
+
+        let add_and_btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(7), px(3)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({and_accent.with_alpha(0.14)})
+                BorderColor::all(and_accent.with_alpha(0.5))
+                ConditionActionBtn::AddAtom {
+                    parent_path: {Vec::new()},
+                    promote_combinator: {ConditionCombinator::All},
+                }
+                Tooltip("Combine with another rule using AND")
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_condition_action_press)
+                Children [
+                    Text("+ AND")
+                    TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(10.0) }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(footer).add_child(add_and_btn);
+
+        let add_or_btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(7), px(3)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({or_accent.with_alpha(0.14)})
+                BorderColor::all(or_accent.with_alpha(0.5))
+                ConditionActionBtn::AddAtom {
+                    parent_path: {Vec::new()},
+                    promote_combinator: {ConditionCombinator::Any},
+                }
+                Tooltip("Combine with another rule using OR")
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_condition_action_press)
+                Children [
+                    Text("+ OR")
+                    TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(10.0) }
+                    TextColor({colors::TEXT_PRIMARY})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(footer).add_child(add_or_btn);
+
+        let add_group_btn = commands
+            .spawn_scene(bsn! {
+                Node {
+                    padding: UiRect::axes(px(7), px(3)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(4)),
+                }
+                BackgroundColor({colors::GRAPH_PORT_BG})
+                BorderColor::all(colors::PANEL_BORDER)
+                ConditionActionBtn::AddGroup {
+                    parent_path: {Vec::new()},
+                    combinator: {ConditionCombinator::Any},
+                }
+                Tooltip("Add a nested OR group")
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_condition_action_press)
+                Children [
+                    Text("+ Group")
+                    TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.0) }
+                    TextColor({colors::TEXT_MUTED})
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(footer).add_child(add_group_btn);
+        commands.entity(card).add_child(footer);
     }
 
-    // Footer buttons: + Condition | + Group
-    let footer = commands
+    // Live monospace .hks expression preview strip
+    let preview_bar = commands
         .spawn_scene(bsn! {
             Node {
                 width: percent(100),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
+                align_items: AlignItems::FlexStart,
                 column_gap: px(6),
-                margin: UiRect::top(px(2)),
+                padding: UiRect::axes(px(7), px(4)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
             }
+            BackgroundColor({Color::srgb(0.08, 0.09, 0.11)})
+            BorderColor::all(colors::PANEL_BORDER.with_alpha(0.55))
             Children [
-                Node {
-                    padding: UiRect::axes(px(7), px(3)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
+                Text("hks")
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::MONO),
+                    font_size: FontSize::Px(9.5),
                 }
-                BackgroundColor({colors::GRAPH_PORT_BG})
-                BorderColor::all(colors::PANEL_BORDER)
-                ConditionActionBtn::AddRootAtom
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_condition_action_press)
-                Children [
-                    Text("+ Condition")
-                    TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.5) }
-                    TextColor({colors::TEXT_PRIMARY})
-                    Pickable::IGNORE
-                ]
+                TextColor({colors::TEXT_MUTED})
                 --
                 Node {
-                    padding: UiRect::axes(px(7), px(3)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
+                    flex_grow: 1.0,
+                    min_width: px(0),
                 }
-                BackgroundColor({colors::GRAPH_PORT_BG})
-                BorderColor::all(colors::PANEL_BORDER)
-                ConditionActionBtn::AddProfileFlag
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_condition_action_press)
                 Children [
-                    Text("+ Profile Flag")
-                    TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.5) }
-                    TextColor({colors::TEXT_PRIMARY})
-                    Pickable::IGNORE
-                ]
-                --
-                Node {
-                    padding: UiRect::axes(px(7), px(3)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BackgroundColor({colors::GRAPH_PORT_BG})
-                BorderColor::all(colors::PANEL_BORDER)
-                ConditionActionBtn::AddRootGroup
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_condition_action_press)
-                Children [
-                    Text("+ Group")
-                    TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(10.5) }
-                    TextColor({colors::TEXT_MUTED})
-                    Pickable::IGNORE
+                    Text({serialized_preview})
+                    ConditionLivePreviewText
+                    TextFont {
+                        font: FontSourceTemplate::Handle(fonts::MONO),
+                        font_size: FontSize::Px(10.0),
+                    }
+                    TextColor({colors::TEXT_PRIMARY.with_alpha(0.88)})
                 ]
             ]
         })
         .id();
-    commands.entity(card).add_child(footer);
+    commands.entity(card).add_child(preview_bar);
+
     commands.entity(parent).add_child(card);
 }
 
-fn spawn_condition_atom_row(
+fn spawn_condition_node(
+    commands: &mut Commands,
+    parent: Entity,
+    node: &ConditionNode,
+    path: &[usize],
+    wide_layout: bool,
+    depth: usize,
+) {
+    match node {
+        ConditionNode::Group {
+            combinator,
+            negated,
+            children,
+        } => {
+            let accent = combinator_accent(*combinator);
+            let can_drag_or_delete = !path.is_empty();
+            let drag_label = condition_node_drag_label(node);
+
+            let group_box = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(5),
+                        padding: UiRect {
+                            left: px(7),
+                            right: px(6),
+                            top: px(6),
+                            bottom: px(6),
+                        },
+                        border: UiRect {
+                            left: px(2.5),
+                            right: px(1.0),
+                            top: px(1.0),
+                            bottom: px(1.0),
+                        },
+                        border_radius: BorderRadius::all(px(5)),
+                    }
+                    BackgroundColor({accent.with_alpha(if depth % 2 == 0 { 0.055 } else { 0.085 })})
+                    ConditionDropNode {
+                        path: {path.to_vec()},
+                        is_group: true,
+                        in_popout: {wide_layout},
+                    }
+                })
+                .insert(BorderColor {
+                    left: accent.with_alpha(0.9),
+                    top: colors::PANEL_BORDER.with_alpha(0.75),
+                    right: colors::PANEL_BORDER.with_alpha(0.75),
+                    bottom: colors::PANEL_BORDER.with_alpha(0.75),
+                })
+                .id();
+
+            // Group header bar
+            let header = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::SpaceBetween,
+                        column_gap: px(4),
+                    }
+                })
+                .id();
+
+            let left_grp = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                    }
+                })
+                .id();
+
+            if can_drag_or_delete {
+                let grip = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: px(14),
+                            height: px(20),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                        }
+                        ConditionDragHandle {
+                            path: {path.to_vec()},
+                            label: {drag_label},
+                            is_group: true,
+                            in_popout: {wide_layout},
+                        }
+                        Tooltip("Drag group to reorder or reparent")
+                        EntityCursor::System(SystemCursorIcon::Grab)
+                        on(on_condition_drag_handle_press)
+                        Children [
+                            @{icons::icon(Icon::GripVertical, 11.0, colors::TEXT_MUTED)}
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(left_grp).add_child(grip);
+            }
+
+            // Combinator toggle pill: [AND ▾] / [OR ▾]
+            let comb_btn = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(6), px(2)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(3),
+                    }
+                    BackgroundColor({accent.with_alpha(0.22)})
+                    BorderColor::all(accent.with_alpha(0.75))
+                    ConditionActionBtn::ToggleCombinator({path.to_vec()})
+                    Tooltip("Click to toggle AND / OR container")
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_condition_action_press)
+                    Children [
+                        Text({combinator.short_label().to_string()})
+                        TextFont { font: FontSourceTemplate::Handle(fonts::BOLD), font_size: FontSize::Px(10.0) }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                        --
+                        @{icons::icon(Icon::ChevronDown, 9.5, colors::TEXT_PRIMARY.with_alpha(0.8))}
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(left_grp).add_child(comb_btn);
+
+            // Container NOT toggle pill
+            let neg_active = *negated;
+            let not_btn = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(5), px(2)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    BackgroundColor({if neg_active { colors::PAUSE_AMBER.with_alpha(0.24) } else { Color::NONE }})
+                    BorderColor::all(if neg_active { colors::PAUSE_AMBER } else { colors::PANEL_BORDER })
+                    ConditionActionBtn::ToggleNegate({path.to_vec()})
+                    Tooltip("Negate this entire container: !( ... )")
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_condition_action_press)
+                    Children [
+                        Text("NOT")
+                        TextFont { font: FontSourceTemplate::Handle(fonts::BOLD), font_size: FontSize::Px(9.5) }
+                        TextColor({if neg_active { colors::PAUSE_AMBER } else { colors::TEXT_MUTED }})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(left_grp).add_child(not_btn);
+            commands.entity(header).add_child(left_grp);
+
+            // Right actions: [+ Rule] [+ Group] [×]
+            let right_grp = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(3),
+                    }
+                })
+                .id();
+
+            let add_rule_btn = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(5), px(2)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    BackgroundColor({colors::GRAPH_PORT_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    ConditionActionBtn::AddAtom {
+                        parent_path: {path.to_vec()},
+                        promote_combinator: {*combinator},
+                    }
+                    Tooltip("Add rule inside this container")
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_condition_action_press)
+                    Children [
+                        Text("+ Rule")
+                        TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(9.5) }
+                        TextColor({colors::TEXT_PRIMARY})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(right_grp).add_child(add_rule_btn);
+
+            let add_subgroup_btn = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        padding: UiRect::axes(px(5), px(2)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(3)),
+                    }
+                    BackgroundColor({colors::GRAPH_PORT_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    ConditionActionBtn::AddGroup {
+                        parent_path: {path.to_vec()},
+                        combinator: {combinator.toggle()},
+                    }
+                    Tooltip("Add nested container")
+                    EntityCursor::System(SystemCursorIcon::Pointer)
+                    on(on_condition_action_press)
+                    Children [
+                        Text("+ Group")
+                        TextFont { font: FontSourceTemplate::Handle(fonts::REGULAR), font_size: FontSize::Px(9.5) }
+                        TextColor({colors::TEXT_MUTED})
+                        Pickable::IGNORE
+                    ]
+                })
+                .id();
+            commands.entity(right_grp).add_child(add_subgroup_btn);
+
+            if can_drag_or_delete {
+                let del_btn = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            padding: UiRect::axes(px(3), px(2)),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                        }
+                        ConditionActionBtn::RemoveNode({path.to_vec()})
+                        Tooltip("Remove group")
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_condition_action_press)
+                        Children [
+                            @{icons::icon(Icon::X, 11.0, colors::TEXT_MUTED)}
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(right_grp).add_child(del_btn);
+            }
+
+            commands.entity(header).add_child(right_grp);
+            commands.entity(group_box).add_child(header);
+
+            // Children column
+            let children_col = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(5),
+                        padding: UiRect::left(px(2)),
+                    }
+                })
+                .id();
+
+            if children.is_empty() {
+                let empty_hint = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: percent(100),
+                            padding: UiRect::axes(px(8), px(7)),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(4)),
+                        }
+                        BackgroundColor({colors::GRAPH_BG.with_alpha(0.45)})
+                        BorderColor::all(accent.with_alpha(0.32))
+                        Pickable::IGNORE
+                        Children [
+                            Text("Drop rules here or click + Rule")
+                            TextFont {
+                                font: FontSourceTemplate::Handle(fonts::REGULAR),
+                                font_size: FontSize::Px(10.0),
+                            }
+                            TextColor({colors::TEXT_MUTED})
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(children_col).add_child(empty_hint);
+            } else {
+                for (idx, child) in children.iter().enumerate() {
+                    let mut child_path = path.to_vec();
+                    child_path.push(idx);
+                    spawn_condition_node(
+                        commands,
+                        children_col,
+                        child,
+                        &child_path,
+                        wide_layout,
+                        depth + 1,
+                    );
+                }
+            }
+            commands.entity(group_box).add_child(children_col);
+            commands.entity(parent).add_child(group_box);
+        }
+        ConditionNode::Atom(atom) => {
+            spawn_condition_atom_card(commands, parent, atom, path, wide_layout);
+        }
+        ConditionNode::Raw(raw_expr) => {
+            let can_drag_or_delete = !path.is_empty();
+            let drag_label = condition_node_drag_label(node);
+
+            let row = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        width: percent(100),
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(4),
+                        padding: UiRect::all(px(5)),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BackgroundColor({colors::PANEL_BG.with_alpha(0.85)})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    ConditionDropNode {
+                        path: {path.to_vec()},
+                        is_group: false,
+                        in_popout: {wide_layout},
+                    }
+                })
+                .id();
+
+            if can_drag_or_delete {
+                let grip = commands
+                    .spawn_scene(bsn! {
+                        Node {
+                            width: px(14),
+                            height: px(22),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                        }
+                        ConditionDragHandle {
+                            path: {path.to_vec()},
+                            label: {drag_label},
+                            is_group: false,
+                            in_popout: {wide_layout},
+                        }
+                        Tooltip("Drag rule to reorder or move into a group")
+                        EntityCursor::System(SystemCursorIcon::Grab)
+                        on(on_condition_drag_handle_press)
+                        Children [
+                            @{icons::icon(Icon::GripVertical, 11.0, colors::TEXT_MUTED)}
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(row).add_child(grip);
+            }
+
+            let fx_tag = commands
+                .spawn_scene(bsn! {
+                    Text("fx")
+                    TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(10.0) }
+                    TextColor({colors::PAUSE_AMBER})
+                })
+                .id();
+            commands.entity(row).add_child(fx_tag);
+
+            let raw_input = commands
+                .spawn_scene(bsn! {
+                    @FeathersTextInput
+                    ConditionTextBinding { path: {path.to_vec()}, is_rhs: false }
+                    InitialFieldValue({raw_expr.clone()})
+                    InheritableFont { font: fonts::MONO, font_size: size::COMPACT_FONT }
+                    AutocompleteContext::HksCode
+                    on(on_field_text_changed)
+                })
+                .id();
+            let raw_box = commands
+                .spawn_scene(bsn! {
+                    @FeathersTextInputContainer
+                    Node {
+                        flex_grow: 1.0,
+                        min_width: px(0),
+                        min_height: px(24),
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(4)),
+                    }
+                    BorderColor::all(colors::FIELD_ASSIGNED_BORDER)
+                })
+                .id();
+            commands.entity(raw_box).add_child(raw_input);
+            commands.entity(row).add_child(raw_box);
+
+            if can_drag_or_delete {
+                let del_btn = commands
+                    .spawn_scene(bsn! {
+                        Node { padding: UiRect::axes(px(3), px(2)) }
+                        ConditionActionBtn::RemoveNode({path.to_vec()})
+                        Tooltip("Remove rule")
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_condition_action_press)
+                        Children [
+                            @{icons::icon(Icon::X, 11.0, colors::TEXT_MUTED)}
+                            Pickable::IGNORE
+                        ]
+                    })
+                    .id();
+                commands.entity(row).add_child(del_btn);
+            }
+
+            commands.entity(parent).add_child(row);
+        }
+    }
+}
+
+fn spawn_condition_input_with_dropdown(
+    commands: &mut Commands,
+    parent: Entity,
+    path: &[usize],
+    value: &str,
+    is_rhs: bool,
+    dropdown_target: DropdownTarget,
+    flex_grow: f32,
+    wide_layout: bool,
+) {
+    let combo = commands
+        .spawn_scene(bsn! {
+            Node {
+                flex_grow: {flex_grow},
+                flex_shrink: 1.0,
+                flex_basis: px(0),
+                min_width: px(0),
+                min_height: px(24),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Stretch,
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+                overflow: Overflow::clip(),
+            }
+            BackgroundColor({colors::GRAPH_BG})
+            BorderColor::all(colors::FIELD_ASSIGNED_BORDER)
+        })
+        .id();
+
+    let text_input = commands
+        .spawn_scene(bsn! {
+            @FeathersTextInput
+            ConditionTextBinding { path: {path.to_vec()}, is_rhs: {is_rhs} }
+            InitialFieldValue({value.to_string()})
+            InheritableFont { font: fonts::MONO, font_size: size::COMPACT_FONT }
+            AutocompleteContext::HksCode
+            on(on_field_text_changed)
+        })
+        .id();
+    let input_wrap = commands
+        .spawn_scene(bsn! {
+            @FeathersTextInputContainer
+            Node {
+                flex_grow: 1.0,
+                flex_shrink: 1.0,
+                min_width: px(0),
+                min_height: px(22),
+            }
+        })
+        .id();
+    commands.entity(input_wrap).add_child(text_input);
+    commands.entity(combo).add_child(input_wrap);
+
+    let drop_w = if wide_layout { 20.0 } else { 16.0 };
+    let chev_sz = if wide_layout { 10.5 } else { 9.5 };
+    let drop_btn = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: px(drop_w),
+                flex_shrink: 0.0,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::left(px(1)),
+            }
+            BackgroundColor({colors::GRAPH_PORT_BG})
+            BorderColor::all(colors::PANEL_BORDER)
+            DropdownTrigger { target: {dropdown_target} }
+            Tooltip({if is_rhs { "Pick value or variable" } else { "Pick variable, profile flag, or function" }})
+            EntityCursor::System(SystemCursorIcon::Pointer)
+            on(on_dropdown_trigger_press)
+            Children [
+                @{icons::icon(Icon::ChevronDown, chev_sz, colors::TEXT_MUTED)}
+                Pickable::IGNORE
+            ]
+        })
+        .id();
+    commands.entity(combo).add_child(drop_btn);
+    commands.entity(parent).add_child(combo);
+}
+
+fn spawn_condition_atom_card(
     commands: &mut Commands,
     parent: Entity,
     atom: &ConditionAtom,
-    item_idx: usize,
-    group_atom_idx: Option<usize>,
-    can_delete: bool,
+    path: &[usize],
+    wide_layout: bool,
 ) {
+    let can_drag_or_delete = !path.is_empty();
+    let drag_label = condition_node_drag_label(&ConditionNode::Atom(atom.clone()));
+
     let row = commands
         .spawn_scene(bsn! {
             Node {
@@ -8296,17 +9836,55 @@ fn spawn_condition_atom_row(
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 align_items: AlignItems::Center,
-                column_gap: px(4),
+                column_gap: px(if wide_layout { 5 } else { 3 }),
+                padding: UiRect::axes(px(if wide_layout { 6 } else { 4 }), px(4)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(4)),
+            }
+            BackgroundColor({colors::PANEL_BG.with_alpha(0.85)})
+            BorderColor::all(colors::PANEL_BORDER)
+            ConditionDropNode {
+                path: {path.to_vec()},
+                is_group: false,
+                in_popout: {wide_layout},
             }
         })
         .id();
+
+    if can_drag_or_delete {
+        let grip = commands
+            .spawn_scene(bsn! {
+                Node {
+                    width: px(if wide_layout { 14 } else { 12 }),
+                    height: px(24),
+                    flex_shrink: 0.0,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                }
+                ConditionDragHandle {
+                    path: {path.to_vec()},
+                    label: {drag_label},
+                    is_group: false,
+                    in_popout: {wide_layout},
+                }
+                Tooltip("Drag rule to reorder or move into a group")
+                EntityCursor::System(SystemCursorIcon::Grab)
+                on(on_condition_drag_handle_press)
+                Children [
+                    @{icons::icon(Icon::GripVertical, 11.0, colors::TEXT_MUTED)}
+                    Pickable::IGNORE
+                ]
+            })
+            .id();
+        commands.entity(row).add_child(grip);
+    }
 
     // `!` Negate toggle chip
     let negated = atom.negated;
     let neg_btn = commands
         .spawn_scene(bsn! {
             Node {
-                width: px(20),
+                width: px(if wide_layout { 22 } else { 19 }),
                 height: px(24),
                 flex_shrink: 0.0,
                 justify_content: JustifyContent::Center,
@@ -8316,8 +9894,8 @@ fn spawn_condition_atom_row(
             }
             BackgroundColor({if negated { colors::PAUSE_AMBER.with_alpha(0.24) } else { Color::NONE }})
             BorderColor::all(if negated { colors::PAUSE_AMBER } else { colors::PANEL_BORDER })
-            ConditionActionBtn::ToggleNegate { item_idx: {item_idx}, group_atom_idx: {group_atom_idx} }
-            Tooltip("Negate condition (!)")
+            ConditionActionBtn::ToggleNegate({path.to_vec()})
+            Tooltip("Negate this rule (!)")
             EntityCursor::System(SystemCursorIcon::Pointer)
             on(on_condition_action_press)
             Children [
@@ -8330,122 +9908,92 @@ fn spawn_condition_atom_row(
         .id();
     commands.entity(row).add_child(neg_btn);
 
-    // LHS input + variable/fn dropdown trigger
-    let lhs_input = commands
-        .spawn_scene(bsn! {
-            @FeathersTextInput
-            ConditionTextBinding { item_idx: {item_idx}, group_atom_idx: {group_atom_idx}, is_rhs: false }
-            InitialFieldValue({atom.lhs.clone()})
-            InheritableFont { font: fonts::MONO, font_size: size::COMPACT_FONT }
-            AutocompleteContext::HksCode
-            on(on_field_text_changed)
-        })
-        .id();
-    let lhs_box = commands
-        .spawn_scene(bsn! {
-            @FeathersTextInputContainer
-            Node {
-                flex_grow: 1.0,
-                min_width: px(50),
-                min_height: px(24),
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
-            }
-            BorderColor::all(colors::FIELD_ASSIGNED_BORDER)
-        })
-        .id();
-    commands.entity(lhs_box).add_child(lhs_input);
-    commands.entity(row).add_child(lhs_box);
-
-    let lhs_drop = commands
-        .spawn_scene(bsn! {
-            Node {
-                height: px(24),
-                padding: UiRect::horizontal(px(4)),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                border: UiRect::all(px(1)),
-                border_radius: BorderRadius::all(px(4)),
-            }
-            BackgroundColor({colors::GRAPH_PORT_BG})
-            BorderColor::all(colors::PANEL_BORDER)
-            DropdownTrigger {
-                target: {DropdownTarget::ConditionLhs { item_idx, group_atom_idx }},
-            }
-            EntityCursor::System(SystemCursorIcon::Pointer)
-            on(on_dropdown_trigger_press)
-            Children [
-                @{icons::icon(Icon::ChevronDown, 11.0, colors::TEXT_MUTED)}
-                Pickable::IGNORE
-            ]
-        })
-        .id();
-    commands.entity(row).add_child(lhs_drop);
+    // LHS combo input + picker
+    spawn_condition_input_with_dropdown(
+        commands,
+        row,
+        path,
+        &atom.lhs,
+        false,
+        DropdownTarget::ConditionLhs {
+            path: path.to_vec(),
+        },
+        if atom.op.takes_rhs() { 1.3 } else { 1.0 },
+        wide_layout,
+    );
 
     // Operator dropdown chip
     let op_label = atom.op.label().to_string();
+    let op_font_px: f32 = if wide_layout { 10.5 } else { 10.0 };
     let op_btn = commands
         .spawn_scene(bsn! {
             Node {
                 height: px(24),
                 flex_shrink: 0.0,
-                padding: UiRect::horizontal(px(6)),
+                padding: UiRect::horizontal(px(if wide_layout { 6 } else { 5 })),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
+                column_gap: px(3),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(4)),
             }
             BackgroundColor({colors::GRAPH_PORT_BG})
             BorderColor::all(colors::PANEL_BORDER)
             DropdownTrigger {
-                target: {DropdownTarget::ConditionOp { item_idx, group_atom_idx }},
+                target: {DropdownTarget::ConditionOp { path: path.to_vec() }},
             }
+            Tooltip("Select comparison operator")
             EntityCursor::System(SystemCursorIcon::Pointer)
             on(on_dropdown_trigger_press)
             Children [
                 Text({op_label})
-                TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px(10.5) }
+                TextFont { font: FontSourceTemplate::Handle(fonts::MONO), font_size: FontSize::Px({op_font_px}) }
                 TextColor({colors::TEXT_PRIMARY})
                 Pickable::IGNORE
             ]
         })
         .id();
+    if wide_layout {
+        let chev = commands
+            .spawn_scene(bsn! {
+                @{icons::icon(Icon::ChevronDown, 9.5, colors::TEXT_MUTED)}
+                Pickable::IGNORE
+            })
+            .id();
+        commands.entity(op_btn).add_child(chev);
+    }
     commands.entity(row).add_child(op_btn);
 
-    // RHS input (hidden when `op == ConditionOp::Truthy`)
-    if atom.op != ConditionOp::Truthy {
-        let rhs_input = commands
-            .spawn_scene(bsn! {
-                @FeathersTextInput
-                ConditionTextBinding { item_idx: {item_idx}, group_atom_idx: {group_atom_idx}, is_rhs: true }
-                InitialFieldValue({atom.rhs.clone()})
-                InheritableFont { font: fonts::MONO, font_size: size::COMPACT_FONT }
-                AutocompleteContext::HksCode
-                on(on_field_text_changed)
-            })
-            .id();
-        let rhs_box = commands
-            .spawn_scene(bsn! {
-                @FeathersTextInputContainer
-                Node {
-                    flex_grow: 0.85,
-                    min_width: px(42),
-                    min_height: px(24),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(4)),
-                }
-                BorderColor::all(colors::FIELD_ASSIGNED_BORDER)
-            })
-            .id();
-        commands.entity(rhs_box).add_child(rhs_input);
-        commands.entity(row).add_child(rhs_box);
+    // RHS combo input + picker (only for comparison operators)
+    if atom.op.takes_rhs() {
+        spawn_condition_input_with_dropdown(
+            commands,
+            row,
+            path,
+            &atom.rhs,
+            true,
+            DropdownTarget::ConditionRhs {
+                path: path.to_vec(),
+            },
+            0.9,
+            wide_layout,
+        );
     }
 
-    if can_delete {
+    if can_drag_or_delete {
         let del_btn = commands
             .spawn_scene(bsn! {
-                Node { padding: UiRect::axes(px(3), px(2)) }
-                ConditionActionBtn::RemoveNode { item_idx: {item_idx}, group_atom_idx: {group_atom_idx} }
+                Node {
+                    width: px(if wide_layout { 18 } else { 15 }),
+                    height: px(22),
+                    flex_shrink: 0.0,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                }
+                ConditionActionBtn::RemoveNode({path.to_vec()})
+                Tooltip("Remove rule")
                 EntityCursor::System(SystemCursorIcon::Pointer)
                 on(on_condition_action_press)
                 Children [
@@ -8460,6 +10008,7 @@ fn spawn_condition_atom_row(
     commands.entity(parent).add_child(row);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8622,6 +10171,54 @@ mod tests {
         assert!(
             opts.iter().any(|o| o.insert_value == "at"),
             "unset singleton `.at` must remain available"
+        );
+    }
+
+    #[test]
+    fn condition_builder_systems_initialize_without_ecs_query_conflicts() {
+        let mut world = World::new();
+        IntoSystem::into_system(rebuild_inspector_on_change).initialize(&mut world);
+        IntoSystem::into_system(rebuild_condition_popout_on_change).initialize(&mut world);
+        IntoSystem::into_system(handle_inspector_scroll).initialize(&mut world);
+        IntoSystem::into_system(handle_condition_popout_scroll).initialize(&mut world);
+        IntoSystem::into_system(update_condition_drag).initialize(&mut world);
+        IntoSystem::into_system(on_field_text_changed).initialize(&mut world);
+        IntoSystem::into_system(on_condition_action_press).initialize(&mut world);
+    }
+
+    #[test]
+    fn condition_drag_target_handles_sibling_and_into_group_without_cycles() {
+        let nodes = vec![
+            (vec![], true, Rect::new(0.0, 0.0, 300.0, 200.0)),
+            (vec![0], false, Rect::new(10.0, 30.0, 290.0, 70.0)),
+            (vec![1], true, Rect::new(10.0, 80.0, 290.0, 180.0)),
+            (vec![1, 0], false, Rect::new(20.0, 110.0, 280.0, 145.0)),
+        ];
+
+        // Dragging [0] into middle of group [1] (y=160, outside child [1,0]) -> IntoGroup([1])
+        let hit = compute_condition_drop_target(Vec2::new(100.0, 160.0), &[0], &nodes);
+        assert_eq!(
+            hit.map(|(k, _)| k),
+            Some(ConditionDropKind::IntoGroup {
+                group_path: vec![1]
+            })
+        );
+
+        // Dragging [0] onto upper half of [1, 0] -> BeforeSibling([1], 0)
+        let hit = compute_condition_drop_target(Vec2::new(100.0, 118.0), &[0], &nodes);
+        assert_eq!(
+            hit.map(|(k, _)| k),
+            Some(ConditionDropKind::BeforeSibling {
+                parent_path: vec![1],
+                index: 0,
+            })
+        );
+
+        // Dragging group [1] onto its own descendant [1, 0] must NOT target [1, 0] or [1]
+        let hit = compute_condition_drop_target(Vec2::new(100.0, 120.0), &[1], &nodes);
+        assert_eq!(
+            hit.map(|(k, _)| k),
+            Some(ConditionDropKind::IntoGroup { group_path: vec![] })
         );
     }
 }
