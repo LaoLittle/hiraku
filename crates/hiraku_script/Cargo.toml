@@ -11,7 +11,7 @@ blake3 = "1"
 unicode-xid = "0.2.6"
 unic-emoji-char = "0.9.0"
 serde = { workspace = true, features = ["rc"] }
-indexmap = "2.14.0"
+indexmap = "2.15.0"
 lasso = { version = "0.7.3", features = ["multi-threaded"] }
 bumpalo.workspace = true
 hiraku-errors.workspace = true
