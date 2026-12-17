@@ -140,6 +140,7 @@ pub(crate) struct TouchScrollState {
     active_id: Option<u64>,
     last_y: f32,
     dragging: bool,
+    suppress_next_touch_click: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -285,7 +286,9 @@ pub(crate) fn setup_launcher(
             Node {
                 width: percent(100.0),
                 height: percent(100.0),
+                min_height: px(0.0),
                 flex_direction: FlexDirection::Column,
+                overflow: Overflow::clip(),
                 ..default()
             },
         ))
@@ -488,6 +491,8 @@ fn build_launcher_content(
                 Node {
                     width: percent(100.0),
                     flex_grow: 1.0,
+                    flex_basis: px(0.0),
+                    min_height: px(0.0),
                     flex_direction: FlexDirection::Column,
                     overflow: Overflow::scroll_y(),
                     ..default()
@@ -498,9 +503,15 @@ fn build_launcher_content(
         let grid = commands
             .spawn(Node {
                 width: percent(100.0),
-                padding: UiRect::all(px(24.0)),
+                padding: UiRect {
+                    left: px(24.0),
+                    right: px(24.0),
+                    top: px(24.0),
+                    bottom: px(76.0),
+                },
                 flex_direction: FlexDirection::Row,
                 flex_wrap: FlexWrap::Wrap,
+                flex_shrink: 0.0,
                 align_content: AlignContent::FlexStart,
                 row_gap: px(18.0),
                 column_gap: px(18.0),
@@ -1074,6 +1085,7 @@ fn spawn_log_viewer_modal(commands: &mut Commands, viewer: &LogViewerState) -> E
             Node {
                 width: percent(100.0),
                 flex_grow: 1.0,
+                flex_basis: px(0.0),
                 min_height: px(0.0),
                 flex_direction: FlexDirection::Column,
                 overflow: Overflow::scroll_y(),
@@ -1088,6 +1100,7 @@ fn spawn_log_viewer_modal(commands: &mut Commands, viewer: &LogViewerState) -> E
             width: percent(100.0),
             padding: UiRect::all(px(14.0)),
             flex_direction: FlexDirection::Column,
+            flex_shrink: 0.0,
             row_gap: px(8.0),
             ..default()
         })
@@ -1630,6 +1643,14 @@ fn spawn_game_card(
                     return;
                 }
                 if state.touch_scroll.dragging {
+                    click.propagate(false);
+                    return;
+                }
+                if matches!(click.pointer.id, PointerId::Touch(_))
+                    && state.touch_scroll.suppress_next_touch_click
+                {
+                    state.touch_scroll.suppress_next_touch_click = false;
+                    click.propagate(false);
                     return;
                 }
                 if state.suppress_next_click_for.as_deref() == Some(card.entry_id.as_str()) {
@@ -2529,6 +2550,7 @@ pub(crate) fn handle_touch_scroll(
                     state.touch_scroll.active_id = Some(touch.id);
                     state.touch_scroll.last_y = touch.position.y;
                     state.touch_scroll.dragging = false;
+                    state.touch_scroll.suppress_next_touch_click = false;
                 }
             }
             TouchPhase::Moved => {
@@ -2562,6 +2584,9 @@ pub(crate) fn handle_touch_scroll(
             }
             TouchPhase::Ended | TouchPhase::Canceled => {
                 if state.touch_scroll.active_id == Some(touch.id) {
+                    if state.touch_scroll.dragging {
+                        state.touch_scroll.suppress_next_touch_click = true;
+                    }
                     state.touch_scroll.active_id = None;
                     state.touch_scroll.dragging = false;
                 }
@@ -2810,4 +2835,177 @@ mod tests {
         assert!(opened_texts.iter().any(|t| t.contains("INFO boot")));
         assert!(opened_texts.iter().any(|t| t.contains("ERROR something failed")));
     }
+
+    #[test]
+    fn library_scroll_area_computes_overflow_and_scrolls_with_wheel_and_touch() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::transform::TransformPlugin,
+            bevy::asset::AssetPlugin::default(),
+            bevy::window::WindowPlugin::default(),
+            bevy::input::InputPlugin,
+            bevy::picking::DefaultPickingPlugins,
+            bevy::image::ImagePlugin::default(),
+            bevy::text::TextPlugin,
+            bevy::ui::UiPlugin,
+        ));
+        app.init_asset::<TextureAtlasLayout>();
+        app.add_message::<RequestRedraw>();
+
+        let mut entries = Vec::new();
+        for i in 0..10 {
+            let mut e = sample_entry();
+            e.entry_id = format!("game_{i}");
+            e.display_name = format!("Game {i}");
+            entries.push(e);
+        }
+        app.insert_resource(LauncherState {
+            entries,
+            ..Default::default()
+        });
+        app.add_systems(Update, (handle_scroll_wheel, handle_touch_scroll));
+
+        // Landscape phone viewport (844x390 logical pixels)
+        let window_entity = app
+            .world_mut()
+            .query_filtered::<Entity, With<PrimaryWindow>>()
+            .single(app.world())
+            .expect("primary window");
+        {
+            let mut win = app.world_mut().get_mut::<Window>(window_entity).unwrap();
+            win.resolution.set(844.0, 390.0);
+        }
+        app.world_mut().spawn((
+            LauncherCamera,
+            IsDefaultUiCamera,
+            Camera2d,
+            Camera {
+                computed: bevy::camera::ComputedCameraValues {
+                    target_info: Some(bevy::camera::RenderTargetInfo {
+                        physical_size: UVec2::new(844, 390),
+                        scale_factor: 1.0,
+                    }),
+                    ..default()
+                },
+                ..default()
+            },
+        ));
+
+        let root = app
+            .world_mut()
+            .spawn((
+                LauncherRoot,
+                Node {
+                    width: percent(100.0),
+                    height: percent(100.0),
+                    flex_direction: FlexDirection::Column,
+                    ..default()
+                },
+            ))
+            .id();
+        let host = app
+            .world_mut()
+            .spawn((
+                LauncherContentHost,
+                Node {
+                    width: percent(100.0),
+                    height: percent(100.0),
+                    min_height: px(0.0),
+                    flex_direction: FlexDirection::Column,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+            ))
+            .id();
+        app.world_mut().entity_mut(root).add_child(host);
+
+        let icons = test_icons();
+        let state_snapshot = LauncherState {
+            entries: app.world().resource::<LauncherState>().entries.clone(),
+            ..Default::default()
+        };
+        {
+            let mut commands = app.world_mut().commands();
+            build_launcher_content(
+                &mut commands,
+                host,
+                &state_snapshot,
+                &icons,
+                SafeAreaInsets::default(),
+                Vec2::new(844.0, 390.0),
+            );
+        }
+        app.update();
+        app.update();
+
+        let (computed, pos) = app
+            .world_mut()
+            .query_filtered::<(&ComputedNode, &ScrollPosition), With<LauncherScrollArea>>()
+            .single(app.world())
+            .expect("scroll area");
+        assert!(
+            computed.size().y <= 340.0,
+            "scroll area height should stay bounded inside 390px viewport minus header, got {}",
+            computed.size().y
+        );
+        assert!(
+            computed.content_size().y > computed.size().y + 50.0,
+            "10 cards must overflow scroll area: content_size={:?}, size={:?}",
+            computed.content_size(),
+            computed.size()
+        );
+        assert_eq!(pos.y, 0.0);
+
+        // Wheel scroll down
+        app.world_mut().write_message(MouseWheel {
+            unit: MouseScrollUnit::Pixel,
+            x: 0.0,
+            y: -80.0,
+            window: window_entity,
+            phase: TouchPhase::Moved,
+        });
+        app.update();
+        let wheel_y = app
+            .world_mut()
+            .query_filtered::<&ScrollPosition, With<LauncherScrollArea>>()
+            .single(app.world())
+            .unwrap()
+            .y;
+        assert!(wheel_y > 0.0, "expected wheel scroll to advance ScrollPosition.y, got {wheel_y}");
+
+        // Touch drag upward (scroll further down) and release
+        for (phase, y) in [
+            (TouchPhase::Started, 300.0),
+            (TouchPhase::Moved, 260.0),
+            (TouchPhase::Moved, 200.0),
+            (TouchPhase::Ended, 200.0),
+        ] {
+            app.world_mut().write_message(WindowEvent::TouchInput(
+                bevy::input::touch::TouchInput {
+                    phase,
+                    position: Vec2::new(400.0, y),
+                    window: window_entity,
+                    force: None,
+                    id: 42,
+                },
+            ));
+            app.update();
+        }
+        let touch_y = app
+            .world_mut()
+            .query_filtered::<&ScrollPosition, With<LauncherScrollArea>>()
+            .single(app.world())
+            .unwrap()
+            .y;
+        assert!(
+            touch_y > wheel_y,
+            "expected touch drag to scroll further down: wheel_y={wheel_y}, touch_y={touch_y}"
+        );
+        assert!(
+            app.world().resource::<LauncherState>().touch_scroll.suppress_next_touch_click,
+            "releasing a touch scroll drag must suppress the synthetic tap click"
+        );
+    }
+
 }
