@@ -8,16 +8,18 @@
 use std::collections::HashMap;
 
 use bevy::{
+    app::Propagate,
     feathers::{
         dark_theme::create_dark_theme,
         palette as feathers_palette,
         theme::{
-            SurfaceLevel, ThemeBackgroundColor, ThemeBorderColor, ThemeProps, ThemeTextColor,
-            ThemedText, UiTheme,
+            InheritableThemeTextColor, SurfaceLevel, ThemeBackgroundColor, ThemeBorderColor,
+            ThemeContext, ThemeProps, ThemeTextColor, ThemedText, UiTheme,
         },
         tokens::{self, semantic},
     },
     prelude::*,
+    ui::UiSystems,
     window::{PrimaryWindow, RequestRedraw, WindowTheme, WindowThemeChanged},
 };
 
@@ -339,8 +341,12 @@ impl EditorPalette {
         }
     }
 
-    /// Returns all palette color slots in a deterministic order for exact bidirectional remapping.
-    fn slots(&self) -> [Color; 59] {
+    /// Surface, border, guide, and highlight color slots in deterministic order.
+    ///
+    /// Kept strictly separate from [`Self::text_slots`] so light-mode surface colors (e.g.
+    /// `bright.workspace_bg`) can never collide with dark-mode ink colors (e.g. `dark.text_primary`)
+    /// during live theme switches.
+    fn surface_slots(&self) -> [Color; 53] {
         [
             self.workspace_bg,
             self.toolbar_bg,
@@ -363,7 +369,6 @@ impl EditorPalette {
             self.row_selected_border,
             self.row_playing_bg,
             self.row_playing_border,
-            self.field_unassigned_text,
             self.field_assigned_border,
             self.field_unassigned_border,
             self.tab_active_bg,
@@ -377,9 +382,6 @@ impl EditorPalette {
             self.graph_folder_bg,
             self.graph_port_bg,
             self.wire_direct,
-            self.text_primary,
-            self.text_muted,
-            self.text_comment,
             self.indent_guide,
             self.code_bg,
             self.code_gutter_bg,
@@ -398,14 +400,20 @@ impl EditorPalette {
             self.code_bracket_mismatch_bg,
             self.code_bracket_mismatch_border,
             self.code_caret,
-            self.syn_plain,
-            self.syn_keyword,
-            self.syn_type,
+            self.text_muted,
         ]
     }
 
-    fn syntax_slots(&self) -> [Color; 15] {
+    /// Typography and syntax-ink color slots in deterministic order.
+    fn text_slots(&self) -> [Color; 21] {
         [
+            self.text_primary,
+            self.text_muted,
+            self.text_comment,
+            self.field_unassigned_text,
+            self.syn_plain,
+            self.syn_keyword,
+            self.syn_type,
             self.syn_function,
             self.syn_method,
             self.syn_variable,
@@ -420,7 +428,6 @@ impl EditorPalette {
             self.syn_operator,
             self.syn_punctuation,
             self.syn_error,
-            self.code_caret,
         ]
     }
 
@@ -655,6 +662,13 @@ pub fn color_to_linear_vec4(color: Color) -> Vec4 {
     Vec4::new(lin.red, lin.green, lin.blue, lin.alpha)
 }
 
+/// Marker component opting an entity out of automatic theme color remapping.
+///
+/// Used on visual theme thumbnail preview swatches and fixed-contrast badges so Dark/Bright
+/// miniature previews stay faithful regardless of which editor theme is currently active.
+#[derive(Component, Default, Clone, Copy, Debug)]
+pub struct ThemeLockedColor;
+
 #[derive(Resource)]
 struct ThemeSyncTracker {
     last_revision: u64,
@@ -678,7 +692,10 @@ impl Plugin for EditorThemePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ThemeSyncTracker>()
             .add_systems(Update, track_system_window_theme)
-            .add_systems(PostUpdate, sync_editor_theme_colors);
+            .add_systems(
+                PostUpdate,
+                sync_editor_theme_colors.before(UiSystems::Prepare),
+            );
     }
 }
 
@@ -702,32 +719,43 @@ fn track_system_window_theme(
     }
 }
 
-fn remap_color(color: Color, from: &EditorPalette, to: &EditorPalette) -> Option<Color> {
+fn remap_color_in_slices(color: Color, from_arr: &[Color], to_arr: &[Color]) -> Option<Color> {
     let src = color.to_srgba();
     if src.alpha < 0.001 {
         return None;
     }
-    let check_slice = |from_arr: &[Color], to_arr: &[Color]| -> Option<Color> {
-        for (fc, tc) in from_arr.iter().zip(to_arr.iter()) {
-            let f = fc.to_srgba();
-            if (src.red - f.red).abs() < 0.012
-                && (src.green - f.green).abs() < 0.012
-                && (src.blue - f.blue).abs() < 0.012
-            {
-                let t = tc.to_srgba();
-                let alpha = if (src.alpha - f.alpha).abs() < 0.02 {
-                    t.alpha
-                } else {
-                    src.alpha
-                };
-                return Some(Color::srgba(t.red, t.green, t.blue, alpha));
+    const CHANNEL_TOLERANCE: f32 = 0.009;
+    let mut best: Option<(f32, Srgba, Srgba)> = None;
+    for (fc, tc) in from_arr.iter().zip(to_arr.iter()) {
+        let f = fc.to_srgba();
+        let dr = src.red - f.red;
+        let dg = src.green - f.green;
+        let db = src.blue - f.blue;
+        if dr.abs() < CHANNEL_TOLERANCE
+            && dg.abs() < CHANNEL_TOLERANCE
+            && db.abs() < CHANNEL_TOLERANCE
+        {
+            let dist_sq = dr * dr + dg * dg + db * db;
+            if best.is_none_or(|(best_d, _, _)| dist_sq < best_d) {
+                best = Some((dist_sq, f, tc.to_srgba()));
             }
         }
-        None
+    }
+    let (_, f, t) = best?;
+    let alpha = if (src.alpha - f.alpha).abs() < 0.02 {
+        t.alpha
+    } else {
+        src.alpha
     };
+    Some(Color::srgba(t.red, t.green, t.blue, alpha))
+}
 
-    check_slice(&from.slots(), &to.slots())
-        .or_else(|| check_slice(&from.syntax_slots(), &to.syntax_slots()))
+fn remap_surface_color(color: Color, from: &EditorPalette, to: &EditorPalette) -> Option<Color> {
+    remap_color_in_slices(color, &from.surface_slots(), &to.surface_slots())
+}
+
+fn remap_text_color(color: Color, from: &EditorPalette, to: &EditorPalette) -> Option<Color> {
+    remap_color_in_slices(color, &from.text_slots(), &to.text_slots())
 }
 
 fn remap_border(border: &mut BorderColor, from: &EditorPalette, to: &EditorPalette) -> bool {
@@ -738,7 +766,7 @@ fn remap_border(border: &mut BorderColor, from: &EditorPalette, to: &EditorPalet
         &mut border.bottom,
         &mut border.left,
     ] {
-        if let Some(next) = remap_color(*side, from, to) {
+        if let Some(next) = remap_surface_color(*side, from, to) {
             *side = next;
             changed = true;
         }
@@ -748,21 +776,52 @@ fn remap_border(border: &mut BorderColor, from: &EditorPalette, to: &EditorPalet
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_editor_theme_colors(
+    mut commands: Commands,
     theme: Res<ThemeManager>,
     mut tracker: ResMut<ThemeSyncTracker>,
     mut ui_theme: ResMut<UiTheme>,
     mut clear_color: ResMut<ClearColor>,
+    q_inheritable_text: Query<(Entity, &InheritableThemeTextColor, Option<&ThemeContext>)>,
     mut p_bg: ParamSet<(
-        Query<&mut BackgroundColor, Without<ThemeBackgroundColor>>,
-        Query<&mut BackgroundColor, (Changed<BackgroundColor>, Without<ThemeBackgroundColor>)>,
+        Query<&mut BackgroundColor, (Without<ThemeBackgroundColor>, Without<ThemeLockedColor>)>,
+        Query<
+            &mut BackgroundColor,
+            (
+                Changed<BackgroundColor>,
+                Without<ThemeBackgroundColor>,
+                Without<ThemeLockedColor>,
+            ),
+        >,
     )>,
     mut p_border: ParamSet<(
-        Query<&mut BorderColor, Without<ThemeBorderColor>>,
-        Query<&mut BorderColor, (Changed<BorderColor>, Without<ThemeBorderColor>)>,
+        Query<&mut BorderColor, (Without<ThemeBorderColor>, Without<ThemeLockedColor>)>,
+        Query<
+            &mut BorderColor,
+            (
+                Changed<BorderColor>,
+                Without<ThemeBorderColor>,
+                Without<ThemeLockedColor>,
+            ),
+        >,
     )>,
     mut p_text: ParamSet<(
-        Query<&mut TextColor, (Without<ThemeTextColor>, Without<ThemedText>)>,
-        Query<&mut TextColor, (Changed<TextColor>, Without<ThemeTextColor>, Without<ThemedText>)>,
+        Query<
+            &mut TextColor,
+            (
+                Without<ThemeTextColor>,
+                Without<ThemedText>,
+                Without<ThemeLockedColor>,
+            ),
+        >,
+        Query<
+            &mut TextColor,
+            (
+                Changed<TextColor>,
+                Without<ThemeTextColor>,
+                Without<ThemedText>,
+                Without<ThemeLockedColor>,
+            ),
+        >,
     )>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -772,11 +831,22 @@ fn sync_editor_theme_colors(
         ui_theme.0 = theme.active.to_feathers_theme();
         clear_color.0 = theme.active.workspace_bg;
 
+        // `bevy_feathers::theme::update_theme` refreshes `ThemeBackgroundColor`,
+        // `ThemeBorderColor`, and `ThemeTextColor`, but does NOT re-propagate
+        // `InheritableThemeTextColor` (used by `FeathersButton`, `FeathersToolButton`, and
+        // `FeathersTextInputContainer`). Re-propagate it here so button/input text updates
+        // instantaneously on Dark <-> Bright switches across all primary and secondary windows.
+        for (ent, InheritableThemeTextColor(token), ctx) in &q_inheritable_text {
+            let context = ctx.map(|tc| tc.0).unwrap_or(SurfaceLevel::Base);
+            let color = ui_theme.0.context_color(token, context);
+            commands.entity(ent).insert(Propagate(TextColor(color)));
+        }
+
         let from = &tracker.prev_palette;
         let to = &theme.active;
         if from.id != to.id {
             for mut bg in &mut p_bg.p0() {
-                if let Some(next) = remap_color(bg.0, from, to) {
+                if let Some(next) = remap_surface_color(bg.0, from, to) {
                     bg.0 = next;
                 }
             }
@@ -784,7 +854,7 @@ fn sync_editor_theme_colors(
                 remap_border(&mut border, from, to);
             }
             for mut text in &mut p_text.p0() {
-                if let Some(next) = remap_color(text.0, from, to) {
+                if let Some(next) = remap_text_color(text.0, from, to) {
                     text.0 = next;
                 }
             }
@@ -800,7 +870,7 @@ fn sync_editor_theme_colors(
         let from = &tracker.dark_canonical;
         let to = &theme.active;
         for mut bg in &mut p_bg.p1() {
-            if let Some(next) = remap_color(bg.0, from, to) {
+            if let Some(next) = remap_surface_color(bg.0, from, to) {
                 bg.0 = next;
             }
         }
@@ -808,7 +878,7 @@ fn sync_editor_theme_colors(
             remap_border(&mut border, from, to);
         }
         for mut text in &mut p_text.p1() {
-            if let Some(next) = remap_color(text.0, from, to) {
+            if let Some(next) = remap_text_color(text.0, from, to) {
                 text.0 = next;
             }
         }
@@ -950,6 +1020,18 @@ pub fn command_accent(kind: CommandKind) -> Color {
 mod tests {
     use super::*;
 
+    fn relative_luminance(c: Color) -> f32 {
+        let lin = c.to_linear();
+        0.2126 * lin.red + 0.7152 * lin.green + 0.0722 * lin.blue
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f32 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
     #[test]
     fn theme_manager_switches_dark_bright_follow_system_and_supports_custom_registry() {
         let mut mgr = ThemeManager::new(ThemePreference::Dark);
@@ -967,13 +1049,27 @@ mod tests {
         assert!(mgr.set_system_is_dark(false));
         assert_eq!(mgr.active_id, ThemeId::Bright);
 
-        // Bidirectional color remapping preserves exact dark/bright tokens.
+        // Bidirectional surface & text color remapping preserves exact dark/bright tokens.
         let dark = EditorPalette::dark();
         let bright = EditorPalette::bright();
-        let mapped = remap_color(colors::PANEL_BG, &dark, &bright).unwrap();
-        assert_eq!(mapped, bright.panel_bg);
-        let roundtrip = remap_color(mapped, &bright, &dark).unwrap();
-        assert_eq!(roundtrip, colors::PANEL_BG);
+        let mapped_bg = remap_surface_color(colors::PANEL_BG, &dark, &bright).unwrap();
+        assert_eq!(mapped_bg, bright.panel_bg);
+        let roundtrip_bg = remap_surface_color(mapped_bg, &bright, &dark).unwrap();
+        assert_eq!(roundtrip_bg, colors::PANEL_BG);
+
+        let mapped_text = remap_text_color(colors::TEXT_PRIMARY, &dark, &bright).unwrap();
+        assert_eq!(mapped_text, bright.text_primary);
+        let roundtrip_text = remap_text_color(mapped_text, &bright, &dark).unwrap();
+        assert_eq!(roundtrip_text, colors::TEXT_PRIMARY);
+
+        // Regression guard (Bug B): dark `TEXT_PRIMARY` (`srgb(0.92, 0.93, 0.95)`) must NEVER
+        // collide with `bright.workspace_bg` (`srgb(0.925, 0.935, 0.952)`) when switching
+        // Bright -> Dark on the same frame that freshly-spawned dark text is emitted.
+        assert_eq!(
+            remap_text_color(colors::TEXT_PRIMARY, &bright, &dark),
+            None,
+            "freshly spawned dark TEXT_PRIMARY must not be remapped to black"
+        );
 
         // Reserved custom theme registration API works cleanly.
         let mut custom = EditorPalette::dark();
@@ -984,7 +1080,34 @@ mod tests {
     }
 
     #[test]
-    fn editor_theme_plugin_runs_without_query_conflicts_and_remaps_live_ui() {
+    fn dark_and_bright_palettes_meet_legible_contrast_ratios() {
+        for palette in [EditorPalette::dark(), EditorPalette::bright()] {
+            for surface in [
+                palette.workspace_bg,
+                palette.toolbar_bg,
+                palette.panel_bg,
+                palette.panel_header_bg,
+                palette.hub_card_bg,
+                palette.code_bg,
+            ] {
+                let primary_ratio = contrast_ratio(palette.text_primary, surface);
+                assert!(
+                    primary_ratio >= 7.0,
+                    "{} primary text contrast too low: {primary_ratio:.2}",
+                    palette.name
+                );
+                let muted_ratio = contrast_ratio(palette.text_muted, surface);
+                assert!(
+                    muted_ratio >= 3.2,
+                    "{} muted text contrast too low: {muted_ratio:.2}",
+                    palette.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn editor_theme_plugin_remaps_live_ui_propagates_feathers_text_and_respects_locked_swatches() {
         let mut app = App::new();
         app.insert_resource(ThemeManager::new(ThemePreference::Dark))
             .insert_resource(UiTheme(editor_theme_for(ThemePreference::Dark)))
@@ -1001,11 +1124,24 @@ mod tests {
                 TextColor(colors::TEXT_PRIMARY),
             ))
             .id();
+        let locked_swatch = app
+            .world_mut()
+            .spawn((
+                BackgroundColor(colors::PANEL_BG),
+                TextColor(colors::TEXT_PRIMARY),
+                ThemeLockedColor,
+            ))
+            .id();
+        let feathers_btn = app
+            .world_mut()
+            .spawn(InheritableThemeTextColor(tokens::BUTTON_TEXT))
+            .id();
 
         app.update();
         assert_eq!(app.world().get::<BackgroundColor>(ent).unwrap().0, colors::PANEL_BG);
 
-        // Switch to Bright theme: existing UI nodes remap automatically.
+        // Switch to Bright theme: existing UI nodes remap automatically, locked swatches stay
+        // dark, and Feathers button inheritable text propagates Bright's dark ink.
         app.world_mut()
             .resource_mut::<ThemeManager>()
             .set_preference(ThemePreference::Bright);
@@ -1013,6 +1149,22 @@ mod tests {
         let bright = EditorPalette::bright();
         assert_eq!(app.world().get::<BackgroundColor>(ent).unwrap().0, bright.panel_bg);
         assert_eq!(app.world().get::<TextColor>(ent).unwrap().0, bright.text_primary);
+        assert_eq!(
+            app.world().get::<BackgroundColor>(locked_swatch).unwrap().0,
+            colors::PANEL_BG
+        );
+        assert_eq!(
+            app.world().get::<TextColor>(locked_swatch).unwrap().0,
+            colors::TEXT_PRIMARY
+        );
+        assert_eq!(
+            app.world()
+                .get::<Propagate<TextColor>>(feathers_btn)
+                .unwrap()
+                .0
+                .0,
+            bright.text_primary
+        );
 
         // Newly spawned dark-token node while Bright is active also remaps on the same frame.
         let ent2 = app
@@ -1022,12 +1174,39 @@ mod tests {
         app.update();
         assert_eq!(app.world().get::<BackgroundColor>(ent2).unwrap().0, bright.panel_bg);
 
-        // Switch back to Dark: both nodes return to canonical dark colors.
+        // Switch back to Dark AND spawn a fresh Settings text node with dark TEXT_PRIMARY on
+        // the exact same frame (reproduces Bug B): text must stay white, never black!
         app.world_mut()
             .resource_mut::<ThemeManager>()
             .set_preference(ThemePreference::Dark);
+        let freshly_rebuilt_settings_text = app
+            .world_mut()
+            .spawn(TextColor(colors::TEXT_PRIMARY))
+            .id();
         app.update();
         assert_eq!(app.world().get::<BackgroundColor>(ent).unwrap().0, colors::PANEL_BG);
         assert_eq!(app.world().get::<BackgroundColor>(ent2).unwrap().0, colors::PANEL_BG);
+        assert_eq!(
+            app.world().get::<TextColor>(ent).unwrap().0,
+            colors::TEXT_PRIMARY
+        );
+        assert_eq!(
+            app.world()
+                .get::<TextColor>(freshly_rebuilt_settings_text)
+                .unwrap()
+                .0,
+            colors::TEXT_PRIMARY
+        );
+        // Feathers button inheritable text switches back from dark ink to dark-theme light ink!
+        let dark_btn_text = app
+            .world()
+            .get::<Propagate<TextColor>>(feathers_btn)
+            .unwrap()
+            .0
+            .0;
+        assert!(
+            relative_luminance(dark_btn_text) > 0.5,
+            "Dark theme button text should be light, got {dark_btn_text:?}"
+        );
     }
 }

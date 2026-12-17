@@ -7,13 +7,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hiraku_script::{
-    Stmt,
+    Expr, ExprKind, Stmt, TypeExpr, TypeExprKind,
     cst::{SyntaxToken, SyntaxTree},
     lex::TokenKind,
     span::Span,
 };
 
-use crate::completion::resolve_module_ref;
+use crate::builtins::fluent_constructor_builder_type;
+use crate::completion::{
+    CompletionSymbol, enclosing_implicit_receiver_type, resolve_module_ref,
+};
 
 /// A jumpable source location returned by Go to Definition or Find References.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -404,6 +407,171 @@ fn find_extend_method_span(tree: &SyntaxTree, name: &str, exported_only: bool) -
     None
 }
 
+fn find_extend_method_for_type_span(
+    tree: &SyntaxTree,
+    target_type: &str,
+    method_name: &str,
+) -> Option<Span> {
+    let ast = tree.ast.as_ref()?;
+    for stmt in &ast.statements {
+        if let Stmt::Extend {
+            target, methods, ..
+        } = stmt
+            && type_expr_head_name(target).as_deref() == Some(target_type)
+        {
+            for method in methods {
+                if let Stmt::Function {
+                    name: m_name,
+                    span,
+                    ..
+                } = method
+                    && m_name == method_name
+                {
+                    return Some(ident_span_in_range(tree, *span, method_name));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn type_expr_head_name(ty: &TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeExprKind::Named(name) | TypeExprKind::Applied { name, .. } => Some(name.clone()),
+        TypeExprKind::Nullable(inner) => type_expr_head_name(inner),
+        _ => None,
+    }
+}
+
+fn infer_expr_receiver_hint(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Call { callee, .. } => {
+            if let ExprKind::Ident(name) = &callee.kind {
+                return Some(
+                    fluent_constructor_builder_type(name)
+                        .unwrap_or(name.as_str())
+                        .to_string(),
+                );
+            }
+            if let ExprKind::Member { object, .. } = &callee.kind {
+                return infer_expr_receiver_hint(object);
+            }
+            None
+        }
+        ExprKind::Integer(_) => Some("Int".to_string()),
+        ExprKind::Number { .. } => Some("Float".to_string()),
+        ExprKind::Bool(_) => Some("Bool".to_string()),
+        ExprKind::String { .. } => Some("String".to_string()),
+        ExprKind::Duration(_) => Some("Duration".to_string()),
+        ExprKind::TypedStructLiteral { type_name, .. } => Some(type_name.clone()),
+        _ => None,
+    }
+}
+
+fn collect_receiver_hints_from_stmts(stmts: &[Stmt], hints: &mut BTreeMap<String, String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let {
+                name,
+                type_annotation,
+                value,
+                ..
+            } => {
+                if let Some(ty) = type_annotation.as_ref().and_then(type_expr_head_name) {
+                    hints.insert(name.clone(), ty);
+                } else if let Some(inferred) = infer_expr_receiver_hint(value) {
+                    hints.insert(name.clone(), inferred);
+                }
+            }
+            Stmt::Global {
+                name,
+                type_annotation,
+                value,
+                ..
+            } => {
+                if let Some(ty) = type_annotation.as_ref().and_then(type_expr_head_name) {
+                    hints.insert(name.clone(), ty);
+                } else if let Some(val) = value
+                    && let Some(inferred) = infer_expr_receiver_hint(val)
+                {
+                    hints.insert(name.clone(), inferred);
+                }
+            }
+            Stmt::Function {
+                parameters, body, ..
+            } => {
+                for p in parameters {
+                    if let Some(ty) = p.ty.as_ref().and_then(type_expr_head_name) {
+                        hints.insert(p.name.clone(), ty);
+                    }
+                }
+                collect_receiver_hints_from_stmts(&body.statements, hints);
+            }
+            Stmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_receiver_hints_from_stmts(&then_block.statements, hints);
+                if let Some(eb) = else_block {
+                    collect_receiver_hints_from_stmts(&eb.statements, hints);
+                }
+            }
+            Stmt::While { body, .. } => {
+                collect_receiver_hints_from_stmts(&body.statements, hints);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn fluent_chain_root_ident<'a>(
+    source: &'a str,
+    nt: &[&SyntaxToken],
+    dot_pos: usize,
+) -> Option<&'a str> {
+    let mut i = dot_pos;
+    loop {
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+        while matches!(
+            nt[i].kind,
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace
+        ) {
+            let close = nt[i].kind;
+            let open = match close {
+                TokenKind::CloseParen => TokenKind::OpenParen,
+                TokenKind::CloseBracket => TokenKind::OpenBracket,
+                TokenKind::CloseBrace => TokenKind::OpenBrace,
+                _ => unreachable!(),
+            };
+            let mut depth = 1usize;
+            while i > 0 && depth > 0 {
+                i -= 1;
+                if nt[i].kind == close {
+                    depth += 1;
+                } else if nt[i].kind == open {
+                    depth -= 1;
+                }
+            }
+            if depth != 0 || i == 0 {
+                return None;
+            }
+            i -= 1;
+        }
+        if nt[i].kind != TokenKind::Ident {
+            return None;
+        }
+        if i > 0 && nt[i - 1].kind == TokenKind::Dot {
+            i -= 1;
+            continue;
+        }
+        return Some(&source[nt[i].span.start..nt[i].span.end]);
+    }
+}
+
 fn find_local_decl_span_in_stmts(
     tree: &SyntaxTree,
     stmts: &[Stmt],
@@ -582,9 +750,12 @@ enum NavTarget {
         canonical_module: String,
         member: String,
     },
-    /// A method/member call (`.foo`) — checked in current file and project `extend` blocks.
-    MemberMethod(String),
-    /// A file-local symbol (local variable, param, non-exported fn/struct/enum/type).
+    /// A method/member call (`.foo`) with optional inferred receiver/namespace name.
+    MemberMethod {
+        receiver: Option<String>,
+        method: String,
+    },
+    /// A file-local or built-in global symbol (local variable, param, fn/struct/enum/type).
     LocalSymbol(String),
 }
 
@@ -661,7 +832,23 @@ fn classify_target(
                 ));
             }
         }
-        return Some((NavTarget::MemberMethod(name.to_string()), tok.span));
+        let mut receiver_hints = BTreeMap::new();
+        if let Some(ast) = &tree.ast {
+            collect_receiver_hints_from_stmts(&ast.statements, &mut receiver_hints);
+        }
+        let receiver = fluent_chain_root_ident(source, &nt, dot_pos).map(|root| {
+            receiver_hints
+                .get(root)
+                .cloned()
+                .unwrap_or_else(|| root.to_string())
+        });
+        return Some((
+            NavTarget::MemberMethod {
+                receiver,
+                method: name.to_string(),
+            },
+            tok.span,
+        ));
     }
 
     // 4. Module alias identifier (`let alias = @mod` or `alias.foo()`)
@@ -711,6 +898,128 @@ pub(crate) trait ProjectTreeProvider {
     fn resolve_module_path(&self, canonical_module: &str) -> Option<String>;
     fn module_source(&self, path: &str) -> Option<(Option<&str>, Arc<str>)>;
     fn all_project_paths(&self) -> Vec<String>;
+    fn builtin_paths(&self) -> Vec<String>;
+    fn builtin_tree(&self, path: &str) -> Option<(Option<&str>, &SyntaxTree)>;
+    fn resolve_builtin_module_paths(&self, canonical_module: &str) -> Vec<String>;
+    fn host_symbols(&self) -> &[CompletionSymbol];
+}
+
+pub(crate) fn symbol_name_at(
+    provider: &impl ProjectTreeProvider,
+    path: &str,
+    byte_offset: usize,
+) -> Option<String> {
+    let (current_module, tree) = provider.open_tree(path)?;
+    let (target, _) = classify_target(tree, current_module, byte_offset)?;
+    Some(match target {
+        NavTarget::Module(m) => format!("@{m}"),
+        NavTarget::ModuleMember { member, .. } => member,
+        NavTarget::MemberMethod { method, .. } => method,
+        NavTarget::LocalSymbol(name) => name,
+    })
+}
+
+fn resolve_builtin_member(
+    provider: &impl ProjectTreeProvider,
+    current_path: &str,
+    origin_span: Span,
+    receiver: Option<&str>,
+    method: &str,
+) -> Option<NavigationLocation> {
+    if let Some(recv) = receiver {
+        // 1. Direct built-in namespace module lookup (`scene.hideCharacters`, `story.goto`, `profile.read`, `ui.set`, ...).
+        for bp in provider.resolve_builtin_module_paths(recv) {
+            if let Some((_, btree)) = provider.builtin_tree(&bp)
+                && let Some(span) = find_top_level_decl_span(btree, method, false)
+                    .or_else(|| find_extend_method_span(btree, method, false))
+                && !(bp == current_path && span == origin_span)
+            {
+                return Some(location_from_span(&bp, btree.source.as_ref(), span));
+            }
+        }
+
+        // 2. Typed `extend <ReceiverType> { fn <method> }` lookup (e.g. `char` -> `Actor`, `bg` -> `BackgroundBuilder`).
+        let target_type = fluent_constructor_builder_type(recv).unwrap_or(recv);
+        for bp in provider.builtin_paths() {
+            if let Some((_, btree)) = provider.builtin_tree(&bp)
+                && let Some(span) = find_extend_method_for_type_span(btree, target_type, method)
+                && !(bp == current_path && span == origin_span)
+            {
+                return Some(location_from_span(&bp, btree.source.as_ref(), span));
+            }
+        }
+    }
+
+    // 3. Fallback: any built-in `extend` method matching `method`.
+    for bp in provider.builtin_paths() {
+        if let Some((_, btree)) = provider.builtin_tree(&bp)
+            && let Some(span) = find_extend_method_span(btree, method, false)
+            && !(bp == current_path && span == origin_span)
+        {
+            return Some(location_from_span(&bp, btree.source.as_ref(), span));
+        }
+    }
+    None
+}
+
+fn resolve_builtin_global_or_module(
+    provider: &impl ProjectTreeProvider,
+    current_tree: &SyntaxTree,
+    current_path: &str,
+    byte_offset: usize,
+    origin_span: Span,
+    name: &str,
+) -> Option<NavigationLocation> {
+    let builtin_paths = provider.builtin_paths();
+
+    // 0. Implicit-receiver trailing block call (e.g. `option("A")` inside `choice("Pick") { ... }`).
+    let nt = non_trivia_tokens(current_tree);
+    if let Some(recv_type) =
+        enclosing_implicit_receiver_type(current_tree, &nt, byte_offset, provider.host_symbols())
+    {
+        for bp in &builtin_paths {
+            if let Some((_, btree)) = provider.builtin_tree(bp)
+                && let Some(span) = find_extend_method_for_type_span(btree, &recv_type, name)
+                && !(bp == current_path && span == origin_span)
+            {
+                return Some(location_from_span(bp, btree.source.as_ref(), span));
+            }
+        }
+    }
+
+    // 1. Prefer top-level declarations in global built-in files (e.g. `dialogue.hks`, `ui.hks`, `core.hks`).
+    for pass in [0u8, 1u8] {
+        for bp in &builtin_paths {
+            let Some((cmod, btree)) = provider.builtin_tree(bp) else {
+                continue;
+            };
+            let is_global_file = cmod.is_none();
+            if (pass == 0 && !is_global_file) || (pass == 1 && is_global_file) {
+                continue;
+            }
+            if let Some(span) = find_top_level_decl_span(btree, name, false)
+                && !(bp == current_path && span == origin_span)
+            {
+                return Some(location_from_span(bp, btree.source.as_ref(), span));
+            }
+        }
+    }
+
+    // 2. Built-in namespace/module identifier (`scene`, `audio`, `movie`, `storage`, `story`, `clock`, `printer`, `stage`, `profile`, `ui`).
+    for bp in provider.resolve_builtin_module_paths(name) {
+        if bp == current_path {
+            continue;
+        }
+        if let Some((_, btree)) = provider.builtin_tree(&bp) {
+            return Some(location_from_span(
+                &bp,
+                btree.source.as_ref(),
+                Span { start: 0, end: 0 },
+            ));
+        }
+    }
+
+    None
 }
 
 fn with_tree<R>(
@@ -736,29 +1045,51 @@ pub(crate) fn goto_definition(
 
     match target {
         NavTarget::Module(canonical_module) => {
-            let target_path = provider.resolve_module_path(&canonical_module)?;
-            with_tree(provider, &target_path, |_, target_tree| {
-                location_from_span(
-                    &target_path,
-                    target_tree.source.as_ref(),
-                    Span { start: 0, end: 0 },
-                )
-            })
+            if let Some(target_path) = provider.resolve_module_path(&canonical_module) {
+                return with_tree(provider, &target_path, |_, target_tree| {
+                    location_from_span(
+                        &target_path,
+                        target_tree.source.as_ref(),
+                        Span { start: 0, end: 0 },
+                    )
+                });
+            }
+            for bp in provider.resolve_builtin_module_paths(&canonical_module) {
+                if let Some((_, btree)) = provider.builtin_tree(&bp) {
+                    return Some(location_from_span(
+                        &bp,
+                        btree.source.as_ref(),
+                        Span { start: 0, end: 0 },
+                    ));
+                }
+            }
+            None
         }
         NavTarget::ModuleMember {
             canonical_module,
             member,
         } => {
-            let target_path = provider.resolve_module_path(&canonical_module)?;
-            with_tree(provider, &target_path, |_, target_tree| {
-                let decl_span = find_top_level_decl_span(target_tree, &member, false)
-                    .or_else(|| find_extend_method_span(target_tree, &member, false))
-                    .unwrap_or(Span { start: 0, end: 0 });
-                location_from_span(&target_path, target_tree.source.as_ref(), decl_span)
-            })
-            .filter(|loc| !(loc.path == path && loc.span == origin_span))
+            if let Some(target_path) = provider.resolve_module_path(&canonical_module) {
+                return with_tree(provider, &target_path, |_, target_tree| {
+                    let decl_span = find_top_level_decl_span(target_tree, &member, false)
+                        .or_else(|| find_extend_method_span(target_tree, &member, false))
+                        .unwrap_or(Span { start: 0, end: 0 });
+                    location_from_span(&target_path, target_tree.source.as_ref(), decl_span)
+                })
+                .filter(|loc| !(loc.path == path && loc.span == origin_span));
+            }
+            for bp in provider.resolve_builtin_module_paths(&canonical_module) {
+                if let Some((_, btree)) = provider.builtin_tree(&bp)
+                    && let Some(decl_span) = find_top_level_decl_span(btree, &member, false)
+                        .or_else(|| find_extend_method_span(btree, &member, false))
+                    && !(bp == path && decl_span == origin_span)
+                {
+                    return Some(location_from_span(&bp, btree.source.as_ref(), decl_span));
+                }
+            }
+            None
         }
-        NavTarget::MemberMethod(method) => {
+        NavTarget::MemberMethod { receiver, method } => {
             if let Some(span) = find_extend_method_span(tree, &method, false)
                 && span != origin_span
             {
@@ -780,16 +1111,19 @@ pub(crate) fn goto_definition(
                     return Some(loc);
                 }
             }
-            None
+            resolve_builtin_member(provider, path, origin_span, receiver.as_deref(), &method)
         }
         NavTarget::LocalSymbol(name) => {
-            let ast = tree.ast.as_ref()?;
-            let decl_span =
-                find_local_decl_span_in_stmts(tree, &ast.statements, &name, byte_offset)?;
-            if decl_span == origin_span {
-                return None;
+            if let Some(ast) = tree.ast.as_ref()
+                && let Some(decl_span) =
+                    find_local_decl_span_in_stmts(tree, &ast.statements, &name, byte_offset)
+            {
+                if decl_span == origin_span {
+                    return None;
+                }
+                return Some(location_from_span(path, tree.source.as_ref(), decl_span));
             }
-            Some(location_from_span(path, tree.source.as_ref(), decl_span))
+            resolve_builtin_global_or_module(provider, tree, path, byte_offset, origin_span, &name)
         }
     }
 }
@@ -901,7 +1235,7 @@ fn collect_refs_in_tree(
                 }
             }
         }
-        NavTarget::MemberMethod(method) => {
+        NavTarget::MemberMethod { method, .. } => {
             for (i, tok) in nt.iter().enumerate() {
                 if tok.kind != TokenKind::Ident || &source[tok.span.start..tok.span.end] != method {
                     continue;
@@ -971,7 +1305,8 @@ pub(crate) fn find_references(
                 });
             }
         }
-        NavTarget::ModuleMember { member, .. } | NavTarget::MemberMethod(member) => {
+        NavTarget::ModuleMember { member, .. }
+        | NavTarget::MemberMethod { method: member, .. } => {
             for p in provider.all_project_paths() {
                 if p != path
                     && provider.open_tree(&p).is_none()

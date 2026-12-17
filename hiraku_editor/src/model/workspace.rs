@@ -162,8 +162,11 @@ pub fn save_draft_snapshot(drafts_dir: &Path, snapshot: &DraftSnapshot) -> Resul
     fs::create_dir_all(&files_root)
         .map_err(|e| format!("Failed creating {}: {e}", files_root.display()))?;
 
-    // Write each dirty script atomically into `temp/drafts/files/<rel>`.
+    // Write each dirty script atomically into `temp/drafts/files/<rel>` (never virtual builtin:// files).
     for (rel, source) in &snapshot.dirty_files {
+        if hiraku_lsp::is_builtin_uri(rel) {
+            continue;
+        }
         let target = files_root.join(rel);
         write_file_atomic(&target, source.as_bytes())?;
     }
@@ -186,6 +189,9 @@ pub fn save_draft_snapshot(drafts_dir: &Path, snapshot: &DraftSnapshot) -> Resul
     ));
     out.push_str("    dirtyFiles: [\n");
     for rel in snapshot.dirty_files.keys() {
+        if hiraku_lsp::is_builtin_uri(rel) {
+            continue;
+        }
         out.push_str(&format!("        \"{}\",\n", escape_hson_str(rel)));
     }
     out.push_str("    ],\n");
@@ -944,12 +950,16 @@ pub fn load_workspace_session(path: &Path) -> Option<WorkspaceSession> {
         session.open_tabs = arr
             .iter()
             .filter_map(|v| match v {
-                HsonValue::String(s) if !s.is_empty() => Some(s.clone()),
+                HsonValue::String(s) if !s.is_empty() && !hiraku_lsp::is_builtin_uri(s) => {
+                    Some(s.clone())
+                }
                 _ => None,
             })
             .collect();
     }
-    if let Some(s) = map.get("activeTab").and_then(hson_as_nonempty_str) {
+    if let Some(s) = map.get("activeTab").and_then(hson_as_nonempty_str)
+        && !hiraku_lsp::is_builtin_uri(&s)
+    {
         session.active_tab = Some(s);
     }
     if let Some(s) = map.get("graphScope").and_then(hson_as_nonempty_str) {
@@ -984,13 +994,16 @@ pub fn save_workspace_session(path: &Path, session: &WorkspaceSession) -> Result
     let tabs_str = session
         .open_tabs
         .iter()
+        .filter(|t| !hiraku_lsp::is_builtin_uri(t))
         .map(|t| format!("\"{}\"", escape_hson_str(t)))
         .collect::<Vec<_>>()
         .join(", ");
     let mut out = String::new();
     out.push_str(".{\n");
     out.push_str(&format!("    openTabs: [{tabs_str}],\n"));
-    if let Some(active) = &session.active_tab {
+    if let Some(active) = &session.active_tab
+        && !hiraku_lsp::is_builtin_uri(active)
+    {
         out.push_str(&format!(
             "    activeTab: \"{}\",\n",
             escape_hson_str(active)
@@ -1367,5 +1380,32 @@ mod tests {
             template.contains("}.gap(20).centered()"),
             "UiScreenTemplate::Choice should center choiceOptions:\n{template}"
         );
+    }
+
+    #[test]
+    fn workspace_session_never_persists_virtual_builtin_tabs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hiraku_editor_test_builtin_session_{}",
+            unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let sess_path = tmp.join(WORKSPACE_SESSION_FILE);
+
+        let session = WorkspaceSession {
+            open_tabs: vec![
+                "scripts/entry.hks".into(),
+                "builtin://dialogue.hks".into(),
+                "builtin://scene.hks".into(),
+            ],
+            active_tab: Some("builtin://dialogue.hks".into()),
+            ..Default::default()
+        };
+        save_workspace_session(&sess_path, &session).unwrap();
+        let reloaded = load_workspace_session(&sess_path).unwrap();
+        assert_eq!(reloaded.open_tabs, vec!["scripts/entry.hks".to_string()]);
+        assert_eq!(reloaded.active_tab, None);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

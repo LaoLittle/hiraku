@@ -22,11 +22,12 @@ use bevy::{
     },
     picking::cursor::EntityCursor,
     prelude::*,
-    text::FontSourceTemplate,
+    text::{EditableText, FontSourceTemplate, TextLayoutInfo},
+    ui::UiSystems,
     ui_widgets::Activate,
     window::{
         PrimaryWindow, RequestRedraw, SystemCursorIcon, WindowCloseRequested, WindowClosed,
-        WindowRef,
+        WindowCreated, WindowRef, WindowScaleFactorChanged,
     },
 };
 
@@ -38,7 +39,7 @@ use crate::layout::{
     WorkbenchWorkspaceTab,
 };
 use crate::model::EditorProject;
-use crate::theme::colors;
+use crate::theme::{EditorPalette, ThemeManager, colors};
 use crate::ui::{
     about_window::{AboutBackdrop, AboutFrame, AboutHeader, AboutWindowState},
     character_preview::CharactersWorkspaceRoot,
@@ -107,7 +108,7 @@ impl DetachablePanel {
             Self::UiEditor => (1360, 840),
             Self::EditorLog => (640, 420),
             Self::FilePicker => (880, 580),
-            Self::Preferences => (900, 640),
+            Self::Preferences => (920, 660),
             Self::About => (660, 520),
         }
     }
@@ -303,10 +304,21 @@ impl Plugin for MultiWindowPlugin {
                 dock_workbench_panels_on_hub_return,
                 process_detach_and_dock_requests,
                 sync_detach_button_visuals,
+                sync_secondary_window_camera_dpi,
             )
                 .chain(),
+        )
+        .add_systems(
+            PostUpdate,
+            sync_secondary_window_text_scale.after(UiSystems::PostLayout),
         );
     }
+}
+
+fn active_palette(theme: Option<&ThemeManager>) -> EditorPalette {
+    theme
+        .map(|t| t.active.clone())
+        .unwrap_or_else(EditorPalette::dark)
 }
 
 fn spawn_secondary_window_shell(
@@ -315,6 +327,7 @@ fn spawn_secondary_window_shell(
     title: String,
     width: u32,
     height: u32,
+    palette: &EditorPalette,
 ) -> (Entity, Entity, Entity, Entity, Option<Entity>) {
     let win_entity = commands
         .spawn(configure_editor_window(title.clone(), (width, height)))
@@ -339,6 +352,11 @@ fn spawn_secondary_window_shell(
         12.0
     };
 
+    let workspace_bg = palette.workspace_bg;
+    let toolbar_bg = palette.toolbar_bg;
+    let panel_border = palette.panel_border;
+    let text_primary = palette.text_primary;
+
     let shell_root = commands
         .spawn((
             Node {
@@ -350,7 +368,7 @@ fn spawn_secondary_window_shell(
                 overflow: Overflow::clip(),
                 ..default()
             },
-            BackgroundColor(colors::WORKSPACE_BG),
+            BackgroundColor(workspace_bg),
             UiTargetCamera(cam_entity),
         ))
         .id();
@@ -395,8 +413,8 @@ fn spawn_secondary_window_shell(
                     border: UiRect::bottom(px(1)),
                     ..default()
                 },
-                BackgroundColor(colors::TOOLBAR_BG),
-                BorderColor::all(colors::PANEL_BORDER),
+                BackgroundColor(toolbar_bg),
+                BorderColor::all(panel_border),
                 WindowDragRegion,
                 WindowChromeTarget(Some(win_entity)),
             ))
@@ -431,8 +449,8 @@ fn spawn_secondary_window_shell(
                     },
                     border: UiRect::bottom(px(1)),
                 }
-                BackgroundColor({colors::TOOLBAR_BG})
-                BorderColor::all(colors::PANEL_BORDER)
+                BackgroundColor({toolbar_bg})
+                BorderColor::all(panel_border)
                 WindowDragRegion
                 WindowChromeTarget({Some(win_entity)})
                 on(on_titlebar_drag_press)
@@ -451,9 +469,9 @@ fn spawn_secondary_window_shell(
                         SecondaryWindowTitleLabel(panel)
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::BOLD),
-                            font_size: FontSize::Px(12.5),
+                            font_size: FontSize::Px(13.0),
                         }
-                        TextColor({colors::TEXT_PRIMARY})
+                        TextColor({text_primary})
                         Pickable::IGNORE
                     ]
                     --
@@ -575,9 +593,11 @@ impl<'w, 's> PanelRootQueries<'w, 's> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detach_panel_now(
     panel: DetachablePanel,
     title_override: Option<String>,
+    palette: &EditorPalette,
     commands: &mut Commands,
     multi: &mut MultiWindowManager,
     roots: &PanelRootQueries,
@@ -598,7 +618,7 @@ fn detach_panel_now(
     let (w, h) = panel.default_window_size();
     let title = title_override.unwrap_or_else(|| panel.default_window_title().to_string());
     let (win_entity, cam_entity, shell_root, content_slot, header_slot) =
-        spawn_secondary_window_shell(commands, panel, title, w, h);
+        spawn_secondary_window_shell(commands, panel, title, w, h, palette);
 
     commands
         .entity(panel_root)
@@ -696,7 +716,7 @@ fn detach_panel_now(
                 n.display = Display::Flex;
             }
             if let Ok(mut bg) = q_bg.get_mut(panel_root) {
-                bg.0 = colors::PANEL_BG;
+                bg.0 = palette.panel_bg;
             }
             let (frame_ent, hdr_ent) = match panel {
                 DetachablePanel::FilePicker => {
@@ -741,8 +761,10 @@ fn detach_panel_now(
     redraw.write(RequestRedraw);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dock_panel_now(
     panel: DetachablePanel,
+    palette: &EditorPalette,
     commands: &mut Commands,
     multi: &mut MultiWindowManager,
     roots: &PanelRootQueries,
@@ -779,7 +801,7 @@ fn dock_panel_now(
             };
         }
         if let Ok(mut bg) = q_bg.get_mut(header_ent) {
-            bg.0 = colors::PANEL_HEADER_BG;
+            bg.0 = palette.panel_header_bg;
         }
         if panel == DetachablePanel::EditorLog
             && let Ok(mut cursor) = q_cursors.get_mut(header_ent)
@@ -907,6 +929,7 @@ fn dock_panel_now(
 fn handle_secondary_window_close_events(
     mut close_req: MessageReader<WindowCloseRequested>,
     mut closed: MessageReader<WindowClosed>,
+    theme: Option<Res<ThemeManager>>,
     mut commands: Commands,
     mut multi: ResMut<MultiWindowManager>,
     mut file_dialog: ResMut<FileDialogState>,
@@ -920,6 +943,7 @@ fn handle_secondary_window_close_events(
     q_windows: Query<Entity, With<Window>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    let palette = active_palette(theme.as_deref());
     let mut to_dock: Vec<DetachablePanel> = Vec::new();
     for ev in close_req.read() {
         if let Some(panel) = multi.panel_for_window(ev.window) {
@@ -962,6 +986,7 @@ fn handle_secondary_window_close_events(
         }
         dock_panel_now(
             panel,
+            &palette,
             &mut commands,
             &mut multi,
             &roots,
@@ -976,8 +1001,10 @@ fn handle_secondary_window_close_events(
 
 /// Automatically opens the in-app File Picker in its own dedicated native OS window in desktop
 /// windowed mode, and closes/re-docks it when the dialog finishes or is cancelled.
+#[allow(clippy::too_many_arguments)]
 fn sync_file_picker_os_window(
     headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
+    theme: Option<Res<ThemeManager>>,
     file_dialog: Res<FileDialogState>,
     mut commands: Commands,
     mut multi: ResMut<MultiWindowManager>,
@@ -997,11 +1024,13 @@ fn sync_file_picker_os_window(
         return;
     }
 
+    let palette = active_palette(theme.as_deref());
     let is_detached = multi.is_detached(DetachablePanel::FilePicker);
     if file_dialog.open && !is_detached {
         detach_panel_now(
             DetachablePanel::FilePicker,
             Some(file_dialog.title.clone()),
+            &palette,
             &mut commands,
             &mut multi,
             &roots,
@@ -1027,6 +1056,7 @@ fn sync_file_picker_os_window(
     } else if !file_dialog.open && is_detached {
         dock_panel_now(
             DetachablePanel::FilePicker,
+            &palette,
             &mut commands,
             &mut multi,
             &roots,
@@ -1044,6 +1074,7 @@ fn sync_file_picker_os_window(
 #[allow(clippy::too_many_arguments)]
 fn sync_preferences_and_about_os_windows(
     headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
+    theme: Option<Res<ThemeManager>>,
     pref_state: Res<ProjectSettingsPanelState>,
     about_state: Res<AboutWindowState>,
     mut commands: Commands,
@@ -1063,6 +1094,7 @@ fn sync_preferences_and_about_os_windows(
         return;
     }
 
+    let palette = active_palette(theme.as_deref());
     for (panel, is_open, title) in [
         (
             DetachablePanel::Preferences,
@@ -1076,6 +1108,7 @@ fn sync_preferences_and_about_os_windows(
             detach_panel_now(
                 panel,
                 Some(title),
+                &palette,
                 &mut commands,
                 &mut multi,
                 &roots,
@@ -1101,6 +1134,7 @@ fn sync_preferences_and_about_os_windows(
         } else if !is_open && is_detached {
             dock_panel_now(
                 panel,
+                &palette,
                 &mut commands,
                 &mut multi,
                 &roots,
@@ -1115,7 +1149,9 @@ fn sync_preferences_and_about_os_windows(
 }
 
 /// Keeps a popped-out Editor Log OS window in sync with `project.log_window_open`.
+#[allow(clippy::too_many_arguments)]
 fn sync_editor_log_os_window(
+    theme: Option<Res<ThemeManager>>,
     project: Res<EditorProject>,
     mut commands: Commands,
     mut multi: ResMut<MultiWindowManager>,
@@ -1127,8 +1163,10 @@ fn sync_editor_log_os_window(
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
     if !project.log_window_open && multi.is_detached(DetachablePanel::EditorLog) {
+        let palette = active_palette(theme.as_deref());
         dock_panel_now(
             DetachablePanel::EditorLog,
+            &palette,
             &mut commands,
             &mut multi,
             &roots,
@@ -1142,7 +1180,9 @@ fn sync_editor_log_os_window(
 }
 
 /// Automatically re-docks workbench-only panels when returning to the Hub Start Screen.
+#[allow(clippy::too_many_arguments)]
 fn dock_workbench_panels_on_hub_return(
+    theme: Option<Res<ThemeManager>>,
     view_mode: Res<AppViewMode>,
     mut commands: Commands,
     mut multi: ResMut<MultiWindowManager>,
@@ -1156,6 +1196,7 @@ fn dock_workbench_panels_on_hub_return(
     if *view_mode != AppViewMode::Hub {
         return;
     }
+    let palette = active_palette(theme.as_deref());
     let panels: Vec<DetachablePanel> = multi
         .detached
         .keys()
@@ -1165,6 +1206,7 @@ fn dock_workbench_panels_on_hub_return(
     for panel in panels {
         dock_panel_now(
             panel,
+            &palette,
             &mut commands,
             &mut multi,
             &roots,
@@ -1177,8 +1219,10 @@ fn dock_workbench_panels_on_hub_return(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_detach_and_dock_requests(
     headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
+    theme: Option<Res<ThemeManager>>,
     mut toggle_rx: MessageReader<ToggleDetachPanelRequest>,
     mut dock_rx: MessageReader<DockPanelRequest>,
     mut commands: Commands,
@@ -1193,9 +1237,11 @@ fn process_detach_and_dock_requests(
     mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
+    let palette = active_palette(theme.as_deref());
     for req in dock_rx.read() {
         dock_panel_now(
             req.0,
+            &palette,
             &mut commands,
             &mut multi,
             &roots,
@@ -1212,6 +1258,7 @@ fn process_detach_and_dock_requests(
         if multi.is_detached(panel) {
             dock_panel_now(
                 panel,
+                &palette,
                 &mut commands,
                 &mut multi,
                 &roots,
@@ -1229,6 +1276,7 @@ fn process_detach_and_dock_requests(
             detach_panel_now(
                 panel,
                 None,
+                &palette,
                 &mut commands,
                 &mut multi,
                 &roots,
@@ -1240,6 +1288,131 @@ fn process_detach_and_dock_requests(
                 &mut redraw,
             );
         }
+    }
+}
+
+/// Ensures every detached secondary OS window's UI camera tracks the OS window's true HiDPI
+/// `scale_factor` and `physical_size` immediately after creation or monitor-DPI changes.
+///
+/// Without this guard, a newly spawned secondary OS window renders its first frame at the
+/// pre-winit default `scale_factor = 1.0`, and reactive desktop redraws can leave camera
+/// `target_info` stale until a manual resize/interaction occurs.
+fn sync_secondary_window_camera_dpi(
+    multi: Res<MultiWindowManager>,
+    mut created: MessageReader<WindowCreated>,
+    mut rescaled: MessageReader<WindowScaleFactorChanged>,
+    q_windows: Query<&Window>,
+    mut q_cams: Query<(&Camera, &mut Projection)>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if multi.detached.is_empty() {
+        created.clear();
+        rescaled.clear();
+        return;
+    }
+
+    let mut flagged_windows: Vec<Entity> = Vec::new();
+    for ev in created.read() {
+        if multi.panel_for_window(ev.window).is_some() {
+            flagged_windows.push(ev.window);
+        }
+    }
+    for ev in rescaled.read() {
+        if multi.panel_for_window(ev.window).is_some() && !flagged_windows.contains(&ev.window) {
+            flagged_windows.push(ev.window);
+        }
+    }
+
+    let mut needs_redraw = false;
+    for info in multi.detached.values() {
+        let Ok(win) = q_windows.get(info.window) else {
+            continue;
+        };
+        let Ok((cam, mut proj)) = q_cams.get_mut(info.camera) else {
+            continue;
+        };
+        let win_scale = win.resolution.scale_factor();
+        let win_phys = win.resolution.physical_size();
+        let scale_mismatch = cam
+            .target_scaling_factor()
+            .is_none_or(|cam_scale| (cam_scale - win_scale).abs() > 1e-3);
+        let size_mismatch = cam
+            .physical_viewport_size()
+            .is_none_or(|cam_phys| cam_phys != win_phys);
+        if scale_mismatch || size_mismatch || flagged_windows.contains(&info.window) {
+            // Marking `Projection` changed causes `bevy_render::camera::camera_system` to refresh
+            // `Camera::computed.target_info` from the live `WindowResolution` on this frame.
+            proj.set_changed();
+            needs_redraw = true;
+        }
+    }
+    if needs_redraw {
+        redraw.write(RequestRedraw);
+    }
+}
+
+/// Guards against stale `1.0x`-rasterized `Text` or `EditableText` glyphs inside a HiDPI
+/// secondary OS window (e.g. `2.0x` macOS Retina) by forcing re-measurement whenever a node's
+/// `TextLayoutInfo.scale_factor` lags its `ComputedUiRenderTargetInfo.scale_factor()`.
+#[allow(clippy::type_complexity)]
+fn sync_secondary_window_text_scale(
+    multi: Res<MultiWindowManager>,
+    mut q_texts: Query<
+        (
+            &ComputedUiTargetCamera,
+            &ComputedUiRenderTargetInfo,
+            &TextLayoutInfo,
+            &mut TextFont,
+        ),
+        (With<Text>, Without<EditableText>),
+    >,
+    mut q_inputs: Query<
+        (
+            &ComputedUiTargetCamera,
+            &ComputedUiRenderTargetInfo,
+            &TextLayoutInfo,
+            &mut EditableText,
+        ),
+        With<EditableText>,
+    >,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if multi.detached.is_empty() {
+        return;
+    }
+    let is_detached_cam = |cam: Option<Entity>| {
+        cam.is_some_and(|c| multi.detached.values().any(|info| info.camera == c))
+    };
+
+    let mut refreshed = false;
+    for (target_cam, target_info, layout_info, mut font) in &mut q_texts {
+        if !is_detached_cam(target_cam.get()) {
+            continue;
+        }
+        let expected = target_info.scale_factor();
+        if expected > 0.0
+            && layout_info.scale_factor > 0.0
+            && (layout_info.scale_factor - expected).abs() > 1e-3
+        {
+            font.set_changed();
+            refreshed = true;
+        }
+    }
+    for (target_cam, target_info, layout_info, mut editable) in &mut q_inputs {
+        if !is_detached_cam(target_cam.get()) {
+            continue;
+        }
+        let expected = target_info.scale_factor();
+        if expected > 0.0
+            && layout_info.scale_factor > 0.0
+            && (layout_info.scale_factor - expected).abs() > 1e-3
+        {
+            editable.set_changed();
+            refreshed = true;
+        }
+    }
+    if refreshed {
+        redraw.write(RequestRedraw);
     }
 }
 
@@ -1428,6 +1601,197 @@ mod tests {
         assert_eq!(
             app.world().get::<BackgroundColor>(header).map(|b| b.0),
             Some(colors::PANEL_HEADER_BG)
+        );
+    }
+
+    #[test]
+    fn secondary_window_dpi_sync_detects_stale_camera_and_stale_text_scale() {
+        use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
+        use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+        use bevy::ui::{UiScale, update::propagate_ui_target_cameras};
+
+        #[derive(Resource, Default)]
+        struct ChangeSpy {
+            proj_changed: usize,
+            font_changed: usize,
+        }
+
+        fn spy_proj(q: Query<(), Changed<Projection>>, mut spy: ResMut<ChangeSpy>) {
+            spy.proj_changed += q.iter().count();
+        }
+        fn spy_font(q: Query<(), Changed<TextFont>>, mut spy: ResMut<ChangeSpy>) {
+            spy.font_changed += q.iter().count();
+        }
+
+        let mut app = App::new();
+        app.init_resource::<MultiWindowManager>()
+            .init_resource::<UiScale>()
+            .init_resource::<ChangeSpy>()
+            .add_message::<WindowCreated>()
+            .add_message::<WindowScaleFactorChanged>()
+            .add_message::<RequestRedraw>()
+            .add_plugins((
+                HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+                HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+            ))
+            .add_systems(
+                Update,
+                (sync_secondary_window_camera_dpi, spy_proj).chain(),
+            )
+            .add_systems(
+                PostUpdate,
+                (
+                    propagate_ui_target_cameras
+                        .before(PropagateSet::<ComputedUiTargetCamera>::default())
+                        .before(PropagateSet::<ComputedUiRenderTargetInfo>::default()),
+                    (sync_secondary_window_text_scale, spy_font)
+                        .chain()
+                        .after(PropagateSet::<ComputedUiTargetCamera>::default())
+                        .after(PropagateSet::<ComputedUiRenderTargetInfo>::default()),
+                ),
+            );
+
+        let mut win = Window::default();
+        win.resolution.set_physical_resolution(1840, 1320);
+        win.resolution.set_scale_factor(2.0);
+        let win_ent = app.world_mut().spawn(win).id();
+
+        let cam_ent = app
+            .world_mut()
+            .spawn((
+                Camera2d,
+                Camera {
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::new(920, 660),
+                            scale_factor: 1.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ))
+            .id();
+
+        let _text_ent = app
+            .world_mut()
+            .spawn((
+                Node::default(),
+                UiTargetCamera(cam_ent),
+                Text::new("Theme"),
+                TextFont::default(),
+                TextLayoutInfo {
+                    scale_factor: 1.0,
+                    ..default()
+                },
+            ))
+            .id();
+
+        // Warm-up frame before detaching so initial `Added` change ticks settle.
+        app.update();
+        app.world_mut().resource_mut::<ChangeSpy>().proj_changed = 0;
+        app.world_mut().resource_mut::<ChangeSpy>().font_changed = 0;
+
+        app.world_mut().resource_mut::<MultiWindowManager>().detached.insert(
+            DetachablePanel::Preferences,
+            DetachedWindowInfo {
+                window: win_ent,
+                camera: cam_ent,
+                shell_root: Entity::PLACEHOLDER,
+                panel_root: Entity::PLACEHOLDER,
+                transferred_header: None,
+            },
+        );
+
+        // Phase 1: Camera target_info lags behind Window's 2.0x HiDPI resolution -> Projection
+        // must be marked changed and RequestRedraw emitted.
+        app.update();
+        assert!(
+            app.world().resource::<Messages<RequestRedraw>>().len() >= 1,
+            "DPI mismatch between secondary Window and Camera must schedule a redraw"
+        );
+        assert!(
+            app.world().resource::<ChangeSpy>().proj_changed >= 1,
+            "sync_secondary_window_camera_dpi must mark Projection changed"
+        );
+
+        // Phase 2: Camera target_info catches up to 2.0x while TextLayoutInfo stays stuck at 1.0x.
+        // `propagate_ui_target_cameras` propagates 2.0x to `text_ent`, and
+        // `sync_secondary_window_text_scale` must mark `TextFont` changed to force re-rasterization.
+        app.world_mut()
+            .entity_mut(cam_ent)
+            .get_mut::<Camera>()
+            .unwrap()
+            .computed
+            .target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(1840, 1320),
+            scale_factor: 2.0,
+        });
+        app.world_mut().resource_mut::<Messages<RequestRedraw>>().clear();
+        app.world_mut().resource_mut::<ChangeSpy>().font_changed = 0;
+        app.update();
+        app.update();
+
+        assert!(
+            app.world().resource::<Messages<RequestRedraw>>().len() >= 1,
+            "Stale 1.0x TextLayoutInfo inside 2.0x secondary window must schedule a redraw"
+        );
+        assert!(
+            app.world().resource::<ChangeSpy>().font_changed >= 1,
+            "sync_secondary_window_text_scale must mark TextFont changed on stale 1.0x text"
+        );
+    }
+
+    #[test]
+    fn secondary_window_shell_uses_active_bright_theme_palette() {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ))
+        .init_asset::<Font>()
+        .init_resource::<MultiWindowManager>()
+        .init_resource::<EditorLayoutState>()
+        .init_resource::<WorkbenchWorkspaceTab>()
+        .insert_resource(ThemeManager::new(crate::theme::ThemePreference::Bright))
+        .insert_resource(EditorProject::load_embedded_demo())
+        .add_message::<ToggleDetachPanelRequest>()
+        .add_message::<DockPanelRequest>()
+        .add_message::<RequestRedraw>()
+        .add_systems(Update, process_detach_and_dock_requests);
+
+        let bright = EditorPalette::bright();
+        let world = app.world_mut();
+        let root = world.spawn((Node::default(), EditorRootNode)).id();
+        let pref = world
+            .spawn((
+                Node::default(),
+                ProjectSettingsBackdrop,
+                BackgroundColor(bright.panel_bg),
+                ChildOf(root),
+            ))
+            .id();
+
+        app.world_mut()
+            .write_message(ToggleDetachPanelRequest(DetachablePanel::Preferences));
+        app.update();
+
+        let info = *app
+            .world()
+            .resource::<MultiWindowManager>()
+            .detached
+            .get(&DetachablePanel::Preferences)
+            .expect("Preferences should detach");
+        assert_eq!(
+            app.world()
+                .get::<BackgroundColor>(info.shell_root)
+                .map(|b| b.0),
+            Some(bright.workspace_bg)
+        );
+        assert_eq!(
+            app.world().get::<BackgroundColor>(pref).map(|b| b.0),
+            Some(bright.panel_bg)
         );
     }
 }

@@ -1,6 +1,7 @@
 //! Small synchronous LSP server. JSON and stdio live here, not in the language VM.
 //! Open document buffers are authoritative; the server never writes project files.
 pub mod analysis;
+pub mod builtins;
 pub mod completion;
 pub mod highlight;
 pub mod hover;
@@ -9,6 +10,10 @@ pub mod semantic;
 pub mod service;
 
 pub use analysis::{Analysis, Diagnostic, Severity};
+pub use builtins::{
+    BUILTIN_URI_PREFIX, BuiltinLibraryFile, builtin_uri_for_name, core_builtin_file,
+    is_builtin_uri, synthesize_builtin_files,
+};
 pub use completion::{CompletionItem, CompletionKind, CompletionSymbol, TextEdit};
 pub use highlight::{HighlightKind, HighlightToken, highlight_range};
 pub use hover::{HoverInfo, extract_doc_comment, extract_module_doc, hover_in_tree};

@@ -15,6 +15,7 @@ use hiraku_script::{
 
 use crate::{
     analysis::{self, Diagnostic},
+    builtins::{self, BuiltinLibraryFile},
     completion::{self, CompletionItem, CompletionKind, CompletionSymbol},
     highlight::{self, HighlightToken},
     hover::{self, HoverInfo},
@@ -86,14 +87,25 @@ struct OpenDocument {
     snapshot: DocumentSnapshot,
 }
 
+struct BuiltinDocument {
+    canonical_module: Option<String>,
+    explicit: bool,
+    tree: SyntaxTree,
+}
+
 /// Stateful, synchronous, transport-free language service.
 ///
 /// Caches parsed [`SyntaxTree`]s per open document and per-module exported symbols
 /// so completions, diagnostics, highlights, and formatting run in-process with zero RPC.
-#[derive(Default)]
 pub struct LanguageService {
     documents: BTreeMap<String, OpenDocument>,
     host_symbols: Vec<CompletionSymbol>,
+    /// Verbatim embedded stdlib `.hks` files registered by the host (`dialogue.hks`, `ui.hks`, `profile.hks`).
+    explicit_builtins: Vec<BuiltinLibraryFile>,
+    /// Parsed read-only built-in library trees (explicit stdlibs + synthesized native API declarations).
+    builtin_documents: BTreeMap<String, BuiltinDocument>,
+    /// Deterministic search order for `builtin_documents` (explicit stdlibs first, then synthesized).
+    builtin_order: Vec<String>,
     /// Per-file exported symbols + foldhash source fingerprint indexed by project-relative path.
     module_exports: BTreeMap<String, (u64, Vec<CompletionSymbol>)>,
     /// Per-file canonical module name + raw source text for cross-file Go to Definition / Find References.
@@ -103,6 +115,12 @@ pub struct LanguageService {
     /// Merged `host_symbols` + `module_exports`, rebuilt lazily when dirty.
     merged_symbols: Vec<CompletionSymbol>,
     symbols_dirty: bool,
+}
+
+impl Default for LanguageService {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 fn fast_source_fingerprint(canonical_module: Option<&str>, source: &str) -> u64 {
@@ -142,13 +160,79 @@ fn build_module_exports_from_tree(
 
 impl LanguageService {
     pub fn new() -> Self {
-        Self::default()
+        let mut svc = Self {
+            documents: BTreeMap::new(),
+            host_symbols: Vec::new(),
+            explicit_builtins: Vec::new(),
+            builtin_documents: BTreeMap::new(),
+            builtin_order: Vec::new(),
+            module_exports: BTreeMap::new(),
+            module_sources: BTreeMap::new(),
+            module_paths: BTreeMap::new(),
+            merged_symbols: Vec::new(),
+            symbols_dirty: false,
+        };
+        svc.rebuild_builtins();
+        svc
     }
 
-    /// Replaces the engine/host built-in completion catalog (e.g. story/UI APIs and fluent methods).
+    /// Replaces the engine/host built-in completion catalog (e.g. story/UI APIs and fluent methods)
+    /// and regenerates virtual read-only `builtin://*.hks` declaration files.
     pub fn set_host_symbols(&mut self, symbols: Vec<CompletionSymbol>) {
         self.host_symbols = symbols;
         self.symbols_dirty = true;
+        self.rebuild_builtins();
+    }
+
+    /// Registers verbatim embedded standard library `.hks` files (such as `dialogue.hks`,
+    /// `ui.hks`, and `profile.hks`) served under `builtin://` URIs for Go to Definition.
+    pub fn set_builtin_sources(&mut self, files: Vec<BuiltinLibraryFile>) {
+        self.explicit_builtins = files;
+        self.rebuild_builtins();
+    }
+
+    /// Returns the read-only `.hks` source text for a `builtin://` virtual library URI.
+    pub fn builtin_source(&self, uri: &str) -> Option<&str> {
+        self.builtin_documents
+            .get(uri)
+            .map(|doc| doc.tree.source.as_ref())
+    }
+
+    /// Returns the canonical module name associated with a `builtin://` virtual library URI, if any.
+    pub fn builtin_canonical_module(&self, uri: &str) -> Option<&str> {
+        self.builtin_documents
+            .get(uri)
+            .and_then(|doc| doc.canonical_module.as_deref())
+    }
+
+    /// Returns all available read-only `builtin://` virtual library URIs in deterministic order.
+    pub fn builtin_uris(&self) -> &[String] {
+        &self.builtin_order
+    }
+
+    fn rebuild_builtins(&mut self) {
+        let explicit_uris: std::collections::BTreeSet<String> = self
+            .explicit_builtins
+            .iter()
+            .map(|f| builtins::builtin_uri_for_name(&f.uri))
+            .chain(std::iter::once(builtins::core_builtin_file().uri))
+            .collect();
+        let all = builtins::synthesize_builtin_files(&self.host_symbols, &self.explicit_builtins);
+        self.builtin_documents.clear();
+        self.builtin_order.clear();
+        for file in all {
+            let explicit = explicit_uris.contains(&file.uri);
+            let tree = SyntaxTree::parse(file.source);
+            self.builtin_order.push(file.uri.clone());
+            self.builtin_documents.insert(
+                file.uri,
+                BuiltinDocument {
+                    canonical_module: file.canonical_module,
+                    explicit,
+                    tree,
+                },
+            );
+        }
     }
 
     /// Updates the exported completion symbols for a single project module.
@@ -310,10 +394,12 @@ impl LanguageService {
         let (tree, snapshot) = match kind {
             DocumentKind::Hks => {
                 let tree = SyntaxTree::parse(source);
-                let fp = fast_source_fingerprint(canonical_module, source);
-                let exports = build_module_exports_from_tree(uri, canonical_module, &tree);
-                self.insert_module_exports(uri, fp, exports);
-                self.record_module_source(uri, canonical_module, tree.source.clone());
+                if !builtins::is_builtin_uri(uri) {
+                    let fp = fast_source_fingerprint(canonical_module, source);
+                    let exports = build_module_exports_from_tree(uri, canonical_module, &tree);
+                    self.insert_module_exports(uri, fp, exports);
+                    self.record_module_source(uri, canonical_module, tree.source.clone());
+                }
                 let snapshot = DocumentSnapshot {
                     diagnostics: analysis::diagnostics(&tree),
                     highlights: highlight::highlight_tree(&tree),
@@ -389,6 +475,15 @@ impl LanguageService {
             return None;
         }
         navigation::goto_definition(self, uri, byte_offset)
+    }
+
+    /// Returns the display name of the symbol, method, or `@module` reference at `byte_offset`.
+    pub fn symbol_name_at(&self, uri: &str, byte_offset: usize) -> Option<String> {
+        let doc = self.documents.get(uri)?;
+        if doc.kind != DocumentKind::Hks {
+            return None;
+        }
+        navigation::symbol_name_at(self, uri, byte_offset)
     }
 
     /// Finds all same-file and cross-module references to the symbol or module at `byte_offset`
@@ -535,11 +630,45 @@ impl ProjectTreeProvider for LanguageService {
     fn all_project_paths(&self) -> Vec<String> {
         let mut paths: Vec<String> = self.module_sources.keys().cloned().collect();
         for (path, doc) in &self.documents {
-            if doc.kind == DocumentKind::Hks && !self.module_sources.contains_key(path) {
+            if doc.kind == DocumentKind::Hks
+                && !builtins::is_builtin_uri(path)
+                && !self.module_sources.contains_key(path)
+            {
                 paths.push(path.clone());
             }
         }
         paths
+    }
+
+    fn builtin_paths(&self) -> Vec<String> {
+        self.builtin_order.clone()
+    }
+
+    fn builtin_tree(&self, path: &str) -> Option<(Option<&str>, &SyntaxTree)> {
+        let doc = self.builtin_documents.get(path)?;
+        Some((doc.canonical_module.as_deref(), &doc.tree))
+    }
+
+    fn resolve_builtin_module_paths(&self, canonical_module: &str) -> Vec<String> {
+        let mut explicit_matches = Vec::new();
+        let mut synth_matches = Vec::new();
+        for uri in &self.builtin_order {
+            if let Some(doc) = self.builtin_documents.get(uri)
+                && doc.canonical_module.as_deref() == Some(canonical_module)
+            {
+                if doc.explicit {
+                    explicit_matches.push(uri.clone());
+                } else {
+                    synth_matches.push(uri.clone());
+                }
+            }
+        }
+        explicit_matches.extend(synth_matches);
+        explicit_matches
+    }
+
+    fn host_symbols(&self) -> &[CompletionSymbol] {
+        &self.host_symbols
     }
 }
 
@@ -1368,5 +1497,260 @@ helper()
         assert_eq!(local_refs.len(), 1);
         assert_eq!(local_refs[0].path, "scripts/common.hks");
         assert_eq!(local_refs[0].line, 3);
+    }
+
+    #[test]
+    fn goto_definition_resolves_embedded_stdlibs_and_virtual_builtin_apis() {
+        let mut svc = LanguageService::new();
+        let dialogue_src = concat!(
+            "/// Character handle.\n",
+            "global struct Actor {\n    name: String\n}\n",
+            "/// Creates an actor handle.\n",
+            "global fn char(name: String) -> Actor { Actor.{ name: name } }\n",
+            "extend Actor {\n",
+            "    /// Selects a pose.\n",
+            "    global fn pose(self, value: String) -> Actor { self }\n",
+            "    /// Sets transition time.\n",
+            "    global fn time(self, value: Duration) -> Actor { self }\n",
+            "}\n",
+            "/// Speaks a line of dialogue.\n",
+            "global fn say(speaker: TextTemplate, text: TextTemplate) {}\n",
+        );
+        let profile_src = concat!(
+            "//! Persistent profile storage.\n",
+            "/// Reads a profile key.\n",
+            "global fn read<T: Deserialize>(key: String) -> T? { null }\n",
+        );
+        let ui_src = concat!(
+            "/// Creates a full-screen UI container.\n",
+            "global fn screen(content: () -> Unit) -> UiNode { content() }\n",
+        );
+        svc.set_builtin_sources(vec![
+            BuiltinLibraryFile::new("builtin://dialogue.hks", None, dialogue_src),
+            BuiltinLibraryFile::new(
+                "builtin://profile.hks",
+                Some("profile".to_string()),
+                profile_src,
+            ),
+            BuiltinLibraryFile::new("builtin://ui.hks", None, ui_src),
+        ]);
+        svc.set_host_symbols(vec![
+            CompletionSymbol {
+                name: "scene.hideCharacters".into(),
+                detail: "fn scene.hideCharacters() -> FadeTransition".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "audio.stopBgm".into(),
+                detail: "fn audio.stopBgm(Duration?)".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "movie.play".into(),
+                detail: "fn movie.play(String) -> MovieOperation".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "storage.save".into(),
+                detail: "fn storage.save(String)".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "story.goto".into(),
+                detail: "fn story.goto(Module)".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "clock.now".into(),
+                detail: "fn clock.now() -> Float".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "printer.hide".into(),
+                detail: "fn printer.hide()".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "stage.open".into(),
+                detail: "fn stage.open(String) -> StageLoadBuilder".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "bg".into(),
+                detail: "fn bg(String) -> BackgroundBuilder".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "bg.time".into(),
+                detail: "fn time(Duration) -> BackgroundBuilder".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "bgm".into(),
+                detail: "fn bgm(String) -> BgmBuilder".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "sfx".into(),
+                detail: "fn sfx(String) -> SfxBuilder".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "voice".into(),
+                detail: "fn voice(String) -> VoiceBuilder".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "delay".into(),
+                detail: "fn delay(Duration) -> DelayBuilder".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "choice".into(),
+                detail: "fn choice(String) -> ChoiceBuilder".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "option".into(),
+                detail: "fn option(String) -> ChoiceOption".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "par".into(),
+                detail: "fn par(() -> Unit) -> Task".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+            CompletionSymbol {
+                name: "seq".into(),
+                detail: "fn seq(() -> Unit) -> Task".into(),
+                kind: CompletionKind::Function,
+                documentation: None,
+            },
+        ]);
+
+        // Every generated built-in virtual file must parse cleanly with zero diagnostics.
+        for uri in svc.builtin_uris() {
+            assert!(builtins::is_builtin_uri(uri));
+            let src = svc.builtin_source(uri).expect("builtin source available");
+            let parsed = SyntaxTree::parse(src);
+            assert!(
+                parsed.errors.is_empty(),
+                "virtual builtin `{uri}` had parse errors: {:?}\n--- source ---\n{src}",
+                parsed.errors
+            );
+        }
+
+        let user_src = concat!(
+            "let hero = char(\"hero\")\n",
+            "hero.pose(\"smile\").time(0.3s)\n",
+            "say(\"Hero\", \"Hello\")\n",
+            "let v = profile.read<Int>(\"flag\")\n",
+            "let node = screen {}\n",
+            "scene.hideCharacters()\n",
+            "audio.stopBgm(0.5s)\n",
+            "movie.play(\"intro.mp4\")\n",
+            "storage.save(\"slot1\")\n",
+            "story.goto(@entry)\n",
+            "clock.now()\n",
+            "printer.hide()\n",
+            "stage.open(\"hall\")\n",
+            "bg(\"forest\").time(1s)\n",
+            "bgm(\"theme\")\n",
+            "sfx(\"click\")\n",
+            "voice(\"v01\")\n",
+            "delay(1s)\n",
+            "choice(\"Pick\") { option(\"A\") {} }\n",
+            "par { seq {} }\n",
+            "panic(\"boom\")\n",
+        );
+        svc.update_for_editor(
+            "scripts/entry.hks",
+            DocumentKind::Hks,
+            Some("scripts.entry"),
+            user_src,
+        );
+
+        let expect_def = |needle: &str, click_in_needle: &str, expected_uri: &str| {
+            let base = user_src
+                .find(needle)
+                .unwrap_or_else(|| panic!("needle `{needle}` not found"));
+            let rel = needle.find(click_in_needle).unwrap();
+            let off = base + rel + 1;
+            let loc = svc
+                .goto_definition("scripts/entry.hks", off)
+                .unwrap_or_else(|| panic!("expected definition for `{click_in_needle}` in `{needle}`"));
+            assert_eq!(
+                loc.path, expected_uri,
+                "wrong builtin URI for `{click_in_needle}` in `{needle}`: got {loc:?}"
+            );
+            assert!(loc.line >= 1);
+            let target_src = svc.builtin_source(&loc.path).expect("target builtin source");
+            if loc.span.end > loc.span.start {
+                assert_eq!(&target_src[loc.span.start..loc.span.end], click_in_needle);
+            }
+            loc
+        };
+
+        // Embedded stdlib files (`dialogue.hks`, `profile.hks`, `ui.hks`, `core.hks`)
+        expect_def("char(\"hero\")", "char", "builtin://dialogue.hks");
+        expect_def("hero.pose(\"smile\")", "pose", "builtin://dialogue.hks");
+        expect_def("hero.pose(\"smile\").time(0.3s)", "time", "builtin://dialogue.hks");
+        expect_def("say(\"Hero\"", "say", "builtin://dialogue.hks");
+        expect_def("profile.read<Int>", "read", "builtin://profile.hks");
+        expect_def("profile.read<Int>", "profile", "builtin://profile.hks");
+        expect_def("screen {}", "screen", "builtin://ui.hks");
+        expect_def("panic(\"boom\")", "panic", "builtin://core.hks");
+
+        // Synthesized engine native/capability files
+        expect_def("scene.hideCharacters()", "hideCharacters", "builtin://scene.hks");
+        expect_def("scene.hideCharacters()", "scene", "builtin://scene.hks");
+        expect_def("audio.stopBgm(0.5s)", "stopBgm", "builtin://audio.hks");
+        expect_def("movie.play(\"intro.mp4\")", "play", "builtin://movie.hks");
+        expect_def("storage.save(\"slot1\")", "save", "builtin://storage.hks");
+        expect_def("story.goto(@entry)", "goto", "builtin://story.hks");
+        expect_def("clock.now()", "now", "builtin://clock.hks");
+        expect_def("printer.hide()", "hide", "builtin://printer.hks");
+        expect_def("stage.open(\"hall\")", "open", "builtin://stage.hks");
+        expect_def("bg(\"forest\").time(1s)", "bg", "builtin://scene.hks");
+        // Disambiguates `bg(...).time` -> `BackgroundBuilder.time` in `builtin://scene.hks` vs `Actor.time` in `builtin://dialogue.hks`!
+        expect_def("bg(\"forest\").time(1s)", "time", "builtin://scene.hks");
+        expect_def("bgm(\"theme\")", "bgm", "builtin://audio.hks");
+        expect_def("sfx(\"click\")", "sfx", "builtin://audio.hks");
+        expect_def("voice(\"v01\")", "voice", "builtin://audio.hks");
+        expect_def("delay(1s)", "delay", "builtin://story.hks");
+        expect_def("choice(\"Pick\")", "choice", "builtin://story.hks");
+        expect_def("option(\"A\")", "option", "builtin://story.hks");
+        expect_def("par { seq {} }", "par", "builtin://story.hks");
+        expect_def("par { seq {} }", "seq", "builtin://story.hks");
+
+        // Verify symbol_name_at returns clean names for References Popup header.
+        let hide_off = user_src.find("hideCharacters").unwrap() + 2;
+        assert_eq!(
+            svc.symbol_name_at("scripts/entry.hks", hide_off).as_deref(),
+            Some("hideCharacters")
+        );
+        let entry_mod_off = user_src.find("@entry").unwrap() + 2;
+        assert_eq!(
+            svc.symbol_name_at("scripts/entry.hks", entry_mod_off)
+                .as_deref(),
+            Some("@scripts.entry")
+        );
     }
 }

@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use bevy::{
+    app::PropagateOver,
     asset::RenderAssetUsages,
     ecs::system::SystemParam,
     feathers::{
@@ -24,6 +25,7 @@ use bevy::{
         },
         display::caption,
         font_styles::InheritableFont,
+        theme::ThemedText,
     },
     image::{CompressedImageFormats, ImageSampler, ImageType},
     input::mouse::{MouseScrollUnit, MouseWheel},
@@ -43,7 +45,7 @@ use crate::model::{
     EditorProject, HubConfig, HubProjectSummary, ProjectStructure, ensure_silent_standby_project,
     format_relative_time, scaffold_new_project,
 };
-use crate::theme::{ThemeManager, ThemePreference, colors};
+use crate::theme::{EditorPalette, ThemeLockedColor, ThemeManager, ThemePreference, colors};
 use crate::ui::file_dialog::{
     FileDialogMode, FileDialogPurpose, FileDialogResult, FileDialogState, OpenFileDialogRequest,
 };
@@ -56,8 +58,6 @@ const HUB_CANVAS_BG: Color = colors::HUB_CANVAS_BG;
 const HUB_CARD_BG: Color = colors::HUB_CARD_BG;
 const HUB_CARD_BORDER: Color = colors::HUB_CARD_BORDER;
 const HUB_SIDEBAR_ACTIVE: Color = colors::HUB_SIDEBAR_ACTIVE;
-const HUB_SIDEBAR_HOVER: Color = colors::HUB_SIDEBAR_HOVER;
-const HUB_ROW_HOVER: Color = colors::HUB_ROW_HOVER;
 const HUB_ROW_BORDER: Color = colors::HUB_ROW_BORDER;
 const HUB_BLUE_ACCENT: Color = Color::srgb(0.24, 0.52, 0.94);
 
@@ -217,6 +217,7 @@ impl HubState {
 struct HubSyncState {
     last_revision: u64,
     last_lang_revision: u64,
+    last_theme_revision: u64,
     last_view_mode: Option<AppViewMode>,
 }
 
@@ -873,6 +874,8 @@ fn new_project_modal_scene() -> impl Scene {
                                     font: FontSourceTemplate::Handle(fonts::REGULAR),
                                     font_size: FontSize::Px(12.0),
                                 }
+                                ~{PropagateOver::<TextFont>::default()}
+                                ThemedText
                                 Pickable::IGNORE
                             },
                             @variant: ButtonVariant::Normal,
@@ -1104,26 +1107,36 @@ fn on_nav_item_press(
     }
 }
 
+fn active_palette(theme: Option<&ThemeManager>) -> EditorPalette {
+    theme
+        .map(|t| t.active.clone())
+        .unwrap_or_else(EditorPalette::dark)
+}
+
 fn on_nav_item_over(
     over: On<PointerOver>,
     hub: Res<HubState>,
+    theme: Option<Res<ThemeManager>>,
     mut q: Query<(&HubNavItem, &mut BackgroundColor)>,
 ) {
     if let Ok((&HubNavItem(tab), mut bg)) = q.get_mut(over.event_target())
         && hub.tab != tab
     {
-        bg.0 = HUB_SIDEBAR_HOVER;
+        let palette = active_palette(theme.as_deref());
+        bg.0 = palette.hub_sidebar_hover;
     }
 }
 
 fn on_nav_item_out(
     out: On<PointerOut>,
     hub: Res<HubState>,
+    theme: Option<Res<ThemeManager>>,
     mut q: Query<(&HubNavItem, &mut BackgroundColor)>,
 ) {
     if let Ok((&HubNavItem(tab), mut bg)) = q.get_mut(out.event_target()) {
+        let palette = active_palette(theme.as_deref());
         bg.0 = if hub.tab == tab {
-            HUB_SIDEBAR_ACTIVE
+            palette.hub_sidebar_active
         } else {
             Color::NONE
         };
@@ -1345,10 +1358,12 @@ fn on_project_row_press(
 
 fn on_project_row_over(
     over: On<PointerOver>,
+    theme: Option<Res<ThemeManager>>,
     mut q: Query<&mut BackgroundColor, With<HubProjectRow>>,
 ) {
     if let Ok(mut bg) = q.get_mut(over.event_target()) {
-        bg.0 = HUB_ROW_HOVER;
+        let palette = active_palette(theme.as_deref());
+        bg.0 = palette.hub_row_hover;
     }
 }
 
@@ -1490,6 +1505,36 @@ pub fn on_settings_theme_press(
         theme_mgr.set_preference(pref);
         hub.bump();
         press.propagate(false);
+    }
+}
+
+fn on_theme_card_over(
+    over: On<PointerOver>,
+    hub: Res<HubState>,
+    theme: Option<Res<ThemeManager>>,
+    mut q: Query<(&SettingsThemeChip, &mut BackgroundColor, &mut BorderColor)>,
+) {
+    if let Ok((&SettingsThemeChip(pref), mut bg, mut border)) = q.get_mut(over.event_target())
+        && hub.config.theme != pref
+    {
+        let palette = active_palette(theme.as_deref());
+        bg.0 = palette.row_hover;
+        *border = BorderColor::all(palette.field_assigned_border);
+    }
+}
+
+fn on_theme_card_out(
+    out: On<PointerOut>,
+    hub: Res<HubState>,
+    theme: Option<Res<ThemeManager>>,
+    mut q: Query<(&SettingsThemeChip, &mut BackgroundColor, &mut BorderColor)>,
+) {
+    if let Ok((&SettingsThemeChip(pref), mut bg, mut border)) = q.get_mut(out.event_target())
+        && hub.config.theme != pref
+    {
+        let palette = active_palette(theme.as_deref());
+        bg.0 = palette.graph_port_bg;
+        *border = BorderColor::all(palette.panel_border);
     }
 }
 
@@ -1937,6 +1982,7 @@ fn rebuild_hub_on_change(
     view_mode: Res<AppViewMode>,
     hub: Res<HubState>,
     lang: Res<LanguageState>,
+    theme: Option<Res<ThemeManager>>,
     mut sync: ResMut<HubSyncState>,
     mut icon_cache: ResMut<HubIconCache>,
     mut images: ResMut<Assets<Image>>,
@@ -1948,29 +1994,34 @@ fn rebuild_hub_on_change(
         sync.last_view_mode = Some(*view_mode);
         return;
     }
+    let theme_rev = theme.as_deref().map_or(0, |t| t.revision);
     if sync.last_revision == hub.revision
         && sync.last_lang_revision == lang.revision
+        && sync.last_theme_revision == theme_rev
         && sync.last_view_mode == Some(AppViewMode::Hub)
     {
         return;
     }
     sync.last_revision = hub.revision;
     sync.last_lang_revision = lang.revision;
+    sync.last_theme_revision = theme_rev;
     sync.last_view_mode = Some(AppViewMode::Hub);
     redraw.write(RequestRedraw);
+
+    let palette = active_palette(theme.as_deref());
 
     // 1. Update sidebar nav item active highlight.
     for (&HubNavItem(tab), mut bg, children) in &mut ui.q_nav {
         let active = hub.tab == tab;
         bg.0 = if active {
-            HUB_SIDEBAR_ACTIVE
+            palette.hub_sidebar_active
         } else {
             Color::NONE
         };
         let fg = if active {
-            colors::TEXT_PRIMARY
+            palette.text_primary
         } else {
-            colors::TEXT_MUTED
+            palette.text_muted
         };
         for child in children.iter() {
             if let Ok(mut tc) = ui.q_text_color.get_mut(child) {
@@ -2002,9 +2053,15 @@ fn rebuild_hub_on_change(
         {
             b_node.display = Display::Flex;
             b_bg.0 = if *is_err {
-                Color::srgba(0.45, 0.14, 0.14, 0.34)
-            } else {
+                if palette.is_dark {
+                    Color::srgba(0.45, 0.14, 0.14, 0.34)
+                } else {
+                    Color::srgba(0.92, 0.28, 0.28, 0.14)
+                }
+            } else if palette.is_dark {
                 Color::srgba(0.14, 0.30, 0.45, 0.34)
+            } else {
+                Color::srgba(0.18, 0.48, 0.90, 0.14)
             };
             *b_border = BorderColor::all(if *is_err {
                 colors::ERROR_RED.with_alpha(0.48)
@@ -2066,14 +2123,14 @@ fn rebuild_hub_on_change(
         for (&ModalResolutionChip(preset), mut bg, mut border) in &mut ui.q_modal_chips {
             let active = hub.new_canvas_preset == preset;
             bg.0 = if active {
-                colors::ROW_SELECTED_BG
+                palette.row_selected_bg
             } else {
-                colors::GRAPH_PORT_BG
+                palette.graph_port_bg
             };
             *border = BorderColor::all(if active {
-                colors::ROW_SELECTED_BORDER
+                palette.row_selected_border
             } else {
-                colors::PANEL_BORDER
+                palette.panel_border
             });
         }
     }
@@ -2090,7 +2147,7 @@ fn rebuild_hub_on_change(
     if let Ok(list_ent) = ui.q_list_container.single() {
         commands.entity(list_ent).despawn_children();
         if all_projects.is_empty() {
-            spawn_empty_projects_state(&mut commands, list_ent);
+            spawn_empty_projects_state(&mut commands, list_ent, &palette);
         } else {
             let needle = hub.search_query.trim().to_ascii_lowercase();
             let filtered: Vec<&HubProjectSummary> = all_projects
@@ -2105,14 +2162,14 @@ fn rebuild_hub_on_change(
                 })
                 .collect();
             if filtered.is_empty() {
-                spawn_no_search_matches(&mut commands, list_ent, &hub.search_query);
+                spawn_no_search_matches(&mut commands, list_ent, &hub.search_query, &palette);
             } else {
                 for summary in filtered {
                     let icon_handle = summary
                         .icon_path
                         .as_deref()
                         .and_then(|p| icon_cache.get_or_load(p, &mut images));
-                    spawn_project_row(&mut commands, list_ent, summary, icon_handle);
+                    spawn_project_row(&mut commands, list_ent, summary, icon_handle, &palette);
                 }
             }
         }
@@ -2123,11 +2180,13 @@ fn rebuild_hub_on_change(
         && let Ok(settings_ent) = ui.q_settings_container.single()
     {
         commands.entity(settings_ent).despawn_children();
-        spawn_settings_content(&mut commands, settings_ent, &hub.config);
+        spawn_settings_content(&mut commands, settings_ent, &hub.config, &palette);
     }
 }
 
-fn spawn_empty_projects_state(commands: &mut Commands, parent: Entity) {
+fn spawn_empty_projects_state(commands: &mut Commands, parent: Entity, palette: &EditorPalette) {
+    let text_primary = palette.text_primary;
+    let text_muted = palette.text_muted;
     let empty = commands
         .spawn_scene(bsn! {
             Node {
@@ -2141,21 +2200,21 @@ fn spawn_empty_projects_state(commands: &mut Commands, parent: Entity) {
                 padding: UiRect::all(px(32)),
             }
             Children [
-                @{icons::icon(Icon::Box, 52.0, Color::srgb(0.42, 0.45, 0.52))}
+                @{icons::icon(Icon::Box, 52.0, text_muted)}
                 --
                 Text("No projects")
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::BOLD),
                     font_size: FontSize::Px(19.0),
                 }
-                TextColor({colors::TEXT_PRIMARY})
+                TextColor({text_primary})
                 --
                 Text("Import an existing Hiraku project from disk, or create a new workspace project to begin.")
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::REGULAR),
                     font_size: FontSize::Px(13.0),
                 }
-                TextColor({colors::TEXT_MUTED})
+                TextColor({text_muted})
                 --
                 Node {
                     display: Display::Flex,
@@ -2193,8 +2252,14 @@ fn spawn_empty_projects_state(commands: &mut Commands, parent: Entity) {
     commands.entity(parent).add_child(empty);
 }
 
-fn spawn_no_search_matches(commands: &mut Commands, parent: Entity, query: &str) {
+fn spawn_no_search_matches(
+    commands: &mut Commands,
+    parent: Entity,
+    query: &str,
+    palette: &EditorPalette,
+) {
     let msg = format!("No projects match \"{query}\"");
+    let text_muted = palette.text_muted;
     let empty = commands
         .spawn_scene(bsn! {
             Node {
@@ -2207,14 +2272,14 @@ fn spawn_no_search_matches(commands: &mut Commands, parent: Entity, query: &str)
                 row_gap: px(8),
             }
             Children [
-                @{icons::icon(Icon::Search, 28.0, colors::TEXT_MUTED)}
+                @{icons::icon(Icon::Search, 28.0, text_muted)}
                 --
                 Text({msg})
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::REGULAR),
                     font_size: FontSize::Px(13.0),
                 }
-                TextColor({colors::TEXT_MUTED})
+                TextColor({text_muted})
             ]
         })
         .id();
@@ -2226,11 +2291,12 @@ fn spawn_project_row(
     parent: Entity,
     summary: &HubProjectSummary,
     icon_handle: Option<Handle<Image>>,
+    palette: &EditorPalette,
 ) {
     let star_color = if summary.starred {
         Color::srgb(0.95, 0.76, 0.24)
     } else {
-        Color::srgb(0.36, 0.39, 0.45)
+        palette.text_muted
     };
     let title = if summary.exists {
         summary.name.clone()
@@ -2238,10 +2304,14 @@ fn spawn_project_row(
         format!("{} (Missing)", summary.name)
     };
     let title_color = if summary.exists {
-        colors::TEXT_PRIMARY
+        palette.text_primary
     } else {
         colors::ERROR_RED
     };
+    let text_muted = palette.text_muted;
+    let panel_header_bg = palette.panel_header_bg;
+    let panel_border = palette.panel_border;
+    let hub_row_border = palette.hub_row_border;
     let path_str = summary.path.to_string_lossy().into_owned();
     let res_label = format!("{} × {}", summary.canvas_size.0, summary.canvas_size.1);
     let mod_label = format_relative_time(summary.modified_secs);
@@ -2278,8 +2348,8 @@ fn spawn_project_row(
                     border: UiRect::all(px(1)),
                     border_radius: BorderRadius::all(px(6)),
                 }
-                BackgroundColor({colors::PANEL_HEADER_BG})
-                BorderColor::all(colors::PANEL_BORDER)
+                BackgroundColor({panel_header_bg})
+                BorderColor::all(panel_border)
                 Pickable::IGNORE
                 Children [
                     @{icons::icon(Icon::Box, 16.0, HUB_BLUE_ACCENT)}
@@ -2330,7 +2400,7 @@ fn spawn_project_row(
                     font: FontSourceTemplate::Handle(fonts::MONO),
                     font_size: FontSize::Px(11.0),
                 }
-                TextColor({colors::TEXT_MUTED})
+                TextColor({text_muted})
                 Pickable::IGNORE
             ]
         })
@@ -2353,7 +2423,7 @@ fn spawn_project_row(
                 border: UiRect::bottom(px(1)),
             }
             BackgroundColor({Color::NONE})
-            BorderColor::all(HUB_ROW_BORDER)
+            BorderColor::all(hub_row_border)
             HubProjectRow { path: {row_path}, exists: {summary.exists} }
             EntityCursor::System(SystemCursorIcon::Pointer)
             on(on_project_row_press)
@@ -2396,7 +2466,7 @@ fn spawn_project_row(
                     font: FontSourceTemplate::Handle(fonts::MONO),
                     font_size: FontSize::Px(11.5),
                 }
-                TextColor({colors::TEXT_MUTED})
+                TextColor({text_muted})
                 Pickable::IGNORE
             ]
         })
@@ -2415,7 +2485,7 @@ fn spawn_project_row(
                     font: FontSourceTemplate::Handle(fonts::REGULAR),
                     font_size: FontSize::Px(11.5),
                 }
-                TextColor({colors::TEXT_MUTED})
+                TextColor({text_muted})
                 Pickable::IGNORE
             ]
         })
@@ -2437,7 +2507,7 @@ fn spawn_project_row(
             EntityCursor::System(SystemCursorIcon::Pointer)
             on(on_remove_button_press)
             Children [
-                @{icons::icon(Icon::X, 13.5, colors::TEXT_MUTED)}
+                @{icons::icon(Icon::X, 13.5, text_muted)}
             ]
         })
         .id();
@@ -2452,8 +2522,15 @@ fn spawn_project_row(
     commands.entity(parent).add_child(row);
 }
 
-fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConfig) {
+fn spawn_settings_content(
+    commands: &mut Commands,
+    parent: Entity,
+    cfg: &HubConfig,
+    palette: &EditorPalette,
+) {
     let title = tr("settings.title");
+    let text_primary = palette.text_primary;
+    let hub_row_border = palette.hub_row_border;
     let header = commands
         .spawn_scene(bsn! {
             Node {
@@ -2463,37 +2540,51 @@ fn spawn_settings_content(commands: &mut Commands, parent: Entity, cfg: &HubConf
                 padding: UiRect::bottom(px(8)),
                 border: UiRect::bottom(px(1)),
             }
-            BorderColor::all(HUB_ROW_BORDER)
+            BorderColor::all(hub_row_border)
             Children [
                 Text({title})
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::BOLD),
                     font_size: FontSize::Px(22.0),
                 }
-                TextColor({colors::TEXT_PRIMARY})
+                TextColor({text_primary})
             ]
         })
         .id();
     commands.entity(parent).add_child(header);
 
-    spawn_editor_settings_cards(commands, parent, cfg);
+    spawn_editor_settings_cards(commands, parent, cfg, palette);
 }
 
 /// Shared Editor Settings cards used by both Hub Settings and the Preferences window:
 /// - Default Projects Directory
 /// - Language (`rust-i18n`)
-/// - Theme (`Dark` / `Bright` / `Follow System`)
-pub fn spawn_editor_settings_cards(commands: &mut Commands, parent: Entity, cfg: &HubConfig) {
+/// - Theme (`Dark` / `Bright` / `Follow System`) with visual miniature editor thumbnails
+pub fn spawn_editor_settings_cards(
+    commands: &mut Commands,
+    parent: Entity,
+    cfg: &HubConfig,
+    palette: &EditorPalette,
+) {
     let dir_str = cfg.default_projects_dir.to_string_lossy().into_owned();
     let dir_title = tr("settings.default_projects_dir");
     let browse_label = tr("settings.browse");
+
+    let panel_bg = palette.panel_bg;
+    let hub_row_border = palette.hub_row_border;
+    let graph_bg = palette.graph_bg;
+    let panel_border = palette.panel_border;
+    let text_primary = palette.text_primary;
+    let row_selected_bg = palette.row_selected_bg;
+    let row_selected_border = palette.row_selected_border;
+    let graph_port_bg = palette.graph_port_bg;
 
     // Card 1: Default Projects Directory
     let dir_section = commands
         .spawn_scene(bsn! {
             Node {
                 width: percent(100),
-                max_width: px(680),
+                max_width: px(720),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
                 row_gap: px(8),
@@ -2501,15 +2592,15 @@ pub fn spawn_editor_settings_cards(commands: &mut Commands, parent: Entity, cfg:
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(8)),
             }
-            BackgroundColor({colors::PANEL_BG})
-            BorderColor::all(HUB_ROW_BORDER)
+            BackgroundColor({panel_bg})
+            BorderColor::all(hub_row_border)
             Children [
                 Text({dir_title})
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::BOLD),
                     font_size: FontSize::Px(13.5),
                 }
-                TextColor({colors::TEXT_PRIMARY})
+                TextColor({text_primary})
                 --
                 Node {
                     width: percent(100),
@@ -2531,15 +2622,15 @@ pub fn spawn_editor_settings_cards(commands: &mut Commands, parent: Entity, cfg:
                         border_radius: BorderRadius::all(px(5)),
                         overflow: Overflow::clip(),
                     }
-                    BackgroundColor({colors::GRAPH_BG})
-                    BorderColor::all(colors::PANEL_BORDER)
+                    BackgroundColor({graph_bg})
+                    BorderColor::all(panel_border)
                     Children [
                         Text({dir_str})
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::MONO),
-                            font_size: FontSize::Px(11.5),
+                            font_size: FontSize::Px(12.0),
                         }
-                        TextColor({colors::TEXT_PRIMARY})
+                        TextColor({text_primary})
                     ]
                     --
                     @FeathersButton {
@@ -2549,6 +2640,8 @@ pub fn spawn_editor_settings_cards(commands: &mut Commands, parent: Entity, cfg:
                                 font: FontSourceTemplate::Handle(fonts::REGULAR),
                                 font_size: FontSize::Px(12.0),
                             }
+                            ~{PropagateOver::<TextFont>::default()}
+                            ThemedText
                             Pickable::IGNORE
                         },
                         @variant: ButtonVariant::Normal,
@@ -2567,7 +2660,7 @@ pub fn spawn_editor_settings_cards(commands: &mut Commands, parent: Entity, cfg:
         .spawn_scene(bsn! {
             Node {
                 width: percent(100),
-                max_width: px(680),
+                max_width: px(720),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
                 row_gap: px(10),
@@ -2575,15 +2668,15 @@ pub fn spawn_editor_settings_cards(commands: &mut Commands, parent: Entity, cfg:
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(8)),
             }
-            BackgroundColor({colors::PANEL_BG})
-            BorderColor::all(HUB_ROW_BORDER)
+            BackgroundColor({panel_bg})
+            BorderColor::all(hub_row_border)
             Children [
                 Text({lang_title})
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::BOLD),
                     font_size: FontSize::Px(13.5),
                 }
-                TextColor({colors::TEXT_PRIMARY})
+                TextColor({text_primary})
             ]
         })
         .id();
@@ -2610,8 +2703,8 @@ pub fn spawn_editor_settings_cards(commands: &mut Commands, parent: Entity, cfg:
                     border_radius: BorderRadius::all(px(5)),
                 }
                 SettingsLanguageChip(lang)
-                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
-                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
+                BackgroundColor({if active { row_selected_bg } else { graph_port_bg }})
+                BorderColor::all(if active { row_selected_border } else { panel_border })
                 EntityCursor::System(SystemCursorIcon::Pointer)
                 on(on_settings_language_press)
                 Children [
@@ -2620,7 +2713,7 @@ pub fn spawn_editor_settings_cards(commands: &mut Commands, parent: Entity, cfg:
                         font: FontSourceTemplate::Handle(fonts::REGULAR),
                         font_size: FontSize::Px(12.0),
                     }
-                    TextColor({colors::TEXT_PRIMARY})
+                    TextColor({text_primary})
                     Pickable::IGNORE
                 ]
             })
@@ -2630,78 +2723,527 @@ pub fn spawn_editor_settings_cards(commands: &mut Commands, parent: Entity, cfg:
     commands.entity(lang_section).add_child(lang_row);
     commands.entity(parent).add_child(lang_section);
 
-    // Card 3: Theme (`Dark` / `Bright` / `Follow System`)
+    // Card 3: Theme (`Dark` / `Bright` / `Follow System`) with visual miniature editor thumbnails
     let theme_title = tr("settings.theme");
     let theme_section = commands
         .spawn_scene(bsn! {
             Node {
                 width: percent(100),
-                max_width: px(680),
+                max_width: px(720),
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
-                row_gap: px(10),
+                row_gap: px(12),
                 padding: UiRect::all(px(16)),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(8)),
             }
-            BackgroundColor({colors::PANEL_BG})
-            BorderColor::all(HUB_ROW_BORDER)
+            BackgroundColor({panel_bg})
+            BorderColor::all(hub_row_border)
             Children [
                 Text({theme_title})
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::BOLD),
                     font_size: FontSize::Px(13.5),
                 }
-                TextColor({colors::TEXT_PRIMARY})
+                TextColor({text_primary})
             ]
         })
         .id();
-    let theme_row = commands
-        .spawn_scene(bsn! {
-            Node {
-                width: percent(100),
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                column_gap: px(8),
-                row_gap: px(8),
-            }
+    spawn_theme_thumbnail_picker(commands, theme_section, cfg.theme, palette);
+    commands.entity(parent).add_child(theme_section);
+}
+
+/// Reusable visual Theme Thumbnail picker rendered in both Hub Settings and Preferences.
+///
+/// Each option (`Dark`, `Bright`, `Follow System`) displays a miniature Hiraku IDE preview
+/// card with locked Dark/Bright preview swatches, highlighted accent border, active check
+/// badge, mode icon, and localized label.
+pub fn spawn_theme_thumbnail_picker(
+    commands: &mut Commands,
+    parent: Entity,
+    selected: ThemePreference,
+    palette: &EditorPalette,
+) {
+    let row = commands
+        .spawn(Node {
+            width: percent(100),
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::Wrap,
+            column_gap: px(12),
+            row_gap: px(12),
+            ..default()
         })
         .id();
+
+    let dark_preview = EditorPalette::dark();
+    let bright_preview = EditorPalette::bright();
+
     for pref in ThemePreference::ALL {
-        let active = cfg.theme == pref;
+        let active = selected == pref;
         let label = match pref {
             ThemePreference::Dark => tr("settings.theme_dark"),
             ThemePreference::Bright => tr("settings.theme_bright"),
             ThemePreference::FollowSystem => tr("settings.theme_system"),
         };
-        let chip = commands
+        let mode_icon = match pref {
+            ThemePreference::Dark => Icon::Moon,
+            ThemePreference::Bright => Icon::Sun,
+            ThemePreference::FollowSystem => Icon::Monitor,
+        };
+        let card_bg = if active {
+            palette.row_selected_bg
+        } else {
+            palette.graph_port_bg
+        };
+        let card_border = if active {
+            palette.row_selected_border
+        } else {
+            palette.panel_border
+        };
+        let preview_border = if active {
+            palette.row_selected_border.with_alpha(0.65)
+        } else {
+            palette.panel_border
+        };
+        let icon_color = if active {
+            palette.row_selected_border
+        } else {
+            palette.text_muted
+        };
+        let label_color = if active {
+            palette.text_primary
+        } else {
+            palette.text_muted
+        };
+        let label_font = if active { fonts::BOLD } else { fonts::REGULAR };
+
+        let card = commands
+            .spawn((
+                Node {
+                    width: px(188),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Stretch,
+                    padding: UiRect::all(px(8)),
+                    row_gap: px(8),
+                    border: UiRect::all(px(2)),
+                    border_radius: BorderRadius::all(px(8)),
+                    ..default()
+                },
+                SettingsThemeChip(pref),
+                BackgroundColor(card_bg),
+                BorderColor::all(card_border),
+                EntityCursor::System(SystemCursorIcon::Pointer),
+            ))
+            .observe(on_settings_theme_press)
+            .observe(on_theme_card_over)
+            .observe(on_theme_card_out)
+            .id();
+
+        let preview_box = commands
+            .spawn((
+                Node {
+                    width: percent(100),
+                    height: px(100),
+                    position_type: PositionType::Relative,
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Stretch,
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(6)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BorderColor::all(preview_border),
+                Pickable::IGNORE,
+            ))
+            .id();
+
+        match pref {
+            ThemePreference::Dark => {
+                let half = spawn_theme_thumbnail_pane(commands, &dark_preview, false);
+                commands.entity(preview_box).add_child(half);
+            }
+            ThemePreference::Bright => {
+                let half = spawn_theme_thumbnail_pane(commands, &bright_preview, false);
+                commands.entity(preview_box).add_child(half);
+            }
+            ThemePreference::FollowSystem => {
+                let light_half = spawn_theme_thumbnail_pane(commands, &bright_preview, true);
+                let seam = commands
+                    .spawn((
+                        Node {
+                            width: px(1),
+                            height: percent(100),
+                            flex_shrink: 0.0,
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgba(0.45, 0.50, 0.58, 0.55)),
+                        ThemeLockedColor,
+                        Pickable::IGNORE,
+                    ))
+                    .id();
+                let dark_half = spawn_theme_thumbnail_pane(commands, &dark_preview, true);
+                commands
+                    .entity(preview_box)
+                    .add_children(&[light_half, seam, dark_half]);
+            }
+        }
+
+        if active {
+            let check_badge = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        position_type: PositionType::Absolute,
+                        right: px(6),
+                        top: px(6),
+                        width: px(18),
+                        height: px(18),
+                        display: Display::Flex,
+                        align_items: AlignItems::Center,
+                        justify_content: JustifyContent::Center,
+                        border_radius: BorderRadius::all(px(9)),
+                    }
+                    BackgroundColor({HUB_BLUE_ACCENT})
+                    ThemeLockedColor
+                    Pickable::IGNORE
+                    Children [
+                        @{icons::icon(Icon::Check, 11.0, Color::WHITE)}
+                        ThemeLockedColor
+                    ]
+                })
+                .id();
+            commands.entity(preview_box).add_child(check_badge);
+        }
+
+        let footer = commands
             .spawn_scene(bsn! {
                 Node {
-                    padding: UiRect::axes(px(14), px(7)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(5)),
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::Center,
+                    column_gap: px(6),
+                    padding: UiRect::vertical(px(1)),
                 }
-                SettingsThemeChip(pref)
-                BackgroundColor({if active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
-                BorderColor::all(if active { colors::ROW_SELECTED_BORDER } else { colors::PANEL_BORDER })
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_settings_theme_press)
+                Pickable::IGNORE
                 Children [
+                    @{icons::icon(mode_icon, 13.5, icon_color)}
+                    --
                     Text({label})
                     TextFont {
-                        font: FontSourceTemplate::Handle(fonts::REGULAR),
-                        font_size: FontSize::Px(12.0),
+                        font: FontSourceTemplate::Handle(label_font),
+                        font_size: FontSize::Px(12.5),
                     }
-                    TextColor({colors::TEXT_PRIMARY})
+                    TextColor({label_color})
                     Pickable::IGNORE
                 ]
             })
             .id();
-        commands.entity(theme_row).add_child(chip);
+
+        commands.entity(card).add_children(&[preview_box, footer]);
+        commands.entity(row).add_child(card);
     }
-    commands.entity(theme_section).add_child(theme_row);
-    commands.entity(parent).add_child(theme_section);
+
+    commands.entity(parent).add_child(row);
+}
+
+/// Renders one miniature Hiraku IDE preview (full card for Dark/Bright, or one half for Follow System).
+///
+/// Every swatch node carries [`ThemeLockedColor`] so the preview stays visually faithful even
+/// while the outer editor UI switches between Dark and Bright themes.
+fn spawn_theme_thumbnail_pane(
+    commands: &mut Commands,
+    preview_pal: &EditorPalette,
+    compact_half: bool,
+) -> Entity {
+    let toolbar_bg = preview_pal.toolbar_bg;
+    let workspace_bg = preview_pal.workspace_bg;
+    let sidebar_bg = preview_pal.panel_bg;
+    let canvas_bg = preview_pal.code_bg;
+    let border_col = preview_pal.panel_border;
+    let accent = preview_pal.row_selected_border;
+    let line_primary = preview_pal.text_primary.with_alpha(if preview_pal.is_dark {
+        0.55
+    } else {
+        0.48
+    });
+    let line_muted = preview_pal.text_muted.with_alpha(if preview_pal.is_dark {
+        0.50
+    } else {
+        0.42
+    });
+    let line_keyword = preview_pal.syn_keyword.with_alpha(0.75);
+    let line_string = preview_pal.syn_string.with_alpha(0.75);
+    let dot_col = preview_pal.text_muted.with_alpha(0.45);
+    let sidebar_w = if compact_half { 24.0 } else { 44.0 };
+    let pad = if compact_half { 4.0 } else { 6.0 };
+
+    let pane = commands
+        .spawn((
+            Node {
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_width: px(0),
+                height: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Stretch,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(workspace_bg),
+            ThemeLockedColor,
+            Pickable::IGNORE,
+        ))
+        .id();
+
+    // Miniature top chrome toolbar
+    let topbar = commands
+        .spawn((
+            Node {
+                width: percent(100),
+                height: px(16),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect::horizontal(px(5)),
+                border: UiRect::bottom(px(1)),
+                ..default()
+            },
+            BackgroundColor(toolbar_bg),
+            BorderColor::all(border_col),
+            ThemeLockedColor,
+            Pickable::IGNORE,
+        ))
+        .id();
+
+    let dots = commands
+        .spawn((
+            Node {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(3),
+                ..default()
+            },
+            Pickable::IGNORE,
+        ))
+        .id();
+    for dot_color in [
+        Color::srgba(0.92, 0.38, 0.36, 0.85),
+        Color::srgba(0.94, 0.72, 0.28, 0.85),
+        dot_col,
+    ] {
+        let dot = commands
+            .spawn((
+                Node {
+                    width: px(4.5),
+                    height: px(4.5),
+                    border_radius: BorderRadius::all(px(2.5)),
+                    ..default()
+                },
+                BackgroundColor(dot_color),
+                ThemeLockedColor,
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands.entity(dots).add_child(dot);
+    }
+    let toolbar_pill = commands
+        .spawn((
+            Node {
+                width: px(if compact_half { 14.0 } else { 28.0 }),
+                height: px(5),
+                border_radius: BorderRadius::all(px(2.5)),
+                ..default()
+            },
+            BackgroundColor(accent),
+            ThemeLockedColor,
+            Pickable::IGNORE,
+        ))
+        .id();
+    commands.entity(topbar).add_children(&[dots, toolbar_pill]);
+
+    // Miniature body: left sidebar + right canvas
+    let body = commands
+        .spawn((
+            Node {
+                width: percent(100),
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_height: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Stretch,
+                ..default()
+            },
+            Pickable::IGNORE,
+        ))
+        .id();
+
+    let sidebar = commands
+        .spawn((
+            Node {
+                width: px(sidebar_w),
+                height: percent(100),
+                flex_shrink: 0.0,
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(pad)),
+                row_gap: px(4.5),
+                border: UiRect::right(px(1)),
+                ..default()
+            },
+            BackgroundColor(sidebar_bg),
+            BorderColor::all(border_col),
+            ThemeLockedColor,
+            Pickable::IGNORE,
+        ))
+        .id();
+    for (w_pct, col) in [
+        (100.0, accent),
+        (78.0, line_muted),
+        (64.0, line_muted),
+        (84.0, line_muted),
+    ] {
+        let item = commands
+            .spawn((
+                Node {
+                    width: percent(w_pct),
+                    height: px(5),
+                    border_radius: BorderRadius::all(px(2)),
+                    ..default()
+                },
+                BackgroundColor(col),
+                ThemeLockedColor,
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands.entity(sidebar).add_child(item);
+    }
+
+    let canvas = commands
+        .spawn((
+            Node {
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_width: px(0),
+                height: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                padding: UiRect::all(px(pad + 1.0)),
+                row_gap: px(5.5),
+                ..default()
+            },
+            BackgroundColor(canvas_bg),
+            ThemeLockedColor,
+            Pickable::IGNORE,
+        ))
+        .id();
+
+    // Mini header / card bar inside canvas with accent left stripe
+    let mini_card = commands
+        .spawn((
+            Node {
+                width: percent(100),
+                height: px(16),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                padding: UiRect::horizontal(px(4)),
+                column_gap: px(4),
+                border: UiRect::left(px(2.5)),
+                border_radius: BorderRadius::all(px(3)),
+                ..default()
+            },
+            BackgroundColor(preview_pal.panel_header_bg),
+            BorderColor {
+                left: accent,
+                top: Color::NONE,
+                right: Color::NONE,
+                bottom: Color::NONE,
+            },
+            ThemeLockedColor,
+            Pickable::IGNORE,
+        ))
+        .id();
+    let mini_card_bar = commands
+        .spawn((
+            Node {
+                width: percent(62),
+                height: px(5),
+                border_radius: BorderRadius::all(px(2)),
+                ..default()
+            },
+            BackgroundColor(line_primary),
+            ThemeLockedColor,
+            Pickable::IGNORE,
+        ))
+        .id();
+    commands.entity(mini_card).add_child(mini_card_bar);
+    commands.entity(canvas).add_child(mini_card);
+
+    // Subtle miniature script / content lines
+    for (seg_a, col_a, seg_b, col_b) in [
+        (32.0, line_keyword, 46.0, line_primary),
+        (22.0, line_muted, 58.0, line_string),
+        (44.0, line_primary, 26.0, accent),
+        (52.0, line_muted, 0.0, Color::NONE),
+    ] {
+        let line_row = commands
+            .spawn((
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: px(4),
+                    ..default()
+                },
+                Pickable::IGNORE,
+            ))
+            .id();
+        let a = commands
+            .spawn((
+                Node {
+                    width: percent(seg_a),
+                    height: px(4.5),
+                    border_radius: BorderRadius::all(px(2)),
+                    ..default()
+                },
+                BackgroundColor(col_a),
+                ThemeLockedColor,
+                Pickable::IGNORE,
+            ))
+            .id();
+        commands.entity(line_row).add_child(a);
+        if seg_b > 0.0 {
+            let b = commands
+                .spawn((
+                    Node {
+                        width: percent(seg_b),
+                        height: px(4.5),
+                        border_radius: BorderRadius::all(px(2)),
+                        ..default()
+                    },
+                    BackgroundColor(col_b),
+                    ThemeLockedColor,
+                    Pickable::IGNORE,
+                ))
+                .id();
+            commands.entity(line_row).add_child(b);
+        }
+        commands.entity(canvas).add_child(line_row);
+    }
+
+    commands.entity(body).add_children(&[sidebar, canvas]);
+    commands.entity(pane).add_children(&[topbar, body]);
+    pane
 }
 
 fn next_available_project_name(parent_dir: &Path, base_name: &str) -> String {
@@ -2799,5 +3341,55 @@ mod tests {
         assert_eq!(validate_canvas_dimensions("1600", "900"), Ok((1600, 900)));
         assert!(validate_canvas_dimensions("100", "900").is_err());
         assert!(validate_canvas_dimensions("abc", "900").is_err());
+    }
+
+    #[test]
+    fn theme_thumbnail_picker_spawns_all_three_cards_with_locked_preview_swatches() {
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ))
+        .init_asset::<Font>();
+
+        let bright = EditorPalette::bright();
+        let parent = app.world_mut().spawn(Node::default()).id();
+        {
+            let mut commands = app.world_mut().commands();
+            spawn_theme_thumbnail_picker(
+                &mut commands,
+                parent,
+                ThemePreference::FollowSystem,
+                &bright,
+            );
+        }
+        app.world_mut().flush();
+
+        let mut q_chips = app
+            .world_mut()
+            .query::<(&SettingsThemeChip, &BackgroundColor, &BorderColor)>();
+        let chips: Vec<(ThemePreference, Color, Color)> = q_chips
+            .iter(app.world())
+            .map(|(c, bg, b)| (c.0, bg.0, b.top))
+            .collect();
+        assert_eq!(chips.len(), 3, "Expected Dark, Bright, and FollowSystem cards");
+        for (pref, bg, border) in chips {
+            if pref == ThemePreference::FollowSystem {
+                assert_eq!(bg, bright.row_selected_bg);
+                assert_eq!(border, bright.row_selected_border);
+            } else {
+                assert_eq!(bg, bright.graph_port_bg);
+                assert_eq!(border, bright.panel_border);
+            }
+        }
+
+        let mut q_locked = app
+            .world_mut()
+            .query_filtered::<Entity, With<ThemeLockedColor>>();
+        assert!(
+            q_locked.iter(app.world()).count() >= 30,
+            "Miniature Dark/Bright preview swatches and active check badge must be ThemeLockedColor"
+        );
     }
 }

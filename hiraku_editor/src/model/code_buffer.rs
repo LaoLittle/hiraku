@@ -47,6 +47,7 @@ pub struct CodeBuffer {
     undo_stack: Vec<UndoOp>,
     redo_stack: Vec<UndoOp>,
     revision: u64,
+    read_only: bool,
 }
 
 impl Default for CodeBuffer {
@@ -69,6 +70,27 @@ impl CodeBuffer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             revision: 1,
+            read_only: false,
+        }
+    }
+
+    /// Creates a read-only code buffer (e.g. for built-in virtual library previews) where
+    /// every text mutation and undo/redo operation is strictly blocked while cursor movement
+    /// and selection remain fully interactive.
+    pub fn new_read_only(initial: impl Into<String>) -> Self {
+        let mut buf = Self::new(initial);
+        buf.read_only = true;
+        buf
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+        if read_only {
+            self.preedit = None;
         }
     }
 
@@ -81,16 +103,19 @@ impl CodeBuffer {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
+        !self.read_only && !self.undo_stack.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
+        !self.read_only && !self.redo_stack.is_empty()
     }
 
     /// Replaces buffer text from an external source (e.g. file reload or format), optionally
     /// recording an undo entry so formatting can be undone with `Cmd+Z`.
     pub fn replace_all_text(&mut self, next: &str, record_undo: bool) {
+        if self.read_only {
+            return;
+        }
         let normalized = normalize_newlines(next);
         if normalized == self.text {
             return;
@@ -414,6 +439,9 @@ impl CodeBuffer {
     }
 
     pub fn insert_text(&mut self, raw: &str) {
+        if self.read_only {
+            return;
+        }
         let s = normalize_newlines(raw);
         if s.is_empty() {
             return;
@@ -440,6 +468,9 @@ impl CodeBuffer {
     ///   non-identifier character (when `allow_auto_close` is true), inserts the matching pair
     ///   and keeps the cursor inside it.
     pub fn insert_char_with_auto_pairs(&mut self, ch: char, allow_auto_close: bool) {
+        if self.read_only {
+            return;
+        }
         let closing = match ch {
             '(' => Some(')'),
             '[' => Some(']'),
@@ -523,6 +554,9 @@ impl CodeBuffer {
     ///    - On a non-blank code line (when at or before proper indent), unindents by one indent stop.
     /// 5. Otherwise deletes a single character with normal undo coalescing.
     pub fn smart_backspace(&mut self) {
+        if self.read_only {
+            return;
+        }
         if !self.is_collapsed() {
             self.backspace();
             return;
@@ -640,6 +674,9 @@ impl CodeBuffer {
     /// Inserts a newline preserving the current line's indentation, with smart extra indent
     /// after `{` and balanced closing line when pressing Enter between `{` and `}`.
     pub fn insert_newline_auto_indent(&mut self) {
+        if self.read_only {
+            return;
+        }
         let range = self.selection_range().unwrap_or(self.cursor..self.cursor);
         let pos = range.start;
         let (line, _) = self.offset_to_line_col(pos);
@@ -677,6 +714,9 @@ impl CodeBuffer {
     }
 
     pub fn backspace(&mut self) {
+        if self.read_only {
+            return;
+        }
         if let Some(sel) = self.selection_range() {
             let next = sel.start;
             self.apply_splice(sel, "", next, next, CoalesceKind::None);
@@ -693,6 +733,9 @@ impl CodeBuffer {
     }
 
     pub fn delete(&mut self) {
+        if self.read_only {
+            return;
+        }
         if let Some(sel) = self.selection_range() {
             let next = sel.start;
             self.apply_splice(sel, "", next, next, CoalesceKind::None);
@@ -705,6 +748,9 @@ impl CodeBuffer {
     }
 
     pub fn backspace_word(&mut self) {
+        if self.read_only {
+            return;
+        }
         if self.selection_range().is_some() {
             self.backspace();
             return;
@@ -716,6 +762,9 @@ impl CodeBuffer {
     }
 
     pub fn delete_word(&mut self) {
+        if self.read_only {
+            return;
+        }
         if self.selection_range().is_some() {
             self.delete();
             return;
@@ -730,6 +779,9 @@ impl CodeBuffer {
     /// Inserts 4 spaces when collapsed (or single-line partial selection), or indents every
     /// line covered by a multi-line selection.
     pub fn indent_or_tab(&mut self) {
+        if self.read_only {
+            return;
+        }
         let Some(sel) = self.selection_range() else {
             self.insert_text(INDENT_STR);
             return;
@@ -774,6 +826,9 @@ impl CodeBuffer {
 
     /// Outdents the current line or all lines in the active selection by up to 4 leading spaces.
     pub fn unindent(&mut self) {
+        if self.read_only {
+            return;
+        }
         let (start_line, end_line) = self.selected_line_bounds();
         let mut any = false;
         for line in start_line..=end_line {
@@ -821,6 +876,9 @@ impl CodeBuffer {
 
     /// Toggles `// ` line comments across the current line or all selected lines.
     pub fn toggle_line_comment(&mut self) {
+        if self.read_only {
+            return;
+        }
         let (start_line, end_line) = self.selected_line_bounds();
         let all_commented = (start_line..=end_line).all(|line| {
             let trimmed = self.line_str(line).trim_start();
@@ -904,6 +962,9 @@ impl CodeBuffer {
 
     /// Applies an LSP completion replacement span cleanly on UTF-8 boundaries.
     pub fn apply_replacement(&mut self, span: Range<usize>, insert_text: &str) {
+        if self.read_only {
+            return;
+        }
         let start = clamp_to_char_boundary(&self.text, span.start);
         let end = clamp_to_char_boundary(&self.text, span.end).max(start);
         let normalized = normalize_newlines(insert_text);
@@ -919,6 +980,9 @@ impl CodeBuffer {
         insert_text: &str,
         additional: &[(Range<usize>, &str)],
     ) {
+        if self.read_only {
+            return;
+        }
         if additional.is_empty() {
             self.apply_replacement(primary, insert_text);
             return;
@@ -968,6 +1032,9 @@ impl CodeBuffer {
     }
 
     pub fn undo(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some(op) = self.undo_stack.pop() else {
             return false;
         };
@@ -984,6 +1051,9 @@ impl CodeBuffer {
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some(op) = self.redo_stack.pop() else {
             return false;
         };
@@ -1023,6 +1093,9 @@ impl CodeBuffer {
         next_cursor: usize,
         coalesce: CoalesceKind,
     ) {
+        if self.read_only {
+            return;
+        }
         let before_anchor = self.anchor;
         let before_cursor = self.cursor;
         let removed = self.text[range.clone()].to_string();
@@ -1890,5 +1963,62 @@ mod tests {
         buf5.smart_backspace();
         assert_eq!(buf5.text(), "\"Hello\"\n\"World\"");
         assert_eq!(buf5.cursor, buf5.line_range(1).start);
+    }
+
+    #[test]
+    fn read_only_buffer_blocks_all_mutations_while_preserving_navigation_and_selection() {
+        let original = "global fn say(speaker: TextTemplate) {\n    // body\n}\n";
+        let mut buf = CodeBuffer::new(original);
+        // Push an edit & undo entry before locking read-only to verify undo/redo are also blocked.
+        buf.insert_text("// tmp\n");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), original);
+        assert!(buf.can_redo());
+
+        buf.set_read_only(true);
+        assert!(buf.is_read_only());
+        assert!(!buf.can_undo());
+        assert!(!buf.can_redo());
+        let rev = buf.revision();
+
+        // Navigation & selection MUST still work cleanly.
+        buf.jump_to_line_col(1, 10);
+        buf.select_word_at(buf.cursor);
+        assert_eq!(buf.selected_text(), Some("say"));
+        buf.move_down(true);
+        assert!(buf.selected_text().is_some());
+        buf.select_all();
+        assert_eq!(buf.selected_text(), Some(original));
+        buf.set_cursor(10, false);
+
+        // Every single mutation entry point MUST be a strict no-op.
+        buf.insert_text("MUTATE");
+        buf.insert_char_with_auto_pairs('(', true);
+        buf.insert_char_with_auto_pairs(')', true);
+        buf.insert_newline_auto_indent();
+        buf.backspace();
+        buf.smart_backspace();
+        buf.backspace_with_auto_pairs();
+        buf.delete();
+        buf.backspace_word();
+        buf.delete_word();
+        buf.indent_or_tab();
+        buf.unindent();
+        buf.toggle_line_comment();
+        buf.apply_replacement(0..6, "local");
+        buf.apply_completion_edits(0..6, "local", &[(0..0, "let x = 1\n")]);
+        buf.replace_all_text("overwritten", true);
+        buf.replace_all_text("overwritten", false);
+        assert!(!buf.undo());
+        assert!(!buf.redo());
+
+        assert_eq!(buf.text(), original);
+        assert_eq!(buf.revision(), rev);
+
+        // `CodeBuffer::new_read_only` starts locked immediately.
+        let mut ro = CodeBuffer::new_read_only("fn read() {}\n");
+        assert!(ro.is_read_only());
+        ro.insert_text("nope");
+        assert_eq!(ro.text(), "fn read() {}\n");
     }
 }
