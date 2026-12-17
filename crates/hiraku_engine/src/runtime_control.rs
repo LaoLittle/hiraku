@@ -441,6 +441,8 @@ fn apply_reloaded_world(
     if let Some(dynamic) = &ctx.dynamic_root {
         dynamic.set_overlay(new_overlay);
     }
+    #[cfg(target_os = "android")]
+    let _ = new_overlay;
     let switched_project = new_root.is_some();
     if let Some(root) = new_root {
         #[cfg(not(target_os = "android"))]

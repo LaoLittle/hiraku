@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 #[cfg(not(target_os = "android"))]
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 
 #[cfg(not(target_os = "android"))]
 use bevy::asset::{
@@ -37,7 +38,7 @@ impl DynamicAssetRoot {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 struct DynamicDirectoryAssetReader {
     root: Arc<RwLock<PathBuf>>,
     overlay: Arc<RwLock<Arc<super::VfsOverlay>>>,

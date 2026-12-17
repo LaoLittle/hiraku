@@ -2,9 +2,14 @@
 //! infer a new utterance from the current snapshot, reveal progress, or text equality.
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, time::Duration};
+#[cfg(any(target_vendor = "apple", windows, target_os = "linux", target_arch = "wasm32", test))]
+use std::borrow::Cow;
+#[cfg(any(target_vendor = "apple", windows, target_os = "linux", target_arch = "wasm32"))]
+use std::time::Duration;
 
+#[cfg(any(target_vendor = "apple", windows, target_os = "linux", target_arch = "wasm32"))]
 use crate::{redraw::Redraw, script::story::ScriptRuntimeState, state::SceneSharedState, storage::UserSettings};
+#[cfg(any(target_vendor = "apple", windows, target_os = "linux", target_arch = "wasm32"))]
 use super::{DialogueState, VoiceState, clock::SceneClock, playback::FastForward};
 
 #[cfg(target_vendor = "apple")]
@@ -33,6 +38,10 @@ pub(crate) struct Reading {
 }
 
 #[derive(Default)]
+#[cfg_attr(
+    not(any(target_vendor = "apple", windows, target_os = "linux", target_arch = "wasm32")),
+    allow(dead_code)
+)]
 enum Request {
     #[default]
     Idle,
@@ -143,6 +152,7 @@ fn update(
     if *active && !hold { redraw.request_after(Duration::from_millis(50)); }
 }
 
+#[cfg(any(target_vendor = "apple", windows, target_os = "linux", target_arch = "wasm32", test))]
 fn printer_reading(source: &str) -> Cow<'_, str> {
     let Ok(doc) = hiraku_text::parse(source) else { return Cow::Borrowed(source) };
     if doc.ruby.is_empty() { return Cow::Owned(doc.text); }
