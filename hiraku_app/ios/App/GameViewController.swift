@@ -60,7 +60,7 @@ final class GameViewController: UIViewController, UIDocumentPickerDelegate {
     }
 
     deinit {
-        teardownEngine()
+        MainActor.assumeIsolated { teardownEngine() }
     }
 
     private func configureAudioSession() {

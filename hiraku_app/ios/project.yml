@@ -1,5 +1,9 @@
 name: Hiraku
 options:
+  # Keep auto-discovered Info.plist out of Copy Bundle Resources in out-of-tree builds.
+  fileTypes:
+    plist:
+      buildPhase: none
   bundleIdPrefix: org.hiraku
   deploymentTarget:
     iOS: "16.0"
@@ -11,8 +15,6 @@ targets:
     platform: iOS
     sources:
       - path: App
-        excludes:
-          - Info.plist
       - path: Bridge
         buildPhase: none
       - path: ../assets/fonts/NotoSansSC-VariableFont_wght.ttf
@@ -25,15 +27,15 @@ targets:
         PRODUCT_NAME: Hiraku
         MARKETING_VERSION: "0.3.0"
         CURRENT_PROJECT_VERSION: "1"
-        INFOPLIST_FILE: "$(PROJECT_DIR)/../../../hiraku_app/ios/App/Info.plist"
-        SWIFT_VERSION: "5.9"
-        SWIFT_OBJC_BRIDGING_HEADER: "$(PROJECT_DIR)/../../../hiraku_app/ios/Bridge/hiraku_ios.h"
+        SWIFT_VERSION: "6.0"
+        SWIFT_OBJC_BRIDGING_HEADER: "$(INFOPLIST_FILE:dir)/../Bridge/hiraku_ios.h"
         TARGETED_DEVICE_FAMILY: "1,2"
         ENABLE_BITCODE: NO
         ENABLE_DEBUG_DYLIB: NO
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"
           - "$(PROJECT_DIR)/lib/$(PLATFORM_NAME)"
+          - "$(PROJECT_DIR)/../../target/hiraku_build/ios/lib/$(PLATFORM_NAME)"
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lhiraku_app"
