@@ -31,6 +31,9 @@ use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::model::{EditorProject, canonicalize_clean};
 use crate::theme::colors;
+use crate::ui::multi_window::{
+    DetachablePanel, DialogOpenUpdateSet, MultiWindowManager, dialog_backdrop_display,
+};
 use crate::ui::start_screen::AppViewMode;
 
 /// Maximum number of file-dialog rows materialized per page so 5,000+ file folders open instantly.
@@ -376,7 +379,8 @@ impl Plugin for FileDialogPlugin {
                     seed_file_dialog_inputs,
                     handle_file_dialog_scroll,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(DialogOpenUpdateSet),
             );
     }
 }
@@ -916,7 +920,10 @@ fn handle_file_dialog_keyboard(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn rebuild_file_dialog_on_change(
+    multi: Option<Res<MultiWindowManager>>,
+    headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
     mut state: ResMut<FileDialogState>,
     project: Res<EditorProject>,
     view_mode: Res<AppViewMode>,
@@ -952,11 +959,12 @@ fn rebuild_file_dialog_on_change(
     redraw.write(RequestRedraw);
 
     if let Ok(mut node) = q_backdrop.single_mut() {
-        node.display = if state.open {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        node.display = dialog_backdrop_display(
+            state.open,
+            DetachablePanel::FilePicker,
+            multi.as_deref(),
+            headless.is_some(),
+        );
     }
     if !state.open {
         return;

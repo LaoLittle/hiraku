@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bevy::{
+    asset::RenderAssetUsages,
     clipboard::{Clipboard, ClipboardRead},
     feathers::{
         constants::{fonts, size},
@@ -25,9 +26,10 @@ use bevy::{
     input_focus::{FocusCause, FocusedInput, InputFocus, tab_navigation::TabIndex},
     picking::{cursor::EntityCursor, hover::HoverMap},
     prelude::*,
+    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     text::{
-        ComputedTextBlock, EditableText, FontSource, FontSourceTemplate, TextEditChange,
-        TextLayoutInfo,
+        ComputedTextBlock, EditableText, FontSource, FontSourceTemplate, LineHeight,
+        TextEditChange, TextLayoutInfo,
     },
     ui_widgets::Activate,
     window::{Ime, PrimaryWindow, RequestRedraw, SystemCursorIcon},
@@ -45,8 +47,8 @@ use crate::layout::{Tooltip, WorkbenchWorkspaceTab};
 use crate::model::{
     EditorProject,
     code_buffer::{
-        BracketPairMatch, CodeBuffer, LineHighlightSegment, clamp_to_char_boundary,
-        find_bracket_pair, slice_highlights_for_line, visual_width_of,
+        BracketPairMatch, CodeBuffer, LineHighlightSegment, char_visual_width,
+        clamp_to_char_boundary, find_bracket_pair, slice_highlights_for_line, visual_width_of,
     },
 };
 use crate::theme::{EditorPalette, ThemeLockedColor, ThemeManager, colors};
@@ -54,7 +56,7 @@ use crate::ui::{
     quick_jump::{
         CreateModalState, RenameModalState, suggest_next_folder_path, suggest_next_script_path,
     },
-    start_screen::AppViewMode,
+    start_screen::{AppViewMode, HubState},
 };
 
 const CODE_FONT_SIZE: f32 = 13.0;
@@ -62,7 +64,18 @@ const CODE_LINE_HEIGHT: f32 = 20.0;
 const CODE_GUTTER_WIDTH: f32 = 54.0;
 const CODE_PAD_X: f32 = 10.0;
 const CODE_PAD_Y: f32 = 8.0;
+const CODE_SCROLLBAR_CLEARANCE: f32 = 4.0;
+const CODE_SCROLL_X_RIGHT_MARGIN: f32 = 44.0;
+const CODE_MINIMAP_WIDTH: f32 = 84.0;
+const CODE_VSCROLL_RAIL_WIDTH: f32 = 12.0;
+const MINIMAP_LINE_STEP: f32 = 3.0;
+const MINIMAP_PAD_Y: f32 = 4.0;
+const MINIMAP_TEX_SCALE: u32 = 2;
+const MINIMAP_TEX_WIDTH: u32 = (CODE_MINIMAP_WIDTH as u32) * MINIMAP_TEX_SCALE;
 const DEFAULT_CELL_WIDTH: f32 = 7.8;
+const DEFAULT_WIDE_CELL_WIDTH: f32 = CODE_FONT_SIZE;
+const WIDE_METRIC_PROBE_TEXT: &str = "天地玄黄宇宙洪荒日月盈昃辰宿列张";
+const WIDE_METRIC_PROBE_CHARS: f32 = 16.0;
 const VISIBLE_OVERSCAN_LINES: usize = 6;
 const MAX_AUTOCOMPLETE_VISIBLE: usize = 10;
 const EXPLORER_MIN_WIDTH: f32 = 180.0;
@@ -73,6 +86,69 @@ const EXPLORER_DEFAULT_WIDTH: f32 = 248.0;
 const LARGE_SCRIPT_FAST_PATH_BYTES: usize = 8_192;
 const LSP_DEBOUNCE_SECS: f32 = 0.16;
 const PROJECT_SYNC_DEBOUNCE_SECS: f32 = 0.28;
+const PIXEL_GESTURE_IDLE_RESET_SECS: f64 = 0.14;
+/// Cotangent of 30° (~1.732): touch/trackpad swipes within ±30° of vertical or horizontal
+/// lock onto that axis for the gesture, while ~30°–60° diagonal starts pan freely in 2D.
+const DIRECTIONAL_CONE_RATIO: f32 = 1.732;
+const DIRECTIONAL_SAMPLE_MIN_PX: f32 = 2.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScrollAxisLock {
+    #[default]
+    Undecided,
+    Vertical,
+    Horizontal,
+    FreeDiagonal,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DirectionalScrollLock {
+    axis: ScrollAxisLock,
+    last_event_secs: f64,
+    sample_dx: f32,
+    sample_dy: f32,
+}
+
+impl DirectionalScrollLock {
+    fn filter_pixel_delta(&mut self, now_secs: f64, raw_dx: f32, raw_dy: f32) -> (f32, f32) {
+        if self.last_event_secs <= 0.0
+            || (now_secs - self.last_event_secs) > PIXEL_GESTURE_IDLE_RESET_SECS
+        {
+            self.axis = ScrollAxisLock::Undecided;
+            self.sample_dx = 0.0;
+            self.sample_dy = 0.0;
+        }
+        self.last_event_secs = now_secs;
+
+        if self.axis == ScrollAxisLock::Undecided {
+            self.sample_dx += raw_dx;
+            self.sample_dy += raw_dy;
+            let ax = self.sample_dx.abs();
+            let ay = self.sample_dy.abs();
+            if ax + ay >= DIRECTIONAL_SAMPLE_MIN_PX {
+                if ay >= ax * DIRECTIONAL_CONE_RATIO {
+                    self.axis = ScrollAxisLock::Vertical;
+                } else if ax >= ay * DIRECTIONAL_CONE_RATIO {
+                    self.axis = ScrollAxisLock::Horizontal;
+                } else {
+                    self.axis = ScrollAxisLock::FreeDiagonal;
+                }
+            } else {
+                return if ay >= ax {
+                    (0.0, raw_dy)
+                } else {
+                    (raw_dx, 0.0)
+                };
+            }
+        }
+
+        match self.axis {
+            ScrollAxisLock::Vertical => (0.0, raw_dy),
+            ScrollAxisLock::Horizontal => (raw_dx, 0.0),
+            ScrollAxisLock::FreeDiagonal | ScrollAxisLock::Undecided => (raw_dx, raw_dy),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Marker components
@@ -163,7 +239,28 @@ struct CodeEditorScrollbarTrack;
 struct CodeEditorScrollbarThumb;
 
 #[derive(Component, Default, Clone, Copy)]
+struct CodeEditorHScrollbarTrack;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorHScrollbarThumb;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorRightRail;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorMinimapSurface;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorMinimapCanvas;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorMinimapViewportFrame;
+
+#[derive(Component, Default, Clone, Copy)]
 struct CodeEditorMetricProbe;
+
+#[derive(Component, Default, Clone, Copy)]
+struct CodeEditorWideMetricProbe;
 
 #[derive(Component, Default, Clone, Copy)]
 struct CodeEditorLineText;
@@ -245,6 +342,56 @@ enum FileContextAction {
 // State & Plugin
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WrapCacheKey {
+    revision: u64,
+    preedit_hash: u64,
+    wrap_w_q: u32,
+    cell_w_q: u32,
+    wide_w_q: u32,
+    word_wrap: bool,
+}
+
+fn hash_wrap_line(line_text: &str, preedit_rel: Option<(usize, &str)>) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut hasher = foldhash::fast::FixedState::with_seed(0x5752_4150).build_hasher();
+    line_text.hash(&mut hasher);
+    preedit_rel.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn estimate_text_pixel_width(s: &str, cell_w: f32, wide_w: f32) -> f32 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    if s.is_ascii() {
+        let tabs = count_tabs(s);
+        return (s.len() + 3 * tabs) as f32 * cell_w;
+    }
+    let mut narrow_cols = 0usize;
+    let mut wide_chars = 0usize;
+    for ch in s.chars() {
+        if ch == '\t' {
+            narrow_cols += 4;
+        } else if char_visual_width(ch, 0.0) > 1.5 {
+            wide_chars += 1;
+        } else {
+            narrow_cols += 1;
+        }
+    }
+    narrow_cols as f32 * cell_w + wide_chars as f32 * wide_w
+}
+
+fn estimate_line_pixel_width(
+    line_text: &str,
+    preedit_str: Option<&str>,
+    cell_w: f32,
+    wide_w: f32,
+) -> f32 {
+    estimate_text_pixel_width(line_text, cell_w, wide_w)
+        + preedit_str.map_or(0.0, |p| estimate_text_pixel_width(p, cell_w, wide_w))
+}
+
 #[derive(Clone, Debug)]
 struct OpenCodeBuffer {
     kind: DocumentKind,
@@ -264,10 +411,291 @@ struct OpenCodeBuffer {
     read_only: bool,
     scroll_x: f32,
     scroll_y: f32,
+    cached_width_rev: u64,
+    cached_max_vcols: f32,
+    wrap_line_rows: Vec<u16>,
+    wrap_line_hashes: Vec<u64>,
+    wrap_line_exact: Vec<bool>,
+    wrap_row_prefix: Vec<u32>,
+    wrap_cache_key: WrapCacheKey,
     /// Last revision pushed into `EditorProject` (for `.hks` files).
     synced_project_revision: u64,
     /// Source saved to disk (for standalone `.hson` buffers).
     disk_source: String,
+}
+
+impl OpenCodeBuffer {
+    fn max_visual_cols(&mut self) -> f32 {
+        let rev = self.buffer.revision();
+        if self.cached_width_rev != rev {
+            self.cached_max_vcols = self.buffer.max_line_visual_width();
+            self.cached_width_rev = rev;
+        }
+        let mut max_cols = self.cached_max_vcols;
+        if let Some(pre) = self.buffer.preedit.as_deref()
+            && !pre.is_empty()
+        {
+            let (cur_line, _) = self.buffer.offset_to_line_col(self.buffer.cursor);
+            let line_cols = visual_width_of(self.buffer.line_str(cur_line)) + visual_width_of(pre);
+            if line_cols > max_cols {
+                max_cols = line_cols;
+            }
+        }
+        max_cols
+    }
+
+    fn effective_wide_width(&self) -> f32 {
+        if self.wrap_cache_key.wide_w_q > 0 {
+            self.wrap_cache_key.wide_w_q as f32 / 100.0
+        } else {
+            DEFAULT_WIDE_CELL_WIDTH
+        }
+    }
+
+    fn sync_wrap_estimates(&mut self, word_wrap: bool, wrap_w: f32, cell_w: f32, wide_w: f32) {
+        let wrap_w_q = (wrap_w.max(1.0) * 10.0).round() as u32;
+        let cell_w_q = (cell_w.max(1.0) * 100.0).round() as u32;
+        let wide_w_q = (wide_w.max(1.0) * 100.0).round() as u32;
+        let preedit_info = self
+            .buffer
+            .preedit
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (cl, _) = self.buffer.offset_to_line_col(self.buffer.cursor);
+                let lr = self.buffer.line_range(cl);
+                let rel = self.buffer.cursor.saturating_sub(lr.start).min(lr.len());
+                (cl, rel, p)
+            });
+        let preedit_hash = preedit_info.map_or(0, |(cl, rel, p)| {
+            use std::hash::{BuildHasher, Hash, Hasher};
+            let mut h = foldhash::fast::FixedState::with_seed(0x5052_4545).build_hasher();
+            cl.hash(&mut h);
+            rel.hash(&mut h);
+            p.hash(&mut h);
+            h.finish()
+        });
+        let key = WrapCacheKey {
+            revision: self.buffer.revision(),
+            preedit_hash,
+            wrap_w_q,
+            cell_w_q,
+            wide_w_q,
+            word_wrap,
+        };
+        if self.wrap_cache_key == key {
+            return;
+        }
+        let prev_key = self.wrap_cache_key;
+        self.wrap_cache_key = key;
+        if !word_wrap {
+            self.wrap_line_rows.clear();
+            self.wrap_line_hashes.clear();
+            self.wrap_line_exact.clear();
+            self.wrap_row_prefix.clear();
+            return;
+        }
+
+        let preserve_exact = prev_key.word_wrap
+            && prev_key.wrap_w_q == wrap_w_q
+            && self.wrap_line_rows.len() == self.wrap_line_hashes.len()
+            && self.wrap_line_rows.len() == self.wrap_line_exact.len()
+            && !self.wrap_line_rows.is_empty();
+        let reuse_unshaped_estimates = preserve_exact
+            && prev_key.cell_w_q == cell_w_q
+            && prev_key.wide_w_q == wide_w_q;
+
+        let line_count = self.buffer.line_count();
+        let eff_wrap_w = wrap_w.max(cell_w.max(4.0) * 6.0);
+
+        let mut new_hashes = Vec::with_capacity(line_count);
+        {
+            let text = self.buffer.text();
+            for i in 0..line_count {
+                let r = self.buffer.line_range(i);
+                let slice = if r.start >= r.end { "" } else { &text[r] };
+                let pre = preedit_info
+                    .filter(|(cl, _, _)| *cl == i)
+                    .map(|(_, rel, p)| (rel, p));
+                new_hashes.push(hash_wrap_line(slice, pre));
+            }
+        }
+
+        let mut new_rows = vec![1u16; line_count];
+        let mut new_exact = vec![false; line_count];
+
+        let estimate_line = |line_idx: usize| -> u16 {
+            let text = self.buffer.text();
+            let r = self.buffer.line_range(line_idx);
+            let slice = if r.start >= r.end { "" } else { &text[r] };
+            let pre_str = preedit_info
+                .filter(|(cl, _, _)| *cl == line_idx)
+                .map(|(_, _, p)| p);
+            let line_px = estimate_line_pixel_width(slice, pre_str, cell_w, wide_w);
+            if line_px <= eff_wrap_w {
+                1u16
+            } else {
+                (line_px / eff_wrap_w).ceil().clamp(1.0, 4096.0) as u16
+            }
+        };
+
+        if !preserve_exact {
+            for i in 0..line_count {
+                new_rows[i] = estimate_line(i);
+            }
+        } else {
+            let old_len = self.wrap_line_rows.len();
+            let max_prefix = old_len.min(line_count);
+            let mut prefix_len = 0usize;
+            while prefix_len < max_prefix
+                && new_hashes[prefix_len] == self.wrap_line_hashes[prefix_len]
+            {
+                if self.wrap_line_exact[prefix_len] {
+                    new_rows[prefix_len] = self.wrap_line_rows[prefix_len];
+                    new_exact[prefix_len] = true;
+                } else if reuse_unshaped_estimates {
+                    new_rows[prefix_len] = self.wrap_line_rows[prefix_len];
+                } else {
+                    new_rows[prefix_len] = estimate_line(prefix_len);
+                }
+                prefix_len += 1;
+            }
+
+            let max_suffix = (old_len - prefix_len).min(line_count - prefix_len);
+            let mut suffix_len = 0usize;
+            while suffix_len < max_suffix {
+                let old_idx = old_len - 1 - suffix_len;
+                let new_idx = line_count - 1 - suffix_len;
+                if new_hashes[new_idx] != self.wrap_line_hashes[old_idx] {
+                    break;
+                }
+                if self.wrap_line_exact[old_idx] {
+                    new_rows[new_idx] = self.wrap_line_rows[old_idx];
+                    new_exact[new_idx] = true;
+                } else if reuse_unshaped_estimates {
+                    new_rows[new_idx] = self.wrap_line_rows[old_idx];
+                } else {
+                    new_rows[new_idx] = estimate_line(new_idx);
+                }
+                suffix_len += 1;
+            }
+
+            let mid_end = line_count - suffix_len;
+            if prefix_len < mid_end {
+                let old_mid_end = old_len - suffix_len;
+                let mut exact_by_hash: HashMap<u64, u16> = HashMap::new();
+                for k in (prefix_len..old_mid_end)
+                    .chain(0..prefix_len)
+                    .chain(old_mid_end..old_len)
+                {
+                    if self.wrap_line_exact[k] {
+                        exact_by_hash
+                            .entry(self.wrap_line_hashes[k])
+                            .or_insert(self.wrap_line_rows[k]);
+                    }
+                }
+                for i in prefix_len..mid_end {
+                    if let Some(&exact_rows) = exact_by_hash.get(&new_hashes[i]) {
+                        new_rows[i] = exact_rows;
+                        new_exact[i] = true;
+                    } else {
+                        new_rows[i] = estimate_line(i);
+                    }
+                }
+            }
+        }
+
+        self.wrap_line_rows = new_rows;
+        self.wrap_line_hashes = new_hashes;
+        self.wrap_line_exact = new_exact;
+        self.rebuild_wrap_prefix();
+    }
+
+    fn record_exact_wrapped_rows(&mut self, line_idx: usize, actual_rows: u16) -> bool {
+        if !self.is_wrapped()
+            || line_idx >= self.wrap_line_rows.len()
+            || line_idx >= self.wrap_line_exact.len()
+            || line_idx >= self.wrap_line_hashes.len()
+        {
+            return false;
+        }
+        let line_r = self.buffer.line_range(line_idx);
+        let line_text = if line_r.start >= line_r.end {
+            ""
+        } else {
+            &self.buffer.text()[line_r]
+        };
+        let pre = active_line_preedit(self, line_idx).filter(|(_, p)| !p.is_empty());
+        self.wrap_line_hashes[line_idx] = hash_wrap_line(line_text, pre);
+        self.wrap_line_exact[line_idx] = true;
+        let clamped = actual_rows.clamp(1, 4096);
+        if self.wrap_line_rows[line_idx] != clamped {
+            self.wrap_line_rows[line_idx] = clamped;
+            return true;
+        }
+        false
+    }
+
+    fn rebuild_wrap_prefix(&mut self) {
+        let n = self.wrap_line_rows.len();
+        self.wrap_row_prefix.resize(n + 1, 0);
+        self.wrap_row_prefix[0] = 0;
+        for i in 0..n {
+            self.wrap_row_prefix[i + 1] = self.wrap_row_prefix[i] + self.wrap_line_rows[i] as u32;
+        }
+    }
+
+    fn is_wrapped(&self) -> bool {
+        self.wrap_cache_key.word_wrap && !self.wrap_row_prefix.is_empty()
+    }
+
+    fn total_visual_rows(&self) -> usize {
+        if self.is_wrapped() {
+            (*self.wrap_row_prefix.last().unwrap_or(&0) as usize).max(1)
+        } else {
+            self.buffer.line_count().max(1)
+        }
+    }
+
+    fn total_content_height(&self) -> f32 {
+        self.total_visual_rows() as f32 * CODE_LINE_HEIGHT + CODE_PAD_Y * 2.0
+    }
+
+    fn line_visual_rows(&self, line: usize) -> usize {
+        if self.is_wrapped() {
+            self.wrap_line_rows.get(line).copied().unwrap_or(1).max(1) as usize
+        } else {
+            1
+        }
+    }
+
+    fn line_top_doc_y(&self, line: usize) -> f32 {
+        if self.is_wrapped() {
+            let idx = line.min(self.wrap_line_rows.len());
+            CODE_PAD_Y + self.wrap_row_prefix[idx] as f32 * CODE_LINE_HEIGHT
+        } else {
+            CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT
+        }
+    }
+
+    fn doc_y_to_line_and_subrow(&self, doc_y: f32) -> (usize, usize) {
+        let line_count = self.buffer.line_count();
+        if line_count == 0 || doc_y <= 0.0 {
+            return (0, 0);
+        }
+        let vrow = (doc_y / CODE_LINE_HEIGHT).floor() as u32;
+        if !self.is_wrapped() {
+            return ((vrow as usize).min(line_count - 1), 0);
+        }
+        let n = self.wrap_line_rows.len().min(line_count);
+        let line = self.wrap_row_prefix[..n]
+            .partition_point(|&p| p <= vrow)
+            .saturating_sub(1)
+            .min(line_count - 1);
+        let sub = (vrow.saturating_sub(self.wrap_row_prefix[line]) as usize)
+            .min(self.line_visual_rows(line).saturating_sub(1));
+        (line, sub)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -282,6 +710,8 @@ struct PooledCodeRow {
     diag_severity: Option<Severity>,
     top_px: f32,
     left_px: f32,
+    wrapped: bool,
+    wrap_width_px: f32,
 }
 
 #[derive(Default)]
@@ -290,7 +720,29 @@ struct CodeViewportPool {
     placeholder: Option<Entity>,
     cached_code_font: Option<FontSource>,
     cached_mono_font: Option<FontSource>,
+    synced_wide_probe: Option<Entity>,
     last_active_file: Option<String>,
+}
+
+impl CodeViewportPool {
+    fn ensure_fonts(&mut self, asset_server: &AssetServer) -> (FontSource, FontSource) {
+        if self.cached_code_font.is_none() || self.cached_mono_font.is_none() {
+            let mono_handle: Handle<Font> = asset_server.load(fonts::MONO);
+            #[cfg(not(target_arch = "wasm32"))]
+            let code_src = FontSource::List(vec![
+                FontSource::Handle(mono_handle.clone()),
+                FontSource::system_ui(),
+            ]);
+            #[cfg(target_arch = "wasm32")]
+            let code_src = FontSource::Handle(mono_handle.clone());
+            self.cached_code_font = Some(code_src);
+            self.cached_mono_font = Some(FontSource::Handle(mono_handle));
+        }
+        (
+            self.cached_code_font.clone().unwrap(),
+            self.cached_mono_font.clone().unwrap(),
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -301,6 +753,18 @@ struct StatusBarKey {
     anchor: usize,
     diag_rev: u64,
     read_only: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct MinimapRenderKey {
+    active_file: Option<String>,
+    buffer_rev: u64,
+    lsp_synced: bool,
+    diag_rev: u64,
+    cursor_line: usize,
+    scroll_start_phys: i32,
+    tex_h_phys: u32,
+    theme_rev: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -467,11 +931,27 @@ pub struct ScriptEditorState {
 
     /// Measured monospace character advance in logical px (calibrated from `TextLayoutInfo`).
     cell_width: f32,
+    /// Measured fullwidth/CJK character advance in logical px (calibrated from `CodeEditorWideMetricProbe`).
+    wide_cell_width: f32,
+    /// Soft word wrap mode synchronized from user preferences (`HubConfig::code_word_wrap`).
+    word_wrap: bool,
+    /// Remembered logical X target across consecutive visual Up/Down arrow presses when wrapped.
+    preferred_wrap_x: Option<f32>,
+    /// Directional cone axis lock for 2D pixel touch/trackpad scrolling when `!word_wrap`.
+    scroll_lock: DirectionalScrollLock,
     /// Mouse drag selection state inside `CodeEditorSurface`.
     mouse_selecting: bool,
     mouse_select_mode: MouseSelectMode,
     mouse_drag_pos: Vec2,
     dragging_vscroll: bool,
+    vscroll_grab_offset: f32,
+    dragging_hscroll: bool,
+    hscroll_grab_offset: f32,
+    dragging_minimap: bool,
+    minimap_grab_offset: f32,
+    minimap_frame_hovered: bool,
+    minimap_image: Option<Handle<Image>>,
+    last_minimap_key: MinimapRenderKey,
     last_click_secs: f64,
     last_click_pos: Vec2,
     click_streak: u8,
@@ -530,6 +1010,7 @@ pub struct ScriptEditorState {
     context_menu_dirty: bool,
     last_visible_range: (usize, usize),
     last_scroll_snapshot: (f32, f32),
+    last_viewport_size: Vec2,
     last_active_line: usize,
     last_selected_line_range: (usize, usize),
     last_focus_active: bool,
@@ -554,10 +1035,22 @@ impl Default for ScriptEditorState {
             selected_folder: None,
             context_menu: None,
             cell_width: DEFAULT_CELL_WIDTH,
+            wide_cell_width: DEFAULT_WIDE_CELL_WIDTH,
+            word_wrap: true,
+            preferred_wrap_x: None,
+            scroll_lock: DirectionalScrollLock::default(),
             mouse_selecting: false,
             mouse_select_mode: MouseSelectMode::Char,
             mouse_drag_pos: Vec2::ZERO,
             dragging_vscroll: false,
+            vscroll_grab_offset: 0.0,
+            dragging_hscroll: false,
+            hscroll_grab_offset: 0.0,
+            dragging_minimap: false,
+            minimap_grab_offset: 0.0,
+            minimap_frame_hovered: false,
+            minimap_image: None,
+            last_minimap_key: MinimapRenderKey::default(),
             last_click_secs: -10.0,
             last_click_pos: Vec2::ZERO,
             click_streak: 0,
@@ -588,6 +1081,7 @@ impl Default for ScriptEditorState {
             context_menu_dirty: true,
             last_visible_range: (usize::MAX, usize::MAX),
             last_scroll_snapshot: (-1.0, -1.0),
+            last_viewport_size: Vec2::ZERO,
             last_active_line: usize::MAX,
             last_selected_line_range: (usize::MAX, usize::MAX),
             last_focus_active: false,
@@ -815,6 +1309,13 @@ impl ScriptEditorState {
                     read_only: is_builtin,
                     scroll_x: 0.0,
                     scroll_y: 0.0,
+                    cached_width_rev: 0,
+                    cached_max_vcols: 0.0,
+                    wrap_line_rows: Vec::new(),
+                    wrap_line_hashes: Vec::new(),
+                    wrap_line_exact: Vec::new(),
+                    wrap_row_prefix: Vec::new(),
+                    wrap_cache_key: WrapCacheKey::default(),
                     synced_project_revision: project.revision,
                     disk_source: source,
                 },
@@ -833,7 +1334,7 @@ impl ScriptEditorState {
             && let Some(entry) = self.buffers.get_mut(&rel)
         {
             entry.buffer.jump_to_line_col(line, 0);
-            let target_y = (line.saturating_sub(1) as f32 * CODE_LINE_HEIGHT - 120.0).max(0.0);
+            let target_y = (entry.line_top_doc_y(line.saturating_sub(1)) - 120.0).max(0.0);
             entry.scroll_y = target_y;
         }
         self.completion.close();
@@ -973,6 +1474,7 @@ impl Plugin for ScriptEditorPlugin {
                     sync_code_editor_readonly_banner,
                     rebuild_code_editor_viewport,
                     update_code_editor_overlays,
+                    sync_code_editor_minimap,
                     rebuild_code_completion_popup,
                     update_code_editor_hover,
                     rebuild_code_hover_popup,
@@ -1255,7 +1757,7 @@ pub fn script_workspace_scene() -> impl Scene {
                 on(on_code_surface_press)
                 on(on_code_surface_focused_key)
                 Children [
-                    // Hidden 20-char monospace metric probe for exact subpixel cell width calibration
+                    // Hidden 20-char monospace + 16-char CJK metric probes for exact subpixel cell width calibration
                     Node {
                         position_type: PositionType::Absolute,
                         left: px(-2000),
@@ -1265,6 +1767,16 @@ pub fn script_workspace_scene() -> impl Scene {
                     Children [
                         Text("01234567890123456789")
                         CodeEditorMetricProbe
+                        TextLayout::no_wrap()
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::MONO),
+                            font_size: FontSize::Px(CODE_FONT_SIZE),
+                        }
+                        TextColor({Color::NONE})
+                        Pickable::IGNORE
+                        --
+                        Text({String::from(WIDE_METRIC_PROBE_TEXT)})
+                        CodeEditorWideMetricProbe
                         TextLayout::no_wrap()
                         TextFont {
                             font: FontSourceTemplate::Handle(fonts::MONO),
@@ -1346,13 +1858,100 @@ pub fn script_workspace_scene() -> impl Scene {
                         BackgroundColor({colors::CODE_CARET})
                         Pickable::IGNORE
                         --
-                        // Layer 2b: Vertical Scrollbar Track & Thumb
+                        // Layer 2b: Horizontal Scrollbar Track & Thumb
                         Node {
                             position_type: PositionType::Absolute,
+                            left: px(2),
                             right: px(2),
+                            bottom: px(2),
+                            height: px(10),
+                            display: Display::None,
+                        }
+                        CodeEditorHScrollbarTrack
+                        EntityCursor::System(SystemCursorIcon::Pointer)
+                        on(on_code_hscroll_press)
+                        Children [
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(0),
+                                top: px(2),
+                                width: px(36),
+                                height: px(6),
+                                border_radius: BorderRadius::all(px(3)),
+                                display: Display::None,
+                            }
+                            CodeEditorHScrollbarThumb
+                            BackgroundColor({Color::srgba(0.55, 0.60, 0.70, 0.38)})
+                            Pickable::IGNORE
+                        ]
+                    ]
+                    --
+                    // Right Rail: Code Minimap (left) + Vertical Scrollbar (far right)
+                    Node {
+                        width: px(CODE_MINIMAP_WIDTH + CODE_VSCROLL_RAIL_WIDTH),
+                        height: percent(100),
+                        flex_shrink: 0.0,
+                        display: Display::None,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Stretch,
+                        border: UiRect::left(px(1)),
+                        overflow: Overflow::clip(),
+                    }
+                    CodeEditorRightRail
+                    BackgroundColor({colors::CODE_BG})
+                    BorderColor::all(colors::PANEL_BORDER)
+                    EntityCursor::System(SystemCursorIcon::Default)
+                    on(on_code_right_rail_consume_press)
+                    Children [
+                        // Interactive Code Minimap column
+                        Node {
+                            width: px(CODE_MINIMAP_WIDTH),
+                            height: percent(100),
+                            flex_shrink: 0.0,
+                            overflow: Overflow::clip(),
+                        }
+                        CodeEditorMinimapSurface
+                        EntityCursor::System(SystemCursorIcon::Default)
+                        on(on_code_minimap_surface_press)
+                        Children [
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(0),
+                                top: px(0),
+                                width: percent(100),
+                                height: percent(100),
+                            }
+                            ImageNode::default()
+                            CodeEditorMinimapCanvas
+                            ThemeLockedColor
+                            Pickable::IGNORE
+                            --
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(0),
+                                top: px(0),
+                                width: percent(100),
+                                height: px(40),
+                                border: UiRect::vertical(px(1)),
+                            }
+                            CodeEditorMinimapViewportFrame
+                            ThemeLockedColor
+                            BackgroundColor({Color::srgba(0.78, 0.84, 0.96, 0.045)})
+                            BorderColor::all(Color::srgba(0.78, 0.84, 0.96, 0.10))
+                            EntityCursor::System(SystemCursorIcon::Grab)
+                            on(on_code_minimap_frame_press)
+                            on(on_code_minimap_frame_over)
+                            on(on_code_minimap_frame_out)
+                        ]
+                        --
+                        // Vertical Scrollbar Track & Thumb on the far right of the Minimap
+                        Node {
+                            position_type: PositionType::Absolute,
+                            right: px(1),
                             top: px(2),
                             bottom: px(2),
                             width: px(10),
+                            display: Display::None,
                         }
                         CodeEditorScrollbarTrack
                         EntityCursor::System(SystemCursorIcon::Pointer)
@@ -2046,12 +2645,28 @@ fn diag_error_warn_counts(diags: &[Diagnostic]) -> (usize, usize) {
 fn sync_lsp_and_project_files(
     view_mode: Res<AppViewMode>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
+    hub: Option<Res<HubState>>,
     theme_mgr: Option<Res<ThemeManager>>,
     mut project: ResMut<EditorProject>,
     mut state: ResMut<ScriptEditorState>,
 ) {
     if *view_mode != AppViewMode::Workbench {
         return;
+    }
+
+    if let Some(hub) = hub.as_deref()
+        && state.word_wrap != hub.config.code_word_wrap
+    {
+        state.word_wrap = hub.config.code_word_wrap;
+        state.preferred_wrap_x = None;
+        if state.word_wrap {
+            for entry in state.buffers.values_mut() {
+                entry.scroll_x = 0.0;
+            }
+        }
+        state.content_dirty = true;
+        state.overlay_dirty = true;
+        state.completion_dirty = true;
     }
 
     if let Some(tm) = theme_mgr.as_deref()
@@ -2236,9 +2851,16 @@ fn sync_lsp_and_project_files(
 // Monospace Cell Width Calibration
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::type_complexity)]
 fn calibrate_code_cell_width(
+    asset_server: Option<Res<AssetServer>>,
     q_probe: Query<(&TextLayoutInfo, &ComputedNode), With<CodeEditorMetricProbe>>,
+    mut q_wide_probe: Query<
+        (Entity, &TextLayoutInfo, &ComputedNode, &mut TextFont),
+        With<CodeEditorWideMetricProbe>,
+    >,
     q_changed_lines: Query<(), (With<CodeEditorLineText>, Changed<TextLayoutInfo>)>,
+    q_line_layouts: Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
     mut state: ResMut<ScriptEditorState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
@@ -2249,15 +2871,97 @@ fn calibrate_code_cell_width(
         let measured = (info.size.x * inv_scale) / 20.0;
         if (4.0..=16.0).contains(&measured) && (measured - state.cell_width).abs() > 0.02 {
             state.cell_width = measured;
+            state.content_dirty = true;
             state.overlay_dirty = true;
             state.completion_dirty = true;
             redraw.write(RequestRedraw);
         }
     }
+    if let Ok((probe_ent, info, computed, mut text_font)) = q_wide_probe.single_mut() {
+        let mut font_just_synced = false;
+        if state.viewport_pool.synced_wide_probe != Some(probe_ent) {
+            if let Some(ref server) = asset_server {
+                let (code_font, _) = state.viewport_pool.ensure_fonts(server);
+                text_font.font = code_font;
+                state.viewport_pool.synced_wide_probe = Some(probe_ent);
+                font_just_synced = true;
+            } else if let Some(code_font) = state.viewport_pool.cached_code_font.clone() {
+                text_font.font = code_font;
+                state.viewport_pool.synced_wide_probe = Some(probe_ent);
+                font_just_synced = true;
+            }
+        }
+        let probe_ready = cfg!(target_arch = "wasm32")
+            || (!font_just_synced && state.viewport_pool.synced_wide_probe == Some(probe_ent))
+            || (asset_server.is_none() && state.viewport_pool.cached_code_font.is_none());
+        if probe_ready && info.size.x > 1.0 {
+            let inv_scale = computed.inverse_scale_factor();
+            let measured = (info.size.x * inv_scale) / WIDE_METRIC_PROBE_CHARS;
+            if (8.0..=26.0).contains(&measured) && (measured - state.wide_cell_width).abs() > 0.02
+            {
+                state.wide_cell_width = measured;
+                state.content_dirty = true;
+                state.overlay_dirty = true;
+                state.completion_dirty = true;
+                redraw.write(RequestRedraw);
+            }
+        }
+    }
     // Whenever Bevy's TextPipeline finishes shaping any visible code line (after typing,
-    // scrolling, font load, or DPI change), re-sync caret/selection/highlights to exact
-    // Parley glyph advances.
+    // scrolling, font load, wrap-width resize, or DPI change), reconcile exact wrapped sub-row
+    // counts and re-sync caret/selection/highlights to exact Parley glyph advances.
     if !q_changed_lines.is_empty() {
+        if state.word_wrap
+            && let Some(active_path) = state.active_file.clone()
+        {
+            let state_ref = &mut *state;
+            let pool = &state_ref.viewport_pool;
+            let mut wrap_changed = false;
+            if let Some(entry) = state_ref.buffers.get_mut(&active_path)
+                && entry.is_wrapped()
+            {
+                let expected_wrap_w_q = entry.wrap_cache_key.wrap_w_q;
+                for row in &pool.rows {
+                    if row.line_idx >= entry.wrap_line_rows.len()
+                        || !row.wrapped
+                        || (row.wrap_width_px.max(1.0) * 10.0).round() as u32 != expected_wrap_w_q
+                    {
+                        continue;
+                    }
+                    let Ok((computed, info)) = q_line_layouts.get(row.line_root) else {
+                        continue;
+                    };
+                    if info.scale_factor <= 0.001 {
+                        continue;
+                    }
+                    let line_r = entry.buffer.line_range(row.line_idx);
+                    let line_text = &entry.buffer.text()[line_r];
+                    let pre = active_line_preedit(entry, row.line_idx);
+                    let expected_len = expected_rendered_line_len(line_text, pre);
+                    let actual_rows = if expected_len == 0 {
+                        1u16
+                    } else if computed
+                        .buffer()
+                        .lines()
+                        .last()
+                        .is_some_and(|l| l.text_range().end == expected_len)
+                    {
+                        computed.buffer().lines().count().clamp(1, 4096) as u16
+                    } else {
+                        continue;
+                    };
+                    if entry.record_exact_wrapped_rows(row.line_idx, actual_rows) {
+                        wrap_changed = true;
+                    }
+                }
+                if wrap_changed {
+                    entry.rebuild_wrap_prefix();
+                }
+            }
+            if wrap_changed {
+                state.content_dirty = true;
+            }
+        }
         state.overlay_dirty = true;
         if state.completion.open {
             state.completion_dirty = true;
@@ -2431,7 +3135,7 @@ fn jump_to_navigation_location(
             entry.buffer.set_cursor(start, false);
         }
         let (line, _) = entry.buffer.offset_to_line_col(start);
-        entry.scroll_y = (line as f32 * CODE_LINE_HEIGHT - 120.0).max(0.0);
+        entry.scroll_y = (entry.line_top_doc_y(line) - 120.0).max(0.0);
     }
     state.references_popup.close();
     state.reset_caret_blink();
@@ -4236,52 +4940,107 @@ fn find_pooled_line_root(pool: &CodeViewportPool, line_idx: usize) -> Option<Ent
         .map(|i| pool.rows[i].line_root)
 }
 
-/// Measures the exact logical X offset (relative to `line_root`'s left edge) of `rendered_byte`
-/// from Bevy's shaped Parley `ComputedTextBlock`. Returns `None` if the layout is stale/unshaped.
-fn measure_rendered_byte_x(
+/// Measures the exact `(x_logical, sub_row)` of `rendered_byte` across one or more Parley
+/// visual sub-rows on `line_root`. Returns `None` if the layout is stale or not yet shaped.
+fn measure_rendered_byte_pos(
     computed: &ComputedTextBlock,
     info: &TextLayoutInfo,
     rendered_byte: usize,
     expected_rendered_len: usize,
-) -> Option<f32> {
+) -> Option<(f32, usize)> {
     if expected_rendered_len == 0 {
-        return Some(0.0);
+        return Some((0.0, 0));
     }
     let scale = info.scale_factor;
     if scale <= 0.001 {
         return None;
     }
-    let line = computed.buffer().lines().next()?;
-    // Guard against 1-frame staleness when `populate_line_spans` queued span changes this frame.
-    if line.text_range().end != expected_rendered_len {
+    let line_count = computed.buffer().lines().count();
+    if line_count == 0 {
         return None;
     }
-    let mut x = line.metrics().offset;
-    if rendered_byte == 0 {
-        return Some(x / scale);
+    let last_line = computed.buffer().lines().last()?;
+    if last_line.text_range().end != expected_rendered_len {
+        return None;
     }
-    for run in line.runs() {
-        for cluster in run.visual_clusters() {
-            let r = cluster.text_range();
-            let adv = cluster.advance();
-            if rendered_byte <= r.start {
-                return Some(x / scale);
+    let last_idx = line_count - 1;
+    for (sub_row, line) in computed.buffer().lines().enumerate() {
+        if rendered_byte < line.text_range().end || sub_row == last_idx {
+            let mut x = line.metrics().offset;
+            if rendered_byte <= line.text_range().start {
+                return Some((x / scale, sub_row));
             }
-            if rendered_byte < r.end {
-                let frac = (rendered_byte - r.start) as f32 / (r.end - r.start).max(1) as f32;
-                return Some((x + adv * frac) / scale);
+            for run in line.runs() {
+                for cluster in run.visual_clusters() {
+                    let r = cluster.text_range();
+                    let adv = cluster.advance();
+                    if rendered_byte <= r.start {
+                        return Some((x / scale, sub_row));
+                    }
+                    if rendered_byte < r.end {
+                        let frac =
+                            (rendered_byte - r.start) as f32 / (r.end - r.start).max(1) as f32;
+                        return Some(((x + adv * frac) / scale, sub_row));
+                    }
+                    x += adv;
+                }
             }
-            x += adv;
+            return Some((x / scale, sub_row));
         }
     }
-    Some(x / scale)
+    Some((0.0, 0))
 }
 
-/// Measures the logical X position of `raw_rel_byte` on `line_idx`, using Bevy's exact Parley
-/// shaped glyph advances when available and falling back to monospace visual-width estimation.
-/// Returns `(x_logical, used_exact_parley)`.
+/// Measures the right-edge logical X of a specific visual `sub_row` on `line_idx`.
+fn measure_subrow_end_x(
+    line_idx: usize,
+    sub_row: usize,
+    entry: &OpenCodeBuffer,
+    pool: &CodeViewportPool,
+    q_line_layouts: &Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
+    cell_width: f32,
+    wrap_w: f32,
+) -> f32 {
+    let line_r = entry.buffer.line_range(line_idx);
+    let line_text = &entry.buffer.text()[line_r];
+    let preedit_rel = active_line_preedit(entry, line_idx);
+    let expected_len = expected_rendered_line_len(line_text, preedit_rel);
+    if expected_len == 0 {
+        return 0.0;
+    }
+    if let Some(line_root) = find_pooled_line_root(pool, line_idx)
+        && let Ok((computed, info)) = q_line_layouts.get(line_root)
+        && info.scale_factor > 0.001
+        && computed
+            .buffer()
+            .lines()
+            .last()
+            .is_some_and(|l| l.text_range().end == expected_len)
+        && let Some(pl) = computed
+            .buffer()
+            .lines()
+            .nth(sub_row)
+            .or_else(|| computed.buffer().lines().last())
+    {
+        let mut x = pl.metrics().offset;
+        for run in pl.runs() {
+            for cluster in run.visual_clusters() {
+                x += cluster.advance();
+            }
+        }
+        return x / info.scale_factor;
+    }
+    if entry.is_wrapped() && sub_row + 1 < entry.line_visual_rows(line_idx) {
+        wrap_w
+    } else {
+        let wide_w = entry.effective_wide_width();
+        estimate_line_pixel_width(line_text, preedit_rel.map(|(_, p)| p), cell_width, wide_w)
+    }
+}
+
+/// Measures `(x_logical, sub_row, used_exact_parley)` of `raw_rel_byte` on `line_idx`.
 #[allow(clippy::too_many_arguments)]
-fn measure_line_byte_x(
+fn measure_line_byte_pos(
     line_idx: usize,
     raw_rel_byte: usize,
     after_preedit: bool,
@@ -4289,38 +5048,54 @@ fn measure_line_byte_x(
     pool: &CodeViewportPool,
     q_line_layouts: &Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
     cell_width: f32,
-) -> (f32, bool) {
+) -> (f32, usize, bool) {
     let line_r = entry.buffer.line_range(line_idx);
     let line_text = &entry.buffer.text()[line_r.clone()];
     let clamped = clamp_to_char_boundary(line_text, raw_rel_byte);
     let preedit_rel = active_line_preedit(entry, line_idx);
     let expected_len = expected_rendered_line_len(line_text, preedit_rel);
     if expected_len == 0 {
-        return (0.0, true);
+        return (0.0, 0, true);
     }
     let rendered_byte = raw_byte_to_rendered_byte(line_text, clamped, preedit_rel, after_preedit);
     if let Some(line_root) = find_pooled_line_root(pool, line_idx)
         && let Ok((computed, info)) = q_line_layouts.get(line_root)
-        && let Some(x) = measure_rendered_byte_x(computed, info, rendered_byte, expected_len)
+        && let Some((x, sub_row)) =
+            measure_rendered_byte_pos(computed, info, rendered_byte, expected_len)
     {
-        return (x, true);
+        return (x, sub_row, true);
     }
     // Fallback when line is off-screen or awaiting its first TextPipeline shaping pass.
-    let mut vcol = visual_width_of(&line_text[..clamped]);
+    let wide_w = entry.effective_wide_width();
+    let mut px_x = estimate_text_pixel_width(&line_text[..clamped], cell_width, wide_w);
     if let Some((pre_off, pre)) = preedit_rel {
         let pre_clamped = clamp_to_char_boundary(line_text, pre_off);
         if clamped > pre_clamped || (clamped == pre_clamped && after_preedit) {
-            vcol += visual_width_of(pre);
+            px_x += estimate_text_pixel_width(pre, cell_width, wide_w);
         }
     }
-    (vcol * cell_width, false)
+    if entry.is_wrapped() {
+        let eff_wrap_w = (entry.wrap_cache_key.wrap_w_q as f32 / 10.0)
+            .max(60.0)
+            .max(cell_width.max(4.0) * 6.0);
+        let max_sr = entry.line_visual_rows(line_idx).saturating_sub(1);
+        let sr = if px_x <= 0.0 {
+            0
+        } else {
+            ((px_x / eff_wrap_w).floor() as usize).min(max_sr)
+        };
+        let rem = (px_x - sr as f32 * eff_wrap_w).max(0.0);
+        (rem, sr, false)
+    } else {
+        (px_x, 0, false)
+    }
 }
 
-/// Hit-tests a logical X coordinate (`doc_x`, relative to `line_root`'s left edge) against the
-/// exact Parley cluster geometry of `line_idx`, returning a document byte offset.
-fn hit_test_line_x(
+/// Hit-tests `(doc_x, sub_row)` against the exact Parley cluster geometry of `line_idx`.
+fn hit_test_line_xy(
     line_idx: usize,
     doc_x: f32,
+    sub_row: usize,
     entry: &OpenCodeBuffer,
     pool: &CodeViewportPool,
     q_line_layouts: &Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
@@ -4330,25 +5105,36 @@ fn hit_test_line_x(
     let line_text = &entry.buffer.text()[line_r.clone()];
     let preedit_rel = active_line_preedit(entry, line_idx);
     let expected_len = expected_rendered_line_len(line_text, preedit_rel);
-    if expected_len == 0 || doc_x <= 0.0 {
+    if expected_len == 0 {
         return line_r.start;
     }
 
     if let Some(line_root) = find_pooled_line_root(pool, line_idx)
         && let Ok((computed, info)) = q_line_layouts.get(line_root)
         && info.scale_factor > 0.001
-        && let Some(line) = computed.buffer().lines().next()
-        && line.text_range().end == expected_len
+        && computed
+            .buffer()
+            .lines()
+            .last()
+            .is_some_and(|l| l.text_range().end == expected_len)
+        && let Some(line) = computed
+            .buffer()
+            .lines()
+            .nth(sub_row)
+            .or_else(|| computed.buffer().lines().last())
     {
         let scale = info.scale_factor;
         let target_phys = doc_x * scale;
         let mut x = line.metrics().offset;
         if target_phys <= x {
-            return line_r.start;
+            let raw_start = rendered_byte_to_raw_byte(line_text, line.text_range().start, preedit_rel);
+            return line_r.start + raw_start;
         }
+        let mut last_rendered_end = line.text_range().start;
         for run in line.runs() {
             for cluster in run.visual_clusters() {
                 let r = cluster.text_range();
+                last_rendered_end = r.end;
                 let adv = cluster.advance();
                 if target_phys < x + adv {
                     let frac = ((target_phys - x) / adv.max(0.001)).clamp(0.0, 1.0);
@@ -4363,7 +5149,6 @@ fn hit_test_line_x(
                         let chosen = if frac < 0.5 { raw_start } else { raw_end };
                         return line_r.start + chosen;
                     }
-                    // Multi-character ligature cluster: snap to the closest char boundary.
                     let target_char = (frac * char_count as f32).round() as usize;
                     let rel = slice
                         .char_indices()
@@ -4374,11 +5159,47 @@ fn hit_test_line_x(
                 x += adv;
             }
         }
-        return line_r.end;
+        // When clicking past the right end of a non-final wrapped sub-row, place cursor before
+        // the line-break character so it stays on `sub_row` rather than jumping to `sub_row + 1`.
+        let total_sub_rows = computed.buffer().lines().count();
+        if sub_row + 1 < total_sub_rows && last_rendered_end > line.text_range().start {
+            let raw_end = rendered_byte_to_raw_byte(line_text, last_rendered_end, preedit_rel);
+            let prev_char = line_text[..raw_end]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i);
+            return line_r.start + prev_char;
+        }
+        let raw_end = rendered_byte_to_raw_byte(line_text, line.text_range().end, preedit_rel);
+        return line_r.start + raw_end;
     }
 
-    let target_vcol = (doc_x / cell_width.max(1.0)).max(0.0);
-    entry.buffer.line_visual_col_to_offset(line_idx, target_vcol)
+    let wide_w = entry.effective_wide_width();
+    let base_px = if entry.is_wrapped() {
+        let eff_wrap_w = (entry.wrap_cache_key.wrap_w_q as f32 / 10.0)
+            .max(60.0)
+            .max(cell_width.max(4.0) * 6.0);
+        sub_row as f32 * eff_wrap_w
+    } else {
+        0.0
+    };
+    let target_px = base_px + doc_x.max(0.0);
+    let narrow_w = cell_width.max(1.0);
+    let mut acc_px = 0.0f32;
+    for (raw_idx, ch) in line_text.char_indices() {
+        let adv = if ch == '\t' {
+            4.0 * narrow_w
+        } else if char_visual_width(ch, 0.0) > 1.5 {
+            wide_w
+        } else {
+            narrow_w
+        };
+        if target_px < acc_px + adv * 0.5 {
+            return line_r.start + raw_idx;
+        }
+        acc_px += adv;
+    }
+    line_r.end
 }
 
 fn pointer_to_code_offset(
@@ -4400,13 +5221,8 @@ fn pointer_to_code_offset(
     let local = pointer_logical - top_left;
     let doc_x = local.x - CODE_PAD_X + entry.scroll_x;
     let doc_y = local.y - CODE_PAD_Y + entry.scroll_y;
-    let line = if doc_y < 0.0 {
-        0
-    } else {
-        ((doc_y / CODE_LINE_HEIGHT).floor() as usize)
-            .min(entry.buffer.line_count().saturating_sub(1))
-    };
-    hit_test_line_x(line, doc_x, entry, pool, q_line_layouts, cell_width)
+    let (line, sub_row) = entry.doc_y_to_line_and_subrow(doc_y);
+    hit_test_line_xy(line, doc_x, sub_row, entry, pool, q_line_layouts, cell_width)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4514,6 +5330,7 @@ fn on_code_surface_press(
         return;
     }
     focus.set(surface_ent, FocusCause::Pressed);
+    state.preferred_wrap_x = None;
 
     let now = time.elapsed_secs_f64();
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
@@ -4602,6 +5419,87 @@ fn on_code_surface_press(
     press.propagate(false);
 }
 
+fn compute_max_line_px(
+    entry: &mut OpenCodeBuffer,
+    cell_w: f32,
+    pool: &CodeViewportPool,
+    q_line_layouts: &Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
+) -> f32 {
+    let mut max_px = entry.max_visual_cols() * cell_w;
+    for row in &pool.rows {
+        if let Ok((_, info)) = q_line_layouts.get(row.line_root)
+            && info.scale_factor > 0.001
+        {
+            let shaped_w = info.size.x / info.scale_factor;
+            if shaped_w > max_px {
+                max_px = shaped_w;
+            }
+        }
+    }
+    max_px
+}
+
+/// Computes `(total_scrollable_width_px, max_scroll_x_px)` for the active code viewport.
+///
+/// When every line fits inside `vp_w` (clearing both `CODE_PAD_X` margins and the vertical
+/// scrollbar), `max_scroll_x` is strictly `0.0` so short files never drift horizontally.
+fn compute_horizontal_scroll_metrics(max_line_px: f32, vp_w: f32) -> (f32, f32) {
+    let vp_w = vp_w.max(1.0);
+    let natural_w = max_line_px + CODE_PAD_X * 2.0 + CODE_SCROLLBAR_CLEARANCE;
+    if natural_w <= vp_w {
+        (vp_w, 0.0)
+    } else {
+        let total_w = (max_line_px + CODE_PAD_X + CODE_SCROLL_X_RIGHT_MARGIN).max(natural_w);
+        let max_scroll_x = (total_w - vp_w).max(0.0);
+        (total_w, max_scroll_x)
+    }
+}
+
+fn scrollbar_thumb_metrics(total: f32, viewport: f32, track_len: f32) -> Option<(f32, f32)> {
+    let max_scroll = total - viewport;
+    if max_scroll <= 0.5 {
+        return None;
+    }
+    let ratio = (viewport / total.max(1.0)).clamp(0.06, 1.0);
+    let thumb_len = (track_len * ratio).max(24.0).min(track_len);
+    Some((thumb_len, max_scroll))
+}
+
+fn compute_scrollbar_grab_offset(
+    pointer_coord: f32,
+    track_c: &ComputedNode,
+    track_tf: &UiGlobalTransform,
+    is_horizontal: bool,
+    current_scroll: f32,
+    total: f32,
+    viewport: f32,
+) -> f32 {
+    let inv = track_c.inverse_scale_factor();
+    let (_, _, center) = track_tf.to_scale_angle_translation();
+    let (track_len, track_start) = if is_horizontal {
+        (
+            (track_c.size().x * inv).max(1.0),
+            (center.x - track_c.size().x * 0.5) * inv,
+        )
+    } else {
+        (
+            (track_c.size().y * inv).max(1.0),
+            (center.y - track_c.size().y * 0.5) * inv,
+        )
+    };
+    let Some((thumb_len, max_scroll)) = scrollbar_thumb_metrics(total, viewport, track_len) else {
+        return 0.0;
+    };
+    let pointer_rel = pointer_coord - track_start;
+    let scroll_frac = (current_scroll / max_scroll).clamp(0.0, 1.0);
+    let thumb_pos = scroll_frac * (track_len - thumb_len).max(0.0);
+    if pointer_rel >= thumb_pos - 2.0 && pointer_rel <= thumb_pos + thumb_len + 2.0 {
+        pointer_rel - thumb_pos
+    } else {
+        thumb_len * 0.5
+    }
+}
+
 fn on_code_vscroll_press(
     mut press: On<PointerPress>,
     q_track: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorScrollbarTrack>>,
@@ -4618,6 +5516,18 @@ fn on_code_vscroll_press(
             .single()
             .map(|c| c.size().y * c.inverse_scale_factor())
             .unwrap_or(500.0);
+        if let Some((_, entry)) = state.active_entry() {
+            let total_h = entry.total_content_height();
+            state.vscroll_grab_offset = compute_scrollbar_grab_offset(
+                press.pointer.position.y,
+                track_c,
+                track_tf,
+                false,
+                entry.scroll_y,
+                total_h,
+                vp_h,
+            );
+        }
         apply_vscroll_pointer(press.pointer.position.y, track_c, track_tf, vp_h, &mut state);
         redraw.write(RequestRedraw);
     }
@@ -4635,15 +5545,19 @@ fn apply_vscroll_pointer(
     let (_, _, center) = track_tf.to_scale_angle_translation();
     let track_h = (track_c.size().y * inv).max(1.0);
     let track_top = (center.y - track_c.size().y * 0.5) * inv;
-    let frac = ((pointer_y - track_top) / track_h).clamp(0.0, 1.0);
+    let pointer_rel = pointer_y - track_top;
+    let grab_offset = state.vscroll_grab_offset;
     let mut changed = false;
     if let Some((_, entry)) = state.active_entry_mut() {
-        let total_h = entry.buffer.line_count() as f32 * CODE_LINE_HEIGHT + CODE_PAD_Y * 2.0;
-        let max_scroll = (total_h - vp_h).max(0.0);
-        let next = frac * max_scroll;
-        if (next - entry.scroll_y).abs() > 0.5 {
-            entry.scroll_y = next;
-            changed = true;
+        let total_h = entry.total_content_height();
+        if let Some((thumb_h, max_scroll)) = scrollbar_thumb_metrics(total_h, vp_h, track_h) {
+            let travel = (track_h - thumb_h).max(1.0);
+            let frac = ((pointer_rel - grab_offset) / travel).clamp(0.0, 1.0);
+            let next = frac * max_scroll;
+            if (next - entry.scroll_y).abs() > 0.25 {
+                entry.scroll_y = next;
+                changed = true;
+            }
         }
     }
     if changed {
@@ -4654,9 +5568,266 @@ fn apply_vscroll_pointer(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn on_code_hscroll_press(
+    mut press: On<PointerPress>,
+    q_track: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorHScrollbarTrack>>,
+    q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
+    q_line_layouts: Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
+    mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    state.dragging_hscroll = true;
+    if let Ok((track_c, track_tf)) = q_track.single() {
+        let vp_w = q_vp
+            .single()
+            .map(|c| c.size().x * c.inverse_scale_factor())
+            .unwrap_or(600.0);
+        let cell_w = state.cell_width;
+        if let Some(active_path) = state.active_file.clone() {
+            let state_ref = &mut *state;
+            let pool = &state_ref.viewport_pool;
+            if let Some(entry) = state_ref.buffers.get_mut(&active_path) {
+                let max_line_px = compute_max_line_px(entry, cell_w, pool, &q_line_layouts);
+                let (total_w, _) = compute_horizontal_scroll_metrics(max_line_px, vp_w);
+                let cur_x = entry.scroll_x;
+                state.hscroll_grab_offset = compute_scrollbar_grab_offset(
+                    press.pointer.position.x,
+                    track_c,
+                    track_tf,
+                    true,
+                    cur_x,
+                    total_w,
+                    vp_w,
+                );
+            }
+        }
+        apply_hscroll_pointer(
+            press.pointer.position.x,
+            track_c,
+            track_tf,
+            vp_w,
+            &q_line_layouts,
+            &mut state,
+        );
+        redraw.write(RequestRedraw);
+    }
+    press.propagate(false);
+}
+
+fn apply_hscroll_pointer(
+    pointer_x: f32,
+    track_c: &ComputedNode,
+    track_tf: &UiGlobalTransform,
+    vp_w: f32,
+    q_line_layouts: &Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
+    state: &mut ScriptEditorState,
+) {
+    let inv = track_c.inverse_scale_factor();
+    let (_, _, center) = track_tf.to_scale_angle_translation();
+    let track_w = (track_c.size().x * inv).max(1.0);
+    let track_left = (center.x - track_c.size().x * 0.5) * inv;
+    let pointer_rel = pointer_x - track_left;
+    let grab_offset = state.hscroll_grab_offset;
+    let cell_w = state.cell_width;
+    let mut changed = false;
+    if let Some(active_path) = state.active_file.clone() {
+        let state_ref = &mut *state;
+        let pool = &state_ref.viewport_pool;
+        if let Some(entry) = state_ref.buffers.get_mut(&active_path) {
+            let max_line_px = compute_max_line_px(entry, cell_w, pool, q_line_layouts);
+            let (total_w, _) = compute_horizontal_scroll_metrics(max_line_px, vp_w);
+            if let Some((thumb_w, max_scroll)) = scrollbar_thumb_metrics(total_w, vp_w, track_w) {
+                let travel = (track_w - thumb_w).max(1.0);
+                let frac = ((pointer_rel - grab_offset) / travel).clamp(0.0, 1.0);
+                let next = frac * max_scroll;
+                if (next - entry.scroll_x).abs() > 0.25 {
+                    entry.scroll_x = next;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        state.hover.clear();
+        state.content_dirty = true;
+        state.overlay_dirty = true;
+        state.completion_dirty = true;
+    }
+}
+
+/// Computes `(lens_top, lens_h, max_lens_travel, minimap_scroll_y, max_scroll_y)` in logical px.
+///
+/// - Short files (`total_code_h <= vp_h`): lens sits at `top = 0` with height `(vp_h * scale)`
+///   matching a proportional viewport frame.
+/// - Medium files (`doc_minimap_h <= vp_h`): `minimap_scroll_y = 0`, lens slides from `0` down to
+///   `doc_minimap_h - lens_h` at exact `MINIMAP_LINE_STEP / CODE_LINE_HEIGHT` scale.
+/// - Long files (`doc_minimap_h > vp_h`): lens slides across `0..(vp_h - lens_h)` while the
+///   minimap canvas scrolls proportionally underneath so the framed miniature code always aligns
+///   with the visible lines in the main editor.
+fn compute_minimap_lens_geometry(
+    minimap_line_count: usize,
+    total_code_h: f32,
+    scroll_y: f32,
+    vp_h: f32,
+) -> (f32, f32, f32, f32, f32) {
+    let vp_h = vp_h.max(24.0);
+    let lines = minimap_line_count.max(1) as f32;
+    let max_scroll_y = (total_code_h - vp_h).max(0.0);
+    let scale = MINIMAP_LINE_STEP / CODE_LINE_HEIGHT;
+    let doc_minimap_h = MINIMAP_PAD_Y * 2.0 + lines * MINIMAP_LINE_STEP;
+    let lens_h = (vp_h * scale).max(18.0).min(vp_h);
+
+    if max_scroll_y <= 0.5 {
+        return (0.0, lens_h, 0.0, 0.0, 0.0);
+    }
+    let scroll_frac = (scroll_y / max_scroll_y).clamp(0.0, 1.0);
+    let max_lens_travel = (doc_minimap_h - lens_h)
+        .max(0.0)
+        .min((vp_h - lens_h).max(0.0));
+    let lens_top = scroll_frac * max_lens_travel;
+    let max_mm_scroll = (doc_minimap_h - vp_h).max(0.0);
+    let minimap_scroll_y = scroll_frac * max_mm_scroll;
+    (lens_top, lens_h, max_lens_travel, minimap_scroll_y, max_scroll_y)
+}
+
+fn on_code_right_rail_consume_press(mut press: On<PointerPress>) {
+    press.propagate(false);
+}
+
+fn on_code_minimap_frame_over(
+    _: On<PointerOver>,
+    mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if !state.minimap_frame_hovered {
+        state.minimap_frame_hovered = true;
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_code_minimap_frame_out(
+    _: On<PointerOut>,
+    mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    if state.minimap_frame_hovered {
+        state.minimap_frame_hovered = false;
+        redraw.write(RequestRedraw);
+    }
+}
+
+fn on_code_minimap_frame_press(
+    mut press: On<PointerPress>,
+    q_mm: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorMinimapSurface>>,
+    q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
+    mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    press.propagate(false);
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok((mm_c, mm_tf)) = q_mm.single() else {
+        return;
+    };
+    let vp_h = q_vp
+        .single()
+        .map(|c| c.size().y * c.inverse_scale_factor())
+        .unwrap_or(600.0);
+    let inv = mm_c.inverse_scale_factor();
+    let (_, _, center) = mm_tf.to_scale_angle_translation();
+    let mm_top = (center.y - mm_c.size().y * 0.5) * inv;
+    let pointer_local_y = press.pointer.position.y - mm_top;
+
+    if let Some((_, entry)) = state.active_entry() {
+        let (lens_top, _, _, _, _) = compute_minimap_lens_geometry(
+            entry.buffer.line_count(),
+            entry.total_content_height(),
+            entry.scroll_y,
+            vp_h,
+        );
+        state.minimap_grab_offset = pointer_local_y - lens_top;
+    }
+    state.dragging_minimap = true;
+    redraw.write(RequestRedraw);
+}
+
+fn on_code_minimap_surface_press(
+    mut press: On<PointerPress>,
+    q_mm: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorMinimapSurface>>,
+    q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
+    mut state: ResMut<ScriptEditorState>,
+    mut redraw: MessageWriter<RequestRedraw>,
+) {
+    press.propagate(false);
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    let Ok((mm_c, mm_tf)) = q_mm.single() else {
+        return;
+    };
+    let vp_h = q_vp
+        .single()
+        .map(|c| c.size().y * c.inverse_scale_factor())
+        .unwrap_or(600.0);
+    if let Some((_, entry)) = state.active_entry() {
+        let (_, lens_h, _, _, _) = compute_minimap_lens_geometry(
+            entry.buffer.line_count(),
+            entry.total_content_height(),
+            entry.scroll_y,
+            vp_h,
+        );
+        state.minimap_grab_offset = lens_h * 0.5;
+    }
+    state.dragging_minimap = true;
+    apply_minimap_pointer(press.pointer.position.y, mm_c, mm_tf, vp_h, &mut state);
+    redraw.write(RequestRedraw);
+}
+
+fn apply_minimap_pointer(
+    pointer_y: f32,
+    mm_c: &ComputedNode,
+    mm_tf: &UiGlobalTransform,
+    vp_h: f32,
+    state: &mut ScriptEditorState,
+) {
+    let inv = mm_c.inverse_scale_factor();
+    let (_, _, center) = mm_tf.to_scale_angle_translation();
+    let mm_top = (center.y - mm_c.size().y * 0.5) * inv;
+    let pointer_local_y = pointer_y - mm_top;
+    let grab_offset = state.minimap_grab_offset;
+    let mut changed = false;
+    if let Some((_, entry)) = state.active_entry_mut() {
+        let (_, _, max_lens_travel, _, max_scroll_y) = compute_minimap_lens_geometry(
+            entry.buffer.line_count(),
+            entry.total_content_height(),
+            entry.scroll_y,
+            vp_h,
+        );
+        if max_scroll_y > 0.5 && max_lens_travel > 0.5 {
+            let frac = ((pointer_local_y - grab_offset) / max_lens_travel).clamp(0.0, 1.0);
+            let next = frac * max_scroll_y;
+            if (next - entry.scroll_y).abs() > 0.25 {
+                entry.scroll_y = next;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        state.hover.clear();
+        state.content_dirty = true;
+        state.overlay_dirty = true;
+        state.completion_dirty = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn handle_code_editor_mouse_drag_and_scroll(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
+    time: Res<Time<Real>>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut wheel: MessageReader<MouseWheel>,
@@ -4664,7 +5835,20 @@ fn handle_code_editor_mouse_drag_and_scroll(
     hover_map: Res<HoverMap>,
     parents: Query<&ChildOf>,
     q_surface: Query<Entity, With<CodeEditorSurface>>,
-    q_track: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorScrollbarTrack>>,
+    q_tracks: Query<
+        (
+            &ComputedNode,
+            &UiGlobalTransform,
+            Option<&CodeEditorScrollbarTrack>,
+            Option<&CodeEditorHScrollbarTrack>,
+            Option<&CodeEditorMinimapSurface>,
+        ),
+        Or<(
+            With<CodeEditorScrollbarTrack>,
+            With<CodeEditorHScrollbarTrack>,
+            With<CodeEditorMinimapSurface>,
+        )>,
+    >,
     q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
     q_line_layouts: Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
     mut state: ResMut<ScriptEditorState>,
@@ -4674,6 +5858,27 @@ fn handle_code_editor_mouse_drag_and_scroll(
         state.mouse_selecting = false;
         state.mouse_select_mode = MouseSelectMode::Char;
         state.dragging_vscroll = false;
+        state.dragging_hscroll = false;
+        state.dragging_minimap = false;
+        return;
+    }
+
+    if state.dragging_minimap {
+        if !buttons.pressed(MouseButton::Left) {
+            state.dragging_minimap = false;
+            redraw.write(RequestRedraw);
+        } else if let Ok(win) = windows.single()
+            && let Some(pos) = win.cursor_position()
+            && let Some((mm_c, mm_tf, _, _, _)) =
+                q_tracks.iter().find(|(_, _, _, _, mm)| mm.is_some())
+        {
+            let vp_h = q_vp
+                .single()
+                .map(|(c, _)| c.size().y * c.inverse_scale_factor())
+                .unwrap_or(600.0);
+            apply_minimap_pointer(pos.y, mm_c, mm_tf, vp_h, &mut state);
+            redraw.write(RequestRedraw);
+        }
         return;
     }
 
@@ -4682,13 +5887,32 @@ fn handle_code_editor_mouse_drag_and_scroll(
             state.dragging_vscroll = false;
         } else if let Ok(win) = windows.single()
             && let Some(pos) = win.cursor_position()
-            && let Ok((track_c, track_tf)) = q_track.single()
+            && let Some((track_c, track_tf, _, _, _)) =
+                q_tracks.iter().find(|(_, _, v, _, _)| v.is_some())
         {
             let vp_h = q_vp
                 .single()
                 .map(|(c, _)| c.size().y * c.inverse_scale_factor())
                 .unwrap_or(500.0);
             apply_vscroll_pointer(pos.y, track_c, track_tf, vp_h, &mut state);
+            redraw.write(RequestRedraw);
+        }
+        return;
+    }
+
+    if state.dragging_hscroll {
+        if !buttons.pressed(MouseButton::Left) {
+            state.dragging_hscroll = false;
+        } else if let Ok(win) = windows.single()
+            && let Some(pos) = win.cursor_position()
+            && let Some((track_c, track_tf, _, _, _)) =
+                q_tracks.iter().find(|(_, _, _, h, _)| h.is_some())
+        {
+            let vp_w = q_vp
+                .single()
+                .map(|(c, _)| c.size().x * c.inverse_scale_factor())
+                .unwrap_or(600.0);
+            apply_hscroll_pointer(pos.x, track_c, track_tf, vp_w, &q_line_layouts, &mut state);
             redraw.write(RequestRedraw);
         }
         return;
@@ -4722,10 +5946,14 @@ fn handle_code_editor_mouse_drag_and_scroll(
                 let pool = &state_ref.viewport_pool;
                 if let Some(entry) = state_ref.buffers.get_mut(&active_path) {
                     // Smooth edge auto-scroll when dragging outside the text viewport.
-                    let max_scroll_y = (entry.buffer.line_count() as f32 * CODE_LINE_HEIGHT
-                        + CODE_PAD_Y * 2.0
-                        - vp_h)
-                        .max(0.0);
+                    let vp_w = (vp_right - vp_left).max(1.0);
+                    let max_scroll_x = if state_ref.word_wrap {
+                        0.0
+                    } else {
+                        let max_line_px = compute_max_line_px(entry, cell_w, pool, &q_line_layouts);
+                        compute_horizontal_scroll_metrics(max_line_px, vp_w).1
+                    };
+                    let max_scroll_y = (entry.total_content_height() - vp_h).max(0.0);
                     if cursor_pos.y < vp_top {
                         let speed = ((vp_top - cursor_pos.y) * 0.25).clamp(4.0, 28.0);
                         entry.scroll_y = (entry.scroll_y - speed).clamp(0.0, max_scroll_y);
@@ -4737,11 +5965,11 @@ fn handle_code_editor_mouse_drag_and_scroll(
                     }
                     if cursor_pos.x < vp_left {
                         let speed = ((vp_left - cursor_pos.x) * 0.25).clamp(4.0, 28.0);
-                        entry.scroll_x = (entry.scroll_x - speed).max(0.0);
+                        entry.scroll_x = (entry.scroll_x - speed).clamp(0.0, max_scroll_x);
                         scrolled = true;
                     } else if cursor_pos.x > vp_right {
                         let speed = ((cursor_pos.x - vp_right) * 0.25).clamp(4.0, 28.0);
-                        entry.scroll_x = (entry.scroll_x + speed).max(0.0);
+                        entry.scroll_x = (entry.scroll_x + speed).clamp(0.0, max_scroll_x);
                         scrolled = true;
                     }
 
@@ -4789,37 +6017,66 @@ fn handle_code_editor_mouse_drag_and_scroll(
     if !hovered_code {
         return;
     }
-    let vp_h = q_vp
+    let (vp_w, vp_h) = q_vp
         .single()
-        .map(|(c, _)| c.size().y * c.inverse_scale_factor())
-        .unwrap_or(500.0);
+        .map(|(c, _)| {
+            let inv = c.inverse_scale_factor();
+            (c.size().x * inv, c.size().y * inv)
+        })
+        .unwrap_or((600.0, 500.0));
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let cell_w = state.cell_width;
+    let now_secs = time.elapsed_secs_f64();
 
     let mut scrolled = false;
-    if let Some((_, entry)) = state.active_entry_mut() {
+    if let Some(active_path) = state.active_file.clone() {
+        let state_ref = &mut *state;
+        let word_wrap = state_ref.word_wrap;
         let mut dy = 0.0f32;
         let mut dx = 0.0f32;
         for ev in events {
-            let (sx, sy) = match ev.unit {
-                MouseScrollUnit::Line => (ev.x * 32.0, ev.y * CODE_LINE_HEIGHT * 3.0),
-                MouseScrollUnit::Pixel => (ev.x, ev.y),
-            };
-            if shift && sx.abs() < 0.01 {
-                dx += sy;
-            } else {
-                dx += sx;
-                dy += sy;
+            match ev.unit {
+                MouseScrollUnit::Line => {
+                    let sx = ev.x * 32.0;
+                    let sy = ev.y * CODE_LINE_HEIGHT * 3.0;
+                    if shift && sx.abs() < 0.01 {
+                        dx += sy;
+                    } else {
+                        dx += sx;
+                        dy += sy;
+                    }
+                }
+                MouseScrollUnit::Pixel => {
+                    if shift && ev.x.abs() < 0.01 {
+                        dx += ev.y;
+                    } else if word_wrap {
+                        dy += ev.y;
+                    } else {
+                        let (fx, fy) = state_ref
+                            .scroll_lock
+                            .filter_pixel_delta(now_secs, ev.x, ev.y);
+                        dx += fx;
+                        dy += fy;
+                    }
+                }
             }
         }
-        let max_scroll_y =
-            (entry.buffer.line_count() as f32 * CODE_LINE_HEIGHT + CODE_PAD_Y * 2.0 - vp_h)
-                .max(0.0);
-        let next_y = (entry.scroll_y - dy).clamp(0.0, max_scroll_y);
-        let next_x = (entry.scroll_x - dx).max(0.0);
-        if (next_y - entry.scroll_y).abs() > 0.01 || (next_x - entry.scroll_x).abs() > 0.01 {
-            entry.scroll_y = next_y;
-            entry.scroll_x = next_x;
-            scrolled = true;
+        let pool = &state_ref.viewport_pool;
+        if let Some(entry) = state_ref.buffers.get_mut(&active_path) {
+            let max_scroll_x = if word_wrap {
+                0.0
+            } else {
+                let max_line_px = compute_max_line_px(entry, cell_w, pool, &q_line_layouts);
+                compute_horizontal_scroll_metrics(max_line_px, vp_w).1
+            };
+            let max_scroll_y = (entry.total_content_height() - vp_h).max(0.0);
+            let next_y = (entry.scroll_y - dy).clamp(0.0, max_scroll_y);
+            let next_x = (entry.scroll_x - dx).clamp(0.0, max_scroll_x);
+            if (next_y - entry.scroll_y).abs() > 0.01 || (next_x - entry.scroll_x).abs() > 0.01 {
+                entry.scroll_y = next_y;
+                entry.scroll_x = next_x;
+                scrolled = true;
+            }
         }
     }
     if scrolled {
@@ -5017,7 +6274,7 @@ fn handle_code_editor_keyboard_and_ime(
             let (line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
             let line_r = entry.buffer.line_range(line);
             let cursor_rel = entry.buffer.cursor.saturating_sub(line_r.start);
-            let (caret_doc_x, _) = measure_line_byte_x(
+            let (caret_doc_x, caret_sub_row, _) = measure_line_byte_pos(
                 line,
                 cursor_rel,
                 true,
@@ -5027,7 +6284,10 @@ fn handle_code_editor_keyboard_and_ime(
                 state.cell_width,
             );
             let x = (center.x - half.x) * inv + CODE_PAD_X + caret_doc_x - entry.scroll_x;
-            let y = (center.y - half.y) * inv + CODE_PAD_Y + (line as f32 + 1.0) * CODE_LINE_HEIGHT - entry.scroll_y;
+            let y = (center.y - half.y) * inv
+                + entry.line_top_doc_y(line)
+                + (caret_sub_row as f32 + 1.0) * CODE_LINE_HEIGHT
+                - entry.scroll_y;
             win.ime_position = Vec2::new(x.max(0.0), y.max(0.0));
         }
     }
@@ -5069,6 +6329,7 @@ fn handle_code_editor_keyboard_and_ime(
                         && entry.buffer.preedit.take().is_some()
                     {
                         state.content_dirty = true;
+                        state.overlay_dirty = true;
                         redraw.write(RequestRedraw);
                     }
                 }
@@ -5310,6 +6571,7 @@ fn handle_code_editor_keyboard_and_ime(
                 }
             }
             KeyCode::ArrowLeft => {
+                state.preferred_wrap_x = None;
                 if let Some((_, entry)) = state.active_entry_mut() {
                     if is_mac && cmd {
                         entry.buffer.move_line_start(shift);
@@ -5323,6 +6585,7 @@ fn handle_code_editor_keyboard_and_ime(
                 }
             }
             KeyCode::ArrowRight => {
+                state.preferred_wrap_x = None;
                 if let Some((_, entry)) = state.active_entry_mut() {
                     if is_mac && cmd {
                         entry.buffer.move_line_end(shift);
@@ -5336,26 +6599,33 @@ fn handle_code_editor_keyboard_and_ime(
                 }
             }
             KeyCode::ArrowUp => {
-                if let Some((_, entry)) = state.active_entry_mut() {
-                    if is_mac && cmd {
+                if is_mac && cmd {
+                    state.preferred_wrap_x = None;
+                    if let Some((_, entry)) = state.active_entry_mut() {
                         entry.buffer.move_doc_start(shift);
-                    } else {
-                        entry.buffer.move_up(shift);
                     }
-                    moved_cursor = true;
+                } else if state.word_wrap {
+                    move_caret_visual_vertical(&mut state, -1, shift, &q_line_layouts);
+                } else if let Some((_, entry)) = state.active_entry_mut() {
+                    entry.buffer.move_up(shift);
                 }
+                moved_cursor = true;
             }
             KeyCode::ArrowDown => {
-                if let Some((_, entry)) = state.active_entry_mut() {
-                    if is_mac && cmd {
+                if is_mac && cmd {
+                    state.preferred_wrap_x = None;
+                    if let Some((_, entry)) = state.active_entry_mut() {
                         entry.buffer.move_doc_end(shift);
-                    } else {
-                        entry.buffer.move_down(shift);
                     }
-                    moved_cursor = true;
+                } else if state.word_wrap {
+                    move_caret_visual_vertical(&mut state, 1, shift, &q_line_layouts);
+                } else if let Some((_, entry)) = state.active_entry_mut() {
+                    entry.buffer.move_down(shift);
                 }
+                moved_cursor = true;
             }
             KeyCode::Home => {
+                state.preferred_wrap_x = None;
                 if let Some((_, entry)) = state.active_entry_mut() {
                     if cmd {
                         entry.buffer.move_doc_start(shift);
@@ -5367,6 +6637,7 @@ fn handle_code_editor_keyboard_and_ime(
                 }
             }
             KeyCode::End => {
+                state.preferred_wrap_x = None;
                 if let Some((_, entry)) = state.active_entry_mut() {
                     if cmd {
                         entry.buffer.move_doc_end(shift);
@@ -5378,6 +6649,7 @@ fn handle_code_editor_keyboard_and_ime(
                 }
             }
             KeyCode::PageUp => {
+                state.preferred_wrap_x = None;
                 if let Some((_, entry)) = state.active_entry_mut() {
                     entry.buffer.page_move(-20, shift);
                     moved_cursor = true;
@@ -5385,6 +6657,7 @@ fn handle_code_editor_keyboard_and_ime(
                 }
             }
             KeyCode::PageDown => {
+                state.preferred_wrap_x = None;
                 if let Some((_, entry)) = state.active_entry_mut() {
                     entry.buffer.page_move(20, shift);
                     moved_cursor = true;
@@ -5514,6 +6787,7 @@ fn handle_code_editor_keyboard_and_ime(
     }
 
     if mutated_text {
+        state.preferred_wrap_x = None;
         state.hover.clear();
         after_buffer_mutated(
             &mut state,
@@ -5840,6 +7114,97 @@ fn on_completion_row_press(
     }
 }
 
+fn move_caret_visual_vertical(
+    state: &mut ScriptEditorState,
+    dir: i32,
+    extend_selection: bool,
+    q_line_layouts: &Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
+) {
+    let Some(active_path) = state.active_file.clone() else {
+        return;
+    };
+    let cell_w = state.cell_width;
+    let prev_pref_x = state.preferred_wrap_x;
+    let mut next_pref_x = prev_pref_x;
+
+    let pool = &state.viewport_pool;
+    if let Some(entry) = state.buffers.get_mut(&active_path) {
+        if !extend_selection && !entry.buffer.is_collapsed() {
+            if dir < 0 {
+                entry.buffer.move_up(false);
+            } else {
+                entry.buffer.move_down(false);
+            }
+            state.preferred_wrap_x = None;
+            return;
+        }
+        let line_count = entry.buffer.line_count();
+        if line_count == 0 {
+            return;
+        }
+        let (cur_line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+        let line_r = entry.buffer.line_range(cur_line);
+        let cursor_rel = entry.buffer.cursor.saturating_sub(line_r.start);
+        let (cur_x, cur_sub, _) =
+            measure_line_byte_pos(cur_line, cursor_rel, true, entry, pool, q_line_layouts, cell_w);
+        let target_x = prev_pref_x.unwrap_or(cur_x);
+        next_pref_x = Some(target_x);
+
+        let cur_total_subs = entry.line_visual_rows(cur_line);
+        let next_offset = if dir < 0 {
+            if cur_sub > 0 {
+                hit_test_line_xy(
+                    cur_line,
+                    target_x,
+                    cur_sub - 1,
+                    entry,
+                    pool,
+                    q_line_layouts,
+                    cell_w,
+                )
+            } else if cur_line > 0 {
+                let prev_line = cur_line - 1;
+                let prev_sub = entry.line_visual_rows(prev_line).saturating_sub(1);
+                hit_test_line_xy(
+                    prev_line,
+                    target_x,
+                    prev_sub,
+                    entry,
+                    pool,
+                    q_line_layouts,
+                    cell_w,
+                )
+            } else {
+                0
+            }
+        } else if cur_sub + 1 < cur_total_subs {
+            hit_test_line_xy(
+                cur_line,
+                target_x,
+                cur_sub + 1,
+                entry,
+                pool,
+                q_line_layouts,
+                cell_w,
+            )
+        } else if cur_line + 1 < line_count {
+            hit_test_line_xy(
+                cur_line + 1,
+                target_x,
+                0,
+                entry,
+                pool,
+                q_line_layouts,
+                cell_w,
+            )
+        } else {
+            entry.buffer.text().len()
+        };
+        entry.buffer.set_cursor(next_offset, extend_selection);
+    }
+    state.preferred_wrap_x = next_pref_x;
+}
+
 fn ensure_caret_in_view(
     state: &mut ScriptEditorState,
     q_vp: &Query<(&ComputedNode, &UiGlobalTransform), With<CodeEditorTextViewport>>,
@@ -5852,17 +7217,21 @@ fn ensure_caret_in_view(
     let vp_w = (vp_computed.size().x * inv).max(120.0);
     let vp_h = (vp_computed.size().y * inv).max(80.0);
     let cell_w = state.cell_width;
+    let wide_w = state.wide_cell_width;
+    let word_wrap = state.word_wrap;
+    let wrap_w = (vp_w - CODE_PAD_X * 2.0).max(60.0);
 
     let mut scrolled = false;
     if let Some(active_path) = state.active_file.clone() {
         let pool = &state.viewport_pool;
         if let Some(entry) = state.buffers.get_mut(&active_path) {
+            entry.sync_wrap_estimates(word_wrap, wrap_w, cell_w, wide_w);
             let (line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
             let line_r = entry.buffer.line_range(line);
             let cursor_rel = entry.buffer.cursor.saturating_sub(line_r.start);
-            let (caret_doc_x, _) =
-                measure_line_byte_x(line, cursor_rel, true, entry, pool, q_line_layouts, cell_w);
-            let caret_y = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT;
+            let (caret_doc_x, caret_sub_row, _) =
+                measure_line_byte_pos(line, cursor_rel, true, entry, pool, q_line_layouts, cell_w);
+            let caret_y = entry.line_top_doc_y(line) + caret_sub_row as f32 * CODE_LINE_HEIGHT;
             let caret_x = CODE_PAD_X + caret_doc_x;
 
             let margin_y = CODE_LINE_HEIGHT * 2.0;
@@ -5874,13 +7243,26 @@ fn ensure_caret_in_view(
                 scrolled = true;
             }
 
-            let margin_x = 40.0;
-            if caret_x - entry.scroll_x < CODE_PAD_X {
-                entry.scroll_x = (caret_x - CODE_PAD_X).max(0.0);
-                scrolled = true;
-            } else if caret_x - entry.scroll_x > vp_w - margin_x {
-                entry.scroll_x = (caret_x - vp_w + margin_x).max(0.0);
-                scrolled = true;
+            if word_wrap {
+                if entry.scroll_x != 0.0 {
+                    entry.scroll_x = 0.0;
+                    scrolled = true;
+                }
+            } else {
+                let max_line_px =
+                    compute_max_line_px(entry, cell_w, pool, q_line_layouts).max(caret_doc_x);
+                let (_, max_scroll_x) = compute_horizontal_scroll_metrics(max_line_px, vp_w);
+                let margin_x = 40.0;
+                if caret_x - entry.scroll_x < CODE_PAD_X {
+                    entry.scroll_x = (caret_x - CODE_PAD_X).clamp(0.0, max_scroll_x);
+                    scrolled = true;
+                } else if caret_x - entry.scroll_x > vp_w - margin_x {
+                    entry.scroll_x = (caret_x - vp_w + margin_x).clamp(0.0, max_scroll_x);
+                    scrolled = true;
+                } else if entry.scroll_x > max_scroll_x {
+                    entry.scroll_x = max_scroll_x;
+                    scrolled = true;
+                }
             }
         }
     }
@@ -5972,10 +7354,12 @@ fn visible_line_window(entry: &OpenCodeBuffer, vp_height: f32) -> (usize, usize)
     if total == 0 {
         return (0, 0);
     }
-    let first = ((entry.scroll_y - CODE_PAD_Y).max(0.0) / CODE_LINE_HEIGHT).floor() as usize;
-    let first = first.saturating_sub(VISIBLE_OVERSCAN_LINES);
-    let visible_count = (vp_height / CODE_LINE_HEIGHT).ceil() as usize + VISIBLE_OVERSCAN_LINES * 2 + 2;
-    let end = (first + visible_count).min(total);
+    let first_doc_y = (entry.scroll_y - CODE_PAD_Y).max(0.0);
+    let end_doc_y = first_doc_y + vp_height.max(CODE_LINE_HEIGHT);
+    let (first_raw, _) = entry.doc_y_to_line_and_subrow(first_doc_y);
+    let (end_raw, _) = entry.doc_y_to_line_and_subrow(end_doc_y);
+    let first = first_raw.saturating_sub(VISIBLE_OVERSCAN_LINES);
+    let end = (end_raw + VISIBLE_OVERSCAN_LINES + 2).min(total);
     (first, end)
 }
 
@@ -6052,6 +7436,7 @@ fn populate_line_spans(
         let span_ent = commands
             .spawn((
                 TextSpan::new(chunk),
+                LineHeight::Px(CODE_LINE_HEIGHT),
                 TextFont {
                     font: code_font_source.clone(),
                     font_size: FontSize::Px(CODE_FONT_SIZE),
@@ -6088,10 +7473,50 @@ fn rebuild_code_editor_viewport(
     let Ok(content_ent) = q_content.single() else {
         return;
     };
-    let vp_h = q_vp
+    let (vp_w, vp_h) = q_vp
         .single()
-        .map(|c| c.size().y * c.inverse_scale_factor())
-        .unwrap_or(600.0);
+        .map(|c| {
+            let inv = c.inverse_scale_factor();
+            (c.size().x * inv, c.size().y * inv)
+        })
+        .unwrap_or((600.0, 600.0));
+    let cur_vp = Vec2::new(vp_w, vp_h);
+    let vp_resized = (cur_vp - state.last_viewport_size).abs().max_element() > 0.5;
+    if vp_resized {
+        state.last_viewport_size = cur_vp;
+        state.content_dirty = true;
+        state.overlay_dirty = true;
+    }
+    let word_wrap = state.word_wrap;
+    let wrap_w = (vp_w - CODE_PAD_X * 2.0).max(60.0);
+
+    // Sync soft-wrap estimates and clamp scroll_x / scroll_y whenever viewport widens or longest line shrinks.
+    if let Some(active_path) = state.active_file.clone() {
+        let cell_w = state.cell_width;
+        let wide_w = state.wide_cell_width;
+        let mut clamped = false;
+        if let Some(entry) = state.buffers.get_mut(&active_path) {
+            entry.sync_wrap_estimates(word_wrap, wrap_w, cell_w, wide_w);
+            let max_scroll_x = if word_wrap {
+                0.0
+            } else {
+                compute_horizontal_scroll_metrics(entry.max_visual_cols() * cell_w, vp_w).1
+            };
+            let max_scroll_y = (entry.total_content_height() - vp_h).max(0.0);
+            if entry.scroll_x > max_scroll_x + 0.5 {
+                entry.scroll_x = max_scroll_x;
+                clamped = true;
+            }
+            if entry.scroll_y > max_scroll_y + 0.5 {
+                entry.scroll_y = max_scroll_y;
+                clamped = true;
+            }
+        }
+        if clamped {
+            state.content_dirty = true;
+            state.overlay_dirty = true;
+        }
+    }
 
     let Some((active_path_ref, entry)) = state.active_entry() else {
         if state.content_dirty || !state.viewport_pool.rows.is_empty() {
@@ -6164,25 +7589,7 @@ fn rebuild_code_editor_viewport(
     }
 
     // Cache FontSource handles once instead of calling `asset_server.load` every frame.
-    let (code_font_source, mono_font_source) = {
-        let pool = &mut state.viewport_pool;
-        if pool.cached_code_font.is_none() {
-            let mono_handle: Handle<Font> = asset_server.load(fonts::MONO);
-            #[cfg(not(target_arch = "wasm32"))]
-            let code_src = FontSource::List(vec![
-                FontSource::Handle(mono_handle.clone()),
-                FontSource::system_ui(),
-            ]);
-            #[cfg(target_arch = "wasm32")]
-            let code_src = FontSource::Handle(mono_handle.clone());
-            pool.cached_code_font = Some(code_src);
-            pool.cached_mono_font = Some(FontSource::Handle(mono_handle));
-        }
-        (
-            pool.cached_code_font.clone().unwrap(),
-            pool.cached_mono_font.clone().unwrap(),
-        )
-    };
+    let (code_font_source, mono_font_source) = state.viewport_pool.ensure_fonts(&asset_server);
 
     let (first_line, end_line) = range;
 
@@ -6245,10 +7652,19 @@ fn rebuild_code_editor_viewport(
     };
 
     let mut next_rows: Vec<PooledCodeRow> = Vec::with_capacity(end_line.saturating_sub(first_line));
-    let left_px = CODE_PAD_X - scroll_x;
+    let left_px = if word_wrap {
+        CODE_PAD_X
+    } else {
+        CODE_PAD_X - scroll_x
+    };
+    let desired_text_layout = if word_wrap {
+        TextLayout::new(Justify::Left, LineBreak::WordOrCharacter)
+    } else {
+        TextLayout::no_wrap()
+    };
 
     for line_idx in first_line..end_line {
-        let top_px = CODE_PAD_Y + line_idx as f32 * CODE_LINE_HEIGHT - scroll_y;
+        let top_px = entry.line_top_doc_y(line_idx) - scroll_y;
         let is_cursor_line = line_idx == active_line;
         let is_active = line_idx >= sel_line_range.0 && line_idx <= sel_line_range.1;
         let diag_sev = line_diag_severity.get(&line_idx).copied();
@@ -6279,15 +7695,30 @@ fn rebuild_code_editor_viewport(
                     g_node.top = px(top_px);
                 }
                 if let Ok(mut l_node) = q_nodes.get_mut(slot.line_root) {
-                    l_node.top = px(top_px + 2.0);
+                    l_node.top = px(top_px);
                 }
                 slot.top_px = top_px;
             }
-            if (slot.left_px - left_px).abs() > 0.05 {
+            if (slot.left_px - left_px).abs() > 0.05
+                || slot.wrapped != word_wrap
+                || (word_wrap && (slot.wrap_width_px - wrap_w).abs() > 0.25)
+            {
                 if let Ok(mut l_node) = q_nodes.get_mut(slot.line_root) {
                     l_node.left = px(left_px);
+                    if word_wrap {
+                        l_node.width = px(wrap_w);
+                        l_node.height = Val::Auto;
+                    } else {
+                        l_node.width = Val::Auto;
+                        l_node.height = px(CODE_LINE_HEIGHT);
+                    }
+                }
+                if slot.wrapped != word_wrap {
+                    commands.entity(slot.line_root).insert(desired_text_layout);
                 }
                 slot.left_px = left_px;
+                slot.wrapped = word_wrap;
+                slot.wrap_width_px = wrap_w;
             }
             if slot.is_active != is_active {
                 if let Ok((_, mut col)) = q_texts.get_mut(slot.gutter_text) {
@@ -6320,9 +7751,19 @@ fn rebuild_code_editor_viewport(
                 g_node.display = Display::Flex;
             }
             if let Ok(mut l_node) = q_nodes.get_mut(slot.line_root) {
-                l_node.top = px(top_px + 2.0);
+                l_node.top = px(top_px);
                 l_node.left = px(left_px);
                 l_node.display = Display::Flex;
+                if word_wrap {
+                    l_node.width = px(wrap_w);
+                    l_node.height = Val::Auto;
+                } else {
+                    l_node.width = Val::Auto;
+                    l_node.height = px(CODE_LINE_HEIGHT);
+                }
+            }
+            if slot.wrapped != word_wrap {
+                commands.entity(slot.line_root).insert(desired_text_layout);
             }
             if let Ok((mut txt, mut col)) = q_texts.get_mut(slot.gutter_text) {
                 let desired = format!("{}", line_idx + 1);
@@ -6350,6 +7791,8 @@ fn rebuild_code_editor_viewport(
             slot.diag_severity = diag_sev;
             slot.top_px = top_px;
             slot.left_px = left_px;
+            slot.wrapped = word_wrap;
+            slot.wrap_width_px = wrap_w;
             next_rows.push(slot);
         } else {
             // Allocate a new pooled slot once when viewport grows.
@@ -6404,13 +7847,19 @@ fn rebuild_code_editor_viewport(
                     Node {
                         position_type: PositionType::Absolute,
                         left: px(left_px),
-                        top: px(top_px + 2.0),
-                        height: px(CODE_LINE_HEIGHT),
+                        top: px(top_px),
+                        width: if word_wrap { px(wrap_w) } else { Val::Auto },
+                        height: if word_wrap {
+                            Val::Auto
+                        } else {
+                            px(CODE_LINE_HEIGHT)
+                        },
                         ..default()
                     },
                     CodeEditorLineText,
                     Text::new(""),
-                    TextLayout::no_wrap(),
+                    LineHeight::Px(CODE_LINE_HEIGHT),
+                    desired_text_layout,
                     TextFont {
                         font: code_font_source.clone(),
                         font_size: FontSize::Px(CODE_FONT_SIZE),
@@ -6441,6 +7890,8 @@ fn rebuild_code_editor_viewport(
                 diag_severity: diag_sev,
                 top_px,
                 left_px,
+                wrapped: word_wrap,
+                wrap_width_px: wrap_w,
             });
         }
     }
@@ -6490,10 +7941,14 @@ fn document_highlight_bg(kind: DocumentHighlightKind) -> Color {
 
 fn bracket_pair_highlight_spans(
     pair_match: BracketPairMatch,
+    preedit_at: Option<usize>,
 ) -> ([std::ops::Range<usize>; 2], usize, Color, Color) {
     match pair_match {
-        // Adjacent empty pair (`()`, `[]`, `{}`): merge into a single unified box.
-        BracketPairMatch::Matched { open, close } if close == open.saturating_add(1) => (
+        // Adjacent empty pair (`()`, `[]`, `{}`): merge into a single unified box unless active
+        // IME preedit text currently separates the two brackets on screen.
+        BracketPairMatch::Matched { open, close }
+            if close == open.saturating_add(1) && preedit_at != Some(close) =>
+        (
             [open..close.saturating_add(1), 0..0],
             1,
             colors::CODE_BRACKET_MATCH_BG,
@@ -6514,6 +7969,43 @@ fn bracket_pair_highlight_spans(
     }
 }
 
+/// Emits `(sub_row, x0, x1)` segments for a single logical line span `[s_rel .. e_rel]`,
+/// splitting cleanly across soft-wrapped visual sub-rows when `sr0 < sr1`.
+#[allow(clippy::too_many_arguments)]
+fn collect_line_span_subrow_rects(
+    line_idx: usize,
+    s_rel: usize,
+    e_rel: usize,
+    start_after_preedit: bool,
+    trailing_newline_pad: f32,
+    wrap_w: f32,
+    entry: &OpenCodeBuffer,
+    pool: &CodeViewportPool,
+    q_line_layouts: &Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
+    cell_w: f32,
+    mut emit: impl FnMut(usize, f32, f32),
+) {
+    let (x0, sr0, _) =
+        measure_line_byte_pos(line_idx, s_rel, start_after_preedit, entry, pool, q_line_layouts, cell_w);
+    let (mut x1, sr1, _) =
+        measure_line_byte_pos(line_idx, e_rel, false, entry, pool, q_line_layouts, cell_w);
+    x1 += trailing_newline_pad;
+    if sr0 >= sr1 {
+        emit(sr0, x0, x1);
+    } else {
+        let first_end = measure_subrow_end_x(line_idx, sr0, entry, pool, q_line_layouts, cell_w, wrap_w)
+            .max(x0 + 2.0);
+        emit(sr0, x0, first_end);
+        for sr in (sr0 + 1)..sr1 {
+            let row_end =
+                measure_subrow_end_x(line_idx, sr, entry, pool, q_line_layouts, cell_w, wrap_w)
+                    .max(2.0);
+            emit(sr, 0.0, row_end);
+        }
+        emit(sr1, 0.0, x1);
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn update_code_editor_overlays(
     workspace_tab: Res<WorkbenchWorkspaceTab>,
@@ -6521,29 +8013,24 @@ fn update_code_editor_overlays(
     q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
     q_overlay: Query<Entity, With<CodeEditorOverlayLayer>>,
     q_line_layouts: Query<(&ComputedTextBlock, &TextLayoutInfo), With<CodeEditorLineText>>,
-    mut q_active_line: Query<
-        &mut Node,
+    mut q_overlay_nodes: Query<
         (
+            &mut Node,
+            Option<&CodeEditorActiveLineBar>,
+            Option<&CodeEditorCaretNode>,
+            Option<&CodeEditorScrollbarTrack>,
+            Option<&CodeEditorScrollbarThumb>,
+            Option<&CodeEditorHScrollbarTrack>,
+            Option<&CodeEditorHScrollbarThumb>,
+        ),
+        Or<(
             With<CodeEditorActiveLineBar>,
-            Without<CodeEditorCaretNode>,
-            Without<CodeEditorScrollbarThumb>,
-        ),
-    >,
-    mut q_caret: Query<
-        &mut Node,
-        (
             With<CodeEditorCaretNode>,
-            Without<CodeEditorScrollbarThumb>,
-            Without<CodeEditorActiveLineBar>,
-        ),
-    >,
-    mut q_thumb: Query<
-        &mut Node,
-        (
+            With<CodeEditorScrollbarTrack>,
             With<CodeEditorScrollbarThumb>,
-            Without<CodeEditorCaretNode>,
-            Without<CodeEditorActiveLineBar>,
-        ),
+            With<CodeEditorHScrollbarTrack>,
+            With<CodeEditorHScrollbarThumb>,
+        )>,
     >,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
@@ -6564,27 +8051,46 @@ fn update_code_editor_overlays(
     let doc_highlights = state.active_document_highlights().to_vec();
     let bracket_pair = state.active_bracket_pair();
 
-    let Some((_, entry)) = state.active_entry() else {
-        if let Ok(mut bar) = q_active_line.single_mut() {
-            bar.display = Display::None;
-        }
-        if let Ok(mut caret) = q_caret.single_mut() {
-            caret.display = Display::None;
-        }
-        if let Ok(mut thumb) = q_thumb.single_mut() {
-            thumb.display = Display::None;
+    if state.active_entry().is_none() {
+        for (mut node, _, _, _, _, _, _) in &mut q_overlay_nodes {
+            node.display = Display::None;
         }
         return;
+    }
+
+    let (vp_w, vp_h) = q_vp
+        .single()
+        .map(|c| {
+            let inv = c.inverse_scale_factor();
+            (c.size().x * inv, c.size().y * inv)
+        })
+        .unwrap_or((600.0, 600.0));
+    let cell_w = state.cell_width;
+    let wide_w = state.wide_cell_width;
+    let word_wrap = state.word_wrap;
+    let wrap_w = (vp_w - CODE_PAD_X * 2.0).max(60.0);
+    let total_w = if word_wrap {
+        let active_path = state.active_file.clone().unwrap();
+        if let Some(entry) = state.buffers.get_mut(&active_path) {
+            entry.sync_wrap_estimates(true, wrap_w, cell_w, wide_w);
+        }
+        vp_w
+    } else {
+        let max_line_px = {
+            let active_path = state.active_file.clone().unwrap();
+            let state_ref = &mut *state;
+            let pool = &state_ref.viewport_pool;
+            let entry = state_ref.buffers.get_mut(&active_path).unwrap();
+            entry.sync_wrap_estimates(false, wrap_w, cell_w, wide_w);
+            compute_max_line_px(entry, cell_w, pool, &q_line_layouts)
+        };
+        compute_horizontal_scroll_metrics(max_line_px, vp_w).0
     };
 
-    let vp_h = q_vp
-        .single()
-        .map(|c| c.size().y * c.inverse_scale_factor())
-        .unwrap_or(600.0);
+    let (_, entry) = state.active_entry().unwrap();
     let (first_line, end_line) = visible_line_window(entry, vp_h);
-    let cell_w = state.cell_width;
     let pool = &state.viewport_pool;
-    let scroll_x = entry.scroll_x;
+    let scroll_x = if word_wrap { 0.0 } else { entry.scroll_x };
     let scroll_y = entry.scroll_y;
 
     let (cursor_line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
@@ -6596,14 +8102,18 @@ fn update_code_editor_overlays(
         .as_deref()
         .is_some_and(|p| !p.is_empty());
 
-    // 1. Active line background highlight (moved in-place, zero spawns/despawns!)
-    if let Ok(mut bar) = q_active_line.single_mut() {
-        if cursor_line >= first_line && cursor_line < end_line {
-            let top_px = CODE_PAD_Y + cursor_line as f32 * CODE_LINE_HEIGHT - scroll_y;
-            bar.top = px(top_px);
-            bar.display = Display::Flex;
-        } else {
-            bar.display = Display::None;
+    // 1. Active line background highlight (spans full wrapped height of the logical line)
+    for (mut bar, is_bar, _, _, _, _, _) in &mut q_overlay_nodes {
+        if is_bar.is_some() {
+            if cursor_line >= first_line && cursor_line < end_line {
+                let top_px = entry.line_top_doc_y(cursor_line) - scroll_y;
+                let line_h = entry.line_visual_rows(cursor_line) as f32 * CODE_LINE_HEIGHT;
+                bar.top = px(top_px);
+                bar.height = px(line_h);
+                bar.display = Display::Flex;
+            } else {
+                bar.display = Display::None;
+            }
         }
     }
 
@@ -6613,11 +8123,7 @@ fn update_code_editor_overlays(
     // 1b. Semantic occurrence highlights (borderless soft span background tint)
     for hl in &doc_highlights {
         let hl_range = hl.span.start..hl.span.end;
-        if hl_range.start >= hl_range.end {
-            continue;
-        }
-        // Avoid double-tinting the exact active selection; other occurrences stay highlighted.
-        if selection.as_ref() == Some(&hl_range) {
+        if hl_range.start >= hl_range.end || selection.as_ref() == Some(&hl_range) {
             continue;
         }
         let (hl_start_line, _) = entry.buffer.offset_to_line_col(hl_range.start);
@@ -6643,50 +8149,48 @@ fn update_code_editor_overlays(
             if s_byte >= e_byte {
                 continue;
             }
-            let (x0, _) = measure_line_byte_x(
+            let base_top = entry.line_top_doc_y(line) - scroll_y;
+            collect_line_span_subrow_rects(
                 line,
                 s_byte - line_r.start,
-                false,
-                entry,
-                pool,
-                &q_line_layouts,
-                cell_w,
-            );
-            let (x1, _) = measure_line_byte_x(
-                line,
                 e_byte - line_r.start,
                 false,
+                0.0,
+                wrap_w,
                 entry,
                 pool,
                 &q_line_layouts,
                 cell_w,
+                |sr, x0, x1| {
+                    let w = (x1 - x0).max(2.0);
+                    let left_px = CODE_PAD_X + x0 - scroll_x;
+                    let top_px = base_top + sr as f32 * CODE_LINE_HEIGHT;
+                    let hl_rect = commands
+                        .spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(left_px),
+                                top: px(top_px),
+                                width: px(w),
+                                height: px(CODE_LINE_HEIGHT),
+                                border_radius: BorderRadius::all(px(2)),
+                                ..default()
+                            },
+                            BackgroundColor(bg),
+                            Pickable::IGNORE,
+                        ))
+                        .id();
+                    commands.entity(overlay_ent).add_child(hl_rect);
+                    spawned_dynamic = true;
+                },
             );
-            let w = (x1 - x0).max(2.0);
-            let left_px = CODE_PAD_X + x0 - scroll_x;
-            let top_px = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT - scroll_y;
-            let hl_rect = commands
-                .spawn((
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: px(left_px),
-                        top: px(top_px),
-                        width: px(w),
-                        height: px(CODE_LINE_HEIGHT),
-                        border_radius: BorderRadius::all(px(2)),
-                        ..default()
-                    },
-                    BackgroundColor(bg),
-                    Pickable::IGNORE,
-                ))
-                .id();
-            commands.entity(overlay_ent).add_child(hl_rect);
-            spawned_dynamic = true;
         }
     }
 
     // 1c. Matching bracket pair highlights (`()`, `[]`, `{}`)
     if let Some(pair_match) = bracket_pair {
-        let (span_buf, count, bg, border) = bracket_pair_highlight_spans(pair_match);
+        let preedit_at = has_preedit.then_some(entry.buffer.cursor);
+        let (span_buf, count, bg, border) = bracket_pair_highlight_spans(pair_match, preedit_at);
         for range in &span_buf[..count] {
             let (b_line, _) = entry.buffer.offset_to_line_col(range.start);
             if b_line < first_line || b_line >= end_line {
@@ -6696,16 +8200,16 @@ fn update_code_editor_overlays(
             if range.start < line_r.start || range.end > line_r.end {
                 continue;
             }
-            let (x0, _) = measure_line_byte_x(
+            let (x0, sr0, _) = measure_line_byte_pos(
                 b_line,
                 range.start - line_r.start,
-                false,
+                has_preedit,
                 entry,
                 pool,
                 &q_line_layouts,
                 cell_w,
             );
-            let (x1, _) = measure_line_byte_x(
+            let (x1, sr1, _) = measure_line_byte_pos(
                 b_line,
                 range.end - line_r.start,
                 false,
@@ -6714,33 +8218,78 @@ fn update_code_editor_overlays(
                 &q_line_layouts,
                 cell_w,
             );
-            let span_chars = range.len().max(1) as f32;
-            let w = (x1 - x0).max(cell_w * span_chars).max(6.0 * span_chars);
-            let left_px = CODE_PAD_X + x0 - scroll_x - 0.5;
-            let top_px = CODE_PAD_Y + b_line as f32 * CODE_LINE_HEIGHT - scroll_y;
-            let br_rect = commands
-                .spawn((
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: px(left_px),
-                        top: px(top_px),
-                        width: px(w + 1.0),
-                        height: px(CODE_LINE_HEIGHT),
-                        border: UiRect::all(px(1)),
-                        border_radius: BorderRadius::all(px(2)),
-                        ..default()
-                    },
-                    BackgroundColor(bg),
-                    BorderColor::all(border),
-                    Pickable::IGNORE,
-                ))
-                .id();
-            commands.entity(overlay_ent).add_child(br_rect);
-            spawned_dynamic = true;
+            let base_top = entry.line_top_doc_y(b_line) - scroll_y;
+            if sr0 == sr1 {
+                let span_chars = range.len().max(1) as f32;
+                let w = (x1 - x0).max(cell_w * span_chars).max(6.0 * span_chars);
+                let left_px = CODE_PAD_X + x0 - scroll_x - 0.5;
+                let top_px = base_top + sr0 as f32 * CODE_LINE_HEIGHT;
+                let br_rect = commands
+                    .spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(left_px),
+                            top: px(top_px),
+                            width: px(w + 1.0),
+                            height: px(CODE_LINE_HEIGHT),
+                            border: UiRect::all(px(1)),
+                            border_radius: BorderRadius::all(px(2)),
+                            ..default()
+                        },
+                        BackgroundColor(bg),
+                        BorderColor::all(border),
+                        Pickable::IGNORE,
+                    ))
+                    .id();
+                commands.entity(overlay_ent).add_child(br_rect);
+                spawned_dynamic = true;
+            } else if range.len() == 2 {
+                // Empty pair split right across a soft line-wrap break: draw each bracket on its own row.
+                for single in [range.start..range.start + 1, range.start + 1..range.end] {
+                    let (sx0, ssr, _) = measure_line_byte_pos(
+                        b_line,
+                        single.start - line_r.start,
+                        has_preedit,
+                        entry,
+                        pool,
+                        &q_line_layouts,
+                        cell_w,
+                    );
+                    let (sx1, _, _) = measure_line_byte_pos(
+                        b_line,
+                        single.end - line_r.start,
+                        false,
+                        entry,
+                        pool,
+                        &q_line_layouts,
+                        cell_w,
+                    );
+                    let w = (sx1 - sx0).max(cell_w).max(6.0);
+                    let br_rect = commands
+                        .spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(CODE_PAD_X + sx0 - scroll_x - 0.5),
+                                top: px(base_top + ssr as f32 * CODE_LINE_HEIGHT),
+                                width: px(w + 1.0),
+                                height: px(CODE_LINE_HEIGHT),
+                                border: UiRect::all(px(1)),
+                                border_radius: BorderRadius::all(px(2)),
+                                ..default()
+                            },
+                            BackgroundColor(bg),
+                            BorderColor::all(border),
+                            Pickable::IGNORE,
+                        ))
+                        .id();
+                    commands.entity(overlay_ent).add_child(br_rect);
+                    spawned_dynamic = true;
+                }
+            }
         }
     }
 
-    // 2. Selection range rectangles across all visible lines (exact Parley coordinates)
+    // 2. Selection range rectangles across all visible lines & wrapped sub-rows
     if let Some(sel) = selection {
         let (sel_start_line, _) = entry.buffer.offset_to_line_col(sel.start);
         let (sel_end_line, _) = entry.buffer.offset_to_line_col(sel.end);
@@ -6750,52 +8299,50 @@ fn update_code_editor_overlays(
             let line_r = entry.buffer.line_range(line);
             let s_byte = sel.start.max(line_r.start).min(line_r.end);
             let e_byte = sel.end.max(line_r.start).min(line_r.end);
-            let (x0, _) = measure_line_byte_x(
+            let nl_pad = if sel.end > line_r.end {
+                cell_w * 0.7
+            } else {
+                0.0
+            };
+            let base_top = entry.line_top_doc_y(line) - scroll_y;
+            collect_line_span_subrow_rects(
                 line,
                 s_byte - line_r.start,
-                false,
-                entry,
-                pool,
-                &q_line_layouts,
-                cell_w,
-            );
-            let (mut x1, _) = measure_line_byte_x(
-                line,
                 e_byte - line_r.start,
                 false,
+                nl_pad,
+                wrap_w,
                 entry,
                 pool,
                 &q_line_layouts,
                 cell_w,
+                |sr, x0, x1| {
+                    let w = (x1 - x0).max(2.0);
+                    let left_px = CODE_PAD_X + x0 - scroll_x;
+                    let top_px = base_top + sr as f32 * CODE_LINE_HEIGHT;
+                    let sel_rect = commands
+                        .spawn((
+                            Node {
+                                position_type: PositionType::Absolute,
+                                left: px(left_px),
+                                top: px(top_px),
+                                width: px(w),
+                                height: px(CODE_LINE_HEIGHT),
+                                border_radius: BorderRadius::all(px(2)),
+                                ..default()
+                            },
+                            BackgroundColor(colors::CODE_SELECTION_BG),
+                            Pickable::IGNORE,
+                        ))
+                        .id();
+                    commands.entity(overlay_ent).add_child(sel_rect);
+                    spawned_dynamic = true;
+                },
             );
-            // Show a small width on trailing newline when selection spans past line end.
-            if sel.end > line_r.end {
-                x1 += cell_w * 0.7;
-            }
-            let w = (x1 - x0).max(2.0);
-            let left_px = CODE_PAD_X + x0 - scroll_x;
-            let top_px = CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT - scroll_y;
-            let sel_rect = commands
-                .spawn((
-                    Node {
-                        position_type: PositionType::Absolute,
-                        left: px(left_px),
-                        top: px(top_px),
-                        width: px(w),
-                        height: px(CODE_LINE_HEIGHT),
-                        border_radius: BorderRadius::all(px(2)),
-                        ..default()
-                    },
-                    BackgroundColor(colors::CODE_SELECTION_BG),
-                    Pickable::IGNORE,
-                ))
-                .id();
-            commands.entity(overlay_ent).add_child(sel_rect);
-            spawned_dynamic = true;
         }
     }
 
-    // 3. Diagnostic underlines on visible lines (exact Parley coordinates)
+    // 3. Diagnostic underlines on visible lines & wrapped sub-rows
     for diag in &entry.diagnostics {
         let (d_line, _) = entry.buffer.offset_to_line_col(diag.span.start);
         if d_line < first_line || d_line >= end_line {
@@ -6810,51 +8357,48 @@ fn update_code_editor_overlays(
             entry.buffer.text(),
             diag.span.end.max(s_byte).min(line_r.end),
         );
-        let (x0, _) = measure_line_byte_x(
-            d_line,
-            s_byte - line_r.start,
-            false,
-            entry,
-            pool,
-            &q_line_layouts,
-            cell_w,
-        );
-        let (x1, _) = measure_line_byte_x(
-            d_line,
-            e_byte - line_r.start,
-            false,
-            entry,
-            pool,
-            &q_line_layouts,
-            cell_w,
-        );
-        let w = (x1 - x0).max(cell_w);
-        let left_px = CODE_PAD_X + x0 - scroll_x;
-        let top_px = CODE_PAD_Y + (d_line as f32 + 1.0) * CODE_LINE_HEIGHT - 2.5 - scroll_y;
         let col = match diag.severity {
             Severity::Error => colors::ERROR_RED,
             Severity::Warning => colors::PAUSE_AMBER,
         };
-        let underline = commands
-            .spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(left_px),
-                    top: px(top_px),
-                    width: px(w),
-                    height: px(2.0),
-                    ..default()
-                },
-                BackgroundColor(col),
-                Pickable::IGNORE,
-            ))
-            .id();
-        commands.entity(overlay_ent).add_child(underline);
-        spawned_dynamic = true;
+        let base_top = entry.line_top_doc_y(d_line) - scroll_y;
+        collect_line_span_subrow_rects(
+            d_line,
+            s_byte - line_r.start,
+            e_byte - line_r.start,
+            false,
+            0.0,
+            wrap_w,
+            entry,
+            pool,
+            &q_line_layouts,
+            cell_w,
+            |sr, x0, x1| {
+                let w = (x1 - x0).max(cell_w);
+                let left_px = CODE_PAD_X + x0 - scroll_x;
+                let top_px = base_top + (sr as f32 + 1.0) * CODE_LINE_HEIGHT - 2.5;
+                let underline = commands
+                    .spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(left_px),
+                            top: px(top_px),
+                            width: px(w),
+                            height: px(2.0),
+                            ..default()
+                        },
+                        BackgroundColor(col),
+                        Pickable::IGNORE,
+                    ))
+                    .id();
+                commands.entity(overlay_ent).add_child(underline);
+                spawned_dynamic = true;
+            },
+        );
     }
 
     // 4. IME Preedit underline (exact Parley span between preedit start & end)
-    let (caret_doc_x, _) = measure_line_byte_x(
+    let (caret_doc_x, caret_sub_row, _) = measure_line_byte_pos(
         cursor_line,
         cursor_rel,
         true,
@@ -6864,7 +8408,21 @@ fn update_code_editor_overlays(
         cell_w,
     );
     if has_preedit {
-        let (pre_start_x, _) = measure_line_byte_x(
+        let base_top = entry.line_top_doc_y(cursor_line) - scroll_y;
+        collect_line_span_subrow_rects(
+            cursor_line,
+            cursor_rel,
+            cursor_rel,
+            false,
+            0.0,
+            wrap_w,
+            entry,
+            pool,
+            &q_line_layouts,
+            cell_w,
+            |_, _, _| {},
+        );
+        let (pre_start_x, pre_sr, _) = measure_line_byte_pos(
             cursor_line,
             cursor_rel,
             false,
@@ -6873,62 +8431,511 @@ fn update_code_editor_overlays(
             &q_line_layouts,
             cell_w,
         );
-        let left_px = CODE_PAD_X + pre_start_x - scroll_x;
-        let top_px = CODE_PAD_Y + (cursor_line as f32 + 1.0) * CODE_LINE_HEIGHT - 2.0 - scroll_y;
-        let pre_line = commands
-            .spawn((
-                Node {
-                    position_type: PositionType::Absolute,
-                    left: px(left_px),
-                    top: px(top_px),
-                    width: px((caret_doc_x - pre_start_x).max(2.0)),
-                    height: px(1.5),
-                    ..default()
-                },
-                BackgroundColor(colors::SYN_INTERPOLATION),
-                Pickable::IGNORE,
-            ))
-            .id();
-        commands.entity(overlay_ent).add_child(pre_line);
-        spawned_dynamic = true;
+        if pre_sr == caret_sub_row {
+            let left_px = CODE_PAD_X + pre_start_x - scroll_x;
+            let top_px = base_top + (caret_sub_row as f32 + 1.0) * CODE_LINE_HEIGHT - 2.0;
+            let pre_line = commands
+                .spawn((
+                    Node {
+                        position_type: PositionType::Absolute,
+                        left: px(left_px),
+                        top: px(top_px),
+                        width: px((caret_doc_x - pre_start_x).max(2.0)),
+                        height: px(1.5),
+                        ..default()
+                    },
+                    BackgroundColor(colors::SYN_INTERPOLATION),
+                    Pickable::IGNORE,
+                ))
+                .id();
+            commands.entity(overlay_ent).add_child(pre_line);
+            spawned_dynamic = true;
+        } else {
+            let first_end = measure_subrow_end_x(
+                cursor_line,
+                pre_sr,
+                entry,
+                pool,
+                &q_line_layouts,
+                cell_w,
+                wrap_w,
+            )
+            .max(pre_start_x + 2.0);
+            for (sr, sx0, sx1) in [
+                (pre_sr, pre_start_x, first_end),
+                (caret_sub_row, 0.0, caret_doc_x.max(2.0)),
+            ] {
+                let pre_line = commands
+                    .spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(CODE_PAD_X + sx0 - scroll_x),
+                            top: px(base_top + (sr as f32 + 1.0) * CODE_LINE_HEIGHT - 2.0),
+                            width: px((sx1 - sx0).max(2.0)),
+                            height: px(1.5),
+                            ..default()
+                        },
+                        BackgroundColor(colors::SYN_INTERPOLATION),
+                        Pickable::IGNORE,
+                    ))
+                    .id();
+                commands.entity(overlay_ent).add_child(pre_line);
+                spawned_dynamic = true;
+            }
+        }
     }
 
-    // 5. Caret position (exact Parley glyph advance)
-    if let Ok(mut caret) = q_caret.single_mut() {
-        if state.last_focus_active && state.caret_visible {
-            let caret_x = CODE_PAD_X + caret_doc_x - scroll_x;
-            let caret_y = CODE_PAD_Y + cursor_line as f32 * CODE_LINE_HEIGHT + 1.0 - scroll_y;
-            caret.left = px(caret_x);
-            caret.top = px(caret_y);
-            caret.display = if caret_y + CODE_LINE_HEIGHT >= 0.0 && caret_y <= vp_h {
+    // 5. Caret, Vertical Scrollbar, and Horizontal Scrollbar geometry
+    let total_h = entry.total_content_height();
+    let v_track_h = (vp_h - 4.0).max(24.0);
+    let v_metrics = scrollbar_thumb_metrics(total_h, vp_h, v_track_h);
+    let h_track_w = (vp_w - 4.0).max(24.0);
+    let h_metrics = if word_wrap {
+        None
+    } else {
+        scrollbar_thumb_metrics(total_w, vp_w, h_track_w)
+    };
+    let caret_y =
+        entry.line_top_doc_y(cursor_line) + caret_sub_row as f32 * CODE_LINE_HEIGHT + 1.0 - scroll_y;
+
+    for (mut node, _, is_caret, is_vtrack, is_vthumb, is_htrack, is_hthumb) in &mut q_overlay_nodes
+    {
+        if is_caret.is_some() {
+            if state.last_focus_active && state.caret_visible {
+                let caret_x = CODE_PAD_X + caret_doc_x - scroll_x;
+                node.left = px(caret_x);
+                node.top = px(caret_y);
+                node.display = if caret_y + CODE_LINE_HEIGHT >= 0.0 && caret_y <= vp_h {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
+            } else {
+                node.display = Display::None;
+            }
+        } else if is_vtrack.is_some() {
+            node.display = if v_metrics.is_some() {
                 Display::Flex
             } else {
                 Display::None
             };
-        } else {
-            caret.display = Display::None;
-        }
-    }
-
-    // 6. Vertical scrollbar thumb geometry
-    if let Ok(mut thumb) = q_thumb.single_mut() {
-        let total_h = entry.buffer.line_count() as f32 * CODE_LINE_HEIGHT + CODE_PAD_Y * 2.0;
-        let track_h = (vp_h - 4.0).max(24.0);
-        if total_h > vp_h + 4.0 {
-            let ratio = (vp_h / total_h).clamp(0.06, 1.0);
-            let thumb_h = (track_h * ratio).max(24.0);
-            let max_scroll = (total_h - vp_h).max(1.0);
-            let scroll_frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
-            thumb.height = px(thumb_h);
-            thumb.top = px(scroll_frac * (track_h - thumb_h));
-            thumb.display = Display::Flex;
-        } else {
-            thumb.display = Display::None;
+        } else if is_vthumb.is_some() {
+            if let Some((thumb_h, max_scroll)) = v_metrics {
+                let scroll_frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+                node.height = px(thumb_h);
+                node.top = px(scroll_frac * (v_track_h - thumb_h).max(0.0));
+                node.display = Display::Flex;
+            } else {
+                node.display = Display::None;
+            }
+        } else if is_htrack.is_some() {
+            node.display = if h_metrics.is_some() {
+                Display::Flex
+            } else {
+                Display::None
+            };
+        } else if is_hthumb.is_some() {
+            if let Some((thumb_w, max_scroll)) = h_metrics {
+                let scroll_frac = (scroll_x / max_scroll).clamp(0.0, 1.0);
+                node.width = px(thumb_w);
+                node.left = px(scroll_frac * (h_track_w - thumb_w).max(0.0));
+                node.display = Display::Flex;
+            } else {
+                node.display = Display::None;
+            }
         }
     }
 
     state.overlay_has_children = spawned_dynamic;
     redraw.write(RequestRedraw);
+}
+
+// ---------------------------------------------------------------------------
+// Code Minimap Renderer (2x Supersampled CPU Rasterizer -> 1 ImageNode)
+// ---------------------------------------------------------------------------
+
+fn palette_highlight_rgba(palette: &EditorPalette, kind: HighlightKind) -> [u8; 4] {
+    let col = match kind {
+        HighlightKind::Plain => palette.syn_plain,
+        HighlightKind::Keyword => palette.syn_keyword,
+        HighlightKind::Type => palette.syn_type,
+        HighlightKind::Function => palette.syn_function,
+        HighlightKind::Method => palette.syn_method,
+        HighlightKind::Variable => palette.syn_variable,
+        HighlightKind::Property => palette.syn_property,
+        HighlightKind::Module => palette.syn_module,
+        HighlightKind::String => palette.syn_string,
+        HighlightKind::StringInterpolation => palette.syn_interpolation,
+        HighlightKind::Number => palette.syn_number,
+        HighlightKind::Duration => palette.syn_duration,
+        HighlightKind::Boolean => palette.syn_boolean,
+        HighlightKind::Comment => palette.syn_comment,
+        HighlightKind::Operator => palette.syn_operator,
+        HighlightKind::Punctuation => palette.syn_punctuation,
+        HighlightKind::Error => palette.syn_error,
+    };
+    let s = col.to_srgba();
+    let muted = palette.text_muted.to_srgba();
+    let blend = 0.28f32;
+    let mix = |c: f32, m: f32| {
+        (c.clamp(0.0, 1.0) * (1.0 - blend) + m.clamp(0.0, 1.0) * blend).clamp(0.0, 1.0)
+    };
+    let alpha = if kind == HighlightKind::Comment {
+        58
+    } else if palette.is_dark {
+        94
+    } else {
+        104
+    };
+    [
+        (mix(s.red, muted.red) * 255.0).round() as u8,
+        (mix(s.green, muted.green) * 255.0).round() as u8,
+        (mix(s.blue, muted.blue) * 255.0).round() as u8,
+        alpha,
+    ]
+}
+
+fn fill_minimap_rect(
+    buf: &mut [u8],
+    tex_w: u32,
+    tex_h: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    rgba: [u8; 4],
+) {
+    let cx0 = x0.clamp(0, tex_w as i32) as u32;
+    let cx1 = x1.clamp(0, tex_w as i32) as u32;
+    let cy0 = y0.clamp(0, tex_h as i32) as u32;
+    let cy1 = y1.clamp(0, tex_h as i32) as u32;
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+    for y in cy0..cy1 {
+        let row_base = (y * tex_w) as usize;
+        for x in cx0..cx1 {
+            let idx = (row_base + x as usize) * 4;
+            buf[idx..idx + 4].copy_from_slice(&rgba);
+        }
+    }
+}
+
+fn render_code_minimap_rgba(
+    entry: &OpenCodeBuffer,
+    palette: &EditorPalette,
+    cursor_line: usize,
+    scroll_start_phys: i32,
+    tex_w: u32,
+    tex_h: u32,
+) -> Vec<u8> {
+    let mut pixels = vec![0u8; (tex_w * tex_h * 4) as usize];
+    let line_count = entry.buffer.line_count();
+    if line_count == 0 || tex_w == 0 || tex_h == 0 {
+        return pixels;
+    }
+
+    let scale = MINIMAP_TEX_SCALE as i32;
+    let step_phys = (MINIMAP_LINE_STEP as i32) * scale; // 6 physical px per line
+    let pad_y_phys = (MINIMAP_PAD_Y as i32) * scale;
+    let pad_x_phys = 4 * scale;
+    let max_x_phys = (tex_w as i32) - 3 * scale;
+    let col_phys_scale = 1.8f32; // ~80 columns across 168 physical px
+
+    let first_line = ((scroll_start_phys - pad_y_phys).max(0) / step_phys) as usize;
+    let end_line = (((scroll_start_phys + tex_h as i32 - pad_y_phys).max(0) / step_phys) as usize
+        + 2)
+    .min(line_count);
+    if first_line >= end_line {
+        return pixels;
+    }
+
+    // Subtle horizontal active-line highlight rule across the minimap.
+    if cursor_line >= first_line && cursor_line < end_line {
+        let row_y = pad_y_phys + (cursor_line as i32) * step_phys - scroll_start_phys;
+        let active_rgba = if palette.is_dark {
+            [140, 168, 224, 20]
+        } else {
+            [72, 108, 176, 16]
+        };
+        fill_minimap_rect(
+            &mut pixels,
+            tex_w,
+            tex_h,
+            0,
+            row_y,
+            tex_w as i32,
+            row_y + step_phys - 1,
+            active_rgba,
+        );
+    }
+
+    let local_tokens: Vec<HighlightToken>;
+    let tokens: &[HighlightToken] = if entry.lsp_synced {
+        &entry.highlights
+    } else {
+        let vis_start = entry.buffer.line_range(first_line).start;
+        let vis_end = entry.buffer.line_range(end_line - 1).end;
+        local_tokens = highlight_range(entry.buffer.text(), vis_start..vis_end);
+        &local_tokens
+    };
+
+    for line_idx in first_line..end_line {
+        let row_y = pad_y_phys + (line_idx as i32) * step_phys - scroll_start_phys;
+        let pill_y0 = row_y + 1;
+        let pill_y1 = row_y + 4; // 3 physical px bar + 3 physical px clean inter-line gap
+        if pill_y1 <= 0 || pill_y0 >= tex_h as i32 {
+            continue;
+        }
+        let line_r = entry.buffer.line_range(line_idx);
+        if line_r.start >= line_r.end {
+            continue;
+        }
+        let line_text = &entry.buffer.text()[line_r.clone()];
+        let segs = slice_highlights_for_line(line_r.start, line_r.end, tokens);
+        let mut col = 0.0f32;
+
+        'seg_loop: for seg in segs {
+            let rgba = palette_highlight_rgba(palette, seg.kind);
+            let slice = &line_text[seg.start..seg.end];
+            let mut run_start_col: Option<f32> = None;
+
+            for ch in slice.chars() {
+                let cw = char_visual_width(ch, col);
+                if ch.is_whitespace() {
+                    if let Some(sc) = run_start_col.take() {
+                        let x0 = pad_x_phys + (sc * col_phys_scale).round() as i32;
+                        let x1 = (pad_x_phys + (col * col_phys_scale).round() as i32)
+                            .max(x0 + 2)
+                            .min(max_x_phys);
+                        fill_minimap_rect(&mut pixels, tex_w, tex_h, x0, pill_y0, x1, pill_y1, rgba);
+                    }
+                } else if run_start_col.is_none() {
+                    run_start_col = Some(col);
+                }
+                col += cw;
+                if pad_x_phys + (col * col_phys_scale) as i32 >= max_x_phys {
+                    if let Some(sc) = run_start_col.take() {
+                        let x0 = pad_x_phys + (sc * col_phys_scale).round() as i32;
+                        fill_minimap_rect(
+                            &mut pixels,
+                            tex_w,
+                            tex_h,
+                            x0,
+                            pill_y0,
+                            max_x_phys,
+                            pill_y1,
+                            rgba,
+                        );
+                    }
+                    break 'seg_loop;
+                }
+            }
+            if let Some(sc) = run_start_col {
+                let x0 = pad_x_phys + (sc * col_phys_scale).round() as i32;
+                let x1 = (pad_x_phys + (col * col_phys_scale).round() as i32)
+                    .max(x0 + 2)
+                    .min(max_x_phys);
+                fill_minimap_rect(&mut pixels, tex_w, tex_h, x0, pill_y0, x1, pill_y1, rgba);
+            }
+        }
+    }
+
+    // Draw right-edge diagnostic markers (errors & warnings) so issues stand out at a glance.
+    for diag in &entry.diagnostics {
+        let (d_line, _) = entry.buffer.offset_to_line_col(diag.span.start);
+        if d_line < first_line || d_line >= end_line {
+            continue;
+        }
+        let row_y = pad_y_phys + (d_line as i32) * step_phys - scroll_start_phys;
+        let rgba = match diag.severity {
+            Severity::Error => [242, 96, 96, 170],
+            Severity::Warning => [238, 184, 76, 165],
+        };
+        fill_minimap_rect(
+            &mut pixels,
+            tex_w,
+            tex_h,
+            (tex_w as i32) - 5,
+            row_y + 1,
+            (tex_w as i32) - 1,
+            row_y + 5,
+            rgba,
+        );
+    }
+
+    pixels
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_code_editor_minimap(
+    workspace_tab: Res<WorkbenchWorkspaceTab>,
+    theme: Res<ThemeManager>,
+    mut state: ResMut<ScriptEditorState>,
+    mut images: ResMut<Assets<Image>>,
+    q_vp: Query<&ComputedNode, With<CodeEditorTextViewport>>,
+    mut q_rail: Query<
+        &mut Node,
+        (
+            With<CodeEditorRightRail>,
+            Without<CodeEditorMinimapViewportFrame>,
+        ),
+    >,
+    mut q_canvas: Query<&mut ImageNode, With<CodeEditorMinimapCanvas>>,
+    mut q_frame: Query<
+        (
+            &mut Node,
+            &mut BackgroundColor,
+            &mut BorderColor,
+            &mut EntityCursor,
+        ),
+        With<CodeEditorMinimapViewportFrame>,
+    >,
+) {
+    if *workspace_tab != WorkbenchWorkspaceTab::Script {
+        return;
+    }
+
+    let Some((active_path_ref, entry)) = state.active_entry() else {
+        if let Ok(mut rail) = q_rail.single_mut()
+            && rail.display != Display::None
+        {
+            rail.display = Display::None;
+        }
+        return;
+    };
+
+    if let Ok(mut rail) = q_rail.single_mut()
+        && rail.display != Display::Flex
+    {
+        rail.display = Display::Flex;
+    }
+
+    let vp_h = q_vp
+        .single()
+        .map(|c| c.size().y * c.inverse_scale_factor())
+        .unwrap_or(600.0)
+        .max(32.0);
+    let (lens_top, lens_h, _, minimap_scroll_y, _) = compute_minimap_lens_geometry(
+        entry.buffer.line_count(),
+        entry.total_content_height(),
+        entry.scroll_y,
+        vp_h,
+    );
+    let (cursor_line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
+    let tex_h_phys = ((vp_h * MINIMAP_TEX_SCALE as f32).round() as u32).clamp(32, 2400);
+    let scroll_start_phys = (minimap_scroll_y * MINIMAP_TEX_SCALE as f32).round() as i32;
+
+    let key = MinimapRenderKey {
+        active_file: Some(active_path_ref.to_string()),
+        buffer_rev: entry.buffer.revision(),
+        lsp_synced: entry.lsp_synced,
+        diag_rev: entry.diag_revision,
+        cursor_line,
+        scroll_start_phys,
+        tex_h_phys,
+        theme_rev: theme.revision,
+    };
+
+    if state.last_minimap_key != key || state.minimap_image.is_none() {
+        let pixels = render_code_minimap_rgba(
+            entry,
+            &theme.active,
+            cursor_line,
+            scroll_start_phys,
+            MINIMAP_TEX_WIDTH,
+            tex_h_phys,
+        );
+        let extent = Extent3d {
+            width: MINIMAP_TEX_WIDTH,
+            height: tex_h_phys,
+            depth_or_array_layers: 1,
+        };
+        let handle = if let Some(existing) = state.minimap_image.clone()
+            && let Some(mut img) = images.get_mut(&existing)
+        {
+            img.texture_descriptor.size = extent;
+            img.data = Some(pixels);
+            existing
+        } else {
+            let img = Image::new(
+                extent,
+                TextureDimension::D2,
+                pixels,
+                TextureFormat::Rgba8UnormSrgb,
+                RenderAssetUsages::default(),
+            );
+            let h = images.add(img);
+            state.minimap_image = Some(h.clone());
+            h
+        };
+        if let Ok(mut canvas) = q_canvas.single_mut()
+            && canvas.image != handle
+        {
+            canvas.image = handle;
+        }
+        state.last_minimap_key = key;
+    }
+
+    if let Ok((mut frame, mut bg, mut border, mut cursor)) = q_frame.single_mut() {
+        let dt = px(lens_top);
+        let dh = px(lens_h);
+        if frame.top != dt || frame.height != dh {
+            frame.top = dt;
+            frame.height = dh;
+        }
+        let is_dark = theme.active.is_dark;
+        let (desired_bg, desired_border, desired_cursor) = if state.dragging_minimap {
+            if is_dark {
+                (
+                    Color::srgba(0.86, 0.92, 1.0, 0.14),
+                    BorderColor::all(Color::srgba(0.82, 0.90, 1.0, 0.48)),
+                    EntityCursor::System(SystemCursorIcon::Grabbing),
+                )
+            } else {
+                (
+                    Color::srgba(0.14, 0.34, 0.72, 0.13),
+                    BorderColor::all(Color::srgba(0.16, 0.44, 0.86, 0.46)),
+                    EntityCursor::System(SystemCursorIcon::Grabbing),
+                )
+            }
+        } else if state.minimap_frame_hovered {
+            if is_dark {
+                (
+                    Color::srgba(0.82, 0.88, 1.0, 0.09),
+                    BorderColor::all(Color::srgba(0.72, 0.84, 1.0, 0.28)),
+                    EntityCursor::System(SystemCursorIcon::Grab),
+                )
+            } else {
+                (
+                    Color::srgba(0.12, 0.18, 0.30, 0.085),
+                    BorderColor::all(Color::srgba(0.16, 0.38, 0.76, 0.26)),
+                    EntityCursor::System(SystemCursorIcon::Grab),
+                )
+            }
+        } else if is_dark {
+            (
+                Color::srgba(0.78, 0.84, 0.96, 0.045),
+                BorderColor::all(Color::srgba(0.78, 0.84, 0.96, 0.10)),
+                EntityCursor::System(SystemCursorIcon::Grab),
+            )
+        } else {
+            (
+                Color::srgba(0.12, 0.16, 0.24, 0.045),
+                BorderColor::all(Color::srgba(0.12, 0.16, 0.24, 0.09)),
+                EntityCursor::System(SystemCursorIcon::Grab),
+            )
+        };
+        if bg.0 != desired_bg {
+            bg.0 = desired_bg;
+        }
+        if *border != desired_border {
+            *border = desired_border;
+        }
+        if *cursor != desired_cursor {
+            *cursor = desired_cursor;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6989,7 +8996,7 @@ fn rebuild_code_completion_popup(
     let (line, _) = entry.buffer.offset_to_line_col(entry.buffer.cursor);
     let line_r = entry.buffer.line_range(line);
     let cursor_rel = entry.buffer.cursor.saturating_sub(line_r.start);
-    let (caret_doc_x, _) = measure_line_byte_x(
+    let (caret_doc_x, caret_sub_row, _) = measure_line_byte_pos(
         line,
         cursor_rel,
         true,
@@ -6999,7 +9006,9 @@ fn rebuild_code_completion_popup(
         state.cell_width,
     );
     let caret_x = CODE_GUTTER_WIDTH + CODE_PAD_X + caret_doc_x - entry.scroll_x;
-    let caret_y = CODE_PAD_Y + (line as f32 + 1.0) * CODE_LINE_HEIGHT - entry.scroll_y;
+    let caret_y = entry.line_top_doc_y(line)
+        + (caret_sub_row as f32 + 1.0) * CODE_LINE_HEIGHT
+        - entry.scroll_y;
     let visible_count = state.completion.items.len().min(MAX_AUTOCOMPLETE_VISIBLE);
     let est_h = visible_count as f32 * 23.0 + 8.0;
 
@@ -7130,6 +9139,8 @@ fn update_code_editor_hover(
         || state.references_popup.open
         || state.mouse_selecting
         || state.dragging_vscroll
+        || state.dragging_hscroll
+        || state.dragging_minimap
         || state.dragging_splitter
     {
         if state.hover.active.is_some() || state.hover.pending_key.is_some() {
@@ -7191,20 +9202,21 @@ fn update_code_editor_hover(
             if doc_x < -2.0 || doc_y < 0.0 {
                 None
             } else {
-                let line = (doc_y / CODE_LINE_HEIGHT).floor() as usize;
+                let (line, sub_row) = entry.doc_y_to_line_and_subrow(doc_y);
                 if line >= entry.buffer.line_count() {
                     None
                 } else {
                     let line_r = entry.buffer.line_range(line);
                     let line_len = line_r.end.saturating_sub(line_r.start);
-                    let (line_end_x, _) = measure_line_byte_x(
+                    let wrap_w = ((vp_right - vp_left) - CODE_PAD_X * 2.0).max(60.0);
+                    let line_end_x = measure_subrow_end_x(
                         line,
-                        line_len,
-                        true,
+                        sub_row,
                         entry,
                         &state.viewport_pool,
                         &q_line_layouts,
                         state.cell_width,
+                        wrap_w,
                     );
                     if line_len == 0 || doc_x > line_end_x + 6.0 {
                         None
@@ -7279,7 +9291,7 @@ fn update_code_editor_hover(
             let (line, _) = entry.buffer.offset_to_line_col(info.span.start);
             let line_r = entry.buffer.line_range(line);
             let start_rel = info.span.start.saturating_sub(line_r.start);
-            let (tok_doc_x, _) = measure_line_byte_x(
+            let (tok_doc_x, tok_sub_row, _) = measure_line_byte_pos(
                 line,
                 start_rel,
                 true,
@@ -7290,7 +9302,7 @@ fn update_code_editor_hover(
             );
             Vec2::new(
                 CODE_GUTTER_WIDTH + CODE_PAD_X + tok_doc_x - entry.scroll_x,
-                CODE_PAD_Y + line as f32 * CODE_LINE_HEIGHT - entry.scroll_y,
+                entry.line_top_doc_y(line) + tok_sub_row as f32 * CODE_LINE_HEIGHT - entry.scroll_y,
             )
         } else {
             Vec2::new(CODE_GUTTER_WIDTH + CODE_PAD_X, CODE_PAD_Y)
@@ -8429,33 +10441,358 @@ panic(\"fatal\")
     #[test]
     fn script_editor_systems_have_no_query_conflicts() {
         let mut world = World::new();
+        IntoSystem::into_system(calibrate_code_cell_width).initialize(&mut world);
+        IntoSystem::into_system(handle_code_editor_mouse_drag_and_scroll).initialize(&mut world);
+        IntoSystem::into_system(rebuild_code_editor_viewport).initialize(&mut world);
+        IntoSystem::into_system(update_code_editor_overlays).initialize(&mut world);
+        IntoSystem::into_system(sync_code_editor_minimap).initialize(&mut world);
         IntoSystem::into_system(rebuild_file_context_menu).initialize(&mut world);
         IntoSystem::into_system(rebuild_code_references_popup).initialize(&mut world);
         IntoSystem::into_system(handle_references_popup_input).initialize(&mut world);
         IntoSystem::into_system(sync_code_editor_readonly_banner).initialize(&mut world);
         IntoSystem::into_system(sync_code_editor_status_bar).initialize(&mut world);
         IntoSystem::into_system(on_code_surface_press).initialize(&mut world);
+        IntoSystem::into_system(on_code_vscroll_press).initialize(&mut world);
+        IntoSystem::into_system(on_code_hscroll_press).initialize(&mut world);
+        IntoSystem::into_system(on_code_minimap_frame_press).initialize(&mut world);
+        IntoSystem::into_system(on_code_minimap_surface_press).initialize(&mut world);
         IntoSystem::into_system(on_context_menu_action_press).initialize(&mut world);
         IntoSystem::into_system(on_reference_row_press).initialize(&mut world);
     }
 
     #[test]
+    fn code_minimap_lens_geometry_and_rasterizer_align_short_and_long_files() {
+        let total_h = |n: usize| n as f32 * CODE_LINE_HEIGHT + CODE_PAD_Y * 2.0;
+        // 1. Short file (18 lines in 600px viewport): fits without scrolling, lens sits at top.
+        let (top, h, travel, mm_scroll, max_sy) =
+            compute_minimap_lens_geometry(18, total_h(18), 0.0, 600.0);
+        assert_eq!(top, 0.0);
+        assert!((h - 90.0).abs() < 0.01);
+        assert_eq!(travel, 0.0);
+        assert_eq!(mm_scroll, 0.0);
+        assert_eq!(max_sy, 0.0);
+
+        // 2. Medium file (100 lines -> doc_minimap_h = 308px <= 600px): canvas doesn't scroll,
+        //    lens stops right at the bottom of the 100-line miniature code (top + h == 308px).
+        let (top, h, travel, mm_scroll, max_sy) =
+            compute_minimap_lens_geometry(100, total_h(100), 9999.0, 600.0);
+        assert!(max_sy > 1000.0);
+        assert_eq!(mm_scroll, 0.0);
+        assert!((top - travel).abs() < 0.01);
+        assert!((top + h - 308.0).abs() < 0.01);
+
+        // 3. Long file (2000 lines -> doc_minimap_h = 6008px > 600px): proportional canvas scroll
+        //    keeps the miniature line at `lens_top` aligned with `scroll_y` across all positions.
+        let (_, _, _, _, max_sy_long) =
+            compute_minimap_lens_geometry(2000, total_h(2000), 0.0, 600.0);
+        let mid_sy = max_sy_long * 0.5;
+        let (top_mid, h_mid, _, mm_mid, _) =
+            compute_minimap_lens_geometry(2000, total_h(2000), mid_sy, 600.0);
+        assert!((top_mid - (600.0 - h_mid) * 0.5).abs() < 0.05);
+        assert!(mm_mid > 2500.0);
+
+        // 4. Rasterizer draws toned-down syntax pills for tokens and leaves whitespace transparent.
+        let src = "fn demo() {\n    let flag = true\n}\n";
+        let entry = OpenCodeBuffer {
+            kind: DocumentKind::Hks,
+            buffer: CodeBuffer::new(src),
+            diagnostics: Vec::new(),
+            highlights: highlight_range(src, 0..src.len()),
+            lsp_synced: true,
+            project_synced: true,
+            diag_revision: 1,
+            dirty: false,
+            read_only: false,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            cached_width_rev: 0,
+            cached_max_vcols: 0.0,
+            wrap_line_rows: Vec::new(),
+            wrap_line_hashes: Vec::new(),
+            wrap_line_exact: Vec::new(),
+            wrap_row_prefix: Vec::new(),
+            wrap_cache_key: WrapCacheKey::default(),
+            synced_project_revision: 0,
+            disk_source: src.to_string(),
+        };
+        let dark = EditorPalette::dark();
+        let bright = EditorPalette::bright();
+        assert_eq!(palette_highlight_rgba(&dark, HighlightKind::Keyword)[3], 94);
+        assert_eq!(palette_highlight_rgba(&bright, HighlightKind::Keyword)[3], 104);
+        assert_eq!(palette_highlight_rgba(&dark, HighlightKind::Comment)[3], 58);
+
+        let rgba = render_code_minimap_rgba(
+            &entry,
+            &dark,
+            1,
+            0,
+            MINIMAP_TEX_WIDTH,
+            120,
+        );
+        assert_eq!(rgba.len(), (MINIMAP_TEX_WIDTH * 120 * 4) as usize);
+        let non_zero_pixels = rgba
+            .chunks_exact(4)
+            .filter(|px| (80..=115).contains(&px[3]))
+            .count();
+        assert!(
+            non_zero_pixels > 40,
+            "expected toned-down syntax token pills in minimap texture, got {non_zero_pixels}"
+        );
+        assert!(
+            rgba.chunks_exact(4).all(|px| px[3] <= 115),
+            "minimap syntax pills and active-line rule must stay softly toned down"
+        );
+    }
+
+    #[test]
+    fn directional_cone_lock_and_soft_wrap_prefix_index_behave_accurately() {
+        // 1. Swipe within ±30° of vertical locks onto Vertical (`dx = 0`) across the gesture.
+        let mut lock = DirectionalScrollLock::default();
+        let (fx, fy) = lock.filter_pixel_delta(1.00, 1.5, 18.0);
+        assert_eq!(fx, 0.0);
+        assert_eq!(fy, 18.0);
+        // Subsequent momentum frame with slightly larger lateral noise stays locked to Vertical.
+        let (fx2, fy2) = lock.filter_pixel_delta(1.016, 4.0, 12.0);
+        assert_eq!(fx2, 0.0);
+        assert_eq!(fy2, 12.0);
+
+        // 2. After > 140ms idle pause, a horizontal swipe locks onto Horizontal (`dy = 0`).
+        let (hx, hy) = lock.filter_pixel_delta(1.30, -20.0, 3.0);
+        assert_eq!(hx, -20.0);
+        assert_eq!(hy, 0.0);
+
+        // 3. Intentional ~45° diagonal swipe after idle reset enters FreeDiagonal (2D panning).
+        let (dx, dy) = lock.filter_pixel_delta(1.60, 14.0, 15.0);
+        assert_eq!(dx, 14.0);
+        assert_eq!(dy, 15.0);
+
+        // 4. Soft word-wrap prefix-sum row map maps document Y <-> `(line, sub_row)` cleanly.
+        let src = "short\n\"这是一句在窄视口下会自动折成多行显示的超长中文视觉小说剧本台词测试\"\nafter\n";
+        let mut entry = OpenCodeBuffer {
+            kind: DocumentKind::Hks,
+            buffer: CodeBuffer::new(src),
+            diagnostics: Vec::new(),
+            highlights: Vec::new(),
+            lsp_synced: true,
+            project_synced: true,
+            diag_revision: 1,
+            dirty: false,
+            read_only: false,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            cached_width_rev: 0,
+            cached_max_vcols: 0.0,
+            wrap_line_rows: Vec::new(),
+            wrap_line_hashes: Vec::new(),
+            wrap_line_exact: Vec::new(),
+            wrap_row_prefix: Vec::new(),
+            wrap_cache_key: WrapCacheKey::default(),
+            synced_project_revision: 0,
+            disk_source: src.to_string(),
+        };
+        entry.sync_wrap_estimates(true, 160.0, 8.0, DEFAULT_WIDE_CELL_WIDTH);
+        assert_eq!(entry.line_visual_rows(0), 1);
+        let wrapped_rows = entry.line_visual_rows(1);
+        assert!(wrapped_rows >= 3, "expected >= 3 wrapped rows, got {wrapped_rows}");
+        assert_eq!(entry.line_visual_rows(2), 1);
+        // Line 2 starts after line 0 (1 row) + line 1 (`wrapped_rows` rows).
+        assert_eq!(
+            entry.line_top_doc_y(2),
+            CODE_PAD_Y + (1 + wrapped_rows) as f32 * CODE_LINE_HEIGHT
+        );
+        assert_eq!(entry.doc_y_to_line_and_subrow(CODE_LINE_HEIGHT * 2.5), (1, 1));
+        assert_eq!(
+            entry.doc_y_to_line_and_subrow((1 + wrapped_rows) as f32 * CODE_LINE_HEIGHT + 4.0),
+            (2, 0)
+        );
+    }
+
+    #[test]
+    fn soft_wrap_preserves_exact_parley_row_counts_and_stable_doc_y_across_edits() {
+        // 1. Direct pixel estimation uses `narrow_cols * cell_w + wide_chars * wide_w`, avoiding
+        //    the ~20% `2.0 * cell_w` overestimate on CJK dialogue lines.
+        let cjk_line = "    narrator(\"晨光洒在石板街道上，微风轻轻吹过树梢与窗台，远处传来清脆悠扬的钟声。\")";
+        let px_est = estimate_line_pixel_width(cjk_line, None, 7.8, 13.0);
+        // 16 ASCII chars * 7.8 + 34 fullwidth/CJK chars * 13.0 = 124.8 + 442.0 = 566.8px
+        // (vs old 2.0 * 7.8 = 15.6px per CJK char -> 655.2px, which overflowed a 600px wrap width!).
+        assert!((px_est - 566.8).abs() < 0.05, "unexpected px_est={px_est}");
+
+        // 2. Build a multi-line script with CJK dialogue lines above and below an active edit line,
+        //    record exact Parley-measured sub-row counts on visible lines, and verify typing,
+        //    IME preedit, newline splits, and deletions on a later line NEVER clobber untouched
+        //    exact row counts or cause a 1-frame `line_top_doc_y` jump!
+        let mut lines = Vec::new();
+        for idx in 0..8 {
+            lines.push(format!(
+                "    speaker(\"第{idx}段剧本台词：清晨的阳光穿过云层照亮了宁静的小镇广场与钟楼。\")"
+            ));
+        }
+        lines.push("    let counter = 1".to_string()); // line 8: active editing line
+        lines.push("    speaker(\"结尾台词：夜幕降临之后，灯火依旧温暖而明亮。\")".to_string()); // line 9
+        let src = lines.join("\n") + "\n";
+
+        let mut entry = OpenCodeBuffer {
+            kind: DocumentKind::Hks,
+            buffer: CodeBuffer::new(&src),
+            diagnostics: Vec::new(),
+            highlights: Vec::new(),
+            lsp_synced: true,
+            project_synced: true,
+            diag_revision: 1,
+            dirty: false,
+            read_only: false,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            cached_width_rev: 0,
+            cached_max_vcols: 0.0,
+            wrap_line_rows: Vec::new(),
+            wrap_line_hashes: Vec::new(),
+            wrap_line_exact: Vec::new(),
+            wrap_row_prefix: Vec::new(),
+            wrap_cache_key: WrapCacheKey::default(),
+            synced_project_revision: 0,
+            disk_source: src,
+        };
+
+        let wrap_w = 540.0;
+        entry.sync_wrap_estimates(true, wrap_w, 7.8, 13.0);
+
+        // Simulate Parley finishing shaping visible CJK lines above & below line 8 with exact row counts
+        // (intentionally distinct from unshaped estimates on lines 0..4 to prove exact values stick).
+        for idx in 0..8 {
+            let exact_rows = if idx % 2 == 0 { 2 } else { 3 };
+            entry.record_exact_wrapped_rows(idx, exact_rows);
+        }
+        entry.record_exact_wrapped_rows(9, 2);
+        entry.rebuild_wrap_prefix();
+
+        assert!(entry.wrap_line_exact[..8].iter().all(|&e| e));
+        assert!(entry.wrap_line_exact[9]);
+        let stable_edit_line_y = entry.line_top_doc_y(8);
+
+        // Move cursor to end of line 8 and type several characters one by one.
+        let line8_end = entry.buffer.line_range(8).end;
+        entry.buffer.set_cursor(line8_end, false);
+        for ch in [" + ", "2", "0", "4", "8"] {
+            entry.buffer.insert_text(ch);
+            entry.sync_wrap_estimates(true, wrap_w, 7.8, 13.0);
+            assert!(
+                entry.wrap_line_exact[..8].iter().all(|&e| e),
+                "typing on line 8 must preserve wrap_line_exact on all untouched lines above"
+            );
+            assert_eq!(entry.line_visual_rows(0), 2);
+            assert_eq!(entry.line_visual_rows(1), 3);
+            assert!(
+                entry.wrap_line_exact[9],
+                "typing on line 8 must preserve wrap_line_exact on untouched lines below"
+            );
+            assert_eq!(entry.line_visual_rows(9), 2);
+            assert_eq!(
+                entry.line_top_doc_y(8),
+                stable_edit_line_y,
+                "line_top_doc_y of the edited line must not jump by even 1 frame!"
+            );
+        }
+
+        // Active-line IME preedit transitions re-evaluate line 8 cleanly without disturbing lines 0..8.
+        entry.buffer.preedit = Some(
+            " // 这是一段很长的输入法预编辑候选文本用于跨行折行测试，确保当前行立即响应预编辑宽度变化".to_string(),
+        );
+        entry.sync_wrap_estimates(true, wrap_w, 7.8, 13.0);
+        assert!(entry.wrap_line_exact[..8].iter().all(|&e| e));
+        assert_eq!(entry.line_top_doc_y(8), stable_edit_line_y);
+        assert!(entry.line_visual_rows(8) >= 2);
+        // Simulate Parley shaping line 8 while preedit is active, then cancelling preedit.
+        entry.record_exact_wrapped_rows(8, 3);
+        entry.rebuild_wrap_prefix();
+        assert!(entry.wrap_line_exact[8]);
+        entry.buffer.preedit = None;
+        entry.sync_wrap_estimates(true, wrap_w, 7.8, 13.0);
+        assert!(
+            !entry.wrap_line_exact[8],
+            "clearing IME preedit must change line 8 wrap hash and drop the preedit-only exact count"
+        );
+        assert_eq!(entry.line_visual_rows(8), 1);
+        assert_eq!(entry.line_top_doc_y(8), stable_edit_line_y);
+
+        // Pressing Enter splits line 8 -> lines 8 & 9, shifting old line 9 to line 10 while
+        // preserving exact Parley row counts on both prefix (0..8) and shifted suffix (line 10)!
+        entry.buffer.insert_newline_auto_indent();
+        entry.sync_wrap_estimates(true, wrap_w, 7.8, 13.0);
+        assert!(entry.wrap_line_exact[..8].iter().all(|&e| e));
+        assert_eq!(entry.line_top_doc_y(8), stable_edit_line_y);
+        assert!(entry.wrap_line_exact[10]);
+        assert_eq!(entry.line_visual_rows(10), 2);
+
+        // Deleting/undoing the split line shifts line 10 back to line 9 while still preserving
+        // every untouched exact Parley row count above and below!
+        assert!(entry.buffer.undo());
+        entry.sync_wrap_estimates(true, wrap_w, 7.8, 13.0);
+        assert!(entry.wrap_line_exact[..8].iter().all(|&e| e));
+        assert_eq!(entry.line_top_doc_y(8), stable_edit_line_y);
+        assert!(entry.wrap_line_exact[9]);
+        assert_eq!(entry.line_visual_rows(9), 2);
+
+        // Calibrating `cell_w` / `wide_w` updates unshaped estimates without wiping `wrap_line_exact`.
+        entry.sync_wrap_estimates(true, wrap_w, 7.75, 13.2);
+        assert!(entry.wrap_line_exact[..8].iter().all(|&e| e));
+        assert!(entry.wrap_line_exact[9]);
+        assert_eq!(entry.line_top_doc_y(8), stable_edit_line_y);
+
+        // Only changing `wrap_w` (or toggling `word_wrap`) invalidates `wrap_line_exact`.
+        entry.sync_wrap_estimates(true, wrap_w + 80.0, 7.75, 13.2);
+        assert!(entry.wrap_line_exact.iter().all(|&e| !e));
+    }
+
+    #[test]
+    fn horizontal_scroll_bound_and_scrollbar_metrics_clamp_cleanly() {
+        let buf = CodeBuffer::new("let x = 1\n\"中文台词测试\"\n");
+        // Line 1: 9 cols; Line 2: 2 quotes + 6 CJK chars * 2 = 14 cols.
+        assert_eq!(buf.max_line_visual_width(), 14.0);
+
+        // When all lines fit inside the viewport, max_scroll_x is strictly 0 and scrollbar hides.
+        let (total_w, max_scroll_x) = compute_horizontal_scroll_metrics(14.0 * 7.8, 400.0);
+        assert_eq!(max_scroll_x, 0.0);
+        assert!(scrollbar_thumb_metrics(total_w, 400.0, 386.0).is_none());
+
+        // When a long line overflows the viewport, max_scroll_x caps rightward scroll with margin.
+        let (total_w, max_scroll_x) = compute_horizontal_scroll_metrics(1200.0, 400.0);
+        assert_eq!(total_w, 1200.0 + CODE_PAD_X + CODE_SCROLL_X_RIGHT_MARGIN);
+        assert_eq!(max_scroll_x, total_w - 400.0);
+        let (thumb_w, max_s) = scrollbar_thumb_metrics(total_w, 400.0, 386.0).unwrap();
+        assert!((max_s - max_scroll_x).abs() < 0.01);
+        assert!(thumb_w >= 24.0 && thumb_w < 386.0);
+    }
+
+    #[test]
     fn empty_bracket_pairs_merge_into_single_highlight_span() {
         let (spans, count, bg, border) =
-            bracket_pair_highlight_spans(BracketPairMatch::Matched { open: 4, close: 5 });
+            bracket_pair_highlight_spans(BracketPairMatch::Matched { open: 4, close: 5 }, None);
         assert_eq!(count, 1);
         assert_eq!(&spans[..count], &[4..6]);
         assert_eq!(bg, colors::CODE_BRACKET_MATCH_BG);
         assert_eq!(border, colors::CODE_BRACKET_MATCH_BORDER);
 
+        // Active IME preedit right between `(` and `)` visually separates them into two boxes.
+        let (spans, count, _, _) =
+            bracket_pair_highlight_spans(BracketPairMatch::Matched { open: 4, close: 5 }, Some(5));
+        assert_eq!(count, 2);
+        assert_eq!(&spans[..count], &[4..5, 5..6]);
+
+        // Preedit elsewhere keeps the empty pair merged.
+        let (spans, count, _, _) =
+            bracket_pair_highlight_spans(BracketPairMatch::Matched { open: 4, close: 5 }, Some(2));
+        assert_eq!(count, 1);
+        assert_eq!(&spans[..count], &[4..6]);
+
         // Non-empty pairs (including whitespace or newlines between them) remain two separate boxes.
         let (spans, count, _, _) =
-            bracket_pair_highlight_spans(BracketPairMatch::Matched { open: 4, close: 6 });
+            bracket_pair_highlight_spans(BracketPairMatch::Matched { open: 4, close: 6 }, None);
         assert_eq!(count, 2);
         assert_eq!(&spans[..count], &[4..5, 6..7]);
 
         let (spans, count, bg, border) =
-            bracket_pair_highlight_spans(BracketPairMatch::Unmatched { pos: 9 });
+            bracket_pair_highlight_spans(BracketPairMatch::Unmatched { pos: 9 }, None);
         assert_eq!(count, 1);
         assert_eq!(&spans[..count], &[9..10]);
         assert_eq!(bg, colors::CODE_BRACKET_MISMATCH_BG);

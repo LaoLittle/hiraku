@@ -332,6 +332,9 @@ pub struct SettingsLanguageChip(pub EditorLanguage);
 #[derive(Component, Default, Clone, Copy)]
 pub struct SettingsThemeChip(pub ThemePreference);
 
+#[derive(Component, Default, Clone, Copy)]
+pub struct SettingsWordWrapToggle;
+
 pub struct StartScreenPlugin;
 
 impl Plugin for StartScreenPlugin {
@@ -1506,6 +1509,19 @@ pub fn on_settings_theme_press(
         hub.bump();
         press.propagate(false);
     }
+}
+
+pub fn on_settings_word_wrap_press(
+    mut press: On<PointerPress>,
+    mut hub: ResMut<HubState>,
+) {
+    if press.button != PointerButton::Primary {
+        return;
+    }
+    hub.config.code_word_wrap = !hub.config.code_word_wrap;
+    let _ = hub.config.save();
+    hub.bump();
+    press.propagate(false);
 }
 
 fn on_theme_card_over(
@@ -2751,6 +2767,116 @@ pub fn spawn_editor_settings_cards(
         .id();
     spawn_theme_thumbnail_picker(commands, theme_section, cfg.theme, palette);
     commands.entity(parent).add_child(theme_section);
+
+    // Card 4: Code Editor preferences (`Soft Word Wrap`)
+    let code_title = tr("settings.code_editor");
+    let wrap_label = tr("settings.word_wrap");
+    let wrap_desc = tr("settings.word_wrap_desc");
+    let wrap_on = cfg.code_word_wrap;
+    let text_muted = palette.text_muted;
+    let pill_bg = if wrap_on {
+        HUB_BLUE_ACCENT
+    } else {
+        palette.graph_port_bg
+    };
+    let pill_border = if wrap_on {
+        HUB_BLUE_ACCENT
+    } else {
+        palette.panel_border
+    };
+    let knob_left = if wrap_on { 18.0 } else { 2.0 };
+    let knob_color = if wrap_on {
+        Color::WHITE
+    } else {
+        palette.text_muted
+    };
+    let code_section = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                max_width: px(720),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(12),
+                padding: UiRect::all(px(16)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(8)),
+            }
+            BackgroundColor({panel_bg})
+            BorderColor::all(hub_row_border)
+            Children [
+                Text({code_title})
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(13.5),
+                }
+                TextColor({text_primary})
+                --
+                Node {
+                    width: percent(100),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    justify_content: JustifyContent::SpaceBetween,
+                    column_gap: px(16),
+                }
+                SettingsWordWrapToggle
+                EntityCursor::System(SystemCursorIcon::Pointer)
+                on(on_settings_word_wrap_press)
+                Children [
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: px(3),
+                    }
+                    Pickable::IGNORE
+                    Children [
+                        Text({wrap_label})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(12.5),
+                        }
+                        TextColor({text_primary})
+                        Pickable::IGNORE
+                        --
+                        Text({wrap_desc})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(11.0),
+                        }
+                        TextColor({text_muted})
+                        Pickable::IGNORE
+                    ]
+                    --
+                    Node {
+                        width: px(36),
+                        height: px(20),
+                        flex_shrink: 0.0,
+                        border: UiRect::all(px(1)),
+                        border_radius: BorderRadius::all(px(10)),
+                    }
+                    BackgroundColor({pill_bg})
+                    BorderColor::all(pill_border)
+                    ThemeLockedColor
+                    Pickable::IGNORE
+                    Children [
+                        Node {
+                            position_type: PositionType::Absolute,
+                            left: px(knob_left),
+                            top: px(2),
+                            width: px(14),
+                            height: px(14),
+                            border_radius: BorderRadius::all(px(7)),
+                        }
+                        BackgroundColor({knob_color})
+                        ThemeLockedColor
+                        Pickable::IGNORE
+                    ]
+                ]
+            ]
+        })
+        .id();
+    commands.entity(parent).add_child(code_section);
 }
 
 /// Reusable visual Theme Thumbnail picker rendered in both Hub Settings and Preferences.

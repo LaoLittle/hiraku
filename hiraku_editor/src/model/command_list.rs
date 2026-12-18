@@ -2719,13 +2719,15 @@ pub fn render_command_replacement(
             // Preserve the option's `{ ... }` body while updating label, `.enable(...)`, and `.params(...)`.
             let old = &source[item.span.clone()];
             let body = extract_balanced_brace_slice(old).unwrap_or("{}");
-            let mut s = format!("option(\"{}\") {body}", escape_hks_string(label));
+            let mut s = format!("option(\"{}\")", escape_hks_string(label));
             if !enable.trim().is_empty() {
                 s.push_str(&format!(".enable({})", enable.trim()));
             }
             if !params.trim().is_empty() {
                 s.push_str(&format!(".params({})", params.trim()));
             }
+            s.push(' ');
+            s.push_str(body);
             s
         }
         CommandFields::If { condition, .. } => {
@@ -3528,6 +3530,7 @@ fn extract_option_chain<'a>(
     Vec<(String, &'a [hiraku_script::ast::Argument])>,
 )> {
     let mut modifiers = Vec::new();
+    let mut outer_block = None;
     let mut cur = expr;
     while let ExprKind::Call {
         callee,
@@ -3536,10 +3539,13 @@ fn extract_option_chain<'a>(
         ..
     } = &cur.kind
     {
+        if outer_block.is_none() {
+            outer_block = trailing_block.as_ref();
+        }
         match &callee.kind {
             ExprKind::Ident(name) if name == "option" => {
                 modifiers.reverse();
-                return Some((arguments.as_slice(), trailing_block.as_ref(), modifiers));
+                return Some((arguments.as_slice(), outer_block, modifiers));
             }
             ExprKind::Member { object, name } if matches!(object.kind, ExprKind::Call { .. }) => {
                 modifiers.push((name.clone(), arguments.as_slice()));
@@ -4957,9 +4963,9 @@ choice {
     #[test]
     fn choice_and_chained_option_roundtrip_and_insert_option() {
         let src = r#"choice("Pick a door") {
-    option("Secret Door") {
+    option("Secret Door").enable(g_clearedA && g_clearedB) {
         story.call(@secret_route)
-    }.enable(g_clearedA && g_clearedB)
+    }
 }
 "#;
         let (items, err) = parse_command_list(src);
@@ -4989,12 +4995,14 @@ choice {
             &CommandFields::ChoiceOption {
                 label: "True Door".into(),
                 enable: "g_unlocked".into(),
-                params: "{ slot: 1 }".into(),
+                params: ".{ slot: 1 }".into(),
             },
         )
         .unwrap();
-        assert!(edited.contains("option(\"True Door\") {"));
-        assert!(edited.contains(".enable(g_unlocked).params({ slot: 1 })"));
+        assert!(
+            edited.contains("option(\"True Door\").enable(g_unlocked).params(.{ slot: 1 }) {"),
+            "unexpected edited source: {edited}"
+        );
         assert!(edited.contains("story.call(@secret_route)"));
 
         let added = insert_option_into_choice(&edited, &parse_command_list(&edited).0, 0).unwrap();

@@ -21,7 +21,7 @@ use bevy::{
     render::render_resource::AsBindGroup,
     shader::ShaderRef,
     text::{EditableText, FontSourceTemplate},
-    ui::{UiGlobalTransform, UiSystems},
+    ui::{LayoutConfig, UiGlobalTransform, UiSystems},
     ui_widgets::Activate,
     window::{RequestRedraw, SystemCursorIcon},
 };
@@ -59,6 +59,49 @@ const MAX_FOLDER_PREVIEW_SCRIPTS: usize = 6;
 const MAX_COLLAPSED_BADGES: usize = 6;
 
 const MAX_WIRE_OCCLUDERS: usize = 8;
+
+/// Horizontal distance in graph world units from a target node card's outer left border
+/// to the center of its multi-input merge/reroute junction dot.
+const REROUTE_WORLD_OFFSET_X: f32 = 46.0;
+const REROUTE_DOT_WORLD_SIZE: f32 = 10.0;
+const REROUTE_DOT_WORLD_BORDER: f32 = 2.0;
+const REROUTE_DOT_MIN_SCREEN_PX: f32 = 2.6;
+const REROUTE_DOT_MAX_SCREEN_PX: f32 = 22.0;
+const INPUT_ANCHOR_BORDER_PX: f32 = 1.5;
+const HEADER_INPUT_ANCHOR_SIZE_PX: f32 = 9.0;
+const FOLDER_ROW_INPUT_ANCHOR_SIZE_PX: f32 = 8.0;
+const CARD_PADDING_PX: f32 = 10.0;
+const FOLDER_ROW_BORDER_PX: f32 = 1.0;
+const FOLDER_ROW_PAD_X_PX: f32 = 8.0;
+
+#[inline]
+fn reroute_dot_visual_diameter_px(zoom: f32) -> f32 {
+    (REROUTE_DOT_WORLD_SIZE * zoom.max(MIN_ZOOM))
+        .clamp(REROUTE_DOT_MIN_SCREEN_PX, REROUTE_DOT_MAX_SCREEN_PX)
+}
+
+#[inline]
+fn reroute_dot_local_scale(zoom: f32) -> f32 {
+    let z = zoom.max(MIN_ZOOM);
+    reroute_dot_visual_diameter_px(z) / (REROUTE_DOT_WORLD_SIZE * z)
+}
+
+/// World-space X translation from a `GraphInputPortAnchor`'s outer center to its
+/// multi-input merge/reroute dot center, placing the dot strictly `REROUTE_WORLD_OFFSET_X`
+/// world units to the left of the target card's outer left border across all DPI scale factors.
+#[inline]
+fn reroute_dot_offset_from_anchor_center_x(is_folder_row: bool, card_border_px: f32) -> f32 {
+    let anchor_center_in_card = if is_folder_row {
+        card_border_px
+            + CARD_PADDING_PX
+            + FOLDER_ROW_BORDER_PX
+            + FOLDER_ROW_PAD_X_PX
+            + FOLDER_ROW_INPUT_ANCHOR_SIZE_PX * 0.5
+    } else {
+        card_border_px + CARD_PADDING_PX + HEADER_INPUT_ANCHOR_SIZE_PX * 0.5
+    };
+    -REROUTE_WORLD_OFFSET_X - anchor_center_in_card
+}
 
 #[derive(AsBindGroup, Asset, TypePath, Debug, Clone)]
 pub struct ConnectionMaterial {
@@ -427,13 +470,10 @@ struct PortalPillText {
 #[derive(Component, Clone, Default)]
 struct GraphRerouteDot {
     target_channel_key: (String, String),
+    target_node_id: String,
+    is_folder_row: bool,
     portal_count: usize,
     single_portal_source_id: Option<String>,
-}
-
-#[derive(Component, Clone, Default)]
-struct RerouteDotText {
-    target_channel_key: (String, String),
 }
 
 const PORTAL_PALETTE: [Color; 8] = [
@@ -1650,14 +1690,17 @@ fn on_wire_portal_press(
 }
 
 fn on_reroute_dot_over(
-    over: On<PointerOver>,
+    mut over: On<PointerOver>,
     dots: Query<&GraphRerouteDot>,
     mut view: ResMut<GraphCanvasView>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if let Ok(dot) = dots.get(over.event_target())
-        && dot.portal_count > 0
-    {
+    let Ok(dot) = dots.get(over.event_target()) else {
+        return;
+    };
+    // Reroute dots sit in empty world space left of the card; do not bubble hover onto the parent card.
+    over.propagate(false);
+    if dot.portal_count > 0 {
         view.hovered_portal_channel = Some(dot.target_channel_key.clone());
         view.hovered_portal_edge = None;
         redraw.write(RequestRedraw);
@@ -1665,38 +1708,57 @@ fn on_reroute_dot_over(
 }
 
 fn on_reroute_dot_out(
-    out: On<PointerOut>,
+    mut out: On<PointerOut>,
     dots: Query<&GraphRerouteDot>,
     mut view: ResMut<GraphCanvasView>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if let Ok(dot) = dots.get(out.event_target())
-        && view.hovered_portal_channel.as_ref() == Some(&dot.target_channel_key)
-    {
+    let Ok(dot) = dots.get(out.event_target()) else {
+        return;
+    };
+    out.propagate(false);
+    if view.hovered_portal_channel.as_ref() == Some(&dot.target_channel_key) {
         view.hovered_portal_channel = None;
         redraw.write(RequestRedraw);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn on_reroute_dot_press(
     mut press: On<PointerPress>,
     dots: Query<&GraphRerouteDot>,
+    panel_win: PanelWindowQuery,
     q_cards: Query<(&GraphNodeCard, &GraphNodeAnim)>,
-    q_vp: Query<&ComputedNode, With<GraphViewport>>,
+    q_vp: Query<(&ComputedNode, &UiGlobalTransform), With<GraphViewport>>,
     mut project: ResMut<EditorProject>,
     mut view: ResMut<GraphCanvasView>,
+    mut menu: ResMut<GraphContextMenuState>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    if press.button != PointerButton::Primary {
-        return;
-    }
     let Ok(dot) = dots.get(press.event_target()) else {
         return;
     };
-    if dot.portal_count == 0 {
+    if press.button == PointerButton::Secondary {
+        press.propagate(false);
+        view.panning = false;
+        view.dragging_node = None;
+        if let Some((local_pos, world_pos)) = cursor_graph_positions(&panel_win, &q_vp, &view) {
+            menu.open_at(local_pos, world_pos, ContextMenuTarget::Canvas);
+        }
+        return;
+    }
+    if press.button != PointerButton::Primary {
         return;
     }
     press.propagate(false);
+    if dot.portal_count == 0 {
+        menu.close();
+        view.expanded_portal_target = None;
+        view.hovered_portal_channel = None;
+        view.multi_selected_nodes.clear();
+        view.panning = true;
+        return;
+    }
     if dot.portal_count >= 2 {
         // Toggle expanded/split large source pills fanning into this Reroute dot.
         if view.expanded_portal_target.as_ref() == Some(&dot.target_channel_key) {
@@ -1726,7 +1788,7 @@ fn on_reroute_dot_press(
         if let Some(pos) = target_pos {
             let vp_size = q_vp
                 .single()
-                .map(|c| c.size() * c.inverse_scale_factor())
+                .map(|(c, _)| c.size() * c.inverse_scale_factor())
                 .unwrap_or(Vec2::new(720.0, 340.0));
             view.target_zoom = view.target_zoom.clamp(0.75, 1.10);
             let center_world = pos + Vec2::new(118.0, 64.0);
@@ -2370,6 +2432,7 @@ fn apply_canvas_transform_and_grid(
     mut sync: ResMut<GraphSyncState>,
     q_vp: Query<&ComputedNode, With<GraphViewport>>,
     mut q_world: Query<&mut UiTransform, With<GraphWorldLayer>>,
+    mut q_reroutes: Query<&mut UiTransform, (With<GraphRerouteDot>, Without<GraphWorldLayer>)>,
     q_grid: Query<&MaterialNode<GraphGridMaterial>, With<GraphGridSurface>>,
     mut grid_mats: ResMut<Assets<GraphGridMaterial>>,
     mut q_cards_vis: Query<(&GraphNodeCard, &GraphNodeAnim, &ComputedNode, &mut Visibility)>,
@@ -2409,8 +2472,8 @@ fn apply_canvas_transform_and_grid(
     let changed = theme_changed
         || sync.pending_camera_sync > 0
         || sync.last_card_count != card_count
-        || (sync.last_offset - view.offset).length_squared() > 1e-4
-        || (sync.last_zoom - view.zoom).abs() > 1e-5
+        || (sync.last_offset - view.offset).length_squared() > 1e-8
+        || (sync.last_zoom - view.zoom).abs() > 1e-7
         || (sync.last_vp_logical - vp_logical).length_squared() > 0.25
         || (sync.last_scale_factor - scale_factor).abs() > 1e-4
         || sync.last_mm_hovered != view.minimap_frame_hovered
@@ -2437,6 +2500,13 @@ fn apply_canvas_transform_and_grid(
         }
         if tf.scale != desired_scale {
             tf.scale = desired_scale;
+        }
+    }
+
+    let desired_dot_scale = Vec2::splat(reroute_dot_local_scale(view.zoom));
+    for mut dot_tf in &mut q_reroutes {
+        if dot_tf.scale != desired_dot_scale {
+            dot_tf.scale = desired_dot_scale;
         }
     }
 
@@ -3010,6 +3080,8 @@ fn rebuild_graph_ui_on_change(
         }
         _ => None,
     };
+    let mut input_anchors: std::collections::BTreeMap<(String, Option<String>), (Entity, bool, f32)> =
+        std::collections::BTreeMap::new();
     for node in &display_graph.nodes {
         let is_selected = if in_script_scope {
             if explicit_sel_in_scope {
@@ -3045,6 +3117,7 @@ fn rebuild_graph_ui_on_change(
             scope_doc,
             project.selected_command,
             scope_playing_line,
+            &mut input_anchors,
         );
         commands.entity(world_entity).add_child(card);
     }
@@ -3084,8 +3157,8 @@ fn rebuild_graph_ui_on_change(
                     position_type: PositionType::Absolute,
                     left: px(0),
                     top: px(0),
-                    width: px(2),
-                    height: px(2),
+                    width: percent(100),
+                    height: percent(100),
                     ..default()
                 },
                 Visibility::Hidden,
@@ -3125,8 +3198,8 @@ fn rebuild_graph_ui_on_change(
                         position_type: PositionType::Absolute,
                         left: px(0),
                         top: px(0),
-                        width: px(2),
-                        height: px(2),
+                        width: percent(100),
+                        height: percent(100),
                         ..default()
                     },
                     Visibility::Hidden,
@@ -3282,10 +3355,21 @@ fn rebuild_graph_ui_on_change(
 
     // 2a. Spawn a Blender-style Reroute Node (circular dot + single trunk wire) for every
     //     target input anchor receiving >= 2 incoming edges.
+    //     Parenting `GraphRerouteDot` directly under the target `GraphInputPortAnchor` inside
+    //     `GraphWorldLayer` positions it strictly in graph world coordinates (linear zoom scaling
+    //     across MIN_ZOOM..=MAX_ZOOM) and lets `UiSystems::Layout` compute its exact `UiGlobalTransform`
+    //     on the same frame as `GraphWorldLayer` pan/zoom, card drags, and `ConnectionMaterial` wires.
+    let initial_dot_scale = reroute_dot_local_scale(view.zoom);
     for (ch_idx, (channel_key, count)) in incoming_target_counts.into_iter().enumerate() {
         if count < 2 {
             continue;
         }
+        let Some(&(anchor_entity, is_folder_row, card_border_px)) = input_anchors
+            .get(&(channel_key.0.clone(), Some(channel_key.1.clone())))
+            .or_else(|| input_anchors.get(&(channel_key.0.clone(), None)))
+        else {
+            continue;
+        };
         let trunk_mat = wire_materials.add(ConnectionMaterial::default());
         let trunk = commands
             .spawn((
@@ -3293,8 +3377,8 @@ fn rebuild_graph_ui_on_change(
                     position_type: PositionType::Absolute,
                     left: px(0),
                     top: px(0),
-                    width: px(2),
-                    height: px(2),
+                    width: percent(100),
+                    height: percent(100),
                     ..default()
                 },
                 Visibility::Hidden,
@@ -3315,46 +3399,47 @@ fn rebuild_graph_ui_on_change(
             .id();
         commands.entity(wire_layer_entity).add_child(trunk);
 
+        let target_node_id = channel_key.0.clone();
         let reroute_dot = commands
-            .spawn_scene(bsn! {
+            .spawn((
                 Node {
                     position_type: PositionType::Absolute,
-                    left: px(0),
-                    top: px(0),
-                    width: px(10),
-                    height: px(10),
-                    display: Display::None,
+                    width: px(REROUTE_DOT_WORLD_SIZE),
+                    height: px(REROUTE_DOT_WORLD_SIZE),
+                    display: Display::Flex,
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
-                    border: UiRect::all(px(2)),
-                    border_radius: BorderRadius::all(px(5)),
-                }
-                BackgroundColor({Color::srgba(0.11, 0.125, 0.148, 0.96)})
-                BorderColor::all(colors::WIRE_DIRECT)
+                    border: UiRect::all(px(REROUTE_DOT_WORLD_BORDER)),
+                    border_radius: BorderRadius::all(px(REROUTE_DOT_WORLD_SIZE * 0.5)),
+                    ..default()
+                },
+                LayoutConfig {
+                    use_rounding: false,
+                },
+                UiTransform {
+                    translation: Val2::px(
+                        reroute_dot_offset_from_anchor_center_x(is_folder_row, card_border_px),
+                        0.0,
+                    ),
+                    scale: Vec2::splat(initial_dot_scale),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.14, 0.155, 0.18, 0.96)),
+                BorderColor::all(colors::WIRE_DIRECT),
                 GraphRerouteDot {
-                    target_channel_key: {channel_key.clone()},
+                    target_channel_key: channel_key,
+                    target_node_id,
+                    is_folder_row,
                     portal_count: 0,
                     single_portal_source_id: None,
-                }
-                EntityCursor::System(SystemCursorIcon::Pointer)
-                on(on_reroute_dot_over)
-                on(on_reroute_dot_out)
-                on(on_reroute_dot_press)
-                Children [
-                    Text("")
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::BOLD),
-                        font_size: FontSize::Px(10.0),
-                    }
-                    TextColor({colors::TEXT_PRIMARY})
-                    RerouteDotText {
-                        target_channel_key: {channel_key},
-                    }
-                    Pickable::IGNORE
-                ]
-            })
+                },
+                EntityCursor::System(SystemCursorIcon::Default),
+            ))
+            .observe(on_reroute_dot_over)
+            .observe(on_reroute_dot_out)
+            .observe(on_reroute_dot_press)
             .id();
-        commands.entity(portal_layer_entity).add_child(reroute_dot);
+        commands.entity(anchor_entity).add_child(reroute_dot);
     }
 
     // 2c. Always spawn one reusable live GPU preview wire for interactive drag-to-connect authoring.
@@ -3365,8 +3450,8 @@ fn rebuild_graph_ui_on_change(
                 position_type: PositionType::Absolute,
                 left: px(0),
                 top: px(0),
-                width: px(2),
-                height: px(2),
+                width: percent(100),
+                height: percent(100),
                 ..default()
             },
             Visibility::Hidden,
@@ -3404,8 +3489,8 @@ fn rebuild_graph_ui_on_change(
                     position_type: PositionType::Absolute,
                     left: px(0),
                     top: px(0),
-                    width: px(2),
-                    height: px(2),
+                    width: percent(100),
+                    height: percent(100),
                     ..default()
                 },
                 Visibility::Hidden,
@@ -3453,8 +3538,8 @@ fn rebuild_graph_ui_on_change(
                             position_type: PositionType::Absolute,
                             left: px(0),
                             top: px(0),
-                            width: px(2),
-                            height: px(2),
+                            width: percent(100),
+                            height: percent(100),
                             ..default()
                         },
                         Visibility::Hidden,
@@ -3610,15 +3695,17 @@ fn spawn_breadcrumb_sep(commands: &mut Commands) -> Entity {
 /// Fast in-place highlight sync when only selection, active tab, or currently playing script/line changes.
 /// Avoids despawning & respawning graph cards and wires on every click, AND provides live
 /// Command List <-> Basic Block and Runtime Line -> Basic Block sync in Level-3 Script CFG!
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync_graph_selection_and_playing_styles(
     project: Res<EditorProject>,
     view: Res<GraphCanvasView>,
     runtime_status: Option<Res<RuntimeControlStatus>>,
     mut sync: ResMut<GraphSyncState>,
-    mut q_cards: Query<(&mut GraphNodeCard, &mut Node, &mut BorderColor)>,
+    mut q_cards: Query<(&mut GraphNodeCard, &mut Node, &mut BorderColor), Without<GraphRerouteDot>>,
+    mut q_reroutes: Query<(&GraphRerouteDot, &mut UiTransform)>,
     mut q_folder_items: Query<
         (&FolderScriptItem, &mut BackgroundColor, &mut BorderColor),
-        Without<GraphNodeCard>,
+        (Without<GraphNodeCard>, Without<GraphRerouteDot>),
     >,
     mut q_minimap_nodes: Query<
         (&MinimapNodeRect, &mut BackgroundColor),
@@ -3756,6 +3843,23 @@ fn sync_graph_selection_and_playing_styles(
         }
     }
 
+    for (dot, mut dot_tf) in &mut q_reroutes {
+        let card_border_px = if playing_node_ids.contains(&dot.target_node_id)
+            || selected_node_ids.contains(&dot.target_node_id)
+        {
+            2.0
+        } else {
+            1.0
+        };
+        let desired_trans = Val2::px(
+            reroute_dot_offset_from_anchor_center_x(dot.is_folder_row, card_border_px),
+            0.0,
+        );
+        if dot_tf.translation != desired_trans {
+            dot_tf.translation = desired_trans;
+        }
+    }
+
     for (item, mut bg, mut border) in &mut q_folder_items {
         let is_active = project.active_tab.as_deref() == Some(item.script_path.as_str());
         let desired_bg = if is_active {
@@ -3874,6 +3978,7 @@ fn spawn_graph_node_card(
     script_doc: Option<&ScriptDocument>,
     selected_cmd: Option<usize>,
     playing_line: Option<usize>,
+    input_anchors: &mut std::collections::BTreeMap<(String, Option<String>), (Entity, bool, f32)>,
 ) -> Entity {
     let border_color = if is_playing {
         colors::GRAPH_NODE_ACTIVE_BORDER
@@ -3961,6 +4066,62 @@ fn spawn_graph_node_card(
         GraphNodeKind::Block { .. } => node.description.clone(),
     };
     let node_id = node.id.clone();
+    let card_border_px = if is_playing || is_selected { 2.0 } else { 1.0 };
+
+    let header_anchor = commands
+        .spawn((
+            Node {
+                width: px(HEADER_INPUT_ANCHOR_SIZE_PX),
+                height: px(HEADER_INPUT_ANCHOR_SIZE_PX),
+                display: Display::Flex,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(px(INPUT_ANCHOR_BORDER_PX)),
+                border_radius: BorderRadius::all(px(5)),
+                flex_shrink: 0.0,
+                ..default()
+            },
+            LayoutConfig {
+                use_rounding: false,
+            },
+            BackgroundColor(colors::GRAPH_BG),
+            BorderColor::all(border_color),
+            GraphInputPortAnchor {
+                node_id: node_id.clone(),
+                script_path: None,
+            },
+        ))
+        .id();
+    input_anchors.insert((node_id.clone(), None), (header_anchor, false, card_border_px));
+
+    let header_row = commands
+        .spawn_scene(bsn! {
+            Node {
+                width: percent(100),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: px(6),
+            }
+            Children [
+                @{icons::icon(header_icon, 13.0, header_icon_color)}
+                --
+                Text({title})
+                Node {
+                    flex_grow: 1.0,
+                    min_width: px(0),
+                }
+                TextFont {
+                    font: FontSourceTemplate::Handle(fonts::BOLD),
+                    font_size: FontSize::Px(13.0),
+                }
+                TextColor({colors::TEXT_PRIMARY})
+            ]
+        })
+        .id();
+    commands
+        .entity(header_row)
+        .insert_children(0, &[header_anchor]);
 
     let card = commands
         .spawn_scene(bsn! {
@@ -3972,8 +4133,8 @@ fn spawn_graph_node_card(
                 display: Display::Flex,
                 flex_direction: FlexDirection::Column,
                 row_gap: px(5),
-                padding: UiRect::all(px(10)),
-                border: UiRect::all(px(if is_playing || is_selected { 2 } else { 1 })),
+                padding: UiRect::all(px(CARD_PADDING_PX)),
+                border: UiRect::all(px(card_border_px)),
                 border_radius: BorderRadius::all(px(7)),
             }
             BackgroundColor({card_bg})
@@ -3997,43 +4158,6 @@ fn spawn_graph_node_card(
             on(on_node_card_over)
             on(on_node_card_out)
             Children [
-                // Header row with left input anchor dot + node title
-                Node {
-                    width: percent(100),
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: px(6),
-                }
-                Children [
-                    Node {
-                        width: px(9),
-                        height: px(9),
-                        border: UiRect::all(px(1.5)),
-                        border_radius: BorderRadius::all(px(5)),
-                        flex_shrink: 0.0,
-                    }
-                    BackgroundColor({colors::GRAPH_BG})
-                    BorderColor::all(border_color)
-                    GraphInputPortAnchor {
-                        node_id: {node_id.clone()},
-                        script_path: None,
-                    }
-                    --
-                    @{icons::icon(header_icon, 13.0, header_icon_color)}
-                    --
-                    Text({title})
-                    Node {
-                        flex_grow: 1.0,
-                        min_width: px(0),
-                    }
-                    TextFont {
-                        font: FontSourceTemplate::Handle(fonts::BOLD),
-                        font_size: FontSize::Px(13.0),
-                    }
-                    TextColor({colors::TEXT_PRIMARY})
-                ]
-                --
                 Text({desc})
                 TextFont {
                     font: FontSourceTemplate::Handle(fonts::REGULAR),
@@ -4043,6 +4167,7 @@ fn spawn_graph_node_card(
             ]
         })
         .id();
+    commands.entity(card).insert_children(0, &[header_row]);
 
     // Level-3 Basic Block compact Command List preview (up to 5 interactive mini-rows).
     // When executing inside this block, centers the preview window around the live playing command.
@@ -4355,6 +4480,55 @@ fn spawn_graph_node_card(
         for script_path in &ordered[..preview_count] {
             let is_active = active_script == Some(script_path.as_str());
             let label = display_script_name(script_path);
+            let row_anchor = commands
+                .spawn((
+                    Node {
+                        width: px(FOLDER_ROW_INPUT_ANCHOR_SIZE_PX),
+                        height: px(FOLDER_ROW_INPUT_ANCHOR_SIZE_PX),
+                        display: Display::Flex,
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        border: UiRect::all(px(INPUT_ANCHOR_BORDER_PX)),
+                        border_radius: BorderRadius::all(px(4)),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    LayoutConfig {
+                        use_rounding: false,
+                    },
+                    BackgroundColor(colors::GRAPH_BG),
+                    BorderColor::all(colors::PLAY_GREEN),
+                    GraphInputPortAnchor {
+                        node_id: node_id.clone(),
+                        script_path: Some((*script_path).clone()),
+                    },
+                ))
+                .id();
+            input_anchors.insert(
+                (node_id.clone(), Some((*script_path).clone())),
+                (row_anchor, true, card_border_px),
+            );
+            let row_label_box = commands
+                .spawn_scene(bsn! {
+                    Node {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        align_items: AlignItems::Center,
+                        column_gap: px(6),
+                    }
+                    Children [
+                        Text({label})
+                        TextFont {
+                            font: FontSourceTemplate::Handle(fonts::REGULAR),
+                            font_size: FontSize::Px(11.5),
+                        }
+                        TextColor({colors::TEXT_PRIMARY})
+                    ]
+                })
+                .id();
+            commands
+                .entity(row_label_box)
+                .insert_children(0, &[row_anchor]);
             let script_row = commands
                 .spawn_scene(bsn! {
                     Node {
@@ -4363,8 +4537,8 @@ fn spawn_graph_node_card(
                         flex_direction: FlexDirection::Row,
                         align_items: AlignItems::Center,
                         justify_content: JustifyContent::SpaceBetween,
-                        padding: UiRect::axes(px(8), px(4)),
-                        border: UiRect::all(px(1)),
+                        padding: UiRect::axes(px(FOLDER_ROW_PAD_X_PX), px(4)),
+                        border: UiRect::all(px(FOLDER_ROW_BORDER_PX)),
                         border_radius: BorderRadius::all(px(4)),
                     }
                     BackgroundColor({if is_active { colors::ROW_SELECTED_BG } else { colors::GRAPH_PORT_BG }})
@@ -4374,37 +4548,9 @@ fn spawn_graph_node_card(
                     }
                     EntityCursor::System(SystemCursorIcon::Pointer)
                     on(on_folder_script_press)
-                    Children [
-                        Node {
-                            display: Display::Flex,
-                            flex_direction: FlexDirection::Row,
-                            align_items: AlignItems::Center,
-                            column_gap: px(6),
-                        }
-                        Children [
-                            Node {
-                                width: px(8),
-                                height: px(8),
-                                border: UiRect::all(px(1.5)),
-                                border_radius: BorderRadius::all(px(4)),
-                            }
-                            BackgroundColor({colors::GRAPH_BG})
-                            BorderColor::all(colors::PLAY_GREEN)
-                            GraphInputPortAnchor {
-                                node_id: {node_id.clone()},
-                                script_path: {Some((*script_path).clone())},
-                            }
-                            --
-                            Text({label})
-                            TextFont {
-                                font: FontSourceTemplate::Handle(fonts::REGULAR),
-                                font_size: FontSize::Px(11.5),
-                            }
-                            TextColor({colors::TEXT_PRIMARY})
-                        ]
-                    ]
                 })
                 .id();
+            commands.entity(script_row).add_child(row_label_box);
             commands.entity(card).add_child(script_row);
         }
         let remaining = scripts.len().saturating_sub(preview_count);
@@ -5261,16 +5407,17 @@ struct WireOverlayQueries<'w, 's> {
         'w,
         's,
         (&'static PortalPillText, &'static mut Text, &'static mut TextFont),
-        (Without<RerouteDotText>, Without<GraphGroupLabel>),
+        Without<GraphGroupLabel>,
     >,
     reroutes: Query<
         'w,
         's,
         (
             &'static mut GraphRerouteDot,
-            &'static mut Node,
             &'static mut BackgroundColor,
             &'static mut BorderColor,
+            &'static mut EntityCursor,
+            &'static UiGlobalTransform,
         ),
         (
             Without<GraphViewport>,
@@ -5281,12 +5428,6 @@ struct WireOverlayQueries<'w, 's> {
             Without<GraphGroupBadge>,
             Without<GraphNodeCard>,
         ),
-    >,
-    reroute_texts: Query<
-        'w,
-        's,
-        (&'static RerouteDotText, &'static mut Text),
-        (Without<PortalPillText>, Without<GraphGroupLabel>),
     >,
     group_badges: Query<
         'w,
@@ -5307,7 +5448,7 @@ struct WireOverlayQueries<'w, 's> {
         'w,
         's,
         (&'static GraphGroupLabel, &'static mut TextFont),
-        (Without<PortalPillText>, Without<RerouteDotText>),
+        Without<PortalPillText>,
     >,
 }
 
@@ -5516,10 +5657,24 @@ fn update_wire_endpoints(
 
     let world_scale = (view.zoom.max(MIN_ZOOM) * scale_factor).max(0.01);
     let stub_len_phys = 80.0 * world_scale;
-    let pad_phys = 20.0 * scale_factor;
-    let reroute_offset_phys = (46.0 * zoom).clamp(24.0, 64.0) * scale_factor;
+    let active_motion = view.panning
+        || view.dragging_minimap
+        || view.dragging_node.is_some()
+        || view.offset != view.target_offset
+        || view.zoom != view.target_zoom;
+    let pad_phys = (if active_motion { 120.0 } else { 24.0 }) * scale_factor;
+    let reroute_offset_phys = REROUTE_WORLD_OFFSET_X * world_scale;
 
-    // Pass 0: Locate all Blender-style Reroute dots (one per multi-input target anchor).
+    // Pass 0: Locate all Blender-style Reroute dots (one per multi-input target anchor),
+    // reading each world-space `GraphRerouteDot`'s exact same-frame `UiGlobalTransform` center.
+    let mut reroute_dot_centers: std::collections::HashMap<(String, String), Vec2> =
+        std::collections::HashMap::new();
+    for (dot, _, _, _, dot_tf) in &overlays.reroutes {
+        reroute_dot_centers.insert(
+            dot.target_channel_key.clone(),
+            dot_tf.to_scale_angle_translation().2,
+        );
+    }
     let mut reroute_map: std::collections::BTreeMap<(String, String), RerouteNodeMeta> =
         std::collections::BTreeMap::new();
     for (wire, _, _, _, _, _) in &q_wires {
@@ -5533,12 +5688,14 @@ fn update_wire_endpoints(
         else {
             continue;
         };
-        let card_left_phys = card_rects
-            .get(wire.target_node_id.as_str())
-            .map(|(tl, _)| tl.x)
-            .unwrap_or(dst_center.x - 16.0 * world_scale);
-        let reroute_pos = Vec2::new(card_left_phys - reroute_offset_phys, dst_center.y);
         let key = (wire.target_node_id.clone(), wire.target_script.clone());
+        let reroute_pos = reroute_dot_centers.get(&key).copied().unwrap_or_else(|| {
+            let card_left_phys = card_rects
+                .get(wire.target_node_id.as_str())
+                .map(|(tl, _)| tl.x)
+                .unwrap_or(dst_center.x - 16.0 * world_scale);
+            Vec2::new(card_left_phys - reroute_offset_phys, dst_center.y)
+        });
         let dst_sel = selected_ids.contains(wire.target_node_id.as_str());
         let dst_play = playing_ids.contains(wire.target_node_id.as_str());
         reroute_map.insert(
@@ -5722,7 +5879,7 @@ fn update_wire_endpoints(
                     meta.accent = base_accent;
                     meta.show_target_end = slot == 0;
                     if slot == 0 && count > 1 {
-                        let reach_x = (54.0 * zoom).clamp(34.0, 72.0) * scale_factor;
+                        let reach_x = 54.0 * world_scale;
                         let stub_start = Vec2::new(meta.dst_center.x - reach_x, meta.dst_center.y);
                         let handle_x = reach_x * 0.45;
                         meta.dst_stub = (
@@ -6323,7 +6480,8 @@ fn update_wire_endpoints(
         let pill_top = (tip_logical.y - half_h + vertical_nudge).round();
         // Keep the pill strictly outside its own node card (and left of its Reroute dot if present).
         let card_clearance = (8.0 * pill_scale).round().max(4.0);
-        let rr_clearance = (10.0 * pill_scale).round().max(5.0);
+        let rr_visual_radius = reroute_dot_visual_diameter_px(zoom) * 0.5;
+        let rr_clearance = (rr_visual_radius + (6.0 * pill_scale).max(3.0)).round();
         if pill.is_source_end {
             if let Some((tl, br)) = meta.src_card_rect {
                 let card_top = (tl.y - vp_top_left.y) * inv;
@@ -6448,65 +6606,30 @@ fn update_wire_endpoints(
         }
     }
 
-    // Pass 4: Position & style Blender-style Reroute dots (zoom-scaled circle).
-    let rr_size_px = (10.0 * zoom).clamp(6.0, 17.0).round();
-    let rr_radius_px = rr_size_px * 0.5;
-    let rr_border = UiRect::all(px((2.0 * zoom).clamp(1.2, 3.0)));
-    for (mut dot, mut style, mut bg, mut border) in &mut overlays.reroutes {
+    // Pass 4: Style world-space Blender Reroute dots without mutating `Node` after `UiSystems::Layout`
+    // (layout & `UiGlobalTransform` are driven in world space inside `GraphWorldLayer` before layout!).
+    for (mut dot, mut bg, mut border, mut cursor, _) in &mut overlays.reroutes {
         let Some(rr) = reroute_map.get(&dot.target_channel_key) else {
-            if style.display != Display::None {
-                style.display = Display::None;
-            }
             continue;
         };
-        let pos_vp = rr.reroute_pos - vp_top_left;
-        if pos_vp.x < -margin_phys
-            || pos_vp.y < -margin_phys
-            || pos_vp.x > vp_size.x + margin_phys
-            || pos_vp.y > vp_size.y + margin_phys
-        {
-            if style.display != Display::None {
-                style.display = Display::None;
-            }
-            continue;
-        }
-
         dot.portal_count = rr.portal_count;
         dot.single_portal_source_id = rr.single_portal_source_id.clone();
 
         let is_portal_hub = rr.portal_count > 0;
+        let desired_cursor = if is_portal_hub {
+            EntityCursor::System(SystemCursorIcon::Pointer)
+        } else {
+            EntityCursor::System(SystemCursorIcon::Default)
+        };
+        if *cursor != desired_cursor {
+            *cursor = desired_cursor;
+        }
         let is_expanded = is_portal_hub
             && rr.portal_count >= 2
             && view.expanded_portal_target.as_ref() == Some(&dot.target_channel_key);
         let is_hovered = is_portal_hub
             && (view.hovered_portal_channel.as_ref() == Some(&dot.target_channel_key)
                 || hovered_edge_channel.as_ref() == Some(&dot.target_channel_key));
-
-        let pos_logical = pos_vp * inv;
-        let desired_left = px((pos_logical.x - rr_radius_px).round());
-        let desired_top = px((pos_logical.y - rr_radius_px).round());
-        let desired_w = px(rr_size_px);
-        let desired_h = px(rr_size_px);
-        let desired_radius = BorderRadius::all(px(rr_radius_px));
-
-        if style.display != Display::Flex {
-            style.display = Display::Flex;
-            need_redraw = true;
-        }
-        if style.left != desired_left
-            || style.top != desired_top
-            || style.width != desired_w
-            || style.height != desired_h
-            || style.border != rr_border
-            || style.border_radius != desired_radius
-        {
-            style.left = desired_left;
-            style.top = desired_top;
-            style.width = desired_w;
-            style.height = desired_h;
-            style.border = rr_border;
-            style.border_radius = desired_radius;
-        }
 
         let desired_bg = if is_portal_hub && (is_hovered || is_expanded) {
             rr.portal_accent.with_alpha(0.55)
@@ -6535,13 +6658,6 @@ fn update_wire_endpoints(
         }
         if border.top != desired_border {
             *border = BorderColor::all(desired_border);
-        }
-    }
-
-    for (_rt, mut text) in &mut overlays.reroute_texts {
-        if !text.0.is_empty() {
-            text.0.clear();
-            need_redraw = true;
         }
     }
 
@@ -7307,7 +7423,7 @@ mod tests {
         let dst_w = Vec2::new(384.0, 90.0);
         let dx_ref = compute_normal_wire_dx(src_w, dst_w, 1.0);
         for z in [0.25_f32, 0.5, 1.0, 1.8, 2.5] {
-            let ws = z * 2.0; // e.g. Retina 2x
+            let ws = z * 2.0; // e.g. HiDPI 2x
             let dx_z = compute_normal_wire_dx(src_w * ws, dst_w * ws, ws);
             assert!(
                 (dx_z / ws - dx_ref).abs() < 1e-4,
@@ -7342,5 +7458,607 @@ mod tests {
         assert!((w_mid - 2.1).abs() < 1e-4);
         assert!((w_max - 3.8).abs() < 1e-4);
         assert!(w_min < w_mid && w_mid < w_max);
+    }
+
+    fn setup_headless_reroute_graph_app(scale_factor: f32) -> App {
+        use crate::model::GraphEdge;
+        use crate::model::graph::GraphPortData;
+        use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+        use bevy::window::PrimaryWindow;
+
+        let mut project = EditorProject::load_embedded_demo();
+        project.graph_scope = GraphScope::Root;
+        project.selected_graph_node = None;
+        project.graph = StoryGraph {
+            nodes: vec![
+                GraphNodeData {
+                    id: "script:branch_a.hks".to_string(),
+                    title: "branch_a".to_string(),
+                    description: "first branch".to_string(),
+                    kind: GraphNodeKind::Script {
+                        path: "scripts/branch_a.hks".to_string(),
+                    },
+                    position: Vec2::new(60.0, 40.0),
+                    outgoing_ports: vec![GraphPortData {
+                        port_index: 0,
+                        source_script: "scripts/branch_a.hks".to_string(),
+                        source_line: 1,
+                        target_script: "scripts/converge.hks".to_string(),
+                        target_node_id: "script:converge.hks".to_string(),
+                        target_label: "converge".to_string(),
+                        condition_summary: None,
+                        via_calls: Vec::new(),
+                        is_call: false,
+                        is_unconnected: false,
+                        is_sequence_chain: false,
+                        conditional: false,
+                        is_entry_target: false,
+                    }],
+                    task_chips: Vec::new(),
+                },
+                GraphNodeData {
+                    id: "script:branch_b.hks".to_string(),
+                    title: "branch_b".to_string(),
+                    description: "second branch".to_string(),
+                    kind: GraphNodeKind::Script {
+                        path: "scripts/branch_b.hks".to_string(),
+                    },
+                    position: Vec2::new(60.0, 220.0),
+                    outgoing_ports: vec![GraphPortData {
+                        port_index: 0,
+                        source_script: "scripts/branch_b.hks".to_string(),
+                        source_line: 1,
+                        target_script: "scripts/converge.hks".to_string(),
+                        target_node_id: "script:converge.hks".to_string(),
+                        target_label: "converge".to_string(),
+                        condition_summary: None,
+                        via_calls: Vec::new(),
+                        is_call: false,
+                        is_unconnected: false,
+                        is_sequence_chain: false,
+                        conditional: true,
+                        is_entry_target: false,
+                    }],
+                    task_chips: Vec::new(),
+                },
+                GraphNodeData {
+                    id: "script:converge.hks".to_string(),
+                    title: "converge".to_string(),
+                    description: "merged target".to_string(),
+                    kind: GraphNodeKind::Script {
+                        path: "scripts/converge.hks".to_string(),
+                    },
+                    position: Vec2::new(460.0, 120.0),
+                    outgoing_ports: Vec::new(),
+                    task_chips: Vec::new(),
+                },
+            ],
+            edges: vec![
+                GraphEdge {
+                    id: 0,
+                    source_node_id: "script:branch_a.hks".to_string(),
+                    source_port_index: 0,
+                    target_node_id: "script:converge.hks".to_string(),
+                    target_script: "scripts/converge.hks".to_string(),
+                    conditional: false,
+                    is_call: false,
+                    is_sequence_chain: false,
+                },
+                GraphEdge {
+                    id: 1,
+                    source_node_id: "script:branch_b.hks".to_string(),
+                    source_port_index: 0,
+                    target_node_id: "script:converge.hks".to_string(),
+                    target_script: "scripts/converge.hks".to_string(),
+                    conditional: true,
+                    is_call: false,
+                    is_sequence_chain: false,
+                },
+            ],
+            groups: Vec::new(),
+            cross_block_tasks: Vec::new(),
+            ..default()
+        };
+        project.graph_revision = project.graph_revision.wrapping_add(1).max(1);
+
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::time::TimePlugin,
+            bevy::asset::AssetPlugin::default(),
+            ImagePlugin::default(),
+            bevy::scene::ScenePlugin,
+            bevy::text::TextPlugin,
+            bevy::picking::PickingPlugin,
+            bevy::picking::InteractionPlugin,
+            bevy::ui::UiPlugin,
+            bevy::input::InputPlugin,
+        ))
+        .init_asset::<TextureAtlasLayout>()
+        .init_asset::<ConnectionMaterial>()
+        .init_asset::<GraphGridMaterial>()
+        .init_resource::<InputFocus>()
+        .init_resource::<MultiWindowManager>()
+        .insert_resource(WorkbenchWorkspaceTab::Story)
+        .insert_resource(project)
+        .insert_resource(GraphCanvasView {
+            offset: Vec2::new(120.0, 80.0),
+            zoom: 1.0,
+            target_offset: Vec2::new(120.0, 80.0),
+            target_zoom: 1.0,
+            ..default()
+        })
+        .init_resource::<GraphSyncState>()
+        .init_resource::<GraphContextMenuState>()
+        .add_message::<RequestRedraw>()
+        .add_systems(
+            Update,
+            (
+                ensure_grid_material,
+                rebuild_graph_ui_on_change,
+                rebuild_context_menu_on_change,
+                sync_graph_selection_and_playing_styles,
+                handle_graph_shortcuts,
+                handle_graph_pan_zoom_and_node_drag,
+                animate_graph_camera_and_nodes,
+                apply_canvas_transform_and_grid,
+            )
+                .chain(),
+        )
+        .add_systems(PostUpdate, update_wire_endpoints.after(UiSystems::Layout));
+
+        let phys_w = (1600.0 * scale_factor).round() as u32;
+        let phys_h = (960.0 * scale_factor).round() as u32;
+        let mut primary_win = Window::default();
+        primary_win
+            .resolution
+            .set_physical_resolution(phys_w, phys_h);
+        primary_win.resolution.set_scale_factor(scale_factor);
+        app.world_mut().spawn((primary_win, PrimaryWindow));
+
+        let cam_ent = app
+            .world_mut()
+            .spawn((
+                Camera2d,
+                Camera {
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::new(phys_w, phys_h),
+                            scale_factor,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ))
+            .id();
+
+        let vp = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: px(1600),
+                    height: px(960),
+                    position_type: PositionType::Relative,
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                GraphViewport,
+                UiTargetCamera(cam_ent),
+            ))
+            .id();
+
+        let grid = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    width: percent(100),
+                    height: percent(100),
+                    ..default()
+                },
+                GraphGridSurface,
+            ))
+            .id();
+        let groups = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    width: percent(100),
+                    height: percent(100),
+                    ..default()
+                },
+                GraphGroupLayer,
+            ))
+            .id();
+        let wires = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    width: percent(100),
+                    height: percent(100),
+                    ..default()
+                },
+                GraphWireLayer,
+            ))
+            .id();
+        let world_layer = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    ..default()
+                },
+                UiTransform::IDENTITY,
+                GraphWorldLayer,
+            ))
+            .id();
+        let portals = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    left: px(0),
+                    top: px(0),
+                    width: percent(100),
+                    height: percent(100),
+                    ..default()
+                },
+                GraphWirePortalLayer,
+            ))
+            .id();
+        let breadcrumbs = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    display: Display::None,
+                    ..default()
+                },
+                GraphBreadcrumbBar,
+            ))
+            .id();
+        let minimap = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    right: px(10),
+                    bottom: px(10),
+                    width: px(MINIMAP_W),
+                    height: px(MINIMAP_H),
+                    ..default()
+                },
+                GraphMinimapSurface,
+            ))
+            .id();
+        let ctx_menu = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Absolute,
+                    display: Display::None,
+                    ..default()
+                },
+                GraphContextMenuOverlay,
+            ))
+            .id();
+
+        app.world_mut().entity_mut(vp).add_children(&[
+            grid,
+            groups,
+            wires,
+            world_layer,
+            portals,
+            breadcrumbs,
+            minimap,
+            ctx_menu,
+        ]);
+
+        // Initial spawn + layout frame.
+        app.update();
+        app
+    }
+
+    #[derive(Clone, Debug)]
+    struct RerouteFrameSnapshot {
+        dot_center_phys: Vec2,
+        dot_visual_diam_logical: f32,
+        card_left_phys: f32,
+        dst_port_center_phys: Vec2,
+        trunk_p0_phys: Vec2,
+        trunk_p3_phys: Vec2,
+        trunk_quad_min_phys: Vec2,
+        trunk_quad_max_phys: Vec2,
+        full_wire_p3_phys: Vec<Vec2>,
+    }
+
+    fn sample_reroute_snapshot(app: &mut App, scale_factor: f32) -> RerouteFrameSnapshot {
+        let inv = 1.0 / scale_factor;
+        let (dot_center_phys, dot_visual_diam_logical) = {
+            let mut q = app
+                .world_mut()
+                .query_filtered::<(&ComputedNode, &UiGlobalTransform), With<GraphRerouteDot>>();
+            let (comp, tf) = q.single(app.world()).expect("expected one GraphRerouteDot");
+            let (scale, _, center) = tf.to_scale_angle_translation();
+            (center, comp.size().x * scale.x.abs() * inv)
+        };
+
+        let card_left_phys = {
+            let mut q = app
+                .world_mut()
+                .query::<(&GraphNodeCard, &ComputedNode, &UiGlobalTransform)>();
+            let (_, comp, tf) = q
+                .iter(app.world())
+                .find(|(c, _, _)| c.node_id == "script:converge.hks")
+                .expect("expected target converge card");
+            let (scale, _, center) = tf.to_scale_angle_translation();
+            center.x - comp.size().x * scale.x.abs() * 0.5
+        };
+
+        let dst_port_center_phys = {
+            let mut q = app
+                .world_mut()
+                .query::<(&GraphInputPortAnchor, &UiGlobalTransform)>();
+            let (_, tf) = q
+                .iter(app.world())
+                .find(|(a, _)| a.node_id == "script:converge.hks")
+                .expect("expected converge GraphInputPortAnchor");
+            tf.to_scale_angle_translation().2
+        };
+
+        let mut trunk_p0_phys = Vec2::ZERO;
+        let mut trunk_p3_phys = Vec2::ZERO;
+        let mut trunk_quad_min_phys = Vec2::ZERO;
+        let mut trunk_quad_max_phys = Vec2::ZERO;
+        let mut full_wire_p3_phys = Vec::new();
+        {
+            let mut q = app.world_mut().query::<(
+                &GraphWireView,
+                &MaterialNode<ConnectionMaterial>,
+                &ComputedNode,
+                &UiGlobalTransform,
+                &Visibility,
+            )>();
+            let mats = app.world().resource::<Assets<ConnectionMaterial>>();
+            for (wire, mat_node, comp, tf, vis) in q.iter(app.world()) {
+                let mat = mats.get(&mat_node.0).expect("wire material must exist");
+                let quad_tl = tf.to_scale_angle_translation().2 - comp.size() * 0.5;
+                match wire.role {
+                    WireRole::RerouteTrunk => {
+                        assert_eq!(*vis, Visibility::Inherited, "RerouteTrunk must be visible");
+                        trunk_p0_phys = quad_tl + mat.p0;
+                        trunk_p3_phys = quad_tl + mat.p3;
+                        trunk_quad_min_phys = quad_tl;
+                        trunk_quad_max_phys = quad_tl + comp.size();
+                    }
+                    WireRole::Full => {
+                        assert_eq!(*vis, Visibility::Inherited, "Full wire must be visible");
+                        full_wire_p3_phys.push(quad_tl + mat.p3);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(full_wire_p3_phys.len(), 2, "expected 2 incoming Full wires");
+
+        RerouteFrameSnapshot {
+            dot_center_phys,
+            dot_visual_diam_logical,
+            card_left_phys,
+            dst_port_center_phys,
+            trunk_p0_phys,
+            trunk_p3_phys,
+            trunk_quad_min_phys,
+            trunk_quad_max_phys,
+            full_wire_p3_phys,
+        }
+    }
+
+    #[test]
+    fn reroute_dot_distance_scales_linearly_across_min_normal_and_max_zoom() {
+        for scale_factor in [1.0_f32, 2.0_f32] {
+            let mut app = setup_headless_reroute_graph_app(scale_factor);
+            let inv = 1.0 / scale_factor;
+
+            let measure_at_zoom = |app: &mut App, zoom: f32| -> RerouteFrameSnapshot {
+                {
+                    let mut view = app.world_mut().resource_mut::<GraphCanvasView>();
+                    view.zoom = zoom;
+                    view.target_zoom = zoom;
+                    view.offset = Vec2::new(260.0, 140.0);
+                    view.target_offset = Vec2::new(260.0, 140.0);
+                }
+                app.update();
+                sample_reroute_snapshot(app, scale_factor)
+            };
+
+            let snap_ref = measure_at_zoom(&mut app, 1.0);
+            let ref_card_dist = (snap_ref.card_left_phys - snap_ref.dot_center_phys.x) * inv;
+            let ref_port_dist = (snap_ref.dst_port_center_phys.x - snap_ref.dot_center_phys.x) * inv;
+            assert!(
+                (ref_card_dist - REROUTE_WORLD_OFFSET_X).abs() < 1e-3,
+                "zoom=1.0 card distance must equal REROUTE_WORLD_OFFSET_X ({}), got {}",
+                REROUTE_WORLD_OFFSET_X,
+                ref_card_dist
+            );
+
+            let mut prev_diam = 0.0_f32;
+            for zoom in [MIN_ZOOM, 0.4, 1.0, 1.8, MAX_ZOOM] {
+                let snap = measure_at_zoom(&mut app, zoom);
+                let card_dist_logical = (snap.card_left_phys - snap.dot_center_phys.x) * inv;
+                let port_dist_logical =
+                    (snap.dst_port_center_phys.x - snap.dot_center_phys.x) * inv;
+                let expected_card_dist = REROUTE_WORLD_OFFSET_X * zoom;
+                let expected_port_dist = ref_port_dist * zoom;
+
+                assert!(
+                    (card_dist_logical - expected_card_dist).abs() < 1e-2,
+                    "reroute-to-card distance clamped or drifted at zoom={zoom} (sf={scale_factor}): got {card_dist_logical}, expected {expected_card_dist}"
+                );
+                assert!(
+                    (port_dist_logical - expected_port_dist).abs() < 1e-2,
+                    "reroute-to-port distance not linear at zoom={zoom} (sf={scale_factor}): got {port_dist_logical}, expected {expected_port_dist}"
+                );
+                assert!(
+                    (snap.dot_center_phys.y - snap.dst_port_center_phys.y).abs() < 1e-2,
+                    "reroute dot Y drifted from target port Y at zoom={zoom}: {} vs {}",
+                    snap.dot_center_phys.y,
+                    snap.dst_port_center_phys.y
+                );
+                assert!(
+                    snap.dot_visual_diam_logical > prev_diam,
+                    "reroute dot visual diameter must grow monotonically across zoom ({zoom}): {} vs {prev_diam}",
+                    snap.dot_visual_diam_logical
+                );
+                prev_diam = snap.dot_visual_diam_logical;
+            }
+        }
+    }
+
+    #[test]
+    fn reroute_dot_and_wire_endpoints_have_zero_one_frame_lag_on_pan_zoom_and_node_drag() {
+        let scale_factor = 2.0_f32;
+        let mut app = setup_headless_reroute_graph_app(scale_factor);
+        // Settle initial tight wire quad boxes after Frame 0.
+        app.update();
+
+        let assert_exact_same_frame_junction = |snap: &RerouteFrameSnapshot, ctx: &str| {
+            assert!(
+                snap.dot_center_phys.distance(snap.trunk_p0_phys) < 1e-2,
+                "{ctx}: reroute dot center {:?} lagged behind RerouteTrunk p0 {:?}",
+                snap.dot_center_phys,
+                snap.trunk_p0_phys
+            );
+            assert!(
+                snap.dst_port_center_phys.distance(snap.trunk_p3_phys) < 1e-2,
+                "{ctx}: target port center {:?} lagged behind RerouteTrunk p3 {:?}",
+                snap.dst_port_center_phys,
+                snap.trunk_p3_phys
+            );
+            for (idx, &full_p3) in snap.full_wire_p3_phys.iter().enumerate() {
+                assert!(
+                    snap.dot_center_phys.distance(full_p3) < 1e-2,
+                    "{ctx}: reroute dot center {:?} lagged behind incoming Full wire[{idx}] p3 {:?}",
+                    snap.dot_center_phys,
+                    full_p3
+                );
+            }
+            assert!(
+                snap.trunk_p0_phys.x >= snap.trunk_quad_min_phys.x
+                    && snap.trunk_p0_phys.y >= snap.trunk_quad_min_phys.y
+                    && snap.trunk_p3_phys.x <= snap.trunk_quad_max_phys.x
+                    && snap.trunk_p3_phys.y <= snap.trunk_quad_max_phys.y,
+                "{ctx}: RerouteTrunk endpoints ({:?}..{:?}) clipped outside rendered quad ({:?}..{:?})",
+                snap.trunk_p0_phys,
+                snap.trunk_p3_phys,
+                snap.trunk_quad_min_phys,
+                snap.trunk_quad_max_phys
+            );
+        };
+
+        let before_pan = sample_reroute_snapshot(&mut app, scale_factor);
+        assert_exact_same_frame_junction(&before_pan, "initial");
+
+        // 1. Canvas pan press frame + single-frame mouse flick: verify ZERO 1-frame lag!
+        {
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .press(MouseButton::Left);
+            app.world_mut().resource_mut::<GraphCanvasView>().panning = true;
+        }
+        app.update();
+
+        let pan_delta_logical = Vec2::new(73.0, -41.0);
+        app.world_mut()
+            .write_message(MouseMotion { delta: pan_delta_logical });
+        app.update(); // SINGLE frame — no second catch-up frame!
+
+        let after_pan = sample_reroute_snapshot(&mut app, scale_factor);
+        let expected_pan_phys = before_pan.dot_center_phys + pan_delta_logical * scale_factor;
+        assert!(
+            after_pan.dot_center_phys.distance(expected_pan_phys) < 1e-2,
+            "reroute dot lagged by 1 frame on canvas pan: got {:?}, expected {:?}",
+            after_pan.dot_center_phys,
+            expected_pan_phys
+        );
+        assert_exact_same_frame_junction(&after_pan, "single-frame canvas pan");
+
+        // 2. Target node card drag on a single frame: verify ZERO 1-frame lag!
+        {
+            let mut view = app.world_mut().resource_mut::<GraphCanvasView>();
+            view.panning = false;
+            view.dragging_node = Some("script:converge.hks".to_string());
+        }
+        app.update();
+
+        let before_drag = sample_reroute_snapshot(&mut app, scale_factor);
+        let drag_delta_logical = Vec2::new(54.0, 38.0);
+        app.world_mut()
+            .write_message(MouseMotion { delta: drag_delta_logical });
+        app.update(); // SINGLE frame — no second catch-up frame!
+
+        let after_drag = sample_reroute_snapshot(&mut app, scale_factor);
+        let expected_drag_phys = before_drag.dot_center_phys + drag_delta_logical * scale_factor;
+        assert!(
+            after_drag.dot_center_phys.distance(expected_drag_phys) < 1e-2,
+            "reroute dot lagged by 1 frame on node drag: got {:?}, expected {:?}",
+            after_drag.dot_center_phys,
+            expected_drag_phys
+        );
+        assert_exact_same_frame_junction(&after_drag, "single-frame node drag");
+
+        // 3. Coupled smooth zoom animation intermediate frame: verify ZERO 1-frame lag & exact linear offset!
+        {
+            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(16),
+            ));
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .release(MouseButton::Left);
+            let mut view = app.world_mut().resource_mut::<GraphCanvasView>();
+            view.dragging_node = None;
+            view.target_zoom = 1.85;
+            view.target_offset = Vec2::new(-180.0, 40.0);
+        }
+        app.update(); // SINGLE intermediate zoom damping frame!
+
+        let zoom_now = app.world().resource::<GraphCanvasView>().zoom;
+        assert!(zoom_now > 1.05 && zoom_now < 1.85);
+        let during_zoom = sample_reroute_snapshot(&mut app, scale_factor);
+        assert_exact_same_frame_junction(&during_zoom, "single-frame smooth zoom");
+        let zoom_card_dist_logical =
+            (during_zoom.card_left_phys - during_zoom.dot_center_phys.x) / scale_factor;
+        assert!(
+            (zoom_card_dist_logical - REROUTE_WORLD_OFFSET_X * zoom_now).abs() < 1e-2,
+            "intermediate zoom frame card distance drifted: got {zoom_card_dist_logical}, expected {}",
+            REROUTE_WORLD_OFFSET_X * zoom_now
+        );
+
+        // 4. Selecting the target card (border 1px -> 2px) keeps exact REROUTE_WORLD_OFFSET_X on the same frame!
+        app.world_mut()
+            .resource_mut::<EditorProject>()
+            .select_graph_node(Some("script:converge.hks".to_string()));
+        app.update();
+        let zoom_sel = app.world().resource::<GraphCanvasView>().zoom;
+        let after_sel = sample_reroute_snapshot(&mut app, scale_factor);
+        assert_exact_same_frame_junction(&after_sel, "single-frame selection border toggle");
+        let sel_card_dist_logical =
+            (after_sel.card_left_phys - after_sel.dot_center_phys.x) / scale_factor;
+        assert!(
+            (sel_card_dist_logical - REROUTE_WORLD_OFFSET_X * zoom_sel).abs() < 1e-2,
+            "selected card reroute distance drifted: got {sel_card_dist_logical}, expected {}",
+            REROUTE_WORLD_OFFSET_X * zoom_sel
+        );
     }
 }

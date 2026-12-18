@@ -1114,6 +1114,7 @@ pub fn characters_workspace_scene() -> impl Scene {
                     width: percent(100),
                     flex_grow: 1.0,
                     flex_basis: px(0),
+                    min_width: px(0),
                     min_height: px(0),
                     display: Display::Flex,
                     justify_content: JustifyContent::Center,
@@ -1128,7 +1129,7 @@ pub fn characters_workspace_scene() -> impl Scene {
                 on(on_stage_pan_press)
                 Children [
                     Node {
-                        position_type: PositionType::Absolute,
+                        position_type: PositionType::Relative,
                         left: px(0),
                         top: px(0),
                         width: px(0),
@@ -2728,20 +2729,74 @@ fn is_characters_preview_active(
             || multi_window.is_detached(DetachablePanel::Characters))
 }
 
+const CHAR_STAGE_HORIZONTAL_CHROME: f32 = 696.0;
+const CHAR_STAGE_MIN_OUTER_W: f32 = 298.0;
+const CHAR_STAGE_DOCKED_VERTICAL_CHROME: f32 = 112.0;
+const CHAR_STAGE_DETACHED_VERTICAL_CHROME: f32 = 86.0;
+const CHAR_STAGE_MIN_OUTER_H: f32 = 188.0;
+const CHAR_STAGE_PADDING_BOTH: f32 = 28.0;
+const CHAR_STAGE_MIN_INNER: f32 = 160.0;
+const CHAR_STAGE_DEFAULT_FALLBACK: Vec2 = Vec2::new(648.0, 648.0);
+
+fn resolve_stage_viewport_dimensions(
+    measured_outer: Option<Vec2>,
+    fallback_window_size: Option<Vec2>,
+    detached: bool,
+) -> (Vec2, Vec2) {
+    let stage_outer = measured_outer
+        .filter(|sz| sz.x.is_finite() && sz.y.is_finite() && sz.x > 32.0 && sz.y > 32.0)
+        .or_else(|| {
+            let win = fallback_window_size?;
+            if !win.x.is_finite() || !win.y.is_finite() || win.x <= 32.0 || win.y <= 32.0 {
+                return None;
+            }
+            let vertical_chrome = if detached {
+                CHAR_STAGE_DETACHED_VERTICAL_CHROME
+            } else {
+                CHAR_STAGE_DOCKED_VERTICAL_CHROME
+            };
+            Some(Vec2::new(
+                (win.x - CHAR_STAGE_HORIZONTAL_CHROME).max(CHAR_STAGE_MIN_OUTER_W),
+                (win.y - vertical_chrome).max(CHAR_STAGE_MIN_OUTER_H),
+            ))
+        })
+        .unwrap_or(CHAR_STAGE_DEFAULT_FALLBACK);
+    let stage_size = (stage_outer - Vec2::splat(CHAR_STAGE_PADDING_BOTH))
+        .max(Vec2::splat(CHAR_STAGE_MIN_INNER));
+    (stage_outer, stage_size)
+}
+
 fn measure_stage_viewport(
     q_stage_computed: &Query<&ComputedNode, With<CharStageViewport>>,
+    panel_win: &PanelWindowQuery,
 ) -> (Vec2, Vec2) {
-    let stage_outer = q_stage_computed
-        .single()
-        .ok()
-        .and_then(|c| {
-            let inv = c.inverse_scale_factor();
-            let sz = c.size() * if inv.is_finite() && inv > 0.0 { inv } else { 1.0 };
-            (sz.x.is_finite() && sz.y.is_finite() && sz.x > 32.0 && sz.y > 32.0).then_some(sz)
-        })
-        .unwrap_or(Vec2::new(648.0, 648.0));
-    let stage_size = (stage_outer - Vec2::splat(28.0)).max(Vec2::splat(160.0));
-    (stage_outer, stage_size)
+    let measured_outer = q_stage_computed.single().ok().map(|c| {
+        let inv = c.inverse_scale_factor();
+        c.size() * if inv.is_finite() && inv > 0.0 { inv } else { 1.0 }
+    });
+    let fallback_win = panel_win
+        .window(DetachablePanel::Characters)
+        .map(|w| Vec2::new(w.width(), w.height()));
+    let detached = panel_win.multi.is_detached(DetachablePanel::Characters);
+    resolve_stage_viewport_dimensions(measured_outer, fallback_win, detached)
+}
+
+fn apply_canvas_image_relative_layout(
+    img_style: &mut Node,
+    disp_w: f32,
+    disp_h: f32,
+    pan: Vec2,
+) {
+    let disp_w = if disp_w.is_finite() { disp_w.max(1.0) } else { 1.0 };
+    let disp_h = if disp_h.is_finite() { disp_h.max(1.0) } else { 1.0 };
+    let pan_x = if pan.x.is_finite() { pan.x.round() } else { 0.0 };
+    let pan_y = if pan.y.is_finite() { pan.y.round() } else { 0.0 };
+    img_style.position_type = PositionType::Relative;
+    img_style.flex_shrink = 0.0;
+    img_style.width = px(disp_w);
+    img_style.height = px(disp_h);
+    img_style.left = px(pan_x);
+    img_style.top = px(pan_y);
 }
 
 fn format_zoom_reset_label(state: &CharacterPreviewState) -> String {
@@ -2825,7 +2880,7 @@ fn resolve_live_preview_doc(
 fn sync_characters_workspace_ui(
     view_mode: Res<AppViewMode>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
-    multi_window: Res<MultiWindowManager>,
+    panel_win: PanelWindowQuery,
     project: Res<EditorProject>,
     composer: Res<CharacterComposerState>,
     mut state: ResMut<CharacterPreviewState>,
@@ -2890,8 +2945,9 @@ fn sync_characters_workspace_ui(
         state.render_dirty = true;
     }
 
-    let chars_active = is_characters_preview_active(&view_mode, &workspace_tab, &multi_window);
-    if (view_mode.is_changed() || workspace_tab.is_changed() || multi_window.is_changed())
+    let chars_active =
+        is_characters_preview_active(&view_mode, &workspace_tab, &panel_win.multi);
+    if (view_mode.is_changed() || workspace_tab.is_changed() || panel_win.multi.is_changed())
         && chars_active
     {
         state.ui_dirty = true;
@@ -2905,7 +2961,7 @@ fn sync_characters_workspace_ui(
     }
 
     // Track stage viewport resizes so Fit mode always scales crisply to fill the window.
-    let (stage_outer, stage_size) = measure_stage_viewport(&q_stage_computed);
+    let (_, stage_size) = measure_stage_viewport(&q_stage_computed, &panel_win);
     if (stage_size - state.last_stage_size).length_squared() > 4.0 {
         state.last_stage_size = stage_size;
         state.ui_dirty = true;
@@ -3164,47 +3220,43 @@ fn sync_characters_workspace_ui(
     if active_actor_kind == ActorKind::Layered2d || state.selected_character.is_none() {
         state.live_bound_character = None;
         state.live_auto_fitted = false;
-        if let Ok((mut img_node, mut img_style)) = q_img.single_mut() {
-            if let Some(handle) = state.composite_handle.clone()
-                && state.composite_size.x > 0
-                && state.composite_size.y > 0
-                && state.status_message.is_none()
-            {
+        let show_canvas_image = if let Some(handle) = state.composite_handle.clone()
+            && state.composite_size.x > 0
+            && state.composite_size.y > 0
+            && state.status_message.is_none()
+        {
+            if let Ok((mut img_node, mut img_style)) = q_img.single_mut() {
                 let (disp_w, disp_h) = compute_display_dimensions(
                     state.composite_size,
                     stage_size,
                     state.fit_to_stage,
                     state.zoom,
                 );
-                let disp_w = if disp_w.is_finite() { disp_w.max(1.0) } else { 1.0 };
-                let disp_h = if disp_h.is_finite() { disp_h.max(1.0) } else { 1.0 };
-                let left = ((stage_outer.x - disp_w) * 0.5 + state.pan.x).round();
-                let top = ((stage_outer.y - disp_h) * 0.5 + state.pan.y).round();
+                apply_canvas_image_relative_layout(&mut img_style, disp_w, disp_h, state.pan);
                 img_node.image = handle;
                 img_style.display = Display::Flex;
-                img_style.position_type = PositionType::Absolute;
-                img_style.width = px(disp_w);
-                img_style.height = px(disp_h);
-                img_style.left = px(left);
-                img_style.top = px(top);
-                state.canvas_size = state.composite_size;
-                state.canvas_has_image = true;
-            } else {
-                img_style.display = Display::None;
-                state.canvas_size = UVec2::ZERO;
-                state.canvas_has_image = false;
             }
-        }
+            state.canvas_size = state.composite_size;
+            state.canvas_has_image = true;
+            true
+        } else {
+            if let Ok((_, mut img_style)) = q_img.single_mut() {
+                img_style.display = Display::None;
+            }
+            state.canvas_size = UVec2::ZERO;
+            state.canvas_has_image = false;
+            false
+        };
 
         if let Ok((mut empty_txt, mut empty_style)) = q_empty.single_mut() {
-            if let Some(msg) = state.status_message.as_ref() {
-                empty_txt.0 = msg.clone();
-                empty_style.display = Display::Flex;
-            } else if state.composite_handle.is_none() {
-                empty_txt.0 = "Select a character from the roster to preview.".to_string();
-                empty_style.display = Display::Flex;
-            } else {
+            if show_canvas_image {
                 empty_style.display = Display::None;
+            } else {
+                empty_txt.0 = state
+                    .status_message
+                    .clone()
+                    .unwrap_or_else(|| "Select a character from the roster to preview.".to_string());
+                empty_style.display = Display::Flex;
             }
         }
     } else if state.live_bound_character != state.selected_character {
@@ -3401,7 +3453,7 @@ fn sync_character_preview_target(
 fn sync_live_character_preview_canvas(
     view_mode: Res<AppViewMode>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
-    multi_window: Res<MultiWindowManager>,
+    panel_win: PanelWindowQuery,
     target: Res<CharacterPreviewTarget>,
     video_output: Res<VideoCharacterPreviewOutput>,
     gltf_output: Res<GltfCharacterPreviewOutput>,
@@ -3450,7 +3502,8 @@ fn sync_live_character_preview_canvas(
         ),
     >,
 ) {
-    let chars_active = is_characters_preview_active(&view_mode, &workspace_tab, &multi_window);
+    let chars_active =
+        is_characters_preview_active(&view_mode, &workspace_tab, &panel_win.multi);
     if !chars_active {
         return;
     }
@@ -3594,30 +3647,14 @@ fn sync_live_character_preview_canvas(
                 img_style.display = Display::Flex;
             }
             if needs_layout {
-                let (stage_outer, stage_size) = measure_stage_viewport(&q_stage_computed);
+                let (_, stage_size) = measure_stage_viewport(&q_stage_computed, &panel_win);
                 let (disp_w, disp_h) = compute_display_dimensions(
                     live_size,
                     stage_size,
                     state.fit_to_stage,
                     state.zoom,
                 );
-                let disp_w = if disp_w.is_finite() {
-                    disp_w.max(1.0)
-                } else {
-                    1.0
-                };
-                let disp_h = if disp_h.is_finite() {
-                    disp_h.max(1.0)
-                } else {
-                    1.0
-                };
-                let left = ((stage_outer.x - disp_w) * 0.5 + state.pan.x).round();
-                let top = ((stage_outer.y - disp_h) * 0.5 + state.pan.y).round();
-                img_style.position_type = PositionType::Absolute;
-                img_style.width = px(disp_w);
-                img_style.height = px(disp_h);
-                img_style.left = px(left);
-                img_style.top = px(top);
+                apply_canvas_image_relative_layout(&mut img_style, disp_w, disp_h, state.pan);
                 state.live_auto_fitted = true;
             }
         }
@@ -3659,14 +3696,15 @@ fn animate_character_canvas_transform(
     time: Res<Time>,
     view_mode: Res<AppViewMode>,
     workspace_tab: Res<WorkbenchWorkspaceTab>,
-    multi_window: Res<MultiWindowManager>,
+    panel_win: PanelWindowQuery,
     mut state: ResMut<CharacterPreviewState>,
     q_stage_computed: Query<&ComputedNode, With<CharStageViewport>>,
     mut q_img: Query<&mut Node, With<CharCanvasImage>>,
     mut q_zoom_lbl: Query<&mut Text, With<CharZoomLabel>>,
     mut redraw: MessageWriter<RequestRedraw>,
 ) {
-    let chars_active = is_characters_preview_active(&view_mode, &workspace_tab, &multi_window);
+    let chars_active =
+        is_characters_preview_active(&view_mode, &workspace_tab, &panel_win.multi);
     if !chars_active {
         return;
     }
@@ -3694,7 +3732,7 @@ fn animate_character_canvas_transform(
     }
     state.canvas_transform_dirty = false;
 
-    let (stage_outer, stage_size) = measure_stage_viewport(&q_stage_computed);
+    let (_, stage_size) = measure_stage_viewport(&q_stage_computed, &panel_win);
 
     if let Ok(mut img_style) = q_img.single_mut()
         && state.canvas_has_image
@@ -3707,15 +3745,7 @@ fn animate_character_canvas_transform(
             state.fit_to_stage,
             state.zoom,
         );
-        let disp_w = if disp_w.is_finite() { disp_w.max(1.0) } else { 1.0 };
-        let disp_h = if disp_h.is_finite() { disp_h.max(1.0) } else { 1.0 };
-        let left = (stage_outer.x - disp_w) * 0.5 + state.pan.x;
-        let top = (stage_outer.y - disp_h) * 0.5 + state.pan.y;
-        img_style.position_type = PositionType::Absolute;
-        img_style.width = px(disp_w);
-        img_style.height = px(disp_h);
-        img_style.left = px(left);
-        img_style.top = px(top);
+        apply_canvas_image_relative_layout(&mut img_style, disp_w, disp_h, state.pan);
     }
 
     if let Ok(mut zoom_txt) = q_zoom_lbl.single_mut() {
@@ -5957,5 +5987,439 @@ bg("bg/room").show()
         }
         assert!((zoom - target_zoom).abs() < 1e-3);
         assert!((pan - target_pan).length() < 0.25);
+    }
+
+    #[test]
+    fn frame_zero_relative_layout_and_window_fallback_when_stage_is_unmeasured() {
+        use bevy::{
+            app::{HierarchyPropagatePlugin, PropagateSet},
+            camera::{ComputedCameraValues, RenderTargetInfo},
+            text::{FontCx, RemSize},
+            ui::{
+                ComputedUiRenderTargetInfo, ComputedUiTargetCamera, UiScale, ui_layout_system,
+                ui_surface::UiSurface, update::propagate_ui_target_cameras,
+            },
+            window::PrimaryWindow,
+        };
+
+        // 1. Verify window-derived fallback stage geometry when `CharStageViewport`
+        // `ComputedNode` is `(0, 0)` on Frame 0 of switching into the Characters workspace tab.
+        let (docked_outer, docked_inner) = resolve_stage_viewport_dimensions(
+            Some(Vec2::ZERO),
+            Some(Vec2::new(1760.0, 980.0)),
+            false,
+        );
+        assert_eq!(docked_outer, Vec2::new(1064.0, 868.0));
+        assert_eq!(docked_inner, Vec2::new(1036.0, 840.0));
+
+        let (detached_outer, detached_inner) = resolve_stage_viewport_dimensions(
+            None,
+            Some(Vec2::new(1360.0, 840.0)),
+            true,
+        );
+        assert_eq!(detached_outer, Vec2::new(664.0, 754.0));
+        assert_eq!(detached_inner, Vec2::new(636.0, 726.0));
+
+        let (clamped_outer, clamped_inner) = resolve_stage_viewport_dimensions(
+            Some(Vec2::ZERO),
+            Some(Vec2::new(800.0, 240.0)),
+            false,
+        );
+        assert_eq!(clamped_outer, Vec2::new(298.0, 188.0));
+        assert_eq!(clamped_inner, Vec2::new(270.0, 160.0));
+
+        let (measured_outer, measured_inner) = resolve_stage_viewport_dimensions(
+            Some(Vec2::new(920.0, 700.0)),
+            Some(Vec2::new(1760.0, 980.0)),
+            false,
+        );
+        assert_eq!(measured_outer, Vec2::new(920.0, 700.0));
+        assert_eq!(measured_inner, Vec2::new(892.0, 672.0));
+
+        // 2. Build a real Bevy UI + Taffy layout app starting on `WorkbenchWorkspaceTab::Story`
+        // (where `WorkbenchCharactersBody` is `Display::None` so `CharStageViewport`
+        // `ComputedNode::size()` is `(0, 0)`), then switch to `Characters` and verify Frame 0
+        // `PositionType::Relative` offsets (`left == pan.x`, `top == pan.y`), window-derived
+        // `disp_w × disp_h`, mutual exclusion of `CharCanvasImage` and `CharEmptyLabel`, and
+        // zoomed-in `disp_w > stage_outer.x` never expanding `CharStageViewport`.
+        let mut demo_project = EditorProject::load_embedded_demo();
+        let live_doc = CharacterDocument::new_with_kind("hero_live", ActorKind::Video);
+        demo_project
+            .psd_overlay
+            .insert_text("characters/hero_live.char.hson", &live_doc.to_hson());
+        let mut composer_state = CharacterComposerState::default();
+        composer_state.loaded_char_id = Some("hero_live".to_string());
+        composer_state.doc = Some(live_doc);
+
+        let mut app = App::new();
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+            HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+        ))
+        .init_asset::<Image>()
+        .init_resource::<Time>()
+        .init_resource::<UiSurface>()
+        .init_resource::<UiScale>()
+        .init_resource::<FontCx>()
+        .init_resource::<RemSize>()
+        .insert_resource(AppViewMode::Workbench)
+        .insert_resource(WorkbenchWorkspaceTab::Story)
+        .init_resource::<MultiWindowManager>()
+        .insert_resource(demo_project)
+        .insert_resource(composer_state)
+        .init_resource::<CharacterPreviewState>()
+        .init_resource::<CharacterPreviewTarget>()
+        .init_resource::<VideoCharacterPreviewOutput>()
+        .init_resource::<GltfCharacterPreviewOutput>()
+        .add_message::<RequestRedraw>()
+        .add_systems(
+            Update,
+            (
+                sync_characters_workspace_ui,
+                sync_character_preview_target,
+                sync_live_character_preview_canvas,
+                animate_character_canvas_transform,
+            )
+                .chain(),
+        )
+        .add_systems(
+            PostUpdate,
+            (
+                propagate_ui_target_cameras
+                    .before(PropagateSet::<ComputedUiTargetCamera>::default())
+                    .before(PropagateSet::<ComputedUiRenderTargetInfo>::default()),
+                ui_layout_system
+                    .after(PropagateSet::<ComputedUiTargetCamera>::default())
+                    .after(PropagateSet::<ComputedUiRenderTargetInfo>::default()),
+            ),
+        );
+
+        let mut primary_win = Window::default();
+        primary_win.resolution.set_physical_resolution(1760, 980);
+        primary_win.resolution.set_scale_factor(1.0);
+        app.world_mut().spawn((primary_win, PrimaryWindow));
+
+        let cam_ent = app
+            .world_mut()
+            .spawn((
+                Camera2d,
+                Camera {
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::new(1760, 980),
+                            scale_factor: 1.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ))
+            .id();
+
+        let dummy_img = make_bevy_ui_image(vec![255; 16], UVec2::new(2, 2));
+        let dummy_handle = app.world_mut().resource_mut::<Assets<Image>>().add(dummy_img);
+
+        // Mirror the exact Workbench -> Characters tab chrome hierarchy:
+        // top toolbar (40px) + Characters body (padding 6px -> 330px left, center w/ 1px border
+        // & 34px header + CharStageViewport w/ 14px padding, 340px right) + status bar (24px).
+        let workbench_root = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: px(1760),
+                    height: px(980),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Column,
+                    align_items: AlignItems::Stretch,
+                    ..default()
+                },
+                UiTargetCamera(cam_ent),
+            ))
+            .id();
+        let top_bar = app
+            .world_mut()
+            .spawn(Node {
+                width: percent(100),
+                height: px(40),
+                flex_shrink: 0.0,
+                ..default()
+            })
+            .id();
+        let chars_body = app
+            .world_mut()
+            .spawn(Node {
+                width: percent(100),
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_height: px(0),
+                display: Display::None,
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Stretch,
+                padding: UiRect::all(px(6)),
+                overflow: Overflow::clip(),
+                ..default()
+            })
+            .id();
+        let status_bar = app
+            .world_mut()
+            .spawn(Node {
+                width: percent(100),
+                height: px(24),
+                flex_shrink: 0.0,
+                ..default()
+            })
+            .id();
+        app.world_mut()
+            .entity_mut(workbench_root)
+            .add_children(&[top_bar, chars_body, status_bar]);
+
+        let ws_root = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: percent(100),
+                    height: percent(100),
+                    min_height: px(0),
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Stretch,
+                    column_gap: px(6),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                CharactersWorkspaceRoot,
+            ))
+            .id();
+        app.world_mut().entity_mut(chars_body).add_child(ws_root);
+
+        let left_pane = app
+            .world_mut()
+            .spawn(Node {
+                width: px(330),
+                flex_shrink: 0.0,
+                height: percent(100),
+                ..default()
+            })
+            .id();
+        let center_pane = app
+            .world_mut()
+            .spawn(Node {
+                flex_grow: 1.0,
+                flex_basis: px(0),
+                min_width: px(300),
+                height: percent(100),
+                min_height: px(0),
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Stretch,
+                border: UiRect::all(px(1)),
+                overflow: Overflow::clip(),
+                ..default()
+            })
+            .id();
+        let right_pane = app
+            .world_mut()
+            .spawn(Node {
+                width: px(340),
+                flex_shrink: 0.0,
+                height: percent(100),
+                ..default()
+            })
+            .id();
+        app.world_mut()
+            .entity_mut(ws_root)
+            .add_children(&[left_pane, center_pane, right_pane]);
+
+        let canvas_hdr = app
+            .world_mut()
+            .spawn(Node {
+                width: percent(100),
+                height: px(34),
+                flex_shrink: 0.0,
+                ..default()
+            })
+            .id();
+        let stage_ent = app
+            .world_mut()
+            .spawn((
+                Node {
+                    width: percent(100),
+                    flex_grow: 1.0,
+                    flex_basis: px(0),
+                    min_width: px(0),
+                    min_height: px(0),
+                    display: Display::Flex,
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    overflow: Overflow::clip(),
+                    padding: UiRect::all(px(14)),
+                    ..default()
+                },
+                CharStageViewport,
+            ))
+            .id();
+        app.world_mut()
+            .entity_mut(center_pane)
+            .add_children(&[canvas_hdr, stage_ent]);
+
+        let img_ent = app
+            .world_mut()
+            .spawn((
+                Node {
+                    position_type: PositionType::Relative,
+                    left: px(0),
+                    top: px(0),
+                    width: px(0),
+                    height: px(0),
+                    flex_shrink: 0.0,
+                    display: Display::None,
+                    ..default()
+                },
+                ImageNode::default(),
+                CharCanvasImage,
+            ))
+            .id();
+        let empty_ent = app
+            .world_mut()
+            .spawn((Node::default(), Text::new("Empty"), CharEmptyLabel))
+            .id();
+        app.world_mut()
+            .entity_mut(stage_ent)
+            .add_children(&[img_ent, empty_ent]);
+
+        // Run one frame on the Story tab: `chars_body` is `Display::None`, so `CharStageViewport`
+        // `ComputedNode::size()` is `(0, 0)`.
+        app.update();
+        assert_eq!(
+            app.world().get::<ComputedNode>(stage_ent).unwrap().size(),
+            Vec2::ZERO
+        );
+
+        // Configure a live 700×1400 character preview with pan = (24, -16) and switch to the
+        // Characters tab on Frame 0 (while `CharStageViewport` `ComputedNode` is still `(0, 0)`
+        // during `Update`, before `PostUpdate` runs Taffy layout).
+        let pan = Vec2::new(24.0, -16.0);
+        {
+            let proj_root = app.world().resource::<EditorProject>().root.clone();
+            let proj_rev = app.world().resource::<EditorProject>().revision;
+            let mut st = app.world_mut().resource_mut::<CharacterPreviewState>();
+            st.last_target_root = Some(proj_root.clone());
+            st.last_project_revision = proj_rev;
+            st.selected_character = Some("hero_live".into());
+            st.active_actor_kind = ActorKind::Video;
+            st.fit_to_stage = true;
+            st.zoom = 1.0;
+            st.target_zoom = 1.0;
+            st.pan = pan;
+            st.target_pan = pan;
+            st.ui_dirty = false;
+            st.render_dirty = false;
+
+            *app.world_mut().resource_mut::<CharacterPreviewTarget>() = CharacterPreviewTarget {
+                active: true,
+                project_root: proj_root,
+                character_id: Some("hero_live".into()),
+                kind: ActorKind::Video,
+                ..default()
+            };
+            *app.world_mut().resource_mut::<VideoCharacterPreviewOutput>() =
+                VideoCharacterPreviewOutput {
+                    handle: Some(dummy_handle.clone()),
+                    size: UVec2::new(700, 1400),
+                    source_size: UVec2::new(700, 1400),
+                    status: None,
+                    active_clip: None,
+                    playing: true,
+                };
+            app.world_mut()
+                .entity_mut(chars_body)
+                .get_mut::<Node>()
+                .unwrap()
+                .display = Display::Flex;
+            *app.world_mut().resource_mut::<WorkbenchWorkspaceTab>() =
+                WorkbenchWorkspaceTab::Characters;
+        }
+
+        // Frame 0: `Update` runs BEFORE Taffy measures `CharStageViewport`, then `PostUpdate`
+        // runs Taffy on the newly visible Characters tab.
+        app.update();
+
+        let img_node = app.world().get::<Node>(img_ent).unwrap();
+        let empty_node = app.world().get::<Node>(empty_ent).unwrap();
+        assert_eq!(img_node.display, Display::Flex);
+        assert_eq!(empty_node.display, Display::None);
+        assert_eq!(img_node.position_type, PositionType::Relative);
+        assert_eq!(img_node.flex_shrink, 0.0);
+        assert_eq!(img_node.left, px(pan.x));
+        assert_eq!(img_node.top, px(pan.y));
+        // Window-derived fallback stage inner size is 1036×840, fitting 700×1400 at 0.6x -> 420×840
+        // on Frame 0 (zero 1-frame scale pop vs Frame 1!).
+        match img_node.width {
+            Val::Px(w) => assert!((w - 420.0).abs() < 1e-3, "expected ~420px width, got {w}"),
+            other => panic!("expected Val::Px width, got {other:?}"),
+        }
+        match img_node.height {
+            Val::Px(h) => assert!((h - 840.0).abs() < 1e-3, "expected ~840px height, got {h}"),
+            other => panic!("expected Val::Px height, got {other:?}"),
+        }
+
+        let stage_computed = app.world().get::<ComputedNode>(stage_ent).unwrap();
+        assert_eq!(stage_computed.size(), Vec2::new(1064.0, 868.0));
+
+        let stage_center = app
+            .world()
+            .get::<UiGlobalTransform>(stage_ent)
+            .unwrap()
+            .to_scale_angle_translation()
+            .2;
+        let img_center_frame0 = app
+            .world()
+            .get::<UiGlobalTransform>(img_ent)
+            .unwrap()
+            .to_scale_angle_translation()
+            .2;
+        assert!(
+            (img_center_frame0 - (stage_center + pan)).length() < 0.5,
+            "Frame 0 image center {img_center_frame0:?} must equal stage center + pan {:?}",
+            stage_center + pan
+        );
+
+        // Frame 1: verify zero position jump and zero scale change from Frame 0 -> Frame 1.
+        app.update();
+        let img_center_frame1 = app
+            .world()
+            .get::<UiGlobalTransform>(img_ent)
+            .unwrap()
+            .to_scale_angle_translation()
+            .2;
+        assert!(
+            (img_center_frame1 - img_center_frame0).length() < 1e-3,
+            "image jumped between Frame 0 ({img_center_frame0:?}) and Frame 1 ({img_center_frame1:?})"
+        );
+
+        // 3. Zoom way in (`disp_w = 2520 > stage_outer.x = 1064`) and verify `CharStageViewport`
+        // NEVER expands beyond `1064 × 868` while `CharCanvasImage` keeps its full zoomed size.
+        {
+            let mut st = app.world_mut().resource_mut::<CharacterPreviewState>();
+            st.fit_to_stage = false;
+            st.zoom = 6.0;
+            st.target_zoom = 6.0;
+            st.canvas_transform_dirty = true;
+        }
+        app.update();
+
+        let stage_zoomed = app.world().get::<ComputedNode>(stage_ent).unwrap().size();
+        let img_zoomed = app.world().get::<ComputedNode>(img_ent).unwrap().size();
+        assert_eq!(
+            stage_zoomed,
+            Vec2::new(1064.0, 868.0),
+            "zoomed-in Relative CharCanvasImage must never expand CharStageViewport"
+        );
+        assert!(
+            (img_zoomed - Vec2::new(2520.0, 5040.0)).length() < 0.5,
+            "expected zoomed image size ~2520×5040, got {img_zoomed:?}"
+        );
     }
 }

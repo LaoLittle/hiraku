@@ -7,3 +7,6 @@ Cargo.lock
 
 # Trunk WebAssembly output
 hiraku_editor/dist/
+
+# Documentation site (ignored until docs are finalized)
+/docs/

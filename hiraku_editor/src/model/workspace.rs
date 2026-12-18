@@ -415,6 +415,7 @@ pub struct HubConfig {
     pub show_line_numbers: bool,
     pub show_call_wires: bool,
     pub expand_all_if_blocks: bool,
+    pub code_word_wrap: bool,
     pub projects: Vec<HubProjectEntry>,
 }
 
@@ -428,6 +429,7 @@ impl Default for HubConfig {
             show_line_numbers: true,
             show_call_wires: false,
             expand_all_if_blocks: false,
+            code_word_wrap: true,
             projects: Vec::new(),
         }
     }
@@ -1061,6 +1063,9 @@ fn parse_hub_config(text: &str) -> Option<HubConfig> {
     if let Some(HsonValue::Bool(b)) = map.get("expandAllIfBlocks") {
         cfg.expand_all_if_blocks = *b;
     }
+    if let Some(HsonValue::Bool(b)) = map.get("codeWordWrap") {
+        cfg.code_word_wrap = *b;
+    }
     if let Some(HsonValue::Array(arr)) = map.get("projects") {
         for item in arr {
             if let HsonValue::Map(pm) = item
@@ -1105,6 +1110,7 @@ fn format_hub_config(cfg: &HubConfig) -> String {
         "    expandAllIfBlocks: {},\n",
         cfg.expand_all_if_blocks
     ));
+    out.push_str(&format!("    codeWordWrap: {},\n", cfg.code_word_wrap));
     out.push_str("    projects: [\n");
     for p in &cfg.projects {
         out.push_str(&format!(

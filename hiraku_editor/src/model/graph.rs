@@ -1797,6 +1797,7 @@ fn extract_choice_option_stmt<'a>(stmt: &'a Stmt) -> Option<ChoiceCfgOption<'a>>
     };
     let mut cur = expr;
     let mut enable = None;
+    let mut outer_block: Option<&'a hiraku_script::ast::Block> = None;
     loop {
         if let ExprKind::Call {
             callee,
@@ -1805,6 +1806,9 @@ fn extract_choice_option_stmt<'a>(stmt: &'a Stmt) -> Option<ChoiceCfgOption<'a>>
             ..
         } = &cur.kind
         {
+            if outer_block.is_none() {
+                outer_block = trailing_block.as_ref();
+            }
             if let ExprKind::Member { object, name } = &callee.kind {
                 if name.as_str() == "enable"
                     && let Some(arg) = arguments.first()
@@ -1826,8 +1830,7 @@ fn extract_choice_option_stmt<'a>(stmt: &'a Stmt) -> Option<ChoiceCfgOption<'a>>
                         _ => None,
                     })
                     .unwrap_or_else(|| "Option".to_string());
-                let body: &'a [Stmt] = trailing_block
-                    .as_ref()
+                let body: &'a [Stmt] = outer_block
                     .map(|b| b.statements.as_slice())
                     .unwrap_or(&[]);
                 return Some(ChoiceCfgOption {

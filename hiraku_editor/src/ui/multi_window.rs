@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use bevy::{
-    camera::{RenderTarget, visibility::RenderLayers},
+    camera::{ComputedCameraValues, RenderTarget, RenderTargetInfo, visibility::RenderLayers},
     ecs::system::SystemParam,
     feathers::{
         constants::fonts,
@@ -286,6 +286,39 @@ pub fn on_dock_panel_clicked(
     }
 }
 
+/// System set executed during `Update` by detachable dialog plugins (`ProjectSettingsPanelPlugin`,
+/// `AboutWindowPlugin`, `FileDialogPlugin`) so `MultiWindowPlugin` spawns secondary OS windows
+/// and detaches newly opened dialogs on the exact same frame.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DialogOpenUpdateSet;
+
+/// Computes `Node::display` for a detachable dialog backdrop (`Preferences`, `About`,
+/// `FilePicker`).
+///
+/// On desktop (`not(wasm32)`) when `MultiWindowManager` is present and `--headless` is inactive,
+/// keeps the backdrop `Display::None` whenever `!multi.is_detached(panel)` so it never flashes
+/// inside the primary window before `detach_panel_now` moves it to the secondary OS window.
+pub fn dialog_backdrop_display(
+    open: bool,
+    panel: DetachablePanel,
+    multi: Option<&MultiWindowManager>,
+    headless: bool,
+) -> Display {
+    if !open {
+        return Display::None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if !headless
+        && let Some(multi) = multi
+        && !multi.is_detached(panel)
+    {
+        return Display::None;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (panel, multi, headless);
+    Display::Flex
+}
+
 pub struct MultiWindowPlugin;
 
 impl Plugin for MultiWindowPlugin {
@@ -306,7 +339,8 @@ impl Plugin for MultiWindowPlugin {
                 sync_detach_button_visuals,
                 sync_secondary_window_camera_dpi,
             )
-                .chain(),
+                .chain()
+                .after(DialogOpenUpdateSet),
         )
         .add_systems(
             PostUpdate,
@@ -327,16 +361,30 @@ fn spawn_secondary_window_shell(
     title: String,
     width: u32,
     height: u32,
+    primary_scale: f32,
     palette: &EditorPalette,
 ) -> (Entity, Entity, Entity, Entity, Option<Entity>) {
-    let win_entity = commands
-        .spawn(configure_editor_window(title.clone(), (width, height)))
-        .id();
+    let mut new_win = configure_editor_window(title.clone(), (width, height));
+    if primary_scale > 0.0 {
+        new_win
+            .resolution
+            .set_scale_factor_and_apply_to_physical_size(primary_scale);
+    }
+    let init_phys = new_win.resolution.physical_size();
+    let init_scale = new_win.resolution.scale_factor();
+    let win_entity = commands.spawn(new_win).id();
     let cam_entity = commands
         .spawn((
             Camera2d,
             Camera {
                 order: 10,
+                computed: ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: init_phys,
+                        scale_factor: init_scale,
+                    }),
+                    ..default()
+                },
                 ..default()
             },
             RenderTarget::Window(WindowRef::Entity(win_entity)),
@@ -529,6 +577,7 @@ fn spawn_secondary_window_shell(
 
 #[derive(SystemParam)]
 struct PanelRootQueries<'w, 's> {
+    primary_window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     editor_root: Query<'w, 's, Entity, With<EditorRootNode>>,
     workbench_root: Query<'w, 's, Entity, With<WorkbenchRootNode>>,
     vp_slot: Query<'w, 's, Entity, With<CenterTopViewportSlot>>,
@@ -557,6 +606,14 @@ struct PanelRootQueries<'w, 's> {
 }
 
 impl<'w, 's> PanelRootQueries<'w, 's> {
+    fn primary_scale_factor(&self) -> f32 {
+        self.primary_window
+            .single()
+            .ok()
+            .map(|win| win.resolution.scale_factor())
+            .unwrap_or(0.0)
+    }
+
     fn panel_root(&self, panel: DetachablePanel) -> Option<Entity> {
         match panel {
             DetachablePanel::GameViewport => self.vp_root.single().ok(),
@@ -617,8 +674,9 @@ fn detach_panel_now(
 
     let (w, h) = panel.default_window_size();
     let title = title_override.unwrap_or_else(|| panel.default_window_title().to_string());
+    let primary_scale = roots.primary_scale_factor();
     let (win_entity, cam_entity, shell_root, content_slot, header_slot) =
-        spawn_secondary_window_shell(commands, panel, title, w, h, palette);
+        spawn_secondary_window_shell(commands, panel, title, w, h, primary_scale, palette);
 
     commands
         .entity(panel_root)
@@ -1013,7 +1071,7 @@ fn sync_file_picker_os_window(
     mut q_bg: Query<&mut BackgroundColor>,
     mut q_cursors: Query<&mut EntityCursor>,
     q_win_entities: Query<Entity, With<Window>>,
-    mut q_win_titles: Query<&mut Window>,
+    mut q_win_titles: Query<&mut Window, Without<PrimaryWindow>>,
     mut q_bar_titles: Query<(&SecondaryWindowTitleLabel, &mut Text)>,
     mut layout: ResMut<EditorLayoutState>,
     mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
@@ -1084,7 +1142,7 @@ fn sync_preferences_and_about_os_windows(
     mut q_bg: Query<&mut BackgroundColor>,
     mut q_cursors: Query<&mut EntityCursor>,
     q_win_entities: Query<Entity, With<Window>>,
-    mut q_win_titles: Query<&mut Window>,
+    mut q_win_titles: Query<&mut Window, Without<PrimaryWindow>>,
     mut q_bar_titles: Query<(&SecondaryWindowTitleLabel, &mut Text)>,
     mut layout: ResMut<EditorLayoutState>,
     mut workspace_tab: ResMut<WorkbenchWorkspaceTab>,
@@ -1352,7 +1410,7 @@ fn sync_secondary_window_camera_dpi(
 }
 
 /// Guards against stale `1.0x`-rasterized `Text` or `EditableText` glyphs inside a HiDPI
-/// secondary OS window (e.g. `2.0x` macOS Retina) by forcing re-measurement whenever a node's
+/// secondary OS window (e.g. `2.0x` HiDPI display) by forcing re-measurement whenever a node's
 /// `TextLayoutInfo.scale_factor` lags its `ComputedUiRenderTargetInfo.scale_factor()`.
 #[allow(clippy::type_complexity)]
 fn sync_secondary_window_text_scale(
@@ -1793,5 +1851,218 @@ mod tests {
             app.world().get::<BackgroundColor>(pref).map(|b| b.0),
             Some(bright.panel_bg)
         );
+    }
+
+    #[test]
+    fn opening_dialogs_with_project_open_detaches_same_frame_and_inherits_primary_hidpi_without_flash() {
+        use crate::model::project::OpenProjectSettingsRequest;
+        use crate::ui::about_window::{AboutWindowPlugin, OpenAboutWindowRequest};
+        use crate::ui::file_dialog::{
+            FileDialogMode, FileDialogPlugin, FileDialogPurpose, OpenFileDialogRequest,
+        };
+        use crate::ui::project_settings_panel::{
+            ProjectSettingsPanelPlugin, project_settings_overlay_scene,
+        };
+
+        #[derive(Resource, Default)]
+        struct MidFrameBackdropSpy {
+            checked: bool,
+            pref_in_editor_root_while_flex: bool,
+            about_in_editor_root_while_flex: bool,
+            file_in_editor_root_while_flex: bool,
+        }
+
+        fn inspect_mid_frame_backdrops(
+            mut spy: ResMut<MidFrameBackdropSpy>,
+            q_root: Query<Entity, With<EditorRootNode>>,
+            q_pref: Query<(&Node, &ChildOf), With<ProjectSettingsBackdrop>>,
+            q_about: Query<(&Node, &ChildOf), With<AboutBackdrop>>,
+            q_file: Query<(&Node, &ChildOf), With<FileDialogBackdrop>>,
+        ) {
+            let Ok(editor_root) = q_root.single() else {
+                return;
+            };
+            spy.checked = true;
+            if let Ok((node, parent)) = q_pref.single()
+                && parent.parent() == editor_root
+                && node.display != Display::None
+            {
+                spy.pref_in_editor_root_while_flex = true;
+            }
+            if let Ok((node, parent)) = q_about.single()
+                && parent.parent() == editor_root
+                && node.display != Display::None
+            {
+                spy.about_in_editor_root_while_flex = true;
+            }
+            if let Ok((node, parent)) = q_file.single()
+                && parent.parent() == editor_root
+                && node.display != Display::None
+            {
+                spy.file_in_editor_root_while_flex = true;
+            }
+        }
+
+        // Fallback checks for headless mode and standalone unit tests without MultiWindowManager.
+        let mgr = MultiWindowManager::default();
+        assert_eq!(
+            dialog_backdrop_display(true, DetachablePanel::Preferences, None, false),
+            Display::Flex
+        );
+        assert_eq!(
+            dialog_backdrop_display(true, DetachablePanel::Preferences, Some(&mgr), true),
+            Display::Flex
+        );
+        assert_eq!(
+            dialog_backdrop_display(true, DetachablePanel::Preferences, Some(&mgr), false),
+            Display::None
+        );
+
+        let mut app = App::new();
+        // Register MultiWindowPlugin BEFORE ProjectSettingsPanelPlugin (matching lib.rs order).
+        app.add_plugins((
+            TaskPoolPlugin::default(),
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ))
+        .init_asset::<Font>()
+        .insert_resource(AppViewMode::Workbench)
+        .insert_resource(EditorProject::load_embedded_demo())
+        .init_resource::<EditorLayoutState>()
+        .init_resource::<WorkbenchWorkspaceTab>()
+        .init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<bevy::input_focus::InputFocus>()
+        .init_resource::<bevy::picking::hover::HoverMap>()
+        .init_resource::<MidFrameBackdropSpy>()
+        .add_message::<bevy::input::mouse::MouseWheel>()
+        .add_message::<WindowCloseRequested>()
+        .add_message::<WindowClosed>()
+        .add_message::<WindowCreated>()
+        .add_message::<WindowScaleFactorChanged>()
+        .add_message::<RequestRedraw>()
+        .add_plugins((
+            AboutWindowPlugin,
+            FileDialogPlugin,
+            MultiWindowPlugin,
+            ProjectSettingsPanelPlugin,
+        ))
+        .add_systems(
+            Update,
+            inspect_mid_frame_backdrops
+                .after(DialogOpenUpdateSet)
+                .before(handle_secondary_window_close_events),
+        );
+
+        // Spawn a 2.0x HiDPI PrimaryWindow.
+        let mut primary_win = configure_editor_window("Hiraku Editor".into(), (1540, 920));
+        primary_win
+            .resolution
+            .set_scale_factor_and_apply_to_physical_size(2.0);
+        app.world_mut().spawn((primary_win, PrimaryWindow));
+
+        // Mount EditorRootNode and the three detachable dialog scenes inside the primary window.
+        let editor_root = app.world_mut().spawn((Node::default(), EditorRootNode)).id();
+        let pref_backdrop = app
+            .world_mut()
+            .spawn_scene(project_settings_overlay_scene())
+            .expect("spawn project settings overlay scene")
+            .insert(ChildOf(editor_root))
+            .id();
+        let about_backdrop = app
+            .world_mut()
+            .spawn_scene(crate::ui::about_window::about_window_overlay_scene())
+            .expect("spawn about overlay scene")
+            .insert(ChildOf(editor_root))
+            .id();
+        let file_backdrop = app
+            .world_mut()
+            .spawn_scene(crate::ui::file_dialog::file_dialog_overlay_scene())
+            .expect("spawn file dialog overlay scene")
+            .insert(ChildOf(editor_root))
+            .id();
+
+        // Request opening Project Settings, About, and File Picker on the same frame.
+        app.world_mut().write_message(OpenProjectSettingsRequest);
+        app.world_mut().write_message(OpenAboutWindowRequest);
+        app.world_mut().write_message(OpenFileDialogRequest {
+            title: "Select Icon".into(),
+            mode: FileDialogMode::OpenFile,
+            initial_dir: None,
+            filters: Vec::new(),
+            purpose: FileDialogPurpose::AssetImportIcon,
+        });
+
+        // Single frame update: dialogs must rebuild, stay hidden while under EditorRootNode,
+        // detach into secondary OS windows, and inherit 2.0x HiDPI resolution on Frame 0!
+        app.update();
+
+        let spy = app.world().resource::<MidFrameBackdropSpy>();
+        assert!(spy.checked);
+        assert!(
+            !spy.pref_in_editor_root_while_flex,
+            "Project Settings backdrop must never become Display::Flex while attached to EditorRootNode"
+        );
+        assert!(
+            !spy.about_in_editor_root_while_flex,
+            "About backdrop must never become Display::Flex while attached to EditorRootNode"
+        );
+        assert!(
+            !spy.file_in_editor_root_while_flex,
+            "File Dialog backdrop must never become Display::Flex while attached to EditorRootNode"
+        );
+
+        for (panel, backdrop_ent, expected_logical) in [
+            (DetachablePanel::Preferences, pref_backdrop, (920u32, 660u32)),
+            (DetachablePanel::About, about_backdrop, (660u32, 520u32)),
+            (DetachablePanel::FilePicker, file_backdrop, (880u32, 580u32)),
+        ] {
+            let info = *app
+                .world()
+                .resource::<MultiWindowManager>()
+                .detached
+                .get(&panel)
+                .unwrap_or_else(|| panic!("{panel:?} must detach on the opening frame"));
+
+            // Reparented out of EditorRootNode and now visible inside secondary window shell.
+            assert_ne!(
+                app.world().get::<ChildOf>(backdrop_ent).map(|c| c.parent()),
+                Some(editor_root),
+                "{panel:?} must be reparented out of EditorRootNode on Frame 0"
+            );
+            assert_eq!(
+                app.world().get::<Node>(backdrop_ent).map(|n| n.display),
+                Some(Display::Flex),
+                "{panel:?} must be Display::Flex inside secondary window shell on Frame 0"
+            );
+
+            // Secondary Window inherits PrimaryWindow's 2.0x scale factor and 2x physical size immediately.
+            let expected_phys = UVec2::new(expected_logical.0 * 2, expected_logical.1 * 2);
+            let sec_win = app
+                .world()
+                .get::<Window>(info.window)
+                .expect("secondary Window must exist");
+            assert!(
+                (sec_win.resolution.scale_factor() - 2.0).abs() < 1e-4,
+                "{panel:?} secondary Window must inherit 2.0x PrimaryWindow scale_factor on Frame 0"
+            );
+            assert_eq!(
+                sec_win.resolution.physical_size(),
+                expected_phys,
+                "{panel:?} secondary Window must apply 2.0x scale_factor to physical_size on Frame 0"
+            );
+            assert!(
+                (sec_win.width() - expected_logical.0 as f32).abs() < 1e-3
+                    && (sec_win.height() - expected_logical.1 as f32).abs() < 1e-3,
+                "{panel:?} secondary Window logical size must match default_window_size"
+            );
+
+            // Secondary UI Camera target_info is pre-seeded to 2.0x and 2x physical size on Frame 0.
+            let sec_cam = app
+                .world()
+                .get::<Camera>(info.camera)
+                .expect("secondary Camera must exist");
+            assert_eq!(sec_cam.target_scaling_factor(), Some(2.0));
+            assert_eq!(sec_cam.physical_viewport_size(), Some(expected_phys));
+        }
     }
 }

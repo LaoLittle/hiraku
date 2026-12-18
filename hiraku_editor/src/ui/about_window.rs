@@ -24,6 +24,9 @@ use crate::i18n::{LanguageState, LocalizedText, tr};
 use crate::icons::{self, Icon};
 use crate::layout::Tooltip;
 use crate::theme::colors;
+use crate::ui::multi_window::{
+    DetachablePanel, DialogOpenUpdateSet, MultiWindowManager, dialog_backdrop_display,
+};
 
 const LICENSE_MIT_TEXT: &str = include_str!("../../../LICENSE-MIT");
 const LICENSE_APACHE_TEXT: &str = include_str!("../../../LICENSE-APACHE");
@@ -84,7 +87,8 @@ impl Plugin for AboutWindowPlugin {
                     sync_about_window_ui,
                     handle_about_license_scroll,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(DialogOpenUpdateSet),
             );
     }
 }
@@ -392,6 +396,8 @@ fn handle_about_keyboard(
 }
 
 fn sync_about_window_ui(
+    multi: Option<Res<MultiWindowManager>>,
+    headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
     mut state: ResMut<AboutWindowState>,
     mut q_backdrop: Query<&mut Node, With<AboutBackdrop>>,
     mut q_ver: Query<&mut Text, With<AboutVersionLabel>>,
@@ -402,11 +408,12 @@ fn sync_about_window_ui(
     }
     state.dirty = false;
     if let Ok(mut node) = q_backdrop.single_mut() {
-        node.display = if state.open {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        node.display = dialog_backdrop_display(
+            state.open,
+            DetachablePanel::About,
+            multi.as_deref(),
+            headless.is_some(),
+        );
     }
     if let Ok(mut ver) = q_ver.single_mut() {
         ver.0 = format!("{} {}", tr("about.version_prefix"), env!("CARGO_PKG_VERSION"));

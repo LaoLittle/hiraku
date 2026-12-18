@@ -18,6 +18,9 @@ settings:
   theme_system: "跟随系统"
   editor_section: "编辑器"
   project_section: "项目"
+  code_editor: "代码编辑器"
+  word_wrap: "自动软换行"
+  word_wrap_desc: "将超出编辑器视口宽度的长行自动折行显示"
 
 new_project:
   title: "新建 Hiraku 项目"

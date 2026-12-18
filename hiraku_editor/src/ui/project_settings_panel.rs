@@ -49,6 +49,9 @@ use crate::theme::{EditorPalette, ThemeManager, colors};
 use crate::ui::file_dialog::{
     FileDialogFilter, FileDialogMode, FileDialogPurpose, OpenFileDialogRequest,
 };
+use crate::ui::multi_window::{
+    DetachablePanel, DialogOpenUpdateSet, MultiWindowManager, dialog_backdrop_display,
+};
 use crate::ui::start_screen::{
     AppViewMode, CanvasSizePreset, HubState, spawn_editor_settings_cards,
     validate_canvas_dimensions,
@@ -433,7 +436,8 @@ impl Plugin for ProjectSettingsPanelPlugin {
                     seed_project_settings_inputs,
                     handle_project_settings_scroll,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(DialogOpenUpdateSet),
             );
     }
 }
@@ -906,6 +910,8 @@ fn active_palette(theme: Option<&ThemeManager>) -> EditorPalette {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn rebuild_project_settings_ui(
+    multi: Option<Res<MultiWindowManager>>,
+    headless: Option<Res<crate::automation::HeadlessRenderTarget>>,
     view_mode: Res<AppViewMode>,
     project: Res<EditorProject>,
     hub: Option<Res<HubState>>,
@@ -949,11 +955,12 @@ fn rebuild_project_settings_ui(
     redraw.write(RequestRedraw);
 
     if let Ok(mut node) = q_backdrop.single_mut() {
-        node.display = if state.open {
-            Display::Flex
-        } else {
-            Display::None
-        };
+        node.display = dialog_backdrop_display(
+            state.open,
+            DetachablePanel::Preferences,
+            multi.as_deref(),
+            headless.is_some(),
+        );
     }
     if !state.open {
         return;

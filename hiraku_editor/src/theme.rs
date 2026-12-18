@@ -333,7 +333,7 @@ impl EditorPalette {
             syn_interpolation: Color::srgb(0.66, 0.40, 0.04),
             syn_number: Color::srgb(0.16, 0.50, 0.20),
             syn_duration: Color::srgb(0.58, 0.38, 0.06),
-            syn_boolean: Color::srgb(0.72, 0.26, 0.12),
+            syn_boolean: Color::srgb(0.76, 0.16, 0.48),
             syn_comment: Color::srgb(0.45, 0.50, 0.58),
             syn_operator: Color::srgb(0.24, 0.29, 0.38),
             syn_punctuation: Color::srgb(0.34, 0.39, 0.48),
@@ -981,7 +981,7 @@ pub mod colors {
     pub const SYN_INTERPOLATION: Color = Color::srgb(0.95, 0.78, 0.44);
     pub const SYN_NUMBER: Color = Color::srgb(0.72, 0.84, 0.60);
     pub const SYN_DURATION: Color = Color::srgb(0.84, 0.76, 0.48);
-    pub const SYN_BOOLEAN: Color = Color::srgb(0.86, 0.58, 0.44);
+    pub const SYN_BOOLEAN: Color = Color::srgb(0.92, 0.46, 0.68);
     pub const SYN_COMMENT: Color = Color::srgb(0.46, 0.50, 0.56);
     pub const SYN_OPERATOR: Color = Color::srgb(0.74, 0.78, 0.84);
     pub const SYN_PUNCTUATION: Color = Color::srgb(0.62, 0.66, 0.72);

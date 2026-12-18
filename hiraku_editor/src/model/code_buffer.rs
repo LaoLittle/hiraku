@@ -166,6 +166,28 @@ impl CodeBuffer {
         &self.text[r]
     }
 
+    /// Maximum visual column width across all lines in the buffer (fast O(1)-per-line ASCII path).
+    pub fn max_line_visual_width(&self) -> f32 {
+        let bytes = self.text.as_bytes();
+        let mut max_w = 0.0f32;
+        for line in 0..self.line_count() {
+            let r = self.line_range(line);
+            if r.start >= r.end {
+                continue;
+            }
+            let slice = &self.text[r.clone()];
+            let w = if slice.is_ascii() && !bytes[r].contains(&b'\t') {
+                slice.len() as f32
+            } else {
+                visual_width_of(slice)
+            };
+            if w > max_w {
+                max_w = w;
+            }
+        }
+        max_w
+    }
+
     /// Converts a UTF-8 byte offset to `(0-based line, 0-based char column)`.
     pub fn offset_to_line_col(&self, offset: usize) -> (usize, usize) {
         let clamped = clamp_to_char_boundary(&self.text, offset);
