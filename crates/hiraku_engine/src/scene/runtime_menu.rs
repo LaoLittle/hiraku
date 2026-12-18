@@ -708,7 +708,18 @@ fn finish_load(ctx: &mut RuntimeMenuContext, mut save: crate::state::SaveGameDat
     );
     ctx.dialogue_history.restore(save.dialogue_history);
     ctx.dialogue_history.restore_records(save.history_records);
-    ctx.dialogue_history.seek.restore(save.seek_points, save.seek_cursor);
+    let localization = ctx.models.localization.clone();
+    ctx.dialogue_history.localization = localization.clone();
+    let previous = ctx
+        .dialogue_history
+        .rerender(&localization)
+        .map(|(previous, _)| previous);
+    ctx.dialogue_history.sync_dialogue_page(
+        &mut save.scene,
+        previous.as_deref(),
+        save.seek_cursor.history_end,
+    );
+    ctx.dialogue_history.restore_seek(save.seek_points, save.seek_cursor);
     clear_overlay_ui(&mut ctx.commands, &mut ctx.overlay_state);
     clear_screen_ui(&mut ctx.commands, &mut ctx.screen_state);
     restore_frontend_scene(
@@ -1371,6 +1382,347 @@ mod tests {
         assert!(matches!(live.story_mut().unwrap().step().unwrap(),
             Some(crate::script::story::StoryRuntimeEvent::Effect(crate::script::capabilities::StoryEffect::Log(value)))
                 if value == "newly saved execution"));
+    }
+
+    #[test]
+    fn finish_load_rerenders_dialogue_and_history_into_current_language() {
+        use bevy::ecs::system::RunSystemOnce;
+        use hiraku_text::template::LocalizableText;
+
+        let (_dir, vfs) = crate::localization::tests::project(Some(
+            "id,original,zh-TW,zh-HK\n\
+             sp,爱丽丝,愛麗絲,愛麗絲兒\n\
+             line,你好,妳好,你好呀\n",
+        ));
+        let loc_hk = crate::localization::Localization::load(&vfs, Some("zh-HK"), None).unwrap();
+        let loc_cn = crate::localization::Localization::load(&vfs, Some("zh-CN"), None).unwrap();
+
+        let make_saved_tw = || crate::state::SaveGameData {
+            scene: SceneSnapshot::from(crate::state::SceneSnapshotData {
+                dialogue: Some(crate::state::DialogueSnapshot {
+                    speaker: "愛麗絲".into(),
+                    text: "妳好".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            dialogue_history: vec![crate::state::DialogueSnapshot {
+                speaker: "愛麗絲".into(),
+                text: "妳好".into(),
+                ..Default::default()
+            }],
+            history_records: vec![crate::state::HistoryRecord {
+                id: 1,
+                checkpoint: None,
+                text: vec![LocalizableText {
+                    key: Some("line".into()),
+                    source: "你好".into(),
+                    context: Default::default(),
+                }],
+                speaker: Some(LocalizableText {
+                    key: Some("sp".into()),
+                    source: "爱丽丝".into(),
+                    context: Default::default(),
+                }),
+            }],
+            ..Default::default()
+        };
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<hiraku_video::VideoAsset>()
+            .init_resource::<hiraku_video::VideoPlayer>()
+            .init_resource::<crate::scene::PendingMovieWaits>()
+            .init_resource::<TextureCatalog>()
+            .init_resource::<TermCatalog>()
+            .init_resource::<crate::scene::save_preview::SavePreview>()
+            .insert_resource(VfsResource(vfs.into()))
+            .init_resource::<SceneSharedState>()
+            .init_resource::<ScriptRuntimeState>()
+            .init_resource::<FrontendState>()
+            .init_resource::<UserSettings>()
+            .init_resource::<crate::ui::UiModels>()
+            .init_resource::<UiStyle>()
+            .init_resource::<DialogueHistoryState>()
+            .init_resource::<StageState>()
+            .init_resource::<PendingWaits>()
+            .init_resource::<PendingScriptCommands>()
+            .init_resource::<DialogueState>()
+            .init_resource::<SceneChoiceState>()
+            .init_resource::<ScreenUiState>()
+            .init_resource::<OverlayUiState>()
+            .init_resource::<AnimationState>()
+            .init_resource::<VoiceState>()
+            .init_resource::<PendingCharacterShows>()
+            .add_message::<crate::scene::screen_ui::UiEffectMessage>()
+            .add_message::<ScriptResponseMessage>()
+            .add_message::<PointerClick>()
+            .add_message::<crate::scene::widgets::UiCallbackRequest>();
+
+        // Save was made in zh-TW; load while active language is zh-HK.
+        app.world_mut()
+            .resource_mut::<crate::ui::UiModels>()
+            .set_localization(loc_hk);
+        let save_hk = make_saved_tw();
+        app.world_mut()
+            .run_system_once(move |mut ctx: RuntimeMenuContext| {
+                finish_load(&mut ctx, save_hk.clone());
+            })
+            .unwrap();
+        let dialogue = app
+            .world()
+            .resource::<SceneSharedState>()
+            .0
+            .dialogue
+            .as_ref()
+            .expect("restored dialogue");
+        assert_eq!((dialogue.speaker.as_str(), dialogue.text.as_str()), ("愛麗絲兒", "你好呀"));
+        let history = app.world().resource::<DialogueHistoryState>();
+        assert_eq!(history.localization.language(), "zh-HK");
+        assert_eq!(
+            (history.entries[0].speaker.as_str(), history.entries[0].text.as_str()),
+            ("愛麗絲兒", "你好呀"),
+        );
+
+        // Load the same zh-TW save while active language is original zh-CN.
+        app.world_mut()
+            .resource_mut::<crate::ui::UiModels>()
+            .set_localization(loc_cn);
+        let save_cn = make_saved_tw();
+        app.world_mut()
+            .run_system_once(move |mut ctx: RuntimeMenuContext| {
+                finish_load(&mut ctx, save_cn.clone());
+            })
+            .unwrap();
+        let dialogue = app
+            .world()
+            .resource::<SceneSharedState>()
+            .0
+            .dialogue
+            .as_ref()
+            .expect("restored dialogue");
+        assert_eq!((dialogue.speaker.as_str(), dialogue.text.as_str()), ("爱丽丝", "你好"));
+        let history = app.world().resource::<DialogueHistoryState>();
+        assert_eq!(history.localization.language(), "zh-CN");
+        assert_eq!(
+            (history.entries[0].speaker.as_str(), history.entries[0].text.as_str()),
+            ("爱丽丝", "你好"),
+        );
+    }
+
+    #[test]
+    fn rollback_and_seek_after_in_session_language_switch_rerender_dialogue_without_clobbering_cleared_or_unlogged() {
+        use bevy::ecs::system::RunSystemOnce;
+        use hiraku_text::template::LocalizableText;
+        use std::sync::Arc;
+
+        let (_dir, vfs) = crate::localization::tests::project(Some(
+            "id,original,zh-TW,zh-HK\n\
+             sp,爱丽丝,愛麗絲,愛麗絲兒\n\
+             l1,第一句,第一句（繁）,第一句（港）\n\
+             l2,第二句,第二句（繁）,第二句（港）\n",
+        ));
+        let loc_tw = crate::localization::Localization::load(&vfs, Some("zh-TW"), None).unwrap();
+        let loc_hk = crate::localization::Localization::load(&vfs, Some("zh-HK"), None).unwrap();
+
+        let record = |id: u64, key: &str, source: &str, checkpoint: Option<Arc<crate::state::SaveGameData>>| {
+            crate::state::HistoryRecord {
+                id,
+                checkpoint,
+                text: vec![LocalizableText {
+                    key: Some(key.into()),
+                    source: source.into(),
+                    context: Default::default(),
+                }],
+                speaker: Some(LocalizableText {
+                    key: Some("sp".into()),
+                    source: "爱丽丝".into(),
+                    context: Default::default(),
+                }),
+            }
+        };
+
+        // Checkpoints were captured while language was zh-TW:
+        // - line 1: single utterance (also a scene seek point)
+        // - line 2: sayLine-accumulated 2-line page (also a choice seek point behind a choice)
+        let cp1 = Arc::new(crate::state::SaveGameData {
+            seek_cursor: crate::state::SeekCursor {
+                count: 1,
+                scene: true,
+                history_end: 1,
+                ..Default::default()
+            },
+            scene: SceneSnapshot::from(crate::state::SceneSnapshotData {
+                dialogue: Some(crate::state::DialogueSnapshot {
+                    speaker: "愛麗絲".into(),
+                    text: "第一句（繁）".into(),
+                    ..Default::default()
+                }),
+                dialogue_page_lines: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let cp2 = Arc::new(crate::state::SaveGameData {
+            seek_cursor: crate::state::SeekCursor {
+                count: 2,
+                choice: true,
+                history_end: 2,
+                ..Default::default()
+            },
+            scene: SceneSnapshot::from(crate::state::SceneSnapshotData {
+                dialogue: Some(crate::state::DialogueSnapshot {
+                    speaker: "愛麗絲".into(),
+                    text: "第一句（繁）\n第二句（繁）".into(),
+                    ..Default::default()
+                }),
+                dialogue_page_lines: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let mut live_history = DialogueHistoryState::default();
+        live_history.localization = loc_tw;
+        live_history.entries = vec![
+            crate::state::DialogueSnapshot {
+                speaker: "愛麗絲".into(),
+                text: "第一句（繁）".into(),
+                ..Default::default()
+            },
+            crate::state::DialogueSnapshot {
+                speaker: "愛麗絲".into(),
+                text: "第二句（繁）".into(),
+                ..Default::default()
+            },
+        ];
+        live_history.records = vec![
+            record(1, "l1", "第一句", Some(cp1.clone())),
+            record(2, "l2", "第二句", Some(cp2.clone())),
+        ];
+        live_history.seek.restore(
+            vec![cp1.clone(), cp2.clone()],
+            crate::state::SeekCursor {
+                count: 2,
+                history_end: 2,
+                ..Default::default()
+            },
+        );
+        // Simulate an in-session language switch to zh-HK: entries rerender to zh-HK,
+        // while stored checkpoints (cp1, cp2) still hold zh-TW dialogue.
+        live_history.localization = loc_hk.clone();
+        live_history.rerender(&loc_hk);
+        assert_eq!(live_history.entries[0].text, "第一句（港）");
+        assert_eq!(live_history.entries[1].text, "第二句（港）");
+
+        let rollback_line1 = live_history.rollback_save(1).expect("rollback line 1");
+        let rollback_line2 = live_history.rollback_save(2).expect("rollback sayLine page");
+        let seek_scene = live_history
+            .previous_save(crate::state::SeekKind::Scene)
+            .expect("seek to scene point");
+        let seek_choice = live_history
+            .previous_save(crate::state::SeekKind::Choice)
+            .expect("seek to choice point");
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<hiraku_video::VideoAsset>()
+            .init_resource::<hiraku_video::VideoPlayer>()
+            .init_resource::<crate::scene::PendingMovieWaits>()
+            .init_resource::<TextureCatalog>()
+            .init_resource::<TermCatalog>()
+            .init_resource::<crate::scene::save_preview::SavePreview>()
+            .insert_resource(VfsResource(vfs.into()))
+            .init_resource::<SceneSharedState>()
+            .init_resource::<ScriptRuntimeState>()
+            .init_resource::<FrontendState>()
+            .init_resource::<UserSettings>()
+            .init_resource::<crate::ui::UiModels>()
+            .init_resource::<UiStyle>()
+            .init_resource::<DialogueHistoryState>()
+            .init_resource::<StageState>()
+            .init_resource::<PendingWaits>()
+            .init_resource::<PendingScriptCommands>()
+            .init_resource::<DialogueState>()
+            .init_resource::<SceneChoiceState>()
+            .init_resource::<ScreenUiState>()
+            .init_resource::<OverlayUiState>()
+            .init_resource::<AnimationState>()
+            .init_resource::<VoiceState>()
+            .init_resource::<PendingCharacterShows>()
+            .add_message::<crate::scene::screen_ui::UiEffectMessage>()
+            .add_message::<ScriptResponseMessage>()
+            .add_message::<PointerClick>()
+            .add_message::<crate::scene::widgets::UiCallbackRequest>();
+        app.world_mut()
+            .resource_mut::<crate::ui::UiModels>()
+            .set_localization(loc_hk);
+
+        let load_and_read = |app: &mut App, save: crate::state::SaveGameData| -> (String, String) {
+            app.world_mut()
+                .run_system_once(move |mut ctx: RuntimeMenuContext| {
+                    finish_load(&mut ctx, save.clone());
+                })
+                .unwrap();
+            let d = app
+                .world()
+                .resource::<SceneSharedState>()
+                .0
+                .dialogue
+                .as_ref()
+                .expect("restored dialogue");
+            (d.speaker.clone(), d.text.clone())
+        };
+
+        assert_eq!(
+            load_and_read(&mut app, rollback_line1),
+            ("愛麗絲兒".into(), "第一句（港）".into()),
+            "rollback after in-session language switch must show active language",
+        );
+        assert_eq!(
+            load_and_read(&mut app, rollback_line2),
+            ("愛麗絲兒".into(), "第一句（港）\n第二句（港）".into()),
+            "sayLine rollback after in-session language switch must rerender all page lines",
+        );
+        assert_eq!(
+            load_and_read(&mut app, seek_scene),
+            ("愛麗絲兒".into(), "第一句（港）".into()),
+            "scene seek after in-session language switch must show active language",
+        );
+        assert_eq!(
+            load_and_read(&mut app, seek_choice),
+            ("愛麗絲兒".into(), "第一句（港）\n第二句（港）".into()),
+            "choice seek after in-session language switch must show active language",
+        );
+
+        // Cleared printer and unlogged dialogue lines must not be clobbered by history.
+        let mut cleared = (*cp1).clone();
+        cleared.dialogue_history = live_history.entries[..1].to_vec();
+        cleared.history_records = live_history.records[..1].to_vec();
+        cleared.scene.dialogue = Some(crate::state::DialogueSnapshot::default());
+        cleared.scene.dialogue_page_lines = 0;
+        assert_eq!(
+            load_and_read(&mut app, cleared),
+            (String::new(), String::new()),
+            "cleared printer must remain empty",
+        );
+
+        let mut unlogged = (*cp1).clone();
+        unlogged.dialogue_history = live_history.entries[..1].to_vec();
+        unlogged.history_records = live_history.records[..1].to_vec();
+        unlogged.scene.dialogue = Some(crate::state::DialogueSnapshot {
+            speaker: "Narrator".into(),
+            text: "Unlogged caption".into(),
+            ..Default::default()
+        });
+        unlogged.scene.dialogue_page_lines = 0;
+        assert_eq!(
+            load_and_read(&mut app, unlogged),
+            ("Narrator".into(), "Unlogged caption".into()),
+            "unlogged dialogue must not be overwritten with a prior history entry",
+        );
     }
 }
 

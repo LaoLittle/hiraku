@@ -272,10 +272,17 @@ pub struct SceneSnapshotData {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "crate::scene::story_loops::deserialize")]
     pub(crate) story_loops: BTreeMap<String, crate::scene::story_loops::LoopSnapshot>,
     pub dialogue: Option<DialogueSnapshot>,
+    /// Number of logged utterances concatenated in `dialogue.text` (0 when cleared, unlogged, or legacy).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub(crate) dialogue_page_lines: u32,
     #[serde(default)]
     pub text_effect: TextEffectSnapshot,
     #[serde(default)]
     pub camera: CameraSnapshot,
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// An immutable checkpoint revision, detached on the first subsequent scene write.

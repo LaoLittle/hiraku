@@ -609,33 +609,44 @@ pub(crate) fn drive_story_runtime(
                         d.apply_input_mode(&shared_state.0.input_mode);
                     }
                     runtime.synchronize_input_mode(&shared_state.0.input_mode);
-                    let choice_model = StoredValue::Map(BTreeMap::from([
-                        (
-                            "parameters".into(),
-                            StoredValue::Map(
-                                parameters
-                                    .into_iter()
-                                    .enumerate()
-                                    .filter_map(|(index, value)| {
-                                        value.map(|value| (index.to_string(), value))
-                                    })
-                                    .collect(),
-                            ),
-                        ),
-                        (
-                            "enabled".into(),
-                            StoredValue::Array(
-                                enabled.into_iter().map(StoredValue::Bool).collect(),
-                            ),
-                        ),
-                        ("prompt".into(), StoredValue::String(history.present(&prompt))),
-                        (
-                            "options".into(),
-                            StoredValue::Array(
-                                options.iter().map(|label| StoredValue::String(history.present(label))).collect(),
-                            ),
-                        ),
-                    ]));
+                    let choice_model = runtime
+                        .story()
+                        .and_then(|story| story.active_choice_model(&models.localization))
+                        .unwrap_or_else(|| {
+                            StoredValue::Map(BTreeMap::from([
+                                (
+                                    "parameters".into(),
+                                    StoredValue::Map(
+                                        parameters
+                                            .into_iter()
+                                            .enumerate()
+                                            .filter_map(|(index, value)| {
+                                                value.map(|value| (index.to_string(), value))
+                                            })
+                                            .collect(),
+                                    ),
+                                ),
+                                (
+                                    "enabled".into(),
+                                    StoredValue::Array(
+                                        enabled.into_iter().map(StoredValue::Bool).collect(),
+                                    ),
+                                ),
+                                (
+                                    "prompt".into(),
+                                    StoredValue::String(history.present(&prompt)),
+                                ),
+                                (
+                                    "options".into(),
+                                    StoredValue::Array(
+                                        options
+                                            .iter()
+                                            .map(|label| StoredValue::String(history.present(label)))
+                                            .collect(),
+                                    ),
+                                ),
+                            ]))
+                        });
                     match UiInput::capture(
                         &target, &runtime, &vfs, &user_settings,
                         &models,

@@ -436,6 +436,9 @@ impl UiComposition {
             })
         });
         services_changed
+            || (self.document.plan.native_calls.contains("choiceOptions")
+                && models.get("choice").is_some()
+                && models.get("choice") != self.values.story_value("choice"))
             || self.document.plan.structural_paths.iter().any(|path| {
                 // Invocation inputs can exist only in UiContext, not UiModels.
                 !self.document.owned_globals.iter().any(|root| {
@@ -1259,7 +1262,7 @@ pub(crate) fn stored_to_hks(value: &StoredValue) -> Value {
 fn ui_native_service(name: &str, capability: Option<&str>) -> Option<&'static str> {
     if name.starts_with("display.") || name == "inputDevice.touchAvailable" { return Some("preferences"); }
     if name == "fonts.fixedPitchFamilies" || name == "fonts.measureWidth" { return Some("fonts"); }
-    if name.starts_with("localization") { return Some("localization"); }
+    if name.starts_with("localization") || name == "choiceOptions" { return Some("localization"); }
     if name == "audio.currentMusic" { return Some("music"); }
     if name == "storage.peekSlot" { return Some("slotView"); }
     if name.starts_with("profile.") {

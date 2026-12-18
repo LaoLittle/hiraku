@@ -57,10 +57,11 @@ fn supersede(world: &mut World, request: Option<ScriptRequestId>) {
 }
 
 fn clear_hidden_dialogue(world: &mut World) {
-    if let Some(mut scene) = world.get_resource_mut::<crate::state::SceneSharedState>()
-        && let Some(dialogue) = &mut scene.0.dialogue
-    {
-        dialogue.clear();
+    if let Some(mut scene) = world.get_resource_mut::<crate::state::SceneSharedState>() {
+        if let Some(dialogue) = &mut scene.0.dialogue {
+            dialogue.clear();
+        }
+        scene.0.dialogue_page_lines = 0;
     }
     let spans = if let Some(mut dialogue_state) = world.get_resource_mut::<crate::scene::DialogueState>() {
         dialogue_state.reveal = None;

@@ -364,6 +364,10 @@ impl StoryRuntime {
         host.set_program(execution.linked_program().clone());
         host.validate_scopes(execution.scope_tokens())
             .map_err(StoryRuntimeError::InvalidSnapshot)?;
+        let prunable_entries = snapshot
+            .operations
+            .len()
+            .saturating_add(snapshot.completed_groups.len());
         let mut runtime = Self {
             event_count: snapshot.event_count,
             native_trace: Vec::new(),
@@ -395,6 +399,7 @@ impl StoryRuntime {
             prepared_ui_reply: None,
             navigation: snapshot.navigation,
             instruction_allowance: 0,
+            prunable_entries,
         };
         for instance in transient_instances
             .into_iter()
@@ -444,6 +449,7 @@ impl StoryRuntime {
         if reset_presentation {
             self.host.reset_presentation();
         }
+        self.prune_completed_state();
         cancellations
     }
 }

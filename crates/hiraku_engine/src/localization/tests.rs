@@ -538,3 +538,177 @@ story.goto(@system)
     crate::validate_story_project(&dir.0, "settings.hson", "startup.hks")
         .expect("system.locale must not conflict with a project system.hks module");
 }
+
+#[test]
+fn choice_save_and_load_preserves_translations_across_same_and_different_languages() {
+    use crate::script::story::{StoryRuntime, StoryRuntimeEvent, compile_story_bytecode};
+    use crate::state::{SaveGameData, StoredValue};
+
+    let auto_take_id = hiraku_script::hir::auto_text_id("带走#env.item");
+    let csv = format!(
+        "id,original,zh-TW,zh-HK\n\
+         q,选哪一个，#env.item？,選哪一個，#env.item？,揀邊個，#env.item？\n\
+         yes_a,好,好的（甲）,好呀（甲）\n\
+         yes_b,好,好的（乙）,\n\
+         {auto_take_id},带走#env.item,帶走#env.item,攞走#env.item\n"
+    );
+    let (_dir, vfs) = project(Some(&csv));
+    let loc_tw = Localization::load(&vfs, Some("zh-TW"), None).unwrap();
+    let loc_hk = Localization::load(&vfs, Some("zh-HK"), None).unwrap();
+    let loc_orig = Localization::load(&vfs, Some("zh-CN"), None).unwrap();
+
+    let source = r##"
+var item = "钥匙"
+let dynamicLabel: String = "好"
+choice("#id[q]选哪一个，#env.item？") {
+    option("好#id[yes_a]") { log("a") }
+    option("好#id[yes_b]") { log("b") }
+    option("带走#env.item") { log("c") }
+    option(dynamicLabel) { log("d") }
+}
+item = "剑"
+"##;
+    let code = compile_story_bytecode("choice_save.hks", source).unwrap();
+    let mut runtime = StoryRuntime::new(code.clone()).unwrap();
+    let Some(StoryRuntimeEvent::Choice { prompt, options, .. }) = runtime.step().unwrap() else {
+        panic!("expected choice boundary");
+    };
+    let plain = |markup: &str| hiraku_text::parse(markup).unwrap().text;
+    assert_eq!(plain(&prompt), "选哪一个，钥匙？", "replay event keeps original prompt");
+    assert_eq!(
+        options.iter().map(|s| plain(s)).collect::<Vec<_>>(),
+        vec!["好", "好", "带走钥匙", "好"],
+        "replay event keeps original options",
+    );
+
+    let extract = |model: StoredValue| -> (String, Vec<String>) {
+        let StoredValue::Map(map) = model else { panic!("choice model map") };
+        let StoredValue::String(prompt) = &map["prompt"] else { panic!("prompt string") };
+        let StoredValue::Array(options) = &map["options"] else { panic!("options array") };
+        let labels = options
+            .iter()
+            .map(|value| match value {
+                StoredValue::String(text) => plain(text),
+                other => panic!("expected string option, got {other:?}"),
+            })
+            .collect();
+        (plain(prompt), labels)
+    };
+
+    // Live check: duplicate source labels with distinct #id[...] translate distinctly,
+    // and dynamic runtime String does not falsely match prior text records.
+    assert_eq!(
+        extract(runtime.active_choice_model(&loc_tw).expect("live choice model")),
+        (
+            "選哪一個，钥匙？".into(),
+            vec!["好的（甲）".into(), "好的（乙）".into(), "帶走钥匙".into(), "好".into()],
+        ),
+    );
+
+    // Round-trip through full SaveGameData protobuf + BHSON snapshot wire format.
+    let save = SaveGameData {
+        resume_script: "choice_save.hks".into(),
+        vm_snapshot: Some(runtime.snapshot().expect("snapshot at choice")),
+        ..Default::default()
+    };
+    let wire = crate::proto::SaveGameData::try_from(&save).expect("encode save");
+    let decoded = SaveGameData::try_from(wire).expect("decode save");
+    let mut restored = StoryRuntime::restore(code, decoded.vm_snapshot.expect("vm snapshot"))
+        .expect("restore choice runtime");
+
+    // Restored runtime has no transient text_records (mirrors cleared pending_sources on load).
+    assert!(restored.take_text_records().is_empty());
+    let Some(StoryRuntimeEvent::Choice {
+        prompt: restored_prompt,
+        options: restored_options,
+        ..
+    }) = restored.restored_boundary_event()
+    else {
+        panic!("expected restored choice boundary");
+    };
+    assert_eq!(plain(&restored_prompt), "选哪一个，钥匙？");
+    assert_eq!(
+        restored_options.iter().map(|s| plain(s)).collect::<Vec<_>>(),
+        vec!["好", "好", "带走钥匙", "好"],
+    );
+
+    // Same-language load (zh-TW), cross-language load with fallback (zh-HK -> zh-TW for yes_b),
+    // and original-language load (zh-CN) all render accurately from persisted LocalizableText.
+    assert_eq!(
+        extract(restored.active_choice_model(&loc_tw).expect("restored zh-TW model")),
+        (
+            "選哪一個，钥匙？".into(),
+            vec!["好的（甲）".into(), "好的（乙）".into(), "帶走钥匙".into(), "好".into()],
+        ),
+    );
+    assert_eq!(
+        extract(restored.active_choice_model(&loc_hk).expect("restored zh-HK model")),
+        (
+            "揀邊個，钥匙？".into(),
+            vec!["好呀（甲）".into(), "好的（乙）".into(), "攞走钥匙".into(), "好".into()],
+        ),
+    );
+    assert_eq!(
+        extract(restored.active_choice_model(&loc_orig).expect("restored zh-CN model")),
+        (
+            "选哪一个，钥匙？".into(),
+            vec!["好".into(), "好".into(), "带走钥匙".into(), "好".into()],
+        ),
+    );
+}
+
+#[test]
+fn legacy_v51_choice_snapshot_without_localizable_text_falls_back_to_original_labels() {
+    use crate::script::story::{
+        StoryRuntime, StoryRuntimeEvent, StoryRuntimeSnapshot, compile_story_bytecode,
+    };
+    use crate::state::StoredValue;
+    use hiraku_script::{bhson, hson::HsonValue};
+
+    let (_dir, vfs) = project(Some("id,original,zh-TW\nq,去哪？,去哪？呢\na,左边,左邊\n"));
+    let loc_tw = Localization::load(&vfs, Some("zh-TW"), None).unwrap();
+    let code = compile_story_bytecode(
+        "legacy_choice.hks",
+        "choice(\"#id[q]去哪？\") {\n    option(\"#id[a]左边\") { log(\"left\") }\n}\n",
+    )
+    .unwrap();
+    let mut runtime = StoryRuntime::new(code.clone()).unwrap();
+    assert!(matches!(runtime.step().unwrap(), Some(StoryRuntimeEvent::Choice { .. })));
+
+    let snapshot = runtime.snapshot().expect("snapshot");
+    let bytes = bhson::to_vec(&snapshot).expect("encode snapshot");
+    let mut value: HsonValue = bhson::from_slice(&bytes).expect("decode as HsonValue");
+    fn strip_choice_text_fields(value: &mut HsonValue) {
+        match value {
+            HsonValue::Map(map) => {
+                map.shift_remove("prompt_text");
+                map.shift_remove("text");
+                for entry in map.values_mut() {
+                    strip_choice_text_fields(entry);
+                }
+            }
+            HsonValue::Array(items) => {
+                for item in items {
+                    strip_choice_text_fields(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    strip_choice_text_fields(&mut value);
+    let legacy_bytes = bhson::to_vec(&value).expect("re-encode legacy v51 snapshot");
+    let legacy_snapshot: StoryRuntimeSnapshot =
+        bhson::from_slice(&legacy_bytes).expect("legacy v51 snapshot must deserialize");
+    let restored = StoryRuntime::restore(code, legacy_snapshot).expect("restore legacy snapshot");
+    let StoredValue::Map(model) = restored
+        .active_choice_model(&loc_tw)
+        .expect("legacy choice model")
+    else {
+        panic!("expected choice model map");
+    };
+    assert_eq!(model["prompt"], StoredValue::String("去哪？".into()));
+    assert_eq!(
+        model["options"],
+        StoredValue::Array(vec![StoredValue::String("左边".into())]),
+    );
+}

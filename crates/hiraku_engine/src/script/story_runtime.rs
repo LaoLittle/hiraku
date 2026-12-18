@@ -237,6 +237,8 @@ pub(super) struct DialogueVoiceCue {
     pub(super) suppressed: bool,
 }
 
+const PRUNE_THRESHOLD: usize = 64;
+
 pub(crate) struct StoryRuntime {
     event_count: u64,
     native_trace: Vec<(crate::script::replay::ReplayPoint, crate::state::StoredValue)>,
@@ -269,6 +271,8 @@ pub(crate) struct StoryRuntime {
     navigation: Option<PendingNavigation>,
     // Shared by every VM/plan in one host step; zero outside that call.
     instruction_allowance: u32,
+    // Completed/cancelled operation and group records accumulated since last sweep.
+    prunable_entries: usize,
 }
 
 struct PreparedUiReply {
@@ -295,6 +299,8 @@ struct PendingNavigation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct ChoiceOption {
     label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<hiraku_text::template::LocalizableText>,
     enabled: bool,
     parameters: Option<crate::state::StoredValue>,
     body: Value,
@@ -311,10 +317,14 @@ enum ChoiceBuildState {
     Collecting {
         builder_task: ExecutionId,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_text: Option<hiraku_text::template::LocalizableText>,
         options: Vec<ChoiceOption>,
     },
     AwaitingSelection {
         prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_text: Option<hiraku_text::template::LocalizableText>,
         options: Vec<ChoiceOption>,
     },
     RunningBranch {
@@ -397,11 +407,231 @@ impl StoryRuntimeSnapshot {
     pub(crate) fn admit_resources(&self) -> Result<(), hiraku_script::VmError> {
         self.execution.admit_resources()
     }
+
+    /// Reclaims unreachable completed operations, their host type metadata, and
+    /// finished task-group records directly on a snapshot (for example when
+    /// loading or re-encoding legacy saves). `host.next_operation` stays untouched.
+    pub(crate) fn prune_completed_state(&mut self) {
+        if self.operations.is_empty()
+            && self.completed_groups.is_empty()
+            && self.host.operation_kinds.is_empty()
+        {
+            return;
+        }
+        let (live_ops, live_tasks) = compute_live_ops_and_tasks(
+            &self.operations,
+            &self.effect_operations,
+            &self.plans,
+            &self.task_waiters,
+            &self.choices,
+            &self.deferred_task_completions,
+            None,
+            self.host.host_operation_roots(),
+            self.host.host_value_roots(),
+            |id| self.host.operation_kind(id),
+            |roots, handles, tasks| {
+                self.execution
+                    .collect_live_handles_and_tasks(roots, handles, tasks);
+            },
+            |roots, handles, tasks| {
+                self.execution
+                    .collect_value_handles_and_tasks(roots, handles, tasks);
+            },
+        );
+        self.operations.retain(|id, _| live_ops.contains(id));
+        self.host.retain_operations(&live_ops);
+        self.completed_groups.retain(|task| live_tasks.contains(task));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_live_ops_and_tasks<'a>(
+    operations: &'a BTreeMap<u64, OperationState>,
+    effect_operations: &BTreeMap<EffectInstanceId, u64>,
+    plans: &'a BTreeMap<ExecutionId, SessionPlan>,
+    task_waiters: &BTreeMap<ExecutionId, Vec<ExecutionId>>,
+    choices: &'a [ChoiceFrame],
+    deferred_task_completions: &'a BTreeMap<ExecutionId, Value>,
+    pending: Option<&'a VecDeque<(ExecutionId, StoryRuntimeEvent)>>,
+    host_op_roots: impl IntoIterator<Item = u64>,
+    host_val_roots: impl IntoIterator<Item = &'a Value>,
+    operation_kind: impl Fn(u64) -> Option<u32>,
+    collect_initial: impl FnOnce(
+        Vec<&'a Value>,
+        &mut std::collections::BTreeSet<(u64, u32)>,
+        &mut std::collections::BTreeSet<ExecutionId>,
+    ),
+    mut collect_extra: impl FnMut(
+        Vec<&'a Value>,
+        &mut std::collections::BTreeSet<(u64, u32)>,
+        &mut std::collections::BTreeSet<ExecutionId>,
+    ),
+) -> (
+    std::collections::BTreeSet<u64>,
+    std::collections::BTreeSet<ExecutionId>,
+) {
+    let mut live_ops = std::collections::BTreeSet::<u64>::new();
+    let mut live_tasks = std::collections::BTreeSet::<ExecutionId>::new();
+
+    for (&id, state) in operations {
+        if !state.effects.is_empty() || !state.waiters.is_empty() {
+            live_ops.insert(id);
+        }
+    }
+    live_ops.extend(effect_operations.values().copied());
+    live_ops.extend(host_op_roots);
+    for plan in plans.values() {
+        if let Some(op) = plan.waiting_on {
+            live_ops.insert(op);
+        }
+        for (_, _, dep) in &plan.batches {
+            if let Some(op) = dep {
+                live_ops.insert(*op);
+            }
+        }
+        if let Some(task) = plan.waiting_on_task {
+            live_tasks.insert(task);
+        }
+        live_tasks.extend(plan.child_tasks.iter().copied());
+    }
+    live_tasks.extend(task_waiters.keys().copied());
+    for frame in choices {
+        match &frame.state {
+            ChoiceBuildState::Collecting { builder_task, .. } => {
+                live_tasks.insert(*builder_task);
+            }
+            ChoiceBuildState::RunningBranch { task, .. } => {
+                live_tasks.insert(*task);
+            }
+            ChoiceBuildState::AwaitingSelection { .. } => {}
+        }
+    }
+
+    let mut host_values: Vec<&'a Value> = deferred_task_completions.values().collect();
+    host_values.extend(host_val_roots);
+    for frame in choices {
+        if let ChoiceBuildState::Collecting { options, .. }
+        | ChoiceBuildState::AwaitingSelection { options, .. } = &frame.state
+        {
+            host_values.extend(options.iter().map(|option| &option.body));
+        }
+    }
+    for plan in plans.values() {
+        if let Some(spawn) = &plan.pending_spawn {
+            host_values.push(&spawn.closure);
+        }
+    }
+    if let Some(pending) = pending {
+        for (_, event) in pending {
+            if let StoryRuntimeEvent::Completed(value) = event {
+                host_values.push(value);
+            }
+        }
+    }
+    for &op in &live_ops {
+        if let Some(state) = operations.get(&op)
+            && state.result != Value::Unit
+        {
+            host_values.push(&state.result);
+        }
+    }
+
+    let mut live_handles = std::collections::BTreeSet::<(u64, u32)>::new();
+    collect_initial(host_values, &mut live_handles, &mut live_tasks);
+
+    loop {
+        let mut newly_live = Vec::new();
+        for &(id, kind) in &live_handles {
+            if operations.contains_key(&id)
+                && operation_kind(id) == Some(kind)
+                && live_ops.insert(id)
+            {
+                newly_live.push(id);
+            }
+        }
+        if newly_live.is_empty() {
+            break;
+        }
+        let extra_values: Vec<&'a Value> = newly_live
+            .iter()
+            .filter_map(|id| operations.get(id))
+            .filter(|state| state.result != Value::Unit)
+            .map(|state| &state.result)
+            .collect();
+        if extra_values.is_empty() {
+            break;
+        }
+        collect_extra(extra_values, &mut live_handles, &mut live_tasks);
+    }
+
+    (live_ops, live_tasks)
 }
 
 impl StoryRuntime {
     pub(crate) fn take_text_records(&mut self) -> Vec<crate::script::text::RecordedText> {
         self.execution.take_text_records()
+    }
+
+    pub(crate) fn active_choice_model(
+        &self,
+        localization: &crate::localization::Localization,
+    ) -> Option<crate::state::StoredValue> {
+        let ChoiceBuildState::AwaitingSelection {
+            prompt,
+            prompt_text,
+            options,
+        } = &self.choices.last()?.state
+        else {
+            return None;
+        };
+        let render = |text: Option<&hiraku_text::template::LocalizableText>, fallback: &str| {
+            text.and_then(|record| crate::script::text::render_text(record, localization).ok())
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        Some(crate::state::StoredValue::Map(BTreeMap::from([
+            (
+                "parameters".into(),
+                crate::state::StoredValue::Map(
+                    options
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, option)| {
+                            option
+                                .parameters
+                                .clone()
+                                .map(|value| (index.to_string(), value))
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "enabled".into(),
+                crate::state::StoredValue::Array(
+                    options
+                        .iter()
+                        .map(|option| crate::state::StoredValue::Bool(option.enabled))
+                        .collect(),
+                ),
+            ),
+            (
+                "prompt".into(),
+                crate::state::StoredValue::String(render(prompt_text.as_ref(), prompt)),
+            ),
+            (
+                "options".into(),
+                crate::state::StoredValue::Array(
+                    options
+                        .iter()
+                        .map(|option| {
+                            crate::state::StoredValue::String(render(
+                                option.text.as_ref(),
+                                &option.label,
+                            ))
+                        })
+                        .collect(),
+                ),
+            ),
+        ])))
     }
 
 
@@ -560,6 +790,7 @@ impl StoryRuntime {
             prepared_ui_reply: None,
             navigation: None,
             instruction_allowance: 0,
+            prunable_entries: 0,
         })
     }
 
@@ -730,8 +961,57 @@ impl StoryRuntime {
         self.host.drain_submissions();
         self.host.cancel_scopes(None);
         self.host.reset_mounted_ui();
+        self.host.retain_operations(&std::collections::BTreeSet::new());
+        self.prunable_entries = 0;
         self.execution.cancel_pending_work();
         Ok(())
+    }
+
+    pub(super) fn maybe_prune_completed_state(&mut self) {
+        if self.prunable_entries >= PRUNE_THRESHOLD
+            || (self.prunable_entries > 0
+                && self.boundary.is_some()
+                && self.at_snapshot_boundary())
+        {
+            self.prune_completed_state();
+        }
+    }
+
+    /// Reclaims completed operations, their host type metadata, and finished
+    /// task-group records that are no longer referenced by any active effect,
+    /// plan, mounted UI, pending builder, or live VM value. `next_operation`
+    /// remains strictly monotonic so retired IDs are never reused.
+    pub(crate) fn prune_completed_state(&mut self) {
+        self.prunable_entries = 0;
+        if self.operations.is_empty()
+            && self.completed_groups.is_empty()
+            && self.host.context.operation_kinds.is_empty()
+        {
+            return;
+        }
+        let (live_ops, live_tasks) = compute_live_ops_and_tasks(
+            &self.operations,
+            &self.effect_operations,
+            &self.plans,
+            &self.task_waiters,
+            &self.choices,
+            &self.deferred_task_completions,
+            Some(&self.pending),
+            self.host.host_operation_roots(),
+            self.host.host_value_roots(),
+            |id| self.host.operation_kind(id),
+            |roots, handles, tasks| {
+                self.execution
+                    .collect_live_handles_and_tasks(roots, handles, tasks);
+            },
+            |roots, handles, tasks| {
+                self.execution
+                    .collect_value_handles_and_tasks(roots, handles, tasks);
+            },
+        );
+        self.operations.retain(|id, _| live_ops.contains(id));
+        self.host.retain_operations(&live_ops);
+        self.completed_groups.retain(|task| live_tasks.contains(task));
     }
 
 
@@ -870,6 +1150,7 @@ impl StoryRuntime {
                 for waiter in std::mem::take(&mut state.waiters) {
                     self.execution.resume(waiter, result.clone())?;
                 }
+                self.prunable_entries = self.prunable_entries.saturating_add(1);
             }
         }
         // Replacing or hiding an actor cancels any stale sequence targeting it,
@@ -897,6 +1178,7 @@ impl StoryRuntime {
             self.cancel_sequence_plan(task)?;
         }
         if effects_empty { self.finish_task_effects(task)?; }
+        self.maybe_prune_completed_state();
         Ok(())
     }
 
@@ -945,6 +1227,7 @@ impl StoryRuntime {
 
     fn complete_group(&mut self, task: ExecutionId, value: Value) -> Result<(), StoryRuntimeError> {
         self.completed_groups.insert(task);
+        self.prunable_entries = self.prunable_entries.saturating_add(1);
         if let Some(waiters) = self.task_waiters.remove(&task) {
             for waiter in waiters { self.execution.resume(waiter, value.clone())?; }
         }
@@ -998,6 +1281,7 @@ impl StoryRuntime {
             }
         }
         for waiter in waiters { self.execution.resume(waiter, result.clone())?; }
+        self.prunable_entries = self.prunable_entries.saturating_add(1);
         Ok(())
     }
 

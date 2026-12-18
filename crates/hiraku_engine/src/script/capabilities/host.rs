@@ -198,17 +198,18 @@ impl StoryNativeHost {
                 .ok_or(StoryHostError::InvalidArguments(
                     "choice requires a trailing closure",
                 ))?;
-            let prompt = call
+            let (prompt, prompt_is_template) = call
                 .arguments
                 .iter()
                 .find_map(|argument| match &argument.value {
-                    Value::String(prompt) => Some(prompt.clone()),
-                    Value::TextTemplate(prompt) => Some(prompt.source.clone()),
+                    Value::String(prompt) => Some((prompt.clone(), false)),
+                    Value::TextTemplate(prompt) => Some((prompt.source.clone(), true)),
                     _ => None,
                 })
                 .unwrap_or_default();
             return Ok(StoryCallOutcome::Control(StoryControl::BeginChoice {
                 prompt,
+                prompt_is_template,
                 closure,
             }));
         }
@@ -222,12 +223,12 @@ impl StoryNativeHost {
                     "option requires a ChoiceBuilder receiver",
                 ));
             };
-            let label = call
+            let (label, label_is_template) = call
                 .arguments
                 .first()
                 .and_then(|argument| match &argument.value {
-                    Value::String(label) => Some(label.clone()),
-                    Value::TextTemplate(label) => Some(label.source.clone()),
+                    Value::String(label) => Some((label.clone(), false)),
+                    Value::TextTemplate(label) => Some((label.source.clone(), true)),
                     _ => None,
                 })
                 .ok_or(StoryHostError::InvalidArguments(
@@ -243,6 +244,7 @@ impl StoryNativeHost {
             return Ok(StoryCallOutcome::Control(StoryControl::AddChoiceOption {
                 builder: *builder,
                 label,
+                label_is_template,
                 closure,
             }));
         }
@@ -424,6 +426,27 @@ impl StoryNativeHost {
         self.registry.name(builtin)
     }
 
+    pub(crate) fn operation_kind(&self, id: u64) -> Option<u32> {
+        recorded_operation_kind(&self.context.operation_kinds, id)
+    }
+
+    pub(crate) fn retain_operations(&mut self, live: &std::collections::BTreeSet<u64>) {
+        self.context
+            .operation_kinds
+            .retain(|(id, kind)| *kind == 0 || live.contains(id));
+    }
+
+    pub(crate) fn host_operation_roots(&self) -> impl Iterator<Item = u64> + '_ {
+        self.context
+            .ui_overlay
+            .referenced_operations()
+            .chain(self.context.movie.referenced_operations())
+    }
+
+    pub(crate) fn host_value_roots(&self) -> impl Iterator<Item = &Value> + '_ {
+        self.context.ui_overlay.pending_value_roots()
+    }
+
     pub(crate) fn discard_builders(&mut self) {
         self.context.scene_visuals.pending.clear();
         self.context.camera.pending.clear();
@@ -522,6 +545,21 @@ impl StoryNativeHostSnapshot {
 
     pub(crate) fn operation_kind(&self, id: u64) -> Option<u32> {
         recorded_operation_kind(&self.operation_kinds, id)
+    }
+
+    pub(crate) fn retain_operations(&mut self, live: &std::collections::BTreeSet<u64>) {
+        self.operation_kinds
+            .retain(|(id, kind)| *kind == 0 || live.contains(id));
+    }
+
+    pub(crate) fn host_operation_roots(&self) -> impl Iterator<Item = u64> + '_ {
+        self.ui_overlay
+            .referenced_operations()
+            .chain(self.movie.referenced_operations())
+    }
+
+    pub(crate) fn host_value_roots(&self) -> impl Iterator<Item = &Value> + '_ {
+        self.ui_overlay.pending_value_roots()
     }
 
     pub(crate) fn valid_operation_metadata(&self) -> bool {

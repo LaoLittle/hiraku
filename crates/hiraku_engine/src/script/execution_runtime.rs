@@ -432,6 +432,16 @@ impl ExecutionRuntime {
         std::mem::take(&mut self.text_records)
     }
 
+    pub(crate) fn last_text_record_for(
+        &self,
+        rendered: &str,
+    ) -> Option<hiraku_text::template::LocalizableText> {
+        self.text_records
+            .last()
+            .filter(|record| record.rendered == rendered)
+            .map(|record| record.text.clone())
+    }
+
     /// Drop a child continuation. External effects remain owned by the host.
     pub(crate) fn cancel_child(&mut self, execution: ExecutionId) -> bool {
         if execution.is_main() { return false; }
@@ -689,6 +699,136 @@ impl ExecutionRuntime {
         Ok(())
     }
 
+    /// Collects all native handle `(id, type_id)` pairs and task IDs reachable
+    /// from active VMs, session globals, the shared object heap, and host roots.
+    pub(crate) fn collect_live_handles_and_tasks<'a>(
+        &self,
+        host_roots: impl IntoIterator<Item = &'a Value>,
+        handles: &mut std::collections::BTreeSet<(u64, u32)>,
+        tasks: &mut std::collections::BTreeSet<ExecutionId>,
+    ) {
+        let mut initial = Vec::new();
+        for state in self.executions.values() {
+            initial.extend(state.vm.object_roots());
+            for (_, vm) in &state.callers {
+                initial.extend(vm.object_roots());
+            }
+            if let Some((_, _, _, vm)) = &state.initializer {
+                initial.extend(vm.object_roots());
+            }
+            if let Some((_, value)) = &state.scope_exit {
+                initial.push(value.clone());
+            }
+        }
+        initial.extend(self.globals.values());
+        initial.extend(host_roots.into_iter().cloned());
+        scan_value_graph(initial, &self.objects, handles, tasks);
+    }
+
+    pub(crate) fn collect_value_handles_and_tasks<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a Value>,
+        handles: &mut std::collections::BTreeSet<(u64, u32)>,
+        tasks: &mut std::collections::BTreeSet<ExecutionId>,
+    ) {
+        let initial: Vec<Value> = roots.into_iter().cloned().collect();
+        scan_value_graph(initial, &self.objects, handles, tasks);
+    }
+
+}
+
+impl ExecutionRuntimeSnapshot {
+    pub(crate) fn collect_live_handles_and_tasks<'a>(
+        &self,
+        host_roots: impl IntoIterator<Item = &'a Value>,
+        handles: &mut std::collections::BTreeSet<(u64, u32)>,
+        tasks: &mut std::collections::BTreeSet<ExecutionId>,
+    ) {
+        let mut initial = Vec::new();
+        for state in self.executions.values() {
+            initial.extend(state.vm.object_roots().cloned());
+            for (_, vm) in &state.callers {
+                initial.extend(vm.object_roots().cloned());
+            }
+            if let Some((_, _, _, vm)) = &state.initializer {
+                initial.extend(vm.object_roots().cloned());
+            }
+            if let Some((_, value)) = &state.scope_exit {
+                initial.push(value.clone());
+            }
+        }
+        initial.extend(self.globals.object_roots().cloned());
+        initial.extend(host_roots.into_iter().cloned());
+        scan_value_graph(initial, &self.objects, handles, tasks);
+    }
+
+    pub(crate) fn collect_value_handles_and_tasks<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a Value>,
+        handles: &mut std::collections::BTreeSet<(u64, u32)>,
+        tasks: &mut std::collections::BTreeSet<ExecutionId>,
+    ) {
+        let initial: Vec<Value> = roots.into_iter().cloned().collect();
+        scan_value_graph(initial, &self.objects, handles, tasks);
+    }
+}
+
+fn scan_value_graph(
+    mut stack: Vec<Value>,
+    heap: &hiraku_script::ObjectHeap,
+    handles: &mut std::collections::BTreeSet<(u64, u32)>,
+    tasks: &mut std::collections::BTreeSet<ExecutionId>,
+) {
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(id) => {
+                if visited.insert(id)
+                    && let Ok(inner) = heap.get(id)
+                {
+                    stack.push(inner);
+                }
+            }
+            Value::Handle { type_id, id } => {
+                handles.insert((id, type_id));
+            }
+            Value::Task(id) => {
+                tasks.insert(ExecutionId(id));
+            }
+            Value::Optional(Some(inner)) => stack.push(*inner),
+            Value::Typed { value, .. } => stack.push(*value),
+            Value::Tuple(items) | Value::List(items) => stack.extend(items),
+            Value::Map(entries) => stack.extend(entries.into_values()),
+            Value::TextTemplate(template) => {
+                stack.extend(template.captures.values().cloned());
+            }
+            Value::Closure {
+                objects, captures, ..
+            } => {
+                if let Some(portable_heap) = objects {
+                    scan_value_graph(captures, &portable_heap, handles, tasks);
+                } else {
+                    stack.extend(captures);
+                }
+            }
+            Value::Unit
+            | Value::Optional(None)
+            | Value::Null
+            | Value::Uninitialized
+            | Value::Ellipsis
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::UInt(_)
+            | Value::Number(_)
+            | Value::Percent(_)
+            | Value::Duration(_)
+            | Value::String(_)
+            | Value::Symbol(_)
+            | Value::Selector(_)
+            | Value::Module(_)
+            | Value::Function { .. } => {}
+        }
+    }
 }
 
 #[derive(Debug, Error)]

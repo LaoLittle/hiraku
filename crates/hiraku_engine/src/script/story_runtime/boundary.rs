@@ -36,8 +36,9 @@ impl StoryRuntime {
                 max: *max,
             },
             BoundaryKind::Choice => {
-                let ChoiceBuildState::AwaitingSelection { prompt, options } =
-                    &self.choices.last()?.state
+                let ChoiceBuildState::AwaitingSelection {
+                    prompt, options, ..
+                } = &self.choices.last()?.state
                 else {
                     return None;
                 };

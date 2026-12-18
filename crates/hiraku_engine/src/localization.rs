@@ -313,14 +313,8 @@ impl Localization {
         }
         models.set_localization(localization.clone());
         history.localization = localization.clone();
-        if let Some((previous, text)) = history.rerender(&localization)
-            && let Some(dialogue) = shared.0.dialogue.as_mut()
-            && dialogue.text == previous
-        {
-            dialogue.text = text;
-            if let Some(entry) = history.entries.last() {
-                dialogue.speaker.clone_from(&entry.speaker);
-            }
+        if let Some((previous, _)) = history.rerender(&localization) {
+            history.sync_dialogue_page(&mut shared.0, Some(&previous), 0);
         }
     }
 }

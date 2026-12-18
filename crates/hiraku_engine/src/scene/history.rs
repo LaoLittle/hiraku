@@ -53,9 +53,11 @@ pub(crate) fn capture_checkpoint(
     if let Some(mut save) = checkpoint {
         save.seek_cursor = history.seek.capture_cursor();
         let save = std::sync::Arc::new(save);
-        if point { history.seek.points.push(save.clone()); }
         if !choice && let Some(record) = history.records.last_mut() {
-            record.checkpoint = Some(save);
+            record.checkpoint = Some(save.clone());
+        }
+        if point {
+            history.push_seek_point(save);
         }
     }
     redraw.request();

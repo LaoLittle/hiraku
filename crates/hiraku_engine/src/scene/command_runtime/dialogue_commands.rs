@@ -42,6 +42,7 @@ pub(super) fn dispatch_dialogue_command(
             if let Some(dialogue) = &mut shared_state.0.dialogue {
                 dialogue.clear();
             }
+            shared_state.0.dialogue_page_lines = 0;
             if let Ok(mut speaker_node) = speaker_text.single_mut() {
                 **speaker_node = String::new();
             }
@@ -70,8 +71,18 @@ pub(super) fn dispatch_dialogue_command(
             let text = dialogue_history.present(&original);
             let utterance = DialogueSnapshot { speaker, text, voice, summary };
             dialogue_history.push_presented(utterance.clone(), &original, &original_speaker);
-            let page = shared_state.0.dialogue.get_or_insert_with(Default::default);
+            let scene = &mut *shared_state.0;
+            let page = scene.dialogue.get_or_insert_with(Default::default);
             let start = page.publish(utterance, new_line);
+            scene.dialogue_page_lines = if dialogue_history.max_entries == 0 {
+                0
+            } else if start == 0 {
+                1
+            } else if scene.dialogue_page_lines > 0 {
+                scene.dialogue_page_lines.saturating_add(1)
+            } else {
+                0
+            };
             dialogue_state.speech.line(start, reading, if voiced { &page.voice } else { "" });
             dialogue_state.auto_waiting_voice = false;
             dialogue_state.utterance_start = 0;
@@ -134,6 +145,7 @@ pub(super) fn dispatch_dialogue_command(
                     voice: String::new(),
                     summary: None,
                 });
+                shared_state.0.dialogue_page_lines = u32::from(dialogue_history.max_entries > 0);
                 dialogue_history.push_presented(shared_state.0.dialogue.clone().expect("narration buffer"), &original, "");
             } else {
                 dialogue_history.record_text(&original);

@@ -26,6 +26,12 @@ pub(crate) struct MovieState {
 }
 impl MovieState {
     pub(crate) fn discard_builders(&mut self) { self.pending.clear(); }
+    pub(crate) fn referenced_operations(&self) -> impl Iterator<Item = u64> + '_ {
+        self.pending.values().filter_map(|pending| match pending {
+            PendingMovie::Stop { target, .. } => *target,
+            PendingMovie::Play(_) => None,
+        })
+    }
     fn insert(&mut self, pending: PendingMovie) -> Result<u64, NativeError> {
         let id = self.next.checked_add(1).ok_or_else(|| NativeError::message("movie handles exhausted"))?;
         self.next = id;

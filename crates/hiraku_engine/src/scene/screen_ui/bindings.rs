@@ -66,6 +66,8 @@ pub(crate) struct BuiltinUiModelInputs {
     secondary_characters: usize,
     secondary_utterance_start: usize,
     localization_revision: u64,
+    choice: Option<StoredValue>,
+    choice_localization_revision: (u64, u64),
     profile: Option<hiraku_storage::CacheStamp>,
     storage: Option<hiraku_storage::CacheStamp>,
     slot_view: Option<(hiraku_storage::CacheStamp, u64)>,
@@ -251,6 +253,33 @@ pub(crate) fn update_builtin_ui_models(
         };
         models.set("dialogue", next.model());
         previous.dialogue = Some(next);
+    }
+
+    // Keep the active choice model synchronized with localization switches so
+    // an open choice screen recomposes immediately in the newly active language.
+    let choice_localization_revision = (
+        models.localization.revision,
+        models
+            .service_revisions
+            .get("localization")
+            .copied()
+            .unwrap_or_default(),
+    );
+    if previous.choice_localization_revision != choice_localization_revision
+        || runtime.as_ref().is_some_and(|runtime| runtime.is_changed())
+        || models.get("choice").is_none()
+    {
+        previous.choice_localization_revision = choice_localization_revision;
+        if let Some(choice) = runtime
+            .as_deref()
+            .and_then(|runtime| runtime.story())
+            .and_then(|story| story.active_choice_model(&models.localization))
+        {
+            if previous.choice.as_ref() != Some(&choice) || models.get("choice").is_none() {
+                models.set("choice", choice.clone());
+                previous.choice = Some(choice);
+            }
+        }
     }
 
     // History changes per utterance, not per frame or revealed character.

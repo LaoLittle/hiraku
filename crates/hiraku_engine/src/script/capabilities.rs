@@ -315,11 +315,13 @@ pub(crate) enum StoryControl {
     },
     BeginChoice {
         prompt: String,
+        prompt_is_template: bool,
         closure: Value,
     },
     AddChoiceOption {
         builder: u64,
         label: String,
+        label_is_template: bool,
         closure: Value,
     },
     EnableChoiceOption {

@@ -735,3 +735,162 @@ fn allow_overlay_matches_canonical_function_reference_and_legacy_path() {
     assert!(qm_z > SCREEN_MODAL_ACTIVE_Z, "admitted overlay must sit above modal (got {qm_z})");
     assert!(other_z < SCREEN_MODAL_ACTIVE_Z, "unadmitted overlay must stay below modal (got {other_z})");
 }
+
+#[test]
+fn mid_choice_language_switch_recomposes_choice_options_and_choice_model_screens() {
+    use crate::{
+        localization::Localization,
+        scene::{DialogueHistoryState, DialogueState},
+        script::story::{ScriptRuntimeState, StoryRuntime, StoryRuntimeEvent, compile_story_bytecode},
+        state::SceneSharedState,
+    };
+
+    let (_dir, vfs) = crate::localization::tests::project(Some(
+        "id,original,zh-TW,zh-HK\n\
+         q,去哪？,去哪？呢,去邊度？\n\
+         a,左边,左邊,左面\n\
+         b,右边,右邊,右面\n",
+    ));
+    let loc_tw = Localization::load(&vfs, Some("zh-TW"), None).unwrap();
+    let loc_hk = Localization::load(&vfs, Some("zh-HK"), None).unwrap();
+    let loc_cn = Localization::load(&vfs, Some("zh-CN"), None).unwrap();
+
+    let code = compile_story_bytecode(
+        "mid_choice.hks",
+        "choice(\"#id[q]去哪？\") {\n    option(\"#id[a]左边\") { log(\"l\") }\n    option(\"#id[b]右边\") { log(\"r\") }\n}\n",
+    )
+    .unwrap();
+    let mut story = StoryRuntime::new(code).unwrap();
+    assert!(matches!(story.step().unwrap(), Some(StoryRuntimeEvent::Choice { .. })));
+
+    let initial_choice = story.active_choice_model(&loc_tw).expect("initial choice model");
+    let mut models = UiModels::default();
+    models.set_localization(loc_tw);
+
+    let mut context = UiContext::new(BTreeMap::from([("choice".into(), initial_choice)]));
+    context.update_models(&models);
+    let choice_options_screen = evaluate_ui_component_named_with_args(
+        "memory://choice_options_ui.hks",
+        r#"canvas { choiceOptions { index: Int, label: String -> button(index) { text(label) } } }"#,
+        context.clone(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("choiceOptions screen");
+    let direct_choice_screen = evaluate_ui_component_named_with_args(
+        "memory://direct_choice_ui.hks",
+        r#"canvas { column { text(choice.prompt); text(item(choice.options, 0)) } }"#,
+        context.clone(),
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("direct choice.options screen");
+    let loop_choice_screen = evaluate_ui_component_named_with_args(
+        "memory://loop_choice_ui.hks",
+        r#"canvas {
+            var i: Int = 0
+            while i < count(choice.options) {
+                let label = item(choice.options, i)
+                text(label)
+                i = i + 1
+            }
+        }"#,
+        context,
+        &TextureCatalog::default(),
+        &TermCatalog::default(),
+        &[StoredValue::Map(BTreeMap::new())],
+    )
+    .expect("loop choice.options screen");
+
+    let mut runtime = ScriptRuntimeState::default();
+    runtime.start_story(story);
+
+    let mut app = App::new();
+    app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+        .init_resource::<TextureCatalog>()
+        .init_resource::<TermCatalog>()
+        .init_resource::<UiStyle>()
+        .init_resource::<SceneSharedState>()
+        .init_resource::<DialogueState>()
+        .init_resource::<DialogueHistoryState>()
+        .init_resource::<UserSettings>()
+        .init_resource::<crate::input::HirakuTextFocus>()
+        .insert_resource(models)
+        .insert_resource(runtime)
+        .insert_resource(UiFonts {
+            regular: Handle::default(),
+            _fonts: vec![],
+        })
+        .add_message::<bevy::window::RequestRedraw>()
+        .add_systems(
+            Update,
+            (
+                update_builtin_ui_models,
+                recompose_screen_ui,
+                update_ui_text_bindings,
+                update_ui_reactive_bindings,
+            )
+                .chain(),
+        );
+
+    let spawn_screen = |world: &mut World, screen: &ScreenSpec| {
+        let server = world.resource::<AssetServer>().clone();
+        let fonts = UiFonts {
+            regular: Handle::default(),
+            _fonts: vec![],
+        };
+        let style = UiStyle::default();
+        let spawned = spawn_screen_ui(&mut world.commands(), &server, &fonts, &style, screen, true);
+        world.flush();
+        spawned.root
+    };
+    let options_root = spawn_screen(app.world_mut(), &choice_options_screen);
+    let direct_root = spawn_screen(app.world_mut(), &direct_choice_screen);
+    let loop_root = spawn_screen(app.world_mut(), &loop_choice_screen);
+
+    let collect_texts = |world: &mut World, root: Entity| -> Vec<String> {
+        let mut texts = Vec::new();
+        let mut stack = vec![root];
+        while let Some(entity) = stack.pop() {
+            if let Some(value) = world
+                .get::<crate::scene::rich_text::RichTextSource>(entity)
+                .map(|rich| rich.source.as_str())
+                .or_else(|| world.get::<Text>(entity).map(|text| text.0.as_str()))
+                && !value.is_empty()
+            {
+                texts.push(value.to_owned());
+            }
+            if let Some(children) = world.get::<Children>(entity) {
+                for child in children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+        }
+        texts
+    };
+
+    assert_eq!(collect_texts(app.world_mut(), options_root), vec!["左邊", "右邊"]);
+    assert_eq!(collect_texts(app.world_mut(), direct_root), vec!["去哪？呢", "左邊"]);
+    assert_eq!(collect_texts(app.world_mut(), loop_root), vec!["左邊", "右邊"]);
+
+    // Switch language mid-choice to zh-HK: choiceOptions, reactive choice.* bindings,
+    // and structural choice.options loops all update immediately.
+    app.world_mut()
+        .resource_mut::<UiModels>()
+        .set_localization(loc_hk);
+    app.update();
+    assert_eq!(collect_texts(app.world_mut(), options_root), vec!["左面", "右面"]);
+    assert_eq!(collect_texts(app.world_mut(), direct_root), vec!["去邊度？", "左面"]);
+    assert_eq!(collect_texts(app.world_mut(), loop_root), vec!["左面", "右面"]);
+
+    // Switch language mid-choice back to original zh-CN.
+    app.world_mut()
+        .resource_mut::<UiModels>()
+        .set_localization(loc_cn);
+    app.update();
+    assert_eq!(collect_texts(app.world_mut(), options_root), vec!["左边", "右边"]);
+    assert_eq!(collect_texts(app.world_mut(), direct_root), vec!["去哪？", "左边"]);
+    assert_eq!(collect_texts(app.world_mut(), loop_root), vec!["左边", "右边"]);
+}

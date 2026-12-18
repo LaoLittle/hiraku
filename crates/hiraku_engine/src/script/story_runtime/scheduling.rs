@@ -8,8 +8,8 @@ use crate::script::capabilities::{
 };
 use crate::script::execution_runtime::{ExecutionEvent, ExecutionId, ExecutionMode};
 use crate::script::story_runtime::{
-    ChoiceBuildState, ChoiceFrame, PendingPlanSpawn, PlanMode, SessionPlan, StoryRuntime,
-    StoryRuntimeError, StoryRuntimeEvent,
+    ChoiceBuildState, ChoiceFrame, PRUNE_THRESHOLD, PendingPlanSpawn, PlanMode, SessionPlan,
+    StoryRuntime, StoryRuntimeError, StoryRuntimeEvent,
 };
 
 impl StoryRuntime {
@@ -419,13 +419,28 @@ impl StoryRuntime {
         if let Some(event) = &event {
             self.suspend_navigation(event);
         }
-        if event.is_some() {
+        if let Some(event) = &event {
             self.event_count = self.event_count.checked_add(1).ok_or_else(|| {
                 StoryRuntimeError::Capability(StoryHostError::Native(
                     "story event counter exhausted".into(),
                 ))
             })?;
+            if self.prunable_entries > 0
+                && matches!(
+                    event,
+                    StoryRuntimeEvent::Wait(_)
+                        | StoryRuntimeEvent::Choice { .. }
+                        | StoryRuntimeEvent::OpenUi { .. }
+                        | StoryRuntimeEvent::TaskEffect {
+                            effect: StoryEffect::SaveSlot(_),
+                            ..
+                        }
+                )
+            {
+                self.prune_completed_state();
+            }
         }
+        self.maybe_prune_completed_state();
         Ok(event)
     }
 
@@ -433,6 +448,9 @@ impl StoryRuntime {
         // Choice branches can outlive their builder VM. They and deferred
         // completions are explicit host roots, not incidental register liveness.
         if self.execution.object_collection_due() {
+            if self.prunable_entries > 0 {
+                self.prune_completed_state();
+            }
             let mut roots = self.deferred_task_completions.values().collect::<Vec<_>>();
             roots.extend(self.operations.values().map(|state| &state.result));
             for frame in &self.choices {
@@ -502,6 +520,9 @@ impl StoryRuntime {
                 if let Some(event) = self.pop_pending()? {
                     return Ok(Some(event));
                 }
+                if self.prunable_entries >= PRUNE_THRESHOLD {
+                    self.prune_completed_state();
+                }
             }
         }
         loop {
@@ -554,8 +575,12 @@ impl StoryRuntime {
                         }
                         StoryCallOutcome::Control(StoryControl::BeginChoice {
                             prompt,
+                            prompt_is_template,
                             closure,
                         }) => {
+                            let prompt_text = prompt_is_template
+                                .then(|| self.execution.last_text_record_for(&prompt))
+                                .flatten();
                             let builder_handle = Value::Handle {
                                 type_id: CHOICE_BUILDER_HANDLE_TYPE,
                                 id: self.execution.next_execution_handle(),
@@ -570,6 +595,7 @@ impl StoryRuntime {
                                 state: ChoiceBuildState::Collecting {
                                     builder_task,
                                     prompt,
+                                    prompt_text,
                                     options: Vec::new(),
                                 },
                             });
@@ -650,6 +676,9 @@ impl StoryRuntime {
             }
             if let Some(event) = self.pop_pending()? {
                 return Ok(Some(event));
+            }
+            if self.prunable_entries >= PRUNE_THRESHOLD {
+                self.prune_completed_state();
             }
         }
     }

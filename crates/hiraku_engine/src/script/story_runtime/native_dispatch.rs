@@ -405,9 +405,14 @@ impl StoryRuntime {
                         return Ok(None);
                     }
                 }
-                StoryCallOutcome::Control(StoryControl::BeginChoice { prompt, closure })
-                    if self.is_active_choice_branch(task) =>
-                {
+                StoryCallOutcome::Control(StoryControl::BeginChoice {
+                    prompt,
+                    prompt_is_template,
+                    closure,
+                }) if self.is_active_choice_branch(task) => {
+                    let prompt_text = prompt_is_template
+                        .then(|| self.execution.last_text_record_for(&prompt))
+                        .flatten();
                     let builder_handle = Value::Handle {
                         type_id: CHOICE_BUILDER_HANDLE_TYPE,
                         id: self.execution.next_execution_handle(),
@@ -422,6 +427,7 @@ impl StoryRuntime {
                         state: ChoiceBuildState::Collecting {
                             builder_task,
                             prompt,
+                            prompt_text,
                             options: Vec::new(),
                         },
                     });
@@ -459,8 +465,12 @@ impl StoryRuntime {
                 StoryCallOutcome::Control(StoryControl::AddChoiceOption {
                     builder,
                     label,
+                    label_is_template,
                     closure,
                 }) => {
+                    let text = label_is_template
+                        .then(|| self.execution.last_text_record_for(&label))
+                        .flatten();
                     let Some(ChoiceBuildState::Collecting {
                         options,
                         builder_task,
@@ -478,6 +488,7 @@ impl StoryRuntime {
                     let id = (task.task_handle() << 32) | options.len() as u64;
                     options.push(ChoiceOption {
                         label,
+                        text,
                         enabled: true,
                         parameters: None,
                         body: closure,
@@ -584,12 +595,15 @@ impl StoryRuntime {
                     && let ChoiceBuildState::Collecting {
                         builder_task,
                         prompt,
+                        prompt_text,
                         options,
                     } = &frame.state
                     && *builder_task == task
                 {
                     self.completed_groups.insert(task);
+                    self.prunable_entries = self.prunable_entries.saturating_add(1);
                     let prompt = prompt.clone();
+                    let prompt_text = prompt_text.clone();
                     let options = options.clone();
                     let labels = options.iter().map(|option| option.label.clone()).collect();
                     let enabled = options.iter().map(|option| option.enabled).collect();
@@ -599,6 +613,7 @@ impl StoryRuntime {
                         .collect();
                     frame.state = ChoiceBuildState::AwaitingSelection {
                         prompt: prompt.clone(),
+                        prompt_text,
                         options,
                     };
                     return Ok(Some(StoryRuntimeEvent::Choice {
@@ -617,6 +632,7 @@ impl StoryRuntime {
                     let selected = *selected;
                     let frame = self.choices.pop().expect("checked top choice frame");
                     self.completed_groups.insert(task);
+                    self.prunable_entries = self.prunable_entries.saturating_add(1);
                     self.execution
                         .resume(frame.caller, Value::Int(selected as i64))?;
                     return Ok(None);

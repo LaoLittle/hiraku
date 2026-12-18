@@ -265,6 +265,84 @@ impl DialogueHistoryState {
         }
         latest.filter(|_| self.records.last().is_some_and(|record| !record.text.is_empty()))
     }
+
+    /// Synchronizes `scene.dialogue` with re-rendered `self.entries`.
+    /// Uses `scene.dialogue_page_lines` when available (covering single utterances,
+    /// `sayLine`-accumulated pages, and rollback/seek checkpoints captured before
+    /// an in-session language switch), falling back to `previous_latest` / legacy
+    /// checkpoint text matching for saves that predate `dialogue_page_lines`.
+    pub(crate) fn sync_dialogue_page(
+        &self,
+        scene: &mut crate::state::SceneSnapshot,
+        previous_latest: Option<&str>,
+        history_end: u64,
+    ) {
+        if self.records.len() != self.entries.len() {
+            return;
+        }
+        let Some(last_record) = self.records.last() else {
+            return;
+        };
+        if last_record.text.is_empty() {
+            return;
+        }
+        let Some(dialogue) = scene.dialogue.as_ref() else {
+            return;
+        };
+        if dialogue.text.is_empty() {
+            return;
+        }
+        let lines = scene.dialogue_page_lines as usize;
+        if lines > 0 {
+            if history_end != 0 && last_record.id != history_end {
+                return;
+            }
+            if lines <= self.entries.len()
+                && self.records[self.records.len() - lines..]
+                    .iter()
+                    .all(|record| !record.text.is_empty())
+            {
+                let start = self.entries.len() - lines;
+                let joined = if lines == 1 {
+                    self.entries[start].text.clone()
+                } else {
+                    self.entries[start..]
+                        .iter()
+                        .map(|entry| entry.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                let speaker = self
+                    .entries
+                    .last()
+                    .expect("non-empty history entries")
+                    .speaker
+                    .clone();
+                if let Some(dialogue) = scene.dialogue.as_mut() {
+                    dialogue.text = joined;
+                    dialogue.speaker = speaker;
+                }
+            }
+            return;
+        }
+        let matches_legacy = previous_latest.is_some_and(|previous| dialogue.text == previous)
+            || (history_end != 0
+                && last_record.id == history_end
+                && last_record
+                    .checkpoint
+                    .as_deref()
+                    .and_then(|checkpoint| checkpoint.scene.dialogue.as_ref())
+                    .is_some_and(|saved| {
+                        saved.text == dialogue.text && !saved.text.contains('\n')
+                    }));
+        if matches_legacy
+            && let Some(entry) = self.entries.last()
+            && let Some(dialogue) = scene.dialogue.as_mut()
+        {
+            dialogue.text.clone_from(&entry.text);
+            dialogue.speaker.clone_from(&entry.speaker);
+        }
+    }
     pub(super) fn restore_records(&mut self, records: Vec<crate::state::HistoryRecord>) {
         if records.len() >= self.entries.len() {
             self.records = records
@@ -763,8 +841,11 @@ pub(super) fn finish_dialogue_advance(
     if clear_on_advance && !kept {
         clear_dialogue_spans(commands, dialogue_state);
         dialogue_state.utterance_start = 0;
-        if let Some(dialogue) = scene.as_deref_mut().and_then(|s| s.0.dialogue.as_mut()) {
-            dialogue.clear();
+        if let Some(scene) = scene.as_deref_mut() {
+            if let Some(dialogue) = scene.0.dialogue.as_mut() {
+                dialogue.clear();
+            }
+            scene.0.dialogue_page_lines = 0;
         }
         if let Some(story) = runtime.as_deref_mut().and_then(|r| r.story_mut()) {
             story.clear_dialogue_buffer();

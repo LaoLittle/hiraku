@@ -36,6 +36,22 @@ pub(crate) struct UiOverlayState {
 impl UiOverlayState {
     pub(crate) fn discard_builders(&mut self) { self.pending.clear(); }
 
+    pub(crate) fn referenced_operations(&self) -> impl Iterator<Item = u64> + '_ {
+        self.live.iter().copied().chain(
+            self.pending.values().filter_map(|pending| match pending {
+                PendingUi::Unmount { name, .. } => instance_id(name),
+                _ => None,
+            }),
+        )
+    }
+
+    pub(crate) fn pending_value_roots(&self) -> impl Iterator<Item = &Value> + '_ {
+        self.pending.values().flat_map(|pending| match pending {
+            PendingUi::Mount { arguments, .. } => arguments.as_slice(),
+            _ => &[],
+        })
+    }
+
     pub(crate) fn valid_ownership(&self, kinds: &[(u64, u32)], high_water: u64) -> bool {
         self.invalid_through <= high_water && self.live.iter().all(|id|
             *id > self.invalid_through && super::recorded_operation_kind(kinds, *id) == Some(MOUNTED_UI))
