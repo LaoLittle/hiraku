@@ -3,13 +3,14 @@
 use hiraku_script::Value;
 
 use crate::script::capabilities::{
-    CHOICE_BUILDER_HANDLE_TYPE, CHOICE_OPTION_HANDLE_TYPE, NativeSubmission, StoryCallOutcome,
+    CHOICE_BUILDER_HANDLE_TYPE, NativeSubmission, OPTION_BUILDER_HANDLE_TYPE, StoryCallOutcome,
     StoryControl, StoryEffect, StoryHostError,
 };
 use crate::script::execution_runtime::{ExecutionEvent, ExecutionId, ExecutionMode};
 use crate::script::story_runtime::{
     ChoiceBuildState, ChoiceFrame, ChoiceOption, ClickFinish, EffectInstanceId, OperationState,
-    PlanMode, SessionPlan, StoryRuntime, StoryRuntimeError, StoryRuntimeEvent, animation_effect,
+    PendingChoiceOption, PlanMode, SessionPlan, StoryRuntime, StoryRuntimeError,
+    StoryRuntimeEvent, animation_effect,
 };
 
 impl StoryRuntime {
@@ -429,6 +430,8 @@ impl StoryRuntime {
                             prompt,
                             prompt_text,
                             options: Vec::new(),
+                            pending_options: std::collections::BTreeMap::new(),
+                            next_pending_option: 0,
                         },
                     });
                 }
@@ -462,18 +465,18 @@ impl StoryRuntime {
                     ));
                     return self.pop_pending();
                 }
-                StoryCallOutcome::Control(StoryControl::AddChoiceOption {
+                StoryCallOutcome::Control(StoryControl::BeginChoiceOption {
                     builder,
                     label,
                     label_is_template,
-                    closure,
                 }) => {
                     let text = label_is_template
                         .then(|| self.execution.last_text_record_for(&label))
                         .flatten();
                     let Some(ChoiceBuildState::Collecting {
-                        options,
                         builder_task,
+                        pending_options,
+                        next_pending_option,
                         ..
                     }) = self.choices.last_mut().map(|frame| &mut frame.state)
                     else {
@@ -482,29 +485,34 @@ impl StoryRuntime {
                     if *builder_task != task
                         || builder != builder_task.task_handle()
                         || task.task_handle() > u32::MAX as u64
+                        || *next_pending_option > u32::MAX as u64
                     {
                         return Err(StoryRuntimeError::InvalidChoice);
                     }
-                    let id = (task.task_handle() << 32) | options.len() as u64;
-                    options.push(ChoiceOption {
-                        label,
-                        text,
-                        enabled: true,
-                        parameters: None,
-                        body: closure,
-                    });
+                    let seq = *next_pending_option;
+                    *next_pending_option += 1;
+                    let id = (task.task_handle() << 32) | seq;
+                    pending_options.insert(
+                        id,
+                        PendingChoiceOption {
+                            label,
+                            text,
+                            enabled: true,
+                            parameters: None,
+                        },
+                    );
                     self.execution.resume(
                         task,
                         Value::Handle {
-                            type_id: CHOICE_OPTION_HANDLE_TYPE,
+                            type_id: OPTION_BUILDER_HANDLE_TYPE,
                             id,
                         },
                     )?;
                 }
                 StoryCallOutcome::Control(StoryControl::SetChoiceParameters { id, value }) => {
                     let Some(ChoiceBuildState::Collecting {
-                        options,
                         builder_task,
+                        pending_options,
                         ..
                     }) = self.choices.last_mut().map(|frame| &mut frame.state)
                     else {
@@ -513,22 +521,22 @@ impl StoryRuntime {
                     if *builder_task != task || id >> 32 != task.task_handle() {
                         return Err(StoryRuntimeError::InvalidChoice);
                     }
-                    options
-                        .get_mut((id & u32::MAX as u64) as usize)
+                    pending_options
+                        .get_mut(&id)
                         .ok_or(StoryRuntimeError::InvalidChoice)?
                         .parameters = Some(value);
                     self.execution.resume(
                         task,
                         Value::Handle {
-                            type_id: CHOICE_OPTION_HANDLE_TYPE,
+                            type_id: OPTION_BUILDER_HANDLE_TYPE,
                             id,
                         },
                     )?;
                 }
                 StoryCallOutcome::Control(StoryControl::EnableChoiceOption { id, enabled }) => {
                     let Some(ChoiceBuildState::Collecting {
-                        options,
                         builder_task,
+                        pending_options,
                         ..
                     }) = self.choices.last_mut().map(|frame| &mut frame.state)
                     else {
@@ -537,17 +545,42 @@ impl StoryRuntime {
                     if *builder_task != task || id >> 32 != task.task_handle() {
                         return Err(StoryRuntimeError::InvalidChoice);
                     }
-                    let option = options
-                        .get_mut((id & u32::MAX as u64) as usize)
+                    let option = pending_options
+                        .get_mut(&id)
                         .ok_or(StoryRuntimeError::InvalidChoice)?;
                     option.enabled = enabled;
                     self.execution.resume(
                         task,
                         Value::Handle {
-                            type_id: CHOICE_OPTION_HANDLE_TYPE,
+                            type_id: OPTION_BUILDER_HANDLE_TYPE,
                             id,
                         },
                     )?;
+                }
+                StoryCallOutcome::Control(StoryControl::CommitChoiceOption { id, closure }) => {
+                    let Some(ChoiceBuildState::Collecting {
+                        options,
+                        builder_task,
+                        pending_options,
+                        ..
+                    }) = self.choices.last_mut().map(|frame| &mut frame.state)
+                    else {
+                        return Err(StoryRuntimeError::InvalidChoice);
+                    };
+                    if *builder_task != task || id >> 32 != task.task_handle() {
+                        return Err(StoryRuntimeError::InvalidChoice);
+                    }
+                    let pending = pending_options
+                        .remove(&id)
+                        .ok_or(StoryRuntimeError::InvalidChoice)?;
+                    options.push(ChoiceOption {
+                        label: pending.label,
+                        text: pending.text,
+                        enabled: pending.enabled,
+                        parameters: pending.parameters,
+                        body: closure,
+                    });
+                    self.execution.resume(task, Value::Unit)?;
                 }
                 StoryCallOutcome::Control(StoryControl::WaitTask { task: dependency }) => {
                     self.await_task(task, ExecutionId::from_task_handle(dependency))?;
@@ -597,9 +630,14 @@ impl StoryRuntime {
                         prompt,
                         prompt_text,
                         options,
+                        pending_options,
+                        ..
                     } = &frame.state
                     && *builder_task == task
                 {
+                    if !pending_options.is_empty() {
+                        return Err(StoryRuntimeError::InvalidChoice);
+                    }
                     self.completed_groups.insert(task);
                     self.prunable_entries = self.prunable_entries.saturating_add(1);
                     let prompt = prompt.clone();

@@ -4,10 +4,10 @@ use crate::script::capabilities::geometry::ActorPlacement;
 use crate::script::capabilities::schema::{StoryControlBuiltins, story_host_schema};
 use crate::script::capabilities::ui_roles::{UiRoleCodec, UiTarget};
 use crate::script::capabilities::{
-    ActorIdentity, CHOICE_BUILDER_HANDLE_TYPE, CHOICE_OPTION_HANDLE_TYPE, CameraHandle, CameraOperation, CameraScope,
-    NativeSubmission, OperationSubmission, StoryCallOutcome, StoryControl, StoryEffect,
-    StoryTaskKind, actor_patch, clock, is_callable, movie, native_api, scene_visuals, scoped_api,
-    sound, ui_overlay,
+    ActorIdentity, CHOICE_BUILDER_HANDLE_TYPE, CameraHandle, CameraOperation, CameraScope,
+    NativeSubmission, OPTION_BUILDER_HANDLE_TYPE, OperationSubmission, StoryCallOutcome,
+    StoryControl, StoryEffect, StoryTaskKind, actor_patch, clock, is_callable, movie, native_api,
+    scene_visuals, scoped_api, sound, ui_overlay,
 };
 use crate::script::navigation::NavigationRequest;
 use crate::script::story::{CameraEffectScope, CameraProjectionMode};
@@ -234,28 +234,47 @@ impl StoryNativeHost {
                 .ok_or(StoryHostError::InvalidArguments(
                     "option requires a string label",
                 ))?;
-            let closure = call
-                .arguments
-                .iter()
-                .find_map(|argument| is_callable(&argument.value).then(|| argument.value.clone()))
-                .ok_or(StoryHostError::InvalidArguments(
-                    "option requires a trailing closure",
-                ))?;
-            return Ok(StoryCallOutcome::Control(StoryControl::AddChoiceOption {
+            return Ok(StoryCallOutcome::Control(StoryControl::BeginChoiceOption {
                 builder: *builder,
                 label,
                 label_is_template,
-                closure,
             }));
+        }
+        if call.builtin == self.controls.commit_option {
+            let [builder_arg, closure_arg] = call.arguments.as_slice() else {
+                return Err(StoryHostError::InvalidArguments(
+                    "commitChoiceOption requires an OptionBuilder and a closure",
+                ));
+            };
+            let Value::Handle {
+                type_id: OPTION_BUILDER_HANDLE_TYPE,
+                id,
+            } = &builder_arg.value
+            else {
+                return Err(StoryHostError::InvalidArguments(
+                    "commitChoiceOption requires an OptionBuilder",
+                ));
+            };
+            if !is_callable(&closure_arg.value) {
+                return Err(StoryHostError::InvalidArguments(
+                    "option requires a trailing closure",
+                ));
+            }
+            return Ok(StoryCallOutcome::Control(
+                StoryControl::CommitChoiceOption {
+                    id: *id,
+                    closure: closure_arg.value.clone(),
+                },
+            ));
         }
         if call.builtin == self.controls.option_parameters {
             let Some(Value::Handle {
-                type_id: CHOICE_OPTION_HANDLE_TYPE,
+                type_id: OPTION_BUILDER_HANDLE_TYPE,
                 id,
             }) = &call.receiver
             else {
                 return Err(StoryHostError::InvalidArguments(
-                    "params requires a ChoiceOption receiver",
+                    "params requires an OptionBuilder receiver",
                 ));
             };
             let argument = call
@@ -270,12 +289,12 @@ impl StoryNativeHost {
         }
         if call.builtin == self.controls.enable_option {
             let Some(Value::Handle {
-                type_id: CHOICE_OPTION_HANDLE_TYPE,
+                type_id: OPTION_BUILDER_HANDLE_TYPE,
                 id,
             }) = &call.receiver
             else {
                 return Err(StoryHostError::InvalidArguments(
-                    "enable requires a ChoiceOption receiver",
+                    "enable requires an OptionBuilder receiver",
                 ));
             };
             let Some(hiraku_script::runtime::CallArgument {

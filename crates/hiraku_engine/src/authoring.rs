@@ -1039,9 +1039,8 @@ fn infer_param_name(
         (_, Some("voices"), 0) => Some("Voices"),
         (_, Some("volume"), 0) => Some("Volume"),
         (_, Some("enabled" | "enable"), 0) => Some("Enabled"),
-        ("ChoiceOption", Some("params"), 0) => Some("Params"),
+        ("OptionBuilder", Some("params"), 0) => Some("Params"),
         ("ChoiceBuilder", Some("option"), 0) => Some("Label"),
-        ("ChoiceBuilder", Some("option"), 1) => Some("Body"),
         ("Easing", Some("evaluate"), 0) => Some("Progress"),
 
         // 3D Stage & Stage*Builders
@@ -1377,8 +1376,8 @@ fn infer_fluent_property_meta(
         ("CountdownResetBuilder", "time") => meta("Duration", "Timing", true, Singleton, 10),
 
         // Choice options
-        ("ChoiceOption", "enable") => meta("Enabled", "Choice", true, Singleton, 10),
-        ("ChoiceOption", "params") => meta("Params", "Choice", false, Singleton, 12),
+        ("OptionBuilder", "enable") => meta("Enabled", "Choice", true, Singleton, 10),
+        ("OptionBuilder", "params") => meta("Params", "Choice", false, Singleton, 12),
 
         // Generic fallbacks for common method names across any other builder
         (_, "at") => meta("Position", "Transform", false, Singleton, 20),
@@ -3211,7 +3210,7 @@ mod tests {
         );
         assert_builder_methods("PrinterHideBuilder", &["keep", "time", "commit", "await"]);
         assert_builder_methods("UiMountBuilder", &["time", "commit", "await"]);
-        assert_builder_methods("ChoiceOption", &["enable", "params"]);
+        assert_builder_methods("OptionBuilder", &["enable", "params"]);
 
         // Verify key builder method AssetHints & transitions.
         let assert_method_hint =

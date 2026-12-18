@@ -375,6 +375,7 @@ pub struct Argument {
     pub label: Option<String>,
     pub value: Expr,
     pub span: Span,
+    pub trailing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

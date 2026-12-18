@@ -1939,7 +1939,7 @@ mod tests {
             },
             CompletionSymbol {
                 name: "ChoiceBuilder.option".into(),
-                detail: "fn ChoiceBuilder.option(TextTemplate, () -> ()) -> ChoiceOption".into(),
+                detail: "fn ChoiceBuilder.option(TextTemplate) -> OptionBuilder".into(),
                 kind: CompletionKind::Function,
                 documentation: Some("Declare a choice option.".into()),
             },
@@ -1979,6 +1979,18 @@ mod tests {
             !names(&inside_option_body).contains(&"option"),
             "must NOT leak `option` into option body, got: {:?}",
             names(&inside_option_body)
+        );
+
+        // Inside `choice { option("A").enable(true) { op| } }` -> also isolated from outer `ChoiceBuilder`.
+        let inside_chained_option_body = {
+            let src = "choice { option(\"A\").enable(true) { op| } }";
+            let cur = src.find('|').unwrap();
+            complete(&src.replacen('|', "", 1), cur, &symbols)
+        };
+        assert!(
+            !names(&inside_chained_option_body).contains(&"option"),
+            "must NOT leak `option` into chained option body, got: {:?}",
+            names(&inside_chained_option_body)
         );
 
         // Hover on `option` inside `choice { option("A") {} }` resolves `ChoiceBuilder.option`.

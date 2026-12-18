@@ -313,6 +313,15 @@ struct ChoiceFrame {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct PendingChoiceOption {
+    label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<hiraku_text::template::LocalizableText>,
+    enabled: bool,
+    parameters: Option<crate::state::StoredValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum ChoiceBuildState {
     Collecting {
         builder_task: ExecutionId,
@@ -320,6 +329,10 @@ enum ChoiceBuildState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt_text: Option<hiraku_text::template::LocalizableText>,
         options: Vec<ChoiceOption>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pending_options: BTreeMap<u64, PendingChoiceOption>,
+        #[serde(default)]
+        next_pending_option: u64,
     },
     AwaitingSelection {
         prompt: String,

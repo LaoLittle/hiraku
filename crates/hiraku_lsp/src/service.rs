@@ -1627,7 +1627,7 @@ helper()
             },
             CompletionSymbol {
                 name: "option".into(),
-                detail: "fn option(String) -> ChoiceOption".into(),
+                detail: "fn option(String) -> OptionBuilder".into(),
                 kind: CompletionKind::Function,
                 documentation: None,
             },

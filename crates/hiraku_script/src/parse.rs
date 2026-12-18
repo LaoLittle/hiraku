@@ -2570,6 +2570,7 @@ impl Parser {
                     label: None,
                     value: lambda,
                     span,
+                    trailing: true,
                 });
                 None
             }
@@ -2814,7 +2815,12 @@ impl Parser {
                 self.charge_syntax(1);
             }
             self.leave_syntax();
-            arguments.push(Argument { label, value, span });
+            arguments.push(Argument {
+                label,
+                value,
+                span,
+                trailing: false,
+            });
             self.skip_newlines();
             if self.at(TokenKind::Comma) {
                 self.advance();

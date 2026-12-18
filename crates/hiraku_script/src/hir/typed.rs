@@ -1547,6 +1547,14 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     })
                     .flatten()
             }));
+            for type_name in manifest.must_consume_types().keys() {
+                if let Some(sym) = manifest.symbols().find(type_name) {
+                    let ty = ScriptType::Named(sym);
+                    if !types.contains(&ty) {
+                        types.push(ty);
+                    }
+                }
+            }
         }
         types
     }
@@ -2599,7 +2607,7 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 arguments,
                 trailing_block,
             } => {
-                let mut explicit_types = type_arguments
+                let explicit_types = type_arguments
                     .iter()
                     .filter_map(|ty| self.type_from_ast(ty))
                     .collect::<Vec<_>>();
@@ -2996,6 +3004,16 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                         expression.span,
                     );
                 }
+                // Support calling a value whose type conforms to `protocol Callable<Arg>`: `val(arg)` or `val { ... }`.
+                if function == ResolvedFunction::Dynamic
+                    && receiver.is_none()
+                    && let Some((call_fn, call_callee)) =
+                        self.resolve_callable_protocol(callee, effective_callee.span)
+                {
+                    receiver = Some(callee);
+                    function = call_fn;
+                    callee = call_callee;
+                }
                 // Resolve the embedding contract before lowering any argument:
                 // record fields and enum shorthand need its contextual types.
                 let literal_signature = if let ResolvedFunction::Builtin(builtin) = function
@@ -3065,543 +3083,111 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                 } else {
                     None
                 };
-                if literal_signature.is_none()
-                    && explicit_types.is_empty()
-                    && let Some(expected) = expected_result.filter(|ty| **ty != ScriptType::Any)
-                    && let Some((type_parameters, _, result)) = self.generic_signature(function)
-                    && !type_parameters.is_empty()
-                {
-                    let expected = match expected {
-                        ScriptType::Union(arms) => {
-                            let mut plain = arms.iter().filter(|arm| {
-                                !matches!(arm, ScriptType::Callable { receiver: None, parameters, .. } if parameters.is_empty())
-                            });
-                            match (plain.next(), plain.next()) {
-                                (Some(single), None)
-                                    if arms.iter().any(|arm| {
-                                        matches!(arm, ScriptType::Callable { receiver: None, parameters, result } if parameters.is_empty() && result.as_ref() == single)
-                                    }) =>
-                                {
-                                    single
-                                }
-                                _ => expected,
-                            }
-                        }
-                        _ => expected,
-                    };
-                    let mut substitutions = BTreeMap::new();
-                    infer_type_argument(&result, expected, &mut substitutions);
-                    if let Some(types) = type_parameters
-                        .iter()
-                        .map(|parameter| substitutions.get(parameter).cloned())
-                        .collect::<Option<Vec<_>>>()
-                    {
-                        explicit_types = types;
-                    }
-                }
-                let overload_candidates: Option<Vec<(&crate::FunctionSignature, BTreeMap<SymbolId, ScriptType>)>> =
-                    if literal_signature.is_none()
-                        && let ResolvedFunction::Builtin(builtin) = function
-                        && let Some(manifest) = self.manifest
-                        && let Some(overloads) = manifest.overloads(builtin)
-                        && !overloads.is_empty()
-                    {
-                        let total_arity = arguments.len()
-                            + usize::from(receiver.is_some())
-                            + usize::from(trailing_block.is_some());
-                        let mut matching = Vec::new();
-                        for sig in manifest.signature(builtin).into_iter().chain(overloads.iter()) {
-                            if sig.parameters.len() == total_arity {
-                                matching.push((sig, BTreeMap::new()));
-                            }
-                        }
-                        Some(matching)
-                    } else {
-                        None
-                    };
-                if let Some(mut candidates) = overload_candidates {
-                    let mut lowered_args = Vec::with_capacity(
+                let has_trailing_callable =
+                    trailing_block.is_some() || arguments.last().is_some_and(|arg| arg.trailing);
+                if has_trailing_callable {
+                    let non_trailing_len = if trailing_block.is_some() {
                         arguments.len()
-                            + usize::from(receiver.is_some())
-                            + usize::from(trailing_block.is_some()),
-                    );
-                    if let Some(receiver) = receiver {
-                        lowered_args.push(HirArgument {
-                            label: None,
-                            value: receiver,
-                            span: receiver.span,
-                        });
-                    }
-                    for argument in arguments.iter() {
-                        let pos = lowered_args.len();
-                        let expected = if candidates.len() == 1 {
-                            candidates[0].0.parameters.get(pos).map(|ty| {
-                                self.substituted_type(ty, &candidates[0].1, argument.span)
-                            })
-                        } else if !candidates.is_empty() {
-                            let first = candidates[0].0.parameters.get(pos).map(|ty| {
-                                self.substituted_type(ty, &candidates[0].1, argument.span)
-                            });
-                            let all_same = first.is_some() && {
-                                let mut same = true;
-                                for (sig, b) in &candidates[1..] {
-                                    let other = sig
-                                        .parameters
-                                        .get(pos)
-                                        .map(|ty| self.substituted_type(ty, b, argument.span));
-                                    if other != first {
-                                        same = false;
-                                        break;
-                                    }
-                                }
-                                same
-                            };
-                            if all_same {
-                                first
-                            } else if matches!(argument.value.kind, ExprKind::Symbol(_)) {
-                                let mut found: Option<ScriptType> = None;
-                                let mut ambiguous = false;
-                                for (sig, b) in &candidates {
-                                    if let Some(ty) = sig.parameters.get(pos) {
-                                        let sub = self.substituted_type(ty, b, argument.span);
-                                        if matches!(sub, ScriptType::Enum { .. }) {
-                                            if found.is_some() {
-                                                ambiguous = true;
-                                                break;
-                                            }
-                                            found = Some(sub);
-                                        }
-                                    }
-                                }
-                                if ambiguous { None } else { found }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        let direct = self.direct_callee;
-                        self.direct_callee = false;
-                        let value = self.lower_expression_expected(&argument.value, expected.as_ref());
-                        self.direct_callee = direct;
-                        let actual = self.expression_type(value).clone();
-                        let mut next = Vec::new();
-                        for (sig, bindings) in candidates.iter() {
-                            if let Some(param) = sig.parameters.get(pos) {
-                                let mut trial = bindings.clone();
-                                infer_type_argument(param, &actual, &mut trial);
-                                let expected_sub = self.substituted_type(param, &trial, argument.span);
-                                if expected_sub.accepts_native_argument(&actual) {
-                                    next.push((*sig, trial));
-                                }
-                            }
-                        }
-                        if !next.is_empty() {
-                            candidates = next;
-                        }
-                        lowered_args.push(HirArgument {
-                            label: argument.label.as_deref().map(|label| self.symbol(label)),
-                            value,
-                            span: argument.span,
-                        });
-                    }
-                    if let Some(block) = trailing_block {
-                        let pos = lowered_args.len();
-                        let expected = if candidates.len() == 1 {
-                            candidates[0]
-                                .0
-                                .parameters
-                                .get(pos)
-                                .map(|ty| self.substituted_type(ty, &candidates[0].1, block.span))
-                        } else {
-                            None
-                        };
-                        let direct = self.direct_callee;
-                        self.direct_callee = false;
-                        let closure = self.lower_trailing_closure(block, expected.as_ref());
-                        self.direct_callee = direct;
-                        let actual = self.expression_type(closure).clone();
-                        let mut next = Vec::new();
-                        for (sig, bindings) in candidates.iter() {
-                            if let Some(param) = sig.parameters.get(pos) {
-                                let mut trial = bindings.clone();
-                                infer_type_argument(param, &actual, &mut trial);
-                                let expected_sub = self.substituted_type(param, &trial, block.span);
-                                if expected_sub.accepts_native_argument(&actual) {
-                                    next.push((*sig, trial));
-                                }
-                            }
-                        }
-                        if !next.is_empty() {
-                            candidates = next;
-                        }
-                        lowered_args.push(HirArgument {
-                            label: None,
-                            value: closure,
-                            span: block.span,
-                        });
-                    }
-                    let lowered_args = self.arena.alloc_slice_copy(&lowered_args);
-                    let result_ty = if let Some((sig, bindings)) = candidates.first() {
-                        for (parameter, argument) in sig.parameters.iter().zip(lowered_args) {
-                            let expected = self.substituted_type(parameter, bindings, argument.span);
-                            let actual = self.expression_type(argument.value).clone();
-                            self.check_assignment(&expected, &actual, argument.span);
-                        }
-                        for (param_sym, protocol) in &sig.auto_bounds {
-                            if let Some(bound_ty) = bindings.get(param_sym) {
-                                if let Err(message) = satisfies_auto_protocol(
-                                    bound_ty,
-                                    protocol,
-                                    &self.current_auto_bounds,
-                                ) {
-                                    self.error(message, expression.span);
-                                }
-                            }
-                        }
-                        self.substituted_type(&sig.result, bindings, expression.span)
                     } else {
-                        self.error(
-                            format!(
-                                "no matching overload accepts {} arguments",
-                                lowered_args.len()
-                            ),
-                            expression.span,
-                        );
-                        ScriptType::Never
+                        arguments.len() - 1
                     };
-                    return self.alloc_expression(
-                        HirExprKind::Call {
-                            type_bindings: &[],
-                            callee,
-                            arguments: lowered_args,
+                    let base_arity = usize::from(receiver.is_some()) + non_trailing_len;
+                    let direct_arity = base_arity + 1;
+                    let direct_accepts = self.call_accepts_arity(
+                        function,
+                        callee,
+                        literal_signature,
+                        direct_arity,
+                        true,
+                    );
+                    if !direct_accepts
+                        && self.call_accepts_arity(
                             function,
-                        },
-                        result_ty,
-                        expression.span,
-                    );
-                }
-                let (mut expected_parameters, expected_variadic) = match function {
-                    ResolvedFunction::Builtin(builtin) => literal_signature
-                        .or_else(|| {
-                            self.manifest
-                                .and_then(|manifest| manifest.signature(builtin))
-                        })
-                        .map(|signature| (signature.parameters.clone(), signature.variadic.clone()))
-                        .map_or((None, None), |(parameters, variadic)| {
-                            (Some(parameters), variadic)
-                        }),
-                    ResolvedFunction::User(function) => self
-                        .functions
-                        .get(function.0 as usize)
-                        .map(|function| (Some(function.parameters.clone()), None))
-                        .unwrap_or((None, None)),
-                    _ => match self.expression_type(callee) {
-                        ScriptType::Callable {
-                            receiver: expected_recv,
-                            parameters,
-                            ..
-                        } => {
-                            let mut full = Vec::with_capacity(
-                                usize::from(expected_recv.is_some()) + parameters.len(),
-                            );
-                            if let Some(recv) = expected_recv {
-                                full.push((**recv).clone());
-                            }
-                            full.extend(parameters.iter().cloned());
-                            (Some(full), None)
-                        }
-                        _ => (None, None),
-                    },
-                };
-                if literal_signature.is_none()
-                    && !explicit_types.is_empty()
-                    && let Some((type_parameters, _, _)) = self.generic_signature(function)
-                    && let Some(parameters) = &mut expected_parameters
-                {
-                    let substitutions = type_parameters
-                        .iter()
-                        .copied()
-                        .zip(explicit_types.iter().cloned())
-                        .collect();
-                    for parameter in parameters {
-                        *parameter =
-                            self.substituted_type(parameter, &substitutions, expression.span);
-                    }
-                }
-                // Context flows left to right: the receiver and preceding
-                // arguments determine the input types of subsequent closures.
-                let mut contextual_bindings = if literal_signature.is_some() {
-                    BTreeMap::new()
-                } else {
-                    self.infer_call_types(function, callee, &[])
-                };
-                if let Some(signature) = literal_signature
-                    && let Some(expected) = expected_result.filter(|ty| **ty != ScriptType::Any)
-                {
-                    infer_type_argument(&signature.result, expected, &mut contextual_bindings);
-                }
-                let mut arguments = arguments
-                    .iter()
-                    .enumerate()
-                    .map(|(index, argument)| {
-                        let parameter = expected_parameters
+                            callee,
+                            literal_signature,
+                            base_arity,
+                            false,
+                        )
+                    {
+                        let trailing_start = trailing_block
                             .as_ref()
-                            .and_then(|parameters| {
-                                parameters.get(index + usize::from(receiver.is_some()))
-                            })
-                            .or(expected_variadic.as_ref());
-                        let expected = parameter.map(|ty| {
-                            self.substituted_type(ty, &contextual_bindings, argument.span)
-                        });
-                        let direct = self.direct_callee;
-                        self.direct_callee = false;
-                        let value =
-                            self.lower_expression_expected(&argument.value, expected.as_ref());
-                        self.direct_callee = direct;
-                        if let Some(parameter) = parameter {
-                            infer_type_argument(
-                                parameter,
-                                self.expression_type(value),
-                                &mut contextual_bindings,
+                            .map(|b| b.span.start)
+                            .or_else(|| arguments.last().map(|a| a.span.start))
+                            .unwrap_or(expression.span.end);
+                        let base_end = arguments
+                            .get(..non_trailing_len)
+                            .and_then(|s| s.last())
+                            .map(|a| a.span.end)
+                            .unwrap_or_else(|| effective_callee.span.end.min(trailing_start));
+                        let base_span = Span {
+                            start: expression.span.start,
+                            end: base_end.max(expression.span.start),
+                        };
+                        let base_call = self.finish_lowering_call(
+                            base_span,
+                            callee,
+                            function,
+                            receiver,
+                            explicit_types,
+                            literal_signature,
+                            &arguments[..non_trailing_len],
+                            None,
+                            None,
+                        );
+                        if self.expression_type(base_call) == &ScriptType::Never {
+                            return base_call;
+                        }
+                        if let Some((call_fn, call_callee)) =
+                            self.resolve_callable_protocol(base_call, expression.span)
+                        {
+                            let trailing_args = if trailing_block.is_some() {
+                                &[][..]
+                            } else {
+                                &arguments[non_trailing_len..]
+                            };
+                            return self.finish_lowering_call(
+                                expression.span,
+                                call_callee,
+                                call_fn,
+                                Some(base_call),
+                                Vec::new(),
+                                None,
+                                trailing_args,
+                                trailing_block.as_ref(),
+                                expected_result,
                             );
                         }
-                        HirArgument {
-                            label: argument.label.as_deref().map(|label| self.symbol(label)),
-                            value,
-                            span: argument.span,
+                        if let Some(block) = trailing_block {
+                            let _ = self.lower_trailing_closure(block, None);
+                        } else if let Some(trailing_arg) = arguments.last() {
+                            let _ = self.lower_expression(&trailing_arg.value);
                         }
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(receiver) = receiver {
-                    arguments.insert(
-                        0,
-                        HirArgument {
-                            label: None,
-                            value: receiver,
-                            span: receiver.span,
-                        },
-                    );
-                }
-                if let Some(block) = trailing_block {
-                    let expected = expected_parameters
-                        .as_ref()
-                        .and_then(|parameters| parameters.get(arguments.len()))
-                        .map(|ty| self.substituted_type(ty, &contextual_bindings, block.span));
-                    let direct = self.direct_callee;
-                    self.direct_callee = false;
-                    let closure = self.lower_trailing_closure(block, expected.as_ref());
-                    self.direct_callee = direct;
-                    if let Some(parameter) = expected.as_ref() {
-                        infer_type_argument(
-                            parameter,
-                            self.expression_type(closure),
-                            &mut contextual_bindings,
-                        );
-                    }
-                    arguments.push(HirArgument {
-                        label: None,
-                        value: closure,
-                        span: block.span,
-                    });
-                }
-                // Match native optional-argument semantics with ordinary calls:
-                // omitted trailing Optional parameters are explicit none values.
-                if !matches!(function, ResolvedFunction::Builtin(_))
-                    && let Some(parameters) = &expected_parameters
-                    && arguments.len() < parameters.len()
-                    && parameters[arguments.len()..]
-                        .iter()
-                        .all(|ty| matches!(ty, ScriptType::Optional(_)))
-                {
-                    for ty in &parameters[arguments.len()..] {
-                        let value = self.alloc_expression(
-                            HirExprKind::Literal(HirLiteral::Null),
-                            ty.clone(),
+                        self.emit_unexpected_trailing_arity_error(
+                            function,
+                            callee,
+                            literal_signature,
+                            base_arity,
+                            direct_arity,
                             expression.span,
                         );
-                        arguments.push(HirArgument {
-                            label: None,
-                            value,
-                            span: expression.span,
-                        });
-                    }
-                }
-                let arguments = self.arena.alloc_slice_copy(&arguments);
-                if let Some(signature) = literal_signature {
-                    if arguments.len() != signature.parameters.len() {
-                        self.error(
-                            format!(
-                                "function expects {} arguments, got {}",
-                                signature.parameters.len(),
-                                arguments.len()
-                            ),
+                        return self.alloc_expression(
+                            HirExprKind::Literal(HirLiteral::Unit),
+                            ScriptType::Never,
                             expression.span,
                         );
                     }
-                    for (parameter, argument) in signature.parameters.iter().zip(arguments) {
-                        let parameter =
-                            self.substituted_type(parameter, &contextual_bindings, argument.span);
-                        self.check_assignment(
-                            &parameter,
-                            &self.expression_type(argument.value).clone(),
-                            argument.span,
-                        );
-                    }
-                    if let Some(expected) = &signature.receiver
-                        && let HirExprKind::Member { object, .. } = callee.kind
-                    {
-                        self.check_assignment(
-                            expected,
-                            &self.expression_type(object).clone(),
-                            object.span,
-                        );
-                    }
-                } else {
-                    self.check_call(
-                        function,
-                        callee,
-                        arguments,
-                        &explicit_types,
-                        expression.span,
-                    );
                 }
-                let ty = if let Some(signature) = literal_signature {
-                    self.substituted_type(&signature.result, &contextual_bindings, expression.span)
-                } else if self.expression_type(callee) == &ScriptType::Never {
-                    ScriptType::Never
-                } else if function == ResolvedFunction::Dynamic {
-                    match self.expression_type(callee) {
-                        ScriptType::Callable { result, .. } => (**result).clone(),
-                        ScriptType::Function => {
-                            self.call_result(function, callee, arguments, &explicit_types)
-                        }
-                        // check_call has already rejected Any and non-callable
-                        // values. Do not advertise a usable Any result for an
-                        // expression that cannot execute.
-                        _ => ScriptType::Never,
-                    }
-                } else {
-                    self.call_result(function, callee, arguments, &explicit_types)
-                };
-                let bindings = if literal_signature.is_some() {
-                    contextual_bindings
-                } else if let Some((type_parameters, _, _)) = self.generic_signature(function) {
-                    if explicit_types.is_empty() {
-                        self.infer_call_types(function, callee, arguments)
-                    } else {
-                        type_parameters
-                            .iter()
-                            .copied()
-                            .zip(explicit_types.iter().cloned())
-                            .collect()
-                    }
-                } else {
-                    BTreeMap::new()
-                };
-                let auto_bounds: Vec<(SymbolId, String)> = match function {
-                    ResolvedFunction::User(id) => {
-                        self.functions[id.0 as usize].auto_bounds.clone()
-                    }
-                    ResolvedFunction::External(symbol) => self
-                        .external_functions
-                        .get(&symbol)
-                        .map(|sig| sig.auto_bounds.clone())
-                        .unwrap_or_default(),
-                    ResolvedFunction::Builtin(id) => self
-                        .manifest
-                        .and_then(|m| m.signature(id))
-                        .map(|sig| sig.auto_bounds.clone())
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
-                };
-                for (parameter, protocol) in auto_bounds {
-                    let Some(actual) = bindings.get(&parameter) else {
-                        self.error(
-                            format!(
-                                "cannot infer generic type argument for auto protocol `{protocol}`; specify a type argument"
-                            ),
-                            expression.span,
-                        );
-                        continue;
-                    };
-                    if let Err(reason) =
-                        satisfies_auto_protocol(actual, &protocol, &self.current_auto_bounds)
-                    {
-                        self.error(reason, expression.span);
-                    }
-                }
-                let witnesses = match function {
-                    ResolvedFunction::User(id) => self.functions[id.0 as usize].witnesses.clone(),
-                    _ => Vec::new(),
-                };
-                let mut actual_arguments = arguments.to_vec();
-                for witness in witnesses {
-                    let Some(actual) = bindings.get(&witness.parameter) else {
-                        self.error("cannot infer the constrained generic argument; specify a type argument", expression.span);
-                        continue;
-                    };
-                    let signature =
-                        self.substituted_type(&witness.signature, &bindings, expression.span);
-                    let value = if let ScriptType::TypeParameter(parameter) = actual {
-                        let inherited = self
-                            .witness_locals
-                            .iter()
-                            .find(|(candidate, _)| {
-                                candidate.parameter == *parameter
-                                    && candidate.protocol == witness.protocol
-                                    && candidate.method == witness.method
-                                    && candidate.signature == signature
-                            })
-                            .cloned();
-                        inherited.map(|(_, local)| {
-                            self.alloc_expression(
-                                HirExprKind::Local(local),
-                                signature.clone(),
-                                expression.span,
-                            )
-                        })
-                    } else {
-                        let owner = self.types.intern(actual.clone());
-                        let method = self.symbols.resolve(witness.method).unwrap_or("<unknown>");
-                        let method =
-                            self.symbol(&format!("protocol#{}#{method}", witness.protocol));
-                        let implementation = self.methods.get(&(owner, method)).copied();
-                        implementation.and_then(|id| {
-                            if self.function_type(id) != signature {
-                                return None;
-                            }
-                            Some(self.alloc_expression(
-                                HirExprKind::Function(id),
-                                signature.clone(),
-                                expression.span,
-                            ))
-                        })
-                    };
-                    if let Some(value) = value {
-                        actual_arguments.push(HirArgument {
-                            label: None,
-                            value,
-                            span: expression.span,
-                        });
-                    } else {
-                        self.error(format!("type {actual:?} does not satisfy protocol `{}` with the required method signature", witness.protocol), expression.span);
-                    }
-                }
-                let arguments = self.arena.alloc_slice_copy(&actual_arguments);
-                let bindings = bindings
-                    .into_iter()
-                    .map(|(name, ty)| (name, self.types.intern(ty)))
-                    .collect::<Vec<_>>();
-                (
-                    HirExprKind::Call {
-                        type_bindings: self.arena.alloc_slice_copy(&bindings),
-                        callee,
-                        arguments,
-                        function,
-                    },
-                    ty,
-                )
+                return self.finish_lowering_call(
+                    expression.span,
+                    callee,
+                    function,
+                    receiver,
+                    explicit_types,
+                    literal_signature,
+                    arguments,
+                    trailing_block.as_ref(),
+                    expected_result,
+                );
             }
             ExprKind::Tuple(values) | ExprKind::List(values) => {
                 let syntax_values = values;
@@ -4101,6 +3687,831 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
     /// `UiPosition`, `.rel(50, 50)` is resolved as `UiPosition.rel(50, 50)`.
     /// This keeps selector syntax concise without making static member names
     /// globally unique.
+    fn resolve_callable_protocol(
+        &mut self,
+        value: &'hir HirExpr<'hir>,
+        span: Span,
+    ) -> Option<(ResolvedFunction, &'hir HirExpr<'hir>)> {
+        let value_ty = self.expression_type(value).clone();
+        if matches!(
+            value_ty,
+            ScriptType::Callable { .. }
+                | ScriptType::Function
+                | ScriptType::Any
+                | ScriptType::Never
+        ) {
+            return None;
+        }
+        if let ScriptType::TypeParameter(parameter) = &value_ty {
+            let candidates = self
+                .witness_locals
+                .iter()
+                .filter(|(witness, _)| {
+                    witness.parameter == *parameter
+                        && witness.protocol == "Callable"
+                        && self.symbols.resolve(witness.method) == Some("call")
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            if let [(witness, local)] = candidates.as_slice() {
+                let callee = self.alloc_expression(
+                    HirExprKind::Local(*local),
+                    witness.signature.clone(),
+                    span,
+                );
+                return Some((ResolvedFunction::Dynamic, callee));
+            }
+            return None;
+        }
+        let call_method = self.symbol("protocol#Callable#call");
+        if let Some(id) = self.methods.get(&(value.ty, call_method)).copied() {
+            let callee =
+                self.alloc_expression(HirExprKind::Function(id), ScriptType::Function, span);
+            return Some((ResolvedFunction::User(id), callee));
+        }
+        if let Some(symbol) = self.external_methods.get(&(value.ty, call_method)).copied() {
+            let signature = &self.external_functions[&symbol];
+            let callee = self.alloc_expression(
+                HirExprKind::Unresolved(symbol),
+                ScriptType::Callable {
+                    receiver: None,
+                    parameters: signature.parameters.clone(),
+                    result: Box::new(signature.result.clone()),
+                },
+                span,
+            );
+            return Some((ResolvedFunction::External(symbol), callee));
+        }
+        None
+    }
+
+    fn type_can_accept_callable(ty: &ScriptType) -> bool {
+        match ty {
+            ScriptType::Callable { .. }
+            | ScriptType::Function
+            | ScriptType::Any
+            | ScriptType::TypeParameter(_) => true,
+            ScriptType::Optional(inner) => Self::type_can_accept_callable(inner),
+            ScriptType::Union(arms) => arms.iter().any(Self::type_can_accept_callable),
+            _ => false,
+        }
+    }
+
+    fn params_accept_arity(
+        parameters: &[ScriptType],
+        variadic: Option<&ScriptType>,
+        arity: usize,
+        require_callable_tail: bool,
+    ) -> bool {
+        let required = parameters
+            .iter()
+            .rposition(|parameter| !matches!(parameter, ScriptType::Optional(_)))
+            .map_or(0, |index| index + 1);
+        if arity < required || (variadic.is_none() && arity > parameters.len()) {
+            return false;
+        }
+        if require_callable_tail {
+            return arity > 0
+                && parameters
+                    .get(arity - 1)
+                    .or(variadic)
+                    .is_some_and(Self::type_can_accept_callable);
+        }
+        true
+    }
+
+    fn call_accepts_arity(
+        &self,
+        function: ResolvedFunction,
+        callee: &'hir HirExpr<'hir>,
+        literal_signature: Option<&crate::FunctionSignature>,
+        arity: usize,
+        require_callable_tail: bool,
+    ) -> bool {
+        if let Some(sig) = literal_signature {
+            return Self::params_accept_arity(
+                &sig.parameters,
+                sig.variadic.as_ref(),
+                arity,
+                require_callable_tail,
+            );
+        }
+        match function {
+            ResolvedFunction::Builtin(builtin) => {
+                let Some(manifest) = self.manifest else {
+                    return false;
+                };
+                let Some(primary) = manifest.signature(builtin) else {
+                    return true;
+                };
+                let overloads = manifest.overloads(builtin);
+                let has_overloads = overloads.is_some_and(|list| !list.is_empty());
+                std::iter::once(primary)
+                    .chain(overloads.into_iter().flatten())
+                    .any(|sig| {
+                        if has_overloads {
+                            sig.parameters.len() == arity
+                                && (!require_callable_tail
+                                    || (arity > 0
+                                        && sig
+                                            .parameters
+                                            .get(arity - 1)
+                                            .is_some_and(Self::type_can_accept_callable)))
+                        } else {
+                            Self::params_accept_arity(
+                                &sig.parameters,
+                                sig.variadic.as_ref(),
+                                arity,
+                                require_callable_tail,
+                            )
+                        }
+                    })
+            }
+            ResolvedFunction::User(id) => self.functions.get(id.0 as usize).is_some_and(|decl| {
+                Self::params_accept_arity(&decl.parameters, None, arity, require_callable_tail)
+            }),
+            ResolvedFunction::External(symbol) => {
+                self.external_functions.get(&symbol).is_some_and(|sig| {
+                    Self::params_accept_arity(
+                        &sig.parameters,
+                        sig.variadic.as_ref(),
+                        arity,
+                        require_callable_tail,
+                    )
+                })
+            }
+            ResolvedFunction::Dynamic => match self.expression_type(callee) {
+                ScriptType::Callable {
+                    receiver,
+                    parameters,
+                    ..
+                } => {
+                    let full_len = usize::from(receiver.is_some()) + parameters.len();
+                    if full_len != arity {
+                        return false;
+                    }
+                    if require_callable_tail {
+                        return arity > 0
+                            && receiver
+                                .as_deref()
+                                .into_iter()
+                                .chain(parameters.iter())
+                                .nth(arity - 1)
+                                .is_some_and(Self::type_can_accept_callable);
+                    }
+                    true
+                }
+                ScriptType::Function | ScriptType::Any | ScriptType::Never => true,
+                _ => false,
+            },
+        }
+    }
+
+    fn emit_unexpected_trailing_arity_error(
+        &mut self,
+        function: ResolvedFunction,
+        callee: &'hir HirExpr<'hir>,
+        literal_signature: Option<&crate::FunctionSignature>,
+        base_arity: usize,
+        direct_arity: usize,
+        span: Span,
+    ) {
+        if let Some(sig) = literal_signature {
+            self.error(
+                format!(
+                    "function expects {} arguments, got {direct_arity}",
+                    sig.parameters.len()
+                ),
+                span,
+            );
+            return;
+        }
+        match function {
+            ResolvedFunction::Builtin(builtin) => {
+                if let Some(manifest) = self.manifest {
+                    if manifest
+                        .overloads(builtin)
+                        .is_some_and(|list| !list.is_empty())
+                    {
+                        self.error(
+                            format!("no matching overload accepts {direct_arity} arguments"),
+                            span,
+                        );
+                        return;
+                    }
+                    if let Some(signature) = manifest.signature(builtin) {
+                        let required = signature
+                            .parameters
+                            .iter()
+                            .rposition(|p| !matches!(p, ScriptType::Optional(_)))
+                            .map_or(0, |index| index + 1);
+                        let maximum = signature.variadic.as_ref().map_or_else(
+                            || signature.parameters.len().to_string(),
+                            |_| "unbounded".into(),
+                        );
+                        self.error(
+                            format!(
+                                "function expects {required} to {maximum} arguments, got {direct_arity}"
+                            ),
+                            span,
+                        );
+                        return;
+                    }
+                }
+            }
+            ResolvedFunction::User(id) => {
+                if let Some(decl) = self.functions.get(id.0 as usize) {
+                    self.error(
+                        format!(
+                            "function expects {} arguments, got {direct_arity}",
+                            decl.parameters.len()
+                        ),
+                        span,
+                    );
+                    return;
+                }
+            }
+            ResolvedFunction::External(symbol) => {
+                if let Some(sig) = self.external_functions.get(&symbol) {
+                    self.error(
+                        format!(
+                            "function expects {} arguments, got {direct_arity}",
+                            sig.parameters.len()
+                        ),
+                        span,
+                    );
+                    return;
+                }
+            }
+            ResolvedFunction::Dynamic => {
+                if let ScriptType::Callable {
+                    receiver,
+                    parameters,
+                    ..
+                } = self.expression_type(callee)
+                {
+                    let expected_len = usize::from(receiver.is_some()) + parameters.len();
+                    self.error(
+                        format!("function expects {expected_len} arguments, got {direct_arity}"),
+                        span,
+                    );
+                    return;
+                }
+            }
+        }
+        self.error(
+            format!("function expects {base_arity} arguments, got {direct_arity}"),
+            span,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_lowering_call(
+        &mut self,
+        call_span: Span,
+        callee: &'hir HirExpr<'hir>,
+        function: ResolvedFunction,
+        receiver: Option<&'hir HirExpr<'hir>>,
+        mut explicit_types: Vec<ScriptType>,
+        literal_signature: Option<&crate::FunctionSignature>,
+        arguments: &[crate::Argument],
+        trailing_block: Option<&crate::Block>,
+        expected_result: Option<&ScriptType>,
+    ) -> &'hir HirExpr<'hir> {
+        if literal_signature.is_none()
+            && explicit_types.is_empty()
+            && let Some(expected) = expected_result.filter(|ty| **ty != ScriptType::Any)
+            && let Some((type_parameters, _, result)) = self.generic_signature(function)
+            && !type_parameters.is_empty()
+        {
+            let expected = match expected {
+                ScriptType::Union(arms) => {
+                    let mut plain = arms.iter().filter(|arm| {
+                        !matches!(arm, ScriptType::Callable { receiver: None, parameters, .. } if parameters.is_empty())
+                    });
+                    match (plain.next(), plain.next()) {
+                        (Some(single), None)
+                            if arms.iter().any(|arm| {
+                                matches!(arm, ScriptType::Callable { receiver: None, parameters, result } if parameters.is_empty() && result.as_ref() == single)
+                            }) =>
+                        {
+                            single
+                        }
+                        _ => expected,
+                    }
+                }
+                _ => expected,
+            };
+            let mut substitutions = BTreeMap::new();
+            infer_type_argument(&result, expected, &mut substitutions);
+            if let Some(types) = type_parameters
+                .iter()
+                .map(|parameter| substitutions.get(parameter).cloned())
+                .collect::<Option<Vec<_>>>()
+            {
+                explicit_types = types;
+            }
+        }
+        let overload_candidates: Option<
+            Vec<(&crate::FunctionSignature, BTreeMap<SymbolId, ScriptType>)>,
+        > = if literal_signature.is_none()
+            && let ResolvedFunction::Builtin(builtin) = function
+            && let Some(manifest) = self.manifest
+            && let Some(overloads) = manifest.overloads(builtin)
+            && !overloads.is_empty()
+        {
+            let total_arity = arguments.len()
+                + usize::from(receiver.is_some())
+                + usize::from(trailing_block.is_some());
+            let mut matching = Vec::new();
+            for sig in manifest.signature(builtin).into_iter().chain(overloads.iter()) {
+                if sig.parameters.len() == total_arity {
+                    matching.push((sig, BTreeMap::new()));
+                }
+            }
+            Some(matching)
+        } else {
+            None
+        };
+        if let Some(mut candidates) = overload_candidates {
+            let mut lowered_args = Vec::with_capacity(
+                arguments.len()
+                    + usize::from(receiver.is_some())
+                    + usize::from(trailing_block.is_some()),
+            );
+            if let Some(receiver) = receiver {
+                lowered_args.push(HirArgument {
+                    label: None,
+                    value: receiver,
+                    span: receiver.span,
+                });
+            }
+            for argument in arguments.iter() {
+                let pos = lowered_args.len();
+                let expected = if candidates.len() == 1 {
+                    candidates[0]
+                        .0
+                        .parameters
+                        .get(pos)
+                        .map(|ty| self.substituted_type(ty, &candidates[0].1, argument.span))
+                } else if !candidates.is_empty() {
+                    let first = candidates[0]
+                        .0
+                        .parameters
+                        .get(pos)
+                        .map(|ty| self.substituted_type(ty, &candidates[0].1, argument.span));
+                    let all_same = first.is_some() && {
+                        let mut same = true;
+                        for (sig, b) in &candidates[1..] {
+                            let other = sig
+                                .parameters
+                                .get(pos)
+                                .map(|ty| self.substituted_type(ty, b, argument.span));
+                            if other != first {
+                                same = false;
+                                break;
+                            }
+                        }
+                        same
+                    };
+                    if all_same {
+                        first
+                    } else if matches!(argument.value.kind, ExprKind::Symbol(_)) {
+                        let mut found: Option<ScriptType> = None;
+                        let mut ambiguous = false;
+                        for (sig, b) in &candidates {
+                            if let Some(ty) = sig.parameters.get(pos) {
+                                let sub = self.substituted_type(ty, b, argument.span);
+                                if matches!(sub, ScriptType::Enum { .. }) {
+                                    if found.is_some() {
+                                        ambiguous = true;
+                                        break;
+                                    }
+                                    found = Some(sub);
+                                }
+                            }
+                        }
+                        if ambiguous { None } else { found }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let direct = self.direct_callee;
+                self.direct_callee = false;
+                let value = self.lower_expression_expected(&argument.value, expected.as_ref());
+                self.direct_callee = direct;
+                let actual = self.expression_type(value).clone();
+                let mut next = Vec::new();
+                for (sig, bindings) in candidates.iter() {
+                    if let Some(param) = sig.parameters.get(pos) {
+                        let mut trial = bindings.clone();
+                        infer_type_argument(param, &actual, &mut trial);
+                        let expected_sub = self.substituted_type(param, &trial, argument.span);
+                        if expected_sub.accepts_native_argument(&actual) {
+                            next.push((*sig, trial));
+                        }
+                    }
+                }
+                if !next.is_empty() {
+                    candidates = next;
+                }
+                lowered_args.push(HirArgument {
+                    label: argument.label.as_deref().map(|label| self.symbol(label)),
+                    value,
+                    span: argument.span,
+                });
+            }
+            if let Some(block) = trailing_block {
+                let pos = lowered_args.len();
+                let expected = if candidates.len() == 1 {
+                    candidates[0]
+                        .0
+                        .parameters
+                        .get(pos)
+                        .map(|ty| self.substituted_type(ty, &candidates[0].1, block.span))
+                } else {
+                    None
+                };
+                let direct = self.direct_callee;
+                self.direct_callee = false;
+                let closure = self.lower_trailing_closure(block, expected.as_ref());
+                self.direct_callee = direct;
+                let actual = self.expression_type(closure).clone();
+                let mut next = Vec::new();
+                for (sig, bindings) in candidates.iter() {
+                    if let Some(param) = sig.parameters.get(pos) {
+                        let mut trial = bindings.clone();
+                        infer_type_argument(param, &actual, &mut trial);
+                        let expected_sub = self.substituted_type(param, &trial, block.span);
+                        if expected_sub.accepts_native_argument(&actual) {
+                            next.push((*sig, trial));
+                        }
+                    }
+                }
+                if !next.is_empty() {
+                    candidates = next;
+                }
+                lowered_args.push(HirArgument {
+                    label: None,
+                    value: closure,
+                    span: block.span,
+                });
+            }
+            let lowered_args = self.arena.alloc_slice_copy(&lowered_args);
+            let result_ty = if let Some((sig, bindings)) = candidates.first() {
+                for (parameter, argument) in sig.parameters.iter().zip(lowered_args) {
+                    let expected = self.substituted_type(parameter, bindings, argument.span);
+                    let actual = self.expression_type(argument.value).clone();
+                    self.check_assignment(&expected, &actual, argument.span);
+                }
+                for (param_sym, protocol) in &sig.auto_bounds {
+                    if let Some(bound_ty) = bindings.get(param_sym) {
+                        if let Err(message) = satisfies_auto_protocol(
+                            bound_ty,
+                            protocol,
+                            &self.current_auto_bounds,
+                        ) {
+                            self.error(message, call_span);
+                        }
+                    }
+                }
+                self.substituted_type(&sig.result, bindings, call_span)
+            } else {
+                self.error(
+                    format!(
+                        "no matching overload accepts {} arguments",
+                        lowered_args.len()
+                    ),
+                    call_span,
+                );
+                ScriptType::Never
+            };
+            return self.alloc_expression(
+                HirExprKind::Call {
+                    type_bindings: &[],
+                    callee,
+                    arguments: lowered_args,
+                    function,
+                },
+                result_ty,
+                call_span,
+            );
+        }
+        let (mut expected_parameters, expected_variadic) = match function {
+            ResolvedFunction::Builtin(builtin) => literal_signature
+                .or_else(|| {
+                    self.manifest
+                        .and_then(|manifest| manifest.signature(builtin))
+                })
+                .map(|signature| (signature.parameters.clone(), signature.variadic.clone()))
+                .map_or((None, None), |(parameters, variadic)| {
+                    (Some(parameters), variadic)
+                }),
+            ResolvedFunction::User(function) => self
+                .functions
+                .get(function.0 as usize)
+                .map(|function| (Some(function.parameters.clone()), None))
+                .unwrap_or((None, None)),
+            _ => match self.expression_type(callee) {
+                ScriptType::Callable {
+                    receiver: expected_recv,
+                    parameters,
+                    ..
+                } => {
+                    let mut full = Vec::with_capacity(
+                        usize::from(expected_recv.is_some()) + parameters.len(),
+                    );
+                    if let Some(recv) = expected_recv {
+                        full.push((**recv).clone());
+                    }
+                    full.extend(parameters.iter().cloned());
+                    (Some(full), None)
+                }
+                _ => (None, None),
+            },
+        };
+        if literal_signature.is_none()
+            && !explicit_types.is_empty()
+            && let Some((type_parameters, _, _)) = self.generic_signature(function)
+            && let Some(parameters) = &mut expected_parameters
+        {
+            let substitutions = type_parameters
+                .iter()
+                .copied()
+                .zip(explicit_types.iter().cloned())
+                .collect();
+            for parameter in parameters {
+                *parameter = self.substituted_type(parameter, &substitutions, call_span);
+            }
+        }
+        // Context flows left to right: the receiver and preceding
+        // arguments determine the input types of subsequent closures.
+        let mut contextual_bindings = if literal_signature.is_some() {
+            BTreeMap::new()
+        } else {
+            self.infer_call_types(function, callee, &[])
+        };
+        if let Some(signature) = literal_signature
+            && let Some(expected) = expected_result.filter(|ty| **ty != ScriptType::Any)
+        {
+            infer_type_argument(&signature.result, expected, &mut contextual_bindings);
+        }
+        let mut arguments = arguments
+            .iter()
+            .enumerate()
+            .map(|(index, argument)| {
+                let parameter = expected_parameters
+                    .as_ref()
+                    .and_then(|parameters| {
+                        parameters.get(index + usize::from(receiver.is_some()))
+                    })
+                    .or(expected_variadic.as_ref());
+                let expected =
+                    parameter.map(|ty| self.substituted_type(ty, &contextual_bindings, argument.span));
+                let direct = self.direct_callee;
+                self.direct_callee = false;
+                let value = self.lower_expression_expected(&argument.value, expected.as_ref());
+                self.direct_callee = direct;
+                if let Some(parameter) = parameter {
+                    infer_type_argument(
+                        parameter,
+                        self.expression_type(value),
+                        &mut contextual_bindings,
+                    );
+                }
+                HirArgument {
+                    label: argument.label.as_deref().map(|label| self.symbol(label)),
+                    value,
+                    span: argument.span,
+                }
+            })
+            .collect::<Vec<_>>();
+        if let Some(receiver) = receiver {
+            arguments.insert(
+                0,
+                HirArgument {
+                    label: None,
+                    value: receiver,
+                    span: receiver.span,
+                },
+            );
+        }
+        if let Some(block) = trailing_block {
+            let expected = expected_parameters
+                .as_ref()
+                .and_then(|parameters| parameters.get(arguments.len()))
+                .map(|ty| self.substituted_type(ty, &contextual_bindings, block.span));
+            let direct = self.direct_callee;
+            self.direct_callee = false;
+            let closure = self.lower_trailing_closure(block, expected.as_ref());
+            self.direct_callee = direct;
+            if let Some(parameter) = expected.as_ref() {
+                infer_type_argument(
+                    parameter,
+                    self.expression_type(closure),
+                    &mut contextual_bindings,
+                );
+            }
+            arguments.push(HirArgument {
+                label: None,
+                value: closure,
+                span: block.span,
+            });
+        }
+        // Match native optional-argument semantics with ordinary calls:
+        // omitted trailing Optional parameters are explicit none values.
+        if !matches!(function, ResolvedFunction::Builtin(_))
+            && let Some(parameters) = &expected_parameters
+            && arguments.len() < parameters.len()
+            && parameters[arguments.len()..]
+                .iter()
+                .all(|ty| matches!(ty, ScriptType::Optional(_)))
+        {
+            for ty in &parameters[arguments.len()..] {
+                let value = self.alloc_expression(
+                    HirExprKind::Literal(HirLiteral::Null),
+                    ty.clone(),
+                    call_span,
+                );
+                arguments.push(HirArgument {
+                    label: None,
+                    value,
+                    span: call_span,
+                });
+            }
+        }
+        let arguments = self.arena.alloc_slice_copy(&arguments);
+        if let Some(signature) = literal_signature {
+            if arguments.len() != signature.parameters.len() {
+                self.error(
+                    format!(
+                        "function expects {} arguments, got {}",
+                        signature.parameters.len(),
+                        arguments.len()
+                    ),
+                    call_span,
+                );
+            }
+            for (parameter, argument) in signature.parameters.iter().zip(arguments) {
+                let parameter =
+                    self.substituted_type(parameter, &contextual_bindings, argument.span);
+                self.check_assignment(
+                    &parameter,
+                    &self.expression_type(argument.value).clone(),
+                    argument.span,
+                );
+            }
+            if let Some(expected) = &signature.receiver
+                && let HirExprKind::Member { object, .. } = callee.kind
+            {
+                self.check_assignment(
+                    expected,
+                    &self.expression_type(object).clone(),
+                    object.span,
+                );
+            }
+        } else {
+            self.check_call(function, callee, arguments, &explicit_types, call_span);
+        }
+        let ty = if let Some(signature) = literal_signature {
+            self.substituted_type(&signature.result, &contextual_bindings, call_span)
+        } else if self.expression_type(callee) == &ScriptType::Never {
+            ScriptType::Never
+        } else if function == ResolvedFunction::Dynamic {
+            match self.expression_type(callee) {
+                ScriptType::Callable { result, .. } => (**result).clone(),
+                ScriptType::Function => {
+                    self.call_result(function, callee, arguments, &explicit_types)
+                }
+                _ => ScriptType::Never,
+            }
+        } else {
+            self.call_result(function, callee, arguments, &explicit_types)
+        };
+        let bindings = if literal_signature.is_some() {
+            contextual_bindings
+        } else if let Some((type_parameters, _, _)) = self.generic_signature(function) {
+            if explicit_types.is_empty() {
+                self.infer_call_types(function, callee, arguments)
+            } else {
+                type_parameters
+                    .iter()
+                    .copied()
+                    .zip(explicit_types.iter().cloned())
+                    .collect()
+            }
+        } else {
+            BTreeMap::new()
+        };
+        let auto_bounds: Vec<(SymbolId, String)> = match function {
+            ResolvedFunction::User(id) => self.functions[id.0 as usize].auto_bounds.clone(),
+            ResolvedFunction::External(symbol) => self
+                .external_functions
+                .get(&symbol)
+                .map(|sig| sig.auto_bounds.clone())
+                .unwrap_or_default(),
+            ResolvedFunction::Builtin(id) => self
+                .manifest
+                .and_then(|m| m.signature(id))
+                .map(|sig| sig.auto_bounds.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        for (parameter, protocol) in auto_bounds {
+            let Some(actual) = bindings.get(&parameter) else {
+                self.error(
+                    format!(
+                        "cannot infer generic type argument for auto protocol `{protocol}`; specify a type argument"
+                    ),
+                    call_span,
+                );
+                continue;
+            };
+            if let Err(reason) =
+                satisfies_auto_protocol(actual, &protocol, &self.current_auto_bounds)
+            {
+                self.error(reason, call_span);
+            }
+        }
+        let witnesses = match function {
+            ResolvedFunction::User(id) => self.functions[id.0 as usize].witnesses.clone(),
+            _ => Vec::new(),
+        };
+        let mut actual_arguments = arguments.to_vec();
+        for witness in witnesses {
+            let Some(actual) = bindings.get(&witness.parameter) else {
+                self.error(
+                    "cannot infer the constrained generic argument; specify a type argument",
+                    call_span,
+                );
+                continue;
+            };
+            let signature = self.substituted_type(&witness.signature, &bindings, call_span);
+            let value = if let ScriptType::TypeParameter(parameter) = actual {
+                let inherited = self
+                    .witness_locals
+                    .iter()
+                    .find(|(candidate, _)| {
+                        candidate.parameter == *parameter
+                            && candidate.protocol == witness.protocol
+                            && candidate.method == witness.method
+                            && candidate.signature == signature
+                    })
+                    .cloned();
+                inherited.map(|(_, local)| {
+                    self.alloc_expression(HirExprKind::Local(local), signature.clone(), call_span)
+                })
+            } else {
+                let owner = self.types.intern(actual.clone());
+                let method = self.symbols.resolve(witness.method).unwrap_or("<unknown>");
+                let method = self.symbol(&format!("protocol#{}#{method}", witness.protocol));
+                let implementation = self.methods.get(&(owner, method)).copied();
+                implementation.and_then(|id| {
+                    if self.function_type(id) != signature {
+                        return None;
+                    }
+                    Some(self.alloc_expression(
+                        HirExprKind::Function(id),
+                        signature.clone(),
+                        call_span,
+                    ))
+                })
+            };
+            if let Some(value) = value {
+                actual_arguments.push(HirArgument {
+                    label: None,
+                    value,
+                    span: call_span,
+                });
+            } else {
+                self.error(
+                    format!(
+                        "type {actual:?} does not satisfy protocol `{}` with the required method signature",
+                        witness.protocol
+                    ),
+                    call_span,
+                );
+            }
+        }
+        let arguments = self.arena.alloc_slice_copy(&actual_arguments);
+        let bindings = bindings
+            .into_iter()
+            .map(|(name, ty)| (name, self.types.intern(ty)))
+            .collect::<Vec<_>>();
+        self.alloc_expression(
+            HirExprKind::Call {
+                type_bindings: self.arena.alloc_slice_copy(&bindings),
+                callee,
+                arguments,
+                function,
+            },
+            ty,
+            call_span,
+        )
+    }
+
     fn lower_trailing_closure(
         &mut self,
         block: &crate::Block,

@@ -629,17 +629,57 @@ impl<'a, 'b> Scanner<'a, 'b> {
                     crate::intrinsics::resolve(&name).is_some() || crate::intrinsics::binary(&name).is_some()
                 });
                 let (function, native) = self.resolved_call(callee);
+                let has_trailing_callable = trailing_block.is_some()
+                    || arguments.last().is_some_and(|arg| arg.trailing);
+                let total_args = arguments.len() + usize::from(trailing_block.is_some());
                 if intrinsic {
                     // Compiler intrinsics are resolved from their canonical
                     // definitions, never from a public callable-name whitelist.
                 } else if let Some(id) = function {
                     self.call(id);
+                    let direct_params = self.index.functions[id]
+                        .parameters
+                        .len()
+                        .saturating_sub(usize::from(self.index.functions[id].receiver.is_some()));
+                    if has_trailing_callable && total_args > direct_params {
+                        if let Some(owner) = self.binding(expression).owner
+                            && let Ok(Some(call_id)) = self.member(&self.index.methods, &owner, "call")
+                        {
+                            self.call(call_id);
+                        } else {
+                            self.unknown();
+                        }
+                    }
                 } else if let Some(id) = native {
                     self.native(id);
+                    let direct_accepts = self.index.natives.signature(id).is_none_or(|primary| {
+                        std::iter::once(primary)
+                            .chain(self.index.natives.overloads(id).into_iter().flatten())
+                            .any(|sig| sig.variadic.is_some() || total_args <= sig.parameters.len())
+                    });
+                    if has_trailing_callable && !direct_accepts {
+                        if let Some(owner) = self.binding(expression).owner
+                            && let Ok(Some(call_id)) = self.member(&self.index.methods, &owner, "call")
+                        {
+                            self.call(call_id);
+                        } else {
+                            self.unknown();
+                        }
+                    }
                 } else if self.direct_name(callee)
                     .is_some_and(|name| self.index.constructors.contains(&name))
                     || matches!(&callee.kind, ExprKind::Symbol(name) if self.index.variants.contains(name)) {
-                    // Nominal/enum construction only evaluates its arguments.
+                    // Nominal/enum construction only evaluates its arguments, unless a trailing
+                    // callable invokes `Callable.call` on the constructed value.
+                    if has_trailing_callable {
+                        if let Some(owner) = self.binding(expression).owner
+                            && let Ok(Some(call_id)) = self.member(&self.index.methods, &owner, "call")
+                        {
+                            self.call(call_id);
+                        } else {
+                            self.unknown();
+                        }
+                    }
                 } else {
                     self.unknown();
                 }

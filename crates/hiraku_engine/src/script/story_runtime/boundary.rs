@@ -635,7 +635,7 @@ mod tests {
             "choice_bounds.hks",
             r#"
                 choice("Pick") {
-                    option("Locked") { log("locked") }.enable(false)
+                    option("Locked").enable(false) { log("locked") }
                     option("Open") { log("open") }
                 }
                 log("done")
@@ -693,5 +693,89 @@ mod tests {
         assert!(story.accepts_boundary_response(&Value::Unit));
         assert!(!story.accepts_boundary_response(&Value::Int(0)));
         assert!(!story.accepts_choice_response(&Value::Int(0)));
+    }
+
+    #[test]
+    fn option_builder_callable_chain_preserves_params_localization_and_must_consume() {
+        let code = compile_story_bytecode(
+            "option_builder.hks",
+            r#"
+                let hasOfficeKey = false
+                let picked = choice("调查哪里？") {
+                    option("是#id[opt.formal]")
+                        .enable(hasOfficeKey)
+                        .params(.{ tag: "locked", hint: "需要办公室钥匙" }) {
+                        log("office")
+                    }
+
+                    let second = option("生物教室").params(.{ tag: "lab" })
+                    second {
+                        log("lab")
+                    }
+                }
+                log("picked:" + picked.toString())
+            "#,
+        )
+        .expect("compile option builder script");
+        let mut story = StoryRuntime::new(code).expect("start runtime");
+
+        let Some(StoryRuntimeEvent::Choice {
+            prompt,
+            options,
+            enabled,
+            parameters,
+        }) = story.step().expect("reach choice")
+        else {
+            panic!("expected Choice event");
+        };
+
+        assert_eq!(prompt, "调查哪里？");
+        assert_eq!(options, vec!["是".to_string(), "生物教室".to_string()]);
+        assert_eq!(enabled, vec![false, true]);
+        assert!(parameters[0].is_some());
+        assert!(parameters[1].is_some());
+
+        // Verify eager LocalizableText capture was not clobbered by `.params(...)` strings.
+        let Some(super::ChoiceBuildState::AwaitingSelection {
+            options: stored_opts,
+            ..
+        }) = story.choices.last().map(|f| &f.state)
+        else {
+            panic!("expected AwaitingSelection frame");
+        };
+        assert_eq!(stored_opts.len(), 2);
+        assert!(
+            stored_opts[0]
+                .text
+                .as_ref()
+                .is_some_and(|t| format!("{t:?}").contains("opt.formal")),
+            "expected preserved #id[opt.formal] on first option, got: {:?}",
+            stored_opts[0].text
+        );
+
+        story.resume(Value::Int(1)).expect("select second option");
+        assert_eq!(
+            story.step().expect("run branch"),
+            Some(StoryRuntimeEvent::Effect(StoryEffect::Log("lab".into())))
+        );
+        assert_eq!(
+            story.step().expect("after choice"),
+            Some(StoryRuntimeEvent::Effect(StoryEffect::Log("picked:1".into())))
+        );
+
+        // Unconsumed `OptionBuilder` (missing `{ ... }`) must fail compilation.
+        let err = compile_story_bytecode(
+            "unconsumed_option.hks",
+            r#"
+                choice("Pick") {
+                    option("孤儿选项").enable(true)
+                }
+            "#,
+        )
+        .expect_err("expected compile error for unconsumed OptionBuilder");
+        assert!(
+            err.contains("unused `OptionBuilder`"),
+            "expected unused OptionBuilder diagnostic, got: {err}"
+        );
     }
 }

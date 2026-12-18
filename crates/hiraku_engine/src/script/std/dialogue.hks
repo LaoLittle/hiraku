@@ -150,3 +150,11 @@ extend ActorBuilder: Colon<TextTemplate> {
         intrinsics.engine.actorBuilderSay(self, text)
     }
 }
+
+extend OptionBuilder: Callable<() -> Unit> {
+    type Output = Unit
+
+    global fn call(self, body: () -> Unit) {
+        intrinsics.engine.commitChoiceOption(self, body)
+    }
+}

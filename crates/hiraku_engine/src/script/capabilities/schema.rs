@@ -580,15 +580,38 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
     let option_type = registry
         .manifest()
         .symbols()
-        .find("ChoiceOption")
-        .expect("choice option type is registered");
+        .find("OptionBuilder")
+        .expect("option builder type is registered");
+    registry.set_must_consume_type(
+        "OptionBuilder",
+        "unused `OptionBuilder`; attach a branch body `{ ... }` to register the choice option",
+    );
     registry
         .set_signature(
             option,
             hiraku_script::FunctionSignature {
                 receiver: Some(ScriptType::Named(builder_type)),
+                parameters: vec![ScriptType::TextTemplate],
+                variadic: None,
+                result: ScriptType::Named(option_type),
+                auto_bounds: Vec::new(),
+            },
+        )
+        .expect("option signature must target its registered builtin");
+    let commit_option = registry
+        .register_raw_fn(
+            "intrinsics.engine.commitChoiceOption",
+            hiraku_script::NativeEffect::Control,
+            async_capability_placeholder,
+        )
+        .expect("built-in `intrinsics.engine.commitChoiceOption` registration must be unique");
+    registry
+        .set_signature(
+            commit_option,
+            hiraku_script::FunctionSignature {
+                receiver: None,
                 parameters: vec![
-                    ScriptType::TextTemplate,
+                    ScriptType::Named(option_type),
                     ScriptType::Callable {
                         receiver: None,
                         parameters: Vec::new(),
@@ -596,11 +619,14 @@ fn story_registry() -> NativeRegistry<StoryHostContext> {
                     },
                 ],
                 variadic: None,
-                result: ScriptType::Named(option_type),
+                result: ScriptType::Unit,
                 auto_bounds: Vec::new(),
             },
         )
-        .expect("option signature must target its registered builtin");
+        .expect("commitChoiceOption signature must target its registered builtin");
+    registry
+        .require_capability(commit_option, crate::script::stdlib::DIALOGUE_CAPABILITY)
+        .expect("commitChoiceOption capability is valid");
     registry
 }
 
@@ -608,6 +634,7 @@ pub(crate) struct StoryControlBuiltins {
     pub(crate) random_int: BuiltinId,
     pub(crate) enable_option: BuiltinId,
     pub(crate) option_parameters: BuiltinId,
+    pub(crate) commit_option: BuiltinId,
     pub(crate) goto: BuiltinId,
     pub(crate) sequence: BuiltinId,
     pub(crate) parallel: BuiltinId,
@@ -635,6 +662,9 @@ impl StoryControlBuiltins {
             option_parameters: manifest
                 .resolve("params")
                 .expect("option params is registered"),
+            commit_option: manifest
+                .resolve("intrinsics.engine.commitChoiceOption")
+                .expect("commitChoiceOption is registered"),
             goto: manifest
                 .resolve_selector("story", "goto")
                 .expect("story.goto is registered"),

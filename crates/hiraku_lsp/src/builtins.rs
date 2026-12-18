@@ -84,7 +84,7 @@ pub(crate) fn fluent_constructor_builder_type(callee: &str) -> Option<&'static s
         "movie" => Some("MovieBuilder"),
         "delay" => Some("DelayBuilder"),
         "choice" => Some("ChoiceBuilder"),
-        "option" => Some("ChoiceOption"),
+        "option" => Some("OptionBuilder"),
         "guide" => Some("GuideBuilder"),
         _ => None,
     }
@@ -381,7 +381,7 @@ fn bucket_for_type(type_name: &str) -> (&'static str, Option<String>) {
         "CountdownBuilder" | "Countdown" | "CountdownResetBuilder" => {
             ("clock", Some("clock".to_string()))
         }
-        "ChoiceBuilder" | "ChoiceOption" | "Task" | "DelayBuilder" | "DelayOperation" => {
+        "ChoiceBuilder" | "OptionBuilder" | "Task" | "DelayBuilder" | "DelayOperation" => {
             ("story", Some("story".to_string()))
         }
         "UiNode" | "UiEffect" | "UiLength" | "UiOverlayBuilder" | "UiMountBuilder"

@@ -597,6 +597,8 @@ impl StoryRuntime {
                                     prompt,
                                     prompt_text,
                                     options: Vec::new(),
+                                    pending_options: std::collections::BTreeMap::new(),
+                                    next_pending_option: 0,
                                 },
                             });
                         }
@@ -642,7 +644,8 @@ impl StoryRuntime {
                             )?;
                         }
                         StoryCallOutcome::Control(
-                            control @ (StoryControl::AddChoiceOption { .. }
+                            control @ (StoryControl::BeginChoiceOption { .. }
+                            | StoryControl::CommitChoiceOption { .. }
                             | StoryControl::SetChoiceParameters { .. }
                             | StoryControl::EnableChoiceOption { .. }
                             | StoryControl::EnterScope { .. }),

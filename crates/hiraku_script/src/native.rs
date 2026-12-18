@@ -66,6 +66,7 @@ pub struct NativeRegistry<C> {
     replay_policies: BTreeMap<BuiltinId, NativeReplayPolicy>,
     callable_names: BTreeMap<BuiltinId, String>,
     statement_commits: BTreeSet<BuiltinId>,
+    must_consume_types: BTreeMap<String, String>,
     removed_functions: BTreeMap<String, String>,
     removed_selectors: BTreeMap<String, BTreeMap<String, String>>,
     migration_hints: BTreeMap<BuiltinId, String>,
@@ -97,6 +98,7 @@ impl<C> NativeRegistry<C> {
             replay_policies: BTreeMap::new(),
             callable_names: BTreeMap::new(),
             statement_commits: BTreeSet::new(),
+            must_consume_types: BTreeMap::new(),
             removed_functions: BTreeMap::new(),
             removed_selectors: BTreeMap::new(),
             migration_hints: BTreeMap::new(),
@@ -173,6 +175,17 @@ impl<C> NativeRegistry<C> {
 
     pub fn signature(&self, builtin: BuiltinId) -> Option<&FunctionSignature> {
         self.signatures.get(&builtin)
+    }
+
+    /// Marks a registered nominal type as an ephemeral builder that must be explicitly consumed
+    /// (rather than silently dropped as an expression statement or unconsumed local binding).
+    pub fn set_must_consume_type(
+        &mut self,
+        type_name: impl Into<String>,
+        diagnostic: impl Into<String>,
+    ) {
+        self.must_consume_types
+            .insert(type_name.into(), diagnostic.into());
     }
 
     /// Marks an already typed callable as the unique commit for its input type.
@@ -843,6 +856,7 @@ impl<C> NativeRegistry<C> {
         .with_effects(self.effects.clone())
         .with_replay_policies(self.replay_policies.clone())
         .with_statement_commits(self.statement_commits.clone())
+        .with_must_consume_types(self.must_consume_types.clone())
         .with_migration_metadata(
             self.removed_functions.clone(),
             self.removed_selectors.clone(),

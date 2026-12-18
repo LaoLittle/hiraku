@@ -86,9 +86,14 @@ pub(super) fn validate(
         }
         let mut state = State::default();
         state.owned.extend(function.parameters.iter().copied());
-        validator.block(function.body, &mut state, Some(result), Some(result));
+        if validator.block(function.body, &mut state, Some(result), Some(result)) {
+            validator.check_unconsumed_locals(&state);
+        }
     }
-    validator.block(program.entry, &mut State::default(), None, None);
+    let mut entry_state = State::default();
+    if validator.block(program.entry, &mut entry_state, None, None) {
+        validator.check_unconsumed_locals(&entry_state);
+    }
     validator.errors
 }
 
@@ -134,6 +139,24 @@ impl<'a, 'hir> Validator<'a, 'hir> {
 
     fn is_builder(&self, ty: &ScriptType) -> bool {
         self.ephemeral.contains(ty)
+    }
+
+    fn must_consume_message(&self, ty: &ScriptType) -> Option<&'a str> {
+        let ScriptType::Named(sym) = ty else {
+            return None;
+        };
+        let name = self.program.symbols.resolve(*sym)?;
+        self.manifest?.must_consume_message(name)
+    }
+
+    fn check_unconsumed_locals(&mut self, state: &State) {
+        for &id in &state.owned {
+            if !state.moved.contains(&id)
+                && let Some(msg) = self.must_consume_message(self.local_type(id))
+            {
+                self.error(msg, self.program.locals[id.0 as usize].span);
+            }
+        }
     }
 
     fn contains_builder(&self, ty: &ScriptType) -> bool {
@@ -255,6 +278,7 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                         self.boundary(result, self.ty(value.ty), value.span);
                         self.expression(value, state, result, Usage::Move);
                     }
+                    self.check_unconsumed_locals(state);
                     false
                 }
                 HirStmtKind::Let {
@@ -318,10 +342,18 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                     self.expression(value, state, result, Usage::Move)
                 }
                 HirStmtKind::Expr(value) => {
+                    let is_returned_tail = index + 1 == block.statements.len()
+                        && tail.is_some_and(|expected| expected == self.ty(value.ty));
                     if index + 1 == block.statements.len() && tail.is_some() {
                         self.boundary(tail, self.ty(value.ty), value.span);
                     }
-                    self.expression(value, state, result, Usage::Move)
+                    let continues = self.expression(value, state, result, Usage::Move);
+                    if !is_returned_tail
+                        && let Some(msg) = self.must_consume_message(self.ty(value.ty))
+                    {
+                        self.error(msg, value.span);
+                    }
+                    continues
                 }
                 HirStmtKind::If {
                     condition,
@@ -338,6 +370,14 @@ impl<'a, 'hir> Validator<'a, 'hir> {
                         .is_none_or(|block| self.block(block, &mut else_state, result, None));
                     match (then_continues, else_continues) {
                         (true, true) => {
+                            for &id in &state.owned {
+                                if !state.moved.contains(&id)
+                                    && then_state.moved.contains(&id) != else_state.moved.contains(&id)
+                                    && let Some(msg) = self.must_consume_message(self.local_type(id))
+                                {
+                                    self.error(msg, statement.span);
+                                }
+                            }
                             then_state.merge(else_state);
                             *state = then_state;
                         }

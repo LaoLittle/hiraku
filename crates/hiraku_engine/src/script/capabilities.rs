@@ -318,10 +318,13 @@ pub(crate) enum StoryControl {
         prompt_is_template: bool,
         closure: Value,
     },
-    AddChoiceOption {
+    BeginChoiceOption {
         builder: u64,
         label: String,
         label_is_template: bool,
+    },
+    CommitChoiceOption {
+        id: u64,
         closure: Value,
     },
     EnableChoiceOption {
@@ -463,10 +466,10 @@ fn is_callable(value: &Value) -> bool {
 pub(crate) struct ActorIdentity(pub(crate) u64);
 
 pub(crate) const CHOICE_BUILDER_HANDLE_TYPE: u32 = 0x43424c44;
-pub(crate) const CHOICE_OPTION_HANDLE_TYPE: u32 = 0x434f5054;
+pub(crate) const OPTION_BUILDER_HANDLE_TYPE: u32 = 0x434f5054;
 #[derive(Clone, Copy, hiraku_script::HksHandle)]
-#[hks(name = "ChoiceOption", handle_type = CHOICE_OPTION_HANDLE_TYPE)]
-pub(crate) struct ChoiceOptionHandle(pub(crate) u64);
+#[hks(name = "OptionBuilder", handle_type = OPTION_BUILDER_HANDLE_TYPE)]
+pub(crate) struct OptionBuilderHandle(pub(crate) u64);
 
 #[derive(Clone, Copy, hiraku_script::HksHandle)]
 #[hks(name = "CameraBuilder", handle_type = CAMERA_HANDLE_TYPE)]
@@ -525,7 +528,7 @@ fn is_finite_f32(value: f64) -> bool {
 
 #[hiraku_script::hks_module(effect = effect)]
 mod native_api {
-    use crate::script::capabilities::{ActorIdentity, ActorPlacement, AnimationSpec, CameraEffectScope, CameraHandle, CameraOperation, CameraProjection, CameraProjectionMode, CameraScope, ChoiceOptionHandle, Duration, Easing, NativeError, NativeSubmission, Point, ScriptDuration, StoryEffect, StoryHostContext, StoryWait, TextTemplate, Value, duration, is_finite_f32, scene_visuals};
+    use crate::script::capabilities::{ActorIdentity, ActorPlacement, AnimationSpec, CameraEffectScope, CameraHandle, CameraOperation, CameraProjection, CameraProjectionMode, CameraScope, Duration, Easing, NativeError, NativeSubmission, OptionBuilderHandle, Point, ScriptDuration, StoryEffect, StoryHostContext, StoryWait, TextTemplate, Value, duration, is_finite_f32, scene_visuals};
     #[cfg(test)]
     use crate::script::capabilities::{StoryNativeHost, compile_story_bytecode};
 
@@ -534,9 +537,9 @@ mod native_api {
     #[hks(name = "enable", receiver)]
     fn native_option_enable(
         _context: &mut StoryHostContext,
-        _option: ChoiceOptionHandle,
+        _option: OptionBuilderHandle,
         _enabled: bool,
-    ) -> Result<ChoiceOptionHandle, NativeError> {
+    ) -> Result<OptionBuilderHandle, NativeError> {
         Err(NativeError::message(
             "option enable requires the story choice builder",
         ))
@@ -545,9 +548,9 @@ mod native_api {
     #[hks(name = "params", receiver)]
     fn native_option_parameters(
         _context: &mut StoryHostContext,
-        _option: ChoiceOptionHandle,
+        _option: OptionBuilderHandle,
         _value: Value,
-    ) -> Result<ChoiceOptionHandle, NativeError> {
+    ) -> Result<OptionBuilderHandle, NativeError> {
         Err(NativeError::message(
             "option params requires the story choice builder",
         ))

@@ -319,6 +319,8 @@ pub struct BuiltinManifest {
     #[serde(default)]
     statement_commits: BTreeSet<BuiltinId>,
     #[serde(default)]
+    must_consume_types: BTreeMap<String, String>,
+    #[serde(default)]
     removed_functions: BTreeMap<String, String>,
     #[serde(default)]
     removed_selectors: BTreeMap<String, BTreeMap<String, String>>,
@@ -378,6 +380,7 @@ impl BuiltinManifest {
             effects: BTreeMap::new(),
             replay_policies: BTreeMap::new(),
             statement_commits: BTreeSet::new(),
+            must_consume_types: BTreeMap::new(),
             removed_functions: BTreeMap::new(),
             removed_selectors: BTreeMap::new(),
             migration_hints: BTreeMap::new(),
@@ -784,6 +787,19 @@ impl BuiltinManifest {
             .map(String::as_str)
     }
 
+    pub fn with_must_consume_types(mut self, types: BTreeMap<String, String>) -> Self {
+        self.must_consume_types = types;
+        self
+    }
+
+    pub fn must_consume_types(&self) -> &BTreeMap<String, String> {
+        &self.must_consume_types
+    }
+
+    pub fn must_consume_message(&self, type_name: &str) -> Option<&str> {
+        self.must_consume_types.get(type_name).map(String::as_str)
+    }
+
     pub fn statement_commits(&self) -> &BTreeSet<BuiltinId> {
         &self.statement_commits
     }
@@ -1017,6 +1033,7 @@ impl BuiltinManifest {
             effects: self.effects.clone(),
             replay_policies: self.replay_policies.clone(),
             statement_commits: self.statement_commits.clone(),
+            must_consume_types: self.must_consume_types.clone(),
             removed_functions: self.removed_functions.clone(),
             removed_selectors: self.removed_selectors.clone(),
             migration_hints: self.migration_hints.clone(),

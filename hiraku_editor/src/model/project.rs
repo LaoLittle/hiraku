@@ -5349,7 +5349,7 @@ mod tests {
         // Author entry.hks with one valid bg, one missing bg, and one choice option missing `.params(...)`.
         fs::write(
             ws.join("project/scripts/entry.hks"),
-            "bg(\"bg/019/002\").frame(50, 50, 1.125, 0, 1).time(300ms)\nbg(\"bg/default\").time(500ms)\nchoice(\"Pick\") {\n    option(\"One\") {\n        \"Narrator\": \"Hi\"\n    }\n    option(\"Two\") {\n        \"Narrator\": \"Bye\"\n    }.params(false)\n}\n",
+            "bg(\"bg/019/002\").frame(50, 50, 1.125, 0, 1).time(300ms)\nbg(\"bg/default\").time(500ms)\nchoice(\"Pick\") {\n    option(\"One\") {\n        \"Narrator\": \"Hi\"\n    }\n    option(\"Two\").params(false) {\n        \"Narrator\": \"Bye\"\n    }\n}\n",
         )
         .unwrap();
 
