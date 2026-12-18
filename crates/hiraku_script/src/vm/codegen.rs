@@ -168,15 +168,60 @@ fn compile_program(
         }
         regions[index].captures = captures.into_iter().collect();
     }
+    let hir_base = hir.symbols.symbols().len();
+    let final_symbols = symbols.manifest();
+    let final_base = final_symbols.symbols().len();
+    let mut nominal_type_symbols = Vec::new();
+    let nominal_types = hir
+        .nominal_types
+        .iter()
+        .map(|ty| {
+            crate::contract::map_type_symbols(ty, &mut |id| {
+                let idx = id.0 as usize;
+                if idx < hir_base {
+                    id
+                } else if let Some(name) = hir.nominal_type_symbols.get(idx - hir_base) {
+                    if let Some(existing) = final_symbols.find(name) {
+                        existing
+                    } else if let Some(pos) = nominal_type_symbols.iter().position(|s| s == name) {
+                        SymbolId((final_base + pos) as u32)
+                    } else {
+                        let pos = nominal_type_symbols.len();
+                        nominal_type_symbols.push(name.clone());
+                        SymbolId((final_base + pos) as u32)
+                    }
+                } else {
+                    id
+                }
+            })
+        })
+        .collect();
     Ok(Bytecode {
         debug: std::sync::Arc::new(debug),
         version: BYTECODE_VERSION,
         source_hash,
         builtin_manifest_hash: manifest.hash(),
-        symbols: symbols.manifest(),
+        symbols: final_symbols,
         global_types: hir.global_types.clone(),
         strings: strings.finish(),
         globals: hir.globals.iter().map(|global| global.name).collect(),
+        global_declarations: hir
+            .globals
+            .iter()
+            .map(|global| super::GlobalDeclaration {
+                name: global.name,
+                ty: hir
+                    .types
+                    .get(global.ty)
+                    .cloned()
+                    .unwrap_or(crate::ScriptType::Any),
+                mutable: global.mutable,
+                declared: global.span.is_some(),
+                embedding_owned: global.embedding_owned,
+            })
+            .collect(),
+        nominal_types,
+        nominal_type_symbols,
         global_layout: None,
         global_slots: Vec::new(),
         locals: hir.locals.iter().map(|local| local.name).collect(),

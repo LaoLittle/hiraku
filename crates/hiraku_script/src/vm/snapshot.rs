@@ -196,6 +196,7 @@ impl Vm {
                         read_only: std::mem::take(&mut snapshot.read_only_globals),
                         extra_names: Vec::new(),
                         initialized_modules: Default::default(),
+                        dormant_metadata: None,
                     },
                     &snapshot.objects,
                 )?

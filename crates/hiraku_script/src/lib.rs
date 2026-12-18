@@ -90,7 +90,11 @@ mod globals;
 mod module_effects;
 mod named;
 mod nanbox;
-pub use globals::{GlobalFrame, GlobalFrameSnapshot, GlobalLayout, GlobalRevision};
+pub use globals::{
+    EntryCoordinates, EntryGlobalOwner, EntryGlobalSchema, EntryGlobals, EntryGlobalsError,
+    EntryModuleCoordinate, EntrySchema, GlobalFrame, GlobalFrameSnapshot, GlobalLayout,
+    GlobalRevision, ImportedEntryGlobals,
+};
 mod value_heap;
 pub use fingerprint::ProgramFingerprint;
 pub use string_pool::SharedStrings;
@@ -158,8 +162,8 @@ pub use span::Span;
 pub use string_pool::{StringId, StringPool};
 pub use symbol::{SymbolId, SymbolInterner, SymbolManifest};
 pub use vm::{
-    BYTECODE_VERSION, Bytecode, CompileError, Constant, Instruction, SymbolCall, Vm, VmError,
-    VmEvent, VmSnapshot, VmStatus, compile_with_manifest,
+    BYTECODE_VERSION, Bytecode, CompileError, Constant, GlobalDeclaration, Instruction, SymbolCall,
+    Vm, VmError, VmEvent, VmSnapshot, VmStatus, compile_with_manifest,
 };
 /// Source code of the bundled HKS core standard library (`std/core.hks`).
 pub const CORE_STDLIB_SOURCE: &str = include_str!("std/core.hks");

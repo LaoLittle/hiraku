@@ -23,6 +23,20 @@ use crate::{
 
 pub const BYTECODE_VERSION: u16 = 31;
 
+/// Compiler-emitted declaration metadata for one module-local global entry.
+/// Aligned with [`Bytecode::globals`] by index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalDeclaration {
+    pub name: SymbolId,
+    pub ty: crate::ScriptType,
+    pub mutable: bool,
+    /// `true` when declared by a `global let`/`global var` statement in this
+    /// module; `false` when imported from another module or provided by the host.
+    pub declared: bool,
+    /// `true` when owned by the embedding manifest (`BuiltinManifest::globals`).
+    pub embedding_owned: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterSlice {
     pub start: Register,
@@ -39,6 +53,15 @@ pub struct Bytecode {
     pub global_types: Vec<SymbolId>,
     pub strings: StringPool,
     pub globals: Vec<SymbolId>,
+    /// Compiler-emitted declaration schema for each entry in `globals`.
+    #[serde(default)]
+    pub global_declarations: Vec<GlobalDeclaration>,
+    /// Compiler-emitted nominal struct/enum schemas declared in this module.
+    #[serde(default)]
+    pub nominal_types: Vec<crate::ScriptType>,
+    /// Overflow symbol names referenced by `nominal_types` beyond `symbols.len()`.
+    #[serde(default)]
+    pub nominal_type_symbols: Vec<String>,
     /// Linked session layout; `globals` still describes this module's visibility.
     pub global_layout: Option<Arc<crate::GlobalLayout>>,
     /// Original module-local global index to canonical session slot.

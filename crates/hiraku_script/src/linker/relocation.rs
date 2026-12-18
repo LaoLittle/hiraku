@@ -211,7 +211,10 @@ pub(super) fn relocate_execution_symbols(
         }
         // Identity mapping proves the source is an equal prefix; only length
         // can change when later modules append names to the shared table.
-        if nominal.is_empty() && ordinary.identity && ordinary.ids.len() == symbols.symbols().len()
+        if nominal.is_empty()
+            && ordinary.identity
+            && ordinary.ids.len() == symbols.symbols().len()
+            && module.bytecode.nominal_type_symbols.is_empty()
         {
             continue;
         }
@@ -300,6 +303,35 @@ fn relocate_bytecode_symbols(
     for name in code.globals.iter_mut().chain(&mut code.locals) {
         *name = map(*name, false);
     }
+    for decl in &mut code.global_declarations {
+        decl.name = map(decl.name, false);
+        decl.ty = crate::contract::map_type_symbols_with(&decl.ty, map);
+    }
+    let base_symbol_len = code.symbols.symbols().len();
+    let extra_nominal_symbols = std::mem::take(&mut code.nominal_type_symbols);
+    let mut unresolved_nominal_symbols = Vec::new();
+    let mut map_nominal = |id: SymbolId, owner: bool| {
+        let idx = id.0 as usize;
+        if idx < base_symbol_len {
+            map(id, owner)
+        } else if let Some(name) = extra_nominal_symbols.get(idx - base_symbol_len) {
+            if let Some(found) = symbols.find(name) {
+                found
+            } else if let Some(pos) = unresolved_nominal_symbols.iter().position(|s| s == name) {
+                SymbolId((symbols.symbols().len() + pos) as u32)
+            } else {
+                let pos = unresolved_nominal_symbols.len();
+                unresolved_nominal_symbols.push(name.clone());
+                SymbolId((symbols.symbols().len() + pos) as u32)
+            }
+        } else {
+            map(id, owner)
+        }
+    };
+    for ty in &mut code.nominal_types {
+        *ty = crate::contract::map_type_symbols_with(ty, &mut map_nominal);
+    }
+    code.nominal_type_symbols = unresolved_nominal_symbols;
     for name in &mut code.global_types {
         *name = map(*name, true);
     }

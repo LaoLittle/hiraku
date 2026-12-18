@@ -72,6 +72,11 @@ pub struct HirProgram<'hir> {
     pub entry: &'hir HirBlock<'hir>,
     /// Translatable literals in source order.
     pub texts: Vec<TranslatableText>,
+    /// Declared nominal struct/enum schemas in this module (using `symbols` plus
+    /// any overflow spellings in `nominal_type_symbols`).
+    pub nominal_types: Vec<ScriptType>,
+    /// Overflow symbol spellings referenced by `nominal_types` beyond `symbols.len()`.
+    pub nominal_type_symbols: Vec<String>,
 }
 
 /// A string literal lowered as translatable `TextTemplate` rich text.
@@ -847,15 +852,67 @@ impl<'hir, 'manifest> Lowerer<'hir, 'manifest> {
                     .then_some(HirFunctionId(index as u32))
             })
             .collect();
+        let finalized_symbols = self.symbols.manifest();
+        let base_symbol_count = finalized_symbols.symbols().len();
+        let mut nominal_types = Vec::new();
+        for statement in &source.statements {
+            let (name, type_parameters, span) = match statement {
+                Stmt::Struct {
+                    name,
+                    type_parameters,
+                    span,
+                    ..
+                }
+                | Stmt::TypeAlias {
+                    name,
+                    type_parameters,
+                    span,
+                    ..
+                } => (name, type_parameters, *span),
+                Stmt::Enum {
+                    name,
+                    type_parameters,
+                    span,
+                    ..
+                } if name != "Optional" => (name, type_parameters, *span),
+                _ => continue,
+            };
+            let saved_errors = self.errors.len();
+            let saved_work = self.type_work;
+            let type_args: Vec<ScriptType> = type_parameters
+                .iter()
+                .map(|param| ScriptType::TypeParameter(self.symbol(param)))
+                .collect();
+            if let Some(ty) = self.instantiate_named_type(name, &type_args, span)
+                && let ScriptType::Struct { name: resolved_name, .. }
+                    | ScriptType::Enum { name: resolved_name, .. } = &ty
+                && (!matches!(statement, Stmt::TypeAlias { .. })
+                    || *resolved_name == self.nominal_symbol(name))
+            {
+                nominal_types.push(ty);
+            }
+            self.errors.truncate(saved_errors);
+            self.type_work = saved_work;
+        }
+        let nominal_type_symbols = self
+            .symbols
+            .manifest()
+            .symbols()
+            .iter()
+            .skip(base_symbol_count)
+            .map(|name| name.to_string())
+            .collect();
         let program = HirProgram {
             global_types,
-            symbols: self.symbols.manifest(),
+            symbols: finalized_symbols,
             types: self.types,
             locals,
             globals,
             functions,
             entry,
             texts: std::mem::take(&mut self.texts).into_values().collect(),
+            nominal_types,
+            nominal_type_symbols,
         };
         let errors = lifecycle::validate(
             &program,

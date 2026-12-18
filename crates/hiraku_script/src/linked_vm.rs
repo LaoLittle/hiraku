@@ -163,6 +163,31 @@ impl LinkedVm {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_globals(
+        program: LinkedProgram,
+        entry: ModuleId,
+        globals: crate::GlobalFrame,
+        objects: crate::ObjectHeap,
+        run_as_story_entry: bool,
+    ) -> Result<Self, LinkedVmError> {
+        let mut vm = Self::new(program, entry)?;
+        vm.globals = globals;
+        vm.objects = objects;
+        if run_as_story_entry {
+            vm.initialization_only = false;
+            vm.initialization_index = vm.program.modules[entry.0 as usize]
+                .initialization_order()
+                .len();
+        }
+        Ok(vm)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_globals_and_objects(self) -> (crate::GlobalFrame, crate::ObjectHeap) {
+        (self.globals, self.objects)
+    }
+
     /// Starts an independent invocation of a save-safe callable while sharing
     /// the same linked module set. This is used by embeddings which evaluate a
     /// trailing closure after a native builder has inspected it.

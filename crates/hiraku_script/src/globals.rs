@@ -5,7 +5,15 @@ use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use serde::{Deserialize, Serialize};
 use crate::{Bytecode, ObjectHeap, RegisterFrame, Value, VmError};
 
+mod entry;
+#[cfg(test)]
+mod entry_tests;
 mod transfer;
+
+pub use entry::{
+    EntryCoordinates, EntryGlobalOwner, EntryGlobalSchema, EntryGlobals, EntryGlobalsError,
+    EntryModuleCoordinate, EntrySchema, ImportedEntryGlobals,
+};
 
 fn next_session() -> u64 {
     static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -70,6 +78,10 @@ pub struct GlobalFrameSnapshot {
     pub extra_names: Vec<String>,
     /// Libraries whose initialization has completed in this session.
     pub initialized_modules: BTreeSet<String>,
+    /// Retained schema/coordinate metadata for dormant modules and globals absent
+    /// from the currently linked program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dormant_metadata: Option<entry::DormantEntryMetadata>,
 }
 impl GlobalFrameSnapshot {
     /// Roots belonging to the session, not any individual suspended VM.
@@ -84,6 +96,7 @@ pub struct GlobalFrame {
     pub(crate) slots: RegisterFrame,
     pub(crate) read_only: Vec<u64>,
     initialized_modules: BTreeSet<String>,
+    pub(crate) dormant_metadata: Option<entry::DormantEntryMetadata>,
     freeze_pending: bool,
     session: u64,
     stores: u64,
@@ -93,6 +106,7 @@ impl PartialEq for GlobalFrame {
         self.layout == other.layout && self.extra_names == other.extra_names
             && self.slots == other.slots && self.read_only == other.read_only
             && self.initialized_modules == other.initialized_modules
+            && self.dormant_metadata == other.dormant_metadata
     }
 }
 impl GlobalFrame {
@@ -107,6 +121,7 @@ impl GlobalFrame {
             read_only: vec![0; layout.len().div_ceil(64)],
             extra_names: Vec::new(), extra_slots: BTreeMap::new(),
             initialized_modules: BTreeSet::new(),
+            dormant_metadata: None,
             layout: Some(layout), freeze_pending: false, session, stores: 0,
         }
     }
@@ -114,6 +129,7 @@ impl GlobalFrame {
         Self { layout: None, slots: RegisterFrame::new(0), read_only: Vec::new(),
             extra_names: Vec::new(), extra_slots: BTreeMap::new(),
             initialized_modules: BTreeSet::new(),
+            dormant_metadata: None,
             freeze_pending: false, session: 0, stores: 0 }
     }
     pub(crate) fn for_bytecode(code: &Bytecode, strings: crate::SharedStrings) -> Self {
@@ -128,6 +144,7 @@ impl GlobalFrame {
             values: self.values().collect(), read_only: self.read_only.clone(),
             extra_names: self.extra_names.clone(),
             initialized_modules: self.initialized_modules.clone(),
+            dormant_metadata: self.dormant_metadata.clone(),
         }
     }
     pub fn restore(layout: Arc<GlobalLayout>, mut snapshot: GlobalFrameSnapshot, objects: &ObjectHeap) -> Result<Self, VmError> {
@@ -148,6 +165,9 @@ impl GlobalFrame {
             return Err(VmError::InvalidSnapshot("global layout or readonly bitset mismatch".into()));
         }
         objects.validate_roots(&snapshot.values)?;
+        if let Some(meta) = &snapshot.dormant_metadata {
+            meta.validate_budget()?;
+        }
         let mut frame = Self::detached();
         frame.layout = Some(layout);
         frame.session = next_session();
@@ -156,6 +176,7 @@ impl GlobalFrame {
         frame.extra_names = snapshot.extra_names;
         frame.extra_slots = extra_slots;
         frame.initialized_modules = snapshot.initialized_modules;
+        frame.dormant_metadata = snapshot.dormant_metadata;
         frame.freeze_pending = true;
         Ok(frame)
     }

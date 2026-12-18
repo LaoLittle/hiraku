@@ -376,7 +376,10 @@ impl ObjectHeap {
 
     /// Rewrite only program coordinates, including inside frozen records. The
     /// candidate heap is private to navigation; the live heap is never mutated.
-    pub(crate) fn rebase_values(&mut self, mut rebase: impl FnMut(&mut Value) -> Result<bool, crate::VmError>) -> Result<(), crate::VmError> {
+    pub(crate) fn rebase_values<E: From<crate::VmError>>(
+        &mut self,
+        mut rebase: impl FnMut(&mut Value) -> Result<bool, E>,
+    ) -> Result<(), E> {
         let table = self.objects.clone();
         let frozen = std::mem::take(&mut self.read_only);
         let result = table.keys().try_for_each(|&id| {

@@ -9,7 +9,44 @@ impl crate::Bytecode {
     /// Includes the bytecode ABI, source identity, native manifest identity,
     /// symbols, constants, signatures and register/instruction layout.
     pub fn fingerprint(&self) -> Result<ProgramFingerprint, crate::hson::HsonError> {
-        fingerprint(self)
+        fingerprint(&StandaloneCodeIdentity(self))
+    }
+}
+
+struct StandaloneCodeIdentity<'a>(&'a crate::Bytecode);
+
+impl Serialize for StandaloneCodeIdentity<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        // Preserve the exact pre-change 17-field Bytecode identity so additive
+        // compiler schema metadata (`global_declarations`, `nominal_types`,
+        // `nominal_type_symbols`) never invalidates existing checkpoints.
+        let crate::Bytecode {
+            debug, version, source_hash, builtin_manifest_hash, symbols,
+            global_types, strings, globals, global_declarations: _, nominal_types: _,
+            nominal_type_symbols: _, global_layout, global_slots, locals,
+            local_count, shared_locals, register_count, instructions, functions,
+            regions, prepared_functions: _,
+        } = self.0;
+        let mut state = serializer.serialize_struct("Bytecode", 17)?;
+        state.serialize_field("debug", debug)?;
+        state.serialize_field("version", version)?;
+        state.serialize_field("source_hash", source_hash)?;
+        state.serialize_field("builtin_manifest_hash", builtin_manifest_hash)?;
+        state.serialize_field("symbols", symbols)?;
+        state.serialize_field("global_types", global_types)?;
+        state.serialize_field("strings", strings)?;
+        state.serialize_field("globals", globals)?;
+        state.serialize_field("global_layout", global_layout)?;
+        state.serialize_field("global_slots", global_slots)?;
+        state.serialize_field("locals", locals)?;
+        state.serialize_field("local_count", local_count)?;
+        state.serialize_field("shared_locals", shared_locals)?;
+        state.serialize_field("register_count", register_count)?;
+        state.serialize_field("instructions", instructions)?;
+        state.serialize_field("functions", functions)?;
+        state.serialize_field("regions", regions)?;
+        state.end()
     }
 }
 
@@ -421,9 +458,13 @@ impl Serialize for LinkedCodeIdentity<'_> {
         use serde::ser::SerializeStruct;
         // Exhaustive destructuring makes adding bytecode metadata require an
         // explicit fingerprint decision, without cloning any executable tables.
+        // Additive compiler schema tables (`global_declarations`, `nominal_types`,
+        // `nominal_type_symbols`) are excluded to keep existing v51 checkpoints
+        // compatible with unchanged scripts.
         let crate::Bytecode {
             debug, version, source_hash, builtin_manifest_hash, symbols,
-            global_types, strings, globals, global_layout, global_slots, locals,
+            global_types, strings, globals, global_declarations: _, nominal_types: _,
+            nominal_type_symbols: _, global_layout, global_slots, locals,
             local_count, shared_locals, register_count, instructions, functions,
             regions, prepared_functions: _,
         } = self.code;
@@ -488,5 +529,49 @@ mod tests {
         changed = code;
         changed.shared_locals.push(false);
         assert_ne!(library, linked_fingerprint(&changed, &calls, Some("constants")).unwrap());
+    }
+
+    #[test]
+    fn bytecode_version_and_program_fingerprint_preserve_v51_compatibility() {
+        assert_eq!(crate::BYTECODE_VERSION, 31);
+        let manifest = crate::BuiltinManifest::new(Vec::<(String, crate::BuiltinId)>::new());
+        let code = crate::compile_with_manifest(
+            &crate::parse_program("global var answer = 42").unwrap(),
+            7,
+            &manifest,
+        )
+        .unwrap();
+        assert_eq!(code.version, 31);
+        assert!(!code.global_declarations.is_empty());
+
+        let calls = std::collections::BTreeMap::new();
+        let linked_before = linked_fingerprint(&code, &calls, None).unwrap();
+        let standalone_before = code.fingerprint().unwrap();
+
+        let mut stripped = code.clone();
+        stripped.global_declarations.clear();
+        stripped.nominal_types.clear();
+        stripped.nominal_type_symbols.clear();
+
+        assert_eq!(
+            linked_before,
+            linked_fingerprint(&stripped, &calls, None).unwrap()
+        );
+        assert_eq!(standalone_before, stripped.fingerprint().unwrap());
+
+        // Additive metadata also deserializes cleanly when omitted (v51 format).
+        let mut hson_val = crate::hson::to_value(&code).unwrap();
+        if let crate::hson::HsonValue::Map(map) = &mut hson_val {
+            map.shift_remove("global_declarations");
+            map.shift_remove("nominal_types");
+            map.shift_remove("nominal_type_symbols");
+        }
+        let legacy: crate::Bytecode = crate::hson::from_value(hson_val).unwrap();
+        assert!(legacy.global_declarations.is_empty());
+        assert!(legacy.nominal_types.is_empty());
+        assert_eq!(
+            linked_before,
+            linked_fingerprint(&legacy, &calls, None).unwrap()
+        );
     }
 }
